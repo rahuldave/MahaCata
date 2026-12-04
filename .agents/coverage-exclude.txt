@@ -1,0 +1,5 @@
+# Paths excluded from diff coverage checks (subprocess tour scripts, manual
+# cloud/emulator setup scripts, and monorepo member test helpers outside root tests/).
+tours/**
+packages/provcat/scripts/**
+packages/*/tests/**
