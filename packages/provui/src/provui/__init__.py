@@ -1,0 +1,87 @@
+"""Unified web interface and API server for provcat, provrun and provevi."""
+
+from __future__ import annotations
+
+from .app import AppConfig, create_app, create_app_from_env
+from .auth import (
+    AuthProvider,
+    PasswordFileAuthProvider,
+    UserRecord,
+    add_user,
+    hash_password,
+    is_valid_password_hash,
+    load_users_file,
+    save_users_file,
+    set_user_password,
+    sign_token,
+    verify_password,
+    verify_token,
+)
+from .broker import (
+    CATALOG_ACTIONS,
+    ActionRequest,
+    AllowAllBroker,
+    PermissionBroker,
+    PermissionSummary,
+)
+from .errors import AccessForbiddenError, AuthError, ConfigError, ProvuiError, RouteGuardError
+from .guard import (
+    GuardedAPIRoute,
+    RequireSpec,
+    api_router,
+    current_grant,
+    current_principal,
+    from_literal,
+    from_path,
+    from_query,
+    require,
+    scope_from_query,
+    verify_route_guards,
+)
+from .identity import ROLES, Principal
+from .tours import TOURS, TourEntry, get_tour, list_tours
+
+__all__ = [
+    "CATALOG_ACTIONS",
+    "ROLES",
+    "TOURS",
+    "AccessForbiddenError",
+    "ActionRequest",
+    "AllowAllBroker",
+    "AppConfig",
+    "AuthError",
+    "AuthProvider",
+    "ConfigError",
+    "GuardedAPIRoute",
+    "PasswordFileAuthProvider",
+    "PermissionBroker",
+    "PermissionSummary",
+    "Principal",
+    "ProvuiError",
+    "RequireSpec",
+    "RouteGuardError",
+    "TourEntry",
+    "UserRecord",
+    "add_user",
+    "api_router",
+    "create_app",
+    "create_app_from_env",
+    "current_grant",
+    "current_principal",
+    "from_literal",
+    "from_path",
+    "from_query",
+    "get_tour",
+    "hash_password",
+    "is_valid_password_hash",
+    "list_tours",
+    "load_users_file",
+    "require",
+    "save_users_file",
+    "scope_from_query",
+    "set_user_password",
+    "sign_token",
+    "verify_password",
+    "verify_route_guards",
+    "verify_token",
+]

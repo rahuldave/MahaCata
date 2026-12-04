@@ -21,6 +21,8 @@ website:
         text: provrun
       - href: provevi-features.md
         text: provevi
+      - href: provui.md
+        text: provui
       - href: api/index.md
         text: Reference
     tools:
@@ -65,6 +67,9 @@ website:
           - provevi-research/agent-hooks-pydanticai-litellm.md
           - provevi-research/mlflow-autolog.md
           - provevi-research/library-telemetry.md
+      - section: provui
+        contents:
+          - provui.md
       - section: Reference
         contents: api/*
 
@@ -73,6 +78,6 @@ toc: true
 code-copy: true
 linkify: true
 api:
-  packages: [provcat, provrun, provevi]
+  packages: [provcat, provrun, provevi, provui]
   root: ..
   source: https://github.com/rahuldave/MahaCata/blob/main

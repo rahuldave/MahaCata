@@ -17,6 +17,7 @@ set allow-duplicate-recipes
 mod provcat 'packages/provcat/Justfile'
 mod provrun 'packages/provrun/Justfile'
 mod provevi 'packages/provevi/Justfile'
+mod provui 'packages/provui/Justfile'
 
 [private]
 default:
