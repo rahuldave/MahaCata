@@ -19,6 +19,7 @@ members = [
     "provcat",
     "provevi",
     "provrun",
+    "provui",
 ]
 
 [[package]]
@@ -2160,6 +2161,7 @@ dependencies = [
     { name = "provcat" },
     { name = "provevi", extra = ["mlflow"] },
     { name = "provrun", extra = ["litellm", "otlp", "pydantic-ai"] },
+    { name = "provui" },
 ]
 
 [package.dev-dependencies]
@@ -2196,6 +2198,7 @@ requires-dist = [
     { name = "provcat", editable = "packages/provcat" },
     { name = "provevi", extras = ["mlflow"], editable = "packages/provevi" },
     { name = "provrun", extras = ["litellm", "otlp", "pydantic-ai"], editable = "packages/provrun" },
+    { name = "provui", editable = "packages/provui" },
 ]
 
 [package.metadata.requires-dev]
@@ -3443,6 +3446,29 @@ requires-dist = [
     { name = "requests", marker = "extra == 'otlp'", specifier = ">=2.32.0" },
 ]
 provides-extras = ["litellm", "pydantic-ai", "otlp", "otlp-grpc"]
+
+[[package]]
+name = "provui"
+version = "0.1.0"
+source = { editable = "packages/provui" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "provcat" },
+    { name = "provevi" },
+    { name = "provrun" },
+    { name = "pyyaml" },
+    { name = "uvicorn" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.162.0" },
+    { name = "provcat", editable = "packages/provcat" },
+    { name = "provevi", editable = "packages/provevi" },
+    { name = "provrun", editable = "packages/provrun" },
+    { name = "pyyaml", specifier = ">=6.0.3" },
+    { name = "uvicorn", specifier = ">=0.54.0" },
+]
 
 [[package]]
 name = "psycopg"

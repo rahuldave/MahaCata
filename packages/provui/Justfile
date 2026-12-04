@@ -1,0 +1,46 @@
+# provui: package recipes. `just provui` (or `just` here) lists them.
+set positional-arguments
+
+root := source_directory() / "../.."
+pkg := source_directory()
+frontend := source_directory() / "frontend"
+
+[private]
+default:
+    @just --justfile {{quote(source_file())}} --list --unsorted
+
+# Format provui Python code with ruff; extra arguments go to ruff: just provui fmt --check
+fmt *args:
+    uv run --project {{quote(root)}} ruff format {{quote(pkg)}} "$@"
+
+# Check provui Python formatting without modifying files
+fmt-check:
+    uv run --project {{quote(root)}} ruff format --check {{quote(pkg)}}
+
+# Lint provui Python code with ruff; extra arguments go to ruff: just provui lint --fix
+lint *args:
+    uv run --project {{quote(root)}} ruff check {{quote(pkg)}} "$@"
+
+# Run provui pytest tests; extra arguments go to pytest: just provui test -k auth
+test *args:
+    uv run --project {{quote(root)}} pytest {{quote(pkg / "tests")}} "$@"
+
+# Install frontend npm packages for packages/provui/frontend
+ui-install:
+    npm --prefix {{quote(frontend)}} install
+
+# Run the Vite development server for packages/provui/frontend
+ui-dev:
+    npm --prefix {{quote(frontend)}} run dev
+
+# Typecheck the TypeScript frontend without emitting files
+ui-typecheck:
+    npm --prefix {{quote(frontend)}} run typecheck
+
+# Build the production frontend bundle into packages/provui/frontend/dist
+ui-build:
+    npm --prefix {{quote(frontend)}} run build
+
+# Start the provui FastAPI server; extra arguments go to provu serve
+serve *args:
+    uv run --project {{quote(root)}} provu serve "$@"

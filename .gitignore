@@ -43,3 +43,10 @@ docs/.smalldocs*
 docs/api/*.qmd
 docs/api/.smalldocs-api
 docs/_symbols.json
+
+# Local Gest task database
+.gest/
+
+# Frontend dependencies and build outputs
+packages/provui/frontend/node_modules/
+packages/provui/frontend/dist/
