@@ -10,6 +10,7 @@
 Write a ``+`` in a zone as ``%2B`` in a URI, because a URI can turn ``+`` into
 a space on the way.
 """
+
 from __future__ import annotations
 
 import re

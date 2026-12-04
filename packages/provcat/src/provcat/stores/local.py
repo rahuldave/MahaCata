@@ -1,14 +1,16 @@
-"""The local file system: ``file:///absolute/path``.
+"""The local file system for ``file:///absolute/path``.
 
 Files are already local, so fetch returns the path itself and the cache is not
 used. put writes a file through a temporary file in the same folder, so a
 reader never sees half of it, and makes the folders it needs. The file keeps
 the mode of the file it replaces. put replaces the file, so a hard link to the
-old file keeps the old bytes, and put refuses to write over a link. A crash
-can leave a temporary file named .NAME.XXXXXXXX beside it. The option ``root`` confines the store to one folder; a URI path is then
-relative to that folder. A path that leaves the root through a symbolic link is
-refused.
+old file keeps the old bytes, and put refuses to write over a link.
+
+A crash can leave a temporary file named .NAME.XXXXXXXX beside it. The option
+``root`` confines the store to one folder, making a URI path relative to that
+folder. A path that leaves the root through a symbolic link is refused.
 """
+
 from __future__ import annotations
 
 import os
@@ -26,12 +28,16 @@ __all__ = []
 
 @register_driver
 class LocalStore(Store):
+    """Store driver for files and folders on the local file system."""
+
     driver = "file"
 
     def option_types(self):
+        """Return the configuration options accepted by LocalStore."""
         return {"root": str}
 
     def locate(self, uri: Uri) -> Path:
+        """Resolve a file URI to a local path, enforcing any configured root."""
         if uri.authority not in ("", "localhost"):
             raise UriError(f"{uri}: a file URI has no host; write {uri.scheme}:///path")
         if uri.selector is not None:
@@ -46,17 +52,20 @@ class LocalStore(Store):
         return p
 
     def _entry(self, uri: Uri, p: Path) -> Entry:
+        """Build an Entry from local filesystem stat metadata."""
         st = p.stat()
         kind = "folder" if p.is_dir() else "file"
         return Entry(uri, kind, None if kind == "folder" else st.st_size, f"{st.st_mtime_ns}-{st.st_size}")
 
     def stat(self, uri: Uri, cache: LocalCache) -> Entry:
+        """Describe one local file or folder."""
         p = self.locate(uri)
         if not p.exists():
             raise NotFound(f"{uri}: {p} does not exist")
         return self._entry(uri, p)
 
     def list(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+        """List direct entries inside a local folder."""
         p = self.locate(uri)
         if not p.is_dir():
             raise NotFound(f"{uri}: {p} is not a folder")
@@ -71,12 +80,14 @@ class LocalStore(Store):
         return entries
 
     def fetch(self, uri: Uri, cache: LocalCache) -> Path:
+        """Return the local path directly if it exists."""
         p = self.locate(uri)
         if not p.exists():
             raise NotFound(f"{uri}: {p} does not exist")
         return p
 
     def put(self, uri: Uri, src: Path, cache: LocalCache) -> Entry:
+        """Atomically copy a local source file to the URI destination."""
         p = self.locate(uri)
         if not uri.segments:
             raise UriError(f"{uri}: name a file to write")
@@ -105,6 +116,7 @@ class LocalStore(Store):
         return self._entry(uri, p)
 
     def delete(self, uri: Uri, cache: LocalCache) -> None:
+        """Delete a local file, refusing folders."""
         p = self.locate(uri)
         if p.is_dir() and not p.is_symlink():
             raise StoreError(f"{uri}: {p} is a folder; delete the files in it")
@@ -117,6 +129,7 @@ class LocalStore(Store):
 
 
 def _umask() -> int:
+    """Return the current process file creation mask without changing it."""
     mask = os.umask(0)
     os.umask(mask)
     return mask

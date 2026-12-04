@@ -1,6 +1,7 @@
 """Selectors on a logical URI whose target is a bucket, which keeps only
 branches in its path: a commit or a version goes in ?at=, and no selector is
 dropped."""
+
 import pytest
 
 from provcat import Catalog, NotFound, ResolveError
@@ -12,8 +13,13 @@ from test_bucket_commits import MemoryStore  # noqa: F401  registers the memtest
 pytestmark = pytest.mark.unit
 
 SCHEMES = {
-    "files": {"parts": ["org", "project"], "rest": "path", "target": "s3-{org}://{org}-{project}/{ref}/{path}",
-              "ref": "main", "match": {"org": "[a-z0-9]+"}},
+    "files": {
+        "parts": ["org", "project"],
+        "rest": "path",
+        "target": "s3-{org}://{org}-{project}/{ref}/{path}",
+        "ref": "main",
+        "match": {"org": "[a-z0-9]+"},
+    },
     "envfiles": {"parts": ["org", "env"], "rest": "path", "target": "s3://{org}/{ref}/{path}", "ref": "{env}"},
     "vfiles": {"parts": ["org"], "rest": "path", "target": "s3://{org}/{ref}/{path}/v{version}", "ref": "main"},
     "flat": {"parts": ["org"], "rest": "path", "target": "s3://{org}/{path}"},
@@ -21,8 +27,13 @@ SCHEMES = {
     "lake": {"parts": ["org"], "rest": "path", "target": "lakefs://{org}/{ref}/{path}", "ref": "main"},
     "model": {"parts": ["org", "name"], "target": "lakefs://{org}/main/{name}"},
     "atfield": {"parts": ["org"], "rest": "path", "target": "s3://{org}/main/{path}/{at}"},
-    "passing": {"parts": ["org"], "rest": "path", "target": "s3://{org}/{ref}/{path}", "ref": "main",
-                "pass_selector": True},
+    "passing": {
+        "parts": ["org"],
+        "rest": "path",
+        "target": "s3://{org}/{ref}/{path}",
+        "ref": "main",
+        "pass_selector": True,
+    },
 }
 ENTRIES = {
     "files://acme/fixed": {"target": "s3-acme://acme-fixed/{ref}/{path}", "ref": "main"},
@@ -111,8 +122,10 @@ def test_without_the_catalog_every_store_keeps_refs_in_the_path():
 
 def test_a_stage_that_names_a_commit_goes_in_at():
     r = TemplateResolver(SCHEMES, {"files://acme/sales/t": {"prod": "commit:abc"}}, None, None, BUCKETS.get)
-    assert str(r.resolve(parse("files://acme/sales/t?at=stage:prod")).physical) == \
-        "s3-acme://acme-sales/main/t?at=commit:abc"
+    assert (
+        str(r.resolve(parse("files://acme/sales/t?at=stage:prod")).physical)
+        == "s3-acme://acme-sales/main/t?at=commit:abc"
+    )
 
 
 # Entries
@@ -146,8 +159,10 @@ def test_an_entry_to_lakefs_keeps_the_commit_in_the_path_and_refuses_a_version()
 
 
 def test_the_catalog_names_its_buckets(tmp_path):
-    cfg = {"stores": {"s3-acme": {"driver": "s3"}, "lakefs": {"driver": "lakefs", "endpoint_url": "http://x"}},
-           "schemes": SCHEMES}
+    cfg = {
+        "stores": {"s3-acme": {"driver": "s3"}, "lakefs": {"driver": "lakefs", "endpoint_url": "http://x"}},
+        "schemes": SCHEMES,
+    }
     c = Catalog(cfg, cache_root=tmp_path)
     assert str(c.resolve("files://acme/sales/t?at=commit:abc").physical) == "s3-acme://acme-sales/main/t?at=commit:abc"
     assert str(c.resolve("lake://acme/t?at=commit:abc").physical) == "lakefs://acme/abc/t"
@@ -156,9 +171,12 @@ def test_the_catalog_names_its_buckets(tmp_path):
 @pytest.fixture
 def mem(tmp_path):
     MemoryStore.buckets = {}
-    cfg = {"stores": {"mem": {"driver": "memtest"}},
-           "schemes": {"m": {"parts": ["project"], "rest": "path", "target": "mem://{project}/{ref}/{path}",
-                             "ref": "main"}}}
+    cfg = {
+        "stores": {"mem": {"driver": "memtest"}},
+        "schemes": {
+            "m": {"parts": ["project"], "rest": "path", "target": "mem://{project}/{ref}/{path}", "ref": "main"}
+        },
+    }
     c = Catalog(cfg, cache_root=tmp_path / "cache")
     c.stores["mem"].write("b", "main/t/a.csv", b"A1")
     c.stores["mem"].write("b", "dev/t/a.csv", b"D1")
@@ -186,16 +204,22 @@ def test_a_commit_made_on_another_branch_is_refused_with_its_physical_uri(mem):
 
 
 def test_a_bucket_target_with_ref_and_at_keeps_the_branch_for_a_commit():
-    schemes = {"refat": {"parts": ["org"], "rest": "path", "target": "s3://{org}/{ref}/{path}?at={at}",
-                         "ref": "main"}}
+    schemes = {"refat": {"parts": ["org"], "rest": "path", "target": "s3://{org}/{ref}/{path}?at={at}", "ref": "main"}}
     r = TemplateResolver(schemes, None, None, None, BUCKETS.get)
     assert str(r.resolve(parse("refat://acme/t?at=commit:abc")).physical) == "s3://acme/main/t?at=commit:abc"
     assert str(r.resolve(parse("refat://acme/t?at=version:v1")).physical) == "s3://acme/main/t?at=version:v1"
     assert str(r.resolve(parse("refat://acme/t?at=branch:dev")).physical) == "s3://acme/dev/t?at=branch:dev"
 
 
-@pytest.mark.parametrize("uri", ["model://acme/m?at=commit:abc", "model://acme/m?at=tag:v1",
-                                 "model://acme/m?at=branch:dev", "flat://acme/t?at=branch:dev"])
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "model://acme/m?at=commit:abc",
+        "model://acme/m?at=tag:v1",
+        "model://acme/m?at=branch:dev",
+        "flat://acme/t?at=branch:dev",
+    ],
+)
 def test_a_ref_selector_that_nothing_uses_is_refused(uri):
     with pytest.raises(ResolveError, match="no \\{ref\\}.*would be dropped"):
         res().resolve(parse(uri))

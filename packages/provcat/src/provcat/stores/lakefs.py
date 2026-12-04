@@ -2,7 +2,7 @@
 
 The lakefs driver is the S3 driver plus the lakeFS REST API. It reads data
 through the S3 gateway of lakeFS, where the bucket is the repository and the
-first key segment is a ref: a branch, a tag or a commit. It asks the API
+first key segment is a ref (a branch, a tag or a commit). It asks the API
 three things that the gateway cannot answer:
 
 - **pin:** the commit that a ref points at. ``pin`` turns
@@ -35,6 +35,7 @@ Writes go to a branch, through the S3 gateway:
 
 A write to a commit or a tag is refused, because lakeFS cannot change one.
 """
+
 from __future__ import annotations
 
 import base64
@@ -61,10 +62,13 @@ _SETTLE = 600  # seconds; a ts: pin closer to now than this is not cached
 
 @register_driver
 class LakefsStore(S3Store):
+    """Store driver for lakeFS repositories via its S3 gateway and REST API."""
+
     driver = "lakefs"
     refs_in_path = True  # lakefs://repo/REF/path takes a branch, a tag or a commit
 
     def option_types(self):
+        """Return the configuration options accepted by LakefsStore."""
         return {**super().option_types(), "api_url": str}
 
     def __init__(self, *args, **kw):
@@ -77,6 +81,7 @@ class LakefsStore(S3Store):
     # URIs
 
     def locate(self, uri: Uri) -> tuple[str, str]:
+        """Parse a lakeFS URI into its repository name and ref-prefixed path."""
         if uri.selector is not None:
             raise UriError(f"{uri}: pin a ?at= selector before reading")
         if not uri.authority or not uri.segments:
@@ -84,9 +89,11 @@ class LakefsStore(S3Store):
         return uri.authority, uri.path
 
     def _check_selector(self, uri: Uri) -> None:
+        """Verify that a lakeFS URI names a repository and ref with at most a ts selector."""
         if uri.selector is not None and uri.selector.kind != "ts":
-            raise UriError(f"{uri}: lakeFS URIs put the branch, tag or commit in the path; "
-                           "the only selector is ?at=ts:TIME")
+            raise UriError(
+                f"{uri}: lakeFS URIs put the branch, tag or commit in the path; the only selector is ?at=ts:TIME"
+            )
         if not uri.authority or not uri.segments:
             raise UriError(f"{uri}: write {uri.scheme}://repository/ref/path")
 
@@ -112,6 +119,7 @@ class LakefsStore(S3Store):
     # The REST API
 
     def _api_url(self) -> str:
+        """Return the base URL for the lakeFS v1 REST API."""
         return self.options.get("api_url") or self.options["endpoint_url"].rstrip("/") + "/api/v1"
 
     def _authorization(self, uri: Uri) -> str:
@@ -123,8 +131,10 @@ class LakefsStore(S3Store):
         frozen = creds.get_frozen_credentials()
         return "Basic " + base64.b64encode(f"{frozen.access_key}:{frozen.secret_key}".encode()).decode()
 
-    def _api(self, uri: Uri, path: str, query: dict | None = None, method: str = "GET",
-             body: dict | None = None) -> dict:
+    def _api(
+        self, uri: Uri, path: str, query: dict | None = None, method: str = "GET", body: dict | None = None
+    ) -> dict:
+        """Send an authenticated request to the lakeFS REST API and parse JSON."""
         url = self._api_url() + path + ("?" + urlencode(query) if query else "")
         headers = {"Authorization": self._authorization(uri), "Accept": "application/json"}
         data = None
@@ -142,8 +152,10 @@ class LakefsStore(S3Store):
             reply = e.read()[:300].decode(errors="replace").strip()
             if e.code in (301, 302, 303, 307, 308):
                 # Following it would send the keys to whatever host it names.
-                raise StoreError(f"{uri}: the lakeFS API at {self._api_url()} answered with a redirect; "
-                                 "set api_url to the real API address") from None
+                raise StoreError(
+                    f"{uri}: the lakeFS API at {self._api_url()} answered with a redirect; "
+                    "set api_url to the real API address"
+                ) from None
             if e.code == 404:
                 raise NotFound(f"{uri}: lakeFS found nothing at {path} ({reply})") from None
             if e.code == 409:
@@ -156,8 +168,9 @@ class LakefsStore(S3Store):
                 except (ValueError, AttributeError):
                     message = ""
                 if message.startswith("insufficient permissions"):
-                    raise StoreError(f"{uri}: lakeFS does not allow these keys to do this ({e.code}): "
-                                     f"{message[:200]}") from None
+                    raise StoreError(
+                        f"{uri}: lakeFS does not allow these keys to do this ({e.code}): {message[:200]}"
+                    ) from None
                 raise StoreError(f"{uri}: lakeFS refused the keys ({e.code})") from None
             raise StoreError(f"{uri}: lakeFS API error {e.code}: {reply}") from None
         except (urllib.error.URLError, OSError) as e:
@@ -194,6 +207,7 @@ class LakefsStore(S3Store):
                 return
 
     def _commit_of(self, uri: Uri, repo: str, ref: str) -> str:
+        """Return the head commit ID of a repository ref."""
         try:
             for commit in self._commits(uri, repo, ref):
                 return commit["id"]
@@ -212,13 +226,16 @@ class LakefsStore(S3Store):
                 if made <= limit:
                     return commit["id"]
                 if n + 1 >= _MAX_COMMITS:
-                    raise StoreError(f"{uri}: searched {_MAX_COMMITS} commits of {ref} without reaching "
-                                     f"{moment.isoformat()}; use commit: or a stage")
+                    raise StoreError(
+                        f"{uri}: searched {_MAX_COMMITS} commits of {ref} without reaching "
+                        f"{moment.isoformat()}; use commit: or a stage"
+                    )
         except NotFound:
             raise self._missing(uri, repo, ref) from None
         raise NotFound(f"{uri}: {ref} has no commit at or before {moment.isoformat()}")
 
     def ref_exists(self, uri: Uri, repo: str, ref: str) -> bool:
+        """Return True if the given ref exists in the lakeFS repository."""
         try:
             self._commit_of(uri, repo, ref)
             return True
@@ -228,6 +245,7 @@ class LakefsStore(S3Store):
     # Pinning
 
     def pin(self, uri: Uri, cache: LocalCache) -> Uri:
+        """Pin a lakeFS branch, tag, or timestamp URI to its commit ID."""
         self._check_selector(uri)
         repo, ref = uri.authority, uri.segments[0]
         sel = uri.selector
@@ -283,6 +301,7 @@ class LakefsStore(S3Store):
                 return out
 
     def stat(self, uri: Uri, cache: LocalCache) -> Entry:
+        """Describe a repository, ref root, folder, or object in lakeFS."""
         if uri.authority and not uri.segments and not self.offline:
             self._branches(uri)
             return Entry(uri, "folder")
@@ -295,6 +314,7 @@ class LakefsStore(S3Store):
         return super().stat(plain, cache)
 
     def list(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+        """List branches of a repository or direct entries inside a lakeFS folder."""
         if uri.authority and not uri.segments:
             self._online(uri)
             return self._branches(uri)
@@ -314,8 +334,8 @@ class LakefsStore(S3Store):
             raise
 
     def fetch(self, uri: Uri, cache: LocalCache):
+        """Fetch a lakeFS file or folder into the cache, pinning ts selectors first."""
         return super().fetch(self._plain(uri, cache), cache)
-
 
     # Writes
 
@@ -323,8 +343,10 @@ class LakefsStore(S3Store):
         """The repository and branch a write goes to. A commit or a tag is refused."""
         self._online(uri)
         if uri.selector is not None:
-            raise UriError(f"{uri}: a lakeFS URI names its branch in the path, as repository/branch/path, "
-                           "so a write takes no ?at= (a scheme with pass_selector cannot write to lakeFS)")
+            raise UriError(
+                f"{uri}: a lakeFS URI names its branch in the path, as repository/branch/path, "
+                "so a write takes no ?at= (a scheme with pass_selector cannot write to lakeFS)"
+            )
         if not uri.authority or not uri.segments:
             raise UriError(f"{uri}: write {uri.scheme}://repository/branch/path")
         repo, ref = uri.authority, uri.segments[0]
@@ -341,28 +363,32 @@ class LakefsStore(S3Store):
         return repo, ref
 
     def put(self, uri: Uri, src: Path, cache: LocalCache) -> Entry:
+        """Upload a local file to a lakeFS branch."""
         self._branch_of(uri)
         if len(uri.segments) < 2:
             raise UriError(f"{uri}: name an object on the branch to write")
         return super().put(uri, src, cache)
 
     def delete(self, uri: Uri, cache: LocalCache) -> None:
+        """Delete an object from a lakeFS branch."""
         self._branch_of(uri)
         if len(uri.segments) < 2:
             raise UriError(f"{uri}: name an object on the branch to delete")
         super().delete(uri, cache)
 
-    def commit(self, uri: Uri, message: str, metadata: dict[str, str] | None = None,
-               allow_empty: bool = False) -> Uri:
+    def commit(self, uri: Uri, message: str, metadata: dict[str, str] | None = None, allow_empty: bool = False) -> Uri:
         """Commit the branch that uri is on, and return uri pinned to the new commit."""
         if not message:
             raise UriError(f"{uri}: a commit needs a message")
         repo, branch = self._branch_of(uri)
-        body = {"message": message, "metadata": _metadata(uri, metadata),
-                "allow_empty": allow_empty}
+        body = {"message": message, "metadata": _metadata(uri, metadata), "allow_empty": allow_empty}
         try:
-            made = self._api(uri, f"/repositories/{quote(repo, safe='')}/branches/{quote(branch, safe='')}/commits",
-                             method="POST", body=body)
+            made = self._api(
+                uri,
+                f"/repositories/{quote(repo, safe='')}/branches/{quote(branch, safe='')}/commits",
+                method="POST",
+                body=body,
+            )
         except StoreError as e:
             # lakeFS answers an empty commit with 400 and "commit: no changes".
             if "API error 400:" in str(e) and "no changes" in str(e).split("API error 400:", 1)[1].lower():
@@ -382,14 +408,24 @@ class LakefsStore(S3Store):
             raise UriError(f"{uri}: a branch needs a source: a branch, a tag or a commit")
         repo, name = uri.authority, uri.segments[0]
         try:
-            self._api(uri, f"/repositories/{quote(repo, safe='')}/branches", method="POST",
-                      body={"name": name, "source": source})
+            self._api(
+                uri,
+                f"/repositories/{quote(repo, safe='')}/branches",
+                method="POST",
+                body={"name": name, "source": source},
+            )
         except NotFound:
             raise self._missing(uri, repo, source) from None
         return uri
 
-    def merge(self, uri: Uri, source: str, message: str = "", metadata: dict[str, str] | None = None,
-              strategy: str | None = None) -> Uri:
+    def merge(
+        self,
+        uri: Uri,
+        source: str,
+        message: str = "",
+        metadata: dict[str, str] | None = None,
+        strategy: str | None = None,
+    ) -> Uri:
         """Merge source, a branch, a tag or a commit, into the branch that uri
         is on, and return uri pinned to the merge commit.
 
@@ -408,8 +444,7 @@ class LakefsStore(S3Store):
         body = {"message": message, "metadata": _metadata(uri, metadata)}
         if strategy:
             body["strategy"] = strategy
-        path = (f"/repositories/{quote(repo, safe='')}/refs/{quote(source, safe='')}"
-                f"/merge/{quote(branch, safe='')}")
+        path = f"/repositories/{quote(repo, safe='')}/refs/{quote(source, safe='')}/merge/{quote(branch, safe='')}"
         try:
             made = self._api(uri, path, method="POST", body=body)
         except NotFound:
@@ -417,8 +452,10 @@ class LakefsStore(S3Store):
         except StoreError as e:
             text = str(e)
             if "conflicts with what is there" in text:
-                raise StoreError(f"{uri}: {source} and {branch} both changed the same files; "
-                                 "pass a strategy, source-wins or dest-wins, to choose a side") from None
+                raise StoreError(
+                    f"{uri}: {source} and {branch} both changed the same files; "
+                    "pass a strategy, source-wins or dest-wins, to choose a side"
+                ) from None
             reply = text.split("API error 400:", 1)[1].lower() if "API error 400:" in text else ""
             if "no changes" in reply:
                 raise StoreError(f"{uri}: nothing to merge; {branch} already has everything in {source}") from None
@@ -440,6 +477,7 @@ MERGE_STRATEGIES = (None, "source-wins", "dest-wins")
 
 
 def _metadata(uri: Uri, metadata: dict[str, str] | None) -> dict[str, str]:
+    """Normalize commit or merge metadata to string pairs and reject empty keys."""
     out = {str(k): str(v) for k, v in (metadata or {}).items()}
     if "" in out:
         raise UriError(f"{uri}: a metadata key cannot be empty")
@@ -447,7 +485,10 @@ def _metadata(uri: Uri, metadata: dict[str, str] | None) -> dict[str, str]:
 
 
 class _Refuse(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that blocks all HTTP redirects so credentials never leak."""
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Return None so urllib raises redirects as HTTPError."""
         return None  # urllib then raises the redirect as an HTTPError
 
 

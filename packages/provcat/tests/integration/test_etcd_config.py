@@ -1,15 +1,16 @@
 import json
-import os
 
 import pytest
 
-from provcat import Catalog, ConfigError, EtcdConfig, NotFound, UriError, YamlConfig, open_config
+from provcat import Catalog, ConfigError, EtcdConfig, YamlConfig
 from provcat.cli import main
 
 
 def test_etcd_round_trip_and_same_resolution(etcd, tmp_path):
-    cfg = {"schemes": {"t": {"parts": ["a"], "target": "s3://b/{ref}/{a}", "ref": "main"}},
-           "stages": {"t://x": {"prod": "commit:c1"}}}
+    cfg = {
+        "schemes": {"t": {"parts": ["a"], "target": "s3://b/{ref}/{a}", "ref": "main"}},
+        "stages": {"t://x": {"prod": "commit:c1"}},
+    }
     src = EtcdConfig(etcd.url + "/provcat")
     src.save(cfg)
     assert set(etcd.kv) == {"/provcat/schemes", "/provcat/stages"}
@@ -71,20 +72,30 @@ def test_cli(tmp_path, capsys, etcd):
 
 
 TENANTS = {
-    "schemes": {"t": {"parts": ["org", "a"], "target": "file-{org}:///{a}", "tenant": "org",
-                      "match": {"org": "[a-z0-9]+"}}},
+    "schemes": {
+        "t": {"parts": ["org", "a"], "target": "file-{org}:///{a}", "tenant": "org", "match": {"org": "[a-z0-9]+"}}
+    },
     "admin": {"stores": {"all": {"driver": "file"}}},
-    "tenants": {"acme": {"stores": {"file-acme": {"driver": "file"}}, "cache": {"root": "/c/acme"}},
-                "globex": {"stores": {"file-globex": {"driver": "file"}}}},
+    "tenants": {
+        "acme": {"stores": {"file-acme": {"driver": "file"}}, "cache": {"root": "/c/acme"}},
+        "globex": {"stores": {"file-globex": {"driver": "file"}}},
+    },
 }
 
 
 def test_each_tenant_has_its_own_keys(etcd):
     src = EtcdConfig(etcd.url + "/p")
     src.save(TENANTS)
-    assert set(etcd.kv) == {"/p/schemes", "/p/admin/stores", "/p/tenants",
-                            "/p/tenants/acme/name", "/p/tenants/acme/stores", "/p/tenants/acme/cache",
-                            "/p/tenants/globex/name", "/p/tenants/globex/stores"}
+    assert set(etcd.kv) == {
+        "/p/schemes",
+        "/p/admin/stores",
+        "/p/tenants",
+        "/p/tenants/acme/name",
+        "/p/tenants/acme/stores",
+        "/p/tenants/acme/cache",
+        "/p/tenants/globex/name",
+        "/p/tenants/globex/stores",
+    }
     assert json.loads(etcd.kv["/p/tenants"]) == ["acme", "globex"]
     assert src.raw() == TENANTS
     assert set(src.load()["stores"]) == {"all", "file-acme", "file-globex"}
@@ -132,10 +143,16 @@ def test_save_refuses_what_load_would_refuse(etcd):
 
 
 def test_entries_round_trip_through_etcd(etcd, tmp_path):
-    cfg = {"schemes": {"t": {"parts": ["org", "a"], "rest": "p", "target": "s3://b/{a}/{p}", "tenant": "org"}},
-           "entries": {"t://acme/shared": {"target": "s3://shared/{path}"}},
-           "tenants": {"acme": {"stores": {"s3-acme": {"driver": "s3"}},
-                                "entries": {"t://acme/mine": {"target": "s3-acme://acme-mine/{path}"}}}}}
+    cfg = {
+        "schemes": {"t": {"parts": ["org", "a"], "rest": "p", "target": "s3://b/{a}/{p}", "tenant": "org"}},
+        "entries": {"t://acme/shared": {"target": "s3://shared/{path}"}},
+        "tenants": {
+            "acme": {
+                "stores": {"s3-acme": {"driver": "s3"}},
+                "entries": {"t://acme/mine": {"target": "s3-acme://acme-mine/{path}"}},
+            }
+        },
+    }
     src = EtcdConfig(etcd.url + "/p")
     src.save(cfg)
     assert {"/p/entries", "/p/tenants/acme/entries"} <= set(etcd.kv)

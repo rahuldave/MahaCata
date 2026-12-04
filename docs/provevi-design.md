@@ -40,8 +40,8 @@ A sketch, in the style of provcat's stores:
 
 ```python
 class EvidenceStore(ABC):
-    def open_run(self, run: RunRecord) -> Sink: ...                     # the sink provrun's recorder writes to
-    def put_payload(self, data: bytes) -> str: ...                        # returns the SHA-256
+    def open_run(self, run: RunRecord) -> Sink: ...  # the sink provrun's recorder writes to
+    def put_payload(self, data: bytes) -> str: ...  # returns the SHA-256
     def get_payload(self, digest: str) -> bytes: ...
     def add_spans(self, spans: Iterable[ReadableSpan | OtlpSpan]) -> None: ...
     def seal(self, run_id: str, manifest: dict) -> None: ...

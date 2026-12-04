@@ -282,14 +282,16 @@ This program matches three URLs against a policy with two destinations:
 ```python
 from provevi import TelemetryPolicy, otlp_traces_target
 
-policy = TelemetryPolicy.from_dict({
-    "version": 1,
-    "destinations": {
-        "collector": {"kind": "otlp", "receives": "usage", "endpoint": "https://otel.example.com/v1/traces"},
-        "tracking": {"kind": "mlflow", "receives": "bodies", "endpoint": "postgresql://db.example.com/mlflow"},
-    },
-    "hosts": ["otel.example.com", "db.example.com"],
-})
+policy = TelemetryPolicy.from_dict(
+    {
+        "version": 1,
+        "destinations": {
+            "collector": {"kind": "otlp", "receives": "usage", "endpoint": "https://otel.example.com/v1/traces"},
+            "tracking": {"kind": "mlflow", "receives": "bodies", "endpoint": "postgresql://db.example.com/mlflow"},
+        },
+        "hosts": ["otel.example.com", "db.example.com"],
+    }
+)
 protocol, url = otlp_traces_target({"OTEL_EXPORTER_OTLP_ENDPOINT": "https://OTEL.example.com:443/"})
 print(protocol, url, "->", policy.match_destination("otlp", url).name)
 print(policy.match_destination("mlflow", "postgresql+psycopg://u:pw@db.example.com:5432/mlflow").name)

@@ -1,4 +1,5 @@
 """The bundle of a run, written and committed through provcat."""
+
 import asyncio
 from types import SimpleNamespace
 
@@ -12,13 +13,21 @@ from provrun.evidence import EvidenceError
 from provrun.runner import run_agent
 from provrun.spec import AgentSpec, InputSpec
 
-RUN_SCHEME = {"run": {"parts": ["org", "domain", "env"], "rest": "path",
-                      "target": "s3://runs/{ref}/{org}/{domain}/{env}/{path}", "ref": "main"}}
+RUN_SCHEME = {
+    "run": {
+        "parts": ["org", "domain", "env"],
+        "rest": "path",
+        "target": "s3://runs/{ref}/{org}/{domain}/{env}/{path}",
+        "ref": "main",
+    }
+}
 
 
 async def answer(**kw):
-    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="42"), finish_reason="stop")],
-                           usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1))
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="42"), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+    )
 
 
 @pytest.fixture
@@ -33,10 +42,22 @@ def aws(monkeypatch):
 
 
 def go(catalog, runs, docs, **kw):
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p",
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
-    return asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="benefits",
-                                 env="dev", actor="t", backend=LiteLLMBackend(answer), **kw))
+    agent = AgentSpec(
+        name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")]
+    )
+    return asyncio.run(
+        run_agent(
+            agent,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="benefits",
+            env="dev",
+            actor="t",
+            backend=LiteLLMBackend(answer),
+            **kw,
+        )
+    )
 
 
 def test_the_bundle_is_committed_and_reads_back_at_its_commit(aws, tmp_path, runs, docs):
@@ -107,7 +128,17 @@ def test_an_input_in_a_bucket_without_versioning_fails_the_run(aws, tmp_path, ru
     aws.put_object(Bucket="plain", Key="report.txt", Body=b"42")
     catalog = Catalog({}, cache_root=tmp_path / "cache")
     agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec("s3://plain/report.txt")])
-    out = asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="benefits",
-                                env="dev", actor="t", backend=LiteLLMBackend(answer)))
+    out = asyncio.run(
+        run_agent(
+            agent,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="benefits",
+            env="dev",
+            actor="t",
+            backend=LiteLLMBackend(answer),
+        )
+    )
     assert out.status == "failed"
     assert "version" in str(out.error).lower()

@@ -1,10 +1,11 @@
-"""Specs: what an agent is, and what one run of it gets.
+"""Specs describing what an agent is and what one run of it gets.
 
-``AgentSpec`` is portable data: it says what the agent is, and nothing about
+``AgentSpec`` is portable data. It says what the agent is, and nothing about
 where it runs, so the same spec can go to an in-process backend now and to
-Docker or Foundry later. ``RunSpec`` is what a stager makes for one run: the
-staged inputs, where the agent sees them, and where it writes.
+Docker or Foundry later. ``RunSpec`` is what a stager makes for one run,
+holding the staged inputs, where the agent sees them, and where it writes.
 """
+
 from __future__ import annotations
 
 import re
@@ -29,16 +30,16 @@ _SECRET_SETTING = re.compile(r"key|secret|auth|header|password|credential|extra_
 
 @dataclass
 class InputSpec:
-    """One input of an agent: a catalog URI, staged for the agent under /input."""
+    """One input of an agent, a catalog URI staged for the agent under /input."""
 
     uri: str  # The catalog URI of the input
     name: str | None = None  # The name under /input; defaults to the last part of the URI
-    mode: str = "mounted_snapshot"  # The access mode the run asks the broker for; run_agent refuses pinned_read with RunSettingError, before the run folder is made
+    mode: str = "mounted_snapshot"  # Access mode for the broker; run_agent refuses pinned_read with RunSettingError
 
 
 @dataclass
 class AgentSpec:
-    """What an agent is: its backend, model, prompt, inputs and tools.
+    """What an agent is, including its backend, model, prompt, inputs and tools.
 
     It says nothing of where the agent runs. A setting whose name can carry a
     credential, such as api_key, raises ValueError."""
@@ -57,8 +58,10 @@ class AgentSpec:
     def __post_init__(self):
         refused = sorted(k for k in self.settings if _SECRET_SETTING.search(k))
         if refused:
-            raise ValueError(f"agent spec: settings {refused} can carry a credential, and the spec goes into "
-                             "the evidence; set the key in the environment of the provider instead")
+            raise ValueError(
+                f"agent spec: settings {refused} can carry a credential, and the spec goes into "
+                "the evidence; set the key in the environment of the provider instead"
+            )
 
     @classmethod
     def from_dict(
@@ -107,6 +110,7 @@ def check_uri(text, what: str) -> None:
 
 
 def _input(i) -> InputSpec:
+    """Validate and convert a raw YAML input entry into an InputSpec."""
     if isinstance(i, dict):
         for k, v in i.items():
             if not isinstance(v, str) and not (k == "name" and v is None):
@@ -149,6 +153,7 @@ class RunSpec:
 
 
 def _read_run_file(path: Path) -> tuple[dict, AgentSpec, Any, str | None]:
+    """Read and validate the top-level sections of a YAML run file."""
     path = Path(path)
     try:
         doc = load_yaml(path.read_text()) or {}
@@ -190,7 +195,7 @@ def load_run_file(path: Path) -> tuple[dict, AgentSpec]:
 
 @dataclass(frozen=True)
 class RunSettings:
-    """The run section of a run file: who runs, where, and what else the stub broker allows."""
+    """The run section of a run file, holding who runs, where, and what else the stub broker allows."""
 
     org: str  # The org, one part of the run URI
     domain: str  # The domain, one part of the run URI
@@ -232,13 +237,12 @@ class RunSettings:
                 check_store_uri(d["store"])
         except (RunSettingError, ProveviError, TypeError, ValueError) as e:
             raise RunFileError(f"{where}: {e}") from e
-        return cls(d["org"], d["domain"], d["env"], d["actor"], tuple(allow), d.get("bundle_scheme"),
-                   d.get("store"))
+        return cls(d["org"], d["domain"], d["env"], d["actor"], tuple(allow), d.get("bundle_scheme"), d.get("store"))
 
 
 @dataclass(frozen=True)
 class RunFile:
-    """A checked run file: its run settings and its agent spec."""
+    """A checked run file with its run settings and its agent spec."""
 
     settings: RunSettings  # The run section
     agent: AgentSpec  # The agent section

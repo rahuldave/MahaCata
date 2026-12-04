@@ -11,6 +11,7 @@ A URI has the form ``scheme://authority/seg/seg?at=kind:value``.
   dropped, so ``s3://b/dir/`` is ``s3://b/dir``.
 - The only query parameter is ``at``, the selector. A fragment is refused.
 """
+
 from __future__ import annotations
 
 import re
@@ -39,6 +40,7 @@ class Selector:
 
 
 def parse_selector(text: str) -> Selector:
+    """Parse a kind:value selector string into a Selector."""
     kind, sep, value = text.partition(":")
     if not sep or not _KIND.fullmatch(kind) or not value:
         raise UriError(f"selector must look like kind:value, got {text!r}")
@@ -87,6 +89,7 @@ class Uri:
 
 
 def _check_segment(seg: str) -> str:
+    """Validate that a URI path segment is safe and return it unchanged."""
     if seg in ("", ".", "..") or "/" in seg or "\\" in seg or "\0" in seg:
         raise UriError(f"bad path segment {seg!r}")
     return seg

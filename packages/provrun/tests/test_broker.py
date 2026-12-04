@@ -1,4 +1,5 @@
 """The stub broker: allow list, org, environment and mode."""
+
 import pytest
 
 from provrun.access import AccessDenied, StubBroker
@@ -9,8 +10,16 @@ from provrun.resolve import ProvcatResolver
 
 def ctx(tmp_path, catalog, env="dev", allow=()):
     broker = StubBroker(list(allow), physical_schemes=catalog.stores.keys())
-    return RunContext.open(org="acme", domain="benefits", env=env, actor="tester", broker=broker,
-                           resolver=ProvcatResolver(catalog), catalog=catalog, runs_root=tmp_path / "runs")
+    return RunContext.open(
+        org="acme",
+        domain="benefits",
+        env=env,
+        actor="tester",
+        broker=broker,
+        resolver=ProvcatResolver(catalog),
+        catalog=catalog,
+        runs_root=tmp_path / "runs",
+    )
 
 
 def test_grant_writes_request_and_grant(tmp_path, catalog, docs):
@@ -79,8 +88,9 @@ def test_a_configured_store_is_physical(tmp_path):
     # is granted in dev, and is not checked as scheme://org/domain/env/...
     from provcat import Catalog
 
-    catalog = Catalog({"stores": {"local-s3": {"driver": "s3", "endpoint_url": "http://localhost:1"}}},
-                      cache_root=tmp_path / "cache")
+    catalog = Catalog(
+        {"stores": {"local-s3": {"driver": "s3", "endpoint_url": "http://localhost:1"}}}, cache_root=tmp_path / "cache"
+    )
     uri = "local-s3://data/main/acme/demo/dev/report.txt?at=version:v1"
     dev = ctx(tmp_path / "dev", catalog, allow=[uri])
     g = dev.broker.decide(dev, uri, "mounted_snapshot", "")

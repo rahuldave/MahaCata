@@ -1,6 +1,6 @@
 """Tools that an agent can call, by name.
 
-A tool is a function in the PydanticAI form: an async function whose first
+A tool is a function in the PydanticAI form, an async function whose first
 argument is ``RunContext[RunDeps]``. Each tool has an execution mode. Only
 ``in_process`` runs now; ``client_round_trip`` is for Foundry function tools,
 which provrun runs when Foundry asks, and ``remote_mcp`` is for tools that run
@@ -14,6 +14,7 @@ The registry finds tools in two places:
 The PydanticAI backend records every tool through its evidence capability, so each
 call writes ``tool_called``.
 """
+
 from __future__ import annotations
 
 import importlib.util
@@ -35,7 +36,7 @@ TOOL_MODES = ("in_process", "client_round_trip", "remote_mcp")
 
 @dataclass
 class RunDeps:
-    """What a tool gets through ``ctx.deps``: the sandbox and the run."""
+    """What a tool gets through ``ctx.deps``, holding the sandbox and the run."""
 
     sandbox: Sandbox  # The agent's filesystem sandbox, over /input, /output and /scratch
     run: ProvrunContext  # The provrun run context; a tool writes evidence through run.recorder

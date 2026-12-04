@@ -1,5 +1,6 @@
 """Run a run file from Python, as provr run does, and print the answer.
-    ask.py RUN_FILE"""
+ask.py RUN_FILE"""
+
 import sys
 
 from provcat import Catalog

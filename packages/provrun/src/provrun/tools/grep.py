@@ -1,4 +1,5 @@
 """grep_file: search one file in the sandbox with ripgrep."""
+
 from __future__ import annotations
 
 import asyncio
@@ -39,8 +40,7 @@ async def grep_file(
     if not regex:
         cmd.append("--fixed-strings")
     cmd += ["--", pattern, str(resolved)]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
-                                                stderr=asyncio.subprocess.PIPE)
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), 10)
     except TimeoutError:

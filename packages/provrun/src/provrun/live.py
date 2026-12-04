@@ -2,10 +2,12 @@
 
 For example, a FastAPI app that sends it to a browser does this:
 
-    live = start_run(RunFile.load("run.yaml"), catalog=Catalog.open())
-    async for item in live.follow():
-        ...                       # send each item on
-    outcome = await live.result()
+```python
+live = start_run(RunFile.load("run.yaml"), catalog=Catalog.open())
+async for item in live.follow():
+    ...  # send each item on
+outcome = await live.result()
+```
 
 The feed gives numbered items, in the order the run made them:
 
@@ -31,13 +33,17 @@ payload from the run's evidence as it hands the item to a viewer, so a large
 payload is not held in memory. The feed keeps every other item, with the
 pieces of each streamed reply, as long as the program runs.
 
-A viewer that falls behind by more than ``QUEUE`` items is dropped: it gets
-each item it was given, then ``{"type": "dropped"}``, and the run never waits
-for it. It can come back with ``follow(after=n)``, n the last item it got. A viewer that stops following only stops: the run goes on, and its
-evidence is sealed as always. ``follow(after=n)`` starts after item n, so a
-viewer that comes back gets what it missed. The evidence is the lasting
-record; the feed lives only as long as the program.
+A viewer that falls behind by more than `QUEUE` items is dropped. It gets
+each item it was given, then a dropped marker (`type` set to `dropped`), and
+the run never waits for it. It can come back with `follow(after=n)`, where n is
+the last item it got.
+
+A viewer that stops following only stops. The run goes on, and its evidence
+is sealed as always. `follow(after=n)` starts after item n, so a viewer
+that comes back gets what it missed. The evidence is the lasting record, and
+the feed lives only as long as the program.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -63,7 +69,7 @@ class LiveFeed(Sink):
     def __init__(
         self,
         loop: asyncio.AbstractEventLoop,  # The event loop that the viewers follow on
-        level: str | None = None,  # The level shown, one of provevi's LEVELS; the run sets it from its policy as it starts
+        level: str | None = None,  # Level shown, one of provevi LEVELS; the run sets it from its policy at start
     ):
         if level is not None and level not in LEVELS:
             raise ValueError(f"level must be one of {LEVELS} or None, not {level!r}")
@@ -91,6 +97,7 @@ class LiveFeed(Sink):
             pass
 
     def _event(self, line: str) -> None:
+        """Parse one evidence JSON line and queue any live items allowed by level."""
         event = EvidenceEvent.from_line(line)
         self.run_id = self.run_id or event.run_id
         if event.type in ("run_completed", "run_failed"):
@@ -127,12 +134,14 @@ class LiveFeed(Sink):
         self._send(item)
 
     def _send(self, item: dict) -> None:
+        """Schedule _push on the feed event loop without raising if the loop is closed."""
         try:
             self.loop.call_soon_threadsafe(self._push, item)
         except Exception:  # such as a closed event loop; the run goes on
             pass
 
     def _push(self, item: dict) -> None:
+        """Number item, store it, and broadcast it to all active viewer queues."""
         if self.ended:
             return
         item = {"n": len(self.items) + 1, **item}
@@ -150,7 +159,7 @@ class LiveFeed(Sink):
     async def follow(
         self,
         after: int = 0,  # The number of the last item the viewer has; 0 starts at the first
-    ) -> AsyncIterator[dict]:  # Each item after it, up to the done item, or a dropped item for a viewer that fell behind
+    ) -> AsyncIterator[dict]:  # Each item after after, up to done, or dropped if the viewer fell behind
         """The items after number after, as they come, up to the last."""
         if not isinstance(after, int) or after < 0:
             raise ValueError(f"after must be a number of an item, 0 or more; got {after!r}")
@@ -183,7 +192,6 @@ class LiveFeed(Sink):
             if queue in self._viewers:
                 self._viewers.remove(queue)
 
-
     async def _full(self, item: dict) -> dict:
         """The item as a viewer gets it: at bodies, with its payload, or with
         the text of its reply, read from the run's evidence off the loop."""
@@ -196,6 +204,7 @@ _PAYLOAD, _ANSWER = "_payload", "_answer"  # the payload names that _full reads
 
 
 def _read(item: dict, record: _Payloads) -> dict:
+    """Replace internal payload and answer markers on item with loaded content."""
     out = {k: v for k, v in item.items() if k not in (_PAYLOAD, _ANSWER)}
     if _PAYLOAD in item:
         out["payload"] = payload_of(record, item[_PAYLOAD])
@@ -205,6 +214,7 @@ def _read(item: dict, record: _Payloads) -> dict:
 
 
 def _status(ending: EvidenceEvent) -> str:
+    """Derive completed, cancelled, or failed status from a run ending event."""
     # As provevi's replay reads the end of a run: a run that provrun cancelled
     # ends with run_failed, whose error is CancelledError.
     if ending.type == "run_completed":
@@ -221,6 +231,7 @@ class _Payloads:
         self.writer = writer
 
     def payload_bytes(self, name: str) -> bytes | None:
+        """Read raw payload bytes by name from the active evidence writer, or return None."""
         try:
             return self.writer.get_payload(name)
         except Exception:  # no writer yet, or a store that cannot read back
@@ -274,6 +285,7 @@ def start_run(
     task = loop.create_task(run_file(rf, feed=feed, **kw))
 
     def ended(t: asyncio.Task) -> None:
+        """Emit the final done item when the run task completes, fails, or cancels."""
         # The evidence's end decides the status, as it does for replay, so a
         # run cancelled while it was sealed shows as it was sealed.
         if t.cancelled():
@@ -286,4 +298,3 @@ def start_run(
 
     task.add_done_callback(ended)
     return LiveRun(task, feed)
-

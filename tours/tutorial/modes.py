@@ -1,5 +1,6 @@
 """Print the permissions of each path, as ls -l shows them, and the path.
-    modes.py PATH..."""
+modes.py PATH..."""
+
 import os
 import stat
 import sys

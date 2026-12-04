@@ -1,37 +1,81 @@
 """What a viewer of a run's live feed sees, and the feed of a finished run."""
+
 import json
 import sqlite3
 from pathlib import Path
 
 import pytest
 
-from provevi import EvidenceEvent, FileStore, ProveviError, SqliteStore, TelemetryPolicy, replay, sha256_bytes, \
-    shown_at
+from provevi import EvidenceEvent, FileStore, ProveviError, SqliteStore, TelemetryPolicy, replay, sha256_bytes, shown_at
 
 RUN = "run-20261103T000000Z-00000001"
 DOC = "data://acme/demo/dev/reports/report.txt"
 BUNDLE = "run://acme/demo/dev/" + RUN
 LITELLM = {"request": [{"role": "user", "content": "the prompt"}], "response": "Revenue was 42 million."}
-PYDANTIC = {"request": [], "response": [{"kind": "response", "parts": [
-    {"part_kind": "thinking", "content": "the hidden reasoning"},
-    {"part_kind": "text", "content": "Revenue was "}, {"part_kind": "tool-call", "tool_name": "read"},
-    {"part_kind": "text", "content": "42 million."}]}]}
+PYDANTIC = {
+    "request": [],
+    "response": [
+        {
+            "kind": "response",
+            "parts": [
+                {"part_kind": "thinking", "content": "the hidden reasoning"},
+                {"part_kind": "text", "content": "Revenue was "},
+                {"part_kind": "tool-call", "tool_name": "read"},
+                {"part_kind": "text", "content": "42 million."},
+            ],
+        }
+    ],
+}
 
 
 def events_of(answer=LITELLM, ending="run_completed"):
     """A run as provrun writes it: (type, component, refs, data, payload)."""
     return [
-        ("run_created", "RunContext", ["run://acme/demo/dev/" + RUN],
-         {"org": "acme", "agent": "q", "spec": {"model": "openai/gpt-4o-mini", "prompt": "the secret prompt"}}, None),
-        ("input_staged", "Stager", [DOC], {"name": "report.txt", "sha256": "ab" * 32, "agent_path": "/input/report.txt"},
-         None),
-        ("model_called", "Backend", [], {"model": "openrouter/meta-llama/llama-3-70b", "input_tokens": 10,
-                                         "output_tokens": 20, "first_token_ms": 312, "finish_reason": "stop",
-                                         "streamed": True, "settings": {"temperature": 0}},
-         json.dumps(answer).encode()),
-        ("span_recorded", "telemetry", [], {"name": "agent run", "library": "pydantic-ai", "attributes": {
-            "gen_ai.request.model": "gpt-4o", "gen_ai.usage.input_tokens": 7, "gen_ai.prompt": "the secret prompt",
-            "server.address": "tmp/a/b"}}, None),
+        (
+            "run_created",
+            "RunContext",
+            ["run://acme/demo/dev/" + RUN],
+            {"org": "acme", "agent": "q", "spec": {"model": "openai/gpt-4o-mini", "prompt": "the secret prompt"}},
+            None,
+        ),
+        (
+            "input_staged",
+            "Stager",
+            [DOC],
+            {"name": "report.txt", "sha256": "ab" * 32, "agent_path": "/input/report.txt"},
+            None,
+        ),
+        (
+            "model_called",
+            "Backend",
+            [],
+            {
+                "model": "openrouter/meta-llama/llama-3-70b",
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "first_token_ms": 312,
+                "finish_reason": "stop",
+                "streamed": True,
+                "settings": {"temperature": 0},
+            },
+            json.dumps(answer).encode(),
+        ),
+        (
+            "span_recorded",
+            "telemetry",
+            [],
+            {
+                "name": "agent run",
+                "library": "pydantic-ai",
+                "attributes": {
+                    "gen_ai.request.model": "gpt-4o",
+                    "gen_ai.usage.input_tokens": 7,
+                    "gen_ai.prompt": "the secret prompt",
+                    "server.address": "tmp/a/b",
+                },
+            },
+            None,
+        ),
         ("run_failed" if ending == "run_failed" else ending, "RunContext", [], {"error": "a long free text"}, None),
     ]
 
@@ -44,14 +88,33 @@ def write_run(store, root: Path, events=None, *, seal=True):
     events = events_of() if events is None else events
     for seq, (t, component, refs, data, payload) in enumerate(events):
         ref = writer.put_payload(payload) if payload is not None else None
-        line = EvidenceEvent(RUN, seq, f"2026-11-03T00:00:{seq:02}.000000Z", t, component, "you@example.com",
-                             tuple(refs), data, ref, "observed", prev).line()
+        line = EvidenceEvent(
+            RUN,
+            seq,
+            f"2026-11-03T00:00:{seq:02}.000000Z",
+            t,
+            component,
+            "you@example.com",
+            tuple(refs),
+            data,
+            ref,
+            "observed",
+            prev,
+        ).line()
         writer.append(line)
         prev = sha256_bytes(line.encode())
     writer.close()
     if seal:
-        writer.seal({"run_id": RUN, "events": len(events), "last": prev, "payloads": writer.payload_names(),
-                     "complete": True, "problems": []})
+        writer.seal(
+            {
+                "run_id": RUN,
+                "events": len(events),
+                "last": prev,
+                "payloads": writer.payload_names(),
+                "complete": True,
+                "problems": [],
+            }
+        )
     (folder / "bundle.json").write_text(json.dumps({"uri": BUNDLE, "pinned": None, "note": ""}))
     writer.record_bundle(BUNDLE, None)
     return folder
@@ -73,10 +136,12 @@ def test_at_names_an_event_shows_its_names_and_no_number_body_or_ref(store):
     assert created["event"] == "run_created" and created["data"] == {"org": "acme", "agent": "q"}
     assert created["actor"] == "you@example.com" and "refs" not in created and "payload" not in created
     assert staged["data"] == {"sha256": "ab" * 32}
-    assert model["data"] == {"model": "openrouter/meta-llama/llama-3-70b", "finish_reason": "stop",
-                             "streamed": True}
-    assert span["data"] == {"name": "agent run", "library": "pydantic-ai",
-                            "attributes": {"gen_ai.request.model": "gpt-4o"}}
+    assert model["data"] == {"model": "openrouter/meta-llama/llama-3-70b", "finish_reason": "stop", "streamed": True}
+    assert span["data"] == {
+        "name": "agent run",
+        "library": "pydantic-ai",
+        "attributes": {"gen_ai.request.model": "gpt-4o"},
+    }
     assert end["data"] == {}
 
 
@@ -168,15 +233,27 @@ def test_a_run_file_can_lower_the_live_level_but_not_raise_it():
         policy.narrow({"destinations": {"browser": {"receives": "bodies"}}})
 
 
-@pytest.mark.parametrize("doc, problem", [
-    ({"destinations": {"b": {"kind": "live", "receives": "names", "endpoint": "https://h.example"}}},
-     "no endpoint"),
-    ({"destinations": {"a": {"kind": "live", "receives": "names"}, "b": {"kind": "live", "receives": "usage"}}},
-     "both live viewers"),
-    ({"destinations": {"b": {"kind": "live", "receives": "names"}},
-      "libraries": {"pydantic-ai": {"versions": ">=1", "telemetry": ["b"]}}}, "a live viewer"),
-    ({"destinations": {"b": {"kind": "live"}}}, "receives None"),
-])
+@pytest.mark.parametrize(
+    "doc, problem",
+    [
+        (
+            {"destinations": {"b": {"kind": "live", "receives": "names", "endpoint": "https://h.example"}}},
+            "no endpoint",
+        ),
+        (
+            {"destinations": {"a": {"kind": "live", "receives": "names"}, "b": {"kind": "live", "receives": "usage"}}},
+            "both live viewers",
+        ),
+        (
+            {
+                "destinations": {"b": {"kind": "live", "receives": "names"}},
+                "libraries": {"pydantic-ai": {"versions": ">=1", "telemetry": ["b"]}},
+            },
+            "a live viewer",
+        ),
+        ({"destinations": {"b": {"kind": "live"}}}, "receives None"),
+    ],
+)
 def test_a_live_viewer_that_is_not_one_is_refused(doc, problem):
     with pytest.raises(ProveviError, match=problem):
         TelemetryPolicy.from_dict({"version": 1, **doc})
@@ -193,16 +270,19 @@ def event(type_, data, component="RunContext"):
     return EvidenceEvent(RUN, 0, "2026-11-03T00:00:00.000000Z", type_, component, "you@example.com", (), data)
 
 
-@pytest.mark.parametrize("type_, data", [
-    ("note_added", {"text": "Patient-JaneDoe-HIV-positive"}),
-    ("access_requested", {"purpose": "JaneDoe-review"}),
-    ("access_granted", {"reason": "approved-by-JaneDoe"}),
-    ("input_staged", {"name": "JaneDoe_medical_record.pdf"}),
-    ("context_resolved", {"physical": "bucket/key"}),
-    ("telemetry_blocked", {"detail": "api.secret-host.internal:443"}),
-    ("run_created", {"Jane Doe salary is 300k": True, "JaneDoe": True}),
-    ("run_created", {"token": "hunter2"}),
-])
+@pytest.mark.parametrize(
+    "type_, data",
+    [
+        ("note_added", {"text": "Patient-JaneDoe-HIV-positive"}),
+        ("access_requested", {"purpose": "JaneDoe-review"}),
+        ("access_granted", {"reason": "approved-by-JaneDoe"}),
+        ("input_staged", {"name": "JaneDoe_medical_record.pdf"}),
+        ("context_resolved", {"physical": "bucket/key"}),
+        ("telemetry_blocked", {"detail": "api.secret-host.internal:443"}),
+        ("run_created", {"Jane Doe salary is 300k": True, "JaneDoe": True}),
+        ("run_created", {"token": "hunter2"}),
+    ],
+)
 def test_below_bodies_only_listed_keys_show(type_, data):
     for level in ("names", "usage"):
         assert shown_at(event(type_, data), level)["data"] == {}
@@ -216,8 +296,13 @@ def test_below_bodies_a_component_that_is_not_a_name_stays_out():
 
 
 def test_below_bodies_a_span_keeps_no_secret_in_a_mapping_or_its_name():
-    span = event("span_recorded", {"name": "chat /tmp/x?token=1", "attributes": {
-        "mlflow.chat.tokenUsage": {"sk-abcdefghijklmnopqrstuv": 1}, "gen_ai.usage.input_tokens": 3}})
+    span = event(
+        "span_recorded",
+        {
+            "name": "chat /tmp/x?token=1",
+            "attributes": {"mlflow.chat.tokenUsage": {"sk-abcdefghijklmnopqrstuv": 1}, "gen_ai.usage.input_tokens": 3},
+        },
+    )
     shown = shown_at(span, "usage")["data"]
     assert "name" not in shown and shown["attributes"] == {"gen_ai.usage.input_tokens": 3}
 
@@ -244,8 +329,16 @@ def test_a_cancelled_run_ends_cancelled(tmp_path):
 def test_a_stream_that_failed_part_way_replays_its_text_so_far(tmp_path):
     s = SqliteStore(tmp_path / "e.db")
     events = events_of(ending="run_failed")
-    events.insert(-1, ("step_failed", "Backend", [], {"error": "the stream broke", "pieces": 3},
-                       json.dumps({"partial_response": "Revenue was 4"}).encode()))
+    events.insert(
+        -1,
+        (
+            "step_failed",
+            "Backend",
+            [],
+            {"error": "the stream broke", "pieces": 3},
+            json.dumps({"partial_response": "Revenue was 4"}).encode(),
+        ),
+    )
     write_run(s, tmp_path / "runs", events)
     got = items(s, "bodies")
     i = [n for n, x in enumerate(got) if x.get("event") == "step_failed"][0]
@@ -257,20 +350,33 @@ def test_a_stream_that_failed_part_way_replays_its_text_so_far(tmp_path):
 
 def test_below_bodies_a_run_shows_its_parent_and_its_experiment():
     pin = "experiment://acme/risk/dev/credit/q?at=commit:7311e8221f7268c01fb243ef177028736e0595bf"
-    data = {"experiment": "experiment://acme/risk/dev/credit/q", "experiment_pin": pin,
-            "experiment_sha256": "ab" * 32, "parent_run": "run-20261109T221005Z-0a1b2c3d", "agent": "q"}
+    data = {
+        "experiment": "experiment://acme/risk/dev/credit/q",
+        "experiment_pin": pin,
+        "experiment_sha256": "ab" * 32,
+        "parent_run": "run-20261109T221005Z-0a1b2c3d",
+        "agent": "q",
+    }
     shown = shown_at(event("run_created", data), "names")["data"]
-    assert shown == {"experiment": data["experiment"], "experiment_pin": pin, "parent_run": "run-20261109T221005Z-0a1b2c3d",
-                     "agent": "q"}
+    assert shown == {
+        "experiment": data["experiment"],
+        "experiment_pin": pin,
+        "parent_run": "run-20261109T221005Z-0a1b2c3d",
+        "agent": "q",
+    }
 
 
-@pytest.mark.parametrize("data", [
-    {"experiment": "experiment://acme/q?at=branch:JaneDoe-review"},
-    {"experiment_pin": "experiment://acme.example/q?at=commit:7311e8221f"},
-    {"experiment": "experiment://home/alice/.ssh/id_rsa"},
-    {"parent_run": "run/home/alice/x"}, {"parent_run": "token=abc"},
-    {"experiment": {"uri": "experiment://acme/q"}},
-])
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"experiment": "experiment://acme/q?at=branch:JaneDoe-review"},
+        {"experiment_pin": "experiment://acme.example/q?at=commit:7311e8221f"},
+        {"experiment": "experiment://home/alice/.ssh/id_rsa"},
+        {"parent_run": "run/home/alice/x"},
+        {"parent_run": "token=abc"},
+        {"experiment": {"uri": "experiment://acme/q"}},
+    ],
+)
 def test_below_bodies_a_parent_or_experiment_that_is_not_plain_stays_out(data):
     assert shown_at(event("run_created", data), "names")["data"] == {}
     assert shown_at(event("run_created", data), "bodies")["data"] == data

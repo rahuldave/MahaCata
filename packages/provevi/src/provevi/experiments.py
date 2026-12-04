@@ -17,6 +17,7 @@ can try many agents. ``write_experiment`` writes and commits the file, and
 ``read_experiment`` reads it at a pin. A run names its experiment beside its
 agent, and records the pin and the file's hash in ``run_created``.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ class Experiment:
 
     Raises ProveviError for a kind, a description, inputs or metrics that are not valid, and TypeError for inputs
     or metrics that are not a list or a tuple of texts and cannot be looped over."""
+
     kind: str  # One of `KINDS`: `agent-eval` or `ml`
     description: str  # The question the experiment asks; not empty
     inputs: tuple[str, ...] = field(default=())  # The logical URIs that each run reads, such as an eval set
@@ -65,8 +67,12 @@ class Experiment:
 
     def to_dict(self) -> dict[str, Any]:  # `kind`, `description`, `inputs` and `metrics`, with lists for the tuples
         """The experiment as the mapping its file holds."""
-        return {"kind": self.kind, "description": self.description, "inputs": list(self.inputs),
-                "metrics": list(self.metrics)}
+        return {
+            "kind": self.kind,
+            "description": self.description,
+            "inputs": list(self.inputs),
+            "metrics": list(self.metrics),
+        }
 
     def to_bytes(self) -> bytes:  # The YAML, in UTF-8
         """The file, as YAML with its keys in a fixed order."""
@@ -94,8 +100,12 @@ class Experiment:
             if data.get(name) is not None and not isinstance(data[name], list):
                 raise ProveviError(f"{where}: an experiment's {name} must be a list of texts")
         try:
-            return cls(data.get("kind"), data.get("description"), tuple(data.get("inputs") or ()),
-                       tuple(data.get("metrics") or ()))
+            return cls(
+                data.get("kind"),
+                data.get("description"),
+                tuple(data.get("inputs") or ()),
+                tuple(data.get("metrics") or ()),
+            )
         except ProveviError as e:
             raise ProveviError(f"{where}: {e}") from None
         except TypeError as e:
@@ -105,6 +115,7 @@ class Experiment:
 @dataclass(frozen=True)
 class PinnedExperiment:
     """An experiment as one version holds it."""
+
     uri: str  # The experiment's URI, with no selector
     pin: str  # The URI pinned to the version, with `?at=commit:`
     sha256: str  # The SHA-256 of `experiment.yaml` at that version

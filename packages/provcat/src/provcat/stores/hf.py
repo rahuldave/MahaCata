@@ -1,8 +1,8 @@
 """Hugging Face repositories: ``hf://datasets/owner/repo/path?at=branch:main``.
 
-It needs the ``hf`` extra: ``pip install provcat[hf]``.
+It needs the ``hf`` extra, installed with ``pip install provcat[hf]``.
 
-The authority is the kind of repository: ``models``, ``datasets`` or ``spaces``,
+The authority is the kind of repository (``models``, ``datasets`` or ``spaces``),
 as in the paths of ``HfFileSystem`` and the Hub API. The next two segments are the owner and
 the name of the repository, and the rest is the path in it.
 
@@ -22,10 +22,10 @@ Every read first pins the ref to a commit. The cache key holds the commit::
 The store downloads each file with the functions that ``hf_hub_download`` of
 ``huggingface_hub`` uses, which also read files that Xet keeps. It writes the
 file only into the provcat cache, not into the cache of ``huggingface_hub``,
-and it keeps no listings in memory. It checks each file it downloads: a file
-that Xet or Git LFS keeps against the SHA-256 that the Hub gives, and any other
-file against its git blob ID. A folder comes file by file, from one listing of
-the folder at the commit.
+and it keeps no listings in memory. It checks each file it downloads. A file
+that Xet or Git LFS keeps is checked against the SHA-256 that the Hub gives,
+and any other file against its git blob ID. A folder comes file by file, from
+one listing of the folder at the commit.
 
 The store cannot write.
 
@@ -36,12 +36,13 @@ Options:
   goes to it, so it must use HTTPS.
 - ``token_env``: the environment variables to read a token from, in order. If
   none is set, the store sends no token. Without this option,
-  ``huggingface_hub`` finds the token itself: in ``HF_TOKEN``, or in the file
+  ``huggingface_hub`` finds the token itself from ``HF_TOKEN`` or from the file
   that ``hf auth login`` writes.
 - ``timeout``: seconds for each call to the Hub API. The default is 60. A
   download of a file over plain HTTP waits ``HF_HUB_DOWNLOAD_TIMEOUT`` seconds
   instead, 10 by default, and a Xet download has its own timeouts.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -85,6 +86,7 @@ class Item:
 
 
 def _sdk():
+    """Import and return huggingface_hub, raising StoreError if absent."""
     try:
         import huggingface_hub
     except ImportError:
@@ -113,30 +115,36 @@ class Hub:
         except ValueError as e:
             raise ConfigError(f"the Hugging Face endpoint {self.endpoint} is not a URL: {e}") from e
         if not u.hostname or (u.scheme != "https" and not (u.scheme == "http" and u.hostname in _LOOPBACK)):
-            raise ConfigError(f"the Hugging Face endpoint {self.endpoint} must use HTTPS, "
-                              "because the token goes to it")
+            raise ConfigError(f"the Hugging Face endpoint {self.endpoint} must use HTTPS, because the token goes to it")
         self._origin = (u.scheme, u.netloc)
         self.token = token
         self.timeout = timeout
 
     @contextlib.contextmanager
     def errors(self, uri: Uri):
+        """Translate Hugging Face Hub exceptions into provcat errors."""
         from huggingface_hub import errors
 
         try:
             yield
         except errors.GatedRepoError as e:
-            raise StoreError(f"{uri}: the repository is gated. Accept its terms on the Hub, "
-                             "and set HF_TOKEN or log in with hf auth login") from e
+            raise StoreError(
+                f"{uri}: the repository is gated. Accept its terms on the Hub, "
+                "and set HF_TOKEN or log in with hf auth login"
+            ) from e
         except (errors.RepositoryNotFoundError, errors.RevisionNotFoundError, errors.EntryNotFoundError) as e:
             raise NotFound(f"{uri}: not found on the Hub (or no access)") from e
         except errors.OfflineModeIsEnabled as e:
-            raise StoreError(f"{uri}: HF_HUB_OFFLINE is set, so huggingface_hub makes no calls. "
-                             "Unset it, or use provcat's --offline") from e
+            raise StoreError(
+                f"{uri}: HF_HUB_OFFLINE is set, so huggingface_hub makes no calls. Unset it, or use provcat's --offline"
+            ) from e
         except errors.HfHubHTTPError as e:
             code = getattr(getattr(e, "response", None), "status_code", None)
-            hint = ". Set HF_TOKEN, or log in with hf auth login, if the repository is private" \
-                if code in (401, 403) else ""
+            hint = (
+                ". Set HF_TOKEN, or log in with hf auth login, if the repository is private"
+                if code in (401, 403)
+                else ""
+            )
             raise StoreError(f"{uri}: the Hub said {code}: {_first_line(e)}{hint}") from e
         except errors.HFValidationError as e:
             raise UriError(f"{uri}: not a Hugging Face repository name: {_first_line(e)}") from e
@@ -152,9 +160,11 @@ class Hub:
             raise
 
     def _api(self, kind: str, repo: str, rest: str) -> str:
+        """Build a Hugging Face Hub API URL for a repository endpoint."""
         return f"{self.endpoint}/api/{kind}s/{quote(repo)}/{rest}"
 
     def _call(self, method: str, url: str, **kw):
+        """Send an HTTP request to the configured Hub origin with backoff."""
         from huggingface_hub.utils import build_hf_headers, hf_raise_for_status, http_backoff
 
         u = urlsplit(url)
@@ -167,12 +177,16 @@ class Hub:
     def refs(self, kind: str, repo: str) -> tuple[dict[str, str], dict[str, str]]:
         """The branches and the tags, each a map from name to commit."""
         out = self._call("GET", self._api(kind, repo, "refs")).json()
-        return ({b["name"]: b["targetCommit"] for b in out["branches"]},
-                {t["name"]: t["targetCommit"] for t in out["tags"]})
+        return (
+            {b["name"]: b["targetCommit"] for b in out["branches"]},
+            {t["name"]: t["targetCommit"] for t in out["tags"]},
+        )
 
     def commit_of(self, kind: str, repo: str, revision: str) -> str:
-        return self._call("GET", self._api(kind, repo, f"revision/{quote(revision, safe='')}"),
-                          params={"expand": "sha"}).json()["sha"]  # not the list of every file
+        """Resolve a revision string to its full commit SHA on the Hub."""
+        return self._call(
+            "GET", self._api(kind, repo, f"revision/{quote(revision, safe='')}"), params={"expand": "sha"}
+        ).json()["sha"]  # not the list of every file
 
     def commits(self, kind: str, repo: str, branch: str, page: int) -> list[tuple[str, datetime]]:
         """One page of the commits of branch, newest first, with their dates."""
@@ -181,40 +195,51 @@ class Hub:
         return [(c["id"], _date(c["date"])) for c in out]
 
     def info(self, kind: str, repo: str, commit: str, path: str) -> Item | None:
+        """Fetch metadata for one path at a commit, or None if missing."""
         url = self._api(kind, repo, f"paths-info/{commit}")
         got = self._call("POST", url, data={"paths": [path], "expand": False}).json()
         return _item(got[0]) if got else None
 
     def tree(self, kind: str, repo: str, commit: str, path: str, recursive: bool) -> list[Item]:
+        """List files and folders under a path at a commit."""
         url = self._api(kind, repo, f"tree/{commit}" + (f"/{quote(path)}" if path else ""))
         r = self._call("GET", url, params={"recursive": recursive, "expand": False})
         items = [_item(x) for x in r.json()]
-        while (url := r.links.get("next", {}).get("url")):  # the Hub gives pages as GitHub does
+        while url := r.links.get("next", {}).get("url"):  # the Hub gives pages as GitHub does
             r = self._call("GET", url)
             items += [_item(x) for x in r.json()]
         return items
 
     def download(self, kind: str, repo: str, commit: str, item: Item, dest: Path) -> None:
+        """Download a file from the Hub directly to a destination path."""
         from huggingface_hub import file_download as fd
         from huggingface_hub.utils import build_hf_headers
 
         url = fd.hf_hub_url(repo, item.path, repo_type=kind, revision=commit, endpoint=self.endpoint)
-        meta = fd.get_hf_file_metadata(url, token=self.token, timeout=self.timeout, endpoint=self.endpoint,
-                                       retry_on_errors=True)
+        meta = fd.get_hf_file_metadata(
+            url, token=self.token, timeout=self.timeout, endpoint=self.endpoint, retry_on_errors=True
+        )
         headers = build_hf_headers(token=self.token)
         if meta.xet_file_data is not None and fd.is_xet_available():
-            fd.xet_get(incomplete_path=dest, xet_file_data=meta.xet_file_data, headers=headers,
-                       expected_size=item.size, displayed_filename=item.path)
+            fd.xet_get(
+                incomplete_path=dest,
+                xet_file_data=meta.xet_file_data,
+                headers=headers,
+                expected_size=item.size,
+                displayed_filename=item.path,
+            )
         else:
             with dest.open("wb") as f:
                 fd.http_get(url, f, headers=headers, expected_size=item.size, displayed_filename=item.path)
 
 
 def _first_line(e: BaseException) -> str:
+    """Return the first non-empty line of an exception message or its class name."""
     return (str(e).strip().splitlines() or [type(e).__name__])[0]
 
 
 def _date(text: str) -> datetime:
+    """Parse an ISO-8601 timestamp string and require timezone information."""
     made = datetime.fromisoformat(text.replace("z", "Z"))
     if made.tzinfo is None:
         raise ValueError(f"a date without a zone: {text!r}")
@@ -250,6 +275,7 @@ def _check(pinned: Uri, item: Item, p: Path) -> None:
 
 
 def _hash(p: Path, h) -> str:
+    """Feed a file into a hash object in chunks and return its hex digest."""
     with p.open("rb") as f:
         while chunk := f.read(1 << 20):
             h.update(chunk)
@@ -258,11 +284,14 @@ def _hash(p: Path, h) -> str:
 
 @register_driver
 class HfStore(Store):
+    """Read-only store driver for Hugging Face Hub repositories."""
+
     driver = "hf"
     fetch_pins = True  # fetch pins a branch first, so the catalog pins it before the hooks at fetch
     ts_names_branch = True  # ts:BRANCH@TIME; see Catalog.resolve
 
     def option_types(self):
+        """Return the configuration options accepted by HfStore."""
         return {"endpoint": str, "token_env": list, "timeout": (int, float)}
 
     def __init__(self, *args, **kw):
@@ -274,6 +303,7 @@ class HfStore(Store):
 
     @property
     def hub(self) -> Hub:
+        """Return the lazily constructed Hub client for this store."""
         if self._hub is None:
             token: str | bool | None = None
             if "token_env" in self.options:
@@ -300,6 +330,7 @@ class HfStore(Store):
         return kind, f"{uri.segments[0]}/{uri.segments[1]}", "/".join(uri.segments[2:])
 
     def pin(self, uri: Uri, cache: LocalCache) -> Uri:
+        """Pin a Hugging Face URI selector to a full 40-character commit SHA."""
         kind, repo, _ = self.locate(uri)
         sel = uri.selector
         if sel is not None and sel.kind == "commit" and _SHA.fullmatch(sel.value):
@@ -328,6 +359,7 @@ class HfStore(Store):
         return uri.with_selector(Selector("commit", sha))
 
     def _resolve(self, uri: Uri, kind: str, repo: str, sel: Selector | None) -> str:
+        """Resolve a branch, tag, commit prefix, or timestamp to a commit SHA."""
         if sel is None:
             sel = Selector("branch", "main")
         if sel.kind == "commit":
@@ -361,30 +393,37 @@ class HfStore(Store):
                 if made <= moment:
                     return sha
             read, page = read + len(commits), page + 1
-        raise StoreError(f"{uri}: read {read} commits of {branch} without reaching "
-                         f"{moment.isoformat()}; use commit: or a stage")
+        raise StoreError(
+            f"{uri}: read {read} commits of {branch} without reaching {moment.isoformat()}; use commit: or a stage"
+        )
 
     def _key(self, pinned: Uri) -> list[str]:
+        """Return the cache key segments for a pinned Hugging Face URI."""
         return [pinned.authority, *pinned.segments[:2], pinned.selector.value, *pinned.segments[2:]]
 
     def _cached(self, pinned: Uri, cache: LocalCache) -> Path | None:
+        """Return the cached file or folder path for a pinned URI, or None."""
         key, version = self._key(pinned), pinned.selector.value
         return cache.get(self.name, key, version) or cache.covered(self.name, key, version, min_len=4)
 
     # Store interface
 
     def stat(self, uri: Uri, cache: LocalCache) -> Entry:
+        """Describe a file or folder in a Hugging Face repository."""
         pinned = self.pin(uri, cache)
         sha = pinned.selector.value
         if self.offline:
             hit = self._cached(pinned, cache)
             if hit is None:
                 raise OfflineMiss(f"{uri}: commit {sha} is not in the cache")
-            return Entry(pinned, "folder", None, sha) if hit.is_dir() else Entry(pinned, "file", hit.stat().st_size, sha)
+            return (
+                Entry(pinned, "folder", None, sha) if hit.is_dir() else Entry(pinned, "file", hit.stat().st_size, sha)
+            )
         item = self._info(pinned)
         return Entry(pinned, item.kind, item.size, sha)
 
     def _info(self, pinned: Uri) -> Item:
+        """Fetch and validate Hub metadata for a pinned file or folder."""
         kind, repo, path = self.locate(pinned)
         sha = pinned.selector.value
         with self.hub.errors(pinned):
@@ -402,6 +441,7 @@ class HfStore(Store):
         return item
 
     def list(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+        """List direct entries inside a Hugging Face repository folder."""
         pinned = self.pin(uri, cache)
         if self.offline:
             raise OfflineMiss(f"{uri}: offline, and only fetch and stat can use the cache")
@@ -422,6 +462,7 @@ class HfStore(Store):
         return entries
 
     def fetch(self, uri: Uri, cache: LocalCache) -> Path:
+        """Fetch a Hugging Face file or folder into the cache and verify digests."""
         pinned = self.pin(uri, cache)
         hit = self._cached(pinned, cache)
         if hit is not None:
@@ -432,7 +473,9 @@ class HfStore(Store):
         item = self._info(pinned)
         kind, repo, path = self.locate(pinned)
         if item.kind == "file":
+
             def fill_file(tmp: Path) -> str:
+                """Download the file to a temporary path and return its commit SHA."""
                 self._download(pinned, kind, repo, item, tmp)
                 return sha
 
@@ -443,16 +486,19 @@ class HfStore(Store):
         prefix = f"{path}/" if path else ""
         rels = []
         for item in items:
-            rel = tuple(item.path[len(prefix):].split("/")) if item.path.startswith(prefix) else ()
+            rel = tuple(item.path[len(prefix) :].split("/")) if item.path.startswith(prefix) else ()
             if not rel or any(p in ("", ".", "..") or "\\" in p or "\0" in p for p in rel):
                 raise StoreError(f"{pinned}: the Hub listed {item.path!r}, which is not a path in the folder")
             rels.append(rel)
         twins = find_twins(rels)
         if twins:
-            raise StoreError(f"{pinned}: {twins[0]!r} and {twins[1]!r} would be one name on a "
-                             "disk that ignores case or Unicode form; fetch the files one by one")
+            raise StoreError(
+                f"{pinned}: {twins[0]!r} and {twins[1]!r} would be one name on a "
+                "disk that ignores case or Unicode form; fetch the files one by one"
+            )
 
         def fill_folder(tmp: Path) -> None:
+            """Download every file in the folder into a temporary directory."""
             for item, rel in zip(items, rels):
                 dest = tmp.joinpath(*rel)
                 try:
@@ -464,6 +510,7 @@ class HfStore(Store):
         return cache.install_folder(self.name, key, sha, fill_folder)
 
     def _download(self, pinned: Uri, kind: str, repo: str, item: Item, dest: Path) -> None:
+        """Download one file from the Hub and verify its hash against listing metadata."""
         with self.hub.errors(pinned):
             self.hub.download(kind, repo, pinned.selector.value, item, dest)
         _check(pinned, item, dest)

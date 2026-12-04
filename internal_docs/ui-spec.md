@@ -1,0 +1,420 @@
+---
+title: Unified web UI specification
+---
+
+This specification defines a single web application for MahaCata that covers provcat, provrun and provevi. Five stakeholder roles share one interface, each with a default view tailored to its work. Authentication, roles and permissions use abstract interfaces. The first build uses a password file and an allow-all broker.
+
+The design draws on the workflows in [the overall tutorial](../docs/tutorial.md), [the provcat tour](../docs/tour.md), [the provrun tour](../docs/provrun-tour.md) and [the provevi tour](../docs/provevi-tour.md). It builds on the existing live feed example in `packages/provrun/examples/live_server.py` and the planned broker hook in [the access notes](../docs/access-notes.md).
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| single pane of glass | One web application that covers catalog management, run execution and evidence inspection across all three packages. |
+| principal | The signed-in identity of a request. It holds a user ID, an actor email, a tenant or org, and a list of roles. |
+| role | One of five stakeholder groups (`researcher`, `user`, `systems`, `compliance`, `executive`) that selects a default view and future access rules. |
+| auth provider | An abstract interface that verifies credentials and turns an HTTP request into a principal. |
+| permission broker | An abstract interface that decides whether a principal may run an action on a resource, returning a grant or a deny. |
+| route guard | A FastAPI decorator (`@require(...)`) that reads the principal from a request, asks the permission broker and returns HTTP 403 on a deny. |
+| catalog element | A configured item in provcat (`store`, `scheme`, `entry`, `stage`) or an object stored under a logical URI (file, folder, branch, commit or pin). |
+| project scope | A grouping of runs and experiments by org, domain (or project), environment and experiment URI. |
+| visibility level | One of the three provevi telemetry tiers (`names`, `usage`, `bodies`) that controls how much event detail a viewer sees. |
+
+## Motivation
+
+Today a person works with MahaCata through three CLIs (`provc`, `provr`, `prove`) and optional copies in MLflow (`prove ui`). That split works for local scripting and tutorials, but it breaks down for teams with different responsibilities.
+
+- An analyst wants to browse catalog datasets, start a run and read its answer without editing YAML files or shell variables.
+- A researcher wants to group runs by project and experiment, watch streamed tool calls live and compare versions side by side.
+- A systems engineer wants to inspect stores, hooks, telemetry policies, collector routes and failed runs in one place.
+- A compliance reviewer wants to verify hash chains, check committed bundles, inspect access denials and trace every run that read a restated file.
+- An executive wants cross-project counts, verification rates and usage trends without reading raw prompts.
+
+[The provevi plan](../docs/provevi-plan.md) notes that MLflow has no place for most of a run and stores no hash chain, so MahaCata needs a native viewer. [The provrun reference](../docs/provrun.md) also lists what `live_server.py` lacks before network use, namely sign-in, run limits and eviction of finished live feeds from memory.
+
+## Existing system state and gaps
+
+The table below compares what the repository already implements with each gap for the UI.
+
+| Area | Built today | Gap for the UI |
+|---|---|---|
+| Access broker | `provrun.access.Broker` and `StubBroker`. When no broker is passed, `runner.py` populates `StubBroker`'s `allow` list with declared inputs and the run's pinned commit experiment (when `?at=commit:<hex>` or unpinned), so normal `dev` runs pass everything while keeping `org`, `env` and physical-in-dev checks. | `StubBroker` decides only run-time URI reads (`mounted_snapshot` and `pinned_read`), not UI or catalog actions (`catalog.write`, `catalog.delete`, `run.create`, `evidence.verify`). |
+| Catalog config | `YamlConfig` (read-only) and `EtcdConfig` (supports `save()`), with tenant views and `config.check()`. | `YamlConfig` cannot save added or deleted entries and stages. There is no persistent permissions store for catalog elements. |
+| Catalog history | `Catalog` supports `resolve`, `stat`, `list`, `pin`, `fetch`, `put`, `delete`, `commit`, `branch` and `merge`. | `Catalog` exposes no public `log()` method to list commits on a bucket or lakeFS branch. |
+| Runs and live feed | `start_run()` and `LiveRun.follow(after=n)` stream SSE events in `live_server.py`. | `LiveFeed` stays in memory in one process until exit. Telemetry setup mutates process-global state. |
+| Project scoping | `RunSettings` has `org`, `domain`, `env` and `actor`. Experiments use `experiment://org/team/env/project/name`. | There is no dedicated `project` column in `provevi_runs`. `SqliteStore.run()` omits `parent_run`, and there is no `child_runs()` or `outputs()` query helper. |
+| Evidence queries | `SqliteStore` supports `list_runs`, `runs_reading`, `runs_of_experiment`, `runs_of_agent`, `experiments`, `agents`, `run`, `access` and `inputs`, and `provevi.checks.verify_run` verifies runs. | `list_runs()` has no pagination or filter parameters (status, actor, org, domain, env, date range). There is no aggregate summary query or span-tree helper. |
+
+## Architecture overview
+
+The UI lives in a new workspace package, `packages/provui`, with a CLI entry point `provu`. A separate package keeps FastAPI, Uvicorn and auth dependencies out of `provcat`, `provrun` and `provevi`. The browser frontend uses React, TypeScript, Vite and Tailwind CSS inside `packages/provui/frontend`, with URL query parameters as the source of truth for navigation state.
+
+```text
+Browser (React + TypeScript + Vite + Tailwind, URL-driven navigation)
+  |  HTTPS / JSON + Server-Sent Events (SSE)
+  v
+FastAPI server (packages/provui)
+  |-- AuthProvider       (abstract; PasswordFileAuthProvider first, Entra later)
+  |-- @require(...)      (FastAPI route decorator -> PermissionBroker)
+  |-- PermissionBroker   (abstract; AllowAllBroker first, policy broker later)
+  |-- JobQueue           (persistent jobs table + out-of-process worker pool)
+  |
+  +--> provcat  (Catalog opened per request with principal and tenant; includes app://)
+  +--> provrun  (out-of-process worker runs + LiveRun/store SSE + StubBroker)
+  +--> provevi  (EvidenceStore / SqliteStore queries, verify_run, replay, experiments)
+```
+
+Every action in the browser calls a versioned JSON or SSE API under `/api/v1`. The frontend stays separate from the Python backend, so tests and scripts can drive the same API through `httpx.AsyncClient` and `ASGITransport`. The pattern matches `packages/provrun/tests/test_live_server.py`.
+
+## Authentication and identity interface
+
+Authentication uses an abstract base class. Later, Microsoft Entra ID (OpenID Connect and OAuth 2.0) or another identity provider can replace the password file without changing route handlers or UI screens.
+
+### Identity types
+
+```python
+ROLES = ("researcher", "user", "systems", "compliance", "executive")
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str  # stable user ID (subject claim in OIDC, username in file)
+    actor: str  # email or actor string recorded in provrun evidence
+    display_name: str
+    org: str  # default tenant or org
+    roles: tuple[str, ...]  # one or more values from ROLES
+    groups: tuple[str, ...] = ()
+    auth_source: str = "password_file"
+```
+
+Every run started from the UI records `principal.actor` as the run's `actor` and logs `principal.id` in the audit trail. A user with more than one role picks an active view in the top bar without signing in again.
+
+### Abstract AuthProvider
+
+```python
+class AuthProvider(ABC):
+    name: str
+
+    @abstractmethod
+    async def authenticate_credentials(self, username: str, password: str) -> Principal | None:
+        """Verify direct credentials when the provider supports password login."""
+
+    @abstractmethod
+    async def resolve_request(self, request: Request) -> Principal | None:
+        """Read the session cookie or bearer token and return the signed-in principal."""
+
+    @abstractmethod
+    async def issue_session(self, response: Response, principal: Principal) -> None:
+        """Attach a signed HTTP-only session cookie to the response."""
+
+    @abstractmethod
+    async def clear_session(self, response: Response) -> None:
+        """Remove the session cookie on sign-out."""
+
+    def login_routes(self) -> APIRouter:
+        """Return provider-specific routes such as /auth/login or /auth/oidc/callback."""
+```
+
+### Initial implementation: password file
+
+The first build ships `PasswordFileAuthProvider`, configured by `PROVUI_USERS_FILE` and a signing key in `PROVUI_SESSION_SECRET`.
+
+- The password file is YAML or JSON on the server. It is never committed to Git and is never served to clients.
+- Each user entry has `id`, `actor`, `display_name`, `org`, `roles` and `password_hash`.
+- Passwords use `scrypt` (from Python's standard `hashlib.scrypt` with a random per-user salt) or Argon2. The server rejects plaintext passwords at startup.
+- A CLI helper (`provu user add` and `provu user passwd`) creates and updates entries.
+- Sessions use signed HTTP-only `SameSite=Lax` cookies with configurable expiry. API automation can pass an `Authorization: Bearer <token>` header backed by the same provider.
+- Local development can set `PROVUI_AUTH_MODE=password_file` (default). There is no anonymous bypass on network binds. Unauthenticated requests to `/api/v1/*` receive HTTP 401.
+
+### Future implementation: Microsoft Entra ID
+
+A later build adds `EntraAuthProvider` behind the same `AuthProvider` interface:
+
+- `login_routes()` exposes `/auth/oidc/login` and `/auth/oidc/callback` using Authorization Code flow with PKCE.
+- `resolve_request()` validates the session cookie or an Entra JWT (`iss`, `aud`, `exp`, JWKS signature).
+- Entra app roles and security group IDs map to `Principal.roles` and `Principal.org` through a server configuration table. Downstream broker checks and UI views stay unchanged.
+
+## Authorization and the permission broker
+
+A FastAPI decorator protects every API route and delegates all grant or deny decisions to the permission broker. Route handlers do not hard-code role checks.
+
+### One permission broker for UI and runs
+
+Today `provrun.access.Broker` decides one question, namely whether a `RunContext` or `RunScope` may use one `uri` in one `mode` (`mounted_snapshot`, `pinned_read`, `mounted_readwrite`, `retrieval`, `api`). The UI also needs broker decisions on API actions. Examples are whether a user may read or delete catalog items, create a run, verify evidence or view prompt bodies.
+
+To keep one permission model across the system, `PermissionBroker` (in `provui.auth` or a shared module) bridges `provrun.access.Broker` and `provcat.hooks`:
+
+```python
+@dataclass(frozen=True)
+class ActionRequest:
+    principal: Principal
+    action: str  # e.g. "catalog.read", "catalog.write", "catalog.delete",
+    #      "run.create", "run.read", "run.cancel",
+    #      "evidence.read", "evidence.verify", "evidence.bodies",
+    #      "policy.read", "admin.config"
+    resource: str  # logical URI, run ID, experiment URI, or "*"
+    mode: str | None = None  # optional provrun access mode when applicable
+    scope: dict[str, str] = field(default_factory=dict)  # org, domain, project, env
+
+
+class PermissionBroker(ABC):
+    @abstractmethod
+    def decide_action(self, req: ActionRequest) -> Grant:
+        """Return a provrun.access.Grant with decision 'grant' or 'deny' and a reason."""
+
+    @abstractmethod
+    def effective_permissions(self, resource: str, roles: Iterable[str]) -> list[PermissionSummary]:
+        """Evaluate effective actions per role for the Catalog Permissions panel."""
+
+    def for_run(self, principal: Principal, run_settings: RunSettings, catalog: Catalog) -> Broker:
+        """Return a provrun.access.Broker bound to this principal for run execution."""
+```
+
+- `decide_action()` returns the same `Grant` dataclass (`id`, `uri`, `mode`, `decision`, `reason`, `expires_at`, `policy`) defined in `provrun.access`.
+- `for_run()` gives `provrun` a `Broker` instance so run-time URI grants and UI route grants come from one policy source.
+- When `provcat` runs with hooks (`docs/access-notes.md`, Step 6), `provcat` calls the same broker as a gate hook with `Context(app="provui", principal=principal.actor, tenant=principal.org)`.
+
+### Initial broker: AllowAllBroker
+
+The first build uses `AllowAllBroker`, so every authenticated user sees everything and can run every UI action.
+
+- `decide_action(req)` returns `Grant(..., decision="grant", reason="initial allow-all broker", policy="allow_all")` and writes a structured audit log line (`principal`, `action`, `resource`, `grant_id`).
+- `effective_permissions(resource, roles)` reports all actions as `granted (policy: allow_all)`, except actions that a store driver forbids (for example, `write` and `delete` on read-only `github` and `hf` stores).
+- `for_run()` delegates directly to the existing `StubBroker` (`provrun.access.StubBroker`), using `runner.py`'s default auto-allow list of declared inputs and the run's pinned commit experiment. This delegation keeps `StubBroker`'s `org`, `env` and physical-in-dev checks active without adding a second run-time broker.
+
+### FastAPI route decorator
+
+Routes use a declarative `@require(...)` decorator that hooks into FastAPI request handling without breaking OpenAPI schemas or FastAPI dependency injection.
+
+```python
+@router.delete("/api/v1/catalog/elements")
+@require("catalog.delete", resource=from_query("uri"))
+async def delete_catalog_element(
+    uri: str,
+    request: Request,
+    principal: Principal = Depends(current_principal),
+    grant: Grant = Depends(current_grant),
+) -> dict: ...
+```
+
+How `@require` works:
+
+1. At import time, `@require` wraps the endpoint (or attaches a route-level FastAPI dependency). Every protected route enforces authentication first and returns HTTP 401 when no `Principal` is present.
+2. Before the handler body runs, the decorator resolves `resource` and optional `scope` (`org`, `domain`, `project`, `env`) from path, query or validated body parameters.
+3. The decorator calls `broker.decide_action(ActionRequest(principal=principal, action=action, resource=resource, mode=mode, scope=scope))`.
+4. If `grant.granted` is `False`, the decorator logs the denial and raises HTTP 403 with `{"detail": grant.reason, "grant_id": grant.id, "policy": grant.policy}`.
+5. If `grant.granted` is `True`, the decorator stores `grant` on `request.state.grant` so the handler can pass it to audit logs or downstream calls.
+6. A startup check inspects every registered route under `/api/v1` and fails startup if any non-public route lacks `@require(...)`. This check prevents accidental unprotected endpoints.
+
+### Visibility tiers and telemetry policy
+
+Both the broker and the active `TelemetryPolicy` govern access to evidence bodies and live streamed tokens:
+
+- Under `AllowAllBroker`, all five roles can request up to the highest level that the server's telemetry policy lets through (`names`, `usage` or `bodies`).
+- When a future policy broker restricts a role (for example, `executive` limited to `usage`), `provevi.live.replay` and `provrun.live.LiveFeed` already enforce field filtering at `names`, `usage` and `bodies`. The UI reuses those filters with no duplicated redaction code.
+
+## Single pane of glass and stakeholder views
+
+The web application has one shared layout:
+
+- **Top bar.** Workspace/org selector, project and experiment filter, global URI or run-ID search, signed-in user menu and **Stakeholder View** switcher.
+- **Left navigation.** Four primary sections (**Dashboard**, **Catalog**, **Runs & Experiments**, **Evidence**) plus a **Governance & Settings** section.
+- **Role-based default view.** Signing in opens the dashboard for the user's primary role. While `AllowAllBroker` is active, any user can switch to any other stakeholder view or open any section.
+
+| Role | Default dashboard focus | Primary sections used |
+|---|---|---|
+| `researcher` | Recent experiments, version diffs, active runs, pinned inputs and model token metrics. | Runs & Experiments, Evidence (payloads, spans, replay), Catalog (datasets, models, branches). |
+| `user` | Ready-to-run agent cards, simple run launcher form, recent answers and cited source documents. | Runs (simplified launcher and live output), Evidence (output preview and input citations). |
+| `systems` | Configured stores, cache stats, active in-flight runs, OTLP and MLflow destination status, telemetry blocks and library versions. | Catalog (stores, schemes, entries, stages, hooks), Governance & Settings, Runs (cancel, logs). |
+| `compliance` | Verification health summary, failed checks, tamper alerts, access grants and denials, telemetry blocks and reverse data lineage. | Evidence (verify, access log, telemetry audit, bundle pins), Catalog (Permissions panel, reverse lineage). |
+| `executive` | Cross-project run volume, completion and verification rates, token and cost summaries by org, project and model, active experiment rollups. | Dashboard (aggregates at `usage` level), Projects & Experiments summary. |
+
+## Catalog UI (provcat)
+
+The Catalog area exposes every provcat concept from [the provcat tour](../docs/tour.md) and [the provcat tutorial](../docs/provcat-tutorial.md), adds an `app://` application scheme and includes a Permissions panel for each element.
+
+### Browse catalog elements
+
+The Catalog page organizes elements into two linked views:
+
+1. **Configuration elements:**
+   - **Stores.** Name, driver (`local`, `s3`, `gcs`, `azure`, `lakefs`, `github`, `hf`), read-only status, endpoint/bucket/repo summary and tenant ownership.
+   - **Schemes.** Name (for example `data+table`, `model`, `code`, `artifact+prompt`, `artifact+card`, `files`, `experiment`, `run`, `app`), `parts`, `match` patterns, template and `tenant` key.
+   - **Entries.** Logical prefix, target template, `ref` default and tenant scope.
+   - **Stages.** Logical URI, stage name (for example `prod` or `staging`) and pinned target.
+2. **Store browser (objects and versions):**
+   - Pick any logical scheme or entry prefix to browse folders and files through `Catalog.list()` and `Catalog.stat()`.
+   - Switch branch or selector (`?at=branch:`, `?at=commit:`, `?at=version:`, `?at=stage:`, `?at=ts:`).
+   - Run live URI resolution (`Catalog.resolve()`) and display the full `Resolution.via` trace alongside the resulting physical URI and pinned URI (`Catalog.pin()`).
+   - Preview text/CSV/YAML/JSON file content (bounded by size limit) or download bytes.
+
+### Add and delete catalog elements
+
+Every write endpoint runs through `@require("catalog.write", ...)` or `@require("catalog.delete", ...)` and validates inputs before writing.
+
+- **Configuration elements** (add or delete `entries`, `stages`, `schemes` and `stores`):
+  - Supported immediately on `EtcdConfig` through `EtcdConfig.save()`, after running `provcat.config.check()` to enforce tenant isolation and pattern rules.
+  - To support local YAML deployments, add an opt-in writable `YamlConfig.save()` with atomic temp-file writes, a backup and `config.check()`. Turn it on only when the server uses a writable catalog file.
+  - Deleting an entry or stage shows a preview of affected logical URIs and asks for confirmation.
+- **Stored objects** (add, commit, branch and delete):
+  - Upload a file or create a text file at a logical URI through `Catalog.put()`.
+  - Commit a folder with a message and metadata through `Catalog.commit()`, then show the returned pinned commit URI.
+  - Create a branch (`Catalog.branch()`) or merge branches on lakeFS (`Catalog.merge()`).
+  - Delete an object at a logical URI through `Catalog.delete()`. Read-only stores such as `github` and `hf` disable delete and state why.
+
+### Permissions area for every catalog element
+
+`provcat` has no persistent ACL or profile store yet, so the detail view for every catalog element (store, scheme, entry, stage or object URI) includes a **Permissions** tab with three panels:
+
+1. **Effective permissions (live from broker).** A table lists the five roles across `read`, `write`, `delete`, `commit`, `branch` and `admin`, evaluated by `PermissionBroker.effective_permissions()`. Under `AllowAllBroker`, every supported action shows `Granted (policy: allow_all)`, and read-only driver actions show `Unavailable (read-only store)`.
+2. **Active scope and boundary metadata.** This panel lists tenant ownership from `provcat.config.View`, active hooks (such as `provcat.logical_only` or `provcat.log`) and the store boundary (such as a bucket prefix or lakeFS repository).
+3. **Policy rules (placeholder for future broker).** An empty-state panel displays "No explicit element ACL rules configured; broker uses default policy (`allow_all`)". It reserves space for future profile and ACL editors.
+
+### Reverse lineage from catalog to runs
+
+The detail view for every object or logical URI includes a **Used by runs** tab backed by `SqliteStore.runs_reading(uri)`. It answers "which runs read this report, and which pinned version did each see?", and clicking any run opens its Evidence view directly.
+
+## Runs, jobs and experiments UI (provrun)
+
+The Runs & Experiments area covers every workflow from [the provrun tour](../docs/provrun-tour.md) and [the provrun tutorial](../docs/provrun-tutorial.md), organized by application, project and experiment scope, and executed through an out-of-process job queue.
+
+### Applications, projects and experiment scope
+
+Users navigate work through one hierarchy:
+
+```text
+Org  -->  Application / Project  -->  Environment (dev / staging / prod)  -->  Experiment  -->  Jobs & Runs
+```
+
+- **Cataloged applications (`app://`).** Add an `app://org/team/env/name` (or `app://org/domain/env/name`) scheme in `provcat` whose folder holds `app.yaml` (`kind`, `description`, `owner`, default `experiments`, default `agents`). Its layout matches `experiment://` and `experiment.yaml`, and committing `app.yaml` pins each application version in the catalog.
+- **Project derivation.** When a run belongs to `experiment://<org>/<team>/<env>/<project>/<name>`, the project is `<project>`. When a run has no experiment, the UI groups it under its `app` or `domain` (or an optional `run.project` field on `RunSettings` and `provevi_runs`).
+- **Experiment management** (list, write and compare):
+  - List all experiments (`SqliteStore.experiments()`) with version count, run count and latest pin.
+  - Create or update an experiment (`kind` set to `agent-eval` or `ml`, plus `description`, `inputs` and `metrics`) through `provevi.experiments.write_experiment()`. The call commits a new version through `provcat` and returns its pin and SHA-256.
+  - Inspect version history (`SqliteStore.experiment(uri)` + `read_experiment()` at each pin) and diff two versions side by side (description, inputs, metrics).
+- **Agent registry.** List agent classes (`SqliteStore.agents()`) and versions (`spec_sha256` from `SqliteStore.agent(name)`) to show which runs share the same backend, model, instructions, tools and limits.
+
+### Persistent job queue and out-of-process workers
+
+Agent runs and multi-run sweeps never run inside the FastAPI web process. Running in-process would block or brick the web server on slow or faulty runs and would share `provrun`'s process-global telemetry and environment state across concurrent requests.
+
+- **Persistent `jobs` table.** Stored in SQLite WAL or Postgres, each row records `job_id`, `kind` (`run`, `sweep`, `judge`, `mlflow_copy`), `status` (`queued`, `running`, `completed`, `failed`, `cancelled`, `error`), `actor`, `app_uri`, `experiment_uri`, `run_id`, `parent_run`, `command`, `params_json`, `pid`, `log_path`, `created_at`, `started_at`, `completed_at`, `result_json`, `error_message` and `exit_code`.
+- **Worker dispatch and concurrency cap.** Submitting a run enqueues a `queued` job. A bounded worker supervisor (`PROVUI_MAX_CONCURRENT_JOBS`) spawns one isolated subprocess per job (for example `uv run provr --store ... run ...`) with its own environment, telemetry policy and log file.
+- **Crash recovery.** On server startup and on demand, `reconcile_jobs()` checks the recorded `pid` of every `running` or `queued` job and marks dead processes as `error` with an explanation.
+- **Cancellation.** `DELETE /api/v1/jobs/{job_id}` (and `DELETE /api/v1/runs/{run_id}`) sends `SIGTERM` to the worker process group, waits for graceful run sealing and escalates to `SIGKILL` after a timeout.
+- **Job kinds.** A single `provrun` run creates one `kind=run` job linked to its `run_id`. Future multi-run sweeps and evaluation batches (for example, cartesian question, file, model and setup grids or judge passes) use the same queue (`kind=sweep` or `kind=judge`). Each sweep or judge job spawns child runs linked by `job_id`, `experiment_pin` and `parent_run`.
+
+### Create and start runs
+
+The UI supports three ways to start a run, all backed by `POST /api/v1/runs` (which enqueues a job) with `@require("run.create", ...)`:
+
+1. **Guided form (default for `user` and `researcher`):**
+   - Select org, application/project, environment, optional experiment URI and optional parent run ID.
+   - Pick an existing agent template or configure backend (`litellm` or `pydantic-ai`), model, instructions, prompt, tools (`grep_file`, `add_note`), settings, request limits and a streaming toggle (`stream: true`).
+   - Pick inputs from the Catalog browser (logical URI or pinned historical URI).
+   - Optional telemetry narrowing (cannot widen the server's `TelemetryPolicy`, enforced by `TelemetryPolicy.narrow()`).
+2. **YAML editor (for `researcher` and `systems`):**
+   - Edit or upload a standard `RunFile` YAML directly, validated with `RunFile.load()` (or a new `RunFile.from_dict()` helper so in-memory YAML rejects secret-like keys in `agent.settings` without a temp file).
+   - Show a pre-flight summary before the job starts. It lists the broker grants to check, the active telemetry policy SHA-256 and the destinations that will receive spans or MLflow copies.
+3. **One-click reproduce / re-run (from any past run):**
+   - The button pre-fills the run form with the past run's agent spec and its exact `snapshot_materialized` pinned input URIs (Step 7 of [the provrun tour](../docs/provrun-tour.md)). Users can also link `--parent-run` to the original run.
+
+### Jobs, live runs and completed runs
+
+- **Jobs queue view.** Lists queued, running, completed, failed and cancelled jobs with `job_id`, `kind`, `actor`, start/end times, exit code, tailable worker log and **Cancel** action.
+- **Run list.** Filter by org, application/project, environment, experiment, experiment version, agent class, job ID, status (`queued`, `running`, `completed`, `failed`, `cancelled`), actor and verification status.
+- **Live run view** (SSE):
+  - Connects to `GET /api/v1/runs/{run_id}/events` with `Last-Event-ID` reconnect support and generalizes `packages/provrun/examples/live_server.py`.
+  - Tails the worker's live event stream through the shared evidence store and worker stream channel while the job runs. It shows each step (`access_requested` to `run_completed`) and live model text deltas when `stream: true` and the active `live` destination permits `bodies`.
+  - Once the worker finishes and the run seals, viewers receive verified events from `provevi.live.replay()` through the same SSE schema with no in-memory leak.
+
+## Evidence UI (provevi)
+
+The Evidence area shows the full cryptographic record of every run from [the provevi tour](../docs/provevi-tour.md) and [the provrun tour](../docs/provrun-tour.md). It uses the same org, application, project and experiment filters.
+
+### Run evidence workspace
+
+Select any run to open its evidence view, which has seven tabs:
+
+1. **Overview and verification:**
+   - Run metadata (`run_id`, status, start/end time, actor, org, domain, env, agent class and `spec_sha256`, experiment URI and pin, parent run and child runs tree).
+   - **Verify** button (`POST /api/v1/evidence/runs/{run_id}/verify`) calling `provevi.checks.verify_run()` against the run folder, evidence store, committed bundle and pinned experiment.
+   - Optional external `--bundle` URI input and `--require-bundle` toggle for zero-trust audit verification (Step 8 of [the provrun tour](../docs/provrun-tour.md)).
+   - Displays exact problem lines if tampering is found (for example, `output response.txt was changed` or `in the store: line 3: the chain is broken`).
+2. **Event timeline and payloads:**
+   - Ordered table of all events (`seq`, timestamp, `type`, `component`, `confidence`, `refs`, `prev` hash link, summary `data`).
+   - Expand any event to view its full JSON `data`. When the viewer's visibility level is `bodies`, the panel also fetches the event's SHA-256 `payload` (rendered prompt, model request and response, tool arguments and results, `trace_imported` history).
+3. **Span waterfall:**
+   - Tree and Gantt timeline built from `trace_id`, `span_id` and `parent_span_id`, using `started_at` and `time` on provrun step events and nanosecond `start_time` and `end_time` on approved `span_recorded` library spans.
+   - Highlights duration, token counts (`input_tokens`, `output_tokens`, `first_token_ms`) and tool calls (`grep_file`, `add_note`, `write_file`).
+4. **Access log:**
+   - Lists every `access_requested`, `access_granted` and `access_denied` event from the run's `events()` log, while `SqliteStore.access(run_id)` supplies indexed grant and refusal rows (`seq`, `time`, `decision`, `uri`, `mode` and `reason`). Full event records supply `grant_id` and `policy` alongside the mode (`mounted_snapshot`, `pinned_read`), URI and exact reason.
+   - Failed runs stopped at `access_denied` remain inspectable and verifiable here.
+5. **Inputs and outputs:**
+   - **Inputs.** Staged entries from `SqliteStore.inputs(run_id)` with logical URI, physical URI, pinned URI, SHA-256, `/input/...` path and post-run `input_verified` badge. Each URI links back to the Catalog UI and to "other runs reading this URI".
+   - **Outputs.** Artifacts from `output_artifact_created` with path, byte size, SHA-256, content preview, download link and committed bundle URI/pin.
+6. **Telemetry governance:**
+   - Active `TelemetryPolicy` SHA-256 and source, recorded sanitized env variables, overridden variables (`LITELLM_MODE`), redirect variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`), approved destinations (`otlp`, `logfire`, `mlflow`, `live`) and every `telemetry_blocked` or `telemetry_problem` event.
+   - **Copy to MLflow** action (`POST /api/v1/evidence/runs/{run_id}/mlflow`) when a policy approves an MLflow destination, plus deep link to the MLflow trace ID if copied.
+7. **Policy-filtered replay:**
+   - Preview the run through `provevi.live.replay(store, run_id, level)` at `names`, `usage` or `bodies`, up to the viewer's allowed ceiling. Compliance and systems engineers can verify what a restricted viewer sees.
+
+## API contract summary
+
+All routes under `/api/v1` require authentication (HTTP 401) and pass through `@require(...)` (HTTP 403 on broker deny).
+
+| Method and path | Action name | Purpose |
+|---|---|---|
+| `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` | public / authenticated | Sign in, sign out and fetch current `Principal`, roles and active view. |
+| `GET /api/v1/catalog/config` | `catalog.read` | List stores, schemes, entries, stages and tenant view metadata. |
+| `GET /api/v1/catalog/resolve` | `catalog.resolve` | Resolve logical URI to physical URI, `via` trace and optional pin. |
+| `GET /api/v1/catalog/ls`, `GET /api/v1/catalog/stat`, `GET /api/v1/catalog/cat` | `catalog.read` | Browse folders, inspect metadata and preview object bytes. |
+| `GET /api/v1/catalog/permissions` | `catalog.read` | Return live broker effective permissions, hooks and scope for a URI or element. |
+| `POST /api/v1/catalog/elements`, `DELETE /api/v1/catalog/elements` | `catalog.write` / `catalog.delete` | Add or delete config entries/stages/schemes or upload/delete store objects. |
+| `POST /api/v1/catalog/commit`, `POST /api/v1/catalog/branch`, `POST /api/v1/catalog/merge` | `catalog.write` | Commit folders, create branches and merge on lakeFS. |
+| `GET /api/v1/apps`, `POST /api/v1/apps`, `GET /api/v1/apps/show` | `catalog.read` / `catalog.write` | List cataloged applications (`app://`), write new `app.yaml` versions and inspect pins. |
+| `GET /api/v1/projects`, `GET /api/v1/experiments`, `POST /api/v1/experiments` | `run.read` / `run.create` | List project scopes, list experiments and write new experiment versions. |
+| `GET /api/v1/experiments/show`, `GET /api/v1/experiments/diff` | `run.read` | Show experiment versions and diff two pinned versions. |
+| `GET /api/v1/agents`, `GET /api/v1/agents/{name}` | `run.read` | List agent classes and spec versions (`spec_sha256`). |
+| `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}`, `DELETE /api/v1/jobs/{job_id}` | `run.read` / `run.cancel` | List queued and active jobs, inspect job logs/status and cancel a worker subprocess. |
+| `GET /api/v1/runs`, `POST /api/v1/runs`, `DELETE /api/v1/runs/{run_id}` | `run.read` / `run.create` / `run.cancel` | List/filter runs, enqueue a new out-of-process run job (returning `job_id`) and cancel an active run. |
+| `GET /api/v1/runs/{run_id}/events` | `evidence.read` | Stream live SSE events (with `Last-Event-ID`) or replay a sealed run. |
+| `GET /api/v1/evidence/runs/{run_id}` | `evidence.read` | Fetch run summary, events, spans, access log, inputs, outputs and telemetry. |
+| `GET /api/v1/evidence/runs/{run_id}/payloads/{sha256}` | `evidence.bodies` | Fetch one content-addressed payload (subject to visibility level). |
+| `POST /api/v1/evidence/runs/{run_id}/verify` | `evidence.verify` | Run `verify_run()` with optional external `bundle` and `require_bundle`. |
+| `POST /api/v1/evidence/runs/{run_id}/mlflow` | `evidence.export` | Trigger verified `copy_run()` to an approved MLflow destination. |
+| `GET /api/v1/evidence/lineage` | `evidence.read` | Reverse lookup of runs reading a logical or pinned URI (`runs_reading`). |
+| `GET /api/v1/dashboard/{role}` | `dashboard.read` | Role-scoped summary metrics and recent activity for each stakeholder view. |
+
+## Operational constraints and safety
+
+Because of how `provrun` and `provevi` behave at runtime, the server follows four rules:
+
+1. **Bounded job concurrency and memory hygiene.** The server caps active worker subprocesses (`PROVUI_MAX_CONCURRENT_JOBS`), caps payload preview sizes and streams finished runs from `provevi.live.replay()` rather than retaining run state in server RAM.
+2. **Process isolation for every run from Phase 3.** `provrun` mutates process-global telemetry hooks and environment variables during a run (`docs/provrun.md`). Every UI-initiated run executes in its own worker subprocess managed by the job queue so the FastAPI web process stays responsive and isolated.
+3. **No path traversal or arbitrary file access.** Every run lookup uses `provevi.runs.find_run(..., ids_only=True)` (which rejects symlinks and path traversal). Physical `file://` URIs remain restricted to `dev` unless broker policy allows them.
+4. **No secret leakage in UI or logs.** API responses reuse `provevi.telemetry` sanitization rules so credentials in environment variables, headers or tracking URIs never reach the browser. `AgentSpec` continues to reject secret-like keys in `settings`.
+
+## Required small additions to existing packages
+
+Three small additions to existing packages, built before or alongside `packages/provui`, avoid duplicating logic in the UI:
+
+- **`provcat`.** Add the `app://` scheme template in catalog config, opt-in atomic `YamlConfig.save()` (using `config.check()`) and a public `Catalog.log(uri)` helper to list store commits.
+- **`provrun`.** Add `RunFile.from_dict()`, optional `app: str | None = None` and `project: str | None = None` fields on `RunSettings` (reusing the existing `StubBroker` for run-time grants) and a worker-friendly live event stream option for subprocess runs.
+- **`provevi`.** Add `app.yaml` manifest helpers parallel to `provevi.experiments`, add `parent_run` to `SqliteStore.run()`, plus `child_runs(run_id)` and `outputs(run_id)` queries. Also add `grant_id` and `policy` to `SqliteStore.access(run_id)`, filter and pagination arguments to `SqliteStore.list_runs()`, a span-tree builder helper, a write API for `provevi_assessments` and `store.summary(...)` aggregates for dashboards.
+
+## Delivery phases
+
+1. **Phase 1: Core server, auth, broker and route guard.** Create `packages/provui` (FastAPI backend + React/TypeScript/Vite/Tailwind frontend scaffold), `AuthProvider` + `PasswordFileAuthProvider`, `PermissionBroker` + `AllowAllBroker`, `@require(...)` decorator with startup coverage check, and session/login routes with full pytest tests.
+2. **Phase 2: Catalog UI, `app://` scheme and Permissions panel.** Add `provcat` `app://` support and API routes, writable config support, store browser, URI resolution trace, add/delete/commit/branch workflows, reverse lineage links and the Permissions panel.
+3. **Phase 3: Out-of-process job queue, runs, experiments and live SSE.** Add the persistent `jobs` table, subprocess worker supervisor with `reconcile_jobs()` and cancel, application/project/experiment scoping, experiment version authoring and diff, guided + YAML run launchers, one-click re-run on pinned inputs and SSE streaming with `Last-Event-ID`.
+4. **Phase 4: Evidence and verification UI.** Add the seven-tab Evidence workspace (verification with tamper diagnostics and external bundle check, event timeline and payload viewer, span waterfall, access log, inputs/outputs, telemetry governance, MLflow copy and filtered replay).
+5. **Phase 5: Stakeholder views.** Build the five role-tailored dashboards (`researcher`, `user`, `systems`, `compliance`, `executive`), role-view switcher and dashboard aggregate queries.
+6. **Phase 6: Enterprise auth and policy-backed broker.** Implement `EntraAuthProvider` (OIDC/PKCE + group-to-role mapping), replace `AllowAllBroker` with a policy-backed broker (storing element ACLs and role policies) and connect it to `provcat` gate hooks.
+
+## Decisions locked in
+
+1. **Frontend stack.** React, TypeScript, Vite and Tailwind CSS inside `packages/provui/frontend`, with URL-driven navigation.
+2. **Run execution.** Out-of-process worker subprocesses behind a persistent job queue from Phase 3.
+3. **Applications in catalog.** Add the `app://` scheme (`app.yaml`) in Phase 2 so applications sit above experiments, jobs and runs.
+4. **Internal placement.** Keep this specification and monorepo notes in `internal_docs/`, outside the public smalldocs site.

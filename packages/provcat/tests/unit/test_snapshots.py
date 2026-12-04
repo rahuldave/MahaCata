@@ -1,4 +1,5 @@
 """Read-only snapshots named by their content."""
+
 import hashlib
 import os
 
@@ -80,6 +81,7 @@ def test_a_link_is_refused(tmp_path):
 
 def test_a_bad_name_is_refused(tmp_path):
     from provcat import Catalog as C
+
     src = tmp_path / "doc.txt"
     src.write_text("x")
     with pytest.raises(Exception):
@@ -88,14 +90,17 @@ def test_a_bad_name_is_refused(tmp_path):
 
 # Findings of the adversarial review
 
+
 def test_a_file_never_stands_for_a_folder_with_the_same_digest(tmp_path):
     from provcat.cache import _sha256
+
     folder = make_folder(tmp_path / "data")
     forged = tmp_path / "forged"
     forged.mkdir()
     lines = b"provcat-tree-v1\n" + b"".join(
         (f"D\0{r}\0\n" if (folder / r).is_dir() else f"F\0{r}\0{_sha256(folder / r)}\n").encode()
-        for r in sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*")))
+        for r in sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*"))
+    )
     (forged / "data").write_bytes(lines)
     c = Catalog(cache_root=tmp_path / "cache")
     as_file = c.snapshot(f"file://{forged}/data")
@@ -139,6 +144,7 @@ def test_a_changed_snapshot_is_replaced_before_it_is_used_again(tmp_path):
 
 def test_many_snapshots_of_one_folder_at_once(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
+
     src = make_folder(tmp_path / "data")
     c = Catalog(cache_root=tmp_path / "cache")
     with ThreadPoolExecutor(16) as pool:

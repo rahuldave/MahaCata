@@ -1,24 +1,26 @@
 """Resolvers turn a logical URI into a physical URI.
 
 Resolver is the interface. TemplateResolver is the default implementation. It
-reads the ``schemes`` and ``stages`` sections of the configuration::
+reads the ``schemes`` and ``stages`` sections of the configuration:
 
-    schemes:
-      data+table:
-        parts: [org, domain, env, family, name]   # names for authority + segments
-        target: "lakefs://{org}-{domain}/{ref}/tables/{family}/{name}"
-        ref: "{env}"                               # default for {ref}; may name parts
-        match: {org: "[a-z0-9]+", domain: "[a-z0-9]+"}   # each part must match
-      code:
-        parts: [org, repo]
-        rest: path              # extra segments are joined into {path}
-        target: "github://{org}/{repo}/{path}"
-        pass_selector: true     # hand ?at= on to the physical URI
-      # tenant: org             # the part that names the tenant (see below)
+```yaml
+schemes:
+  data+table:
+    parts: [org, domain, env, family, name]   # names for authority + segments
+    target: "lakefs://{org}-{domain}/{ref}/tables/{family}/{name}"
+    ref: "{env}"                               # default for {ref}; may name parts
+    match: {org: "[a-z0-9]+", domain: "[a-z0-9]+"}   # each part must match
+  code:
+    parts: [org, repo]
+    rest: path              # extra segments are joined into {path}
+    target: "github://{org}/{repo}/{path}"
+    pass_selector: true     # hand ?at= on to the physical URI
+  # tenant: org             # the part that names the tenant (see below)
 
-    stages:
-      "data+table://acme/shared/prod/agreements/qa_outputs":
-        production: "commit:b8a2f9c"
+stages:
+  "data+table://acme/shared/prod/agreements/qa_outputs":
+    production: "commit:b8a2f9c"
+```
 
 Selectors on a logical URI:
 
@@ -33,9 +35,9 @@ Selectors on a logical URI:
   catalog gives it one that reads the attribute of the same name on each
   store. A resolver without it treats every store as lakeFS does.
 - A selector that nothing uses is refused, never dropped. ``version:`` needs
-  ``{version}``, and ``branch:``, ``tag:`` and ``commit:`` need ``{ref}``,
-  unless the target has ``{at}``, the scheme has ``pass_selector``, or the
-  store is a bucket that takes the selector in ``?at=``.
+  ``{version}``, while ``branch:``, ``tag:`` and ``commit:`` need ``{ref}``.
+  Exceptions are a target with ``{at}``, a scheme with ``pass_selector``, or a
+  bucket store that takes the selector in ``?at=``.
 - ``stage:NAME`` looks up NAME in ``stages`` and uses the selector stored there.
 - ``ts:TIME`` keeps ``{ref}`` at its default, and goes on to the physical URI
   as ``?at=ts:TIME``, with or without ``pass_selector``. Only the store can say
@@ -49,7 +51,7 @@ before it goes into the template, so a value can never add a path segment or a
 ``?at=`` to the physical URI.
 
 With ``pass_selector``, the physical URI gets the selector that the resolver
-used: a stage becomes the selector it points at, and a scheme with a ``ref``
+used. A stage becomes the selector it points at, and a scheme with a ``ref``
 default passes ``branch:<ref>`` when the URI has no selector. With ``version:``,
 only the version is passed.
 
@@ -62,16 +64,18 @@ match the whole expression is refused, so that names such as lakeFS
 repository names stay valid and cannot run together.
 
 Entries send one logical name, or every name under a prefix, somewhere other
-than the template of its scheme::
+than the template of its scheme:
 
-    entries:
-      "code://acme/tokenizer/prod":
-        target: "github://acme/tokenizer/{path}?at=branch:prod"
-      "code://acme/tokenizer/prod/weights":
-        target: "hf://models/acme/tokenizer/{path}"
-      "data+table://acme/shared/prod/corpora":
-        target: "lakefs-acme://acme-corpora/{ref}/{path}"
-        ref: main
+```yaml
+entries:
+  "code://acme/tokenizer/prod":
+    target: "github://acme/tokenizer/{path}?at=branch:prod"
+  "code://acme/tokenizer/prod/weights":
+    target: "hf://models/acme/tokenizer/{path}"
+  "data+table://acme/shared/prod/corpora":
+    target: "lakefs-acme://acme-corpora/{ref}/{path}"
+    ref: main
+```
 
 - The longest key that is a prefix of the URI wins, by whole parts. A URI
   that no key matches goes to the template of its scheme.
@@ -84,7 +88,7 @@ than the template of its scheme::
 - ``ts:TIME`` keeps the branch of the target. A target that names a branch in
   ``?at=`` gives it as ``ts_branch``, as a template does. A target fixed to a
   tag or a commit refuses ``ts:``.
-- A target whose store is a bucket follows the bucket rules above:
+- A target whose store is a bucket follows the bucket rules above.
   ``commit:`` and ``version:`` keep ``{ref}`` at ``ref`` and go on as
   ``?at=``, and ``tag:`` is refused. Any other store refuses ``version:``.
 - A stage of the URI comes first, and its selector then applies as above.
@@ -92,6 +96,7 @@ than the template of its scheme::
   fit the ``parts`` and ``match`` of the scheme as far as the key goes. The
   store of a target is fixed text.
 """
+
 from __future__ import annotations
 
 import re
@@ -114,7 +119,7 @@ _STORE_VALUE = re.compile(r"[a-z0-9]+")
 
 @dataclass(frozen=True)
 class Resolution:
-    """The answer of a lookup: the URI asked for, the physical URI it names, and how."""
+    """The answer of a lookup, holding the URI asked for, the physical URI it names, and how."""
 
     logical: Uri  # The URI asked for; for a physical URI, the URI itself
     physical: Uri  # The physical URI, whose scheme names a store
@@ -141,11 +146,14 @@ class Resolver(ABC):
 
 
 def _uses_ref(target: str) -> bool:
+    """Return True if a target template references the ref placeholder."""
     return any(f == "ref" for _, f, _, _ in string.Formatter().parse(target))
 
 
 @dataclass(frozen=True)
 class SchemeSpec:
+    """Validated configuration specification for one logical URI scheme."""
+
     name: str
     parts: tuple[str, ...]
     target: str
@@ -158,6 +166,7 @@ class SchemeSpec:
 
     @classmethod
     def from_config(cls, name: str, raw: object) -> SchemeSpec:
+        """Validate a raw scheme mapping from config and build a SchemeSpec."""
         where = f"schemes.{name}"
         if not isinstance(raw, dict):
             raise ResolveError(f"{where} must be a mapping")
@@ -227,8 +236,10 @@ class SchemeSpec:
             if store_field not in match:
                 raise ResolveError(f"{where}.target: {{{store_field}}} picks the store, so it needs a match pattern")
             if "-" not in scheme_part.replace("{" + store_field + "}", ""):
-                raise ResolveError(f"{where}.target: write the store name with fixed text and a '-', "
-                                   f"for example lakefs-{{{store_field}}}")
+                raise ResolveError(
+                    f"{where}.target: write the store name with fixed text and a '-', "
+                    f"for example lakefs-{{{store_field}}}"
+                )
         for part, pattern in match.items():
             if part == raw.get("rest"):
                 raise ResolveError(f"{where}.match: {part!r} is the rest name, which cannot take a pattern")
@@ -243,40 +254,58 @@ class SchemeSpec:
             raise ResolveError(f"{where}.tenant must be one of the parts {list(parts)}")
         if tenant is not None and store_field is not None and tenant != store_field:
             # Else acme's URI could name another tenant's store.
-            raise ResolveError(f"{where}: the tenant part {tenant!r} must be the part that picks "
-                               f"the store, {store_field!r}")
-        return cls(name, tuple(parts), target, raw.get("rest"), raw.get("ref"),
-                   bool(raw.get("pass_selector", False)), tuple(patterns), store_field, tenant)
+            raise ResolveError(
+                f"{where}: the tenant part {tenant!r} must be the part that picks the store, {store_field!r}"
+            )
+        return cls(
+            name,
+            tuple(parts),
+            target,
+            raw.get("rest"),
+            raw.get("ref"),
+            bool(raw.get("pass_selector", False)),
+            tuple(patterns),
+            store_field,
+            tenant,
+        )
 
 
 @dataclass(frozen=True)
 class EntrySpec:
+    """Validated target override for one logical URI prefix."""
+
     key: Uri  # the logical prefix, with no selector
     target: str
     ref: str | None = None
 
     @property
     def parts(self) -> tuple[str, ...]:
+        """Return the authority and path segments of the entry key."""
         return (self.key.authority,) + self.key.segments
 
     @property
     def has_path(self) -> bool:
+        """Return True if the target template includes a path placeholder."""
         return "path" in _fields(self.target)
 
     @property
     def has_ref(self) -> bool:
+        """Return True if the target template includes a ref placeholder."""
         return "ref" in _fields(self.target)
 
     @property
     def store(self) -> str:
+        """Return the fixed store name from the entry target template."""
         return self.target.split("://", 1)[0]
 
     def format(self, path: str, ref: str | None) -> str:
+        """Format the target template with the relative path and reference."""
         target = self.target if path else self.target.replace("/{path}", "{path}")
         return target.format_map({"path": path, "ref": ref or ""})
 
 
 def _fields(template: str) -> list[str]:
+    """Return all format placeholder names present in a template string."""
     return [f for _, f, _, _ in string.Formatter().parse(template) if f is not None]
 
 
@@ -292,6 +321,7 @@ def _check_parts(spec: SchemeSpec, uri: Uri, given: tuple[str, ...]) -> None:
 
 
 def _entry(key: object, raw: object, specs: dict[str, SchemeSpec]) -> EntrySpec:
+    """Validate an entries section item and return its EntrySpec."""
     if not isinstance(key, str):
         raise ResolveError(f"entries: key {key!r} must be a URI string")
     where = f"entries.{key}"
@@ -329,10 +359,10 @@ def _entry(key: object, raw: object, specs: dict[str, SchemeSpec]) -> EntrySpec:
     if _fields(entry.store) or _fields(place):
         raise ResolveError(f"{where}.target: the store name and the first part after // must be fixed text")
     if entry.has_ref != (ref is not None):
-        raise ResolveError(f"{where}: a target with {{ref}} needs a ref, the default branch, "
-                           "and a ref needs {ref} in the target")
-    if ref is not None and (not isinstance(ref, str) or not ref or "{" in ref or "/" in ref
-                            or ref in (".", "..")):
+        raise ResolveError(
+            f"{where}: a target with {{ref}} needs a ref, the default branch, and a ref needs {{ref}} in the target"
+        )
+    if ref is not None and (not isinstance(ref, str) or not ref or "{" in ref or "/" in ref or ref in (".", "..")):
         raise ResolveError(f"{where}.ref must be a branch name without /, as it fills one part of the path")
     for path in ("", "x/y"):
         try:
@@ -351,9 +381,9 @@ class TemplateResolver(Resolver):
         self,
         schemes: dict | None = None,  # The schemes section: each logical scheme's parts, target and rules
         stages: dict | None = None,  # The stages section: for each logical URI, stage names and their selectors
-        tenant: str | None = None,  # The tenant of the catalog; a scheme with tenant: refuses another tenant's URIs. None serves every tenant
+        tenant: str | None = None,  # Catalog tenant; None serves every tenant
         entries: dict | None = None,  # The entries section: targets for one logical name or a prefix
-        refs_in_path: Callable[[str], bool | None] | None = None,  # Given a store name: False for a bucket, which keeps only branches in its path, True for a store such as lakeFS, None for a name it does not know. None takes every store to keep refs in its path
+        refs_in_path: Callable[[str], bool | None] | None = None,  # Store lookup returning False for buckets
     ):
         self.tenant = tenant
         self.refs_in_path = refs_in_path
@@ -395,6 +425,7 @@ class TemplateResolver(Resolver):
         return ask is not None and ask(store) is False
 
     def _stage(self, uri: Uri, name: str) -> Selector:
+        """Look up a named stage selector for a logical URI."""
         key = str(uri.without_selector())
         pointers = self.stages.get(key)
         if not isinstance(pointers, dict) or name not in pointers:
@@ -429,8 +460,11 @@ class TemplateResolver(Resolver):
     def resolve(
         self,
         uri: Uri,  # A logical URI of a configured scheme
-    ) -> Resolution:  # The physical URI from the entry or the template, and the steps taken; ResolveError when the URI does not fit
-        """Resolve a URI through the entry with the longest matching key, or else the template of its scheme. A stage: selector becomes the selector it points at."""
+    ) -> Resolution:  # Resolved physical URI and steps; ResolveError if invalid
+        """Resolve a URI through the longest matching entry or its scheme template.
+
+        A stage: selector becomes the selector it points at.
+        """
         spec = self.specs.get(uri.scheme)
         if spec is None:
             raise ResolveError(f"no logical scheme {uri.scheme!r} in the configuration")
@@ -442,8 +476,9 @@ class TemplateResolver(Resolver):
         if self.tenant is not None and spec.tenant and spec.tenant not in named:
             raise ResolveError(f"{uri} is too short to name its {spec.tenant}; this catalog is for {self.tenant}")
         if self.tenant is not None and spec.tenant and named[spec.tenant] != self.tenant:
-            raise ResolveError(f"{uri}: {spec.tenant} {named[spec.tenant]!r} is another tenant; "
-                               f"this catalog is for {self.tenant}")
+            raise ResolveError(
+                f"{uri}: {spec.tenant} {named[spec.tenant]!r} is another tenant; this catalog is for {self.tenant}"
+            )
         _check_parts(spec, uri, given)
         entry = self._match(uri, given)
         if entry is not None:
@@ -453,11 +488,14 @@ class TemplateResolver(Resolver):
             raise ResolveError(f"{uri} does not match {spec.name}://{shape}")
 
         def q(v: str) -> str:
+            """Percent-encode a template value while preserving safe URI characters."""
             return quote(v, safe=_SAFE.replace("&", ""))
 
         if spec.store_field and not _STORE_VALUE.fullmatch(named[spec.store_field]):
-            raise ResolveError(f"{uri}: {spec.store_field} {named[spec.store_field]!r} picks the store, "
-                               "so it must be lowercase letters and digits only")
+            raise ResolveError(
+                f"{uri}: {spec.store_field} {named[spec.store_field]!r} picks the store, "
+                "so it must be lowercase letters and digits only"
+            )
         values: dict[str, str] = {k: q(v) for k, v in named.items()}
         if spec.rest:
             values[spec.rest] = "/".join(q(v) for v in given[n:])
@@ -483,17 +521,19 @@ class TemplateResolver(Resolver):
         extra = None  # a fixed version that a bucket takes in ?at=
         # On a bucket only a branch stands in the path, so a fixed version
         # leaves {ref} at the default, even when {at} places the selector.
-        fixed = bucket and sel is not None and (
-            sel.kind == "commit" or (sel.kind == "version" and "version" not in fields))
+        fixed = (
+            bucket and sel is not None and (sel.kind == "commit" or (sel.kind == "version" and "version" not in fields))
+        )
         if bucket and sel and sel.kind == "tag":
-            raise ResolveError(f"{uri}: {spec.name} goes to a bucket, which has no tags; "
-                               "use commit: or version:")
+            raise ResolveError(f"{uri}: {spec.name} goes to a bucket, which has no tags; use commit: or version:")
         if fixed:
             if "at" not in fields:
                 extra = sel
             if "ref" in fields and default is None:
-                raise ResolveError(f"{uri}: {spec.name} goes to a bucket, which keeps {sel.kind}: in ?at=, "
-                                   "so its {ref} needs a ref, the default branch")
+                raise ResolveError(
+                    f"{uri}: {spec.name} goes to a bucket, which keeps {sel.kind}: in ?at=, "
+                    "so its {ref} needs a ref, the default branch"
+                )
         ref_sel = sel if sel and sel.kind in _REF_KINDS and not fixed else default
         if ref_sel:
             values["ref"] = q(ref_sel.value)
@@ -504,8 +544,9 @@ class TemplateResolver(Resolver):
         if sel and sel.kind != "ts" and not (fixed or spec.pass_selector or "at" in fields):
             place = "version" if sel.kind == "version" else "ref"
             if place not in fields:
-                raise ResolveError(f"{uri}: the target of {spec.name} has no {{{place}}} and no ?at=, "
-                                   f"so {sel} would be dropped")
+                raise ResolveError(
+                    f"{uri}: the target of {spec.name} has no {{{place}}} and no ?at=, so {sel} would be dropped"
+                )
         sel = sel or default
         if sel:
             values["at"] = q(str(sel))
@@ -513,9 +554,7 @@ class TemplateResolver(Resolver):
         try:
             text = spec.target.format_map(values)
         except KeyError as e:
-            raise ResolveError(
-                f"{spec.name} target needs {{{e.args[0]}}}, which {uri} does not give"
-            ) from None
+            raise ResolveError(f"{spec.name} target needs {{{e.args[0]}}}, which {uri} does not give") from None
         except (ValueError, IndexError, AttributeError) as e:
             raise ResolveError(f"{spec.name} target is not a valid template: {e}") from None
         try:
@@ -547,18 +586,20 @@ class TemplateResolver(Resolver):
         return sel
 
     def _resolve_entry(self, uri: Uri, given: tuple[str, ...], entry: EntrySpec) -> Resolution:
+        """Resolve a logical URI against a matched EntrySpec."""
         via: list[str] = []
         sel = self._selector(uri, via)
         bucket = self._bucket(entry.store)
         if sel and sel.kind not in _REF_KINDS and sel.kind != "ts" and not (bucket and sel.kind == "version"):
             raise ResolveError(f"{uri}: an entry takes branch:, tag:, commit:, ts: or stage:, not {sel.kind}:")
         if bucket and sel and sel.kind == "tag":
-            raise ResolveError(f"{uri}: the entry {entry.key} goes to a bucket, which has no tags; "
-                               "use commit: or version:")
+            raise ResolveError(
+                f"{uri}: the entry {entry.key} goes to a bucket, which has no tags; use commit: or version:"
+            )
         # A bucket keeps a fixed version in ?at=, so {ref} stays at the default branch.
         fixed = bucket and sel is not None and sel.kind in ("commit", "version")
         safe = _SAFE.replace("&", "")
-        path = "/".join(quote(v, safe=safe) for v in given[len(entry.parts):])
+        path = "/".join(quote(v, safe=safe) for v in given[len(entry.parts) :])
         ref = sel.value if sel and sel.kind in _REF_KINDS and not fixed else entry.ref
         try:
             physical = parse(entry.format(path, quote(ref, safe=safe) if ref else None))
@@ -568,8 +609,9 @@ class TemplateResolver(Resolver):
         if sel and own is not None and own.kind != "branch" and sel.kind != "commit":
             # A target fixed to a tag or a commit names one version. A run may
             # still fix another commit, but a branch or a time would move it.
-            raise ResolveError(f"{uri}: the entry {entry.key} is fixed to {own}, so it takes only commit:, "
-                               f"not {sel.kind}:")
+            raise ResolveError(
+                f"{uri}: the entry {entry.key} is fixed to {own}, so it takes only commit:, not {sel.kind}:"
+            )
         if sel and (fixed or (sel.kind in _REF_KINDS and not entry.has_ref)):
             physical = physical.with_selector(sel)
         elif sel and sel.kind == "ts":

@@ -6,13 +6,16 @@ from provcat.errors import UriError
 from provcat.timestamps import parse_ts
 
 
-@pytest.mark.parametrize("text, want", [
-    ("2026-10-01", datetime(2026, 10, 1, tzinfo=UTC)),
-    ("2026-10-01T12:30:00", datetime(2026, 10, 1, 12, 30, tzinfo=UTC)),
-    ("2026-10-01T12:30:00Z", datetime(2026, 10, 1, 12, 30, tzinfo=UTC)),
-    ("2026-10-01T18:00:00+05:30", datetime(2026, 10, 1, 12, 30, tzinfo=UTC)),
-    ("1793200661", datetime.fromtimestamp(1793200661, UTC)),
-])
+@pytest.mark.parametrize(
+    "text, want",
+    [
+        ("2026-10-01", datetime(2026, 10, 1, tzinfo=UTC)),
+        ("2026-10-01T12:30:00", datetime(2026, 10, 1, 12, 30, tzinfo=UTC)),
+        ("2026-10-01T12:30:00Z", datetime(2026, 10, 1, 12, 30, tzinfo=UTC)),
+        ("2026-10-01T18:00:00+05:30", datetime(2026, 10, 1, 12, 30, tzinfo=UTC)),
+        ("1793200661", datetime.fromtimestamp(1793200661, UTC)),
+    ],
+)
 def test_parse_ts(text, want):
     got = parse_ts(text)
     assert got == want and got.tzinfo == UTC

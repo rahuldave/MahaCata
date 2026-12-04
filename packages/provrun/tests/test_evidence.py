@@ -201,8 +201,7 @@ def test_with_no_provider_a_callers_span_gives_no_ids(tmp_path):
     are not the step's, so the event has none."""
     from opentelemetry import context, trace
 
-    remote = trace.NonRecordingSpan(trace.SpanContext(0xABC, 0xDEF, is_remote=True,
-                                                      trace_flags=trace.TraceFlags(1)))
+    remote = trace.NonRecordingSpan(trace.SpanContext(0xABC, 0xDEF, is_remote=True, trace_flags=trace.TraceFlags(1)))
     token = context.attach(trace.set_span_in_context(remote))
     try:
         rec = recorder(tmp_path)
@@ -216,8 +215,11 @@ def test_with_no_provider_a_callers_span_gives_no_ids(tmp_path):
 
 def test_the_recorder_owns_the_start_and_span_keys(tmp_path):
     rec = recorder(tmp_path)
-    with rec.step("model_called", "test", data={"started_at": "then", "parent_span_id": "f" * 16,
-                                                "trace_id": "x", "span_id": "y", "model": "m"}):
+    with rec.step(
+        "model_called",
+        "test",
+        data={"started_at": "then", "parent_span_id": "f" * 16, "trace_id": "x", "span_id": "y", "model": "m"},
+    ):
         pass
     [e] = read_events(tmp_path / "ev")
     assert e.data["started_at"] != "then" and e.data["model"] == "m"
@@ -283,6 +285,7 @@ def test_the_tracer_claims_no_schema_url(monkeypatch):
 
 
 # Each test below is one finding of the review of provevi's Phase 1.
+
 
 def test_a_store_that_is_falsy_is_still_used(tmp_path):
     from provevi import FileStore

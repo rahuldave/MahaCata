@@ -1,4 +1,5 @@
 """Where a run's spans go: the evidence, and the destinations that the policy approves."""
+
 import asyncio
 import gzip
 import threading
@@ -35,9 +36,15 @@ class Collector:
                 for rs in ExportTraceServiceRequest.FromString(body).resource_spans:
                     for ss in rs.scope_spans:
                         for sp in ss.spans:
-                            spans.append({"name": sp.name, "scope": ss.scope.name, "trace_id": sp.trace_id.hex(),
-                                          "attributes": {kv.key for kv in sp.attributes},
-                                          "events": len(sp.events)})
+                            spans.append(
+                                {
+                                    "name": sp.name,
+                                    "scope": ss.scope.name,
+                                    "trace_id": sp.trace_id.hex(),
+                                    "attributes": {kv.key for kv in sp.attributes},
+                                    "events": len(sp.events),
+                                }
+                            )
                 collector.requests.append({"path": self.path, "headers": dict(self.headers), "spans": spans})
                 self.send_response(200)
                 self.send_header("Content-Type", "application/x-protobuf")
@@ -75,13 +82,17 @@ def collector():
 
 
 def policy(collector, receives="names", libraries=None, kind="otlp", path="/v1/traces", extra=None):
-    return TelemetryPolicy.from_dict({
-        "version": 1,
-        "libraries": libraries or {"litellm": {"versions": ">=1", "telemetry": ["collector"]}},
-        "destinations": {"collector": {"kind": kind, "receives": receives, "endpoint": collector.url + path},
-                         **(extra or {})},
-        "hosts": ["127.0.0.1", "logfire.example"],
-    })
+    return TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "libraries": libraries or {"litellm": {"versions": ">=1", "telemetry": ["collector"]}},
+            "destinations": {
+                "collector": {"kind": kind, "receives": receives, "endpoint": collector.url + path},
+                **(extra or {}),
+            },
+            "hosts": ["127.0.0.1", "logfire.example"],
+        }
+    )
 
 
 def events(out, type_):
@@ -100,9 +111,17 @@ def test_an_approved_collector_gets_the_run_s_spans_at_its_level(catalog, runs, 
     assert {s["trace_id"] for s in collector.spans} == {read_events(out.folder / "evidence")[0].data["trace_id"]}
     model = next(s for s in collector.spans if s["name"] == "model_called")
     assert "gen_ai.usage.input_tokens" not in model["attributes"]  # usage is above names
-    assert created(out)["destinations"] == [{
-        "kind": "otlp", "variable": "OTEL_EXPORTER_OTLP_ENDPOINT", "url": collector.url, "destination": "collector",
-        "receives": "names", "sending": True, "note": ""}]
+    assert created(out)["destinations"] == [
+        {
+            "kind": "otlp",
+            "variable": "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "url": collector.url,
+            "destination": "collector",
+            "receives": "names",
+            "sending": True,
+            "note": "",
+        }
+    ]
     assert "h3ader" not in (out.folder / "evidence" / "events.jsonl").read_text()
 
 
@@ -206,8 +225,7 @@ def test_a_span_of_a_library_the_policy_does_not_approve_is_refused(catalog, run
     assert events(out, "span_recorded") == []
 
 
-def test_an_approved_library_s_spans_are_evidence_and_go_to_its_destinations(catalog, runs, collector,
-                                                                              monkeypatch):
+def test_an_approved_library_s_spans_are_evidence_and_go_to_its_destinations(catalog, runs, collector, monkeypatch):
     from pydantic_ai.messages import ModelResponse, TextPart
     from pydantic_ai.models.function import FunctionModel
 
@@ -244,14 +262,13 @@ def test_overlapping_runs_send_only_their_own_spans(catalog, runs, collector, mo
         kw = dict(catalog=catalog, runs_root=runs, org="acme", domain="benefits", env="dev", actor="tester")
         return await asyncio.gather(
             run_agent(AGENT, backend=seeing([]), policy=policy(collector), **kw),
-            run_agent(AGENT, backend=seeing([]), policy=TelemetryPolicy.deny_all(), **kw))
+            run_agent(AGENT, backend=seeing([]), policy=TelemetryPolicy.deny_all(), **kw),
+        )
 
     approved, denied = asyncio.run(both())
     trace_of = {o.run_id: read_events(o.folder / "evidence")[0].data["trace_id"] for o in (approved, denied)}
     assert {s["trace_id"] for s in collector.spans} == {trace_of[approved.run_id]}
     assert blocked(denied, "destination")
-
-
 
 
 def test_the_traces_headers_win_over_the_general_ones(catalog, runs, collector, monkeypatch):
@@ -283,6 +300,7 @@ def test_a_redirect_from_the_collector_is_not_followed(catalog, runs, collector,
 def test_grpc_without_its_exporter_sends_nothing(catalog, runs, collector, monkeypatch):
     try:
         import opentelemetry.exporter.otlp.proto.grpc  # noqa: F401
+
         pytest.skip("the gRPC exporter is installed")
     except ImportError:
         pass
@@ -320,6 +338,7 @@ def test_grpc_takes_an_upper_case_http_scheme_as_insecure(monkeypatch):
 
 
 # ---- what the review found -------------------------------------------------------
+
 
 def test_warnings_as_errors_do_not_break_the_run_s_end(catalog, runs, collector, monkeypatch):
     import os
@@ -403,8 +422,9 @@ def test_the_user_s_logfire_off_switch_is_kept(catalog, runs, collector, monkeyp
 
 
 def test_a_namespace_package_s_scope_names_its_own_distribution():
-    assert destinations._names("opentelemetry.exporter.otlp.proto.common.trace_encoder") == \
-        ["opentelemetry-exporter-otlp-proto-common"]
+    assert destinations._names("opentelemetry.exporter.otlp.proto.common.trace_encoder") == [
+        "opentelemetry-exporter-otlp-proto-common"
+    ]
     assert destinations._names("opentelemetry.sdk.trace") == ["opentelemetry-sdk"]
 
 
@@ -419,10 +439,16 @@ def _span(name, attributes=None, link_attributes=None, scope_attributes=None):
     from opentelemetry.trace import Link, SpanContext, Status, StatusCode
 
     ctx = SpanContext(trace_id=1, span_id=2, is_remote=False)
-    return ReadableSpan(name=name, context=ctx, attributes=attributes or {},
-                        links=[Link(SpanContext(trace_id=3, span_id=4, is_remote=False), link_attributes or {})],
-                        status=Status(StatusCode.ERROR, "the prompt was: secret"), start_time=1, end_time=2,
-                        instrumentation_scope=InstrumentationScope("lib", "1.0", None, scope_attributes or {}))
+    return ReadableSpan(
+        name=name,
+        context=ctx,
+        attributes=attributes or {},
+        links=[Link(SpanContext(trace_id=3, span_id=4, is_remote=False), link_attributes or {})],
+        status=Status(StatusCode.ERROR, "the prompt was: secret"),
+        start_time=1,
+        end_time=2,
+        instrumentation_scope=InstrumentationScope("lib", "1.0", None, scope_attributes or {}),
+    )
 
 
 def test_below_bodies_links_scope_status_and_name_are_cut():
@@ -456,6 +482,7 @@ def test_a_span_name_that_may_hold_text_goes_to_the_payload():
 
 # ---- what the second review found -----------------------------------------------
 
+
 def test_an_exporter_that_cannot_be_built_does_not_fail_the_run(catalog, runs, collector, monkeypatch):
     def old(*a, **k):
         raise TypeError("unexpected keyword argument 'channel_options'")
@@ -488,8 +515,9 @@ def test_a_span_that_ends_as_the_run_closes_is_dropped_quietly(collector, recwar
         recorder = None
 
     routes = destinations.Routes(Telemetry())
-    route = destinations.Route("otlp", "OTEL_EXPORTER_OTLP_ENDPOINT", collector.url,
-                               destination=Telemetry.policy.destinations["collector"])
+    route = destinations.Route(
+        "otlp", "OTEL_EXPORTER_OTLP_ENDPOINT", collector.url, destination=Telemetry.policy.destinations["collector"]
+    )
     route.processor, route.sent = destinations._processor(destinations._HttpExporter(collector.url, {}))
     routes.routes.append(route)
     routes.close()
@@ -509,11 +537,17 @@ def test_the_run_s_end_waits_once_for_all_places(catalog, runs, monkeypatch):
     monkeypatch.setenv("LOGFIRE_BASE_URL", hanging[1].url)
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_TIMEOUT", "30000")
     monkeypatch.setattr(destinations, "FLUSH_MILLIS", 1000)
-    both = TelemetryPolicy.from_dict({
-        "version": 1, "libraries": {},
-        "destinations": {"c": {"kind": "otlp", "receives": "names", "endpoint": hanging[0].url + "/v1/traces"},
-                         "l": {"kind": "logfire", "receives": "names", "endpoint": hanging[1].url}},
-        "hosts": ["127.0.0.1"]})
+    both = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "libraries": {},
+            "destinations": {
+                "c": {"kind": "otlp", "receives": "names", "endpoint": hanging[0].url + "/v1/traces"},
+                "l": {"kind": "logfire", "receives": "names", "endpoint": hanging[1].url},
+            },
+            "hosts": ["127.0.0.1"],
+        }
+    )
     started = time.monotonic()
     try:
         with pytest.warns(UserWarning, match="spans were not sent"):
@@ -525,8 +559,18 @@ def test_the_run_s_end_waits_once_for_all_places(catalog, runs, monkeypatch):
     assert time.monotonic() - started < 5
 
 
-@pytest.mark.parametrize("name", ["GET /users/alice", "mail alice@example.com", "set key=value", "token=abc",
-                                  "https://u:pw@host", "ns:model@tag", "/home/alice"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GET /users/alice",
+        "mail alice@example.com",
+        "set key=value",
+        "token=abc",
+        "https://u:pw@host",
+        "ns:model@tag",
+        "/home/alice",
+    ],
+)
 def test_a_path_or_an_address_is_not_a_span_name(name):
     assert destinations._cut(_span(name), "names").name == "lib"
 
@@ -541,8 +585,8 @@ def test_a_scope_that_is_no_module_keeps_its_whole_name():
     assert destinations._names("litellm") == ["litellm"]
 
 
-
 # ---- provevi's checks: the senders decide as the copy in MLflow does ---------------
+
 
 @pytest.mark.parametrize("scope", ["pydantic_ai.evil", "pydantic-ai-fake", "opentelemetry.instrumentation.nothere"])
 def test_a_scope_that_no_installed_package_shows_is_refused(catalog, runs, collector, monkeypatch, scope):
@@ -554,8 +598,10 @@ def test_a_scope_that_no_installed_package_shows_is_refused(catalog, runs, colle
         return reply()
 
     monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.url)
-    libraries = {name: {"versions": ">=0", "telemetry": ["collector"]}
-                 for name in ("litellm", "pydantic-ai", "pydantic-ai-slim", "opentelemetry-sdk")}
+    libraries = {
+        name: {"versions": ">=0", "telemetry": ["collector"]}
+        for name in ("litellm", "pydantic-ai", "pydantic-ai-slim", "opentelemetry-sdk")
+    }
     out = run(catalog, runs, backend=LiteLLMBackend(claims), policy=policy(collector, libraries=libraries))
     assert out.status == "completed", out.error
     assert {s["scope"] for s in collector.spans} == {"provrun"}
@@ -571,9 +617,16 @@ def test_an_installed_package_s_scope_keeps_its_names():
 
 
 def test_below_bodies_a_value_that_is_not_plain_is_left_out():
-    span = _span("chat", {"gen_ai.request.model": "gpt-4o", "gen_ai.system": "https://u:pw@host",
-                          "gen_ai.operation.name": "token=abc", "gen_ai.usage.input_tokens": 3},
-                 link_attributes={"gen_ai.request.model": "/home/alice/model"})
+    span = _span(
+        "chat",
+        {
+            "gen_ai.request.model": "gpt-4o",
+            "gen_ai.system": "https://u:pw@host",
+            "gen_ai.operation.name": "token=abc",
+            "gen_ai.usage.input_tokens": 3,
+        },
+        link_attributes={"gen_ai.request.model": "/home/alice/model"},
+    )
     cut = destinations._cut(span, "usage")
     assert dict(cut.attributes) == {"gen_ai.request.model": "gpt-4o", "gen_ai.usage.input_tokens": 3}
     assert dict(cut.links[0].attributes) == {}
@@ -581,13 +634,21 @@ def test_below_bodies_a_value_that_is_not_plain_is_left_out():
 
 
 def test_below_bodies_a_model_name_may_have_more_slashes_and_nothing_else_may():
-    span = _span("chat", {"gen_ai.request.model": "openrouter/meta-llama/llama-3-70b",
-                          "gen_ai.system": "tmp/a/b", "gen_ai.response.model": "a/b/c://x"})
+    span = _span(
+        "chat",
+        {
+            "gen_ai.request.model": "openrouter/meta-llama/llama-3-70b",
+            "gen_ai.system": "tmp/a/b",
+            "gen_ai.response.model": "a/b/c://x",
+        },
+    )
     cut = destinations._cut(span, "names")
     assert dict(cut.attributes) == {"gen_ai.request.model": "openrouter/meta-llama/llama-3-70b"}
 
 
-@pytest.mark.parametrize("path", ["home/alice/.ssh/id_rsa", "Users/alice/notes/a.txt", "C:/Users/alice/x", "a/../../etc"])
+@pytest.mark.parametrize(
+    "path", ["home/alice/.ssh/id_rsa", "Users/alice/notes/a.txt", "C:/Users/alice/x", "a/../../etc"]
+)
 def test_below_bodies_a_file_path_under_a_model_key_is_left_out(path):
     # Guards provevi: a model key lets more slashes through, but not these.
     cut = destinations._cut(_span("chat", {"gen_ai.request.model": path}), "names")
@@ -606,3 +667,31 @@ def test_a_scope_s_names_are_quick_after_the_first():
         assert destinations._names("pydantic_ai") == ["pydantic-ai", "pydantic-ai-slim"]
     assert time.monotonic() - started < 0.5
     assert span_libraries.cache_info().hits - hits == 100
+
+
+def test_grpc_exporter_builds_with_filtered_headers_and_proxy_option(monkeypatch):
+    import sys
+    import types
+
+    built = {}
+
+    class FakeGrpcExporter:
+        def __init__(self, **kw):
+            built.update(kw)
+            self._headers = (("leaked", "1"),)
+
+    pkg = types.ModuleType("opentelemetry.exporter.otlp.proto.grpc")
+    mod = types.ModuleType("opentelemetry.exporter.otlp.proto.grpc.trace_exporter")
+    mod.OTLPSpanExporter = FakeGrpcExporter
+    monkeypatch.setitem(sys.modules, "opentelemetry.exporter.otlp.proto.grpc", pkg)
+    monkeypatch.setitem(sys.modules, "opentelemetry.exporter.otlp.proto.grpc.trace_exporter", mod)
+
+    exporter = destinations._otlp_exporter(
+        "grpc",
+        "http://127.0.0.1:4317",
+        {"OTEL_EXPORTER_OTLP_HEADERS": "x-api-key=ok,host=evil"},
+    )
+    assert built["endpoint"] == "http://127.0.0.1:4317"
+    assert built["insecure"] is True
+    assert built["channel_options"] == (("grpc.enable_http_proxy", 0),)
+    assert exporter._headers == (("x-api-key", "ok"),)

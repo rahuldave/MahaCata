@@ -1,4 +1,5 @@
 """Read logical URIs through fsspec, as pandas and other libraries do."""
+
 import fsspec
 
 from provcat import Catalog

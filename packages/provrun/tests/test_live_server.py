@@ -1,4 +1,5 @@
 """The FastAPI example of a live feed, packages/provrun/examples/live_server.py, with no network and no keys."""
+
 import asyncio
 import importlib.util
 import json
@@ -35,7 +36,9 @@ def load():
 def app(tmp_path, docs, catalog, runs):
     f = tmp_path / "run.yaml"
     f.write_text(RUN.replace("INPUT", f"file://{docs}/report.txt"))
-    viewer = TelemetryPolicy.from_dict({"version": 1, "destinations": {"browser": {"kind": "live", "receives": "names"}}})
+    viewer = TelemetryPolicy.from_dict(
+        {"version": 1, "destinations": {"browser": {"kind": "live", "receives": "names"}}}
+    )
     return load().make_app(f, catalog=catalog, runs_root=runs, policy=viewer)
 
 

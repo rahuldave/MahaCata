@@ -232,9 +232,15 @@ span = {
 for level in ("names", "usage", "bodies"):
     print(level, sorted(attributes_for(span, level)))
 
-policy = TelemetryPolicy.from_dict({"version": 1, "destinations": {
-    "collector": {"kind": "otlp", "receives": "usage", "endpoint": "https://otel.example.com/v1/traces"}},
-    "hosts": ["otel.example.com"]})
+policy = TelemetryPolicy.from_dict(
+    {
+        "version": 1,
+        "destinations": {
+            "collector": {"kind": "otlp", "receives": "usage", "endpoint": "https://otel.example.com/v1/traces"}
+        },
+        "hosts": ["otel.example.com"],
+    }
+)
 print(policy.narrow({"destinations": {"collector": {"receives": "names"}}}).destinations["collector"].receives)
 try:
     policy.narrow({"destinations": {"collector": {"receives": "bodies"}}})
@@ -260,14 +266,16 @@ This program matches three URLs against a policy with two destinations:
 ```python
 from provevi import TelemetryPolicy, otlp_traces_target
 
-policy = TelemetryPolicy.from_dict({
-    "version": 1,
-    "destinations": {
-        "collector": {"kind": "otlp", "receives": "usage", "endpoint": "https://otel.example.com/v1/traces"},
-        "tracking": {"kind": "mlflow", "receives": "bodies", "endpoint": "postgresql://db.example.com/mlflow"},
-    },
-    "hosts": ["otel.example.com", "db.example.com"],
-})
+policy = TelemetryPolicy.from_dict(
+    {
+        "version": 1,
+        "destinations": {
+            "collector": {"kind": "otlp", "receives": "usage", "endpoint": "https://otel.example.com/v1/traces"},
+            "tracking": {"kind": "mlflow", "receives": "bodies", "endpoint": "postgresql://db.example.com/mlflow"},
+        },
+        "hosts": ["otel.example.com", "db.example.com"],
+    }
+)
 protocol, url = otlp_traces_target({"OTEL_EXPORTER_OTLP_ENDPOINT": "https://OTEL.example.com:443/"})
 print(protocol, url, "->", policy.match_destination("otlp", url).name)
 print(policy.match_destination("mlflow", "postgresql+psycopg://u:pw@db.example.com:5432/mlflow").name)
@@ -358,11 +366,18 @@ A run's experiment and its parent run show at `names` too, when they are plain. 
 from provevi import EvidenceEvent, shown_at
 
 pin = "experiment://acme/risk/dev/credit/revenue?at=commit:7311e8221f7268c0"
-for data in ({"agent": "q", "experiment": "experiment://acme/risk/dev/credit/revenue", "experiment_pin": pin,
-              "parent_run": "run-20261109T221005Z-0a1b2c3d"},
-             {"agent": "q", "experiment": "experiment://acme/risk/dev/credit/revenue?at=branch:jane-review"}):
-    event = EvidenceEvent("run-20261109T221010Z-4e5f6a7b", 0, "2026-11-09T22:10:10.000000Z", "run_created",
-                          "RunContext", "you", (), data)
+for data in (
+    {
+        "agent": "q",
+        "experiment": "experiment://acme/risk/dev/credit/revenue",
+        "experiment_pin": pin,
+        "parent_run": "run-20261109T221005Z-0a1b2c3d",
+    },
+    {"agent": "q", "experiment": "experiment://acme/risk/dev/credit/revenue?at=branch:jane-review"},
+):
+    event = EvidenceEvent(
+        "run-20261109T221010Z-4e5f6a7b", 0, "2026-11-09T22:10:10.000000Z", "run_created", "RunContext", "you", (), data
+    )
     print(shown_at(event, "names")["data"])
 ```
 

@@ -1,11 +1,6 @@
-import os
-import tarfile
-
 import pytest
 
-from provcat import Catalog, NotFound, OfflineMiss, UriError
-from provcat import StoreError
-from conftest import SHA_A, SHA_B
+from provcat import Catalog
 
 
 def cat(github, tmp_path, offline=False):
@@ -47,5 +42,7 @@ def test_gh_cli_is_asked_for_the_api_host(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     assert GithubStore("github", {"api_url": "https://ghe.example.com/api/v3"}).token == "tok"
     assert GithubStore("github", {}).token == "tok"
-    assert calls == [["gh", "auth", "token", "--hostname", "ghe.example.com"],
-                     ["gh", "auth", "token", "--hostname", "github.com"]]
+    assert calls == [
+        ["gh", "auth", "token", "--hostname", "ghe.example.com"],
+        ["gh", "auth", "token", "--hostname", "github.com"],
+    ]

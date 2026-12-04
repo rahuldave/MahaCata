@@ -25,11 +25,18 @@ class FakeHub:
     def __init__(self):
         self.branches = {"main": S3, "dev": S2}
         self.tags = {"v1": TAG}
-        self.history = {"main": [(S3, datetime(2026, 3, 1, tzinfo=UTC)), (S2, datetime(2026, 2, 1, tzinfo=UTC)),
-                                 (S1, datetime(2026, 1, 1, tzinfo=UTC))],
-                        "dev": [(S2, datetime(2026, 2, 1, tzinfo=UTC)), (S1, datetime(2026, 1, 1, tzinfo=UTC))]}
-        self.files = {sha: {"README.md": b"readme " + sha.encode(), "data/a.txt": b"a",
-                            "data/sub/b.bin": b"big " * 100} for sha in (S1, S2, S3, TAG)}
+        self.history = {
+            "main": [
+                (S3, datetime(2026, 3, 1, tzinfo=UTC)),
+                (S2, datetime(2026, 2, 1, tzinfo=UTC)),
+                (S1, datetime(2026, 1, 1, tzinfo=UTC)),
+            ],
+            "dev": [(S2, datetime(2026, 2, 1, tzinfo=UTC)), (S1, datetime(2026, 1, 1, tzinfo=UTC))],
+        }
+        self.files = {
+            sha: {"README.md": b"readme " + sha.encode(), "data/a.txt": b"a", "data/sub/b.bin": b"big " * 100}
+            for sha in (S1, S2, S3, TAG)
+        }
         self.lfs = {"data/sub/b.bin"}  # paths that Xet or Git LFS keeps
         self.page_size = hfmod._PAGE
         self.calls: list[tuple] = []
@@ -57,12 +64,13 @@ class FakeHub:
     def commits(self, kind, repo, branch, page):
         self.calls.append(("commits", branch, page))
         h = self.history[branch]
-        return h[page * self.page_size:(page + 1) * self.page_size]
+        return h[page * self.page_size : (page + 1) * self.page_size]
 
     def _item(self, sha, path):
         data = self.files[sha][path]
-        return Item(path, "file", len(data), hashlib.sha256(data).hexdigest() if path in self.lfs else None,
-                    _blob(data))
+        return Item(
+            path, "file", len(data), hashlib.sha256(data).hexdigest() if path in self.lfs else None, _blob(data)
+        )
 
     def info(self, kind, repo, commit, path):
         self.calls.append(("info", commit, path))
@@ -80,7 +88,7 @@ class FakeHub:
         for f in sorted(self.files[commit]):
             if not f.startswith(prefix):
                 continue
-            rest = f[len(prefix):]
+            rest = f[len(prefix) :]
             if recursive or "/" not in rest:
                 out.append(self._item(commit, f))
             else:
@@ -110,6 +118,7 @@ def sha_of(uri):
 
 
 # pins
+
 
 def test_pin_default_branch_tag_and_commit(tmp_path, hub):
     c = cat(tmp_path, hub)
@@ -203,6 +212,7 @@ def test_bad_uris(tmp_path, hub):
 
 # stat and list
 
+
 def test_stat_file_folder_root_and_missing(tmp_path, hub):
     c = cat(tmp_path, hub)
     e = c.stat(REPO + "/data/sub/b.bin")
@@ -224,6 +234,7 @@ def test_list_gives_children(tmp_path, hub):
 
 
 # fetch
+
 
 def test_fetch_file_is_cached_by_commit(tmp_path, hub):
     c = cat(tmp_path, hub)
@@ -309,6 +320,7 @@ def test_writes_are_refused(tmp_path, hub):
 
 # the real Hub class, without the network
 
+
 def test_token_env(monkeypatch):
     made = []
     monkeypatch.setattr(hfmod, "Hub", lambda endpoint, token, timeout: made.append((endpoint, token)) or object())
@@ -322,24 +334,28 @@ def test_token_env(monkeypatch):
 
 def _http_error(cls, code):
     import httpx2
+
     req = httpx2.Request("GET", "https://huggingface.co/api/x")
     return cls("boom", response=httpx2.Response(code, request=req))
 
 
 def test_hub_errors_become_provcat_errors():
     from huggingface_hub import errors
+
     hub = hfmod.Hub(None, False)
     uri = "hf://datasets/a/b"
-    cases = [(_http_error(errors.GatedRepoError, 403), StoreError, "gated"),
-             (_http_error(errors.RepositoryNotFoundError, 404), NotFound, "not found"),
-             (_http_error(errors.RevisionNotFoundError, 404), NotFound, "not found"),
-             (_http_error(errors.HfHubHTTPError, 401), StoreError, "HF_TOKEN"),
-             (_http_error(errors.HfHubHTTPError, 500), StoreError, "said 500"),
-             (errors.HTTPError("connection refused"), StoreError, "cannot read"),
-             (KeyError("id"), StoreError, "unexpected shape"),
-             (RuntimeError("Task error: File reconstruction error"), StoreError, "cannot read"),  # hf_xet
-             (errors.HFValidationError("bad repo id"), UriError, "not a Hugging Face repository name"),
-             (errors.OfflineModeIsEnabled("offline"), StoreError, "HF_HUB_OFFLINE")]
+    cases = [
+        (_http_error(errors.GatedRepoError, 403), StoreError, "gated"),
+        (_http_error(errors.RepositoryNotFoundError, 404), NotFound, "not found"),
+        (_http_error(errors.RevisionNotFoundError, 404), NotFound, "not found"),
+        (_http_error(errors.HfHubHTTPError, 401), StoreError, "HF_TOKEN"),
+        (_http_error(errors.HfHubHTTPError, 500), StoreError, "said 500"),
+        (errors.HTTPError("connection refused"), StoreError, "cannot read"),
+        (KeyError("id"), StoreError, "unexpected shape"),
+        (RuntimeError("Task error: File reconstruction error"), StoreError, "cannot read"),  # hf_xet
+        (errors.HFValidationError("bad repo id"), UriError, "not a Hugging Face repository name"),
+        (errors.OfflineModeIsEnabled("offline"), StoreError, "HF_HUB_OFFLINE"),
+    ]
     for exc, want, text in cases:
         with pytest.raises(want, match=text):
             with hub.errors(uri):
@@ -348,18 +364,29 @@ def test_hub_errors_become_provcat_errors():
 
 def test_missing_extra(monkeypatch):
     import sys
+
     monkeypatch.setitem(sys.modules, "huggingface_hub", None)
     with pytest.raises(StoreError, match=r"provcat\[hf\]"):
         hfmod.HfStore("hf", {"token_env": []}).hub
 
 
 def test_logical_ts_keeps_the_branch(tmp_path, hub):
-    cfg = {"schemes": {"data": {"parts": ["org", "repo", "env"], "rest": "path",
-                                "target": "hf://datasets/{org}/{repo}/{path}", "ref": "{env}"}}}
+    cfg = {
+        "schemes": {
+            "data": {
+                "parts": ["org", "repo", "env"],
+                "rest": "path",
+                "target": "hf://datasets/{org}/{repo}/{path}",
+                "ref": "{env}",
+            }
+        }
+    }
     c = Catalog(cfg, cache_root=tmp_path / "cache")
     c.stores["hf"].hub = hub
-    assert str(c.resolve("data://acme/wiki/dev/x?at=ts:2026-04-01").physical) == \
-        "hf://datasets/acme/wiki/x?at=ts:dev@2026-04-01"
+    assert (
+        str(c.resolve("data://acme/wiki/dev/x?at=ts:2026-04-01").physical)
+        == "hf://datasets/acme/wiki/x?at=ts:dev@2026-04-01"
+    )
     assert sha_of(c.pin("data://acme/wiki/dev/README.md?at=ts:2026-04-01")) == S2
 
 

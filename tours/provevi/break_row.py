@@ -1,4 +1,5 @@
 """Delete one event of a run from the evidence file, to show that the check finds it."""
+
 import sqlite3
 import sys
 

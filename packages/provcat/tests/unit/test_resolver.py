@@ -16,8 +16,12 @@ SCHEMES = {
         "parts": ["org", "team", "env", "project", "model_name"],
         "target": "lakefs://model-{model_name}/main/{project}/versions/v{version}",
     },
-    "code": {"parts": ["owner", "repo"], "rest": "path", "target": "github://{owner}/{repo}/{path}",
-             "pass_selector": True},
+    "code": {
+        "parts": ["owner", "repo"],
+        "rest": "path",
+        "target": "github://{owner}/{repo}/{path}",
+        "pass_selector": True,
+    },
 }
 TABLE = "data+table://acme/shared/prod/agreements/qa_outputs"
 STAGES = {TABLE: {"production": "commit:b8a2f9c", "loop": "stage:production"}}
@@ -67,8 +71,15 @@ def test_ts_keeps_the_default_ref_and_goes_to_the_store():
 
 
 def test_ts_carries_the_branch_when_the_target_has_no_ref():
-    schemes = {"code": {"parts": ["owner", "repo", "env"], "rest": "path", "target": "github://{owner}/{repo}/{path}",
-                        "ref": "{env}", "pass_selector": True}}
+    schemes = {
+        "code": {
+            "parts": ["owner", "repo", "env"],
+            "rest": "path",
+            "target": "github://{owner}/{repo}/{path}",
+            "ref": "{env}",
+            "pass_selector": True,
+        }
+    }
     res = TemplateResolver(schemes, {}).resolve(parse("code://o/r/dev/a.txt?at=ts:2026-01-01"))
     assert str(res.physical) == "github://o/r/a.txt?at=ts:2026-01-01" and res.ts_branch == "dev"
     # A target with {ref} puts the branch in the path, so there is nothing to carry.
@@ -85,8 +96,10 @@ def test_ts_on_a_lakefs_target_without_ref_stays_a_time():
     # Review finding 1: the branch was added for every store, and lakeFS
     # cannot read ts:dev@TIME.
     schemes = {"t": {"parts": ["env", "name"], "target": "lakefs://repo/{env}/{name}", "ref": "{env}"}}
-    c = Catalog({"stores": {"lakefs": {"driver": "lakefs", "endpoint_url": "http://127.0.0.1:1"}},
-                 "schemes": schemes}, cache_root="/nonexistent")
+    c = Catalog(
+        {"stores": {"lakefs": {"driver": "lakefs", "endpoint_url": "http://127.0.0.1:1"}}, "schemes": schemes},
+        cache_root="/nonexistent",
+    )
     assert str(c.resolve("t://dev/x?at=ts:2026-01-01").physical) == "lakefs://repo/dev/x?at=ts:2026-01-01"
 
 
@@ -202,13 +215,20 @@ def test_example_config_gives_each_org_its_own_repositories():
         return str(cat.resolver.resolve(parse(u)).physical)
 
     assert phys(TABLE) == "lakefs-acme://acme-data-shared/prod/tables/agreements/qa_outputs"
-    assert phys(TABLE + "?at=stage:production") == "lakefs-acme://acme-data-shared/b8a2f9c123456/tables/agreements/qa_outputs"
+    assert (
+        phys(TABLE + "?at=stage:production")
+        == "lakefs-acme://acme-data-shared/b8a2f9c123456/tables/agreements/qa_outputs"
+    )
     assert phys("data+table://globex/shared/dev/agreements/qa_outputs") == (
-        "lakefs-globex://globex-data-shared/dev/tables/agreements/qa_outputs")
+        "lakefs-globex://globex-data-shared/dev/tables/agreements/qa_outputs"
+    )
     assert phys("model://acme/ml/prod/churn/xgb?at=version:3") == "lakefs-acme://acme-ml-churn/prod/ml/models/xgb/v3"
-    assert phys("model://globex/ml/prod/churn/xgb?at=version:3") == "lakefs-globex://globex-ml-churn/prod/ml/models/xgb/v3"
+    assert (
+        phys("model://globex/ml/prod/churn/xgb?at=version:3") == "lakefs-globex://globex-ml-churn/prod/ml/models/xgb/v3"
+    )
     assert phys("artifact+prompt://acme/teams/prod/credit/default_v1") == (
-        "lakefs-acme://acme-ml-credit/prod/teams/prompts/default_v1")
+        "lakefs-acme://acme-ml-credit/prod/teams/prompts/default_v1"
+    )
     # The env is the GitHub branch, and a selector replaces it.
     # The example has stores for acme and globex only; any other org is refused.
     assert str(cat.resolve(TABLE).physical).startswith("lakefs-acme://")
@@ -222,8 +242,15 @@ def test_example_config_gives_each_org_its_own_repositories():
     with pytest.raises(ResolveError, match="org '-bad' does not match"):
         phys("code://-bad/x/prod/a")
     # Review of the code env, findings 2 and 3: GitHub and git name rules.
-    for bad in ("code://bad-/x/main/a", "code://a--b/x/main/a", "code://{}/x/main/a".format("a" * 40),
-                "code://o/r/main..x/a", "code://o/r/main.lock/a", "code://o/r/main./a", "code://o/r/@/a"):
+    for bad in (
+        "code://bad-/x/main/a",
+        "code://a--b/x/main/a",
+        "code://{}/x/main/a".format("a" * 40),
+        "code://o/r/main..x/a",
+        "code://o/r/main.lock/a",
+        "code://o/r/main./a",
+        "code://o/r/@/a",
+    ):
         with pytest.raises(ResolveError, match="does not match"):
             phys(bad)
     for good in ("code://{}/x/main/a".format("a" * 39), "code://o/r/_wip/a", "code://o/r/v1.2+build/a"):
@@ -243,16 +270,21 @@ def test_example_config_gives_each_org_its_own_repositories():
     org, longest = "o" * 20, phys("data+table://{}/{}/prod/f/n".format("o" * 20, "d" * 37))
     assert len(longest.split("/")[2]) == 63
     assert len(phys("model://{}/t/prod/{}/x?at=version:1".format(org, "p" * 39)).split("/")[2]) == 63
-    for bad in ("data+table://{}/d/prod/f/n".format("o" * 21), "data+table://acme/{}/prod/f/n".format("d" * 38),
-                "model://acme/t/prod/{}/x?at=version:1".format("p" * 40),
-                "data+table://acme/shared/pr%20od/f/n", "model://acme/t/Prod/p/x?at=version:1"):
+    for bad in (
+        "data+table://{}/d/prod/f/n".format("o" * 21),
+        "data+table://acme/{}/prod/f/n".format("d" * 38),
+        "model://acme/t/prod/{}/x?at=version:1".format("p" * 40),
+        "data+table://acme/shared/pr%20od/f/n",
+        "model://acme/t/Prod/p/x?at=version:1",
+    ):
         with pytest.raises(ResolveError, match="does not match"):
             phys(bad)
 
 
 def test_ref_default_can_name_parts():
-    schemes = {"t": {"parts": ["org", "env", "name"], "target": "lakefs://{org}/{ref}/{name}/v{version}",
-                     "ref": "{env}"}}
+    schemes = {
+        "t": {"parts": ["org", "env", "name"], "target": "lakefs://{org}/{ref}/{name}/v{version}", "ref": "{env}"}
+    }
     res = TemplateResolver(schemes).resolve
     assert str(res(parse("t://acme/dev/x?at=version:2")).physical) == "lakefs://acme/dev/x/v2"
     with pytest.raises(ResolveError, match="version"):
@@ -263,8 +295,15 @@ def test_ref_default_can_name_parts():
 
 def test_pass_selector_passes_the_part_default_or_only_the_version():
     # Tenant review, finding 5: the name promised a version case.
-    schemes = {"c": {"parts": ["org", "env"], "rest": "path", "target": "github://{org}/{env}/{path}",
-                     "ref": "{env}", "pass_selector": True}}
+    schemes = {
+        "c": {
+            "parts": ["org", "env"],
+            "rest": "path",
+            "target": "github://{org}/{env}/{path}",
+            "ref": "{env}",
+            "pass_selector": True,
+        }
+    }
     res = TemplateResolver(schemes).resolve
     assert str(res(parse("c://o/main/a.txt")).physical) == "github://o/main/a.txt?at=branch:main"
     assert str(res(parse("c://o/main/a.txt?at=version:3")).physical) == "github://o/main/a.txt?at=version:3"
@@ -293,15 +332,17 @@ def test_match_patterns():
     assert TemplateResolver({"t": {**schemes["t"], "match": None}}).handles("t")
     # Finding 4: the rest name gets its own message.
     with pytest.raises(ResolveError, match="rest name"):
-        TemplateResolver({"c": {"parts": ["o"], "rest": "path", "target": "file:///{o}/{path}",
-                                "match": {"path": "x"}}})
+        TemplateResolver(
+            {"c": {"parts": ["o"], "rest": "path", "target": "file:///{o}/{path}", "match": {"path": "x"}}}
+        )
 
 
 @pytest.mark.parametrize("ref", ["{path}", "{ref}", "{version}", "{env!r}", "{env:>3}", "{env.x}", "{", ""])
 def test_bad_ref_templates(ref):
     with pytest.raises(ResolveError, match="ref"):
-        TemplateResolver({"c": {"parts": ["org", "env"], "rest": "path",
-                                "target": "lakefs://{org}/{ref}/{path}", "ref": ref}})
+        TemplateResolver(
+            {"c": {"parts": ["org", "env"], "rest": "path", "target": "lakefs://{org}/{ref}/{path}", "ref": ref}}
+        )
 
 
 def test_catalog_refuses_scheme_clash_and_dangling_targets():
@@ -316,9 +357,16 @@ def test_a_store_per_org():
     # Keys for each tenant: the org picks its store, so each org has its own keys.
     from provcat import Catalog
 
-    cfg = {"stores": {"lakefs-acme": {"driver": "lakefs", "endpoint_url": "http://x"}},
-           "schemes": {"t": {"parts": ["org", "name"], "target": "lakefs-{org}://{org}-data/main/{name}",
-                             "match": {"org": "[a-z0-9]{1,20}"}}}}
+    cfg = {
+        "stores": {"lakefs-acme": {"driver": "lakefs", "endpoint_url": "http://x"}},
+        "schemes": {
+            "t": {
+                "parts": ["org", "name"],
+                "target": "lakefs-{org}://{org}-data/main/{name}",
+                "match": {"org": "[a-z0-9]{1,20}"},
+            }
+        },
+    }
     c = Catalog(cfg)
     assert str(c.resolve("t://acme/x").physical) == "lakefs-acme://acme-data/main/x"
     # An org without a store is refused, so it can never borrow another org's keys.
@@ -334,12 +382,15 @@ def test_a_field_in_the_store_name_needs_a_pattern():
         TemplateResolver({"t": {"parts": ["org"], "target": "lakefs-{ref}://b/{org}", "ref": "main"}})
 
 
-@pytest.mark.parametrize("target, match, error", [
-    # Review of keys for each tenant, finding 2: a value cannot name a built-in store.
-    ("{org}://bucket/{n}", {"org": ".+"}, "fixed text and a '-'"),
-    # Finding 3: two fields side by side could give one name for two values.
-    ("lakefs-{org}{n}://b/x", {"org": "[a-z]+", "n": "[a-z]+"}, "one field, not 2"),
-])
+@pytest.mark.parametrize(
+    "target, match, error",
+    [
+        # Review of keys for each tenant, finding 2: a value cannot name a built-in store.
+        ("{org}://bucket/{n}", {"org": ".+"}, "fixed text and a '-'"),
+        # Finding 3: two fields side by side could give one name for two values.
+        ("lakefs-{org}{n}://b/x", {"org": "[a-z]+", "n": "[a-z]+"}, "one field, not 2"),
+    ],
+)
 def test_unsafe_store_names_are_refused_at_load(target, match, error):
     with pytest.raises(ResolveError, match=error):
         TemplateResolver({"t": {"parts": ["org", "n"], "target": target, "match": match}})
@@ -347,8 +398,9 @@ def test_unsafe_store_names_are_refused_at_load(target, match, error):
 
 def test_a_store_value_must_be_plain_even_with_a_loose_pattern():
     # Finding 3: a "-" in the value could reach a store meant for another org.
-    res = TemplateResolver({"t": {"parts": ["org", "n"], "target": "lakefs-{org}://b/{n}",
-                                  "match": {"org": "[a-z-]+"}}}).resolve
+    res = TemplateResolver(
+        {"t": {"parts": ["org", "n"], "target": "lakefs-{org}://b/{n}", "match": {"org": "[a-z-]+"}}}
+    ).resolve
     assert str(res(parse("t://acme/x")).physical) == "lakefs-acme://b/x"
     with pytest.raises(ResolveError, match="lowercase letters and digits only"):
         res(parse("t://ac-me/x"))

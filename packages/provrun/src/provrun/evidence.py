@@ -20,6 +20,7 @@ In the strict mode a failed write raises ``EvidenceError`` and stops the run.
 In the lenient mode it warns, and the manifest records that the evidence is
 incomplete.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -30,8 +31,19 @@ from pathlib import Path
 from typing import Any
 
 import provevi
-from provevi import (CONFIDENCE, ENDINGS, EvidenceEvent, EvidenceStore, FileStore, JsonlSink, PayloadStore,
-                     Sink, sha256_bytes, verify, verify_against)
+from provevi import (
+    CONFIDENCE,
+    ENDINGS,
+    EvidenceEvent,
+    EvidenceStore,
+    FileStore,
+    JsonlSink,
+    PayloadStore,
+    Sink,
+    sha256_bytes,
+    verify,
+    verify_against,
+)
 from provevi.events import canonical as _canonical
 from provevi.events import now as _now
 
@@ -39,19 +51,49 @@ from . import otel
 from .errors import ProvrunError
 
 __all__ = [
-    "CONFIDENCE", "ENDINGS", "EVENT_TYPES", "MODES", "EvidenceError", "EvidenceEvent", "EvidenceRecorder",
-    "JsonlSink", "PayloadStore", "Sink", "Step", "read_events", "sha256_bytes", "verify", "verify_against",
+    "CONFIDENCE",
+    "ENDINGS",
+    "EVENT_TYPES",
+    "MODES",
+    "EvidenceError",
+    "EvidenceEvent",
+    "EvidenceRecorder",
+    "JsonlSink",
+    "PayloadStore",
+    "Sink",
+    "Step",
+    "read_events",
+    "sha256_bytes",
+    "verify",
+    "verify_against",
 ]
 
-EVENT_TYPES = frozenset({
-    "run_created", "run_completed", "run_failed",
-    "access_requested", "access_granted", "access_denied",
-    "context_resolved", "snapshot_materialized", "input_staged", "input_verified",
-    "sandbox_started", "sandbox_completed",
-    "prompt_rendered", "model_called", "tool_called",
-    "output_artifact_created", "note_added", "trace_imported", "step_failed", "telemetry_blocked",
-    "telemetry_problem", "span_recorded",
-})
+EVENT_TYPES = frozenset(
+    {
+        "run_created",
+        "run_completed",
+        "run_failed",
+        "access_requested",
+        "access_granted",
+        "access_denied",
+        "context_resolved",
+        "snapshot_materialized",
+        "input_staged",
+        "input_verified",
+        "sandbox_started",
+        "sandbox_completed",
+        "prompt_rendered",
+        "model_called",
+        "tool_called",
+        "output_artifact_created",
+        "note_added",
+        "trace_imported",
+        "step_failed",
+        "telemetry_blocked",
+        "telemetry_problem",
+        "span_recorded",
+    }
+)
 MODES = ("strict", "lenient")
 
 
@@ -94,6 +136,7 @@ _STAMPED = ("started_at", "trace_id", "span_id", "parent_span_id")
 
 
 def _stamp(data: dict, started: str, span) -> None:
+    """Set recorder-owned timing and OpenTelemetry span IDs on step data."""
     for key in _STAMPED:
         data.pop(key, None)
     data["started_at"] = started
@@ -138,6 +181,7 @@ class EvidenceRecorder:
         return getattr(self.writer, "payloads", None)
 
     def _fail(self, message: str) -> None:
+        """Record an evidence problem, raising EvidenceError in strict mode or warning in lenient mode."""
         self.problems.append(message)
         if self.mode == "strict":
             raise EvidenceError(message)
@@ -150,8 +194,8 @@ class EvidenceRecorder:
         *,
         refs: tuple[str, ...] | list[str] = (),  # The URIs and paths the event is about
         data: dict | None = None,  # The event's data
-        payload: bytes | str | dict | list | None = None,  # A large body, stored apart; a dict or list is stored as canonical JSON
-        confidence: str = "observed",  # How provrun knows it, one of CONFIDENCE, such as "parsed" for a provider's account
+        payload: bytes | str | dict | list | None = None,  # Large body stored apart; dict or list as canonical JSON
+        confidence: str = "observed",  # How provrun knows it, one of CONFIDENCE, such as "parsed"
     ) -> EvidenceEvent | None:  # The event written; None when a lenient write failed
         """Write one event. A payload is stored apart and the event keeps its hash.
 
@@ -171,8 +215,19 @@ class EvidenceRecorder:
                     if isinstance(payload, (dict, list)):
                         payload = _canonical(payload)
                     ref = self.writer.put_payload(payload)
-                event = EvidenceEvent(self.run_id, self._seq, _now(), type, component, self.actor,
-                                      tuple(str(r) for r in refs), data, ref, confidence, self._prev)
+                event = EvidenceEvent(
+                    self.run_id,
+                    self._seq,
+                    _now(),
+                    type,
+                    component,
+                    self.actor,
+                    tuple(str(r) for r in refs),
+                    data,
+                    ref,
+                    confidence,
+                    self._prev,
+                )
                 line = event.line()
             except Exception as e:  # a store may raise any error; the mode decides
                 self._fail(f"cannot write the {type} event: {e}")
@@ -262,8 +317,9 @@ class EvidenceRecorder:
             # provevi's checks and the bundle read the files in the evidence
             # folder, so a store must keep them there, in both modes.
             if not all((self.folder / n).is_file() for n in ("events.jsonl", "manifest.json")):
-                raise EvidenceError(f"the store kept no events.jsonl and manifest.json in {self.folder}; "
-                                    "nothing can verify the run")
+                raise EvidenceError(
+                    f"the store kept no events.jsonl and manifest.json in {self.folder}; nothing can verify the run"
+                )
             if self.problems and self.mode == "strict":
                 raise EvidenceError("; ".join(self.problems))
             return manifest

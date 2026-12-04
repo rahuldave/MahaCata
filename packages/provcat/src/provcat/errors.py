@@ -1,7 +1,13 @@
 """Errors raised by provcat. Every error is a ProvcatError."""
 
 __all__ = [
-    "ProvcatError", "UriError", "ConfigError", "ResolveError", "StoreError", "NotFound", "OfflineMiss",
+    "ProvcatError",
+    "UriError",
+    "ConfigError",
+    "ResolveError",
+    "StoreError",
+    "NotFound",
+    "OfflineMiss",
 ]
 
 

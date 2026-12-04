@@ -6,8 +6,8 @@ and its manifest at the seal. Grants, refusals, inputs and outputs are views
 over the events, so a query across runs, such as "which runs read this URI",
 is one SELECT.
 
-The store also writes the files of the ``file`` store into each run's
-evidence folder: ``events.jsonl``, ``payloads/`` and ``manifest.json``.
+The store also writes ``events.jsonl``, ``payloads/`` and ``manifest.json``,
+the files of the ``file`` store, into each run's evidence folder.
 provrun commits that folder as the bundle, so a run's bundle is the same in
 both stores. The payload bytes live only in that folder; the table records
 their hash, size and place.
@@ -23,13 +23,15 @@ its spec without the prompt and the inputs. A run may also name an
 experiment, which is a catalog object; the file keeps each version of it
 that a run reported, by its pin and its file's hash.
 
-The check of a run covers each event's line, and every column that the
-events imply: the run's org, domain, environment, actor, mode, agent class
-and version, experiment and its pin, status and times, its settings, the
-span IDs and the payload sizes. It does not cover the run's folder, its
-sealed_at time, or the first-run details of an agent class or an experiment
-version (the first run, created_by, created_at), which the first run fixes.
+The check of a run covers each event's line and every column that the events
+imply. Checked columns include the run's org, domain, environment, actor,
+mode, agent class and version, experiment and its pin, status and times, its
+settings, the span IDs and the payload sizes. It does not cover the run's
+folder, its sealed_at time, or the first-run details of an agent class or an
+experiment version (the first run, created_by, created_at), which the first
+run fixes.
 """
+
 from __future__ import annotations
 
 import functools
@@ -135,8 +137,9 @@ def _v2_versions(conn: sqlite3.Connection) -> None:
     agent class's first run, from the runs' run_created events. It uses
     derive as the check does, so the rows it writes are the ones the check
     of each run wants."""
-    rows = conn.execute("SELECT run_id, line FROM provevi_events WHERE type = 'run_created' "
-                        "ORDER BY time, run_id").fetchall()
+    rows = conn.execute(
+        "SELECT run_id, line FROM provevi_events WHERE type = 'run_created' ORDER BY time, run_id"
+    ).fetchall()
     for run_id, line in rows:
         try:
             event = EvidenceEvent.from_line(line)
@@ -152,8 +155,10 @@ def _v2_versions(conn: sqlite3.Connection) -> None:
 #: Each is a list of statements, so a later step may hold a trigger. A step
 #: may also hold a function of the connection, which moves data and changes
 #: no table.
-MIGRATIONS = {1: [st.strip() for st in _V1.split(";") if st.strip()],
-              2: [st.strip() for st in _V2.split(";") if st.strip()] + [_v2_versions]}
+MIGRATIONS = {
+    1: [st.strip() for st in _V1.split(";") if st.strip()],
+    2: [st.strip() for st in _V2.split(";") if st.strip()] + [_v2_versions],
+}
 
 #: The settings of a run kept in provevi_run_params, taken from run_created.
 #: Never the agent's settings, which may hold secrets.
@@ -169,11 +174,14 @@ def connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     any other mode is refused. Raises ProveviError."""
     path = Path(path)
     if readonly and not os.access(path.parent, os.W_OK):
-        raise ProveviError(f"cannot read {path}: its folder cannot be written, and SQLite writes a side file next "
-                           "to a WAL file even to read it")
+        raise ProveviError(
+            f"cannot read {path}: its folder cannot be written, and SQLite writes a side file next "
+            "to a WAL file even to read it"
+        )
     if readonly:
-        conn = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=60, isolation_level=None,
-                               check_same_thread=False)
+        conn = sqlite3.connect(
+            f"file:{quote(str(path))}?mode=ro", uri=True, timeout=60, isolation_level=None, check_same_thread=False
+        )
     else:
         conn = sqlite3.connect(path, timeout=60, isolation_level=None, check_same_thread=False)
     try:
@@ -196,11 +204,14 @@ def schema_version(conn: sqlite3.Connection) -> int:
 
 
 def _newer(path, version: int) -> ProveviError:
-    return ProveviError(f"{path} has schema version {version}; this provevi reads up to "
-                        f"{SCHEMA_VERSION}. Use a newer provevi.")
+    """Return an error indicating the file uses a newer schema version."""
+    return ProveviError(
+        f"{path} has schema version {version}; this provevi reads up to {SCHEMA_VERSION}. Use a newer provevi."
+    )
 
 
 def _rollback(conn: sqlite3.Connection) -> None:
+    """Roll back an active SQLite transaction if one is still open."""
     # After a failed COMMIT, SQLite may have rolled back already.
     if conn.in_transaction:
         conn.execute("ROLLBACK")
@@ -228,10 +239,12 @@ def migrate(conn: sqlite3.Connection, path: str | Path = "the evidence file") ->
 
 
 def _provevi_objects(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
+    """Return provevi tables, views, indexes, and touching triggers from sqlite_master."""
     return conn.execute(
         "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL "
         "AND (name LIKE 'provevi\\_%' ESCAPE '\\' OR tbl_name LIKE 'provevi\\_%' ESCAPE '\\' "
-        "OR (type = 'trigger' AND sql LIKE '%provevi\\_%' ESCAPE '\\'))").fetchall()
+        "OR (type = 'trigger' AND sql LIKE '%provevi\\_%' ESCAPE '\\'))"
+    ).fetchall()
 
 
 @functools.lru_cache(maxsize=4)
@@ -259,8 +272,11 @@ def schema_problems(conn: sqlite3.Connection) -> list[str]:
     want = _expected(SCHEMA_VERSION, tuple(tuple(MIGRATIONS[v]) for v in range(1, SCHEMA_VERSION + 1)))
     found = set(_provevi_objects(conn))
     problems = [f"the trigger {name} touches provevi's tables" for kind, name, _ in found if kind == "trigger"]
-    problems += [f"the {kind} {name} is not provevi's" for kind, name, _ in sorted(found - want)
-                 if kind not in ("trigger", "index")]
+    problems += [
+        f"the {kind} {name} is not provevi's"
+        for kind, name, _ in sorted(found - want)
+        if kind not in ("trigger", "index")
+    ]
     problems += [f"the {kind} {name} is missing or was changed" for kind, name, _ in sorted(want - found)]
     return problems
 
@@ -277,6 +293,7 @@ def spec_sha256(spec: dict) -> str:
 
 
 def _text(value) -> str | None:
+    """Return value if it is a non-empty string, otherwise None."""
     return value if isinstance(value, str) and value else None
 
 
@@ -288,29 +305,46 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
     spec = d.get("spec") if isinstance(d.get("spec"), dict) else {}
     agent = d.get("agent") or spec.get("name")
     org, domain, env = d.get("org"), d.get("domain"), d.get("env")
-    agent_id = (f"{org}/{domain}/{env}/{agent}"
-                if all(isinstance(x, str) and x for x in (org, domain, env, agent)) else None)
+    agent_id = (
+        f"{org}/{domain}/{env}/{agent}" if all(isinstance(x, str) and x for x in (org, domain, env, agent)) else None
+    )
     version = spec_sha256(spec) if spec else None
     exp_uri, exp_pin, exp_sha = (_text(d.get(k)) for k in ("experiment", "experiment_pin", "experiment_sha256"))
-    experiment = (exp_uri.split("?", 1)[0].removeprefix("experiment://")
-                  if exp_uri is not None and exp_uri.startswith("experiment://") else None)
+    experiment = (
+        exp_uri.split("?", 1)[0].removeprefix("experiment://")
+        if exp_uri is not None and exp_uri.startswith("experiment://")
+        else None
+    )
     values = {"agent": agent, "mode": d.get("mode"), **{k: spec.get(k) for k in PARAMS if k in spec}}
     if ending is not None:
         status, ended_at = ending.type.removeprefix("run_"), ending.time
     else:
         status, ended_at = ("incomplete" if sealed else "open"), None
     return {
-        "run": {"agent_id": agent_id, "spec_sha256": version, "experiment_id": experiment,
-                "experiment_pin": exp_pin, "experiment_sha256": exp_sha, "org": org, "domain": domain, "env": env,
-                "actor": created.actor if created is not None else None, "mode": d.get("mode"),
-                "parent_run": d.get("parent_run"), "started_at": created.time if created is not None else None,
-                "status": status, "ended_at": ended_at},
+        "run": {
+            "agent_id": agent_id,
+            "spec_sha256": version,
+            "experiment_id": experiment,
+            "experiment_pin": exp_pin,
+            "experiment_sha256": exp_sha,
+            "org": org,
+            "domain": domain,
+            "env": env,
+            "actor": created.actor if created is not None else None,
+            "mode": d.get("mode"),
+            "parent_run": d.get("parent_run"),
+            "started_at": created.time if created is not None else None,
+            "status": status,
+            "ended_at": ended_at,
+        },
         "params": {k: canonical(v) for k, v in values.items() if k in PARAMS and v is not None},
-        "agent": None if agent_id is None else {"id": agent_id, "org": org, "domain": domain, "env": env,
-                                                 "name": agent},
+        "agent": None
+        if agent_id is None
+        else {"id": agent_id, "org": org, "domain": domain, "env": env, "name": agent},
         "experiment": None if experiment is None else {"id": experiment, "uri": f"experiment://{experiment}"},
-        "experiment_version": None if experiment is None or exp_pin is None or exp_sha is None else {
-            "experiment_id": experiment, "pin": exp_pin, "sha256": exp_sha},
+        "experiment_version": None
+        if experiment is None or exp_pin is None or exp_sha is None
+        else {"experiment_id": experiment, "pin": exp_pin, "sha256": exp_sha},
         "spec": spec,
     }
 
@@ -321,22 +355,35 @@ def _agent_rows(want: dict, run_id: str, event: EvidenceEvent) -> list[tuple[str
     out = []
     if want["agent"] is not None:
         a = want["agent"]
-        out.append(("INSERT INTO provevi_agents (id, org, domain, env, name, first_run, created_by, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET first_run = "
-                    "COALESCE(provevi_agents.first_run, excluded.first_run)",
-                    (a["id"], a["org"], a["domain"], a["env"], a["name"], run_id, event.actor, event.time)))
+        out.append(
+            (
+                "INSERT INTO provevi_agents (id, org, domain, env, name, first_run, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET first_run = "
+                "COALESCE(provevi_agents.first_run, excluded.first_run)",
+                (a["id"], a["org"], a["domain"], a["env"], a["name"], run_id, event.actor, event.time),
+            )
+        )
         if want["run"]["spec_sha256"] is not None:
             kept = {k: v for k, v in want["spec"].items() if k in PARAMS}
-            out.append(("INSERT OR IGNORE INTO provevi_agent_versions VALUES (?, ?, ?, ?, ?)",
-                        (a["id"], want["run"]["spec_sha256"], canonical(kept), run_id, event.time)))
+            out.append(
+                (
+                    "INSERT OR IGNORE INTO provevi_agent_versions VALUES (?, ?, ?, ?, ?)",
+                    (a["id"], want["run"]["spec_sha256"], canonical(kept), run_id, event.time),
+                )
+            )
     if want["experiment"] is not None:
         e = want["experiment"]
-        out.append(("INSERT OR IGNORE INTO provevi_experiments VALUES (?, ?, ?, ?)",
-                    (e["id"], e["uri"], run_id, event.time)))
+        out.append(
+            ("INSERT OR IGNORE INTO provevi_experiments VALUES (?, ?, ?, ?)", (e["id"], e["uri"], run_id, event.time))
+        )
         if want["experiment_version"] is not None:
             v = want["experiment_version"]
-            out.append(("INSERT OR IGNORE INTO provevi_experiment_versions VALUES (?, ?, ?, ?, ?)",
-                        (v["experiment_id"], v["pin"], v["sha256"], run_id, event.time)))
+            out.append(
+                (
+                    "INSERT OR IGNORE INTO provevi_experiment_versions VALUES (?, ?, ?, ?, ?)",
+                    (v["experiment_id"], v["pin"], v["sha256"], run_id, event.time),
+                )
+            )
     return out
 
 
@@ -383,13 +430,16 @@ class SqliteStore(EvidenceStore):
         if version > SCHEMA_VERSION:
             raise _newer(self.path, version)
         if version < SCHEMA_VERSION:
-            raise ProveviError(f"the evidence file {self.path} has schema version {version}; open it to write, "
-                               f"as provr run does, to bring it to {SCHEMA_VERSION}")
+            raise ProveviError(
+                f"the evidence file {self.path} has schema version {version}; open it to write, "
+                f"as provr run does, to bring it to {SCHEMA_VERSION}"
+            )
 
     def __repr__(self) -> str:
         return f"SqliteStore({str(self.path)!r})"
 
     def _query(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        """Run a SQL query against the store and return all rows."""
         try:
             conn = connect(self.path, readonly=not self.create)
             conn.row_factory = sqlite3.Row
@@ -415,7 +465,7 @@ class SqliteStore(EvidenceStore):
     def read_run(
         self,
         run_id: str,  # The run's ID
-        folder: Path | None = None,  # The evidence folder to read the payloads from; `None` for the place the file records
+        folder: Path | None = None,  # Evidence folder for payloads; `None` uses the recorded path
     ) -> SqliteRecord:  # The run as the file holds it
         """Read a run back from the file. Raises RunNotFound when the file has no such run."""
         if not self._query("SELECT 1 FROM provevi_runs WHERE run_id = ?", (run_id,)):
@@ -448,7 +498,9 @@ class SqliteStore(EvidenceStore):
         rows = self._query(
             "SELECT DISTINCT run_id FROM provevi_inputs WHERE uri = ? OR pinned = ? "
             "OR substr(uri, 1, length(?) + 1) = ? || '?' OR substr(pinned, 1, length(?) + 1) = ? || '?' "
-            "ORDER BY run_id", (uri, uri, uri, uri, uri, uri))
+            "ORDER BY run_id",
+            (uri, uri, uri, uri, uri, uri),
+        )
         return [r[0] for r in rows]
 
     def runs_of_experiment(
@@ -461,8 +513,9 @@ class SqliteStore(EvidenceStore):
         gives the runs of that version."""
         name = experiment.removeprefix("experiment://")
         if "?" in name:
-            rows = self._query("SELECT run_id FROM provevi_runs WHERE experiment_pin = ? ORDER BY run_id",
-                               (f"experiment://{name}",))
+            rows = self._query(
+                "SELECT run_id FROM provevi_runs WHERE experiment_pin = ? ORDER BY run_id", (f"experiment://{name}",)
+            )
         else:
             rows = self._query("SELECT run_id FROM provevi_runs WHERE experiment_id = ? ORDER BY run_id", (name,))
         return [r[0] for r in rows]
@@ -474,8 +527,10 @@ class SqliteStore(EvidenceStore):
     ) -> list[str]:  # The run IDs, sorted
         """List the runs of an agent class, or of one version of it."""
         if version:
-            rows = self._query("SELECT run_id FROM provevi_runs WHERE agent_id = ? AND substr(spec_sha256, 1, ?) = ? "
-                               "ORDER BY run_id", (agent, len(version), version))
+            rows = self._query(
+                "SELECT run_id FROM provevi_runs WHERE agent_id = ? AND substr(spec_sha256, 1, ?) = ? ORDER BY run_id",
+                (agent, len(version), version),
+            )
         else:
             rows = self._query("SELECT run_id FROM provevi_runs WHERE agent_id = ? ORDER BY run_id", (agent,))
         return [r[0] for r in rows]
@@ -486,23 +541,35 @@ class SqliteStore(EvidenceStore):
             "SELECT e.id, e.uri, e.first_run, e.created_at, "
             "(SELECT count(*) FROM provevi_experiment_versions v WHERE v.experiment_id = e.id) AS versions, "
             "(SELECT count(*) FROM provevi_runs r WHERE r.experiment_id = e.id) AS runs "
-            "FROM provevi_experiments e ORDER BY e.id")
+            "FROM provevi_experiments e ORDER BY e.id"
+        )
         return [dict(r) for r in rows]
 
     def experiment(
         self,
         experiment: str,  # An experiment's URI or name; a selector is ignored
-    ) -> dict | None:  # `id`, `uri`, `first_run`, `created_at` and `versions`, each with `pin`, `sha256`, `first_run`, `created_at` and `runs`; `None` when no run named it
-        """Describe an experiment, with each version that runs reported, oldest first, and its runs."""
+    ) -> dict | None:  # Experiment dict with `versions` and their `runs`, or `None` if absent
+        """Describe an experiment, with each version that runs reported, oldest first, and its runs.
+
+        Returns id, uri, first_run, created_at and versions (each with pin, sha256, first_run, created_at and
+        runs), or None when no run named it."""
         name = experiment.split("?", 1)[0].removeprefix("experiment://")
         rows = self._query("SELECT id, uri, first_run, created_at FROM provevi_experiments WHERE id = ?", (name,))
         if not rows:
             return None
         versions = []
-        for v in self._query("SELECT pin, sha256, first_run, created_at FROM provevi_experiment_versions "
-                             "WHERE experiment_id = ? ORDER BY created_at, first_run, pin", (name,)):
-            runs = [r[0] for r in self._query("SELECT run_id FROM provevi_runs WHERE experiment_id = ? AND "
-                                              "experiment_pin = ? ORDER BY run_id", (name, v["pin"]))]
+        for v in self._query(
+            "SELECT pin, sha256, first_run, created_at FROM provevi_experiment_versions "
+            "WHERE experiment_id = ? ORDER BY created_at, first_run, pin",
+            (name,),
+        ):
+            runs = [
+                r[0]
+                for r in self._query(
+                    "SELECT run_id FROM provevi_runs WHERE experiment_id = ? AND experiment_pin = ? ORDER BY run_id",
+                    (name, v["pin"]),
+                )
+            ]
             versions.append({**dict(v), "runs": runs})
         return {**dict(rows[0]), "versions": versions}
 
@@ -512,25 +579,45 @@ class SqliteStore(EvidenceStore):
             "SELECT a.id, a.first_run, a.created_at, "
             "(SELECT count(*) FROM provevi_agent_versions v WHERE v.agent_id = a.id) AS versions, "
             "(SELECT count(*) FROM provevi_runs r WHERE r.agent_id = a.id) AS runs "
-            "FROM provevi_agents a ORDER BY a.id")
+            "FROM provevi_agents a ORDER BY a.id"
+        )
         return [dict(r) for r in rows]
 
     def agent(
         self,
         agent: str,  # An agent class: org/domain/env/name
-    ) -> dict | None:  # Its row and `versions`, each with `spec_sha256`, `settings` without secrets, `first_run`, `created_at` and `runs`; `None` when there is none
-        """Describe an agent class, with each version, oldest first, and its runs."""
-        rows = self._query("SELECT id, org, domain, env, name, first_run, created_at FROM provevi_agents "
-                           "WHERE id = ?", (agent,))
+    ) -> dict | None:  # Agent dict with `versions` and their `runs`, or `None` if absent
+        """Describe an agent class, with each version, oldest first, and its runs.
+
+        Returns the agent row and versions (each with spec_sha256, settings without secrets, first_run,
+        created_at and runs), or None when there is none."""
+        rows = self._query(
+            "SELECT id, org, domain, env, name, first_run, created_at FROM provevi_agents WHERE id = ?", (agent,)
+        )
         if not rows:
             return None
         versions = []
-        for v in self._query("SELECT spec_sha256, spec, first_run, created_at FROM provevi_agent_versions "
-                             "WHERE agent_id = ? ORDER BY created_at, first_run, spec_sha256", (agent,)):
-            runs = [r[0] for r in self._query("SELECT run_id FROM provevi_runs WHERE agent_id = ? AND "
-                                              "spec_sha256 = ? ORDER BY run_id", (agent, v["spec_sha256"]))]
-            versions.append({"spec_sha256": v["spec_sha256"], "settings": json.loads(v["spec"] or "{}"),
-                             "first_run": v["first_run"], "created_at": v["created_at"], "runs": runs})
+        for v in self._query(
+            "SELECT spec_sha256, spec, first_run, created_at FROM provevi_agent_versions "
+            "WHERE agent_id = ? ORDER BY created_at, first_run, spec_sha256",
+            (agent,),
+        ):
+            runs = [
+                r[0]
+                for r in self._query(
+                    "SELECT run_id FROM provevi_runs WHERE agent_id = ? AND spec_sha256 = ? ORDER BY run_id",
+                    (agent, v["spec_sha256"]),
+                )
+            ]
+            versions.append(
+                {
+                    "spec_sha256": v["spec_sha256"],
+                    "settings": json.loads(v["spec"] or "{}"),
+                    "first_run": v["first_run"],
+                    "created_at": v["created_at"],
+                    "runs": runs,
+                }
+            )
         return {**dict(rows[0]), "versions": versions}
 
     def run(
@@ -538,10 +625,13 @@ class SqliteStore(EvidenceStore):
         run_id: str,  # The run's ID
     ) -> dict | None:  # The columns of the run's row and `params`; `None` when there is no such run
         """The run's row, and its settings as ``params``."""
-        rows = self._query("SELECT run_id, agent_id, spec_sha256, experiment_id, experiment_pin, experiment_sha256, "
-                           "org, domain, env, actor, status, started_at, ended_at, "
-                           "mode, folder, last_hash, manifest_sha256, sealed_at, bundle_uri, pinned_bundle "
-                           "FROM provevi_runs WHERE run_id = ?", (run_id,))
+        rows = self._query(
+            "SELECT run_id, agent_id, spec_sha256, experiment_id, experiment_pin, experiment_sha256, "
+            "org, domain, env, actor, status, started_at, ended_at, "
+            "mode, folder, last_hash, manifest_sha256, sealed_at, bundle_uri, pinned_bundle "
+            "FROM provevi_runs WHERE run_id = ?",
+            (run_id,),
+        )
         if not rows:
             return None
         params = self._query("SELECT key, value FROM provevi_run_params WHERE run_id = ? ORDER BY key", (run_id,))
@@ -555,7 +645,9 @@ class SqliteStore(EvidenceStore):
         rows = self._query(
             "SELECT seq, time, 'granted' AS decision, uri, mode, reason FROM provevi_grants WHERE run_id = ? "
             "UNION ALL SELECT seq, time, 'denied', uri, mode, reason FROM provevi_refusals WHERE run_id = ? "
-            "ORDER BY seq", (run_id, run_id))
+            "ORDER BY seq",
+            (run_id, run_id),
+        )
         return [dict(r) for r in rows]
 
     def inputs(
@@ -563,15 +655,16 @@ class SqliteStore(EvidenceStore):
         run_id: str,  # The run's ID
     ) -> list[dict]:  # `seq`, `uri`, `pinned`, `sha256` and `agent_path` of each
         """The inputs a run staged, in order."""
-        rows = self._query("SELECT seq, uri, pinned, sha256, agent_path FROM provevi_inputs WHERE run_id = ? "
-                           "ORDER BY seq", (run_id,))
+        rows = self._query(
+            "SELECT seq, uri, pinned, sha256, agent_path FROM provevi_inputs WHERE run_id = ? ORDER BY seq", (run_id,)
+        )
         return [dict(r) for r in rows]
 
 
 class SqliteRunWriter(RunWriter):
     """Writes one run to the file and to the run's evidence folder.
 
-    An event counts as written when both hold it: the row is committed only after the line is in events.jsonl,
+    An event counts as written when both hold it. The row is committed only after the line is in events.jsonl,
     and if the commit fails, the line is cut from the file again. If the process dies between the two, the
     file holds one more line than the rows, and the check against the store reports it."""
 
@@ -590,8 +683,10 @@ class SqliteRunWriter(RunWriter):
         except sqlite3.Error as e:
             raise ProveviError(f"cannot open the evidence file {store.path}: {e}") from e
         try:
-            conn.execute("INSERT INTO provevi_runs (run_id, status, started_at, folder) VALUES (?, ?, ?, ?)",
-                         (run_id, "open", now(), str(self.folder.resolve())))
+            conn.execute(
+                "INSERT INTO provevi_runs (run_id, status, started_at, folder) VALUES (?, ?, ?, ?)",
+                (run_id, "open", now(), str(self.folder.resolve())),
+            )
         except sqlite3.IntegrityError:
             conn.close()
             raise EvidenceError(f"the run {run_id} is already in {store.path}") from None
@@ -659,19 +754,42 @@ class SqliteRunWriter(RunWriter):
         Raises EvidenceError once the run is sealed."""
         event = EvidenceEvent.from_line(line)
         data = event.data
-        statements = [(
-            "INSERT INTO provevi_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (event.run_id, event.seq, line, event.time, event.type, event.component, event.actor, canonical(data),
-             event.payload, event.confidence, event.prev, data.get("trace_id"), data.get("span_id")))]
-        statements += [("INSERT INTO provevi_event_refs VALUES (?, ?, ?, ?)", (event.run_id, event.seq, n, uri))
-                       for n, uri in enumerate(event.refs)]
+        statements = [
+            (
+                "INSERT INTO provevi_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event.run_id,
+                    event.seq,
+                    line,
+                    event.time,
+                    event.type,
+                    event.component,
+                    event.actor,
+                    canonical(data),
+                    event.payload,
+                    event.confidence,
+                    event.prev,
+                    data.get("trace_id"),
+                    data.get("span_id"),
+                ),
+            )
+        ]
+        statements += [
+            ("INSERT INTO provevi_event_refs VALUES (?, ?, ?, ?)", (event.run_id, event.seq, n, uri))
+            for n, uri in enumerate(event.refs)
+        ]
         if event.type == "run_created":
             statements += self._created(event)
         elif event.type in ENDINGS:
-            statements.append(("UPDATE provevi_runs SET status = ?, ended_at = ? WHERE run_id = ?",
-                               (event.type.removeprefix("run_"), event.time, self.run_id)))
+            statements.append(
+                (
+                    "UPDATE provevi_runs SET status = ?, ended_at = ? WHERE run_id = ?",
+                    (event.type.removeprefix("run_"), event.time, self.run_id),
+                )
+            )
 
         def write_line(undo):
+            """Append the event line to events.jsonl and register its rollback."""
             path = self.folder / "events.jsonl"
             size = path.stat().st_size if path.exists() else 0
             undo.append(lambda: os.truncate(path, size))
@@ -680,17 +798,36 @@ class SqliteRunWriter(RunWriter):
         self._write(statements, then=write_line)
 
     def _created(self, event: EvidenceEvent) -> list[tuple[str, tuple]]:
+        """Build SQL statements for a run_created event."""
         want = derive(event, None, False)
         run = want["run"]
         out = _agent_rows(want, self.run_id, event)
-        out.append(("UPDATE provevi_runs SET agent_id = ?, spec_sha256 = ?, experiment_id = ?, experiment_pin = ?, "
-                    "experiment_sha256 = ?, org = ?, domain = ?, env = ?, actor = ?, mode = ?, parent_run = ?, "
-                    "started_at = ? WHERE run_id = ?",
-                    (run["agent_id"], run["spec_sha256"], run["experiment_id"], run["experiment_pin"],
-                     run["experiment_sha256"], run["org"], run["domain"], run["env"], run["actor"], run["mode"],
-                     run["parent_run"], run["started_at"], self.run_id)))
-        out += [("INSERT OR REPLACE INTO provevi_run_params VALUES (?, ?, ?)", (self.run_id, k, v))
-                for k, v in want["params"].items()]
+        out.append(
+            (
+                "UPDATE provevi_runs SET agent_id = ?, spec_sha256 = ?, experiment_id = ?, experiment_pin = ?, "
+                "experiment_sha256 = ?, org = ?, domain = ?, env = ?, actor = ?, mode = ?, parent_run = ?, "
+                "started_at = ? WHERE run_id = ?",
+                (
+                    run["agent_id"],
+                    run["spec_sha256"],
+                    run["experiment_id"],
+                    run["experiment_pin"],
+                    run["experiment_sha256"],
+                    run["org"],
+                    run["domain"],
+                    run["env"],
+                    run["actor"],
+                    run["mode"],
+                    run["parent_run"],
+                    run["started_at"],
+                    self.run_id,
+                ),
+            )
+        )
+        out += [
+            ("INSERT OR REPLACE INTO provevi_run_params VALUES (?, ?, ?)", (self.run_id, k, v))
+            for k, v in want["params"].items()
+        ]
         return out
 
     def close(self) -> None:  # Flushes events.jsonl to disk and closes it
@@ -707,12 +844,20 @@ class SqliteRunWriter(RunWriter):
         dest = self.folder / "payloads" / digest
 
         def write_file(undo):
+            """Write the payload file and register its rollback if newly created."""
             if not dest.exists():
                 undo.append(lambda: dest.unlink(missing_ok=True))
             self.files.put_payload(raw)
 
-        self._write([("INSERT OR IGNORE INTO provevi_payloads VALUES (?, ?, ?, ?)",
-                      (self.run_id, digest, len(raw), str(dest.resolve())))], then=write_file)
+        self._write(
+            [
+                (
+                    "INSERT OR IGNORE INTO provevi_payloads VALUES (?, ?, ?, ?)",
+                    (self.run_id, digest, len(raw), str(dest.resolve())),
+                )
+            ],
+            then=write_file,
+        )
         return digest
 
     def get_payload(
@@ -724,8 +869,7 @@ class SqliteRunWriter(RunWriter):
 
     def payload_names(self) -> list[str]:  # The SHA-256 of each payload the file records, sorted
         """The payloads of the run, as the file records them."""
-        rows = self.store._query("SELECT sha256 FROM provevi_payloads WHERE run_id = ? ORDER BY sha256",
-                                 (self.run_id,))
+        rows = self.store._query("SELECT sha256 FROM provevi_payloads WHERE run_id = ? ORDER BY sha256", (self.run_id,))
         return [r[0] for r in rows]
 
     def seal(
@@ -736,6 +880,7 @@ class SqliteRunWriter(RunWriter):
         path = self.folder / "manifest.json"
 
         def write_files(undo):
+            """Write manifest.json and update the sealed manifest columns."""
             if not path.exists():
                 undo.append(lambda: path.unlink(missing_ok=True))
             self.files.seal(manifest)
@@ -743,7 +888,8 @@ class SqliteRunWriter(RunWriter):
             self._conn.execute(
                 "UPDATE provevi_runs SET last_hash = ?, manifest = ?, manifest_sha256 = ?, sealed_at = ?, "
                 "status = CASE WHEN status = 'open' THEN 'incomplete' ELSE status END WHERE run_id = ?",
-                (manifest.get("last"), raw.decode(), sha256_bytes(raw), now(), self.run_id))
+                (manifest.get("last"), raw.decode(), sha256_bytes(raw), now(), self.run_id),
+            )
 
         self._write([], then=write_files)
         with self._lock:
@@ -766,8 +912,9 @@ class SqliteRunWriter(RunWriter):
         """Record where the run's bundle was committed, in the run's row."""
         conn = connect(self.store.path)
         try:
-            conn.execute("UPDATE provevi_runs SET bundle_uri = ?, pinned_bundle = ? WHERE run_id = ?",
-                         (uri, pinned, self.run_id))
+            conn.execute(
+                "UPDATE provevi_runs SET bundle_uri = ?, pinned_bundle = ? WHERE run_id = ?", (uri, pinned, self.run_id)
+            )
         finally:
             conn.close()
 
@@ -782,7 +929,7 @@ class SqliteRecord(RunRecord):
         self,
         store: SqliteStore,  # The store that holds the run
         run_id: str,  # The run's ID
-        folder: Path | None = None,  # The evidence folder to read the payloads from; `None` for the place the file records
+        folder: Path | None = None,  # Evidence folder for payloads; `None` uses the recorded path
     ):
         self.store = store
         self.run_id = run_id
@@ -790,6 +937,7 @@ class SqliteRecord(RunRecord):
         self.where = f"{store.path} run {run_id}"
 
     def _q(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        """Execute a query on the store, converting ProveviError to EvidenceError."""
         try:
             return self.store._query(sql, args)
         except ProveviError as e:
@@ -813,6 +961,7 @@ class SqliteRecord(RunRecord):
         return rows[0][0].encode()
 
     def _payload_path(self, name: str) -> Path | None:
+        """Resolve the local file path of a payload by SHA-256."""
         if self.folder is not None:
             return self.folder / "payloads" / name
         rows = self._q("SELECT location FROM provevi_payloads WHERE run_id = ? AND sha256 = ?", (self.run_id, name))
@@ -830,13 +979,18 @@ class SqliteRecord(RunRecord):
             return None
         return sha256_bytes(p.read_bytes())
 
-    def assessments(self) -> list[dict]:  # `id`, `target_kind`, `target_id`, `name`, `value`, `rationale`, `source`, `created_by` and `created_at` of each
-        """The assessments of this run, and of its spans, in the order they were made."""
+    def assessments(self) -> list[dict]:  # Assessment rows for this run and its spans
+        """The assessments of this run, and of its spans, in the order they were made.
+
+        Each dict holds id, target_kind, target_id, name, value, rationale, source, created_by and
+        created_at."""
         rows = self._q(
             "SELECT a.id, a.target_kind, a.target_id, a.name, a.value, a.rationale, a.source, a.created_by, "
             "a.created_at FROM provevi_assessments a WHERE (a.target_kind = 'run' AND a.target_id = ?) "
             "OR (a.target_kind = 'span' AND a.target_id IN (SELECT span_id FROM provevi_events "
-            "WHERE run_id = ? AND span_id IS NOT NULL)) ORDER BY a.created_at, a.id", (self.run_id, self.run_id))
+            "WHERE run_id = ? AND span_id IS NOT NULL)) ORDER BY a.created_at, a.id",
+            (self.run_id, self.run_id),
+        )
         return [dict(r) for r in rows]
 
     def payload_bytes(
@@ -864,11 +1018,15 @@ class SqliteRecord(RunRecord):
                 conn.close()
         except (sqlite3.Error, ProveviError) as e:
             raise EvidenceError(f"cannot read {self.where}: {e}") from e
-        rows = self._q("SELECT seq, line, time, type, component, actor, data, payload, confidence, prev, trace_id, "
-                       "span_id FROM provevi_events WHERE run_id = ? ORDER BY seq", (self.run_id,))
+        rows = self._q(
+            "SELECT seq, line, time, type, component, actor, data, payload, confidence, prev, trace_id, "
+            "span_id FROM provevi_events WHERE run_id = ? ORDER BY seq",
+            (self.run_id,),
+        )
         refs: dict[int, list[str]] = {}
-        for seq, uri in self._q("SELECT seq, uri FROM provevi_event_refs WHERE run_id = ? ORDER BY seq, n",
-                                (self.run_id,)):
+        for seq, uri in self._q(
+            "SELECT seq, uri FROM provevi_event_refs WHERE run_id = ? ORDER BY seq, n", (self.run_id,)
+        ):
             refs.setdefault(seq, []).append(uri)
         events = []
         for row in rows:
@@ -878,8 +1036,22 @@ class SqliteRecord(RunRecord):
                 continue  # the chain check reports the line
             events.append(e)
             columns = tuple(row)[2:]
-            if columns != (e.time, e.type, e.component, e.actor, canonical(e.data), e.payload, e.confidence, e.prev,
-                           e.data.get("trace_id"), e.data.get("span_id")) or row["seq"] != e.seq:
+            if (
+                columns
+                != (
+                    e.time,
+                    e.type,
+                    e.component,
+                    e.actor,
+                    canonical(e.data),
+                    e.payload,
+                    e.confidence,
+                    e.prev,
+                    e.data.get("trace_id"),
+                    e.data.get("span_id"),
+                )
+                or row["seq"] != e.seq
+            ):
                 problems.append(f"row {row['seq']}: its columns differ from its line")
             if refs.pop(row["seq"], []) != list(e.refs):
                 problems.append(f"row {row['seq']}: its refs differ from its line")
@@ -894,8 +1066,9 @@ class SqliteRecord(RunRecord):
         for col, value in want["run"].items():
             if run[col] != value:
                 problems.append(f"the run's {col} is {run[col]!r}, and its events say {value!r}")
-        params = {k: v for k, v in self._q("SELECT key, value FROM provevi_run_params WHERE run_id = ?",
-                                            (self.run_id,))}
+        params = {
+            k: v for k, v in self._q("SELECT key, value FROM provevi_run_params WHERE run_id = ?", (self.run_id,))
+        }
         if params != want["params"]:
             problems.append("the run's settings differ from its run_created event")
         if want["agent"] is not None:
@@ -903,22 +1076,29 @@ class SqliteRecord(RunRecord):
             if not got or dict(got[0]) != want["agent"]:
                 problems.append(f"the agent class {want['agent']['id']} is missing or differs from the run's")
             elif want["run"]["spec_sha256"] is not None:
-                got = self._q("SELECT spec FROM provevi_agent_versions WHERE agent_id = ? AND spec_sha256 = ?",
-                              (want["agent"]["id"], want["run"]["spec_sha256"]))
+                got = self._q(
+                    "SELECT spec FROM provevi_agent_versions WHERE agent_id = ? AND spec_sha256 = ?",
+                    (want["agent"]["id"], want["run"]["spec_sha256"]),
+                )
                 kept = canonical({k: v for k, v in want["spec"].items() if k in PARAMS})
                 if not got:
                     problems.append(f"the version {want['run']['spec_sha256']} of {want['agent']['id']} is missing")
                 elif got[0][0] != kept:
-                    problems.append(f"the settings of the version {want['run']['spec_sha256']} of "
-                                    f"{want['agent']['id']} differ from the run's")
+                    problems.append(
+                        f"the settings of the version {want['run']['spec_sha256']} of "
+                        f"{want['agent']['id']} differ from the run's"
+                    )
         if want["experiment"] is not None:
             got = self._q("SELECT id, uri FROM provevi_experiments WHERE id = ?", (want["experiment"]["id"],))
             if not got or dict(got[0]) != want["experiment"]:
                 problems.append(f"the experiment {want['experiment']['id']} is missing or differs from the run's")
         if want["experiment_version"] is not None:
             v = want["experiment_version"]
-            got = self._q("SELECT experiment_id, pin, sha256 FROM provevi_experiment_versions "
-                          "WHERE experiment_id = ? AND pin = ?", (v["experiment_id"], v["pin"]))
+            got = self._q(
+                "SELECT experiment_id, pin, sha256 FROM provevi_experiment_versions "
+                "WHERE experiment_id = ? AND pin = ?",
+                (v["experiment_id"], v["pin"]),
+            )
             if not got or dict(got[0]) != v:
                 problems.append(f"the version {v['pin']} of the experiment is missing or differs from the run's")
         for digest, size in self._q("SELECT sha256, size FROM provevi_payloads WHERE run_id = ?", (self.run_id,)):

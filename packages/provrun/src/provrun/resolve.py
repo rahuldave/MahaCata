@@ -4,6 +4,7 @@
 copies it into a snapshot that no later fetch changes. It writes
 ``context_resolved`` and ``snapshot_materialized``.
 """
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -61,8 +62,7 @@ class ProvcatResolver(Resolver):
         if not grant.granted:
             raise ValueError(f"{grant.uri}: the grant is a deny")
         name = self.__class__.__name__
-        with ctx.recorder.step("context_resolved", name, refs=[grant.uri],
-                               data={"grant_id": grant.id}) as step:
+        with ctx.recorder.step("context_resolved", name, refs=[grant.uri], data={"grant_id": grant.id}) as step:
             physical = self.catalog.resolve(grant.uri).physical
             step.data["physical"] = str(physical)
         with ctx.recorder.step("snapshot_materialized", name, refs=[grant.uri]) as step:

@@ -272,7 +272,8 @@ A program runs a run file as `provr run` does. `run_file_sync` runs it, and give
 ```
 $ cat tours/provrun-tutorial/ask.py
 """Run a run file from Python, as provr run does, and print the answer.
-    ask.py RUN_FILE"""
+ask.py RUN_FILE"""
+
 import sys
 
 from provcat import Catalog

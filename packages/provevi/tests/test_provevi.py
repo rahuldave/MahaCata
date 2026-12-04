@@ -5,22 +5,39 @@ from pathlib import Path
 import pytest
 
 import provevi
-from provevi import (EvidenceError, EvidenceEvent, FileStore, RunNotFound, find_run, list_runs, read_events,
-                     sha256_bytes, verify, verify_bundle, verify_outputs, verify_run)
+from provevi import (
+    EvidenceError,
+    EvidenceEvent,
+    FileStore,
+    RunNotFound,
+    find_run,
+    list_runs,
+    read_events,
+    sha256_bytes,
+    verify,
+    verify_bundle,
+    verify_outputs,
+    verify_run,
+)
 from provevi.cli import main
 
 RUN = "run-20261031T164032Z-451450d6"
 
 
-def write_run(root: Path, run_id: str = RUN, types=("run_created", "run_completed"),
-              outputs: dict[str, bytes] | None = None, payload: bytes | None = None) -> Path:
+def write_run(
+    root: Path,
+    run_id: str = RUN,
+    types=("run_created", "run_completed"),
+    outputs: dict[str, bytes] | None = None,
+    payload: bytes | None = None,
+) -> Path:
     """A run folder written through the file store, as provrun's recorder writes one."""
     folder = root / run_id
     (folder / "output").mkdir(parents=True)
     writer = FileStore().open_run(run_id, folder / "evidence")
     prev, seq = None, 0
     events = list(types[:-1])
-    for rel in (outputs or {}):
+    for rel in outputs or {}:
         events.append("output_artifact_created")
     events.append(types[-1])
     out_items = iter((outputs or {}).items())
@@ -37,8 +54,16 @@ def write_run(root: Path, run_id: str = RUN, types=("run_created", "run_complete
         writer.append(line)
         prev, seq = sha256_bytes(line.encode()), seq + 1
     writer.close()
-    writer.seal({"run_id": run_id, "events": seq, "last": prev, "payloads": writer.payload_names(),
-                 "complete": True, "problems": []})
+    writer.seal(
+        {
+            "run_id": run_id,
+            "events": seq,
+            "last": prev,
+            "payloads": writer.payload_names(),
+            "complete": True,
+            "problems": [],
+        }
+    )
     return folder
 
 
@@ -60,11 +85,14 @@ def test_the_file_store_writes_each_payload_once(tmp_path):
     assert writer.manifest() == {"run_id": RUN}
 
 
-@pytest.mark.parametrize("change, problem", [
-    (lambda f: f.write_text(f.read_text().replace('"test"', '"other"', 1)), "chain is broken"),
-    (lambda f: f.write_text(f.read_text().splitlines()[0] + "\n"), "last event"),
-    (lambda f: (f.parent / "manifest.json").unlink(), "manifest.json is missing"),
-])
+@pytest.mark.parametrize(
+    "change, problem",
+    [
+        (lambda f: f.write_text(f.read_text().replace('"test"', '"other"', 1)), "chain is broken"),
+        (lambda f: f.write_text(f.read_text().splitlines()[0] + "\n"), "last event"),
+        (lambda f: (f.parent / "manifest.json").unlink(), "manifest.json is missing"),
+    ],
+)
 def test_a_changed_record_fails(tmp_path, change, problem):
     folder = write_run(tmp_path)
     change(folder / "evidence" / "events.jsonl")
@@ -97,7 +125,8 @@ def test_the_bundle_check_opens_no_catalog_without_a_bundle(tmp_path):
 
     assert verify_bundle(folder, None, never) == []
     assert verify_bundle(folder, None, never, require=True) == [
-        "no committed bundle to compare with, and a bundle is required"]
+        "no committed bundle to compare with, and a bundle is required"
+    ]
     assert "not pinned" in verify_bundle(folder, "run://a/b/dev/x", never)[0]
     assert "no catalog" in verify_bundle(folder, "run://a/b/dev/x?at=commit:abc", None)[0]
 
@@ -116,7 +145,8 @@ def test_the_bundle_check_compares_with_the_committed_files(tmp_path):
     pinned = f"run://a/b/dev/{RUN}?at=commit:abc"
     assert verify_bundle(folder, pinned, Catalog((ev / "events.jsonl").read_bytes())) == []
     assert verify_bundle(folder, pinned, lambda: Catalog(b"other")) == [
-        "events.jsonl differs from the committed bundle"]
+        "events.jsonl differs from the committed bundle"
+    ]
     check = verify_run(folder, catalog=Catalog(b"other"), bundle=pinned)
     assert not check.ok and check.pinned == pinned
 
@@ -178,6 +208,7 @@ def test_a_run_written_before_provevi_still_verifies(tmp_path, capsys):
 
 # Each test below is one finding of the review of Phase 1.
 
+
 def rechain(folder: Path, edit) -> None:
     """Apply edit to the events, as dicts, and write a new chain and manifest
     that agree with them, as someone who can write the folder could."""
@@ -212,31 +243,50 @@ def test_rechain_alone_keeps_a_run_valid(tmp_path):
     assert verify_run(folder).ok
 
 
-@pytest.mark.parametrize("name, change, problem", [
-    ("bundle.json not JSON", lambda f: (f / "bundle.json").write_text("{not json"), "bundle.json is not JSON"),
-    ("bundle.json a list", lambda f: (f / "bundle.json").write_text("[]"), "not a JSON object"),
-    ("pinned a number", lambda f: (f / "bundle.json").write_text('{"pinned": 5}'), 'string "pinned"'),
-    ("pinned not a URI", lambda f: (f / "bundle.json").write_text('{"pinned": "garbage"}'), "not a catalog URI"),
-    ("manifest a list", lambda f: (f / "evidence" / "manifest.json").write_text("[]"), "not a JSON object"),
-    ("manifest problems not text", lambda f: (f / "evidence" / "manifest.json").write_text(
-        (f / "evidence" / "manifest.json").read_text().replace('"complete": true', '"complete": false')
-        .replace('"problems": []', '"problems": [1]')), "the recorder lost events: 1"),
-    ("events not UTF-8", lambda f: (f / "evidence" / "events.jsonl").write_bytes(b"\xff\n"), "cannot read"),
-    ("events a folder", lambda f: ((f / "evidence" / "events.jsonl").unlink(),
-                                   (f / "evidence" / "events.jsonl").mkdir()), "cannot read"),
-    ("output data empty", lambda f: rechain(f, lambda es: output_event(es).update(data={})), "has no sha256"),
-    ("output data text", lambda f: rechain(f, lambda es: output_event(es).update(data="x")), "not a JSON object"),
-    ("a line that is a number", lambda f: rechain(f, lambda es: es.__setitem__(2, 1)), "not a JSON object"),
-    ("a line that is a list", lambda f: rechain(f, lambda es: es.__setitem__(2, [])), "not a JSON object"),
-    ("refs not text", lambda f: rechain(f, lambda es: es[2].update(refs=[1, 2])), "refs is not a list of strings"),
-    ("type null", lambda f: rechain(f, lambda es: es[2].update(type=None)), "type is not a string"),
-    ("deep events", lambda f: (f / "evidence" / "events.jsonl").write_text("[" * 100000 + "]" * 100000 + "\n"),
-     "nested too deeply"),
-    ("deep manifest", lambda f: (f / "evidence" / "manifest.json").write_text("[" * 100000 + "]" * 100000),
-     "manifest.json is not JSON"),
-    ("payload a number", lambda f: rechain(f, lambda es: es[2].update(payload=5)), "payload is not a string"),
-    ("payload ..", lambda f: rechain(f, lambda es: es[2].update(payload="..")), "is not a SHA-256"),
-])
+@pytest.mark.parametrize(
+    "name, change, problem",
+    [
+        ("bundle.json not JSON", lambda f: (f / "bundle.json").write_text("{not json"), "bundle.json is not JSON"),
+        ("bundle.json a list", lambda f: (f / "bundle.json").write_text("[]"), "not a JSON object"),
+        ("pinned a number", lambda f: (f / "bundle.json").write_text('{"pinned": 5}'), 'string "pinned"'),
+        ("pinned not a URI", lambda f: (f / "bundle.json").write_text('{"pinned": "garbage"}'), "not a catalog URI"),
+        ("manifest a list", lambda f: (f / "evidence" / "manifest.json").write_text("[]"), "not a JSON object"),
+        (
+            "manifest problems not text",
+            lambda f: (f / "evidence" / "manifest.json").write_text(
+                (f / "evidence" / "manifest.json")
+                .read_text()
+                .replace('"complete": true', '"complete": false')
+                .replace('"problems": []', '"problems": [1]')
+            ),
+            "the recorder lost events: 1",
+        ),
+        ("events not UTF-8", lambda f: (f / "evidence" / "events.jsonl").write_bytes(b"\xff\n"), "cannot read"),
+        (
+            "events a folder",
+            lambda f: ((f / "evidence" / "events.jsonl").unlink(), (f / "evidence" / "events.jsonl").mkdir()),
+            "cannot read",
+        ),
+        ("output data empty", lambda f: rechain(f, lambda es: output_event(es).update(data={})), "has no sha256"),
+        ("output data text", lambda f: rechain(f, lambda es: output_event(es).update(data="x")), "not a JSON object"),
+        ("a line that is a number", lambda f: rechain(f, lambda es: es.__setitem__(2, 1)), "not a JSON object"),
+        ("a line that is a list", lambda f: rechain(f, lambda es: es.__setitem__(2, [])), "not a JSON object"),
+        ("refs not text", lambda f: rechain(f, lambda es: es[2].update(refs=[1, 2])), "refs is not a list of strings"),
+        ("type null", lambda f: rechain(f, lambda es: es[2].update(type=None)), "type is not a string"),
+        (
+            "deep events",
+            lambda f: (f / "evidence" / "events.jsonl").write_text("[" * 100000 + "]" * 100000 + "\n"),
+            "nested too deeply",
+        ),
+        (
+            "deep manifest",
+            lambda f: (f / "evidence" / "manifest.json").write_text("[" * 100000 + "]" * 100000),
+            "manifest.json is not JSON",
+        ),
+        ("payload a number", lambda f: rechain(f, lambda es: es[2].update(payload=5)), "payload is not a string"),
+        ("payload ..", lambda f: rechain(f, lambda es: es[2].update(payload="..")), "is not a SHA-256"),
+    ],
+)
 def test_a_malformed_run_gives_problems_not_an_exception(tmp_path, name, change, problem):
     folder = copy_old(tmp_path)
     change(folder)
@@ -250,10 +300,13 @@ def test_a_given_bundle_is_used_without_reading_bundle_json(tmp_path):
     assert provevi.bundle_pin(folder, "run://a/b/dev/x?at=commit:1") == "run://a/b/dev/x?at=commit:1"
 
 
-@pytest.mark.parametrize("bundle, problem", [
-    ("bogus", "not a catalog URI"),
-    ("run://a/b/dev/x?at=commit:1", "cannot open the catalog"),
-])
+@pytest.mark.parametrize(
+    "bundle, problem",
+    [
+        ("bogus", "not a catalog URI"),
+        ("run://a/b/dev/x?at=commit:1", "cannot open the catalog"),
+    ],
+)
 def test_a_bad_bundle_or_config_is_a_problem(tmp_path, capsys, bundle, problem):
     folder = copy_old(tmp_path)
     args = ["verify", str(folder), "--bundle", bundle, "--config", str(tmp_path / "none.yaml")]
@@ -307,6 +360,7 @@ def test_a_link_under_the_runs_root_is_not_a_run(tmp_path, capsys):
 
 
 # Each test below is one finding of the second review of Phase 1.
+
 
 def test_show_refuses_events_that_are_not_events(tmp_path, capsys):
     folder = copy_old(tmp_path)

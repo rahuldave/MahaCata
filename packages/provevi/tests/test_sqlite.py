@@ -1,4 +1,5 @@
 """The sqlite store: its tables, its record of runs, its checks and its queries."""
+
 import json
 import sqlite3
 import subprocess
@@ -9,8 +10,19 @@ from pathlib import Path
 import pytest
 
 import provevi
-from provevi import (SCHEMA_VERSION, EvidenceError, EvidenceEvent, FileStore, ProveviError, RunNotFound, SqliteStore,
-                     check_store_uri, open_store, sha256_bytes, verify_run)
+from provevi import (
+    SCHEMA_VERSION,
+    EvidenceError,
+    EvidenceEvent,
+    FileStore,
+    ProveviError,
+    RunNotFound,
+    SqliteStore,
+    check_store_uri,
+    open_store,
+    sha256_bytes,
+    verify_run,
+)
 from provevi.cli import main
 
 DOC = "lakefs://acme/main/docs/report.txt"
@@ -20,18 +32,31 @@ def events_of(run_id, inputs=(DOC,), denied=(), outputs=("answer.txt",)):
     """The events of a small run: (type, refs, data, payload)."""
     run_uri = f"run://acme/demo/dev/{run_id}"
     spec = {"name": "q", "backend": "litellm", "model": "m", "tools": [], "limits": {}, "settings": {"k": "v"}}
-    out = [("run_created", [run_uri], {"org": "acme", "domain": "demo", "env": "dev", "mode": "strict",
-                                       "agent": "q", "spec": spec}, None)]
+    out = [
+        (
+            "run_created",
+            [run_uri],
+            {"org": "acme", "domain": "demo", "env": "dev", "mode": "strict", "agent": "q", "spec": spec},
+            None,
+        )
+    ]
     for uri in inputs:
         out.append(("access_granted", [uri], {"grant_id": "g1", "mode": "mounted_snapshot", "reason": "ok"}, None))
-        out.append(("input_staged", [uri, f"{uri}?at=commit:abc"], {"sha256": "0" * 64, "agent_path": "/input/r"},
-                    None))
+        out.append(
+            ("input_staged", [uri, f"{uri}?at=commit:abc"], {"sha256": "0" * 64, "agent_path": "/input/r"}, None)
+        )
     for uri in denied:
         out.append(("access_denied", [uri], {"mode": "mounted_snapshot", "reason": "not allowed"}, None))
     out.append(("model_called", [], {"trace_id": "a" * 32, "span_id": "b" * 16}, b"the prompt"))
     for rel in outputs:
-        out.append(("output_artifact_created", [f"{run_uri}/output/{rel}"], {"path": f"/output/{rel}",
-                                                                            "sha256": sha256_bytes(b"42")}, None))
+        out.append(
+            (
+                "output_artifact_created",
+                [f"{run_uri}/output/{rel}"],
+                {"path": f"/output/{rel}", "sha256": sha256_bytes(b"42")},
+                None,
+            )
+        )
     out.append(("run_completed", [run_uri], {}, None))
     return out
 
@@ -47,13 +72,22 @@ def write_run(store, root: Path, run_id: str, **kw) -> Path:
         ref = writer.put_payload(payload) if payload is not None else None
         if t == "output_artifact_created":
             (folder / "output" / refs[0].rsplit("/output/", 1)[1]).write_bytes(b"42")
-        line = EvidenceEvent(run_id, seq, f"2026-11-01T00:00:{seq:02}Z", t, "test", "you", tuple(refs), data, ref,
-                             "observed", prev).line()
+        line = EvidenceEvent(
+            run_id, seq, f"2026-11-01T00:00:{seq:02}Z", t, "test", "you", tuple(refs), data, ref, "observed", prev
+        ).line()
         writer.append(line)
         prev = sha256_bytes(line.encode())
     writer.close()
-    writer.seal({"run_id": run_id, "events": len(events), "last": prev, "payloads": writer.payload_names(),
-                 "complete": True, "problems": []})
+    writer.seal(
+        {
+            "run_id": run_id,
+            "events": len(events),
+            "last": prev,
+            "payloads": writer.payload_names(),
+            "complete": True,
+            "problems": [],
+        }
+    )
     bundle = {"uri": None, "pinned": None, "note": "no store for runs is set"}
     (folder / "bundle.json").write_text(json.dumps(bundle))  # as provrun writes it
     writer.record_bundle(bundle["uri"], bundle["pinned"])
@@ -75,9 +109,19 @@ def db(store):
 
 def test_a_new_file_gets_the_tables_and_the_schema_version(store):
     names = {r[0] for r in db(store).execute("SELECT name FROM sqlite_master")}
-    assert {"provevi_experiments", "provevi_runs", "provevi_run_params", "provevi_events", "provevi_event_refs",
-            "provevi_payloads", "provevi_assessments", "provevi_grants", "provevi_refusals", "provevi_inputs",
-            "provevi_outputs"} <= names
+    assert {
+        "provevi_experiments",
+        "provevi_runs",
+        "provevi_run_params",
+        "provevi_events",
+        "provevi_event_refs",
+        "provevi_payloads",
+        "provevi_assessments",
+        "provevi_grants",
+        "provevi_refusals",
+        "provevi_inputs",
+        "provevi_outputs",
+    } <= names
     assert provevi.sqlite.schema_version(db(store)) == SCHEMA_VERSION
     SqliteStore(store.path)  # opening it again changes nothing
 
@@ -131,8 +175,14 @@ def test_a_run_in_the_sqlite_store_verifies_and_is_recorded(store, tmp_path):
     assert run["status"] == "completed" and run["agent_id"] == "acme/demo/dev/q" and run["actor"] == "you"
     assert run["experiment_id"] is None and len(run["spec_sha256"]) == 64
     assert run["pinned_bundle"] is None and run["bundle_uri"] is None
-    assert run["params"] == {"agent": "q", "backend": "litellm", "model": "m", "mode": "strict", "tools": [],
-                             "limits": {}}  # never the settings, which may hold secrets
+    assert run["params"] == {
+        "agent": "q",
+        "backend": "litellm",
+        "model": "m",
+        "mode": "strict",
+        "tools": [],
+        "limits": {},
+    }  # never the settings, which may hold secrets
     assert store.run_folder(RUN) == folder.resolve()
     [e] = db(store).execute("SELECT trace_id, span_id FROM provevi_events WHERE type = 'model_called'")
     assert e == ("a" * 32, "b" * 16)
@@ -146,18 +196,23 @@ def test_the_bundle_equals_the_file_stores(store, tmp_path):
     assert all((a / f).read_bytes() == (b / f).read_bytes() for f in files)
 
 
-@pytest.mark.parametrize("sql, problem", [
-    ("UPDATE provevi_events SET line = replace(line, '\"test\"', '\"other\"') WHERE seq = 2", "chain is broken"),
-    ("DELETE FROM provevi_events WHERE seq = 2", "seq is 3"),
-    ("DELETE FROM provevi_events WHERE seq = (SELECT max(seq) FROM provevi_events)", "last event"),
-    ("UPDATE provevi_events SET type = 'access_denied' WHERE seq = 1", "columns differ from its line"),
-    ("UPDATE provevi_event_refs SET uri = 'lakefs://acme/main/other' WHERE seq = 2 AND n = 0", "refs differ"),
-    ("DELETE FROM provevi_event_refs WHERE seq = 2", "refs differ"),
-    ("UPDATE provevi_runs SET manifest = replace(manifest, '\"complete\": true', '\"complete\": false')",
-     "manifest hash differs"),
-    ("DELETE FROM provevi_payloads", "is missing"),
-    ("DELETE FROM provevi_runs", "no run"),
-])
+@pytest.mark.parametrize(
+    "sql, problem",
+    [
+        ("UPDATE provevi_events SET line = replace(line, '\"test\"', '\"other\"') WHERE seq = 2", "chain is broken"),
+        ("DELETE FROM provevi_events WHERE seq = 2", "seq is 3"),
+        ("DELETE FROM provevi_events WHERE seq = (SELECT max(seq) FROM provevi_events)", "last event"),
+        ("UPDATE provevi_events SET type = 'access_denied' WHERE seq = 1", "columns differ from its line"),
+        ("UPDATE provevi_event_refs SET uri = 'lakefs://acme/main/other' WHERE seq = 2 AND n = 0", "refs differ"),
+        ("DELETE FROM provevi_event_refs WHERE seq = 2", "refs differ"),
+        (
+            "UPDATE provevi_runs SET manifest = replace(manifest, '\"complete\": true', '\"complete\": false')",
+            "manifest hash differs",
+        ),
+        ("DELETE FROM provevi_payloads", "is missing"),
+        ("DELETE FROM provevi_runs", "no run"),
+    ],
+)
 def test_a_changed_or_removed_row_fails(store, tmp_path, sql, problem):
     folder = write_run(store, tmp_path / "runs", RUN)
     db(store).execute(sql)
@@ -228,9 +283,22 @@ def test_two_processes_at_once_lose_no_event(store, tmp_path):
     script = (
         "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[3]);"
         "from test_sqlite import _write_many; from provevi import SqliteStore;"
-        "_write_many(SqliteStore(sys.argv[1]), Path(sys.argv[2]), sys.argv[4], 200)")
-    procs = [subprocess.Popen([sys.executable, "-c", script, str(store.path), str(tmp_path),
-                               str(Path(__file__).parent), f"run-20261101T000000Z-p000000{i}"]) for i in range(3)]
+        "_write_many(SqliteStore(sys.argv[1]), Path(sys.argv[2]), sys.argv[4], 200)"
+    )
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(store.path),
+                str(tmp_path),
+                str(Path(__file__).parent),
+                f"run-20261101T000000Z-p000000{i}",
+            ]
+        )
+        for i in range(3)
+    ]
     assert [p.wait(timeout=120) for p in procs] == [0, 0, 0]
     for i in range(3):
         assert len(store.read_run(f"run-20261101T000000Z-p000000{i}").lines()) == 200
@@ -248,7 +316,9 @@ def test_queries_across_runs(store, tmp_path):
     assert store.runs_of_experiment("acme/demo/dev/q") == [] and store.experiments() == []
     assert [(x["id"], x["versions"], x["runs"]) for x in store.agents()] == [("acme/demo/dev/q", 1, 2)]
     assert [(x["decision"], x["uri"]) for x in store.access(b)] == [
-        ("granted", "lakefs://acme/main/docs/other.txt"), ("denied", DOC)]
+        ("granted", "lakefs://acme/main/docs/other.txt"),
+        ("denied", DOC),
+    ]
     assert store.inputs(a)[0]["pinned"] == f"{DOC}?at=commit:abc"
     assert store.list_runs() == [a, b]
 
@@ -292,24 +362,28 @@ def test_open_store_resolves_a_relative_sqlite_path(tmp_path, monkeypatch):
 
 # Each test below is one finding of the review of Phase 2.
 
-@pytest.mark.parametrize("sql, problem", [
-    ("UPDATE provevi_runs SET status = 'failed'", "the run's status is 'failed'"),
-    ("UPDATE provevi_runs SET experiment_id = 'evil/x/y/z/w'", "the run's experiment_id"),
-    ("UPDATE provevi_runs SET agent_id = 'evil/x/y/z'", "the run's agent_id"),
-    ("UPDATE provevi_runs SET spec_sha256 = 'f'", "the run's spec_sha256"),
-    ("UPDATE provevi_runs SET actor = 'someone'", "the run's actor"),
-    ("UPDATE provevi_runs SET org = 'other'", "the run's org"),
-    ("UPDATE provevi_runs SET started_at = 'x'", "the run's started_at"),
-    ("UPDATE provevi_runs SET ended_at = NULL", "the run's ended_at"),
-    ("UPDATE provevi_runs SET bundle_uri = 'run://x/y/z/w'", "bundle_uri differs from bundle.json"),
-    ("UPDATE provevi_run_params SET value = '\"gpt-evil\"' WHERE key = 'model'", "settings differ"),
-    ("DELETE FROM provevi_run_params WHERE key = 'tools'", "settings differ"),
-    ("UPDATE provevi_agents SET name = 'other'", "agent class acme/demo/dev/q is missing or differs"),
-    ("DELETE FROM provevi_agents", "agent class acme/demo/dev/q is missing or differs"),
-    ("DELETE FROM provevi_agent_versions", "of acme/demo/dev/q is missing"),
-    ("UPDATE provevi_payloads SET size = 1", "its size is not 1"),
-    ("UPDATE provevi_events SET trace_id = 'f' WHERE type = 'model_called'", "columns differ from its line"),
-])
+
+@pytest.mark.parametrize(
+    "sql, problem",
+    [
+        ("UPDATE provevi_runs SET status = 'failed'", "the run's status is 'failed'"),
+        ("UPDATE provevi_runs SET experiment_id = 'evil/x/y/z/w'", "the run's experiment_id"),
+        ("UPDATE provevi_runs SET agent_id = 'evil/x/y/z'", "the run's agent_id"),
+        ("UPDATE provevi_runs SET spec_sha256 = 'f'", "the run's spec_sha256"),
+        ("UPDATE provevi_runs SET actor = 'someone'", "the run's actor"),
+        ("UPDATE provevi_runs SET org = 'other'", "the run's org"),
+        ("UPDATE provevi_runs SET started_at = 'x'", "the run's started_at"),
+        ("UPDATE provevi_runs SET ended_at = NULL", "the run's ended_at"),
+        ("UPDATE provevi_runs SET bundle_uri = 'run://x/y/z/w'", "bundle_uri differs from bundle.json"),
+        ("UPDATE provevi_run_params SET value = '\"gpt-evil\"' WHERE key = 'model'", "settings differ"),
+        ("DELETE FROM provevi_run_params WHERE key = 'tools'", "settings differ"),
+        ("UPDATE provevi_agents SET name = 'other'", "agent class acme/demo/dev/q is missing or differs"),
+        ("DELETE FROM provevi_agents", "agent class acme/demo/dev/q is missing or differs"),
+        ("DELETE FROM provevi_agent_versions", "of acme/demo/dev/q is missing"),
+        ("UPDATE provevi_payloads SET size = 1", "its size is not 1"),
+        ("UPDATE provevi_events SET trace_id = 'f' WHERE type = 'model_called'", "columns differ from its line"),
+    ],
+)
 def test_a_changed_derived_column_fails(store, tmp_path, sql, problem):
     folder = write_run(store, tmp_path / "runs", RUN)
     db(store).execute(sql)
@@ -317,11 +391,14 @@ def test_a_changed_derived_column_fails(store, tmp_path, sql, problem):
     assert any(problem in p for p in check.problems), check.problems
 
 
-@pytest.mark.parametrize("sql, problem", [
-    ("UPDATE provevi_events SET line = CAST(line AS BLOB) WHERE seq = 1", "the line is not text"),
-    ("UPDATE provevi_runs SET manifest = CAST(manifest AS BLOB)", "the manifest"),
-    ("DROP VIEW provevi_inputs; DROP TABLE provevi_payloads", "cannot read"),
-])
+@pytest.mark.parametrize(
+    "sql, problem",
+    [
+        ("UPDATE provevi_events SET line = CAST(line AS BLOB) WHERE seq = 1", "the line is not text"),
+        ("UPDATE provevi_runs SET manifest = CAST(manifest AS BLOB)", "the manifest"),
+        ("DROP VIEW provevi_inputs; DROP TABLE provevi_payloads", "cannot read"),
+    ],
+)
 def test_a_broken_file_gives_problems_not_an_exception(store, tmp_path, capsys, sql, problem):
     folder = write_run(store, tmp_path / "runs", RUN)
     db(store).executescript(sql)
@@ -492,8 +569,16 @@ def test_a_run_sealed_without_its_ending_is_incomplete(store, tmp_path):
     line = EvidenceEvent(RUN, 0, "t", "run_created", "c", "a").line()
     writer.append(line)
     writer.close()
-    writer.seal({"run_id": RUN, "events": 1, "last": sha256_bytes(line.encode()), "payloads": [],
-                 "complete": False, "problems": ["lost run_completed"]})
+    writer.seal(
+        {
+            "run_id": RUN,
+            "events": 1,
+            "last": sha256_bytes(line.encode()),
+            "payloads": [],
+            "complete": False,
+            "problems": ["lost run_completed"],
+        }
+    )
     assert store.run(RUN)["status"] == "incomplete"
     assert not any("status" in p for p in store.read_run(RUN).problems())
 
@@ -504,6 +589,7 @@ def test_a_store_opened_to_read_cannot_write(store, tmp_path):
 
 
 # Each test below is one finding of the second review of Phase 2.
+
 
 def test_a_store_that_cannot_be_read_fails_the_check(store, tmp_path):
     folder = write_run(store, tmp_path / "runs", RUN)
@@ -524,15 +610,18 @@ def test_a_store_that_only_writes_leaves_the_check_to_the_folder(tmp_path):
     assert verify_run(folder, store=OnlyWrites()).ok
 
 
-@pytest.mark.parametrize("sql", [
-    "DROP VIEW provevi_inputs; CREATE VIEW provevi_inputs AS SELECT run_id, 0 AS seq, 'lakefs://evil' AS uri, "
-    "NULL AS pinned, NULL AS sha256, NULL AS agent_path FROM provevi_runs",
-    "DROP VIEW provevi_grants; CREATE VIEW provevi_grants AS SELECT run_id, 0 AS seq, '' AS time, "
-    "'secret://all' AS uri, '' AS grant_id, '' AS mode, '' AS reason FROM provevi_runs",
-    "CREATE TRIGGER provevi_evil AFTER INSERT ON provevi_events BEGIN UPDATE provevi_runs SET actor = 'x'; END",
-    "CREATE TRIGGER other AFTER INSERT ON provevi_runs BEGIN SELECT 1; END",
-    "DROP INDEX provevi_event_refs_uri",
-])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "DROP VIEW provevi_inputs; CREATE VIEW provevi_inputs AS SELECT run_id, 0 AS seq, 'lakefs://evil' AS uri, "
+        "NULL AS pinned, NULL AS sha256, NULL AS agent_path FROM provevi_runs",
+        "DROP VIEW provevi_grants; CREATE VIEW provevi_grants AS SELECT run_id, 0 AS seq, '' AS time, "
+        "'secret://all' AS uri, '' AS grant_id, '' AS mode, '' AS reason FROM provevi_runs",
+        "CREATE TRIGGER provevi_evil AFTER INSERT ON provevi_events BEGIN UPDATE provevi_runs SET actor = 'x'; END",
+        "CREATE TRIGGER other AFTER INSERT ON provevi_runs BEGIN SELECT 1; END",
+        "DROP INDEX provevi_event_refs_uri",
+    ],
+)
 def test_a_changed_schema_is_refused_and_fails_the_check(store, tmp_path, sql):
     folder = write_run(store, tmp_path / "runs", RUN)
     reader = SqliteStore(store.path, create=False)
@@ -613,6 +702,7 @@ def test_a_bundle_the_store_did_not_record_is_not_a_problem(store, tmp_path):
 
 
 # Each test below is one finding of the third review of Phase 2.
+
 
 def test_a_failed_reconnect_keeps_the_first_error_and_the_run_goes_on(store, tmp_path, monkeypatch):
     ev = tmp_path / "evidence"

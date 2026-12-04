@@ -1,6 +1,7 @@
 """Print the telemetry policy that each run recorded, from its first event.
     policy_of.py RUNS RUN [RUN ...]
 RUNS is the folder of the run folders."""
+
 import sys
 from pathlib import Path
 

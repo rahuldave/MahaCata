@@ -293,6 +293,7 @@ Code reads names through the class `Catalog`. `Catalog.open()` reads the configu
 
 ```python
 """Read a file by its logical URI from Python, and pin it."""
+
 import sys
 
 from provcat import Catalog

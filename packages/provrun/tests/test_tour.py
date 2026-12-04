@@ -5,6 +5,7 @@ scratch folder, and deletes the folder when it ends. Steps 16 and 17 call a
 real model, so these tests run the script without --online, and compare the
 steps before them with the page.
 """
+
 from __future__ import annotations
 
 import os
@@ -27,8 +28,9 @@ ONLINE = ("Step 16", "Step 17")  # the steps that call a real model
 PAGE_DIR = "/tmp/provrun-tour"
 PAGE_OTLP_PORT = "4318"
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("curl") is None,
-                                reason="the tour needs bash and curl")
+pytestmark = pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("curl") is None, reason="the tour needs bash and curl"
+)
 
 
 def _free_port() -> int:
@@ -41,8 +43,11 @@ def _env(tour_dir: Path, **extra) -> dict:
     # Leave out the variables that would change what a run records, and the
     # keys, so that the script's output does not depend on this shell.
     drop = ("PROVCAT_", "PROVRUN_", "AWS_", "TOUR_", "OTEL_", "LOGFIRE_", "MLFLOW_", "LITELLM_", "PG")
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(drop) and not k.endswith("_API_KEY") and "PROXY" not in k.upper()}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(drop) and not k.endswith("_API_KEY") and "PROXY" not in k.upper()
+    }
     env.update(TOUR_DIR=str(tour_dir), TOUR_S3_PORT=str(_free_port()), TOUR_OTLP_PORT=str(_free_port()))
     env.update(extra)
     return env
@@ -54,9 +59,11 @@ class _Normal:
     that the page must show the same value where the script did: R1's run ID,
     and not R2's, or one parent span for every step."""
 
-    PATTERNS = [("RUN", r"run-\d{8}T\d{6}Z-[0-9a-f]{8}"),
-                ("UUID", r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
-                ("HEX", r"\b[0-9a-f]{12,64}\b")]
+    PATTERNS = [
+        ("RUN", r"run-\d{8}T\d{6}Z-[0-9a-f]{8}"),
+        ("UUID", r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"),
+        ("HEX", r"\b[0-9a-f]{12,64}\b"),
+    ]
 
     def __init__(self, tour_dir: str, otlp_port: str = PAGE_OTLP_PORT, numbered: bool = True):
         self.tour_dir, self.otlp_port, self.numbered = tour_dir, otlp_port, numbered
@@ -104,8 +111,10 @@ def _blocks(text: str) -> list[str]:
 def _page_steps(page: str) -> dict[str, str]:
     """Each step's plain fenced blocks. A block holds whole commands with
     their output, so the blocks are joined as the script parts commands."""
-    return {title: "\n\n".join(_blocks(body))
-            for title, body in re.findall(r"^## (Step \d+:[^\n]*)\n(.*?)(?=^## |\Z)", page, flags=re.M | re.S)}
+    return {
+        title: "\n\n".join(_blocks(body))
+        for title, body in re.findall(r"^## (Step \d+:[^\n]*)\n(.*?)(?=^## |\Z)", page, flags=re.M | re.S)
+    }
 
 
 @pytest.fixture(scope="module")
@@ -166,8 +175,11 @@ def _heading_ids(page: str) -> set[str]:
 def test_the_links_into_the_tour_land_on_a_heading():
     # smalldocs check does not follow a link's #part into another page.
     ids = _heading_ids(PAGE.read_text())
-    linked = {p.name: set(re.findall(r"provrun-tour(?:\.md|\.html|/)?#([^)\s\"'>]+)", p.read_text()))
-              for p in sorted((ROOT / "docs").rglob("*.md")) if "_site" not in p.parts}
+    linked = {
+        p.name: set(re.findall(r"provrun-tour(?:\.md|\.html|/)?#([^)\s\"'>]+)", p.read_text()))
+        for p in sorted((ROOT / "docs").rglob("*.md"))
+        if "_site" not in p.parts
+    }
     assert linked[OVERVIEW.name]  # the overview links into the tour
     assert {n: a - ids for n, a in linked.items() if a - ids} == {}
 
@@ -179,8 +191,12 @@ def test_heading_ids_follow_the_site():
         "````\n```python\n# not a heading\n```\n````\n"
     )
     assert _heading_ids(page) == {
-        "step-14-call-it-needs-anthropic_api_key", "notes", "notes-1", "custom",
-        "has-a-link-and-emph", "setext-one",
+        "step-14-call-it-needs-anthropic_api_key",
+        "notes",
+        "notes-1",
+        "custom",
+        "has-a-link-and-emph",
+        "setext-one",
     }
 
 
@@ -194,8 +210,11 @@ def test_the_page_shows_the_online_steps_of_the_script():
             steps[title] = []
         elif "show " in line and title is not None:
             steps[title].append(line.split("show ", 1)[1][1:-1])
-    page = {t: [line[2:] for line in b.splitlines() if line.startswith("$ ")]
-            for t, b in _page_steps(PAGE.read_text()).items() if t.startswith(ONLINE)}
+    page = {
+        t: [line[2:] for line in b.splitlines() if line.startswith("$ ")]
+        for t, b in _page_steps(PAGE.read_text()).items()
+        if t.startswith(ONLINE)
+    }
     assert list(steps) and all(t.startswith(ONLINE) for t in steps)
     assert page == steps
 
@@ -216,13 +235,14 @@ def test_the_streamed_script_records_each_request_and_keeps_to_a_new_folder(tmp_
 
 ROUND_TRIP = (
     'env | sort > before; set | grep "^PROVRUN_RUNS=" > before_local; '
-    'source tours/provrun/start.sh > /dev/null; '
+    "source tours/provrun/start.sh > /dev/null; "
     'servers="$(pgrep -P "$(cat "$TOUR_DIR/moto.pid")") $(pgrep -P "$(cat "$TOUR_DIR/collector.pid")")"; '
-    'source tours/provrun/stop.sh; '
+    "source tours/provrun/stop.sh; "
     'env | sort > after; set | grep "^PROVRUN_RUNS=" > after_local; '
     'diff before after | grep -v "^[<>] _=" | grep "^[<>]"; diff before_local after_local; '
     'printenv PROVRUN_RUNS && echo "PROVRUN_RUNS was exported"; '
-    'for p in $servers; do kill -0 $p 2> /dev/null && echo "a server still runs"; done; rm before after before_local after_local; '
+    'for p in $servers; do kill -0 $p 2> /dev/null && echo "a server still runs"; done; '
+    "rm before after before_local after_local; "
     'for f in _tour_start _tour_stop; do typeset -f $f > /dev/null 2>&1 && echo "$f is still defined"; done; true'
 )
 
@@ -232,11 +252,22 @@ def test_start_and_stop_give_back_the_shell(tmp_path, shell):
     if shutil.which(shell) is None:
         pytest.skip(f"no {shell}")
     tour_dir = tmp_path / "t"
-    env = _env(tour_dir, AWS_PROFILE="keep it", PROVCAT_CONFIG="/my.yaml",
-               OTEL_EXPORTER_OTLP_ENDPOINT="http://mine:4318", HTTPS_PROXY="http://proxy.example:3128")
+    env = _env(
+        tour_dir,
+        AWS_PROFILE="keep it",
+        PROVCAT_CONFIG="/my.yaml",
+        OTEL_EXPORTER_OTLP_ENDPOINT="http://mine:4318",
+        HTTPS_PROXY="http://proxy.example:3128",
+    )
     # A shell-only variable that start.sh exports must come back shell-only.
-    done = subprocess.run([shell, "-c", "PROVRUN_RUNS='a b $x'; " + ROUND_TRIP], cwd=ROOT, env=env, capture_output=True, text=True,
-                          timeout=300)
+    done = subprocess.run(
+        [shell, "-c", "PROVRUN_RUNS='a b $x'; " + ROUND_TRIP],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
     assert done.returncode == 0, done.stderr
     assert done.stdout == ""
     assert not tour_dir.exists()
@@ -244,9 +275,14 @@ def test_start_and_stop_give_back_the_shell(tmp_path, shell):
 
 def test_a_failed_start_cleans_up(tmp_path):
     tour_dir = tmp_path / "t"
-    done = subprocess.run(["bash", "-c", 'source tours/provrun/start.sh; rc=$?; env | grep -c "^PROVRUN_RUNS="; exit $rc'],
-                          cwd=ROOT, env=_env(tour_dir, TOUR_OTLP_PORT="abc"), capture_output=True, text=True,
-                          timeout=60)
+    done = subprocess.run(
+        ["bash", "-c", 'source tours/provrun/start.sh; rc=$?; env | grep -c "^PROVRUN_RUNS="; exit $rc'],
+        cwd=ROOT,
+        env=_env(tour_dir, TOUR_OTLP_PORT="abc"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert done.returncode == 1
     assert "must be a number" in done.stderr
     assert done.stdout.strip() == "0"
@@ -256,10 +292,19 @@ def test_a_failed_start_cleans_up(tmp_path):
 def test_a_failed_start_cleans_up_under_set_e(tmp_path):
     tour_dir = tmp_path / "t"
     # run.sh sources start.sh with set -e, which must not exit before the clean-up.
-    done = subprocess.run(["bash", "-c", 'set -e; source tours/provrun/start.sh || echo "rc=$?"; '
-                           'typeset -f _tour_start _tour_stop || echo "no functions"'],
-                          cwd=ROOT, env=_env(tour_dir, TOUR_OTLP_PORT="abc"), capture_output=True, text=True,
-                          timeout=60)
+    done = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -e; source tours/provrun/start.sh || echo "rc=$?"; '
+            'typeset -f _tour_start _tour_stop || echo "no functions"',
+        ],
+        cwd=ROOT,
+        env=_env(tour_dir, TOUR_OTLP_PORT="abc"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["rc=1", "no", "functions"]
     assert not tour_dir.exists()
@@ -270,10 +315,20 @@ def test_a_start_that_fails_halfway_cleans_up_under_set_e(tmp_path):
     parent.mkdir()
     parent.chmod(0o500)  # the tour's folder cannot be made, after the checks
     try:
-        done = subprocess.run(["bash", "-c", 'set -euo pipefail; PROVRUN_RUNS=orig; '
-                               'source tours/provrun/start.sh || echo "rc=$?"; '
-                               'echo "runs=$PROVRUN_RUNS saved=${_PROVRUN_TOUR_SAVED:-}"'],
-                              cwd=ROOT, env=_env(parent / "t"), capture_output=True, text=True, timeout=60)
+        done = subprocess.run(
+            [
+                "bash",
+                "-c",
+                "set -euo pipefail; PROVRUN_RUNS=orig; "
+                'source tours/provrun/start.sh || echo "rc=$?"; '
+                'echo "runs=$PROVRUN_RUNS saved=${_PROVRUN_TOUR_SAVED:-}"',
+            ],
+            cwd=ROOT,
+            env=_env(parent / "t"),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
     finally:
         parent.chmod(0o700)
     assert done.returncode == 0, done.stderr
@@ -281,23 +336,36 @@ def test_a_start_that_fails_halfway_cleans_up_under_set_e(tmp_path):
 
 
 def test_start_run_as_a_script_gives_its_status_quietly(tmp_path):
-    done = subprocess.run(["bash", "tours/provrun/start.sh"], cwd=ROOT,
-                          env=_env(tmp_path / "t", TOUR_OTLP_PORT="abc"), capture_output=True, text=True,
-                          timeout=60)
+    done = subprocess.run(
+        ["bash", "tours/provrun/start.sh"],
+        cwd=ROOT,
+        env=_env(tmp_path / "t", TOUR_OTLP_PORT="abc"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert done.returncode == 1
     assert "return" not in done.stderr
 
 
 def test_a_second_start_leaves_the_running_tour_alone(tmp_path):
     tour_dir = tmp_path / "t"
-    script = ('source tours/provrun/start.sh > /dev/null; source tours/provrun/start.sh; echo "rc=$?"; '
-              'test -f "$TOUR_DIR/.provrun-tour" && echo "folder kept"; '
-              'curl -s -m 2 -o /dev/null "http://127.0.0.1:$TOUR_OTLP_PORT" && echo "collector runs"; '
-              'echo "config=$PROVCAT_CONFIG pghost=${PGHOST:-}"; source tours/provrun/stop.sh; '
-              'echo "back=$PGHOST"')
+    script = (
+        'source tours/provrun/start.sh > /dev/null; source tours/provrun/start.sh; echo "rc=$?"; '
+        'test -f "$TOUR_DIR/.provrun-tour" && echo "folder kept"; '
+        'curl -s -m 2 -o /dev/null "http://127.0.0.1:$TOUR_OTLP_PORT" && echo "collector runs"; '
+        'echo "config=$PROVCAT_CONFIG pghost=${PGHOST:-}"; source tours/provrun/stop.sh; '
+        'echo "back=$PGHOST"'
+    )
     # PGHOST would show in the runs' redirects, so the tour unsets it, and stop.sh puts it back.
-    done = subprocess.run(["bash", "-c", script], cwd=ROOT, env=_env(tour_dir, PGHOST="db.example"),
-                          capture_output=True, text=True, timeout=300)
+    done = subprocess.run(
+        ["bash", "-c", script],
+        cwd=ROOT,
+        env=_env(tour_dir, PGHOST="db.example"),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
     assert "a tour already runs in this shell" in done.stderr
     assert "rc=1" in done.stdout and "folder kept" in done.stdout and "collector runs" in done.stdout
     assert f"config={tour_dir}/provcat.yaml pghost=\n" in done.stdout
@@ -309,12 +377,24 @@ def test_start_refuses_a_folder_that_it_did_not_make(tmp_path):
     tour_dir = tmp_path / "mine"
     tour_dir.mkdir()
     (tour_dir / "keep.txt").write_text("keep")
-    done = subprocess.run(["bash", "-c", "source tours/provrun/start.sh"], cwd=ROOT, env=_env(tour_dir),
-                          capture_output=True, text=True, timeout=60)
+    done = subprocess.run(
+        ["bash", "-c", "source tours/provrun/start.sh"],
+        cwd=ROOT,
+        env=_env(tour_dir),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert done.returncode == 1
     assert "is not a tour folder" in done.stderr
-    subprocess.run(["bash", "-c", "source tours/provrun/stop.sh"], cwd=ROOT, env=_env(tour_dir),
-                   capture_output=True, text=True, timeout=60)
+    subprocess.run(
+        ["bash", "-c", "source tours/provrun/stop.sh"],
+        cwd=ROOT,
+        env=_env(tour_dir),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert (tour_dir / "keep.txt").read_text() == "keep"
 
 
@@ -323,17 +403,28 @@ def test_start_refuses_a_port_in_use(tmp_path):
         busy.bind(("127.0.0.1", 0))
         busy.listen()
         port = busy.getsockname()[1]
-        done = subprocess.run(["bash", "-c", "source tours/provrun/start.sh"], cwd=ROOT,
-                              env=_env(tmp_path / "t", TOUR_OTLP_PORT=str(port)),
-                              capture_output=True, text=True, timeout=60)
+        done = subprocess.run(
+            ["bash", "-c", "source tours/provrun/start.sh"],
+            cwd=ROOT,
+            env=_env(tmp_path / "t", TOUR_OTLP_PORT=str(port)),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
     assert done.returncode == 1
     assert f"port {port} is in use" in done.stderr
     assert not (tmp_path / "t").exists()
 
 
 def test_online_without_a_key_stops_before_the_tour_starts(tmp_path):
-    done = subprocess.run(["bash", str(SCRIPT), "--online"], cwd=ROOT, env=_env(tmp_path / "t"),
-                          capture_output=True, text=True, timeout=60)
+    done = subprocess.run(
+        ["bash", str(SCRIPT), "--online"],
+        cwd=ROOT,
+        env=_env(tmp_path / "t"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert done.returncode == 1
     assert "needs ANTHROPIC_API_KEY" in done.stderr
     assert not (tmp_path / "t").exists()

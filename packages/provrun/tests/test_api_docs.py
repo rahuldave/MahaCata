@@ -6,6 +6,7 @@ parameter and return from its docment, the comment beside it. These tests hold
 each exported name to smalldocs' own rules, so a Reference entry is never bare.
 provrun's tests check all three packages, because provrun depends on the other two.
 """
+
 import importlib
 import inspect
 import re
@@ -19,8 +20,16 @@ PACKAGES = ["provcat", "provrun", "provevi"]
 # The modules that are internal on purpose, with nothing on their Reference page.
 # Every other module exports at least one name.
 INTERNAL = {
-    "provcat": {"provcat.stores.azure", "provcat.stores.gcs", "provcat.stores.github", "provcat.stores.hf",
-                "provcat.stores.lakefs", "provcat.stores.local", "provcat.stores.s3", "provcat.timestamps"},
+    "provcat": {
+        "provcat.stores.azure",
+        "provcat.stores.gcs",
+        "provcat.stores.github",
+        "provcat.stores.hf",
+        "provcat.stores.lakefs",
+        "provcat.stores.local",
+        "provcat.stores.s3",
+        "provcat.timestamps",
+    },
     "provrun": {"provrun.otel"},
     "provevi": set(),
 }
@@ -31,8 +40,19 @@ DOCS = Path(__file__).resolve().parents[3] / "docs"
 # Names that docs/ mentions but that are on no Reference page, on purpose: common words that are
 # also the names of internal functions, and the internal names that design pages point at in the source.
 NOT_ON_THE_REFERENCE = {
-    "run", "check", "snapshot", "connect", "ids", "span",
-    "LocalStore", "GithubStore", "HfStore", "LakefsStore", "S3Store", "GcsStore", "AzureStore",
+    "run",
+    "check",
+    "snapshot",
+    "connect",
+    "ids",
+    "span",
+    "LocalStore",
+    "GithubStore",
+    "HfStore",
+    "LakefsStore",
+    "S3Store",
+    "GcsStore",
+    "AzureStore",
     "load_backend",
 }
 
@@ -57,12 +77,23 @@ def test_each_module_says_what_it_exports(package):
 
 @pytest.mark.parametrize("package", PACKAGES)
 def test_each_name_the_docs_mention_is_on_the_reference(package):
-    said = {n for p in DOCS.rglob("*.md") if "_site" not in p.parts
-            for n in re.findall(r"`(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)(?:\([^`]*\))?`", p.read_text())}
-    hidden = [f"{m.__name__}.{n}" for m in modules(package) for n, o in vars(m).items()
-              if n in said and n not in NOT_ON_THE_REFERENCE and not n.startswith("_")
-              and n not in getattr(m, "__all__", ()) and (inspect.isfunction(o) or inspect.isclass(o))
-              and o.__module__ == m.__name__]
+    said = {
+        n
+        for p in DOCS.rglob("*.md")
+        if "_site" not in p.parts
+        for n in re.findall(r"`(?:[A-Za-z_][A-Za-z0-9_]*\.)*([A-Za-z_][A-Za-z0-9_]*)(?:\([^`]*\))?`", p.read_text())
+    }
+    hidden = [
+        f"{m.__name__}.{n}"
+        for m in modules(package)
+        for n, o in vars(m).items()
+        if n in said
+        and n not in NOT_ON_THE_REFERENCE
+        and not n.startswith("_")
+        and n not in getattr(m, "__all__", ())
+        and (inspect.isfunction(o) or inspect.isclass(o))
+        and o.__module__ == m.__name__
+    ]
     assert not hidden, f"docs/ names these, but their module's __all__ leaves them out: {hidden}"
 
 

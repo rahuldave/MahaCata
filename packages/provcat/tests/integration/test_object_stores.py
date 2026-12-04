@@ -1,5 +1,6 @@
 """The object store suite against local servers: moto for S3,
 fake-gcs-server for GCS and Azurite for Azure."""
+
 import pytest
 
 from object_store_suite import *  # noqa: F401,F403  (the tests and backends)

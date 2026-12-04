@@ -6,6 +6,7 @@ port. A step that calls a real model is left out, as in the tours. Each script
 runs twice, so that a hash that is the same in both runs must be the same on
 the page too.
 """
+
 from __future__ import annotations
 
 import http.server
@@ -19,17 +20,32 @@ import pytest
 
 from .test_tour import ROOT, _blocks, _env, _Normal, _page_steps, _script_steps
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("curl") is None,
-                                reason="the tutorials need bash and curl")
+pytestmark = pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("curl") is None, reason="the tutorials need bash and curl"
+)
 
 # Each tutorial: its page, its folder of files, the folder that its page shows,
 # and the steps that call a real model.
 TUTORIALS = {
     "tutorial": (ROOT / "docs" / "tutorial.md", ROOT / "tours" / "tutorial", "/tmp/mahacata-tutorial", ("Step 10",)),
-    "provcat": (ROOT / "docs" / "provcat-tutorial.md", ROOT / "tours" / "provcat-tutorial", "/tmp/provcat-tutorial", ()),
-    "provrun": (ROOT / "docs" / "provrun-tutorial.md", ROOT / "tours" / "provrun-tutorial", "/tmp/provrun-tutorial",
-                ("Step 10",)),
-    "provevi": (ROOT / "docs" / "provevi-tutorial.md", ROOT / "tours" / "provevi-tutorial", "/tmp/provevi-tutorial", ()),
+    "provcat": (
+        ROOT / "docs" / "provcat-tutorial.md",
+        ROOT / "tours" / "provcat-tutorial",
+        "/tmp/provcat-tutorial",
+        (),
+    ),
+    "provrun": (
+        ROOT / "docs" / "provrun-tutorial.md",
+        ROOT / "tours" / "provrun-tutorial",
+        "/tmp/provrun-tutorial",
+        ("Step 10",),
+    ),
+    "provevi": (
+        ROOT / "docs" / "provevi-tutorial.md",
+        ROOT / "tours" / "provevi-tutorial",
+        "/tmp/provevi-tutorial",
+        (),
+    ),
 }
 
 
@@ -41,16 +57,28 @@ def ran(request, tmp_path_factory):
         tour_dir = tmp_path_factory.mktemp(request.param) / "scratch"
         # A reader's shell can hold any of these; the script must clear them.
         env = _env(tour_dir, **INHERITED)
-        runs.append((subprocess.run(["bash", str(folder / "run.sh")], cwd=ROOT, env=env, capture_output=True,
-                                    text=True, timeout=600), tour_dir))
+        runs.append(
+            (
+                subprocess.run(
+                    ["bash", str(folder / "run.sh")], cwd=ROOT, env=env, capture_output=True, text=True, timeout=600
+                ),
+                tour_dir,
+            )
+        )
     (done, tour_dir), (again, _) = runs
     return done, tour_dir, page, folder, page_dir, online, again
 
 
 # Variables that a reader may have set, each of which would change the output.
-INHERITED = {"PROVCAT_CONFIG": "/nonexistent/provcat.yaml", "PROVRUN_RUNS": "/nonexistent/runs",
-             "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9", "LITELLM_LOG": "DEBUG",
-             "HTTPS_PROXY": "http://127.0.0.1:9", "no_proxy": "example.com", "PGHOST": "nowhere"}
+INHERITED = {
+    "PROVCAT_CONFIG": "/nonexistent/provcat.yaml",
+    "PROVRUN_RUNS": "/nonexistent/runs",
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://127.0.0.1:9",
+    "LITELLM_LOG": "DEBUG",
+    "HTTPS_PROXY": "http://127.0.0.1:9",
+    "no_proxy": "example.com",
+    "PGHOST": "nowhere",
+}
 HEX = re.compile(r"(?<![0-9a-f-])[0-9a-f]{12,64}(?![0-9a-f-])")  # not a part of a UUID
 
 
@@ -96,7 +124,7 @@ def test_the_online_steps_are_the_last_steps_of_the_script(ran):
     titles = re.findall(r'step "(Step \d+:[^"]*)"', (folder / "run.sh").read_text())
     page_titles = re.findall(r"^## (Step \d+:.*)$", page.read_text(), flags=re.M)
     assert page_titles == titles
-    assert all(t.startswith(online) for t in titles[len(titles) - len(online):])
+    assert all(t.startswith(online) for t in titles[len(titles) - len(online) :])
 
 
 def _sections(text: str) -> dict[str, str]:
@@ -109,7 +137,9 @@ def test_each_file_that_the_page_shows_is_in_the_step_that_copies_it(name):
     page, folder, *_ = TUTORIALS[name]
     for title, body in _sections(page.read_text()).items():
         copied = re.findall(r"(?:cp|sed \"[^\"]*\") tours/[a-z-]+/([a-z.-]+\.yaml) ", body)
-        assert all(f"tours/{folder.name}/" in c for c in re.findall(r"(?:cp|sed \"[^\"]*\") tours/[a-z-]+/", body)), title
+        assert all(f"tours/{folder.name}/" in c for c in re.findall(r"(?:cp|sed \"[^\"]*\") tours/[a-z-]+/", body)), (
+            title
+        )
         shown = re.findall(r"^```yaml\n(.*?)^```$", body, flags=re.M | re.S)
         assert sorted(shown) == sorted((folder / f).read_text() for f in copied), title
 
@@ -162,8 +192,9 @@ def test_the_script_refuses_a_port_that_is_in_use(name, handler, tmp_path):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         env = _env(tmp_path / "scratch", TOUR_S3_PORT=str(server.server_address[1]))
-        done = subprocess.run(["bash", str(folder / "run.sh")], cwd=ROOT, env=env, capture_output=True, text=True,
-                              timeout=60)
+        done = subprocess.run(
+            ["bash", str(folder / "run.sh")], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -177,7 +208,7 @@ def test_the_online_commands_on_the_page_are_the_scripts(name):
     script = (folder / "run.sh").read_text()
     for title, body in _sections(page.read_text()).items():
         if title.startswith(online):
-            part = script[script.index(f'step "{title}"'):]
+            part = script[script.index(f'step "{title}"') :]
             part = part.split('\n  step "', 1)[0]
             commands = [line[2:] for line in "\n".join(_blocks(body)).splitlines() if line.startswith("$ ")]
             assert commands and commands == re.findall(r"^  show '(.*)'$", part, flags=re.M), title

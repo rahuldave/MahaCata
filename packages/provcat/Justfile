@@ -1,0 +1,41 @@
+# provcat: package recipes. `just provcat` (or `just` here) lists them.
+set positional-arguments
+
+root := source_directory() / "../.."
+pkg := source_directory()
+
+[private]
+default:
+    @just --justfile {{quote(source_file())}} --list --unsorted
+
+# Format provcat code with ruff; extra arguments go to ruff: just provcat fmt --check
+fmt *args:
+    uv run --project {{quote(root)}} ruff format {{quote(pkg)}} "$@"
+
+# Check provcat formatting without modifying files
+fmt-check:
+    uv run --project {{quote(root)}} ruff format --check {{quote(pkg)}}
+
+# Lint provcat code with ruff; extra arguments go to ruff: just provcat lint --fix
+lint *args:
+    uv run --project {{quote(root)}} ruff check {{quote(pkg)}} "$@"
+
+# Run provcat tests with pytest; extra arguments go to pytest: just provcat test -k uri
+test *args:
+    uv run --project {{quote(root)}} pytest {{quote(pkg / "tests")}} "$@"
+
+# Run provcat unit tests only; extra arguments go to pytest: just provcat unit -k cache
+unit *args:
+    uv run --project {{quote(root)}} pytest -m unit {{quote(pkg / "tests")}} "$@"
+
+# Run provcat integration tests only; extra arguments go to pytest: just provcat integration -k s3
+integration *args:
+    uv run --project {{quote(root)}} pytest -m integration {{quote(pkg / "tests")}} "$@"
+
+# Run the provcat tour; pass --online to include GitHub and Hugging Face steps
+tour *args:
+    bash {{quote(root / "tours/provcat/run.sh")}} "$@"
+
+# Run the provcat tutorial
+tutorial *args:
+    bash {{quote(root / "tours/provcat-tutorial/run.sh")}} "$@"

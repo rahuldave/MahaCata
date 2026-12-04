@@ -1,0 +1,2 @@
+# extend is a part of python:lint, the lint tool of the python profile, from jnprofile-python at 310c1f5. The record is parts."ruff.toml" in .agents/stack.json.
+extend = ".agents/config/python/ruff.toml"

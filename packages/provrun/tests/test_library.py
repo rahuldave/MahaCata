@@ -1,4 +1,5 @@
 """provrun as a library: everything provr does, without the command line."""
+
 import asyncio
 import json
 
@@ -42,19 +43,33 @@ def test_a_run_file_loads_and_checks(tmp_path):
     assert rf.settings.org == "acme" and rf.settings.allow == () and rf.agent.name == "q"
 
 
-@pytest.mark.parametrize("text, message", [
-    ("run: {org: a, domain: b, env: c}\nagent: {name: q, backend: litellm, model: m, prompt: p}", r"needs \['actor'\]"),
-    ("run: {org: a, domain: b, env: c, actor: d, alow: [x]}\nagent: {name: q, backend: litellm, model: m, prompt: p}",
-     r"unknown keys \['alow'\]"),
-    ("run: {org: a, domain: b, env: c, actor: d, allow: x}\nagent: {name: q, backend: litellm, model: m, prompt: p}",
-     "allow must be a list"),
-    ("run: {org: 1, domain: b, env: c, actor: d}\nagent: {name: q, backend: litellm, model: m, prompt: p}",
-     "org must be a string"),
-    ("run: [1]\nagent: {name: q}", "must be a mapping"),
-    ("- 1", "a mapping with run and agent"),
-    ("run: {org: a}", "no agent section"),
-    ("run: {org: a\n", "cannot read"),
-])
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        (
+            "run: {org: a, domain: b, env: c}\nagent: {name: q, backend: litellm, model: m, prompt: p}",
+            r"needs \['actor'\]",
+        ),
+        (
+            "run: {org: a, domain: b, env: c, actor: d, alow: [x]}\n"
+            "agent: {name: q, backend: litellm, model: m, prompt: p}",
+            r"unknown keys \['alow'\]",
+        ),
+        (
+            "run: {org: a, domain: b, env: c, actor: d, allow: x}\n"
+            "agent: {name: q, backend: litellm, model: m, prompt: p}",
+            "allow must be a list",
+        ),
+        (
+            "run: {org: 1, domain: b, env: c, actor: d}\nagent: {name: q, backend: litellm, model: m, prompt: p}",
+            "org must be a string",
+        ),
+        ("run: [1]\nagent: {name: q}", "must be a mapping"),
+        ("- 1", "a mapping with run and agent"),
+        ("run: {org: a}", "no agent section"),
+        ("run: {org: a\n", "cannot read"),
+    ],
+)
 def test_a_bad_run_file_raises_a_provrun_error(tmp_path, text, message):
     with pytest.raises(RunFileError, match=message) as e:
         RunFile.load(write(tmp_path, text))
@@ -108,11 +123,14 @@ def test_every_provrun_error_shares_one_base():
     assert set(provrun.__all__) >= {"run_file", "run_file_sync", "RunFile", "find_run", "ProvrunError"}
 
 
-@pytest.mark.parametrize("agent, message", [
-    ("{name: q}", "missing 3 required"),
-    ("{name: q, backend: litellm, model: m, prompt: p, tolls: []}", r"unknown keys \['tolls'\]"),
-    ("[1]", "must be a mapping"),
-])
+@pytest.mark.parametrize(
+    "agent, message",
+    [
+        ("{name: q}", "missing 3 required"),
+        ("{name: q, backend: litellm, model: m, prompt: p, tolls: []}", r"unknown keys \['tolls'\]"),
+        ("[1]", "must be a mapping"),
+    ],
+)
 def test_a_bad_agent_section_raises_a_run_file_error(tmp_path, agent, message):
     with pytest.raises(RunFileError, match=message):
         RunFile.load(write(tmp_path, f"run: {{org: a, domain: b, env: c, actor: d}}\nagent: {agent}"))
@@ -129,30 +147,36 @@ RUN = "run: {org: acme, domain: benefits, env: dev, actor: tester}\n"
 AGENT = "agent: {name: q, backend: litellm, model: m, prompt: p, inputs: ['file:///x']}\n"
 
 
-@pytest.mark.parametrize("run, message", [
-    ("{org: acme, domain: demo/prod, env: dev, actor: t}", "domain must be one part of a URI"),
-    ("{org: acme, domain: demo, env: '..', actor: t}", "env must be one part"),
-    ("{org: 'a b', domain: demo, env: dev, actor: t}", "org must be one part"),
-    ("{org: a, domain: b, env: dev, actor: t, allow: ['']}", "allow"),
-    ("{org: a, domain: b, env: dev, actor: t, allow: ['::not a uri']}", "allow"),
-    ("{org: a, domain: b, env: dev, actor: t, bundle_scheme: ''}", "bundle_scheme must be a scheme name"),
-    ("{org: a, domain: b, env: dev, actor: t, bundle_scheme: 'x://../..'}", "bundle_scheme must be a scheme name"),
-])
+@pytest.mark.parametrize(
+    "run, message",
+    [
+        ("{org: acme, domain: demo/prod, env: dev, actor: t}", "domain must be one part of a URI"),
+        ("{org: acme, domain: demo, env: '..', actor: t}", "env must be one part"),
+        ("{org: 'a b', domain: demo, env: dev, actor: t}", "org must be one part"),
+        ("{org: a, domain: b, env: dev, actor: t, allow: ['']}", "allow"),
+        ("{org: a, domain: b, env: dev, actor: t, allow: ['::not a uri']}", "allow"),
+        ("{org: a, domain: b, env: dev, actor: t, bundle_scheme: ''}", "bundle_scheme must be a scheme name"),
+        ("{org: a, domain: b, env: dev, actor: t, bundle_scheme: 'x://../..'}", "bundle_scheme must be a scheme name"),
+    ],
+)
 def test_a_bad_run_setting_is_refused_when_the_file_loads(tmp_path, run, message):
     with pytest.raises(RunFileError, match=message):
         RunFile.load(write(tmp_path, f"run: {run}\n{AGENT}"))
 
 
-@pytest.mark.parametrize("agent, message", [
-    ("{name: q, backend: litellm, model: m, prompt: p, inputs: 'file:///x'}", "inputs must be a list"),
-    ("{name: q, backend: litellm, model: m, prompt: p, inputs: [1]}", "must be a URI string"),
-    ("{name: q, backend: litellm, model: m, prompt: p, inputs: ['::bad']}", "input"),
-    ("{name: q, backend: litellm, model: m, prompt: p, inputs: [{uri: 1}]}", "input uri must be a string"),
-    ("{name: q, backend: 3, model: m, prompt: p}", "backend must be a string"),
-    ("{name: q, backend: litellm, model: m, prompt: p, tools: x}", "tools must be a list"),
-    ("{name: q, backend: litellm, model: m, prompt: p, settings: [1]}", "settings must be a mapping"),
-    ("{name: q, backend: litellm, model: m, prompt: p, limits: 3}", "limits must be a mapping"),
-])
+@pytest.mark.parametrize(
+    "agent, message",
+    [
+        ("{name: q, backend: litellm, model: m, prompt: p, inputs: 'file:///x'}", "inputs must be a list"),
+        ("{name: q, backend: litellm, model: m, prompt: p, inputs: [1]}", "must be a URI string"),
+        ("{name: q, backend: litellm, model: m, prompt: p, inputs: ['::bad']}", "input"),
+        ("{name: q, backend: litellm, model: m, prompt: p, inputs: [{uri: 1}]}", "input uri must be a string"),
+        ("{name: q, backend: 3, model: m, prompt: p}", "backend must be a string"),
+        ("{name: q, backend: litellm, model: m, prompt: p, tools: x}", "tools must be a list"),
+        ("{name: q, backend: litellm, model: m, prompt: p, settings: [1]}", "settings must be a mapping"),
+        ("{name: q, backend: litellm, model: m, prompt: p, limits: 3}", "limits must be a mapping"),
+    ],
+)
 def test_a_bad_agent_part_is_refused_when_the_file_loads(tmp_path, agent, message):
     with pytest.raises(RunFileError, match=message):
         RunFile.load(write(tmp_path, f"{RUN}agent: {agent}"))
@@ -165,11 +189,14 @@ def test_a_run_file_that_is_not_utf8_raises_a_run_file_error(tmp_path):
         RunFile.load(f)
 
 
-@pytest.mark.parametrize("kw, message", [
-    ({"mode": "bogus"}, "mode must be one of"),
-    ({"bundle_scheme": "file"}, "is a store of the catalog"),
-    ({"bundle_scheme": ""}, "bundle_scheme must be a scheme name"),
-])
+@pytest.mark.parametrize(
+    "kw, message",
+    [
+        ({"mode": "bogus"}, "mode must be one of"),
+        ({"bundle_scheme": "file"}, "is a store of the catalog"),
+        ({"bundle_scheme": ""}, "bundle_scheme must be a scheme name"),
+    ],
+)
 def test_a_bad_argument_raises_before_the_run_folder_is_made(tmp_path, catalog, runs, kw, message):
     rf = RunFile.load(write(tmp_path, GOOD))
     with pytest.raises(RunSettingError, match=message):
@@ -187,23 +214,35 @@ def test_an_unknown_backend_raises_before_the_run_folder_is_made(tmp_path, catal
 def test_run_agent_refuses_an_env_that_is_not_one_segment(catalog, runs):
     rf_agent = provrun.AgentSpec.from_dict({"name": "q", "backend": "litellm", "model": "m", "prompt": "p"})
     with pytest.raises(RunSettingError, match="domain must be one part"):
-        asyncio.run(provrun.run_agent(rf_agent, catalog=catalog, org="a", domain="demo/prod", env="dev",
-                                      actor="t", runs_root=runs, backend=LiteLLMBackend(answer)))
+        asyncio.run(
+            provrun.run_agent(
+                rf_agent,
+                catalog=catalog,
+                org="a",
+                domain="demo/prod",
+                env="dev",
+                actor="t",
+                runs_root=runs,
+                backend=LiteLLMBackend(answer),
+            )
+        )
     assert not runs.exists()
 
 
 def test_runs_root_can_be_a_string_and_false_writes_no_bundle(tmp_path, catalog, runs, docs):
     rf = RunFile.load(write(tmp_path, GOOD.replace("actor: tester", "actor: tester, bundle_scheme: run"), docs))
     assert rf.settings.bundle_scheme == "run"
-    outcome = run_file_sync(rf, catalog=catalog, runs_root=str(runs), backend=LiteLLMBackend(answer),
-                            bundle_scheme=False)
+    outcome = run_file_sync(
+        rf, catalog=catalog, runs_root=str(runs), backend=LiteLLMBackend(answer), bundle_scheme=False
+    )
     assert outcome.status == "completed", outcome.error
     assert outcome.bundle.uri is None and outcome.folder.parent == runs
 
 
 def test_find_run_prefers_the_root_and_can_take_ids_only(tmp_path, catalog, runs, docs, monkeypatch):
-    outcome = run_file_sync(RunFile.load(write(tmp_path, GOOD, docs)), catalog=catalog, runs_root=runs,
-                            backend=LiteLLMBackend(answer))
+    outcome = run_file_sync(
+        RunFile.load(write(tmp_path, GOOD, docs)), catalog=catalog, runs_root=runs, backend=LiteLLMBackend(answer)
+    )
     other = tmp_path / "cwd"
     (other / outcome.run_id / "evidence").mkdir(parents=True)
     monkeypatch.chdir(other)
@@ -223,8 +262,15 @@ def test_read_events_is_part_of_the_library():
 
 
 def test_litellm_prints_nothing_on_stdout_when_the_provider_is_unknown(tmp_path, catalog, runs, docs, capfd):
-    rf = RunFile.load(write(tmp_path, GOOD.replace("openai/gpt-x", "nosuchprovider/xyz")
-                            .replace("  settings: {mock_response: Revenue was 42 million.}\n", ""), docs))
+    rf = RunFile.load(
+        write(
+            tmp_path,
+            GOOD.replace("openai/gpt-x", "nosuchprovider/xyz").replace(
+                "  settings: {mock_response: Revenue was 42 million.}\n", ""
+            ),
+            docs,
+        )
+    )
     outcome = run_file_sync(rf, catalog=catalog, runs_root=runs)
     assert outcome.status == "failed"
     assert capfd.readouterr().out == ""
@@ -240,8 +286,13 @@ def test_run_file_writes_through_the_store_it_is_given(tmp_path, catalog, runs, 
             opened.append(run_id)
             return super().open_run(run_id, folder)
 
-    outcome = run_file_sync(RunFile.load(write(tmp_path, GOOD, docs)), catalog=catalog, runs_root=runs,
-                            backend=LiteLLMBackend(answer), store=Store())
+    outcome = run_file_sync(
+        RunFile.load(write(tmp_path, GOOD, docs)),
+        catalog=catalog,
+        runs_root=runs,
+        backend=LiteLLMBackend(answer),
+        store=Store(),
+    )
     assert outcome.status == "completed", outcome.error
     assert opened == [outcome.run_id]
 
@@ -249,8 +300,9 @@ def test_run_file_writes_through_the_store_it_is_given(tmp_path, catalog, runs, 
 def test_provr_verify_and_prove_verify_agree(tmp_path, catalog, runs, docs, capsys):
     from provevi.cli import main as prove
 
-    outcome = run_file_sync(RunFile.load(write(tmp_path, GOOD, docs)), catalog=catalog, runs_root=runs,
-                            backend=LiteLLMBackend(answer))
+    outcome = run_file_sync(
+        RunFile.load(write(tmp_path, GOOD, docs)), catalog=catalog, runs_root=runs, backend=LiteLLMBackend(answer)
+    )
     for tamper in (None, lambda: (outcome.folder / "output" / "response.txt").write_text("x")):
         if tamper:
             tamper()
@@ -263,10 +315,19 @@ def test_provr_verify_and_prove_verify_agree(tmp_path, catalog, runs, docs, caps
 
 
 def test_provr_verify_reports_a_bad_config_without_a_traceback(tmp_path, catalog, runs, docs, capsys):
-    outcome = run_file_sync(RunFile.load(write(tmp_path, GOOD, docs)), catalog=catalog, runs_root=runs,
-                            backend=LiteLLMBackend(answer))
-    args = ["--runs", str(runs), "verify", outcome.run_id, "--bundle", "run://a/b/dev/x?at=commit:1",
-            "--config", str(tmp_path / "none.yaml")]
+    outcome = run_file_sync(
+        RunFile.load(write(tmp_path, GOOD, docs)), catalog=catalog, runs_root=runs, backend=LiteLLMBackend(answer)
+    )
+    args = [
+        "--runs",
+        str(runs),
+        "verify",
+        outcome.run_id,
+        "--bundle",
+        "run://a/b/dev/x?at=commit:1",
+        "--config",
+        str(tmp_path / "none.yaml"),
+    ]
     assert provr(args) == 1
     assert "cannot open the catalog" in capsys.readouterr().err
 
@@ -275,8 +336,7 @@ def test_a_run_file_can_name_a_sqlite_store(tmp_path, catalog, runs, docs, capsy
     from provevi import SqliteStore
 
     path = tmp_path / "evidence.db"
-    rf = RunFile.load(write(tmp_path, GOOD.replace("actor: tester", f"actor: tester, store: 'sqlite:///{path}'"),
-                            docs))
+    rf = RunFile.load(write(tmp_path, GOOD.replace("actor: tester", f"actor: tester, store: 'sqlite:///{path}'"), docs))
     assert rf.settings.store == f"sqlite:///{path}"
     outcome = run_file_sync(rf, catalog=catalog, runs_root=runs, backend=LiteLLMBackend(answer))
     assert outcome.status == "completed", outcome.error
@@ -323,8 +383,13 @@ def test_a_writer_without_record_bundle_gives_no_warning(tmp_path, catalog, runs
 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        outcome = run_file_sync(RunFile.load(write(tmp_path, GOOD, docs)), catalog=catalog, runs_root=runs,
-                                backend=LiteLLMBackend(answer), store=Store())
+        outcome = run_file_sync(
+            RunFile.load(write(tmp_path, GOOD, docs)),
+            catalog=catalog,
+            runs_root=runs,
+            backend=LiteLLMBackend(answer),
+            store=Store(),
+        )
     assert outcome.status == "completed", outcome.error
 
 

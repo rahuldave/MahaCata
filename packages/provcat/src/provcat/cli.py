@@ -1,4 +1,5 @@
 """The provc command."""
+
 from __future__ import annotations
 
 import argparse
@@ -14,10 +15,12 @@ __all__ = ["main"]
 
 
 def _print(obj) -> None:
+    """Print an object formatted as indented JSON."""
     print(json.dumps(obj, indent=2))
 
 
 def _meta(items: list[str]) -> dict[str, str]:
+    """Parse KEY=VALUE metadata flags into a dictionary."""
     meta = {}
     for item in items:
         key, sep, value = item.partition("=")
@@ -28,18 +31,23 @@ def _meta(items: list[str]) -> dict[str, str]:
 
 
 def main(
-    argv: list[str] | None = None,  # The arguments after the program name; None reads sys.argv
-) -> int:  # The exit status: 0 on success, 1 when provcat or the system raised an error. Bad arguments raise SystemExit(2), as argparse does
-    """Run the provc command: parse the arguments, run one command on the catalog, print the answer."""
+    argv: list[str] | None = None,  # Arguments after the program name; None reads sys.argv
+) -> int:  # Exit status: 0 on success, 1 on error; bad arguments raise SystemExit(2)
+    """Run the provc command. Parse the arguments, run one command on the catalog, and print the answer."""
     ap = argparse.ArgumentParser("provc", description="Resolve, fetch and write catalog URIs.")
     ap.add_argument("--config", help="a YAML path or etcd://host:port/prefix (default: PROVCAT_CONFIG, ./provcat.yaml)")
     ap.add_argument("--cache", help="the cache folder (default: PROVCAT_CACHE, ~/.cache/provcat)")
     ap.add_argument("--offline", action="store_true", help="use only the cache")
     ap.add_argument("--tenant", help="see only this tenant's part of the configuration (default: PROVCAT_TENANT)")
     sp = ap.add_subparsers(dest="cmd", required=True)
-    for name, text in [("resolve", "show the physical URI"), ("pin", "show the URI with a fixed version"),
-                       ("stat", "show one entry"), ("ls", "list a folder"),
-                       ("fetch", "print a local path that holds the object"), ("cat", "write a file to stdout")]:
+    for name, text in [
+        ("resolve", "show the physical URI"),
+        ("pin", "show the URI with a fixed version"),
+        ("stat", "show one entry"),
+        ("ls", "list a folder"),
+        ("fetch", "print a local path that holds the object"),
+        ("cat", "write a file to stdout"),
+    ]:
         sp.add_parser(name, help=text).add_argument("uri")
     put = sp.add_parser("put", help="write a local file or folder, or - for stdin")
     put.add_argument("uri")
@@ -57,8 +65,11 @@ def main(
     mg.add_argument("--from", dest="source", required=True, help="a branch, a tag or a commit")
     mg.add_argument("-m", "--message", default="")
     mg.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE", help="commit metadata")
-    mg.add_argument("--strategy", choices=["source-wins", "dest-wins"],
-                    help="on a conflict, keep this side (default: refuse the merge)")
+    mg.add_argument(
+        "--strategy",
+        choices=["source-wins", "dest-wins"],
+        help="on a conflict, keep this side (default: refuse the merge)",
+    )
     cfg = sp.add_parser("config", help="show or copy the configuration")
     cs = cfg.add_subparsers(dest="ccmd", required=True)
     cs.add_parser("show", help="print the configuration as JSON")

@@ -1,4 +1,5 @@
 """Writes to local disk, and the write commands of provc."""
+
 import json
 import os
 
@@ -108,9 +109,13 @@ def test_github_is_read_only(tmp_path):
 
 def test_a_scheme_that_drops_the_branch_refuses_the_write(tmp_path):
     # Finding 1: ?at=branch:dev on a target without {ref} wrote to the default.
-    c = Catalog({"stores": {"data": {"driver": "file", "root": str(tmp_path)}},
-                 "schemes": {"t": {"parts": ["team"], "rest": "path", "target": "data:///{team}/{path}"}}},
-                cache_root=tmp_path / "cache")
+    c = Catalog(
+        {
+            "stores": {"data": {"driver": "file", "root": str(tmp_path)}},
+            "schemes": {"t": {"parts": ["team"], "rest": "path", "target": "data:///{team}/{path}"}},
+        },
+        cache_root=tmp_path / "cache",
+    )
     c.put("t://ml/a.csv", b"default")  # no selector: fine
     # The resolver refuses a branch that the target has no place for.
     with pytest.raises(ResolveError, match="branch:dev would be dropped"):
@@ -150,3 +155,21 @@ def test_a_folder_put_checks_every_name_first(tmp_path):
     with pytest.raises(UriError):
         Catalog(cache_root=tmp_path / "cache").put(f"file://{tmp_path}/dst", src)
     assert not (tmp_path / "dst").exists()
+
+
+def test_write_refuses_branch_selector_when_scheme_drops_ref(tmp_path):
+    from provcat.resolver import Resolution
+    from provcat.uri import parse
+
+    target = parse(f"file://{tmp_path}/demo/a.txt")
+
+    class DroppingResolver:
+        def handles(self, scheme):
+            return scheme == "ds"
+
+        def resolve(self, uri):
+            return Resolution(logical=uri, physical=target, via=["custom"])
+
+    cat = Catalog(resolver=DroppingResolver(), cache_root=tmp_path / "cache")
+    with pytest.raises(UriError, match="does not use the branch"):
+        cat.put("ds://demo/a.txt?at=branch:feat", b"hi")

@@ -3,6 +3,7 @@
 Each check returns a list of problems; an empty list means it passes. No
 check prints or exits, so a program can call them as ``prove`` does.
 """
+
 from __future__ import annotations
 
 import json
@@ -17,8 +18,17 @@ from .errors import EvidenceError
 from .events import EvidenceEvent, sha256_bytes
 
 __all__ = [
-    "ENDINGS", "RunCheck", "bundle_pin", "read_events", "verify", "verify_against", "verify_bundle",
-    "verify_experiment", "verify_outputs", "verify_run", "verify_store_copy",
+    "ENDINGS",
+    "RunCheck",
+    "bundle_pin",
+    "read_events",
+    "verify",
+    "verify_against",
+    "verify_bundle",
+    "verify_experiment",
+    "verify_outputs",
+    "verify_run",
+    "verify_store_copy",
 ]
 
 if TYPE_CHECKING:
@@ -73,6 +83,7 @@ def _files(folder: Path) -> tuple[set[str], list[str]]:
         return present, problems
 
     def unreadable(e: OSError) -> None:
+        """Record an unreadable directory error as a problem."""
         rel = Path(e.filename).relative_to(folder).as_posix() if e.filename else "?"
         problems.append(f"{folder.name} {rel} cannot be read")
 
@@ -88,6 +99,7 @@ def _files(folder: Path) -> tuple[set[str], list[str]]:
 
 
 def _digest(path: Path) -> str | None:
+    """Return the SHA-256 hex digest of a file, or None if it cannot be read."""
     try:
         return sha256_bytes(path.read_bytes())
     except OSError:
@@ -100,10 +112,10 @@ def verify(
 ) -> list[str]:  # The problems found; empty when it verifies
     """Check that a run's evidence is consistent and whole.
 
-    It checks the chain, the sequence, the payloads and the manifest, and that the evidence is the whole
-    record of one run: run_created first, one ending event last, as many events as the manifest says, the
-    payloads that the manifest lists, and the run ID given, if one is. A malformed folder gives problems,
-    never an exception.
+    It checks the chain, the sequence, the payloads and the manifest. It also checks that the evidence is
+    the whole record of one run, with run_created first and one ending event last. The event count and
+    payloads must match the manifest, and every event must match the given run ID, if one is given. A
+    malformed folder gives problems, never an exception.
 
     The check proves that the folder is consistent. Someone who can write the folder can still write a
     consistent false record. To rule that out, compare the folder with the bundle committed in the store,
@@ -185,8 +197,9 @@ def verify(
         problems.append(f"the manifest is of run {manifest.get('run_id')}, not {run_id}")
     if not manifest.get("complete", False):
         lost = manifest.get("problems")
-        problems.append("the recorder lost events: "
-                        + ("; ".join(map(str, lost)) if isinstance(lost, list) else str(lost)))
+        problems.append(
+            "the recorder lost events: " + ("; ".join(map(str, lost)) if isinstance(lost, list) else str(lost))
+        )
     problems += sorted(odd)
     listed = manifest.get("payloads")
     if isinstance(listed, list):
@@ -282,17 +295,17 @@ def bundle_pin(
         raise EvidenceError("bundle.json is not a JSON object")
     pinned = named.get("pinned")
     if pinned is not None and not isinstance(pinned, str):
-        raise EvidenceError("bundle.json does not name a bundle with a string \"pinned\"")
+        raise EvidenceError('bundle.json does not name a bundle with a string "pinned"')
     return pinned
 
 
 def verify_bundle(
     run_folder: Path,  # The run folder, whose `evidence/` is compared
     pinned: str | None,  # The pinned URI of the committed bundle, with `?at=`; `None` when there is none
-    catalog: Catalog | Callable[[], Catalog] | None,  # The catalog to read the bundle through, or a function that opens one, called only when there is a bundle to read
+    catalog: Catalog | Callable[[], Catalog] | None,  # Catalog or opener, called only when a bundle exists
     *,
     require: bool = False,  # Give a problem when there is no bundle to compare with
-) -> list[str]:  # The problems found; empty when the evidence matches the bundle, or when there is none and none is required
+) -> list[str]:  # Problems found; empty when the evidence matches or no bundle is required
     """Compare a run's evidence with its committed bundle, read through the catalog.
 
     A bad URI, an unpinned URI, a missing catalog, a catalog that does not open and a bundle that cannot be
@@ -334,18 +347,24 @@ class RunCheck:
 
     @property
     def ok(self) -> bool:
+        """Whether the run verified with no problems."""
         return not self.problems
 
     def to_dict(self) -> dict:  # `run_id`, `ok`, `problems`, `pinned` and `experiment`
         """The result as a dict that JSON can hold, with ``ok`` beside the fields."""
-        return {"run_id": self.run_id, "ok": self.ok, "problems": self.problems, "pinned": self.pinned,
-                "experiment": self.experiment}
+        return {
+            "run_id": self.run_id,
+            "ok": self.ok,
+            "problems": self.problems,
+            "pinned": self.pinned,
+            "experiment": self.experiment,
+        }
 
 
 def verify_store_copy(
     run_folder: Path,  # The run folder; its name is the run ID
     store: EvidenceStore,  # The store that holds the run
-) -> list[str]:  # The problems found: those of the store's copy start `in the store:`, and the others name what differs; empty for a store that cannot read runs back
+) -> list[str]:  # Problems (`in the store:` for store copy); empty if store cannot read back
     """Check a run as the store holds it, against its run folder.
 
     The store's copy must verify, and the files in the run's evidence folder, which are its bundle, must be
@@ -393,10 +412,10 @@ def verify_store_copy(
 def verify_run(
     run_folder: Path,  # The run folder; its name is the run ID
     *,
-    catalog: Catalog | Callable[[], Catalog] | None = None,  # The catalog to read the bundle and the experiment through, or a function that opens one, called once when it succeeds, and called again by the next check after it fails
-    bundle: str | None = None,  # The pinned URI of the bundle, taken from outside the run folder; `None` to use the one in bundle.json
+    catalog: Catalog | Callable[[], Catalog] | None = None,  # Catalog or opener; reused once it opens
+    bundle: str | None = None,  # Pinned bundle URI from outside the run folder; `None` uses bundle.json
     require_bundle: bool = False,  # Give a problem when there is no bundle to compare with
-    store: EvidenceStore | None = None,  # The store the run was written through; a store other than a FileStore is checked too
+    store: EvidenceStore | None = None,  # Store the run used; non-FileStore copies are checked too
 ) -> RunCheck:  # The run ID, the problems found, and the bundle and experiment checked
     """Check a run as ``prove verify`` does.
 
@@ -436,6 +455,7 @@ def _once(open_catalog: Callable[[], Catalog]) -> Callable[[], Catalog]:
     opened: list = []
 
     def get() -> Catalog:
+        """Open the catalog on the first call and reuse it after."""
         if not opened:
             opened.append(open_catalog())
         return opened[0]
@@ -445,7 +465,7 @@ def _once(open_catalog: Callable[[], Catalog]) -> Callable[[], Catalog]:
 
 def verify_experiment(
     run_folder: Path,  # The run folder, whose run_created event names the experiment
-    catalog: Catalog | Callable[[], Catalog] | None,  # The catalog to read the experiment through, or a function that opens one
+    catalog: Catalog | Callable[[], Catalog] | None,  # Catalog or opener to read the experiment through
 ) -> list[str]:  # The problems found; empty when the experiment matches, or the run names none
     """Check the experiment that a run names in run_created.
 

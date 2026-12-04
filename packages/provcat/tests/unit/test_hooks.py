@@ -1,4 +1,5 @@
 """Hooks at the lifecycle spots, and the proxy configuration that names them."""
+
 import json
 from importlib.metadata import entry_points
 
@@ -48,8 +49,7 @@ def recorder(ctx, req, next):
     try:
         out = next(req)
     except Exception as e:
-        SEEN.append((req.spot, req.logical and str(req.logical), req.physical and str(req.physical),
-                     type(e).__name__))
+        SEEN.append((req.spot, req.logical and str(req.logical), req.physical and str(req.physical), type(e).__name__))
         raise
     SEEN.append((req.spot, req.logical and str(req.logical), req.physical and str(req.physical), "ok"))
     return out
@@ -59,9 +59,11 @@ def recorder(ctx, req, next):
 def proxy(tmp_path, monkeypatch):
     """Write a hooks file and install the test hooks; returns a writer."""
     SEEN.clear()
-    installed = {"t.rec": EP("t.rec", recorder),
-                 "provcat.logical_only": EP("provcat.logical_only", hooks.logical_only),
-                 "provcat.log": EP("provcat.log", hooks.log)}
+    installed = {
+        "t.rec": EP("t.rec", recorder),
+        "provcat.logical_only": EP("provcat.logical_only", hooks.logical_only),
+        "provcat.log": EP("provcat.log", hooks.log),
+    }
     monkeypatch.setattr(hooks, "_registered", lambda: installed)
     path = tmp_path / "hooks.yaml"
     monkeypatch.setenv("PROVCAT_HOOKS", str(path))
@@ -82,8 +84,10 @@ def data(tmp_path):
     (root / "ds" / "sub").mkdir(parents=True)
     (root / "ds" / "a.csv").write_text("A")
     (root / "ds" / "sub" / "b.csv").write_text("B")
-    return {"stores": {"data": {"driver": "hooktest", "root": str(root)}},
-            "schemes": {"d": {"parts": ["name"], "rest": "path", "target": "data:///{name}/{path}"}}}
+    return {
+        "stores": {"data": {"driver": "hooktest", "root": str(root)}},
+        "schemes": {"d": {"parts": ["name"], "rest": "path", "target": "data:///{name}/{path}"}},
+    }
 
 
 def test_provcat_registers_its_hooks():
@@ -151,10 +155,13 @@ def test_a_cache_root_may_start_with_a_tilde(proxy, tmp_path, monkeypatch, data)
     assert Catalog(data).cache.root == tmp_path / "nbcache"
 
 
-@pytest.mark.parametrize("fn, message", [
-    (None, "does not load: boom"),
-    (42, "is not a function"),
-])
+@pytest.mark.parametrize(
+    "fn, message",
+    [
+        (None, "does not load: boom"),
+        (42, "is not a function"),
+    ],
+)
 def test_a_hook_that_does_not_load_is_named(proxy, tmp_path, data, fn, message):
     installed = proxy({"nb": {"fetch": ["t.x"]}}, app="nb")
 
@@ -169,11 +176,14 @@ def test_a_hook_that_does_not_load_is_named(proxy, tmp_path, data, fn, message):
         Catalog(data, cache_root=tmp_path / "c")
 
 
-@pytest.mark.parametrize("text, message", [
-    ("", "must hold one section"),
-    ("apps:\n  nb: [", "cannot read"),
-    (b"\xff\xfe", "cannot read"),
-])
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("", "must hold one section"),
+        ("apps:\n  nb: [", "cannot read"),
+        (b"\xff\xfe", "cannot read"),
+    ],
+)
 def test_a_hooks_file_that_is_not_yaml_is_named(proxy, tmp_path, data, monkeypatch, text, message):
     proxy({}, app="nb")
     f = tmp_path / "hooks.yaml"
@@ -214,21 +224,26 @@ def test_a_refusal_at_close_is_reported_by_provc(proxy, tmp_path, data, capsys):
 
 def test_with_keeps_the_error_of_its_body(proxy, tmp_path, data):
     installed = proxy({"nb": {"session": ["t.close"]}}, app="nb")
-    installed["t.close"] = EP("t.close", lambda ctx, req, next: (_ for _ in ()).throw(AccessDenied("x"))
-                              if req.args["event"] == "close" else next(req))
+    installed["t.close"] = EP(
+        "t.close",
+        lambda ctx, req, next: (_ for _ in ()).throw(AccessDenied("x")) if req.args["event"] == "close" else next(req),
+    )
     with pytest.raises(KeyError):
         with Catalog(data, cache_root=tmp_path / "c"):
             raise KeyError("body")
 
 
-@pytest.mark.parametrize("apps, message", [
-    ({"nb": {"fetc": ["t.rec"]}}, r"unknown keys \['fetc'\]"),
-    ({"nb": {"fetch": ["nosuch"]}}, "no hook named 'nosuch' is installed"),
-    ({"nb": {"*": ["t.rec"], "fetch": ["t.rec"]}}, r"\['t.rec'\] would run twice at fetch"),
-    ({"nb": {"fetch": "t.rec"}}, "must be a list"),
-    ({"nb": {"cache_root": 3}}, "must be a path"),
-    ({"nb": []}, "must be a mapping"),
-])
+@pytest.mark.parametrize(
+    "apps, message",
+    [
+        ({"nb": {"fetc": ["t.rec"]}}, r"unknown keys \['fetc'\]"),
+        ({"nb": {"fetch": ["nosuch"]}}, "no hook named 'nosuch' is installed"),
+        ({"nb": {"*": ["t.rec"], "fetch": ["t.rec"]}}, r"\['t.rec'\] would run twice at fetch"),
+        ({"nb": {"fetch": "t.rec"}}, "must be a list"),
+        ({"nb": {"cache_root": 3}}, "must be a path"),
+        ({"nb": []}, "must be a mapping"),
+    ],
+)
 def test_a_bad_hooks_file_is_named(proxy, tmp_path, data, apps, message):
     proxy(apps, app="nb")
     with pytest.raises(ConfigError, match=message):
@@ -347,8 +362,10 @@ def test_each_file_of_a_folder_put_runs_put_with_its_logical_uri(proxy, tmp_path
     (src / "x").write_text("X")
     (src / "s" / "y").write_text("Y")
     Catalog(data, cache_root=tmp_path / "c").put("d://out/dir", src)
-    assert SEEN == [("put", "d://out/dir/s/y", "data:///out/dir/s/y", "ok"),
-                    ("put", "d://out/dir/x", "data:///out/dir/x", "ok")]
+    assert SEEN == [
+        ("put", "d://out/dir/s/y", "data:///out/dir/s/y", "ok"),
+        ("put", "d://out/dir/x", "data:///out/dir/x", "ok"),
+    ]
 
 
 def test_history_spots_see_the_message_and_the_source(proxy, tmp_path, data):
@@ -358,8 +375,9 @@ def test_history_spots_see_the_message_and_the_source(proxy, tmp_path, data):
         got.append((req.spot, dict(req.args)))
         return next(req)
 
-    installed = proxy({"nb": {"commit": ["t.watch"], "branch": ["t.watch"], "merge": ["t.watch"],
-                              "delete": ["t.watch"]}}, app="nb")
+    installed = proxy(
+        {"nb": {"commit": ["t.watch"], "branch": ["t.watch"], "merge": ["t.watch"], "delete": ["t.watch"]}}, app="nb"
+    )
     installed["t.watch"] = EP("t.watch", watch)
     c = Catalog(data, cache_root=tmp_path / "c")
     pinned = c.commit("d://ds", "first", {"k": "v"})
@@ -370,8 +388,7 @@ def test_history_spots_see_the_message_and_the_source(proxy, tmp_path, data):
     assert got == [
         ("commit", {"message": "first", "metadata": {"k": "v", "provcat.uri": "d://ds"}}),
         ("branch", {"source": "main"}),
-        ("merge", {"source": "x", "message": "m", "metadata": {"provcat.uri": "d://ds"},
-                   "strategy": "source-wins"}),
+        ("merge", {"source": "x", "message": "m", "metadata": {"provcat.uri": "d://ds"}, "strategy": "source-wins"}),
         ("delete", {}),
     ]
     assert c.stores["data"].last[3] == {"provcat.uri": "d://ds"}
@@ -403,8 +420,13 @@ def test_the_log_hook_writes_one_json_line_each(proxy, tmp_path, data, capsys):
     with pytest.raises(StoreError):
         c.fetch("d://ds/none.csv")
     ok, bad = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
-    assert ok == {"app": "nb", "spot": "fetch", "logical": "d://ds/a.csv",
-                  "physical": "data:///ds/a.csv", "answer": str(path)}
+    assert ok == {
+        "app": "nb",
+        "spot": "fetch",
+        "logical": "d://ds/a.csv",
+        "physical": "data:///ds/a.csv",
+        "answer": str(path),
+    }
     assert bad["error"].startswith("NotFound")
 
 
@@ -419,6 +441,7 @@ def test_provc_reports_a_refusal(proxy, tmp_path, data, capsys):
 
 # Hooks that a caller, such as an orchestrator, passes in
 
+
 def test_a_caller_passes_hooks_with_no_file(tmp_path, data):
     seen = []
 
@@ -428,8 +451,7 @@ def test_a_caller_passes_hooks_with_no_file(tmp_path, data):
 
     c = Catalog(data, cache_root=tmp_path / "c", hooks={"*": [watch]}, app="ingest", principal="alice")
     assert c.read("d://ds/a.csv") == b"A"
-    assert seen == [("ingest", "alice", "session"), ("ingest", "alice", "resolve"),
-                    ("ingest", "alice", "fetch")]
+    assert seen == [("ingest", "alice", "session"), ("ingest", "alice", "resolve"), ("ingest", "alice", "fetch")]
 
 
 def test_two_apps_share_one_process(tmp_path, data):
@@ -461,15 +483,18 @@ def test_a_launched_process_refuses_hooks_from_a_caller(proxy, tmp_path, data):
             Catalog(data, cache_root=tmp_path / "c", **kw)
 
 
-@pytest.mark.parametrize("chains, message", [
-    ({"fetc": []}, r"unknown spots \['fetc'\]"),
-    ({"fetch": [42]}, "must be a list of functions"),
-    ({"fetch": recorder}, "must be a list of functions"),
-    ({"*": [recorder], "fetch": [recorder]}, "would run twice at fetch"),
-    ({1: [], "zz": []}, r"unknown spots \['zz', 1\]"),
-    ([("fetch", [])], "must be a mapping of spot to hooks, not list"),
-    ("ab", "must be a mapping of spot to hooks, not str"),
-])
+@pytest.mark.parametrize(
+    "chains, message",
+    [
+        ({"fetc": []}, r"unknown spots \['fetc'\]"),
+        ({"fetch": [42]}, "must be a list of functions"),
+        ({"fetch": recorder}, "must be a list of functions"),
+        ({"*": [recorder], "fetch": [recorder]}, "would run twice at fetch"),
+        ({1: [], "zz": []}, r"unknown spots \['zz', 1\]"),
+        ([("fetch", [])], "must be a mapping of spot to hooks, not list"),
+        ("ab", "must be a mapping of spot to hooks, not str"),
+    ],
+)
 def test_bad_hooks_from_a_caller_are_refused(chains, message):
     with pytest.raises(ConfigError, match=message):
         hooks.Hooks(chains)
@@ -518,8 +543,12 @@ def test_the_hooks_of_the_process_run_after_a_callers(proxy, tmp_path, data):
     """A launcher that sets only PROVCAT_HOOKS gates the default app; a caller
     can add hooks, and cannot drop the process's, with hooks={} or a principal."""
     proxy({"default": {"*": ["provcat.logical_only", "t.rec"]}})
-    for kw in ({"hooks": {}}, {"principal": "mallory"}, {"hooks": hooks.Hooks()},
-               {"hooks": hooks.Proxy("x", None, hooks.Hooks())}):
+    for kw in (
+        {"hooks": {}},
+        {"principal": "mallory"},
+        {"hooks": hooks.Hooks()},
+        {"hooks": hooks.Proxy("x", None, hooks.Hooks())},
+    ):
         c = Catalog(data, cache_root=tmp_path / "c", **kw)
         with pytest.raises(AccessDenied):
             c.read("data:///ds/a.csv")

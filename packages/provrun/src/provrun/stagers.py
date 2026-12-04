@@ -8,6 +8,7 @@ Docker stager will bind-mount the same folder; a Foundry stager will upload
 the files instead, so integrity rests on the digests, which ``verify_inputs``
 checks after the run.
 """
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -83,9 +84,11 @@ class InProcessStager(Stager):
                 staged_digest = tree_digest(input_dir / name)
                 step.data.update(name=name, sha256=staged_digest, kind=snap.kind, agent_path=f"/input/{name}")
                 if staged_digest != snap.digest:
-                    raise InputCheckError(f"input {name}: the staged copy has SHA-256 {staged_digest}, "
-                                          f"and the snapshot was {snap.digest}")
-            staged.append(StagedInput(name, snap.uri, snap.pinned, snap.digest, snap.kind,
-                                      input_dir / name, f"/input/{name}"))
+                    raise InputCheckError(
+                        f"input {name}: the staged copy has SHA-256 {staged_digest}, and the snapshot was {snap.digest}"
+                    )
+            staged.append(
+                StagedInput(name, snap.uri, snap.pinned, snap.digest, snap.kind, input_dir / name, f"/input/{name}")
+            )
         input_dir.chmod(0o555)
         return RunSpec(ctx.run_id, staged, input_dir, ctx.folder / "output", ctx.folder / "scratch")

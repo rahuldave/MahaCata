@@ -14,8 +14,8 @@ For each run, provrun:
 - sets a few settings before the backend is imported, so that a library reads
   values that keep it quiet (``SETTINGS``), and puts them back when the last
   run that is going on ends. It leaves every other variable as the user set
-  it, and records the telemetry variables (``variables``): where they point,
-  never a credential;
+  it, and records the telemetry variables (``variables``), showing where they
+  point and never a credential;
 - sets the global OpenTelemetry tracer, meter and logger providers to its own,
   once for the process. Its tracer and logger providers refuse a processor
   that provrun did not add;
@@ -35,10 +35,11 @@ For each run, provrun:
 Each refusal, and each thing turned off, is written to each open run's
 evidence as ``telemetry_blocked``, with the distribution that did it.
 
-The providers stay for the rest of the process: OpenTelemetry lets a process
+The providers stay for the rest of the process, because OpenTelemetry lets a process
 set each global provider only once. MLflow's autolog and tracing stay off too.
 So a program that runs provrun, and sets its own providers later, keeps provrun's.
 """
+
 from __future__ import annotations
 
 import functools
@@ -63,8 +64,20 @@ from provevi.telemetry import BLOCKED, TelemetryPolicy, blocked_data, distributi
 
 from .errors import RunSettingError
 
-__all__ = ["FAMILIES", "LITELLM_LISTS", "LOGGERS", "POLICY_ENV", "SETTINGS", "Telemetry", "load_policy",
-           "providers", "pydantic_ai_instrument", "pydantic_ai_model", "recheck", "variables"]
+__all__ = [
+    "FAMILIES",
+    "LITELLM_LISTS",
+    "LOGGERS",
+    "POLICY_ENV",
+    "SETTINGS",
+    "Telemetry",
+    "load_policy",
+    "providers",
+    "pydantic_ai_instrument",
+    "pydantic_ai_model",
+    "recheck",
+    "variables",
+]
 
 #: The event type of a problem that a run found, but could not turn off.
 PROBLEM = "telemetry_problem"
@@ -106,6 +119,7 @@ _MODULE_DICT = ModuleType.__dict__["__dict__"]
 
 
 def _warn(message: str) -> None:
+    """Emit a warning without raising even when warnings are configured as errors."""
     # A warning that never raises, even when warnings are errors.
     try:
         warnings.warn(message, stacklevel=3)
@@ -114,7 +128,7 @@ def _warn(message: str) -> None:
 
 
 def load_policy(
-    policy: TelemetryPolicy | str | Path | None = None,  # A policy, or the path of its file; None reads PROVRUN_TELEMETRY_POLICY
+    policy: TelemetryPolicy | str | Path | None = None,  # Policy or file path; None reads PROVRUN_TELEMETRY_POLICY
 ) -> TelemetryPolicy:  # The operator's policy
     """Find the operator's telemetry policy.
 
@@ -162,9 +176,9 @@ def variables(
 
     The variables are those of FAMILIES, less provrun's SETTINGS. A variable
     that names a place, such as an endpoint or a URI, maps to its value
-    without credentials; a protocol or service name maps to its value when
-    that is a plain name, else to "<not recorded>"; every
-    other one maps to None, so that only its name is recorded."""
+    without credentials. A protocol or service name maps to its value when
+    that is a plain name, else to "<not recorded>". Every other variable maps
+    to None, so that only its name is recorded."""
     out = {}
     for key in sorted(environ):
         if not key.startswith(FAMILIES) or key in SETTINGS:
@@ -184,6 +198,7 @@ _saved: dict[str, str | None] = {}  # each setting's value before the first run
 
 
 def _enter_environment(t: Telemetry) -> None:
+    """Save user telemetry settings, record overrides, and apply provrun defaults."""
     # Each run sets the settings again, so that a value changed during another
     # run does not reach this one. The run is counted, and every value saved,
     # before anything changes, so that leaving after an interrupt puts
@@ -217,6 +232,7 @@ def _users_environment() -> dict[str, str]:
 
 
 def _leave_environment(t: Telemetry) -> None:
+    """Unregister run t and restore saved environment variables when no runs remain."""
     with _lock:
         if not any(o is t for o in _open):
             return
@@ -235,6 +251,7 @@ def _leave_environment(t: Telemetry) -> None:
 
 
 # ---- the providers, set once for the process --------------------------------
+
 
 class _Providers:
     """provrun's tracer, meter and logger providers, and whether they are the
@@ -268,9 +285,12 @@ class _Providers:
         disabled = os.environ.pop("OTEL_SDK_DISABLED", None)
         try:
             self.tracer = GuardedTracerProvider(
-                sampler=ALWAYS_ON, resource=resource,
-                span_limits=SpanLimits(max_attributes=128, max_events=128, max_links=128,
-                                       max_attribute_length=SpanLimits.UNSET))
+                sampler=ALWAYS_ON,
+                resource=resource,
+                span_limits=SpanLimits(
+                    max_attributes=128, max_events=128, max_links=128, max_attribute_length=SpanLimits.UNSET
+                ),
+            )
             self.meter = MeterProvider(resource=resource, metric_readers=[])
             self.logger = GuardedLoggerProvider(resource=resource)
         finally:
@@ -280,16 +300,20 @@ class _Providers:
         metrics.set_meter_provider(self.meter)
         _logs.set_logger_provider(self.logger)
         self.foreign = sorted(
-            name for name, now, ours in (("tracer", trace.get_tracer_provider(), self.tracer),
-                                         ("meter", metrics.get_meter_provider(), self.meter),
-                                         ("logger", _logs.get_logger_provider(), self.logger))
-            if now is not ours)
+            name
+            for name, now, ours in (
+                ("tracer", trace.get_tracer_provider(), self.tracer),
+                ("meter", metrics.get_meter_provider(), self.meter),
+                ("logger", _logs.get_logger_provider(), self.logger),
+            )
+            if now is not ours
+        )
 
 
 _providers: _Providers | None = None
 
 
-def providers() -> _Providers:  # The providers: tracer, meter and logger, and foreign, each global one someone else set first
+def providers() -> _Providers:  # Tracer, meter, and logger providers, plus any foreign global providers
     """Give provrun's OpenTelemetry providers, made and set as the global ones on the first call.
 
     The tracer provider takes no span processor but provrun's router, which
@@ -320,6 +344,7 @@ def _distribution(module: str) -> str | None:
 
 
 def _library_of(obj: Any) -> str | None:
+    """Return the installed distribution name that defines obj, or None."""
     if isinstance(obj, type) or inspect.isfunction(obj) or inspect.ismethod(obj):
         module = getattr(obj, "__module__", None) or ""
     else:
@@ -329,6 +354,7 @@ def _library_of(obj: Any) -> str | None:
 
 
 def _describe(obj: Any) -> str:
+    """Return a concise readable description of obj for blocked-telemetry events."""
     if isinstance(obj, str):
         return repr(obj)
     if isinstance(obj, type) or inspect.isfunction(obj) or inspect.ismethod(obj):
@@ -337,6 +363,7 @@ def _describe(obj: Any) -> str:
 
 
 def _to_open_runs(path: str, obj: Any, detail: str, library: str | None = None) -> None:
+    """Record a telemetry_blocked event on every open run, or warn when none is open."""
     with _lock:
         runs = list(_open)
     if not runs:
@@ -346,6 +373,7 @@ def _to_open_runs(path: str, obj: Any, detail: str, library: str | None = None) 
 
 
 def _refused(path: str, obj: Any) -> None:
+    """Report that provrun refused a processor or hook registration at path."""
     _to_open_runs(path, obj, f"refused {_describe(obj)}")
 
 
@@ -358,13 +386,29 @@ def _refused(path: str, obj: Any) -> None:
 # the run goes again.
 
 #: LiteLLM's callback lists. A logger in any of them sees each model call.
-LITELLM_LISTS = ("callbacks", "input_callback", "success_callback", "failure_callback", "service_callback",
-                 "audit_log_callbacks", "_async_input_callback", "_async_success_callback",
-                 "_async_failure_callback")
+LITELLM_LISTS = (
+    "callbacks",
+    "input_callback",
+    "success_callback",
+    "failure_callback",
+    "service_callback",
+    "audit_log_callbacks",
+    "_async_input_callback",
+    "_async_success_callback",
+    "_async_failure_callback",
+)
 #: The loggers that a run holds at WARNING, because some log request bodies at
 #: DEBUG. botocore, which provcat uses for S3, logs request signatures and headers.
-LOGGERS = ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy", "anthropic", "anthropic._base_client",
-           "openai", "openai._base_client", "botocore")
+LOGGERS = (
+    "LiteLLM",
+    "LiteLLM Router",
+    "LiteLLM Proxy",
+    "anthropic",
+    "anthropic._base_client",
+    "openai",
+    "openai._base_client",
+    "botocore",
+)
 # The MLflow flavors whose library a run may use. Each is turned off by name
 # when its library is loaded, so that a later mlflow.autolog() or
 # mlflow.genai.evaluate() leaves it off.
@@ -387,6 +431,7 @@ def _quiet_mlflow() -> list[str]:
 
 
 def _quiet_loaded_mlflow() -> list[str]:
+    """Disable active MLflow autologging flavors and tracing, returning any errors."""
     import mlflow
     from mlflow.tracing.provider import is_tracing_enabled
     from mlflow.utils.autologging_utils import AUTOLOGGING_INTEGRATIONS
@@ -400,8 +445,12 @@ def _quiet_loaded_mlflow() -> list[str]:
         return []  # already off, the common case of a recheck
     for flavor in on:
         what = "general" if flavor == "mlflow" else flavor
-        _to_open_runs("mlflow.autolog", mlflow, f"turned off MLflow's {what} autolog",
-                      _distribution(f"mlflow.{flavor}" if flavor != "mlflow" else "mlflow"))
+        _to_open_runs(
+            "mlflow.autolog",
+            mlflow,
+            f"turned off MLflow's {what} autolog",
+            _distribution(f"mlflow.{flavor}" if flavor != "mlflow" else "mlflow"),
+        )
     problems = []
     # The general call does not undo a flavor's own call, so each flavor goes by name.
     try:
@@ -423,6 +472,7 @@ def _quiet_loaded_mlflow() -> list[str]:
 
 
 def _mlflow_usage_off() -> list[str]:
+    """Reinitialize MLflow usage telemetry so it honors MLFLOW_DISABLE_TELEMETRY."""
     # MLflow reads MLFLOW_DISABLE_TELEMETRY once, at import. If it was imported
     # before a run set the variable, its usage client must read it again.
     if sys.modules.get("mlflow") is None:
@@ -458,8 +508,12 @@ def _quiet_litellm() -> None:
             continue
         for e in list(entries):
             # A string names one of LiteLLM's own integrations.
-            _to_open_runs("litellm.callbacks", e, f"removed {_describe(e)} from litellm.{name}",
-                          "litellm" if isinstance(e, str) else None)
+            _to_open_runs(
+                "litellm.callbacks",
+                e,
+                f"removed {_describe(e)} from litellm.{name}",
+                "litellm" if isinstance(e, str) else None,
+            )
         entries.clear()
     utils = sys.modules.get("litellm.utils")
     if utils is not None and getattr(utils, "user_logger_fn", None) is not None:
@@ -478,9 +532,12 @@ def _quiet_loggers() -> None:
         if log.level >= logging.WARNING:
             continue
         if log.getEffectiveLevel() < logging.WARNING:
-            _to_open_runs("logging", log, f"raised the logger {name!r} from "
-                          f"{logging.getLevelName(log.getEffectiveLevel())} to WARNING",
-                          _distribution(name.split()[0].lower()))
+            _to_open_runs(
+                "logging",
+                log,
+                f"raised the logger {name!r} from {logging.getLevelName(log.getEffectiveLevel())} to WARNING",
+                _distribution(name.split()[0].lower()),
+            )
         log.setLevel(logging.WARNING)
 
 
@@ -499,9 +556,11 @@ def _found() -> list[str]:
     if p is not None and not isinstance(p, SimpleNamespace):
         from opentelemetry import _logs, metrics, trace
 
-        for name, now, ours in (("tracer", trace.get_tracer_provider(), p.tracer),
-                                ("meter", metrics.get_meter_provider(), p.meter),
-                                ("logger", _logs.get_logger_provider(), p.logger)):
+        for name, now, ours in (
+            ("tracer", trace.get_tracer_provider(), p.tracer),
+            ("meter", metrics.get_meter_provider(), p.meter),
+            ("logger", _logs.get_logger_provider(), p.logger),
+        ):
             if now is not ours and name not in p.foreign:
                 found.append(f"the global {name} provider was replaced during the run")
     return found
@@ -514,7 +573,7 @@ def recheck(
 ) -> list[str]:  # The problems found; empty outside a run
     """Turn off again what a library switched on during a run.
 
-    That is MLflow, a LiteLLM callback or a logger level. Then look for what cannot be turned
+    This covers MLflow, LiteLLM callbacks and logger levels. Then look for what cannot be turned
     off, such as a configured Logfire. A backend calls it around each model
     call. Each problem goes to each open run once, as Telemetry.found says.
     Outside a run it does nothing."""
@@ -535,6 +594,7 @@ def recheck(
 
 
 def _watched(name: str) -> bool:
+    """Return True when module name belongs to a watched SDK outside its types modules."""
     # A watched library's own module, but not a types module: the SDKs' hold
     # thousands of data models, which no telemetry library patches, and which
     # would take most of the time.
@@ -562,7 +622,7 @@ def _scan() -> tuple[list[str], dict[str, tuple[Any, bool]]]:
                 keys = dict(_CLASS_DICT.__get__(obj)) if issubclass(type(obj), type) else None  # past a metaclass
                 if keys is not None and keys.get("__module__") == name:
                     where = f"{name}.{_QUALNAME.__get__(obj)}"
-                    gorilla += [f"{where}.{k[len(_GORILLA):]}" for k in keys if k.startswith(_GORILLA)]
+                    gorilla += [f"{where}.{k[len(_GORILLA) :]}" for k in keys if k.startswith(_GORILLA)]
                     for k, v in keys.items():
                         _note(found, f"{where}.{k}", v)
                 else:
@@ -573,6 +633,7 @@ def _scan() -> tuple[list[str], dict[str, tuple[Any, bool]]]:
 
 
 def _note(found: dict[str, tuple[Any, bool]], where: str, obj: Any) -> None:
+    """Record a callable object and whether it carries a __wrapped__ attribute."""
     if type(obj) in (staticmethod, classmethod):
         obj = obj.__func__
     if callable(obj):
@@ -588,12 +649,16 @@ def _scan_problems(baseline: dict[str, tuple[Any, bool]] | None) -> tuple[list[s
     gorilla, found = _scan()
     problems = [f"MLflow's patch on {where} is still on" for where in gorilla]
     if baseline is not None:
-        problems += [f"{where} was replaced by a wrapper during the run" for where, (obj, wraps) in sorted(found.items())
-                     if wraps and where in baseline and baseline[where][0] is not obj]
+        problems += [
+            f"{where} was replaced by a wrapper during the run"
+            for where, (obj, wraps) in sorted(found.items())
+            if wraps and where in baseline and baseline[where][0] is not obj
+        ]
     return problems, found
 
 
 def _restore_libraries() -> None:
+    """Restore saved LiteLLM callback lists and logger levels after the last run ends."""
     # Called when the last open run ends. LiteLLM's lists get back what they
     # held before the first run; the loggers get back their levels. MLflow's
     # autolog and tracing stay off: MLflow has no call that puts them back.
@@ -627,18 +692,22 @@ def pydantic_ai_instrument(
 
     p = providers()
     # Prompts and replies go into the spans only when every destination may receive bodies.
-    return InstrumentationSettings(tracer_provider=p.tracer, meter_provider=p.meter, include_binary_content=False,
-                                   include_content=all(d.receives == "bodies" for d in destinations))
+    return InstrumentationSettings(
+        tracer_provider=p.tracer,
+        meter_provider=p.meter,
+        include_binary_content=False,
+        include_content=all(d.receives == "bodies" for d in destinations),
+    )
 
 
 def pydantic_ai_model(
     model: Any,  # A PydanticAI model, or anything else, which comes back as it is
-    telemetry: Telemetry | None = None,  # The run whose model it is, which gets the events; None sends them to each open run
+    telemetry: Telemetry | None = None,  # Run receiving blocked events; None notifies every open run
 ) -> Any:  # The model, with each InstrumentedModel around it taken off
     """Take the InstrumentedModel off a model, which would send spans by its own settings.
 
     Each one taken off is written as telemetry_blocked. Raises ValueError for
-    an InstrumentedModel inside another model, such as a FallbackModel:
+    an InstrumentedModel inside another model, such as a FallbackModel.
     PydanticAI looks only at the outer model, so the inner one's spans would
     go to its own provider, and provrun does not change the caller's model."""
     try:
@@ -654,12 +723,15 @@ def pydantic_ai_model(
             _to_open_runs("pydantic_ai.instrumented_model", model, detail)
         model = model.wrapped
     if isinstance(model, Model) and _holds(model, InstrumentedModel, Model):
-        raise ValueError("the model holds an InstrumentedModel inside another model, whose spans provrun "
-                         "cannot turn off; pass the model without it")
+        raise ValueError(
+            "the model holds an InstrumentedModel inside another model, whose spans provrun "
+            "cannot turn off; pass the model without it"
+        )
     return model
 
 
 def _holds(model: Any, kind: type, base: type, seen: set[int] | None = None) -> bool:
+    """Return True when model wraps or contains an instance of kind within base models."""
     # PydanticAI's models hold others in wrapped (WrapperModel) or in a list,
     # models (FallbackModel). Only models are followed, so an odd attribute
     # or a mock ends the walk.
@@ -681,16 +753,17 @@ def _holds(model: Any, kind: type, base: type, seen: set[int] | None = None) -> 
 
 # ---- one run ----------------------------------------------------------------
 
+
 @dataclass(eq=False)  # runs are told apart by identity, never by their values
 class Telemetry:
-    """The telemetry control of one run: its policy, and what it found."""
+    """The telemetry control of one run, holding its policy and what it found."""
 
     policy: TelemetryPolicy  # The operator's policy, narrowed by the run file's telemetry section
     mode: str  # The evidence mode, "strict" or "lenient"; strict fails the run on a problem
-    variables: dict[str, str | None] = field(default_factory=dict)  # The telemetry variables, as variables() records them
-    overridden: dict[str, str] = field(default_factory=dict)  # Each setting that the user had set otherwise, with the user's value
-    problems: list[str] = field(default_factory=list)  # The problems found before the run opened, which run_created records
-    imported_before: list[str] = field(default_factory=list)  # The libraries imported before the run set the environment
+    variables: dict[str, str | None] = field(default_factory=dict)  # Telemetry variables as variables() records them
+    overridden: dict[str, str] = field(default_factory=dict)  # Settings the user had set otherwise, with their values
+    problems: list[str] = field(default_factory=list)  # Problems found before run open, recorded in run_created
+    imported_before: list[str] = field(default_factory=list)  # Libraries imported before the run set the environment
     recorder: Any = None  # The run's EvidenceRecorder, once the run is open
     pending: list[tuple[str, str | None, str]] = field(default_factory=list)  # Blocked before it was open
     seen: set[str] = field(default_factory=set)  # Each problem, reported once
@@ -751,8 +824,9 @@ class Telemetry:
 
             self.routes = Routes.read(self, _users_environment(), store)
             if p.foreign:
-                self.problems.append(f"the global {', '.join(p.foreign)} provider was set by someone else "
-                                     "before provrun")
+                self.problems.append(
+                    f"the global {', '.join(p.foreign)} provider was set by someone else before provrun"
+                )
             if self.problems:
                 message = "telemetry: " + "; ".join(self.problems)
                 if self.mode == "strict":
@@ -772,16 +846,20 @@ class Telemetry:
 
     def record(
         self,
-    ) -> dict:  # The policy's digest and source, the variables, the overridden settings, the problems, imported_before and the routes
-        """Give what run_created records: the policy, and what this run changed and found."""
+    ) -> dict:  # Policy digest and source, variables, overridden settings, problems, imported_before, and routes
+        """Give what run_created records, including the policy and what this run changed and found."""
         with _lock:
             self.recorded = len(self.problems)
             problems = list(self.problems)
-        return {"policy": self.policy.digest(), "policy_source": self.policy.source,
-                "variables": dict(self.variables), "overridden": dict(self.overridden),
-                "problems": problems,
-                "imported_before": list(self.imported_before),
-                **(self.routes.record() if self.routes is not None else {"destinations": [], "redirects": []})}
+        return {
+            "policy": self.policy.digest(),
+            "policy_source": self.policy.source,
+            "variables": dict(self.variables),
+            "overridden": dict(self.overridden),
+            "problems": problems,
+            "imported_before": list(self.imported_before),
+            **(self.routes.record() if self.routes is not None else {"destinations": [], "redirects": []}),
+        }
 
     def found(
         self,
@@ -809,6 +887,7 @@ class Telemetry:
         self._write(problem)
 
     def _write(self, problem: str, *, warn: bool = True) -> None:
+        """Emit a telemetry_problem event and warn when lenient or recording fails."""
         # Never raises into a library's own call, even when warnings are
         # errors. A problem that cannot be recorded is always a warning.
         note = None
@@ -832,9 +911,9 @@ class Telemetry:
     def end(
         self,
         *,
-        fail: bool = True,  # Raise RunSettingError if a strict run found a problem; a run that has failed passes False, to keep its own error
+        fail: bool = True,  # Raise RunSettingError on strict problems; pass False on failed runs to keep their error
     ) -> None:  # Nothing
-        """Run the checks at the run's end: a last recheck, and the full scan.
+        """Run the checks at the run's end, performing a last recheck and the full scan.
 
         The scan finds a function wrapped during the run. Each check runs once."""
         if not self.ended:
@@ -859,7 +938,7 @@ class Telemetry:
         with _lock:
             self.recorder = recorder
             pending, self.pending = self.pending, []
-            late = self.problems[self.recorded:] if self.recorded is not None else []
+            late = self.problems[self.recorded :] if self.recorded is not None else []
         for path, library, detail in pending:
             self.blocked(path, library=library, detail=detail)
         for problem in late:  # found failed or warned already

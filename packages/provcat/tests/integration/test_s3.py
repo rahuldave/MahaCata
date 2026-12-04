@@ -20,8 +20,6 @@ def cat(endpoint, tmp_path, offline=False):
     return Catalog(cfg, cache_root=tmp_path / "cache", offline=offline)
 
 
-
-
 def _bad_request_client(code):
     from botocore.exceptions import ClientError
 
@@ -67,7 +65,9 @@ def test_stat_and_list(s3_endpoint, bucket, tmp_path):
     e = c.stat("lakefs://repo/main/data/a.txt")
     assert (e.kind, e.size) == ("file", 2) and e.version
     assert [(str(x.uri), x.kind) for x in c.list("lakefs://repo/main/data")] == [
-        ("lakefs://repo/main/data/sub", "folder"), ("lakefs://repo/main/data/a.txt", "file")]
+        ("lakefs://repo/main/data/sub", "folder"),
+        ("lakefs://repo/main/data/a.txt", "file"),
+    ]
 
 
 def test_list_of_a_missing_path_or_a_file_is_not_found(s3_endpoint, bucket, tmp_path):
@@ -194,10 +194,13 @@ def test_folder_with_case_twins_is_refused(s3_endpoint, bucket, tmp_path):
         cat(s3_endpoint, tmp_path).fetch("lakefs://repo/main/case")
 
 
-@pytest.mark.parametrize("keys", [
-    ["Dir/a", "dir/b"],                      # second review, finding 2: twins in a folder name
-    ["caf\u00e9.txt", "cafe\u0301.txt"],     # the same name in NFC and NFD
-])
+@pytest.mark.parametrize(
+    "keys",
+    [
+        ["Dir/a", "dir/b"],  # second review, finding 2: twins in a folder name
+        ["caf\u00e9.txt", "cafe\u0301.txt"],  # the same name in NFC and NFD
+    ],
+)
 def test_folder_with_prefix_or_unicode_twins_is_refused(s3_endpoint, bucket, tmp_path, keys):
     from provcat import StoreError
 
@@ -286,13 +289,17 @@ def test_example_schemes_keep_each_org_apart(s3_endpoint, bucket, tmp_path):
     for org in ("acme", "globex"):
         bucket.create_bucket(Bucket=f"{org}-data-shared")
         for env in ("prod", "dev"):
-            bucket.put_object(Bucket=f"{org}-data-shared", Key=f"{env}/tables/agreements/qa/part-0.csv",
-                              Body=f"{org} {env}".encode())
+            bucket.put_object(
+                Bucket=f"{org}-data-shared", Key=f"{env}/tables/agreements/qa/part-0.csv", Body=f"{org} {env}".encode()
+            )
     c = Catalog(cfg, cache_root=tmp_path / "cache")
     for org in ("acme", "globex"):
         for env in ("prod", "dev"):
             folder = c.fetch(f"data+table://{org}/shared/{env}/agreements/qa")
-            assert folder == tmp_path / "cache" / f"lakefs-{org}" / f"{org}-data-shared" / env / "tables" / "agreements" / "qa"
+            assert (
+                folder
+                == tmp_path / "cache" / f"lakefs-{org}" / f"{org}-data-shared" / env / "tables" / "agreements" / "qa"
+            )
             assert (folder / "part-0.csv").read_bytes() == f"{org} {env}".encode()
 
 

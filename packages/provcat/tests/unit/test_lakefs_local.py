@@ -1,4 +1,5 @@
 """scripts/lakefs_local.py, run against fake docker and lakefs programs."""
+
 import os
 import signal
 import socket
@@ -29,21 +30,27 @@ def conn(tmp_path, url):
     return load().connection_string(cfg, 55440)
 
 
-@pytest.mark.parametrize("url, want", [
-    ("postgresql://postgres:pw@some-postgres.orb.local:5432/", "postgresql://postgres:pw@127.0.0.1:55440/"),
-    ("postgres://u:p%40ss%3Aw@db/x?sslmode=disable", "postgres://u:p%40ss%3Aw@127.0.0.1:55440/x?sslmode=disable"),
-    ("postgresql://u:pw@[::1]:5432/db", "postgresql://u:pw@127.0.0.1:55440/db"),
-    ("postgresql://u@db/db", "postgresql://u@127.0.0.1:55440/db"),
-])
+@pytest.mark.parametrize(
+    "url, want",
+    [
+        ("postgresql://postgres:pw@some-postgres.orb.local:5432/", "postgresql://postgres:pw@127.0.0.1:55440/"),
+        ("postgres://u:p%40ss%3Aw@db/x?sslmode=disable", "postgres://u:p%40ss%3Aw@127.0.0.1:55440/x?sslmode=disable"),
+        ("postgresql://u:pw@[::1]:5432/db", "postgresql://u:pw@127.0.0.1:55440/db"),
+        ("postgresql://u@db/db", "postgresql://u@127.0.0.1:55440/db"),
+    ],
+)
 def test_connection_string_keeps_all_but_host_and_port(tmp_path, url, want):
     assert conn(tmp_path, url) == want
 
 
-@pytest.mark.parametrize("url", [
-    f"host=localhost port=5432 user=postgres password={SECRET} dbname=postgres",  # key/value form
-    f"postgresql://postgres:pa?{SECRET}@db:5432/db",  # an unencoded "?" in the password
-    f"postgresql://u:{SECRET}@h1:5432,h2:5433/db",  # more than one host
-])
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"host=localhost port=5432 user=postgres password={SECRET} dbname=postgres",  # key/value form
+        f"postgresql://postgres:pa?{SECRET}@db:5432/db",  # an unencoded "?" in the password
+        f"postgresql://u:{SECRET}@h1:5432,h2:5433/db",  # more than one host
+    ],
+)
 def test_connection_strings_it_cannot_rewrite_are_refused_without_the_password(tmp_path, capsys, url):
     # Review of the script, finding 10.
     with pytest.raises(SystemExit) as e:
@@ -67,11 +74,13 @@ def world(tmp_path):
     home = tmp_path / "lakefs"
     home.mkdir()
     (home / "config.yaml").write_text(
-        f'database:\n  postgres:\n    connection_string: "postgresql://postgres:{SECRET}@pg:5432/"\n')
+        f'database:\n  postgres:\n    connection_string: "postgresql://postgres:{SECRET}@pg:5432/"\n'
+    )
     log = tmp_path / "log"
     lakefs = tmp_path / "build" / "lakefs"
     lakefs.parent.mkdir()
-    lakefs.write_text(textwrap.dedent(f"""\
+    lakefs.write_text(
+        textwrap.dedent(f"""\
         #!{sys.executable}
         import os, signal, sys, time
         log = open({str(log)!r}, "a")
@@ -86,12 +95,14 @@ def world(tmp_path):
         if code >= 0:
             sys.exit(code)
         time.sleep(60)
-        """))
+        """)
+    )
     lakefs.chmod(0o755)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     docker = bin_dir / "docker"
-    docker.write_text(textwrap.dedent(f"""\
+    docker.write_text(
+        textwrap.dedent(f"""\
         #!{sys.executable}
         import os, sys
         args = sys.argv[1:]
@@ -102,7 +113,8 @@ def world(tmp_path):
             print(os.environ.get("FAKE_RUNNING", "false"))
         if args[0] == "exec" and os.environ.get("FAKE_PG_DOWN"):
             sys.exit(1)
-        """))
+        """)
+    )
     docker.chmod(0o755)
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
@@ -116,9 +128,24 @@ def world(tmp_path):
 def start(world, **extra):
     home, port, env, log = world
     env = dict(env, **extra)
-    return subprocess.Popen([sys.executable, str(SCRIPT), "--lakefs", str(home.parent / "build" / "lakefs"),
-                             "--lakefs-dir", str(home), "--port", str(port),
-                             "--wait", "2"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return subprocess.Popen(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--lakefs",
+            str(home.parent / "build" / "lakefs"),
+            "--lakefs-dir",
+            str(home),
+            "--port",
+            str(port),
+            "--wait",
+            "2",
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
 
 
 def wait_for_line(log, text, seconds=10):
@@ -187,16 +214,34 @@ def test_the_program_and_the_config_folder_are_given_apart(world):
 
 def test_a_missing_program_is_named(world, tmp_path):
     home, port, env, log = world
-    out = subprocess.run([sys.executable, str(SCRIPT), "--lakefs", str(tmp_path / "nope"), "--lakefs-dir", str(home),
-                          "--port", str(port)], env=env, capture_output=True, text=True)
+    out = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "--lakefs",
+            str(tmp_path / "nope"),
+            "--lakefs-dir",
+            str(home),
+            "--port",
+            str(port),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
     assert out.returncode and f"no lakefs program at {(tmp_path / 'nope').resolve()}" in out.stderr
     assert not log.exists()  # neither docker nor lakefs ran
 
 
 def run_in(world, cwd, *args, **extra):
     home, port, env, log = world
-    return subprocess.run([sys.executable, str(SCRIPT), *args, "--port", str(port), "--wait", "2"],
-                          cwd=cwd, env=dict(env, FAKE_LAKEFS_EXIT="0", **extra), capture_output=True, text=True)
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args, "--port", str(port), "--wait", "2"],
+        cwd=cwd,
+        env=dict(env, FAKE_LAKEFS_EXIT="0", **extra),
+        capture_output=True,
+        text=True,
+    )
 
 
 def test_relative_paths_start_from_the_current_folder(world, tmp_path):
@@ -214,8 +259,9 @@ def test_relative_paths_start_from_the_current_folder(world, tmp_path):
 
 
 def test_a_dot_slash_program_is_not_looked_up_on_the_path(world, tmp_path):
-    out = run_in(world, tmp_path / "build", "--lakefs", "./lakefs", "--lakefs-dir", str(world[0]),
-                 PATH=f"{tmp_path / 'bin'}")  # only the fake docker is on the PATH
+    out = run_in(
+        world, tmp_path / "build", "--lakefs", "./lakefs", "--lakefs-dir", str(world[0]), PATH=f"{tmp_path / 'bin'}"
+    )  # only the fake docker is on the PATH
     assert out.returncode == 0, out.stderr
     assert "lakefs 127.0.0.1:" in world[3].read_text()
 

@@ -1,4 +1,5 @@
 """The copy in MLflow: what each level holds, the places, the rebuild and the refusals."""
+
 import json
 import os
 import socket
@@ -35,33 +36,82 @@ def no_mlflow_variables(monkeypatch):
 def events_of(run_id, *, spans=True, failed=False, model="openai/gpt-4o-mini", created_extra=None):
     """A run as provrun writes it: (type, component, refs, data, payload, seconds)."""
     run_uri = f"run://acme/demo/dev/{run_id}"
-    ids = (lambda span, start: {"trace_id": TRACE, "span_id": span, "parent_span_id": ROOT,
-                                "started_at": f"2026-11-02T00:00:{start:02}.000000Z"}) if spans else (lambda *a: {})
-    spec = {"name": "q", "backend": "litellm", "model": model, "tools": [], "limits": {"steps": 3},
-            "settings": {"temperature": 0}}
-    created = {"org": "acme", "domain": "demo", "env": "dev", "mode": "strict", "agent": "q", "backend": "litellm",
-               "spec": spec}
+    ids = (
+        (
+            lambda span, start: {
+                "trace_id": TRACE,
+                "span_id": span,
+                "parent_span_id": ROOT,
+                "started_at": f"2026-11-02T00:00:{start:02}.000000Z",
+            }
+        )
+        if spans
+        else (lambda *a: {})
+    )
+    spec = {
+        "name": "q",
+        "backend": "litellm",
+        "model": model,
+        "tools": [],
+        "limits": {"steps": 3},
+        "settings": {"temperature": 0},
+    }
+    created = {
+        "org": "acme",
+        "domain": "demo",
+        "env": "dev",
+        "mode": "strict",
+        "agent": "q",
+        "backend": "litellm",
+        "spec": spec,
+    }
     created.update(created_extra or {})
     if spans:
         created.update(trace_id=TRACE, span_id=ROOT)
     out = [
         ("run_created", "RunContext", [run_uri], created, None, 0),
-        ("access_granted", "StubBroker", [DOC], {"grant_id": "g1", "mode": "mounted_snapshot", "reason": "ok"},
-         None, 1),
-        ("input_staged", "Stager", [DOC, PINNED], {"sha256": SHA, "agent_path": "/input/report.txt",
-                                                    "name": "report.txt", **ids(STAGE, 1)}, None, 2),
+        (
+            "access_granted",
+            "StubBroker",
+            [DOC],
+            {"grant_id": "g1", "mode": "mounted_snapshot", "reason": "ok"},
+            None,
+            1,
+        ),
+        (
+            "input_staged",
+            "Stager",
+            [DOC, PINNED],
+            {"sha256": SHA, "agent_path": "/input/report.txt", "name": "report.txt", **ids(STAGE, 1)},
+            None,
+            2,
+        ),
         ("prompt_rendered", "Backend", [DOC], {"messages": 2}, b'[{"role": "user", "content": "the prompt"}]', 3),
-        ("model_called", "Backend", [], {"model": model, "input_tokens": 10, "output_tokens": 20,
-                                         "finish_reason": "stop", **ids(MODEL, 3)},
-         json.dumps({"request": [{"role": "user", "content": "the prompt"}], "response": "42"}).encode(), 5),
+        (
+            "model_called",
+            "Backend",
+            [],
+            {"model": model, "input_tokens": 10, "output_tokens": 20, "finish_reason": "stop", **ids(MODEL, 3)},
+            json.dumps({"request": [{"role": "user", "content": "the prompt"}], "response": "42"}).encode(),
+            5,
+        ),
     ]
     if failed:
         out.append(("step_failed", "Backend", [], {"error": "boom", **ids("1111111111111111", 5)}, None, 6))
-        out.append(("run_failed", "RunContext", [run_uri], {"error": "boom", **({"trace_id": TRACE, "span_id": ROOT}
-                                                                               if spans else {})}, None, 7))
+        out.append(
+            (
+                "run_failed",
+                "RunContext",
+                [run_uri],
+                {"error": "boom", **({"trace_id": TRACE, "span_id": ROOT} if spans else {})},
+                None,
+                7,
+            )
+        )
     else:
-        out.append(("run_completed", "RunContext", [run_uri], {"trace_id": TRACE, "span_id": ROOT} if spans else {},
-                    None, 7))
+        out.append(
+            ("run_completed", "RunContext", [run_uri], {"trace_id": TRACE, "span_id": ROOT} if spans else {}, None, 7)
+        )
     return out
 
 
@@ -73,13 +123,32 @@ def write_run(store, root: Path, run_id: str = RUN, **kw) -> Path:
     events = events_of(run_id, **kw)
     for seq, (t, component, refs, data, payload, sec) in enumerate(events):
         ref = writer.put_payload(payload) if payload is not None else None
-        line = EvidenceEvent(run_id, seq, f"2026-11-02T00:00:{sec:02}.500000Z", t, component, "you@example.com",
-                             tuple(refs), data, ref, "observed", prev).line()
+        line = EvidenceEvent(
+            run_id,
+            seq,
+            f"2026-11-02T00:00:{sec:02}.500000Z",
+            t,
+            component,
+            "you@example.com",
+            tuple(refs),
+            data,
+            ref,
+            "observed",
+            prev,
+        ).line()
         writer.append(line)
         prev = sha256_bytes(line.encode())
     writer.close()
-    writer.seal({"run_id": run_id, "events": len(events), "last": prev, "payloads": writer.payload_names(),
-                 "complete": True, "problems": []})
+    writer.seal(
+        {
+            "run_id": run_id,
+            "events": len(events),
+            "last": prev,
+            "payloads": writer.payload_names(),
+            "complete": True,
+            "problems": [],
+        }
+    )
     (folder / "bundle.json").write_text(json.dumps({"uri": None, "pinned": None, "note": "none"}))
     writer.record_bundle(None, None)
     return folder
@@ -116,8 +185,14 @@ def test_a_copy_at_bodies_holds_the_run_its_inputs_and_its_trace(store):
     assert run.info.run_name == RUN and run.data.tags[RUN_TAG] == RUN
     assert run.data.tags["provrun.actor"] == "you@example.com"
     assert run.info.status == "FINISHED"
-    assert run.data.params == {"agent": "q", "backend": "litellm", "limits": '{"steps": 3}', "mode": "strict",
-                               "model": "openai/gpt-4o-mini", "tools": "[]"}
+    assert run.data.params == {
+        "agent": "q",
+        "backend": "litellm",
+        "limits": '{"steps": 3}',
+        "mode": "strict",
+        "model": "openai/gpt-4o-mini",
+        "tools": "[]",
+    }
     assert run.data.metrics == {"model_calls": 1, "tool_calls": 0, "input_tokens": 10, "output_tokens": 20}
     [d] = run.inputs.dataset_inputs
     assert len(d.dataset.digest) == 32
@@ -181,25 +256,36 @@ def test_the_store_still_verifies_and_stays_in_wal_mode(store, tmp_path, capsys)
 def test_another_sqlite_file_is_made_in_wal_mode(store, tmp_path):
     path = tmp_path / "elsewhere" / "mlflow.db"
     sqlite3.connect(path.parent.mkdir() or path).close()  # a new file, in SQLite's default mode
-    policy = TelemetryPolicy.from_dict({"version": 1, "destinations": {
-        "lite": {"kind": "mlflow", "receives": "names", "endpoint": f"sqlite:///{path}"}}})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "destinations": {"lite": {"kind": "mlflow", "receives": "names", "endpoint": f"sqlite:///{path}"}},
+        }
+    )
     copy = copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": f"sqlite:///{path}"})
     assert copy.destination == "lite"
     assert sqlite3.connect(path).execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert MlflowClient(f"sqlite:///{path}").get_run(copy.mlflow_run_id).data.tags[RUN_TAG] == RUN
 
 
-@pytest.mark.parametrize("environ, words", [
-    ({}, "the store's own file"),
-    ({"MLFLOW_TRACKING_URI": "https://evil.example"}, "https://evil.example:443"),
-    ({"MLFLOW_TRACKING_URI": "postgresql://u:secret@db.example/m"}, "postgresql://db.example:5432/m"),
-])
+@pytest.mark.parametrize(
+    "environ, words",
+    [
+        ({}, "the store's own file"),
+        ({"MLFLOW_TRACKING_URI": "https://evil.example"}, "https://evil.example:443"),
+        ({"MLFLOW_TRACKING_URI": "postgresql://u:secret@db.example/m"}, "postgresql://db.example:5432/m"),
+    ],
+)
 def test_a_place_that_the_policy_does_not_approve_gets_nothing(store, environ, words):
     with pytest.raises(ProveviError, match="approves no mlflow destination") as e:
         copy_run(store, RUN, TelemetryPolicy.deny_all(), environ=environ)
     assert words in str(e.value) and "secret" not in str(e.value)
-    assert sqlite3.connect(store.path).execute(
-        "SELECT count(*) FROM sqlite_master WHERE name = 'experiments'").fetchone()[0] == 0
+    assert (
+        sqlite3.connect(store.path)
+        .execute("SELECT count(*) FROM sqlite_master WHERE name = 'experiments'")
+        .fetchone()[0]
+        == 0
+    )
 
 
 def test_the_file_store_needs_a_tracking_uri(tmp_path):
@@ -238,9 +324,11 @@ def test_a_failed_run_is_failed_in_mlflow(tmp_path):
 
 def test_assessments_of_the_run_and_its_spans_are_copied(store):
     conn = sqlite3.connect(store.path)
-    rows = [("a1", "run", RUN, "correct", "true", "matches the report", "human", "you@example.com"),
-            ("a2", "span", MODEL, "grounded", '"yes"', "cites the report", "llm_judge", "judge"),
-            ("a3", "span", "ffffffffffffffff", "other", "1", None, "code", None)]
+    rows = [
+        ("a1", "run", RUN, "correct", "true", "matches the report", "human", "you@example.com"),
+        ("a2", "span", MODEL, "grounded", '"yes"', "cites the report", "llm_judge", "judge"),
+        ("a3", "span", "ffffffffffffffff", "other", "1", None, "code", None),
+    ]
     conn.executemany("INSERT INTO provevi_assessments VALUES (?, ?, ?, ?, ?, ?, ?, ?, '2026-11-02T00:01:00Z')", rows)
     conn.commit()
     conn.close()
@@ -257,11 +345,13 @@ def test_assessments_of_the_run_and_its_spans_are_copied(store):
 
 def test_the_copy_does_not_import_litellm(store):
     # Importing LiteLLM fetches a price table and reads a .env file.
-    code = ("import sys; from provevi import SqliteStore; from provevi.mlflow_copy import copy_run; "
-            "from provevi.telemetry import TelemetryPolicy as P; "
-            "p = P.from_dict({'version': 1, 'destinations': {'o': {'kind': 'mlflow', 'receives': 'usage'}}}); "
-            f"copy_run(SqliteStore({str(store.path)!r}), {RUN!r}, p, environ={{}}); "
-            "print(sys.modules.get('litellm', 'absent'))")
+    code = (
+        "import sys; from provevi import SqliteStore; from provevi.mlflow_copy import copy_run; "
+        "from provevi.telemetry import TelemetryPolicy as P; "
+        "p = P.from_dict({'version': 1, 'destinations': {'o': {'kind': 'mlflow', 'receives': 'usage'}}}); "
+        f"copy_run(SqliteStore({str(store.path)!r}), {RUN!r}, p, environ={{}}); "
+        "print(sys.modules.get('litellm', 'absent'))"
+    )
     env = {k: v for k, v in os.environ.items() if not k.startswith(("MLFLOW_", "OTEL_"))}
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300)
     assert done.returncode == 0, done.stderr[-2000:]
@@ -339,16 +429,24 @@ def test_a_run_id_that_is_not_one_is_refused(store, bad):
         copy_run(store, bad, own(), environ={})
 
 
-@pytest.mark.parametrize("variable, url", [
-    ("HTTPS_PROXY", "http://127.0.0.1:5999"),
-    ("all_proxy", "https://127.0.0.1:5999"),
-    ("PGHOST", "postgresql://127.0.0.1:5999/m"),
-    ("PGSSLMODE", "postgresql+psycopg://127.0.0.1:5999/m"),
-])
+@pytest.mark.parametrize(
+    "variable, url",
+    [
+        ("HTTPS_PROXY", "http://127.0.0.1:5999"),
+        ("all_proxy", "https://127.0.0.1:5999"),
+        ("PGHOST", "postgresql://127.0.0.1:5999/m"),
+        ("PGSSLMODE", "postgresql+psycopg://127.0.0.1:5999/m"),
+    ],
+)
 def test_a_variable_that_redirects_the_copy_is_refused(store, monkeypatch, variable, url):
     monkeypatch.setenv(variable, "elsewhere.example")
-    policy = TelemetryPolicy.from_dict({"version": 1, "hosts": ["127.0.0.1"], "destinations": {
-        "d": {"kind": "mlflow", "receives": "usage", "endpoint": url.replace("+psycopg", "")}}})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "hosts": ["127.0.0.1"],
+            "destinations": {"d": {"kind": "mlflow", "receives": "usage", "endpoint": url.replace("+psycopg", "")}},
+        }
+    )
     with pytest.raises(ProveviError, match=f"{variable} would send the copy somewhere"):
         copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": url})
 
@@ -365,12 +463,19 @@ def test_a_proxy_from_the_system_settings_is_skipped(store, monkeypatch):
     assert "NO_PROXY" not in os.environ
 
 
-@pytest.mark.parametrize("variable, url", [("MLFLOW_TRACKING_INSECURE_TLS", "https://127.0.0.1:5999"),
-                                           ("MYSQL_TCP_PORT", "mysql://127.0.0.1/m")])
+@pytest.mark.parametrize(
+    "variable, url",
+    [("MLFLOW_TRACKING_INSECURE_TLS", "https://127.0.0.1:5999"), ("MYSQL_TCP_PORT", "mysql://127.0.0.1/m")],
+)
 def test_a_variable_that_weakens_or_moves_the_connection_is_refused(store, monkeypatch, variable, url):
     monkeypatch.setenv(variable, "true")
-    policy = TelemetryPolicy.from_dict({"version": 1, "hosts": ["127.0.0.1"], "destinations": {
-        "d": {"kind": "mlflow", "receives": "usage", "endpoint": url}}})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "hosts": ["127.0.0.1"],
+            "destinations": {"d": {"kind": "mlflow", "receives": "usage", "endpoint": url}},
+        }
+    )
     with pytest.raises(ProveviError, match=f"{variable} would send the copy somewhere"):
         copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": url})
 
@@ -378,8 +483,12 @@ def test_a_variable_that_weakens_or_moves_the_connection_is_refused(store, monke
 def test_a_sqlite_url_with_a_driver_is_in_wal_mode_too(store, tmp_path):
     path = tmp_path / "driver.db"
     sqlite3.connect(path).close()
-    policy = TelemetryPolicy.from_dict({"version": 1, "destinations": {
-        "lite": {"kind": "mlflow", "receives": "names", "endpoint": f"sqlite:///{path}"}}})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "destinations": {"lite": {"kind": "mlflow", "receives": "names", "endpoint": f"sqlite:///{path}"}},
+        }
+    )
     copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": f"sqlite+pysqlite:///{path}"})
     assert sqlite3.connect(path).execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
@@ -388,9 +497,11 @@ def test_names_keep_out_what_is_not_a_name(tmp_path):
     s = SqliteStore(tmp_path / "e.db")
     folder = write_run(s, tmp_path / "runs")
     conn = sqlite3.connect(s.path)
-    rows = [("a1", "run", RUN, "score", "3", None, "code", "you@example.com"),
-            ("a2", "run", RUN, "the secret plan", '"x"', None, "code", None),
-            ("a3", "run", RUN, "ok", "true", None, "human", "a person with a secret")]
+    rows = [
+        ("a1", "run", RUN, "score", "3", None, "code", "you@example.com"),
+        ("a2", "run", RUN, "the secret plan", '"x"', None, "code", None),
+        ("a3", "run", RUN, "ok", "true", None, "human", "a person with a secret"),
+    ]
     conn.executemany("INSERT INTO provevi_assessments VALUES (?, ?, ?, ?, ?, ?, ?, ?, '2026-11-02T00:01:00Z')", rows)
     conn.commit()
     conn.close()
@@ -405,14 +516,32 @@ def test_names_keep_out_what_is_not_a_name(tmp_path):
     assert folder.exists()
 
 
-@pytest.mark.parametrize("uri", ["https://bucket.example/report.txt?X-Amz-Signature=abc", DOC + "?at=v1;token=x",
-                                 DOC + "?version=Bearer-token", "https://h.example/p/AKIAEXAMPLE/x"])
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "https://bucket.example/report.txt?X-Amz-Signature=abc",
+        DOC + "?at=v1;token=x",
+        DOC + "?version=Bearer-token",
+        "https://h.example/p/AKIAEXAMPLE/x",
+    ],
+)
 def test_below_bodies_a_dataset_holds_no_uri(uri):
     import provevi.mlflow_copy as m
     from mlflow.entities import Dataset
 
-    event = EvidenceEvent(RUN, 2, "2026-11-02T00:00:02.500000Z", "input_staged", "Stager", "you", (DOC, uri),
-                          {"sha256": SHA, "name": "the report, with notes"}, None, "observed", None)
+    event = EvidenceEvent(
+        RUN,
+        2,
+        "2026-11-02T00:00:02.500000Z",
+        "input_staged",
+        "Stager",
+        "you",
+        (DOC, uri),
+        {"sha256": SHA, "name": "the report, with notes"},
+        None,
+        "observed",
+        None,
+    )
     for level in ("names", "usage"):
         d = m._dataset(event, Dataset, level)
         assert json.loads(d.source) == {"sha256": SHA} and d.name == "input"
@@ -440,16 +569,24 @@ def test_below_bodies_an_agent_name_that_is_not_a_name_stays_out_of_the_experime
     assert m.RUN_TAG
 
 
-
 def test_a_database_that_cannot_be_reached_is_an_error_not_a_traceback(store, monkeypatch):
     import mlflow.store.db.utils as dbu
 
     monkeypatch.setattr(dbu, "MAX_RETRY_COUNT", 1)
     port = _free_port()
-    policy = TelemetryPolicy.from_dict({"version": 1, "hosts": ["127.0.0.1"], "destinations": {
-        "pg": {"kind": "mlflow", "receives": "usage", "endpoint": f"postgresql://127.0.0.1:{port}/m"}}})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "hosts": ["127.0.0.1"],
+            "destinations": {
+                "pg": {"kind": "mlflow", "receives": "usage", "endpoint": f"postgresql://127.0.0.1:{port}/m"}
+            },
+        }
+    )
     with pytest.raises(ProveviError, match="cannot take the copy") as e:
-        copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": f"postgresql+psycopg://u:hunter2@127.0.0.1:{port}/m"})
+        copy_run(
+            store, RUN, policy, environ={"MLFLOW_TRACKING_URI": f"postgresql+psycopg://u:hunter2@127.0.0.1:{port}/m"}
+        )
     assert "hunter2" not in str(e.value)
 
 
@@ -473,13 +610,32 @@ def test_a_step_with_no_start_is_a_span_of_no_length(tmp_path):
     events[4][3].pop("started_at")
     for seq, (t, component, refs, data, payload, sec) in enumerate(events):
         ref = writer.put_payload(payload) if payload is not None else None
-        line = EvidenceEvent(RUN, seq, f"2026-11-02T00:00:{sec:02}.500000Z", t, component, "you@example.com",
-                             tuple(refs), data, ref, "observed", prev).line()
+        line = EvidenceEvent(
+            RUN,
+            seq,
+            f"2026-11-02T00:00:{sec:02}.500000Z",
+            t,
+            component,
+            "you@example.com",
+            tuple(refs),
+            data,
+            ref,
+            "observed",
+            prev,
+        ).line()
         writer.append(line)
         prev = sha256_bytes(line.encode())
     writer.close()
-    writer.seal({"run_id": RUN, "events": len(events), "last": prev, "payloads": writer.payload_names(),
-                 "complete": True, "problems": []})
+    writer.seal(
+        {
+            "run_id": RUN,
+            "events": len(events),
+            "last": prev,
+            "payloads": writer.payload_names(),
+            "complete": True,
+            "problems": [],
+        }
+    )
     copy = copy_run(s, RUN, own(), environ={})
     _, _, spans = read_copy(client_of(s), copy)
     assert spans["model_called"].start_time_ns == spans["model_called"].end_time_ns
@@ -505,30 +661,63 @@ def run_with_a_library_span(tmp_path, library="pydantic-ai", attributes=None):
     (folder / "output").mkdir(parents=True)
     writer = s.open_run(RUN, folder / "evidence")
     events = events_of(RUN)
-    span = {"name": "agent run", "library": library, "trace_id": TRACE, "span_id": LIB, "parent_span_id": MODEL,
-            "start_time": 1793577603_100_000_000, "end_time": 1793577604_000_000_000, "status": "ERROR",
-            "attributes": attributes or {"gen_ai.request.model": "gpt-4o-mini", "gen_ai.usage.input_tokens": 7}}
-    body = {"attributes": {"gen_ai.prompt": "the secret prompt"},
-            "events": [{"name": "retry", "timestamp": 1793577603_500_000_000, "attributes": {"why": "slow"}}],
-            "links": []}
+    span = {
+        "name": "agent run",
+        "library": library,
+        "trace_id": TRACE,
+        "span_id": LIB,
+        "parent_span_id": MODEL,
+        "start_time": 1793577603_100_000_000,
+        "end_time": 1793577604_000_000_000,
+        "status": "ERROR",
+        "attributes": attributes or {"gen_ai.request.model": "gpt-4o-mini", "gen_ai.usage.input_tokens": 7},
+    }
+    body = {
+        "attributes": {"gen_ai.prompt": "the secret prompt"},
+        "events": [{"name": "retry", "timestamp": 1793577603_500_000_000, "attributes": {"why": "slow"}}],
+        "links": [],
+    }
     events.insert(5, ("span_recorded", "telemetry", [], span, json.dumps(body).encode(), 5))
     prev = None
     for seq, (t, component, refs, data, payload, sec) in enumerate(events):
         ref = writer.put_payload(payload) if payload is not None else None
-        line = EvidenceEvent(RUN, seq, f"2026-11-02T00:00:{sec:02}.500000Z", t, component, "you@example.com",
-                             tuple(refs), data, ref, "observed", prev).line()
+        line = EvidenceEvent(
+            RUN,
+            seq,
+            f"2026-11-02T00:00:{sec:02}.500000Z",
+            t,
+            component,
+            "you@example.com",
+            tuple(refs),
+            data,
+            ref,
+            "observed",
+            prev,
+        ).line()
         writer.append(line)
         prev = sha256_bytes(line.encode())
     writer.close()
-    writer.seal({"run_id": RUN, "events": len(events), "last": prev, "payloads": writer.payload_names(),
-                 "complete": True, "problems": []})
+    writer.seal(
+        {
+            "run_id": RUN,
+            "events": len(events),
+            "last": prev,
+            "payloads": writer.payload_names(),
+            "complete": True,
+            "problems": [],
+        }
+    )
     return s
 
 
 def feeding(level, feeds=("own",)):
-    return TelemetryPolicy.from_dict({"version": 1,
-                                      "libraries": {"pydantic-ai": {"versions": ">=1", "telemetry": list(feeds)}},
-                                      "destinations": {"own": {"kind": "mlflow", "receives": level}}})
+    return TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "libraries": {"pydantic-ai": {"versions": ">=1", "telemetry": list(feeds)}},
+            "destinations": {"own": {"kind": "mlflow", "receives": level}},
+        }
+    )
 
 
 def test_a_library_span_is_copied_when_the_policy_lets_it_feed_the_place(tmp_path):
@@ -555,17 +744,25 @@ def test_a_library_span_below_bodies_holds_no_payload(tmp_path):
 
 def test_a_library_span_of_a_namespace_package_is_found_by_its_distribution(tmp_path):
     s = run_with_a_library_span(tmp_path, library="opentelemetry.sdk.trace")
-    policy = TelemetryPolicy.from_dict({"version": 1,
-                                        "libraries": {"opentelemetry-sdk": {"versions": ">=1", "telemetry": ["own"]}},
-                                        "destinations": {"own": {"kind": "mlflow", "receives": "names"}}})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "libraries": {"opentelemetry-sdk": {"versions": ">=1", "telemetry": ["own"]}},
+            "destinations": {"own": {"kind": "mlflow", "receives": "names"}},
+        }
+    )
     assert copy_run(s, RUN, policy, environ={}).spans == 4
 
 
 def test_a_library_span_whose_library_cannot_be_shown_stays_out(tmp_path):
     s = run_with_a_library_span(tmp_path, library="opentelemetry.instrumentation.nothere")
-    policy = TelemetryPolicy.from_dict({"version": 1,
-                                        "libraries": {"opentelemetry-sdk": {"versions": ">=1", "telemetry": ["own"]}},
-                                        "destinations": {"own": {"kind": "mlflow", "receives": "names"}}})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "libraries": {"opentelemetry-sdk": {"versions": ">=1", "telemetry": ["own"]}},
+            "destinations": {"own": {"kind": "mlflow", "receives": "names"}},
+        }
+    )
     assert copy_run(s, RUN, policy, environ={}).spans == 3
 
 
@@ -577,11 +774,21 @@ def test_a_library_span_stays_out_when_the_policy_does_not_let_it_feed_the_place
     assert "agent run" not in read_copy(client_of(s), copy)[2]
 
 
-@pytest.mark.parametrize("value, kept", [("openai/gpt-4o-mini", True), ("claude-sonnet@20240620", True),
-                                         ("https://u:secret@h.example/v1", False), ("u:secret@h.example", False),
-                                         ("token=abc", False), ("/home/someone/agent.py", False),
-                                         ("ns:model@tag", False), ("bedrock/arn:aws:bedrock:us-east-1:1:x", True),
-                                         ("tmp/a/b", False), (["a", "https://h.example/x"], False)])
+@pytest.mark.parametrize(
+    "value, kept",
+    [
+        ("openai/gpt-4o-mini", True),
+        ("claude-sonnet@20240620", True),
+        ("https://u:secret@h.example/v1", False),
+        ("u:secret@h.example", False),
+        ("token=abc", False),
+        ("/home/someone/agent.py", False),
+        ("ns:model@tag", False),
+        ("bedrock/arn:aws:bedrock:us-east-1:1:x", True),
+        ("tmp/a/b", False),
+        (["a", "https://h.example/x"], False),
+    ],
+)
 def test_below_bodies_a_name_holds_no_url_password_setting_or_path(value, kept):
     import provevi.mlflow_copy as m
 
@@ -594,33 +801,65 @@ def test_below_bodies_a_library_span_keeps_no_secret_in_its_name_or_attributes(t
     (folder / "output").mkdir(parents=True)
     writer = s.open_run(RUN, folder / "evidence")
     events = events_of(RUN)
-    span = {"name": "host:token@x", "library": "pydantic-ai", "trace_id": TRACE, "span_id": LIB,
-            "parent_span_id": MODEL, "start_time": 1793577603_100_000_000, "end_time": 1793577604_000_000_000,
-            "status": "OK", "attributes": {"gen_ai.request.model": "https://u:secret@h.example/m",
-                                           "gen_ai.system": "openai"}}
+    span = {
+        "name": "host:token@x",
+        "library": "pydantic-ai",
+        "trace_id": TRACE,
+        "span_id": LIB,
+        "parent_span_id": MODEL,
+        "start_time": 1793577603_100_000_000,
+        "end_time": 1793577604_000_000_000,
+        "status": "OK",
+        "attributes": {"gen_ai.request.model": "https://u:secret@h.example/m", "gen_ai.system": "openai"},
+    }
     events.insert(5, ("span_recorded", "telemetry", [], span, None, 5))
     prev = None
     for seq, (t, component, refs, data, payload, sec) in enumerate(events):
-        line = EvidenceEvent(RUN, seq, f"2026-11-02T00:00:{sec:02}.500000Z", t, component, "you@example.com",
-                             tuple(refs), data, None, "observed", prev).line()
+        line = EvidenceEvent(
+            RUN,
+            seq,
+            f"2026-11-02T00:00:{sec:02}.500000Z",
+            t,
+            component,
+            "you@example.com",
+            tuple(refs),
+            data,
+            None,
+            "observed",
+            prev,
+        ).line()
         writer.append(line)
         prev = sha256_bytes(line.encode())
     writer.close()
-    writer.seal({"run_id": RUN, "events": len(events), "last": prev, "payloads": writer.payload_names(),
-                 "complete": True, "problems": []})
+    writer.seal(
+        {
+            "run_id": RUN,
+            "events": len(events),
+            "last": prev,
+            "payloads": writer.payload_names(),
+            "complete": True,
+            "problems": [],
+        }
+    )
     _, _, spans = read_copy(client_of(s), copy_run(s, RUN, feeding("names"), environ={}))
     lib = spans["span"]
     assert lib.span_id == LIB and "gen_ai.request.model" not in lib.attributes
     assert lib.attributes["gen_ai.system"] == "openai"
 
 
-@pytest.mark.parametrize("variable", ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "MLFLOW_TRACKING_SERVER_CERT_PATH",
-                                      "MLFLOW_TRACKING_AUTH"])
+@pytest.mark.parametrize(
+    "variable", ["REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "MLFLOW_TRACKING_SERVER_CERT_PATH", "MLFLOW_TRACKING_AUTH"]
+)
 def test_a_variable_that_changes_whom_the_copy_trusts_is_refused(store, monkeypatch, variable):
     monkeypatch.setenv(variable, "/somewhere/else.pem")
     url = "https://127.0.0.1:5999"
-    policy = TelemetryPolicy.from_dict({"version": 1, "hosts": ["127.0.0.1"], "destinations": {
-        "d": {"kind": "mlflow", "receives": "usage", "endpoint": url}}})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "hosts": ["127.0.0.1"],
+            "destinations": {"d": {"kind": "mlflow", "receives": "usage", "endpoint": url}},
+        }
+    )
     with pytest.raises(ProveviError, match=f"{variable} would send the copy somewhere.*trusts"):
         copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": url})
 
@@ -636,10 +875,23 @@ def test_a_copy_through_a_tracking_server(store, tmp_path):
     port = _free_port()
     env = {k: v for k, v in os.environ.items() if not k.startswith(("MLFLOW_", "OTEL_"))}
     env.update(MLFLOW_DISABLE_TELEMETRY="true", MLFLOW_DISABLE_AGENT_HINT="1")
-    server = subprocess.Popen([str(Path(sys.executable).with_name("mlflow")), "server", "--host", "127.0.0.1",
-                               "--port", str(port), "--backend-store-uri", f"sqlite:///{tmp_path / 'srv.db'}",
-                               "--default-artifact-root", str(tmp_path / "art")],
-                              env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    server = subprocess.Popen(
+        [
+            str(Path(sys.executable).with_name("mlflow")),
+            "server",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--backend-store-uri",
+            f"sqlite:///{tmp_path / 'srv.db'}",
+            "--default-artifact-root",
+            str(tmp_path / "art"),
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     try:
         url = f"http://127.0.0.1:{port}"
         for _ in range(120):
@@ -648,8 +900,13 @@ def test_a_copy_through_a_tracking_server(store, tmp_path):
                 break
             except OSError:
                 time.sleep(0.5)
-        policy = TelemetryPolicy.from_dict({"version": 1, "hosts": ["127.0.0.1"], "destinations": {
-            "server": {"kind": "mlflow", "receives": "usage", "endpoint": url}}})
+        policy = TelemetryPolicy.from_dict(
+            {
+                "version": 1,
+                "hosts": ["127.0.0.1"],
+                "destinations": {"server": {"kind": "mlflow", "receives": "usage", "endpoint": url}},
+            }
+        )
         first = copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": url})
         copy = copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": url})
         assert copy.replaced == [first.mlflow_run_id]
@@ -672,19 +929,51 @@ def test_a_copy_into_postgres(store):
         pytest.skip("no docker")
     port = _free_port()
     name = f"provevi-pg-{port}"
-    subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "-e", "POSTGRES_PASSWORD=test",
-                    "-e", "POSTGRES_DB=mlflow", "-p", f"127.0.0.1:{port}:5432", "postgres:17-alpine"],
-                   check=True, capture_output=True, timeout=120)
+    subprocess.run(
+        [
+            "docker",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            name,
+            "-e",
+            "POSTGRES_PASSWORD=test",
+            "-e",
+            "POSTGRES_DB=mlflow",
+            "-p",
+            f"127.0.0.1:{port}:5432",
+            "postgres:17-alpine",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
     try:
         for _ in range(120):
-            if subprocess.run(["docker", "exec", name, "pg_isready", "-U", "postgres", "-d", "mlflow"],
-                              capture_output=True).returncode == 0:
+            if (
+                subprocess.run(
+                    ["docker", "exec", name, "pg_isready", "-U", "postgres", "-d", "mlflow"], capture_output=True
+                ).returncode
+                == 0
+            ):
                 break
             time.sleep(0.5)
         time.sleep(1)  # the image restarts Postgres once after it makes the database
         url = f"postgresql+psycopg://postgres:test@127.0.0.1:{port}/mlflow?sslmode=disable"
-        policy = TelemetryPolicy.from_dict({"version": 1, "hosts": ["127.0.0.1"], "destinations": {
-            "pg": {"kind": "mlflow", "receives": "bodies", "endpoint": f"postgresql://127.0.0.1:{port}/mlflow?sslmode=disable"}}})
+        policy = TelemetryPolicy.from_dict(
+            {
+                "version": 1,
+                "hosts": ["127.0.0.1"],
+                "destinations": {
+                    "pg": {
+                        "kind": "mlflow",
+                        "receives": "bodies",
+                        "endpoint": f"postgresql://127.0.0.1:{port}/mlflow?sslmode=disable",
+                    }
+                },
+            }
+        )
         copy = copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": url})
         assert copy.destination == "pg" and "test@" not in copy.tracking_uri
         again = copy_run(store, RUN, policy, environ={"MLFLOW_TRACKING_URI": url})
@@ -721,8 +1010,14 @@ def test_below_bodies_the_run_s_own_model_may_have_two_slashes(tmp_path):
 
 def test_below_bodies_a_library_span_keeps_a_model_with_slashes_but_not_a_path(tmp_path):
     vertex = "projects/p/locations/us/publishers/google/models/gemini"
-    s = run_with_a_library_span(tmp_path, attributes={"gen_ai.request.model": "openrouter/meta-llama/llama-3-70b",
-                                                      "gen_ai.response.model": vertex, "gen_ai.system": "tmp/a/b"})
+    s = run_with_a_library_span(
+        tmp_path,
+        attributes={
+            "gen_ai.request.model": "openrouter/meta-llama/llama-3-70b",
+            "gen_ai.response.model": vertex,
+            "gen_ai.system": "tmp/a/b",
+        },
+    )
     copy = copy_run(s, RUN, feeding("names"), environ={})
     lib = read_copy(client_of(s), copy)[2]["agent run"].attributes
     assert lib["gen_ai.request.model"] == "openrouter/meta-llama/llama-3-70b"
@@ -810,16 +1105,21 @@ def test_the_next_copy_leaves_a_trace_of_the_same_id_that_is_not_a_copy_of_the_r
 
 
 def test_below_bodies_a_mapping_whose_key_is_a_secret_stays_out(tmp_path):
-    s = run_with_a_library_span(tmp_path, attributes={
-        "mlflow.chat.tokenUsage": {"sk-abcdefghijklmnopqrstuv": 1}, "gen_ai.usage.input_tokens": 7})
+    s = run_with_a_library_span(
+        tmp_path,
+        attributes={"mlflow.chat.tokenUsage": {"sk-abcdefghijklmnopqrstuv": 1}, "gen_ai.usage.input_tokens": 7},
+    )
     copy = copy_run(s, RUN, feeding("usage"), environ={})
     lib = read_copy(client_of(s), copy)[2]["agent run"].attributes
     # MLflow writes its own token usage from the counts, with no secret in it.
     assert "sk-abcdefghijklmnopqrstuv" not in json.dumps(lib) and lib["gen_ai.usage.input_tokens"] == 7
 
 
-NAMED = {"experiment": "experiment://acme/risk/dev/credit/q", "experiment_pin":
-         "experiment://acme/risk/dev/credit/q?at=commit:abc", "experiment_sha256": "e" * 64}
+NAMED = {
+    "experiment": "experiment://acme/risk/dev/credit/q",
+    "experiment_pin": "experiment://acme/risk/dev/credit/q?at=commit:abc",
+    "experiment_sha256": "e" * 64,
+}
 
 
 @pytest.mark.parametrize("level", ["names", "bodies"])
@@ -837,17 +1137,25 @@ def test_below_bodies_a_part_of_the_experiment_that_is_not_a_name_is_left_out(tm
     assert client_of(store).get_experiment(copy.experiment_id).name == "acme/risk/dev/project/q"
 
 
-@pytest.mark.parametrize("uri", [
-    "experiment://home/someone/.ssh/id_rsa", "experiment://Users/someone/Projects/x/y",
-    "experiment://db.internal.corp/a/b/c/d", "experiment://acme/x/key.pem/a/b", "experiment://acme/risk/dev/credit/q/deeper",
-])
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "experiment://home/someone/.ssh/id_rsa",
+        "experiment://Users/someone/Projects/x/y",
+        "experiment://db.internal.corp/a/b/c/d",
+        "experiment://acme/x/key.pem/a/b",
+        "experiment://acme/risk/dev/credit/q/deeper",
+    ],
+)
 def test_below_bodies_an_experiment_name_that_looks_like_a_path_is_its_labels_and_a_hash(tmp_path, uri):
     store = SqliteStore(tmp_path / "evidence.db")
     write_run(store, tmp_path / "runs", created_extra={**NAMED, "experiment": uri})
     copy = copy_run(store, RUN, own("names"), environ={})
     whole = uri.removeprefix("experiment://")
-    assert client_of(store).get_experiment(copy.experiment_id).name == \
-        "org/team/env/project/name-" + sha256_bytes(whole.encode())[:8]
+    assert (
+        client_of(store).get_experiment(copy.experiment_id).name
+        == "org/team/env/project/name-" + sha256_bytes(whole.encode())[:8]
+    )
 
 
 def test_below_bodies_a_bad_part_is_its_label_and_the_others_stay(tmp_path):
@@ -861,5 +1169,24 @@ def test_below_bodies_an_agent_class_that_looks_like_a_path_is_its_labels_and_a_
     store = SqliteStore(tmp_path / "evidence.db")
     write_run(store, tmp_path / "runs", created_extra={"org": "users"})
     copy = copy_run(store, RUN, own("names"), environ={})
-    assert client_of(store).get_experiment(copy.experiment_id).name == \
-        "org/domain/env/agent-" + sha256_bytes(b"users/demo/dev/q")[:8]
+    assert (
+        client_of(store).get_experiment(copy.experiment_id).name
+        == "org/domain/env/agent-" + sha256_bytes(b"users/demo/dev/q")[:8]
+    )
+
+
+def test_client_rejects_untested_mlflow_version(monkeypatch):
+    import mlflow
+    from provevi import mlflow_copy
+
+    monkeypatch.setattr(mlflow, "__version__", "99.0.0")
+    with pytest.raises(ProveviError, match="tested with MLflow"):
+        mlflow_copy._client("sqlite:///unused.db")
+
+
+def test_copy_spans_fails_when_read_back_misses_spans(store, monkeypatch):
+    from provevi import mlflow_copy
+
+    monkeypatch.setattr(mlflow_copy, "_read_back", lambda client, trace_id, n, **kw: None)
+    with pytest.raises(ProveviError, match="MLflow kept 0 of the"):
+        copy_run(store, RUN, own(), environ={})

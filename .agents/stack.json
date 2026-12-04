@@ -1,0 +1,789 @@
+{
+  "version": 2,
+  "profiles": [
+    "python"
+  ],
+  "choices": {
+    "cx": false,
+    "docs": false,
+    "jagt-protocol": false,
+    "prose": true,
+    "reporter": false,
+    "tasker": true
+  },
+  "tools": [
+    "python:lint",
+    "python:test",
+    "python:docstring",
+    "python:api"
+  ],
+  "variants": {
+    "tasker": "git"
+  },
+  "answers": {
+    "docs-publish": "no",
+    "integration": "verify",
+    "issues": "top",
+    "review-model": "strongest",
+    "tasker": "git"
+  },
+  "owned_packages": {
+    "python:lint": [
+      "ruff"
+    ],
+    "python:test": [
+      "pytest",
+      "pytest-cov"
+    ]
+  },
+  "code": {
+    "python": [
+      "**/*.py"
+    ]
+  },
+  "tests": {
+    "python": [
+      "tests/**",
+      "**/test_*.py",
+      "**/*_test.py",
+      "**/conftest.py"
+    ]
+  },
+  "steps": [
+    "tools-check",
+    "release-check",
+    "ci-gate",
+    "fmt-check",
+    "lint",
+    "typecheck",
+    "test",
+    "coverage-check",
+    "docstring-check",
+    "docs-check",
+    "prose-check",
+    "diff-check"
+  ],
+  "provided_steps": [
+    "tools-check",
+    "release-check",
+    "ci-gate",
+    "fmt-check",
+    "lint",
+    "test",
+    "coverage-check",
+    "docstring-check",
+    "prose-check",
+    "diff-check"
+  ],
+  "generated": {
+    ".agents/just/index.just": "639c5e517307c616642f8348651f44efa25cbe21d763d1e260c3776f57dfebd6",
+    ".agents/just/python.just": "d6c60bcd9daab253a4a14c87ba97e6f5904667d9420b008c435e7da05491dda5"
+  },
+  "started": true,
+  "parts": {
+    ".gitignore": {
+      ".agents/stack-log.jsonl": {
+        "state": "added",
+        "needs": [
+          "jnterfaces"
+        ],
+        "holder": "jnterfaces"
+      },
+      ".agents/stack-pending.json": {
+        "state": "added",
+        "needs": [
+          "jnterfaces"
+        ],
+        "holder": "jnterfaces"
+      },
+      ".agents/log": {
+        "state": "added",
+        "needs": [
+          "jnterfaces"
+        ],
+        "holder": "jnterfaces"
+      },
+      ".venv": {
+        "state": "present",
+        "needs": [
+          "python"
+        ]
+      },
+      ".local": {
+        "state": "added",
+        "needs": [
+          "python"
+        ],
+        "holder": "python"
+      },
+      "__pycache__": {
+        "state": "present",
+        "needs": [
+          "python"
+        ]
+      },
+      "*.pyc": {
+        "state": "added",
+        "needs": [
+          "python"
+        ],
+        "holder": "python"
+      },
+      "dist": {
+        "state": "present",
+        "needs": [
+          "python"
+        ]
+      },
+      "build": {
+        "state": "present",
+        "needs": [
+          "python"
+        ]
+      },
+      ".ruff_cache": {
+        "state": "added",
+        "needs": [
+          "python:lint"
+        ],
+        "holder": "python:lint"
+      },
+      ".pytest_cache": {
+        "state": "present",
+        "needs": [
+          "python:test"
+        ]
+      },
+      ".coverage": {
+        "state": "added",
+        "needs": [
+          "python:test"
+        ],
+        "holder": "python:test"
+      },
+      "htmlcov": {
+        "state": "added",
+        "needs": [
+          "python:test"
+        ],
+        "holder": "python:test"
+      },
+      ".jnprofile-python": {
+        "state": "added",
+        "needs": [
+          "python:test",
+          "python:api"
+        ],
+        "holder": "python:test"
+      }
+    },
+    ".worktreedisposable": {
+      ".agents/log": {
+        "state": "added",
+        "needs": [
+          "jnterfaces"
+        ],
+        "holder": "jnterfaces"
+      },
+      ".venv": {
+        "state": "added",
+        "needs": [
+          "python"
+        ],
+        "holder": "python"
+      },
+      "__pycache__": {
+        "state": "added",
+        "needs": [
+          "python"
+        ],
+        "holder": "python"
+      },
+      "*.pyc": {
+        "state": "added",
+        "needs": [
+          "python"
+        ],
+        "holder": "python"
+      },
+      ".ruff_cache": {
+        "state": "added",
+        "needs": [
+          "python:lint"
+        ],
+        "holder": "python:lint"
+      },
+      ".pytest_cache": {
+        "state": "added",
+        "needs": [
+          "python:test"
+        ],
+        "holder": "python:test"
+      },
+      ".coverage": {
+        "state": "added",
+        "needs": [
+          "python:test"
+        ],
+        "holder": "python:test"
+      },
+      "htmlcov": {
+        "state": "added",
+        "needs": [
+          "python:test"
+        ],
+        "holder": "python:test"
+      },
+      ".jnprofile-python": {
+        "state": "added",
+        "needs": [
+          "python:test",
+          "python:api"
+        ],
+        "holder": "python:test"
+      }
+    },
+    "AGENTS.md": {
+      "Read and follow @.agents/instructions/tasker.md": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker"
+      },
+      "Read and follow @.agents/instructions/prose.md": {
+        "state": "added",
+        "needs": [
+          "prose"
+        ],
+        "holder": "prose"
+      }
+    },
+    "pyproject.toml": {
+      "tool.uv.default-groups": {
+        "state": "added",
+        "needs": [
+          "python"
+        ],
+        "holder": "python",
+        "value": "all"
+      },
+      "tool.pytest.ini_options.pythonpath[\".\"]": {
+        "state": "added",
+        "needs": [
+          "python:test"
+        ],
+        "holder": "python:test",
+        "value": ".",
+        "made": [
+          "tool.pytest.ini_options.pythonpath"
+        ]
+      }
+    },
+    "ruff.toml": {
+      "extend": {
+        "state": "added",
+        "needs": [
+          "python:lint"
+        ],
+        "holder": "python:lint",
+        "value": ".agents/config/python/ruff.toml"
+      }
+    },
+    ".claude/settings.json": {
+      "hooks.SessionStart {} $CLAUDE_PROJECT_DIR/.claude/hooks/session-start.sh": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "SessionStart",
+          "group": {},
+          "hook": {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/session-start.sh"
+          }
+        }
+      },
+      "hooks.PreToolUse {\"matcher\": \"Bash\"} $CLAUDE_PROJECT_DIR/.claude/hooks/gate-guard.sh": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "PreToolUse",
+          "group": {
+            "matcher": "Bash"
+          },
+          "hook": {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/gate-guard.sh"
+          }
+        }
+      },
+      "hooks.PreToolUse {\"matcher\": \"Bash\"} $CLAUDE_PROJECT_DIR/.claude/hooks/raw-git-write-guard.sh": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "PreToolUse",
+          "group": {
+            "matcher": "Bash"
+          },
+          "hook": {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/raw-git-write-guard.sh"
+          }
+        }
+      },
+      "hooks.PreToolUse {\"matcher\": \"Bash\"} $CLAUDE_PROJECT_DIR/.claude/hooks/pre-commit-context.sh": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "PreToolUse",
+          "group": {
+            "matcher": "Bash"
+          },
+          "hook": {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/pre-commit-context.sh"
+          }
+        }
+      },
+      "hooks.PreToolUse {\"matcher\": \"Write|Edit\"} $CLAUDE_PROJECT_DIR/.claude/hooks/pre-edit-context.sh": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "PreToolUse",
+          "group": {
+            "matcher": "Write|Edit"
+          },
+          "hook": {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/pre-edit-context.sh"
+          }
+        }
+      },
+      "hooks.PreToolUse {\"matcher\": \"Write|Edit|MultiEdit|NotebookEdit\"} $CLAUDE_PROJECT_DIR/.claude/hooks/gate-guard.sh": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "PreToolUse",
+          "group": {
+            "matcher": "Write|Edit|MultiEdit|NotebookEdit"
+          },
+          "hook": {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/gate-guard.sh"
+          }
+        }
+      },
+      "hooks.SubagentStop {} $CLAUDE_PROJECT_DIR/.claude/hooks/record-result.sh": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "SubagentStop",
+          "group": {},
+          "hook": {
+            "type": "command",
+            "command": "$CLAUDE_PROJECT_DIR/.claude/hooks/record-result.sh"
+          }
+        }
+      },
+      "hooks.UserPromptSubmit {} sh -c 'ROOT=\"${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}\"; F=\"$ROOT/.agents/skills/nossaifd/scripts/prose_gate.py\"; [ -f \"$F\" ] || { exit 0; }; uv run --no-project --quiet --python \">=3.11\" python \"$F\" start \"$ROOT\" || true'": {
+        "state": "added",
+        "needs": [
+          "prose"
+        ],
+        "holder": "prose",
+        "value": {
+          "event": "UserPromptSubmit",
+          "group": {},
+          "hook": {
+            "type": "command",
+            "command": "sh -c 'ROOT=\"${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}\"; F=\"$ROOT/.agents/skills/nossaifd/scripts/prose_gate.py\"; [ -f \"$F\" ] || { exit 0; }; uv run --no-project --quiet --python \">=3.11\" python \"$F\" start \"$ROOT\" || true'",
+            "timeout": 30
+          }
+        }
+      },
+      "hooks.Stop {} sh -c 'ROOT=\"${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}\"; F=\"$ROOT/.agents/skills/nossaifd/scripts/prose_gate.py\"; [ -f \"$F\" ] || { echo {}; exit 0; }; uv run --no-project --quiet --python \">=3.11\" python \"$F\" hook \"$ROOT\" || echo {}'": {
+        "state": "added",
+        "needs": [
+          "prose"
+        ],
+        "holder": "prose",
+        "value": {
+          "event": "Stop",
+          "group": {},
+          "hook": {
+            "type": "command",
+            "command": "sh -c 'ROOT=\"${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null || pwd)}\"; F=\"$ROOT/.agents/skills/nossaifd/scripts/prose_gate.py\"; [ -f \"$F\" ] || { echo {}; exit 0; }; uv run --no-project --quiet --python \">=3.11\" python \"$F\" hook \"$ROOT\" || echo {}'",
+            "timeout": 60
+          }
+        }
+      }
+    },
+    ".codex/hooks.json": {
+      "hooks.SessionStart {\"matcher\": \"startup|resume|clear\"} sh -c 'ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd); \"$ROOT/.codex/hooks/session-start.sh\"'": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "SessionStart",
+          "group": {
+            "matcher": "startup|resume|clear"
+          },
+          "hook": {
+            "type": "command",
+            "command": "sh -c 'ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd); \"$ROOT/.codex/hooks/session-start.sh\"'",
+            "statusMessage": "Loading Gest workflow context"
+          }
+        }
+      },
+      "hooks.PreToolUse {\"matcher\": \"Bash\"} sh -c 'ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd); \"$ROOT/.codex/hooks/gate-guard.sh\"'": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "PreToolUse",
+          "group": {
+            "matcher": "Bash"
+          },
+          "hook": {
+            "type": "command",
+            "command": "sh -c 'ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd); \"$ROOT/.codex/hooks/gate-guard.sh\"'",
+            "statusMessage": "Checking for commands that go around the commit gate"
+          }
+        }
+      },
+      "hooks.PreToolUse {\"matcher\": \"Bash\"} sh -c 'ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd); \"$ROOT/.codex/hooks/raw-git-write-guard.sh\"'": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "PreToolUse",
+          "group": {
+            "matcher": "Bash"
+          },
+          "hook": {
+            "type": "command",
+            "command": "sh -c 'ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd); \"$ROOT/.codex/hooks/raw-git-write-guard.sh\"'",
+            "statusMessage": "Checking the commit rules of the tasker variant"
+          }
+        }
+      },
+      "hooks.SubagentStop {} sh -c 'ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd); \"$ROOT/.codex/hooks/record-result.sh\"'": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "event": "SubagentStop",
+          "group": {},
+          "hook": {
+            "type": "command",
+            "command": "sh -c 'ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd); \"$ROOT/.codex/hooks/record-result.sh\"'",
+            "statusMessage": "Writing the record of the result for the commit gate"
+          }
+        }
+      },
+      "hooks.UserPromptSubmit {} sh -c 'ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"; F=\"$ROOT/.agents/skills/nossaifd/scripts/prose_gate.py\"; [ -f \"$F\" ] || { exit 0; }; uv run --no-project --quiet --python \">=3.11\" python \"$F\" start \"$ROOT\" || true'": {
+        "state": "added",
+        "needs": [
+          "prose"
+        ],
+        "holder": "prose",
+        "value": {
+          "event": "UserPromptSubmit",
+          "group": {},
+          "hook": {
+            "type": "command",
+            "command": "sh -c 'ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"; F=\"$ROOT/.agents/skills/nossaifd/scripts/prose_gate.py\"; [ -f \"$F\" ] || { exit 0; }; uv run --no-project --quiet --python \">=3.11\" python \"$F\" start \"$ROOT\" || true'",
+            "timeout": 30
+          }
+        }
+      },
+      "hooks.Stop {} sh -c 'ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"; F=\"$ROOT/.agents/skills/nossaifd/scripts/prose_gate.py\"; [ -f \"$F\" ] || { echo {}; exit 0; }; uv run --no-project --quiet --python \">=3.11\" python \"$F\" hook \"$ROOT\" || echo {}'": {
+        "state": "added",
+        "needs": [
+          "prose"
+        ],
+        "holder": "prose",
+        "value": {
+          "event": "Stop",
+          "group": {},
+          "hook": {
+            "type": "command",
+            "command": "sh -c 'ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"; F=\"$ROOT/.agents/skills/nossaifd/scripts/prose_gate.py\"; [ -f \"$F\" ] || { echo {}; exit 0; }; uv run --no-project --quiet --python \">=3.11\" python \"$F\" hook \"$ROOT\" || echo {}'",
+            "timeout": 60
+          }
+        }
+      }
+    },
+    ".pre-commit-config.yaml": {
+      "repos[repo=local]": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "repo": "local",
+          "hooks": [
+            {
+              "id": "commit-gate",
+              "name": "commit gate",
+              "entry": "uv run --no-project --quiet --no-python-downloads --python '>=3.9' python .agents/skills/gcm/scripts/commit_gate.py",
+              "language": "system",
+              "pass_filenames": false,
+              "always_run": true,
+              "stages": [
+                "pre-commit",
+                "pre-merge-commit"
+              ]
+            },
+            {
+              "id": "commit-gate-trailer",
+              "name": "commit gate trailer",
+              "entry": "uv run --no-project --quiet --no-python-downloads --python '>=3.9' python .agents/skills/gcm/scripts/commit_gate.py --hook commit-msg",
+              "language": "system",
+              "always_run": true,
+              "stages": [
+                "commit-msg"
+              ]
+            },
+            {
+              "id": "just-ci",
+              "name": "just ci",
+              "entry": "uv run --no-project --quiet --no-python-downloads --python '>=3.9' python .agents/skills/gcm/scripts/pre_push.py",
+              "language": "system",
+              "pass_filenames": false,
+              "always_run": true,
+              "stages": [
+                "pre-push"
+              ]
+            }
+          ]
+        }
+      },
+      "repos[repo=https://github.com/pre-commit/pre-commit-hooks]": {
+        "state": "added",
+        "needs": [
+          "tasker"
+        ],
+        "holder": "tasker",
+        "value": {
+          "repo": "https://github.com/pre-commit/pre-commit-hooks",
+          "rev": "v6.0.0",
+          "hooks": [
+            {
+              "id": "check-yaml",
+              "stages": [
+                "pre-commit",
+                "pre-merge-commit"
+              ]
+            },
+            {
+              "id": "check-json",
+              "stages": [
+                "pre-commit",
+                "pre-merge-commit"
+              ]
+            },
+            {
+              "id": "check-added-large-files",
+              "args": [
+                "--maxkb=1000"
+              ],
+              "stages": [
+                "pre-commit",
+                "pre-merge-commit"
+              ]
+            },
+            {
+              "id": "check-merge-conflict",
+              "stages": [
+                "pre-commit",
+                "pre-merge-commit"
+              ]
+            },
+            {
+              "id": "detect-private-key",
+              "stages": [
+                "pre-commit",
+                "pre-merge-commit"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    ".agents/instructions/tasker.md": {
+      "(own file)": {
+        "state": "added",
+        "holder": "tasker",
+        "needs": [
+          "tasker"
+        ],
+        "hash": "30e5aeeeb7f72c44108368f10af79a9b62aef2c965ad40a9f8830e5412e8a6a5"
+      }
+    },
+    ".agents/instructions/prose.md": {
+      "(own file)": {
+        "state": "added",
+        "holder": "prose",
+        "needs": [
+          "prose"
+        ],
+        "hash": "0624e89ba5da98ba0d790fb2a6e6f0b015e8fba19eea93829bed69d38d64a26d"
+      }
+    },
+    ".agents/config/python/ruff.toml": {
+      "(own file)": {
+        "state": "added",
+        "holder": "python:lint",
+        "needs": [
+          "python:lint"
+        ],
+        "hash": "7ca10fff63731f964ef3077ff15284fe9723416a6445a4d0e5a8ef78b67d81ef"
+      }
+    },
+    ".agents/generated.txt": {
+      "(starter)": {
+        "state": "seeded",
+        "holder": "jnterfaces",
+        "needs": [
+          "jnterfaces"
+        ],
+        "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    ".agents/coverage-exclude.txt": {
+      "(starter)": {
+        "state": "seeded",
+        "holder": "jnterfaces",
+        "needs": [
+          "jnterfaces"
+        ],
+        "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    ".github/workflows/check.yml": {
+      "(starter)": {
+        "state": "seeded",
+        "holder": "tasker",
+        "needs": [
+          "tasker"
+        ],
+        "hash": "b5a0448f898dc397546418c9328c56f84912c82fae7dcce37a49d89f933c823e"
+      }
+    },
+    ".github/workflows/release.yml": {
+      "(starter)": {
+        "state": "seeded",
+        "holder": "tasker",
+        "needs": [
+          "tasker"
+        ],
+        "hash": "0d521f8cad638df1062b639da9ed5311e2de4446ba0a31f41b96c9c43f09ee04"
+      }
+    },
+    ".github/workflows/docs-publish.yml": {
+      "(starter)": {
+        "state": "seeded",
+        "holder": "docs",
+        "needs": [],
+        "hash": "8b61b901bcf9ba10a03fc8dc4dd7dac612e96533aae305668ba23fef78668a0c"
+      }
+    }
+  },
+  "parts_version": 1,
+  "programs": {
+    "commit-hooks": {
+      "check": "uv run --no-project --quiet --no-python-downloads --python '>=3.9' python .agents/skills/gcm/scripts/commit_gate.py --check-hooks",
+      "each_clone": true,
+      "owners": {
+        "the tasker role": null
+      }
+    },
+    "gest": {
+      "check": "gest --version",
+      "expect": "(rahuldave)",
+      "version": ">=0.6.0",
+      "owners": {
+        "agent_gest_git_skills": ">=0.6.0"
+      }
+    },
+    "gh": {
+      "check": "gh --version",
+      "version": ">=2.40",
+      "owners": {
+        "jnterfaces": ">=2.40"
+      }
+    },
+    "git": {
+      "check": "git --version",
+      "version": ">=2.40",
+      "owners": {
+        "jnterfaces": ">=2.40",
+        "agent_gest_git_skills": null
+      }
+    },
+    "jagt": {
+      "check": "jagt --version",
+      "version": ">=0.6.3",
+      "owners": {
+        "agent_gest_git_skills": ">=0.6.3"
+      }
+    },
+    "jlog": {
+      "check": "jlog --version",
+      "version": ">=0.2.0",
+      "owners": {
+        "jnterfaces": ">=0.2.0"
+      }
+    },
+    "just": {
+      "check": "just --version",
+      "version": ">=1.50.0",
+      "owners": {
+        "jnterfaces": ">=1.50.0",
+        "agent_gest_git_skills": null,
+        "jnprofile-python": null
+      }
+    },
+    "uv": {
+      "check": "uv --version",
+      "version": ">=0.12.13",
+      "owners": {
+        "jnterfaces": ">=0.12.13",
+        "agent_gest_git_skills": null,
+        "nossaifd": null,
+        "jnprofile-python": null
+      }
+    }
+  }
+}

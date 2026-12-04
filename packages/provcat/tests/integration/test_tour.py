@@ -4,6 +4,7 @@ The script starts its own moto server on a free port, in a scratch folder, and
 deletes the folder when it ends. Step 11 needs the network, so these tests run
 the script without --online and compare the steps before it with the page.
 """
+
 from __future__ import annotations
 
 import os
@@ -22,8 +23,9 @@ PAGE = ROOT / "docs" / "tour.md"
 ONLINE = "Step 11"
 PAGE_DIR = "/tmp/provcat-tour"
 
-pytestmark = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("curl") is None,
-                                reason="the tour needs bash and curl")
+pytestmark = pytest.mark.skipif(
+    shutil.which("bash") is None or shutil.which("curl") is None, reason="the tour needs bash and curl"
+)
 
 
 def _free_port() -> int:
@@ -66,8 +68,9 @@ def _page_steps(page: str) -> dict[str, str]:
 @pytest.fixture(scope="module")
 def run(tmp_path_factory):
     tour_dir = tmp_path_factory.mktemp("tour") / "provcat-tour"
-    done = subprocess.run(["bash", str(SCRIPT)], cwd=ROOT, env=_env(tour_dir),
-                          capture_output=True, text=True, timeout=600)
+    done = subprocess.run(
+        ["bash", str(SCRIPT)], cwd=ROOT, env=_env(tour_dir), capture_output=True, text=True, timeout=600
+    )
     return done, tour_dir
 
 
@@ -97,14 +100,15 @@ def test_the_page_shows_the_online_commands_of_the_script():
 
 
 def _shell(script: str, tour_dir: Path, **extra) -> subprocess.CompletedProcess:
-    return subprocess.run(["bash", "-c", script], cwd=ROOT, env=_env(tour_dir, **extra),
-                          capture_output=True, text=True, timeout=300)
+    return subprocess.run(
+        ["bash", "-c", script], cwd=ROOT, env=_env(tour_dir, **extra), capture_output=True, text=True, timeout=300
+    )
 
 
 ROUND_TRIP = (
     'env | sort > before; set | grep "^PROVCAT_TENANT=" > before_local; '
-    'source tours/provcat/start.sh > /dev/null; '
-    'uv run provc put files://sales/a.csv tours/provcat/provcat.yaml > /dev/null; '
+    "source tours/provcat/start.sh > /dev/null; "
+    "uv run provc put files://sales/a.csv tours/provcat/provcat.yaml > /dev/null; "
     'moto=$(pgrep -P "$(cat "$TOUR_DIR/moto.pid")"); source tours/provcat/stop.sh; '
     'env | sort > after; set | grep "^PROVCAT_TENANT=" > after_local; '
     'diff before after | grep -v "^[<>] _=" | grep "^[<>]"; diff before_local after_local; '
@@ -121,13 +125,20 @@ def test_start_and_stop_give_back_the_shell(tmp_path, shell):
     # PROVCAT_TENANT is unset by start.sh, and PROVCAT_CACHE is exported by it;
     # each must come back as it was, a variable of the shell only.
     script = "PROVCAT_TENANT='a b $x'; PROVCAT_CACHE='/my cache'; " + ROUND_TRIP.replace(
-        'set | grep "^PROVCAT_TENANT="', 'set | grep "^PROVCAT_\\(TENANT\\|CACHE\\)="').replace(
+        'set | grep "^PROVCAT_TENANT="', 'set | grep "^PROVCAT_\\(TENANT\\|CACHE\\)="'
+    ).replace(
         'printenv PROVCAT_TENANT && echo "PROVCAT_TENANT was exported"; ',
         'printenv PROVCAT_TENANT && echo "PROVCAT_TENANT was exported"; '
-        'printenv PROVCAT_CACHE && echo "PROVCAT_CACHE was exported"; ')
-    done = subprocess.run([shell, "-c", script], cwd=ROOT,
-                          env=_env(tour_dir, AWS_PROFILE="keep it", PROVCAT_CONFIG="/my.yaml"),
-                          capture_output=True, text=True, timeout=300)
+        'printenv PROVCAT_CACHE && echo "PROVCAT_CACHE was exported"; ',
+    )
+    done = subprocess.run(
+        [shell, "-c", script],
+        cwd=ROOT,
+        env=_env(tour_dir, AWS_PROFILE="keep it", PROVCAT_CONFIG="/my.yaml"),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
     assert done.returncode == 0, done.stderr
     assert done.stdout == ""
     assert not tour_dir.exists()
@@ -135,8 +146,14 @@ def test_start_and_stop_give_back_the_shell(tmp_path, shell):
 
 def test_a_failed_start_cleans_up(tmp_path):
     tour_dir = tmp_path / "t"
-    done = subprocess.run(["bash", "-c", 'source tours/provcat/start.sh; rc=$?; env | grep -c "^PROVCAT_CONFIG=" ; exit $rc'],
-                          cwd=ROOT, env=_env(tour_dir, TOUR_S3_PORT="abc"), capture_output=True, text=True, timeout=60)
+    done = subprocess.run(
+        ["bash", "-c", 'source tours/provcat/start.sh; rc=$?; env | grep -c "^PROVCAT_CONFIG=" ; exit $rc'],
+        cwd=ROOT,
+        env=_env(tour_dir, TOUR_S3_PORT="abc"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert done.returncode == 1
     assert "must be a number" in done.stderr
     assert done.stdout.strip() == "0"
@@ -148,8 +165,7 @@ def test_run_cleans_up_when_moto_does_not_start(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     real_uv = shutil.which("uv")
-    (bin_dir / "uv").write_text(
-        '#!/bin/sh\n[ "$2" = moto_server ] && exit 3\nexec ' + real_uv + ' "$@"\n')
+    (bin_dir / "uv").write_text('#!/bin/sh\n[ "$2" = moto_server ] && exit 3\nexec ' + real_uv + ' "$@"\n')
     (bin_dir / "uv").chmod(0o755)
     tour_dir = tmp_path / "t"
     env = _env(tour_dir)
@@ -178,8 +194,14 @@ def test_start_refuses_a_port_in_use(tmp_path):
         busy.listen()
         port = busy.getsockname()[1]
         env = {**_env(tmp_path / "t"), "TOUR_S3_PORT": str(port)}
-        done = subprocess.run(["bash", "-c", "source tours/provcat/start.sh"], cwd=ROOT, env=env,
-                              capture_output=True, text=True, timeout=60)
+        done = subprocess.run(
+            ["bash", "-c", "source tours/provcat/start.sh"],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
     assert done.returncode == 1
     assert f"port {port} is in use" in done.stderr
     assert not (tmp_path / "t").exists()
@@ -189,12 +211,14 @@ def test_start_refuses_a_port_in_use(tmp_path):
 def test_a_second_start_leaves_the_running_tour_alone(tmp_path, second):
     # A second start in the same folder, or in another, once stopped the first.
     tour_dir = tmp_path / "t"
-    script = ('source tours/provcat/start.sh > /dev/null; moto=$(pgrep -P "$(cat "$TOUR_DIR/moto.pid")"); '
-              f'first="$TOUR_DIR"; {second}source tours/provcat/start.sh; echo "rc=$?"; '
-              'TOUR_DIR="$first"; test -f "$TOUR_DIR/.provcat-tour" && echo "folder kept"; '
-              'kill -0 $moto && echo "moto runs"; echo "config=$PROVCAT_CONFIG"; '
-              'source tours/provcat/stop.sh; kill -0 $moto 2> /dev/null && echo "moto still runs"; '
-              'type _tour_start _tour_stop > /dev/null 2>&1 && echo "functions left"; true')
+    script = (
+        'source tours/provcat/start.sh > /dev/null; moto=$(pgrep -P "$(cat "$TOUR_DIR/moto.pid")"); '
+        f'first="$TOUR_DIR"; {second}source tours/provcat/start.sh; echo "rc=$?"; '
+        'TOUR_DIR="$first"; test -f "$TOUR_DIR/.provcat-tour" && echo "folder kept"; '
+        'kill -0 $moto && echo "moto runs"; echo "config=$PROVCAT_CONFIG"; '
+        'source tours/provcat/stop.sh; kill -0 $moto 2> /dev/null && echo "moto still runs"; '
+        'type _tour_start _tour_stop > /dev/null 2>&1 && echo "functions left"; true'
+    )
     done = _shell(script, tour_dir)
     assert "a tour already runs in this shell" in done.stderr
     assert done.stdout.splitlines() == ["rc=1", "folder kept", "moto runs", f"config={tour_dir}/provcat.yaml"]
@@ -212,15 +236,27 @@ def test_a_failed_start_cleans_up_in_a_shell_with_set_e(tmp_path, shell):
     (bin_dir / "cp").chmod(0o755)
     tour_dir = tmp_path / "t"
     env = {**_env(tour_dir), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
-    done = subprocess.run([shell, "-c", "set -e; source tours/provcat/start.sh"], cwd=ROOT, env=env,
-                          capture_output=True, text=True, timeout=60)
+    done = subprocess.run(
+        [shell, "-c", "set -e; source tours/provcat/start.sh"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert done.returncode != 0
     assert not tour_dir.exists()
 
 
 def test_start_refuses_to_run_from_another_folder(tmp_path):
-    done = subprocess.run(["bash", "-c", f"source {ROOT}/tours/provcat/start.sh; echo rc=$?"], cwd=tmp_path,
-                          env=_env(tmp_path / "t"), capture_output=True, text=True, timeout=60)
+    done = subprocess.run(
+        ["bash", "-c", f"source {ROOT}/tours/provcat/start.sh; echo rc=$?"],
+        cwd=tmp_path,
+        env=_env(tmp_path / "t"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert "run it from the top folder" in done.stderr
     assert done.stdout.strip() == "rc=1"
     assert not (tmp_path / "t").exists()
@@ -228,9 +264,12 @@ def test_start_refuses_to_run_from_another_folder(tmp_path):
 
 def test_stop_stops_the_tour_that_started_after_tour_dir_changes(tmp_path):
     tour_dir = tmp_path / "t"
-    done = _shell('source tours/provcat/start.sh > /dev/null; moto=$(pgrep -P "$(cat "$TOUR_DIR/moto.pid")"); '
-                  'TOUR_DIR=/elsewhere; source tours/provcat/stop.sh; '
-                  'kill -0 $moto 2> /dev/null && echo "moto still runs"; true', tour_dir)
+    done = _shell(
+        'source tours/provcat/start.sh > /dev/null; moto=$(pgrep -P "$(cat "$TOUR_DIR/moto.pid")"); '
+        "TOUR_DIR=/elsewhere; source tours/provcat/stop.sh; "
+        'kill -0 $moto 2> /dev/null && echo "moto still runs"; true',
+        tour_dir,
+    )
     assert done.returncode == 0, done.stderr
     assert done.stdout == ""
     assert not tour_dir.exists()
@@ -244,6 +283,12 @@ def test_a_refused_start_returns_to_the_caller(tmp_path, shell, set_e):
     if shutil.which(shell) is None:
         pytest.skip(f"no {shell}")
     env = {**_env(tmp_path / "t"), "TOUR_S3_PORT": "abc"}
-    done = subprocess.run([shell, "-c", set_e + 'source tours/provcat/start.sh || echo "rc=$?"; echo after'], cwd=ROOT,
-                          env=env, capture_output=True, text=True, timeout=60)
+    done = subprocess.run(
+        [shell, "-c", set_e + 'source tours/provcat/start.sh || echo "rc=$?"; echo after'],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert done.stdout.splitlines() == ["rc=1", "after"], done.stderr

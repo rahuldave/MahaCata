@@ -1,4 +1,8 @@
-"""Facts that the Reference pages state about provevi's public API, pinned so a change to the code must change the docs."""
+"""Facts that the Reference pages state about provevi's public API.
+
+Pinned so a change to the code must change the docs.
+"""
+
 import sqlite3
 import subprocess
 

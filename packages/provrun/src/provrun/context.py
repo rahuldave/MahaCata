@@ -19,6 +19,7 @@ commit, if the run sets ``bundle_scheme``. Otherwise they stay in the run
 folder. Code deep inside a tool finds the run
 with ``current_run()``.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -78,6 +79,7 @@ def evidence_mode(env: str, mode: str | None = None) -> str:
 
 
 def new_run_id() -> str:
+    """Generate a new unique run identifier with a UTC timestamp and random suffix."""
     return f"run-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(4)}"
 
 
@@ -144,7 +146,7 @@ class RunContext:
     ) -> None:  # Nothing
         """Hand on a piece of a streamed reply, as it comes, to ``on_text``.
 
-        The evidence does not record pieces: it records each whole response."""
+        The evidence does not record pieces. It records each whole response."""
         if self.on_text is not None and piece:
             self.on_text(piece)
 
@@ -160,12 +162,12 @@ class RunContext:
         resolver: Resolver,  # Makes each granted input's snapshot
         catalog: Catalog | None = None,  # The catalog that the bundle is written through
         runs_root: Path | None = None,  # The folder that holds run folders; None is provevi's default runs root
-        mode: str | None = None,  # The evidence mode, "strict" or "lenient"; None is lenient in dev and strict elsewhere
-        bundle_scheme: str | None = None,  # A logical scheme to write the bundle through; None keeps it in the run folder
+        mode: str | None = None,  # Evidence mode, "strict" or "lenient"; None is lenient in dev, strict elsewhere
+        bundle_scheme: str | None = None,  # Logical scheme for the bundle; None keeps it in the run folder
         run_id: str | None = None,  # The run's ID; None makes a new one
         data: dict | None = None,  # More data for run_created, such as the agent spec
         store: EvidenceStore | None = None,  # The provevi store for the evidence; None is the file store
-        trace: dict | None = None,  # The trace and span IDs of the run's root span, which run_created and the run's last event record
+        trace: dict | None = None,  # Trace and span IDs of the root span, recorded by run_created and ending event
         sinks: list | None = None,  # More sinks that get each evidence line from run_created on, such as a live feed
     ) -> RunContext:  # The open run, with run_created written
         """Make the run ID and the run folder, and write run_created.
@@ -182,13 +184,29 @@ class RunContext:
         folder.mkdir(parents=True, exist_ok=False)
         for sub in ("output", "input", "scratch"):
             (folder / sub).mkdir()
-        recorder = EvidenceRecorder(run_id, actor, folder / "evidence", mode=evidence_mode(env, mode), store=store,
-                                    sinks=sinks)
-        ctx = cls(run_id, org, domain, env, actor, folder, recorder, broker, resolver, catalog, bundle_scheme,
-                  trace=dict(trace or {}))
-        recorder.emit("run_created", "RunContext", refs=[ctx.run_uri],
-                      data={"org": org, "domain": domain, "env": env, "mode": recorder.mode, **(data or {}),
-                            **ctx.trace})
+        recorder = EvidenceRecorder(
+            run_id, actor, folder / "evidence", mode=evidence_mode(env, mode), store=store, sinks=sinks
+        )
+        ctx = cls(
+            run_id,
+            org,
+            domain,
+            env,
+            actor,
+            folder,
+            recorder,
+            broker,
+            resolver,
+            catalog,
+            bundle_scheme,
+            trace=dict(trace or {}),
+        )
+        recorder.emit(
+            "run_created",
+            "RunContext",
+            refs=[ctx.run_uri],
+            data={"org": org, "domain": domain, "env": env, "mode": recorder.mode, **(data or {}), **ctx.trace},
+        )
         return ctx
 
     @property
@@ -218,7 +236,7 @@ class RunContext:
     ) -> Bundle:  # Where the bundle went
         """Write run_completed or run_failed, close the evidence, and write the bundle.
 
-        A run can finish once: a second finish raises RuntimeError.
+        A run can finish once. A second finish raises RuntimeError.
         An EvidenceError from writing or closing the evidence is raised once
         the bundle is written; in strict mode, a bundle that cannot be written
         raises EvidenceError too."""
@@ -230,8 +248,12 @@ class RunContext:
             if error is None:
                 self.recorder.emit("run_completed", "RunContext", refs=[self.run_uri], data=dict(self.trace))
             else:
-                self.recorder.emit("run_failed", "RunContext", refs=[self.run_uri],
-                                   data={"error": f"{error.__class__.__name__}: {error}", **self.trace})
+                self.recorder.emit(
+                    "run_failed",
+                    "RunContext",
+                    refs=[self.run_uri],
+                    data={"error": f"{error.__class__.__name__}: {error}", **self.trace},
+                )
         except EvidenceError as e:
             lost = e  # the manifest records it; close the evidence and write the bundle anyway
             self.status = "failed"
@@ -240,8 +262,9 @@ class RunContext:
         except EvidenceError as e:
             lost = lost or e
         bundle = self._write_bundle()
-        (self.folder / "bundle.json").write_text(json.dumps(
-            {"uri": bundle.uri, "pinned": bundle.pinned, "note": bundle.note}, indent=2) + "\n")
+        (self.folder / "bundle.json").write_text(
+            json.dumps({"uri": bundle.uri, "pinned": bundle.pinned, "note": bundle.note}, indent=2) + "\n"
+        )
         try:
             record = getattr(self.recorder.writer, "record_bundle", None)
             if record is not None:
@@ -253,6 +276,7 @@ class RunContext:
         return bundle
 
     def _write_bundle(self) -> Bundle:
+        """Write evidence and output folders through the catalog and commit them when configured."""
         bundle = Bundle(self.folder)
         if self.catalog is None or self.bundle_scheme is None:
             bundle.note = "no store for runs is set; the bundle stays in the run folder"
@@ -267,8 +291,9 @@ class RunContext:
         except Exception as e:
             return self._bundle_failed(bundle, f"cannot write the bundle to {self.run_uri}: {e}")
         try:
-            bundle.pinned = str(self.catalog.commit(self.run_uri, f"provrun {self.run_id}",
-                                                   {"provrun.run_id": self.run_id}))
+            bundle.pinned = str(
+                self.catalog.commit(self.run_uri, f"provrun {self.run_id}", {"provrun.run_id": self.run_id})
+            )
         except StoreError as e:
             if "has no commits" in str(e):
                 bundle.note = "the store for runs has no commits; the bundle is written but not pinned"
@@ -283,6 +308,7 @@ class RunContext:
         return bundle
 
     def _pinned_holding_bundle(self) -> str | None:
+        """Return the latest pinned commit URI if it already verifies against local evidence."""
         from provcat import parse
 
         try:
@@ -294,6 +320,7 @@ class RunContext:
         return None if verify_against(self.folder / "evidence", events, manifest) else str(pinned)
 
     def _bundle_failed(self, bundle: Bundle, message: str) -> Bundle:
+        """Raise EvidenceError in strict mode or record a warning note in lenient mode."""
         if self.recorder.mode == "strict":
             raise EvidenceError(message)
         warnings.warn(message, stacklevel=3)

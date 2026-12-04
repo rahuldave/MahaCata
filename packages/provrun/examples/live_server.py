@@ -17,6 +17,7 @@ policy's live viewer decides what the browser sees; with none, only the end.
 It is an example, not a service to put on a network: any client can start a
 run, and it keeps every run in memory until the process ends.
 """
+
 from __future__ import annotations
 
 import json
@@ -58,6 +59,7 @@ def make_app(run_file: str | Path, **run_kw) -> FastAPI:
     runs: dict[str, LiveRun] = {}  # in this process only; a second worker would not see them
 
     def kw() -> dict:
+        """Return keyword arguments for start_run, opening the default catalog if needed."""
         if "catalog" not in run_kw:
             from provcat import Catalog
 
@@ -66,19 +68,23 @@ def make_app(run_file: str | Path, **run_kw) -> FastAPI:
 
     @app.get("/", response_class=HTMLResponse)
     async def page() -> str:
+        """Serve the HTML page that starts a run and displays its live stream."""
         return PAGE
 
     @app.post("/runs")
     async def start() -> dict:
+        """Start the configured run file and return its lookup key."""
         key = uuid.uuid4().hex
         runs[key] = start_run(RunFile.load(run_file), **kw())
         return {"key": key}
 
     @app.get("/runs/{key}/events")
     async def events(key: str, last_event_id: int = Header(0, ge=0)) -> StreamingResponse:
+        """Stream server-sent events for the run named by key."""
         live = _find(runs, key)
 
         async def stream():
+            """Yield each feed item formatted as a server-sent event."""
             async for item in live.follow(after=last_event_id):
                 # The item's number is the event's ID, so a browser that reconnects goes on after it.
                 head = f"id: {item['n']}\n" if "n" in item else ""
@@ -88,6 +94,7 @@ def make_app(run_file: str | Path, **run_kw) -> FastAPI:
 
     @app.delete("/runs/{key}")
     async def cancel(key: str) -> dict:
+        """Cancel the running job named by key."""
         _find(runs, key).cancel()
         return {"cancelled": key}
 
@@ -95,6 +102,7 @@ def make_app(run_file: str | Path, **run_kw) -> FastAPI:
 
 
 def _find(runs: dict[str, LiveRun], key: str) -> LiveRun:
+    """Return the LiveRun for key, or raise HTTP 404 when absent."""
     if key not in runs:
         raise HTTPException(404, "no such run")
     return runs[key]

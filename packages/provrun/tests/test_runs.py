@@ -1,4 +1,5 @@
 """Whole runs through run_agent, with fake models, so no network and no keys."""
+
 import asyncio
 import shutil
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ def types(outcome):
 
 # litellm
 
+
 def fake_completion(text="Revenue was 42 million."):
     calls = []
 
@@ -43,14 +45,30 @@ def fake_completion(text="Revenue was 42 million."):
 
 def test_a_litellm_run_records_every_step(catalog, runs, docs):
     acompletion, calls = fake_completion()
-    agent = AgentSpec(name="q", backend="litellm", model="openai/gpt-x", prompt="What was revenue?",
-                      instructions="Answer from the document.", inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="openai/gpt-x",
+        prompt="What was revenue?",
+        instructions="Answer from the document.",
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
     out = run(agent, catalog, runs, backend=LiteLLMBackend(acompletion))
     assert out.status == "completed", out.error
     assert types(out) == [
-        "run_created", "access_requested", "access_granted", "context_resolved", "snapshot_materialized",
-        "input_staged", "sandbox_started", "prompt_rendered", "model_called", "sandbox_completed",
-        "input_verified", "output_artifact_created", "run_completed",
+        "run_created",
+        "access_requested",
+        "access_granted",
+        "context_resolved",
+        "snapshot_materialized",
+        "input_staged",
+        "sandbox_started",
+        "prompt_rendered",
+        "model_called",
+        "sandbox_completed",
+        "input_verified",
+        "output_artifact_created",
+        "run_completed",
     ]
     assert (out.folder / "output" / "response.txt").read_text() == "Revenue was 42 million."
     user = calls[0]["messages"][1]["content"]
@@ -65,8 +83,7 @@ def test_a_pdf_goes_in_as_a_file_block(catalog, runs, tmp_path):
     pdf = tmp_path / "plan.pdf"
     pdf.write_bytes(b"%PDF-1.4 fake")
     acompletion, calls = fake_completion()
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="Summarize.",
-                      inputs=[InputSpec(f"file://{pdf}")])
+    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="Summarize.", inputs=[InputSpec(f"file://{pdf}")])
     out = run(agent, catalog, runs, backend=LiteLLMBackend(acompletion))
     assert out.status == "completed", out.error
     block = calls[0]["messages"][0]["content"][0]
@@ -77,8 +94,9 @@ def test_a_pdf_goes_in_as_a_file_block(catalog, runs, tmp_path):
 
 def test_a_denied_input_fails_the_run_and_the_evidence_says_why(catalog, runs, docs):
     acompletion, calls = fake_completion()
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p",
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")]
+    )
     out = run(agent, catalog, runs, env="prod", backend=LiteLLMBackend(acompletion), mode="strict")
     assert out.status == "failed" and not calls
     assert types(out)[-2:] == ["access_denied", "run_failed"]
@@ -111,9 +129,11 @@ def test_a_timeout_fails_the_run(catalog, runs):
 
 # pydantic-ai
 
+
 def scripted(steps):
     """A FunctionModel that makes the tool calls in steps, one response each,
     and then answers with the last tool result."""
+
     def fn(messages, info):
         n = sum(1 for m in messages if isinstance(m, ModelResponse))
         if n < len(steps):
@@ -121,19 +141,28 @@ def scripted(steps):
             return ModelResponse(parts=[ToolCallPart(name, args, tool_call_id=f"c{n}")])
         last = [p for m in messages for p in getattr(m, "parts", []) if isinstance(p, ToolReturnPart)]
         return ModelResponse(parts=[TextPart(f"done: {last[-1].content if last else ''}"[:200])])
+
     return FunctionModel(fn)
 
 
 @pytest.mark.skipif(shutil.which("rg") is None, reason="grep_file needs ripgrep, the rg command")
 def test_a_pydantic_ai_run_reads_input_writes_output_and_records_tools(catalog, runs, docs):
-    model = scripted([
-        ("read_file", {"path": "/input/report.txt"}),
-        ("grep_file", {"path": "/input/report.txt", "pattern": "costs"}),
-        ("add_note", {"text": "revenue is on line 1", "refs": ["/input/report.txt"]}),
-        ("write_file", {"path": "/output/answer.txt", "content": "42 million"}),
-    ])
-    agent = AgentSpec(name="reader", backend="pydantic-ai", model="test", prompt="Find revenue.",
-                      inputs=[InputSpec(f"file://{docs}/report.txt")], tools=["grep_file", "add_note"])
+    model = scripted(
+        [
+            ("read_file", {"path": "/input/report.txt"}),
+            ("grep_file", {"path": "/input/report.txt", "pattern": "costs"}),
+            ("add_note", {"text": "revenue is on line 1", "refs": ["/input/report.txt"]}),
+            ("write_file", {"path": "/output/answer.txt", "content": "42 million"}),
+        ]
+    )
+    agent = AgentSpec(
+        name="reader",
+        backend="pydantic-ai",
+        model="test",
+        prompt="Find revenue.",
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+        tools=["grep_file", "add_note"],
+    )
     out = run(agent, catalog, runs, backend=PydanticAIBackend(model=model))
     assert out.status == "completed", out.error
     events = read_events(out.folder / "evidence")
@@ -154,8 +183,9 @@ def test_a_pydantic_ai_run_reads_input_writes_output_and_records_tools(catalog, 
 
 def test_the_agent_cannot_write_its_inputs(catalog, runs, docs):
     model = scripted([("write_file", {"path": "/input/report.txt", "content": "forged"})])
-    agent = AgentSpec(name="w", backend="pydantic-ai", model="test", prompt="p",
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="w", backend="pydantic-ai", model="test", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")]
+    )
     out = run(agent, catalog, runs, backend=PydanticAIBackend(model=model))
     assert (out.folder / "input" / "report.txt").read_text().startswith("Revenue in 2025")
     assert out.status == "completed", out.error
@@ -182,8 +212,18 @@ def test_cancel_records_the_run(catalog, runs):
     agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p")
 
     async def go():
-        task = asyncio.create_task(run_agent(agent, catalog=catalog, runs_root=runs, org="acme",
-                                             domain="b", env="dev", actor="t", backend=LiteLLMBackend(slow)))
+        task = asyncio.create_task(
+            run_agent(
+                agent,
+                catalog=catalog,
+                runs_root=runs,
+                org="acme",
+                domain="b",
+                env="dev",
+                actor="t",
+                backend=LiteLLMBackend(slow),
+            )
+        )
         while not called:  # the model is called, so the run is open
             await asyncio.sleep(0.01)
         task.cancel()
@@ -198,8 +238,9 @@ def test_cancel_records_the_run(catalog, runs):
 
 def test_provr_show_and_a_tampered_output(catalog, runs, docs, capsys):
     acompletion, _ = fake_completion()
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p",
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")]
+    )
     out = run(agent, catalog, runs, backend=LiteLLMBackend(acompletion))
     assert provr(["--runs", str(runs), "show", out.run_id]) == 0
     assert "model_called" in capsys.readouterr().out
@@ -217,6 +258,7 @@ def test_litellm_otel_loggers_get_their_own_span(catalog, runs, docs, monkeypatc
 
     async def acompletion(**kw):
         import os
+
         seen.append(os.environ.get(OTEL_SPAN_SETTING))
         choice = SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")
         return SimpleNamespace(choices=[choice], usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1))

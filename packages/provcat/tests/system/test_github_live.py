@@ -1,11 +1,8 @@
 import os
-import tarfile
 
 import pytest
 
-from provcat import Catalog, NotFound, OfflineMiss, UriError
-from provcat import StoreError
-from conftest import SHA_A, SHA_B
+from provcat import Catalog, NotFound
 
 
 def cat(github, tmp_path, offline=False):
@@ -13,14 +10,18 @@ def cat(github, tmp_path, offline=False):
     return Catalog(cfg, cache_root=tmp_path / "cache", offline=offline)
 
 
-@pytest.mark.skipif(not os.environ.get("PROVCAT_SYSTEM_GITHUB"), reason="set PROVCAT_SYSTEM_GITHUB=1 to call github.com")
+@pytest.mark.skipif(
+    not os.environ.get("PROVCAT_SYSTEM_GITHUB"), reason="set PROVCAT_SYSTEM_GITHUB=1 to call github.com"
+)
 def test_live_github(tmp_path):
     c = Catalog(cache_root=tmp_path)
     assert b"Hello" in c.read("github://octocat/Hello-World/README?at=branch:master")
     assert (c.fetch("github://octocat/Hello-World?at=branch:master") / "README").is_file()
 
 
-@pytest.mark.skipif(not os.environ.get("PROVCAT_SYSTEM_GITHUB"), reason="set PROVCAT_SYSTEM_GITHUB=1 to call github.com")
+@pytest.mark.skipif(
+    not os.environ.get("PROVCAT_SYSTEM_GITHUB"), reason="set PROVCAT_SYSTEM_GITHUB=1 to call github.com"
+)
 def test_live_github_ts_follows_first_parents(tmp_path):
     """octocat/Hello-World's master: 553c207 (2011-01-26), then the merge
     7fd1a60 (2012-03-06) of 7629413, a side commit from 2011-09-14. On
@@ -33,14 +34,19 @@ def test_live_github_ts_follows_first_parents(tmp_path):
         at("2011-01-01")
 
 
-@pytest.mark.skipif(not os.environ.get("PROVCAT_SYSTEM_GITHUB"), reason="set PROVCAT_SYSTEM_GITHUB=1 to call github.com")
+@pytest.mark.skipif(
+    not os.environ.get("PROVCAT_SYSTEM_GITHUB"), reason="set PROVCAT_SYSTEM_GITHUB=1 to call github.com"
+)
 def test_live_github_lfs(tmp_path):
     """araines/serverless-php keeps the 27 MB file php in Git LFS."""
     import hashlib
+
     c = Catalog(cache_root=tmp_path)
     uri = "github://araines/serverless-php/php?at=commit:e06f887c06fa1ddd970d69ad4e765a3786ab6f3e"
     p = c.fetch(uri)
     assert p.stat().st_size == c.stat(uri).size == 27841495
     with p.open("rb") as f:
-        assert hashlib.file_digest(f, "sha256").hexdigest() == \
-            "194d86d7ced5c742905986acff13be2f701b92ecd6b389601eb0f2c53c9d77ea"
+        assert (
+            hashlib.file_digest(f, "sha256").hexdigest()
+            == "194d86d7ced5c742905986acff13be2f701b92ecd6b389601eb0f2c53c9d77ea"
+        )

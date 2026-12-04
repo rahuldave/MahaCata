@@ -1,23 +1,23 @@
-"""The shared logic of object stores: S3, Google Cloud Storage and Azure Blob.
+"""The shared logic of object stores, covering S3, Google Cloud Storage and Azure Blob.
 
 An object store keeps flat keys such as ``a/b/c.csv`` in a bucket, and "/"
 makes the folders. ObjectStore turns that into stat, list and fetch, with the
 cache, folder fetches and offline mode. A driver gives six primitives:
 
-- ``locate(uri)``: the bucket and the key that a URI names.
-- ``_head(uri, bucket, key)``: the size and version of one object, or NotFound.
-- ``_pages(uri, bucket, prefix, delimiter, limit)``: pages of a listing. Each
+- ``locate(uri)`` returns the bucket and the key that a URI names.
+- ``_head(uri, bucket, key)`` returns the size and version of one object, or raises NotFound.
+- ``_pages(uri, bucket, prefix, delimiter, limit)`` yields pages of a listing. Each
   page is a pair of lists, the folder prefixes and the objects as
   ``(key, size, version)``.
-- ``_get(uri, bucket, key, out)``: write the object's bytes to the open file
-  ``out``, and return the version of the bytes written.
-- ``_put(uri, bucket, key, src)``: write the local file ``src`` as the object,
-  and return the version of the bytes written.
-- ``_delete(uri, bucket, key)``: delete the object, or raise NotFound.
+- ``_get(uri, bucket, key, out)`` writes the object's bytes to the open file
+  ``out``, and returns the version of the bytes written.
+- ``_put(uri, bucket, key, src)`` writes the local file ``src`` as the object,
+  and returns the version of the bytes written.
+- ``_delete(uri, bucket, key)`` deletes the object, or raises NotFound.
 
-The version is whatever changes when the bytes change: the ETag on S3, the
-generation on GCS, the ETag on Azure. The cache keeps it, and fetches a file
-again when it changes.
+The version is whatever changes when the bytes change, such as the ETag on S3,
+the generation on GCS, or the ETag on Azure. The cache keeps it, and fetches a
+file again when it changes.
 
 A bucket with versioning on keeps every version of an object, and gives each
 an ID. Then a URI can name a fixed version:
@@ -50,14 +50,14 @@ half made.
 
 A driver with versions gives six more primitives:
 
-- ``_version_of(uri, bucket, key)``: the version ID of the current object.
-- ``_history(uri, bucket, prefix)``: every version under the prefix, deleted
+- ``_version_of(uri, bucket, key)`` returns the version ID of the current object.
+- ``_history(uri, bucket, prefix)`` lists every version under the prefix, deleted
   ones too, as ``(key, version ID, size, current)``. A delete marker has the
   size None.
-- ``_head_version`` and ``_get_version``: ``_head`` and ``_get`` of one version.
-- ``_create(uri, bucket, key, src)``: ``_put`` only if no object has the key;
-  else it raises Exists.
-- ``_copy(uri, bucket, key, version, to)``: copy an object, or one version of it.
+- ``_head_version`` and ``_get_version`` run ``_head`` and ``_get`` on one version.
+- ``_create(uri, bucket, key, src)`` runs ``_put`` only if no object has the key,
+  raising Exists otherwise.
+- ``_copy(uri, bucket, key, version, to)`` copies an object, or one version of it.
 
 ``_version_of`` and ``_history`` raise a StoreError when the bucket keeps no
 versions.
@@ -68,6 +68,7 @@ A folder fetch refuses a folder that holds keys no URI can name, for example
 only after every file is current and every deleted object is gone from the
 cache.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -103,10 +104,12 @@ class Exists(StoreError):
 
 
 def _canonical(manifest: dict) -> bytes:
+    """Serialize a commit manifest to canonical UTF-8 JSON bytes."""
     return json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
 def _in_meta(key: str) -> bool:
+    """Return True if an object key lies inside the reserved .provcat directory."""
     return key == META or key.startswith(META + "/")
 
 
@@ -115,11 +118,11 @@ class ObjectStore(Store):
 
     It gives stat, list, fetch, put and delete, with the cache, folder fetches
     and offline mode, and on a bucket with versioning pin, commit and branch.
-    It takes the constructor of Store. A driver subclasses it, sets
-    ``driver``, and gives six primitives: ``locate``, ``_head``, ``_pages``,
-    ``_get``, ``_put`` and ``_delete``. For versions it gives more:
-    ``_version_of``, ``_history``, ``_head_version``, ``_get_version``,
-    ``_create`` and ``_copy``. The module's docstring says what each returns.
+    It takes the constructor of Store. A driver subclasses it, sets ``driver``,
+    and implements ``locate``, ``_head``, ``_pages``, ``_get``, ``_put`` and
+    ``_delete``. For versions it also implements ``_version_of``, ``_history``,
+    ``_head_version``, ``_get_version``, ``_create`` and ``_copy``. The module's
+    docstring says what each returns.
     """
 
     page_size: int | None = None  # None leaves it to the server; tests set it small to force paging
@@ -182,18 +185,23 @@ class ObjectStore(Store):
         """Delete one object."""
 
     def _version_of(self, uri: Uri, bucket: str, key: str) -> str:
+        """Return the current version ID of an object, or raise StoreError if unversioned."""
         raise StoreError(f"{uri}: store {self.name} ({self.driver}) keeps no versions")
 
     def _history(self, uri: Uri, bucket: str, prefix: str) -> list[tuple[str, str, int | None, bool]]:
+        """List all object versions and delete markers under a prefix."""
         raise StoreError(f"{uri}: store {self.name} ({self.driver}) keeps no versions")
 
     def _create(self, uri: Uri, bucket: str, key: str, src: Path) -> None:
+        """Upload a local file only when no object exists at the target key."""
         raise StoreError(f"{uri}: store {self.name} ({self.driver}) cannot write only if absent")
 
     def _head_version(self, uri: Uri, bucket: str, key: str, version: str) -> int:
+        """Return the byte size of a specific object version."""
         raise StoreError(f"{uri}: store {self.name} ({self.driver}) keeps no versions")
 
     def _get_version(self, uri: Uri, bucket: str, key: str, version: str, out: BinaryIO) -> None:
+        """Download a specific object version into an open binary file."""
         raise StoreError(f"{uri}: store {self.name} ({self.driver}) keeps no versions")
 
     def _copy(self, uri: Uri, bucket: str, key: str, version: str | None, to: str) -> None:
@@ -217,14 +225,17 @@ class ObjectStore(Store):
         return False
 
     def _online(self, uri: Uri) -> None:
+        """Raise OfflineMiss if the store is operating in offline mode."""
         if self.offline:
             raise OfflineMiss(f"{uri}: offline, and only fetch can use the cache")
 
     def _key(self, uri: Uri) -> list[str]:
+        """Return the cache key segments for an object store URI."""
         return [uri.authority, *uri.segments]
 
     @staticmethod
     def _child(uri: Uri, rel: str) -> Uri | None:
+        """Append slash-separated relative segments to a URI, or return None if invalid."""
         try:
             for seg in rel.split("/"):
                 uri = uri.child(seg)
@@ -278,14 +289,14 @@ class ObjectStore(Store):
             objects = [o for o in objects if o[0].startswith(prefix)]
             seen = seen or bool(folders or objects)
             for p in folders:
-                child = self._child(uri, p[len(prefix):].rstrip("/"))
+                child = self._child(uri, p[len(prefix) :].rstrip("/"))
                 # A folder can come twice, on two pages, as a prefix and as an
                 # ADLS marker blob; list it once.
                 if child and str(child) not in named:
                     named.add(str(child))
                     entries.append(Entry(child, "folder"))
             for k, size, version in objects:
-                rel = k[len(prefix):]
+                rel = k[len(prefix) :]
                 child = self._child(uri, rel) if rel else None
                 if child:
                     entries.append(Entry(child, "file", size, version))
@@ -318,7 +329,7 @@ class ObjectStore(Store):
             for k, size, version in objects:
                 if not k.startswith(prefix):
                     continue
-                rel = k[len(prefix):]
+                rel = k[len(prefix) :]
                 if not rel or rel.endswith("/"):
                     continue
                 child = self._child(uri, rel)
@@ -328,16 +339,19 @@ class ObjectStore(Store):
                     files.append(Entry(child, "file", size, version))
         if bad:
             raise StoreError(f"{uri}: keys that no URI can name, so the folder cannot be cached: {bad[:5]}")
-        twins = find_twins(f.uri.segments[len(uri.segments):] for f in files)
+        twins = find_twins(f.uri.segments[len(uri.segments) :] for f in files)
         if twins:
-            raise StoreError(f"{uri}: {twins[0]!r} and {twins[1]!r} would be one name on a disk "
-                             "that ignores case or Unicode form")
+            raise StoreError(
+                f"{uri}: {twins[0]!r} and {twins[1]!r} would be one name on a disk that ignores case or Unicode form"
+            )
         return files
 
     def _download(self, entry: Entry, cache: LocalCache) -> Path:
+        """Download one file entry into the cache and return its local path."""
         bucket, key = self.locate(entry.uri)
 
         def fill(tmp: Path) -> str:
+            """Write the remote object bytes to the temporary path and return its version."""
             with tmp.open("wb") as f:
                 return self._get(entry.uri, bucket, key, f)
 
@@ -370,6 +384,7 @@ class ObjectStore(Store):
             raise StoreError(f"cannot lock {cache.path(self.name, key)} in the cache: {e}") from e
 
     def _write_target(self, uri: Uri) -> tuple[str, str]:
+        """Validate a writable object URI and return its bucket and key."""
         self._online(uri)
         if uri.selector is not None:
             raise UriError(f"{uri}: ?at={uri.selector} names a fixed version; write without ?at=")
@@ -419,11 +434,12 @@ class ObjectStore(Store):
             raise
 
     def _fetch_folder(self, uri: Uri, key: list[str], cache: LocalCache) -> Path:
+        """Synchronize every file under a folder into the cache and prune deleted ones."""
         cache.unmark_folder(self.name, key)
         files = self.walk(uri)
         keep = set()
         for f in files:
-            keep.add(tuple(f.uri.segments[len(uri.segments):]))
+            keep.add(tuple(f.uri.segments[len(uri.segments) :]))
             if cache.get(self.name, self._key(f.uri), f.version) is None:
                 self._download(f, cache)
         cache.prune(self.name, key, keep)
@@ -438,6 +454,7 @@ class ObjectStore(Store):
     # Fixed versions: ?at=version:ID and ?at=commit:ID
 
     def _selector(self, uri: Uri) -> Selector:
+        """Validate and return a version or commit selector on an object store URI."""
         sel = uri.selector
         if sel is None or sel.kind not in ("version", "commit"):
             raise UriError(f"{uri}: a {self.driver} URI takes ?at=version:ID or ?at=commit:ID")
@@ -446,6 +463,7 @@ class ObjectStore(Store):
         return sel
 
     def _meta_uri(self, uri: Uri, *names: str) -> Uri:
+        """Build a URI under the bucket's .provcat metadata prefix."""
         out = self._root(uri).child(META)
         for n in names:
             out = out.child(n)
@@ -476,8 +494,12 @@ class ObjectStore(Store):
             m = json.loads(data)
         except ValueError:
             raise StoreError(f"{where} is not JSON") from None
-        if not isinstance(m, dict) or m.get("format") != _FORMAT or not isinstance(m.get("files"), dict) \
-                or not isinstance(m.get("folder"), str):
+        if (
+            not isinstance(m, dict)
+            or m.get("format") != _FORMAT
+            or not isinstance(m.get("files"), dict)
+            or not isinstance(m.get("folder"), str)
+        ):
             raise StoreError(f"{where} is not a provcat commit")
         return m
 
@@ -491,21 +513,28 @@ class ObjectStore(Store):
             theirs, _, below = folder.partition("/")
             ours, _, rest = key.partition("/")
             n = len(uri.segments) - len(key.split("/"))  # the segments before the key, as an Azure container
-            if ours and n >= 0 and uri.segments[n] == ours and theirs != ours \
-                    and (not below or rest == below or rest.startswith(below + "/")):
+            if (
+                ours
+                and n >= 0
+                and uri.segments[n] == ours
+                and theirs != ours
+                and (not below or rest == below or rest.startswith(below + "/"))
+            ):
                 # The same folder on another branch: a logical URI of a bucket
                 # scheme reads a commit on the default branch of its scheme.
-                there = Uri(uri.scheme, uri.authority, uri.segments[:n] + (theirs,) + uri.segments[n + 1:], sel)
-                raise NotFound(f"{uri}: commit {sel.value} was made on branch {theirs!r}, not {ours!r}; "
-                               f"read it as {there}")
+                there = Uri(uri.scheme, uri.authority, uri.segments[:n] + (theirs,) + uri.segments[n + 1 :], sel)
+                raise NotFound(
+                    f"{uri}: commit {sel.value} was made on branch {theirs!r}, not {ours!r}; read it as {there}"
+                )
             raise NotFound(f"{uri}: commit {sel.value} is of {folder!r}, which does not hold {key!r}")
-        return m, key[len(folder):].lstrip("/") if folder else key
+        return m, key[len(folder) :].lstrip("/") if folder else key
 
     def _pinned_store(self, sel: Selector) -> str:
         """The cache folder for one fixed version, apart from the moving names."""
         return f"{self.name}@{sel.kind}-{quote(sel.value, safe='')}"
 
     def _stat_at(self, uri: Uri, cache: LocalCache) -> Entry:
+        """Describe a file or folder pinned to a version or commit selector."""
         sel = self._selector(uri)
         if sel.kind == "version":
             self._online(uri)
@@ -522,6 +551,7 @@ class ObjectStore(Store):
         raise NotFound(f"{uri}: not in commit {sel.value}")
 
     def _list_at(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+        """List direct entries inside a committed folder."""
         entry = self._stat_at(uri, cache)
         if entry.kind == "file":
             raise NotFound(f"{uri}: is a file, not a folder")
@@ -531,7 +561,7 @@ class ObjectStore(Store):
         for k, f in sorted(m["files"].items()):
             if not k.startswith(prefix):
                 continue
-            first, sep, _ = k[len(prefix):].partition("/")
+            first, sep, _ = k[len(prefix) :].partition("/")
             if sep:
                 if first not in folders:
                     folders.add(first)
@@ -541,6 +571,7 @@ class ObjectStore(Store):
         return out
 
     def _fetch_at(self, uri: Uri, cache: LocalCache) -> Path:
+        """Fetch a file or folder pinned to a fixed version or commit selector."""
         sel = self._selector(uri)
         store, key = self._pinned_store(sel), self._key(uri)
         if sel.kind == "commit":
@@ -560,6 +591,7 @@ class ObjectStore(Store):
             k = (m["folder"] + "/" + rel) if m["folder"] else rel
 
         def fill(tmp: Path) -> str:
+            """Download the pinned object version into the temporary file."""
             with tmp.open("wb") as out:
                 self._get_version(uri, bucket, k, version, out)
             return version
@@ -567,16 +599,18 @@ class ObjectStore(Store):
         return cache.put(store, key, fill)
 
     def _fetch_commit_folder(self, uri: Uri, m: dict, rel: str, cache: LocalCache) -> Path:
+        """Fetch every file in a committed folder into the pinned cache namespace."""
         sel = self._selector(uri)
         store, key = self._pinned_store(sel), self._key(uri)
         prefix = rel + "/" if rel else ""
-        files = {k[len(prefix):]: f for k, f in m["files"].items() if k.startswith(prefix)}
+        files = {k[len(prefix) :]: f for k, f in m["files"].items() if k.startswith(prefix)}
         if not files and rel:
             raise NotFound(f"{uri}: not in commit {sel.value}")
         twins = find_twins(tuple(n.split("/")) for n in files)
         if twins:
-            raise StoreError(f"{uri}: {twins[0]!r} and {twins[1]!r} would be one name on a disk "
-                             "that ignores case or Unicode form")
+            raise StoreError(
+                f"{uri}: {twins[0]!r} and {twins[1]!r} would be one name on a disk that ignores case or Unicode form"
+            )
         hit = cache.folder_done(store, key, sel.value)
         if hit is not None:
             return hit
@@ -592,6 +626,7 @@ class ObjectStore(Store):
                     self._online(uri)
 
                     def fill(tmp: Path, name=name, f=f) -> str:
+                        """Download one committed file version into the temporary file."""
                         with tmp.open("wb") as out:
                             self._get_version(uri, bucket, base + name, f["version"], out)
                         return f["version"]
@@ -608,14 +643,17 @@ class ObjectStore(Store):
     # Pins, commits and branches
 
     def _log_prefix(self, folder: str) -> str:
+        """Return the .provcat commit log prefix for a folder path."""
         return f"{META}/log/{hashlib.sha256(folder.encode()).hexdigest()}/"
 
     def _read_small(self, uri: Uri, bucket: str, key: str) -> bytes:
+        """Download a small metadata object into memory and return its bytes."""
         buf = io.BytesIO()
         self._get(uri, bucket, key, buf)
         return buf.getvalue()
 
     def _commit_time(self, uri: Uri, cid: str, cache: LocalCache | None) -> datetime:
+        """Read and validate the UTC timestamp recorded in a commit manifest."""
         text = self._manifest(uri, cid, cache).get("time")
         if text is None:
             raise StoreError(f"{uri}: commit {cid} records no time")
@@ -632,7 +670,7 @@ class ObjectStore(Store):
         prefix = self._log_prefix(folder)
         for _, objects in self._pages(uri, bucket, prefix, delimiter=False, limit=1):
             for k, _, _ in objects:
-                name = k[len(prefix):] if k.startswith(prefix) else ""
+                name = k[len(prefix) :] if k.startswith(prefix) else ""
                 if not name.isdigit():
                     raise StoreError(f"{uri}: {k} is not a commit log entry; {META} is damaged")
                 cid = self._read_small(uri, bucket, k).decode(errors="replace").strip()
@@ -646,7 +684,7 @@ class ObjectStore(Store):
         self,
         uri: Uri,  # A physical URI of a file or a folder
         cache: LocalCache,  # The cache, which holds the commits read
-    ) -> Uri:  # The URI with ?at=version:ID for a file, or ?at=commit:ID for a folder; a URI with ?at= is checked and returned
+    ) -> Uri:  # URI with ?at=version:ID for a file or ?at=commit:ID for a folder
         """Pin a file to its version, and a folder to the newest commit that holds it.
 
         A bucket without versioning raises StoreError for a file, and a folder
@@ -695,7 +733,7 @@ class ObjectStore(Store):
             raise StoreError(f"{uri}: the files kept changing while provcat listed them; commit again later")
         files, bad = {}, []
         for k, version, size, current in first:
-            rel = k[len(prefix):] if k.startswith(prefix) else ""
+            rel = k[len(prefix) :] if k.startswith(prefix) else ""
             if not current or size is None or not rel or rel.endswith("/") or (not key and _in_meta(rel)):
                 continue
             if self._child(uri, rel) is None:
@@ -754,10 +792,16 @@ class ObjectStore(Store):
                 raise StoreError(f"{uri}: nothing to commit; no file changed since commit {last[1]}")
             number = last[0] + 1 if last else 1
             made = datetime.now(UTC)
-            manifest = {"format": _FORMAT, "folder": key, "number": number,
-                        "parent": last[1] if last else None, "message": message,
-                        "metadata": {str(k): str(v) for k, v in (metadata or {}).items()},
-                        "time": made.isoformat(timespec="microseconds"), "files": files}
+            manifest = {
+                "format": _FORMAT,
+                "folder": key,
+                "number": number,
+                "parent": last[1] if last else None,
+                "message": message,
+                "metadata": {str(k): str(v) for k, v in (metadata or {}).items()},
+                "time": made.isoformat(timespec="microseconds"),
+                "files": files,
+            }
             data = _canonical(manifest)
             cid = hashlib.sha256(data).hexdigest()
             where = f"{META}/commits/{cid}.json"
@@ -809,10 +853,9 @@ class ObjectStore(Store):
             for _, objects in self._pages(uri, bucket, source + "/", delimiter=False):
                 for k, _, _ in objects:
                     if k.startswith(source + "/") and not k.endswith("/"):
-                        plan.append((k, None, key + k[len(source):]))
+                        plan.append((k, None, key + k[len(source) :]))
             if not plan:
                 raise NotFound(f"{uri}: no branch {source!r} with files in this bucket")
         for src, version, to in plan:
             self._copy(uri, bucket, src, version, to)
         return uri
-

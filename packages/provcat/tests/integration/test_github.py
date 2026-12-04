@@ -240,10 +240,17 @@ def history(github):
     return github
 
 
-@pytest.mark.parametrize("ts, want", [
-    ("2026-03-25", SHA_B), ("2026-03-20T00:00:00Z", SHA_B), ("2026-03-12", M1),
-    ("2026-03-05T01:00:00%2B01:00", M1), ("2026-03-02", SHA_A), ("1772323200", SHA_A),
-])
+@pytest.mark.parametrize(
+    "ts, want",
+    [
+        ("2026-03-25", SHA_B),
+        ("2026-03-20T00:00:00Z", SHA_B),
+        ("2026-03-12", M1),
+        ("2026-03-05T01:00:00%2B01:00", M1),
+        ("2026-03-02", SHA_A),
+        ("1772323200", SHA_A),
+    ],
+)
 def test_ts_pins_the_first_parent_commit_of_that_time(history, tmp_path, ts, want):
     # 12 March gives M1, not F1: F1 was made then, but main got it on 20 March.
     assert cat(history, tmp_path).pin(f"github://owner/repo/README.md?at=ts:{ts}").selector.value == want
@@ -262,13 +269,16 @@ def test_ts_reads_the_files_of_that_commit(history, tmp_path):
     assert cat(history, tmp_path).read("github://owner/repo/README.md?at=ts:2026-03-02") == b"hello A\n"
 
 
-@pytest.mark.parametrize("uri, err, match", [
-    ("github://owner/repo?at=ts:2026-02-01", NotFound, "main has no commit at or before 2026-02-01"),
-    ("github://owner/repo?at=ts:2999-01-01", UriError, "in the future"),
-    ("github://owner/repo?at=ts:yesterday", UriError, "not a date"),
-    ("github://owner/repo?at=ts:@2026-03-02", UriError, "write ts:BRANCH@TIME"),
-    ("github://owner/repo?at=version:3", UriError, "branch:, tag:, commit: or ts:"),
-])
+@pytest.mark.parametrize(
+    "uri, err, match",
+    [
+        ("github://owner/repo?at=ts:2026-02-01", NotFound, "main has no commit at or before 2026-02-01"),
+        ("github://owner/repo?at=ts:2999-01-01", UriError, "in the future"),
+        ("github://owner/repo?at=ts:yesterday", UriError, "not a date"),
+        ("github://owner/repo?at=ts:@2026-03-02", UriError, "write ts:BRANCH@TIME"),
+        ("github://owner/repo?at=version:3", UriError, "branch:, tag:, commit: or ts:"),
+    ],
+)
 def test_ts_refuses_what_it_cannot_answer(history, tmp_path, uri, err, match):
     with pytest.raises(err, match=match):
         cat(history, tmp_path).pin(uri)
@@ -303,8 +313,10 @@ def test_ts_limit_counts_commits_of_merged_branches(history, tmp_path, monkeypat
 
     side = [f"{n:040x}" for n in range(1, 301)]
     for n, sha in enumerate(side):
-        history.history[sha] = (f"2026-03-1{n % 9}T{n % 24:02d}:{n % 60:02d}:00Z",
-                                [side[n + 1]] if n + 1 < len(side) else [SHA_A])
+        history.history[sha] = (
+            f"2026-03-1{n % 9}T{n % 24:02d}:{n % 60:02d}:00Z",
+            [side[n + 1]] if n + 1 < len(side) else [SHA_A],
+        )
     history.history[SHA_B] = ("2026-03-20T00:00:00Z", [M1, side[0]])
     monkeypatch.setattr(gh, "_MAX_COMMITS", 50)
     monkeypatch.setattr(gh, "_PAGE", 10)
@@ -315,8 +327,11 @@ def test_ts_limit_counts_commits_of_merged_branches(history, tmp_path, monkeypat
 
 def test_ts_a_commit_github_leaves_out_is_an_error(history, tmp_path, monkeypatch):
     monkeypatch.setattr(history, "log", lambda head, per_page, page: [])
-    monkeypatch.setattr(history, "commit_json", lambda sha: {"sha": "0" * 40, "commit": {"committer": {
-        "date": "2026-03-20T00:00:00Z"}}, "parents": []})
+    monkeypatch.setattr(
+        history,
+        "commit_json",
+        lambda sha: {"sha": "0" * 40, "commit": {"committer": {"date": "2026-03-20T00:00:00Z"}}, "parents": []},
+    )
     with pytest.raises(StoreError, match=f"GitHub did not return commit {SHA_B}"):
         cat(history, tmp_path).pin("github://owner/repo?at=ts:2026-03-02")
 
@@ -345,9 +360,18 @@ def test_ts_offline_uses_the_last_pin_of_an_old_time(history, tmp_path, monkeypa
 
 def test_ts_on_a_logical_uri_keeps_its_branch(history, tmp_path):
     history.heads["dev"] = F1
-    cfg = {"stores": {"github": {"api_url": history.api_url, "token_env": ["NO_SUCH_TOKEN_VAR"], "use_gh_cli": False}},
-           "schemes": {"code": {"parts": ["org", "repo", "env"], "rest": "path", "target": "github://{org}/{repo}/{path}",
-                                "ref": "{env}", "pass_selector": True}}}
+    cfg = {
+        "stores": {"github": {"api_url": history.api_url, "token_env": ["NO_SUCH_TOKEN_VAR"], "use_gh_cli": False}},
+        "schemes": {
+            "code": {
+                "parts": ["org", "repo", "env"],
+                "rest": "path",
+                "target": "github://{org}/{repo}/{path}",
+                "ref": "{env}",
+                "pass_selector": True,
+            }
+        },
+    }
     c = Catalog(cfg, cache_root=tmp_path / "cache")
     r = c.resolve("code://owner/repo/dev/README.md?at=ts:2026-03-12")
     assert str(r.physical) == "github://owner/repo/README.md?at=ts:dev@2026-03-12"
@@ -381,8 +405,9 @@ def test_lfs_files_in_a_folder_share_one_batch(github, tmp_path):
     p = cat(github, tmp_path).fetch(f"github://owner/repo/d?at=commit:{SHA_A}")
     assert (p / "a.bin").read_bytes() == a and (p / "copy.bin").read_bytes() == a
     assert (p / "b.bin").read_bytes() == b and (p / "plain.txt").read_bytes() == b"p\n"
-    assert len(github.lfs_batches) == 1 and sorted(github.lfs_batches[0]) == sorted({
-        __import__("hashlib").sha256(x).hexdigest() for x in (a, b)})
+    assert len(github.lfs_batches) == 1 and sorted(github.lfs_batches[0]) == sorted(
+        {__import__("hashlib").sha256(x).hexdigest() for x in (a, b)}
+    )
     assert not list(p.rglob("*.lfs-part"))
 
 
@@ -443,8 +468,7 @@ def test_pointer_cached_before_lfs_support_is_fetched_again(github, tmp_path):
     c = cat(github, tmp_path)
     # What an older provcat left: the pointers, recorded under the bare commit.
     c.cache.put("github", ["owner", "repo", SHA_A, "f.bin"], lambda tmp: tmp.write_bytes(ptr) and SHA_A)
-    c.cache.install_folder("github", ["owner", "repo", SHA_A, "d"], SHA_A,
-                           lambda tmp: (tmp / "g.bin").write_bytes(ptr))
+    c.cache.install_folder("github", ["owner", "repo", SHA_A, "d"], SHA_A, lambda tmp: (tmp / "g.bin").write_bytes(ptr))
     assert c.read(f"github://owner/repo/f.bin?at=commit:{SHA_A}") == data
     assert c.read(f"github://owner/repo/d/g.bin?at=commit:{SHA_A}") == data
 
@@ -484,18 +508,22 @@ def test_lfs_with_a_folder_named_like_a_download(github, tmp_path):
     assert (p / "x").read_bytes() == b"content" and (p / "x.lfs-part" / "inner.txt").read_bytes() == b"in\n"
 
 
-@pytest.mark.parametrize("action, match", [
-    ({"href": "{api}/lfs-objects/{oid}", "header": {"X": "a\r\nInjected: 1"}}, "download of object"),
-    ({"href": "{api}/lfs-objects/{oid}", "header": {"X Y:": "1"}}, "download of object"),
-    ({"href": "https://[::1/x"}, "not a URL"),
-    ({"href": "http://example.com/x"}, "not HTTPS"),
-    ({"href": "file:///etc/passwd"}, "not HTTPS"),
-])
+@pytest.mark.parametrize(
+    "action, match",
+    [
+        ({"href": "{api}/lfs-objects/{oid}", "header": {"X": "a\r\nInjected: 1"}}, "download of object"),
+        ({"href": "{api}/lfs-objects/{oid}", "header": {"X Y:": "1"}}, "download of object"),
+        ({"href": "https://[::1/x"}, "not a URL"),
+        ({"href": "http://example.com/x"}, "not HTTPS"),
+        ({"href": "file:///etc/passwd"}, "not HTTPS"),
+    ],
+)
 def test_lfs_odd_download_actions_are_store_errors(github, tmp_path, action, match):
     lfs_commit(github, {"f.bin": ("lfs", b"data")})
     oid = __import__("hashlib").sha256(b"data").hexdigest()
-    github.lfs_actions[oid] = {k: (v.format(api=github.api_url, oid=oid) if isinstance(v, str) else v)
-                               for k, v in action.items()}
+    github.lfs_actions[oid] = {
+        k: (v.format(api=github.api_url, oid=oid) if isinstance(v, str) else v) for k, v in action.items()
+    }
     with pytest.raises(StoreError, match=match):
         cat(github, tmp_path).fetch(f"github://owner/repo/f.bin?at=commit:{SHA_A}")
 

@@ -1,5 +1,6 @@
 """The errors that run_agent's docstring says it raises, not holds in the outcome, and the
 RunContext constructor that its Reference page shows."""
+
 import asyncio
 import inspect
 
@@ -14,19 +15,34 @@ from provrun.spec import AgentSpec, InputSpec
 
 
 def agent(docs):
-    return AgentSpec(name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")])
+    return AgentSpec(
+        name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")]
+    )
 
 
 def go(spec, catalog, runs, completion, **kw):
-    return asyncio.run(run_agent(spec, catalog=catalog, runs_root=runs, org="acme", domain="benefits", env="dev",
-                                 actor="t", backend=LiteLLMBackend(completion), **kw))
+    return asyncio.run(
+        run_agent(
+            spec,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="benefits",
+            env="dev",
+            actor="t",
+            backend=LiteLLMBackend(completion),
+            **kw,
+        )
+    )
 
 
 async def answer(**kw):
     from types import SimpleNamespace
 
-    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="42"), finish_reason="stop")],
-                           usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1))
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="42"), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+    )
 
 
 def test_evidence_that_cannot_be_sealed_is_raised_even_in_lenient_mode(catalog, runs, docs, monkeypatch):
@@ -111,9 +127,20 @@ def test_a_cancel_while_the_broker_decides_the_experiment_leaves_no_run(catalog,
     broker = Slow([f"file://{docs}/report.txt", exp], physical_schemes=catalog.stores.keys())
 
     async def run():
-        task = asyncio.create_task(run_agent(agent(docs), catalog=catalog, runs_root=runs, org="acme",
-                                             domain="benefits", env="dev", actor="t", broker=broker,
-                                             backend=LiteLLMBackend(answer), experiment=exp))
+        task = asyncio.create_task(
+            run_agent(
+                agent(docs),
+                catalog=catalog,
+                runs_root=runs,
+                org="acme",
+                domain="benefits",
+                env="dev",
+                actor="t",
+                broker=broker,
+                backend=LiteLLMBackend(answer),
+                experiment=exp,
+            )
+        )
         while not deciding.is_set():
             await asyncio.sleep(0.01)
         task.cancel()

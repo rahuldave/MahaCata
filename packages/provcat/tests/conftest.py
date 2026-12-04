@@ -9,6 +9,7 @@
 
 Each test gets the marker of its folder, so "pytest -m unit" runs one kind.
 """
+
 import base64
 import hashlib
 import io
@@ -48,6 +49,7 @@ def pytest_collection_modifyitems(config, items):
             continue
         if kind in KINDS:
             item.add_marker(kind)
+
 
 SHA_A = "a" * 40
 SHA_B = "b" * 40
@@ -100,14 +102,30 @@ class FakeGithub:
                     code, msg = self.lfs_errors[o["oid"]]
                     out.append({"oid": o["oid"], "size": o["size"], "error": {"code": code, "message": msg}})
                 elif o["oid"] in self.lfs_actions:
-                    out.append({"oid": o["oid"], "size": o["size"], "actions": {"download": self.lfs_actions[o["oid"]]}})
+                    out.append(
+                        {"oid": o["oid"], "size": o["size"], "actions": {"download": self.lfs_actions[o["oid"]]}}
+                    )
                 elif o["oid"] in self.lfs:
-                    out.append({"oid": o["oid"], "size": o["size"], "actions": {"download": {
-                        "href": f"{self.api_url}/lfs-objects/{o['oid']}", "header": {"X-Lfs-Ticket": "t-" + o["oid"][:8]}}}})
+                    out.append(
+                        {
+                            "oid": o["oid"],
+                            "size": o["size"],
+                            "actions": {
+                                "download": {
+                                    "href": f"{self.api_url}/lfs-objects/{o['oid']}",
+                                    "header": {"X-Lfs-Ticket": "t-" + o["oid"][:8]},
+                                }
+                            },
+                        }
+                    )
                 else:
-                    out.append({"oid": o["oid"], "size": o["size"], "error": {"code": 404, "message": "Object does not exist"}})
-            return self.send(h, json.dumps({"transfer": self.lfs_transfer, "objects": out}).encode(), "application/vnd.git-lfs+json")
-        oid = path[len("/lfs-objects/"):]
+                    out.append(
+                        {"oid": o["oid"], "size": o["size"], "error": {"code": 404, "message": "Object does not exist"}}
+                    )
+            return self.send(
+                h, json.dumps({"transfer": self.lfs_transfer, "objects": out}).encode(), "application/vnd.git-lfs+json"
+            )
+        oid = path[len("/lfs-objects/") :]
         if oid not in self.lfs:
             return h.send_error(404)
         data = self.lfs[oid]
@@ -126,7 +144,7 @@ class FakeGithub:
                 found[sha] = self.commit_json(sha)
                 todo += self.history.get(sha, ("", []))[1]
         ordered = sorted(found.values(), key=lambda c: c["commit"]["committer"]["date"], reverse=True)
-        return ordered[(page - 1) * per_page: page * per_page]
+        return ordered[(page - 1) * per_page : page * per_page]
 
     def files(self, sha):
         return self.commits[sha]
@@ -143,51 +161,54 @@ class FakeGithub:
             return self.handle_lfs(h, path)
         if not path.startswith(prefix):
             return h.send_error(404)
-        rest = path[len(prefix):]
+        rest = path[len(prefix) :]
         kind = rest.split("/")[1] if rest.count("/") >= 1 else ""
         self.hits[kind or "repo"] += 1
         if rest == "":
             return self.send_json(h, {"default_branch": "main"})
         if kind == "git":
-            sub = rest[len("/git/"):]
-            if sub.startswith("ref/heads/") and sub[len("ref/heads/"):] in self.heads:
-                return self.send_json(h, {"object": {"type": "commit", "sha": self.heads[sub[len("ref/heads/"):]]}})
-            if sub.startswith("ref/tags/") and sub[len("ref/tags/"):] in self.tags:
-                typ, sha = self.tags[sub[len("ref/tags/"):]]
+            sub = rest[len("/git/") :]
+            if sub.startswith("ref/heads/") and sub[len("ref/heads/") :] in self.heads:
+                return self.send_json(h, {"object": {"type": "commit", "sha": self.heads[sub[len("ref/heads/") :]]}})
+            if sub.startswith("ref/tags/") and sub[len("ref/tags/") :] in self.tags:
+                typ, sha = self.tags[sub[len("ref/tags/") :]]
                 return self.send_json(h, {"object": {"type": typ, "sha": sha}})
-            if sub.startswith("tags/") and sub[len("tags/"):] in self.tag_objects:
-                return self.send_json(h, {"object": {"type": "commit", "sha": self.tag_objects[sub[len("tags/"):]]}})
+            if sub.startswith("tags/") and sub[len("tags/") :] in self.tag_objects:
+                return self.send_json(h, {"object": {"type": "commit", "sha": self.tag_objects[sub[len("tags/") :]]}})
             return h.send_error(404)
         if rest == "/commits":
             return self.send_json(h, self.log(q["sha"][0], int(q["per_page"][0]), int(q.get("page", ["1"])[0])))
         if kind == "commits" and "json" in accept:
-            return self.send_json(h, self.commit_json(rest[len("/commits/"):]))
+            return self.send_json(h, self.commit_json(rest[len("/commits/") :]))
         if kind == "commits":
-            ref = rest[len("/commits/"):]
+            ref = rest[len("/commits/") :]
             sha = next((s for s in self.commits if s.startswith(ref)), None) if len(ref) >= 7 else None
             if sha is None:
                 return h.send_error(404)
             return self.send(h, sha.encode(), "text/plain")
         if kind == "contents":
             sha = q["ref"][0]
-            target = rest[len("/contents/"):].strip("/")
+            target = rest[len("/contents/") :].strip("/")
             files = self.files(sha)
             if target in files:
                 if "raw" in accept:
                     return self.send(h, files[target], "application/octet-stream")
-                return self.send_json(h, {"type": "file", "name": target.rsplit("/", 1)[-1], "size": len(files[target])})
+                return self.send_json(
+                    h, {"type": "file", "name": target.rsplit("/", 1)[-1], "size": len(files[target])}
+                )
             pre = target + "/" if target else ""
             names = {}
             for f in files:
                 if f.startswith(pre):
-                    head = f[len(pre):].split("/")
+                    head = f[len(pre) :].split("/")
                     names[head[0]] = "file" if len(head) == 1 else "dir"
             if not names:
                 return h.send_error(404)
-            return self.send_json(h, [{"name": n, "type": t, "size": len(files.get(pre + n, b""))}
-                                      for n, t in sorted(names.items())])
+            return self.send_json(
+                h, [{"name": n, "type": t, "size": len(files.get(pre + n, b""))} for n, t in sorted(names.items())]
+            )
         if kind == "tarball":
-            sha = rest[len("/tarball/"):]
+            sha = rest[len("/tarball/") :]
             if self.tarball_redirect and "redirected" not in q:
                 h.send_response(302)
                 h.send_header("Location", f"{self.tarball_redirect}{path}?redirected=1")
@@ -339,8 +360,12 @@ def _container(image: str, port: int, inner: int, *args: str):
     have = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
     if have.returncode:
         pytest.skip(f"pull the emulator first: docker pull {image}")
-    cid = subprocess.run(["docker", "run", "-d", "--rm", "-p", f"127.0.0.1:{port}:{inner}", image, *args],
-                         capture_output=True, text=True, check=True).stdout.strip()
+    cid = subprocess.run(
+        ["docker", "run", "-d", "--rm", "-p", f"127.0.0.1:{port}:{inner}", image, *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
     for _ in range(100):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1)
@@ -362,8 +387,21 @@ def _stop(cid: str) -> None:
 def gcs_endpoint():
     port = _free_port()
     # The memory backend, because the file backend keeps no versions.
-    cid = _container(GCS_IMAGE, port, 4443, "-scheme", "http", "-port", "4443", "-backend", "memory",
-                     "-public-host", f"127.0.0.1:{port}", "-external-url", f"http://127.0.0.1:{port}")
+    cid = _container(
+        GCS_IMAGE,
+        port,
+        4443,
+        "-scheme",
+        "http",
+        "-port",
+        "4443",
+        "-backend",
+        "memory",
+        "-public-host",
+        f"127.0.0.1:{port}",
+        "-external-url",
+        f"http://127.0.0.1:{port}",
+    )
     yield f"http://127.0.0.1:{port}"
     _stop(cid)
 
@@ -371,8 +409,11 @@ def gcs_endpoint():
 @pytest.fixture(scope="session")
 def azurite_connection():
     port = _free_port()
-    cid = _container(AZURITE_IMAGE, port, 10000, "azurite-blob", "--blobHost", "0.0.0.0",
-                     "--skipApiVersionCheck", "--loose")
-    yield ("DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;"
-           f"AccountKey={AZURITE_KEY};BlobEndpoint=http://127.0.0.1:{port}/devstoreaccount1;")
+    cid = _container(
+        AZURITE_IMAGE, port, 10000, "azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--loose"
+    )
+    yield (
+        "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;"
+        f"AccountKey={AZURITE_KEY};BlobEndpoint=http://127.0.0.1:{port}/devstoreaccount1;"
+    )
     _stop(cid)

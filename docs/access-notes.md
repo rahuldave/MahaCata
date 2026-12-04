@@ -33,7 +33,7 @@ These notes describe how code uses provcat and provrun to read and write data. T
 Code names data only by logical URI. It opens a URI, reads it and closes it, as it does a local file. The lookup decides where the bytes are, and any other facts go in the catalog, not in the URI.
 
 ```python
-fs = catalog.fs()                      # an fsspec file system
+fs = catalog.fs()  # an fsspec file system
 with fs.open("data+table://acme/nlp/prod/corpora/wiki/part-0.parquet", "rb") as f:
     table = pyarrow.parquet.read_table(f)
 

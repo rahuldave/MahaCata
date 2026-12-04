@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "package": "jnterfaces",
+  "source_repository": "https://github.com/rahuldave/jnterfaces",
+  "source_revision": "9e1f22dbaa423c4990493b883462663c14564858",
+  "source_version": "v0.5.2",
+  "source_worktree_dirty": false,
+  "source_requested_commit": null,
+  "skills": [
+    "just"
+  ],
+  "skill_folders": [
+    "just"
+  ],
+  "extras": [
+    ".agents/install.just",
+    ".agents/tools_check.py"
+  ],
+  "merged_hooks": {},
+  "created_settings": [],
+  "seeds": {},
+  "managed_files": {
+    ".agents/install.just": "9c0e1dab2c134397da1c66a4e02288254d8125d57c54dd6a937eb6219d08d22d",
+    ".agents/skills/just/SKILL.md": "e209ff5399dec83e3af48587e9b3dcbe5aa979337ae675b17a9dbc595fc29937",
+    ".agents/skills/just/agents/openai.yaml": "c7ce3f44bded5f34dd32feb8fb1ce2d05b032cb31c7e8ceb74849e31bf4ab0fa",
+    ".agents/skills/just/assets/templates/agent-contract.just": "0d7bc8e190e4da64a1c3d59f06e9d7c990ba265272c97c051844b6df88a77f85",
+    ".agents/skills/just/assets/templates/browser-agent.just": "edfa2c9c7790ed0325dd573677ce0aba347a5b21af827911c5564f8a5157720a",
+    ".agents/skills/just/assets/templates/go.just": "1a032632727803acf2f6739ec3aa80acfca1cca62cdbac9fec7d31fd699bce32",
+    ".agents/skills/just/assets/templates/house-style.just": "463dd689459f1a890105943e1f0dd0cab9bbbd7c19a24af6a9924ba6dacd3db2",
+    ".agents/skills/just/assets/templates/npm-local-cache.just": "104b57b6f7492ab1c632e98cfa30e18d62e3f70c897858f0683784cba6a2dda1",
+    ".agents/skills/just/assets/templates/python-uv.just": "8d16f54021042bcdca4d7ba5b7532165f5525e9fd264cfc8fa564134ec7dd402",
+    ".agents/skills/just/assets/templates/rust-cargo.just": "c34885624e63e42d5699dcbbf730d6ecb77639a4aabaef4a76e4238bd5324120",
+    ".agents/skills/just/assets/templates/typescript-npm.just": "bea190d495b633430a21f59fa9859769154d37b9c0254ab3c4aa32d76c14a3cd",
+    ".agents/skills/just/references/command_contract.md": "62138a28ff8e1da80874c58de7bb4bc57b9d6a7b7d3a6c47e247a7cfabddba6b",
+    ".agents/tools_check.py": "0543e9d92d002724f2ec02330c43f0e05347470a4231323a762d1996b0bcdda8"
+  },
+  "claude_links": [
+    "just"
+  ]
+}
