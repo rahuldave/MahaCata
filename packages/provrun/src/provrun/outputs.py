@@ -5,6 +5,7 @@ It hashes each file in the output folder and writes one
 the bundle. A link or any other special file in the output folder fails the
 run, because the bundle holds plain files only.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass

@@ -11,10 +11,12 @@ def test_concurrent_puts_never_record_a_wrong_version(tmp_path):
     key = ["bucket", "obj"]
     bad = []
     for round_ in range(200):
+
         def writer(tag):
             def fill(tmp):
                 tmp.write_bytes(tag.encode() * 1000)
                 return tag
+
             cache.put("s3", key, fill)
 
         threads = [threading.Thread(target=writer, args=(f"r{round_}w{i}",)) for i in range(2)]
@@ -34,6 +36,7 @@ def test_another_file_of_the_same_size_and_time_is_not_taken_for_the_cached_one(
     # On Linux a file's time has a coarse tick, so two writers can give two files
     # the same size and time; the record of one must not vouch for the other.
     cache = LocalCache(tmp_path)
+
     def fill(tmp):
         tmp.write_bytes(b"a" * 10)
         return "v1"

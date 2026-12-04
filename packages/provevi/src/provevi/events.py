@@ -4,6 +4,7 @@ Each event is one line of canonical JSON. Each line holds the SHA-256 of the
 line before it, in ``prev``, so a changed, removed or reordered line breaks
 the chain. provevi owns this format; provrun decides what each event means.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -20,7 +21,7 @@ CONFIDENCE = ("observed", "parsed", "inferred", "verified")
 def canonical(
     obj: Any,  # A value JSON can hold; any other value is written as its str
 ) -> str:  # Its JSON with sorted keys, no spaces and ASCII only
-    """The canonical JSON of a value: sorted keys, no spaces, ASCII only."""
+    """Return the canonical JSON of a value, with sorted keys, no spaces and ASCII only."""
     # ASCII only, so no character in a value, such as U+2028, can split a line.
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, default=str)
 
@@ -28,12 +29,12 @@ def canonical(
 def sha256_bytes(
     data: bytes,  # The bytes to hash
 ) -> str:  # Their SHA-256, as 64 lowercase hex digits
-    """The SHA-256 of some bytes, as hex: how provevi names payloads and chains events."""
+    """Return the SHA-256 of some bytes as hex, which provevi uses to name payloads and chain events."""
     return hashlib.sha256(data).hexdigest()
 
 
 def now() -> str:  # Such as `2026-10-31T16:40:32.123456Z`
-    """The time of an event: UTC, to the microsecond, ending in Z."""
+    """Return the current event time in UTC, to the microsecond, ending in Z."""
     return datetime.now(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
@@ -45,7 +46,7 @@ class EvidenceEvent:
     seq: int  # The event's position in the run, from 0
     time: str  # The UTC time the event was written, as `now` gives it
     type: str  # What happened, such as `run_created` or `model_called`; provrun decides the types
-    component: str  # The part of provrun that wrote the event: a class such as `RunContext`, `agent`, or a name such as `tool:grep`
+    component: str  # Writer in provrun, such as `RunContext`, `agent`, or `tool:grep`
     actor: str  # The user or the service identity of the run
     refs: tuple[str, ...] = ()  # The logical URIs that the event is about, pinned or not
     data: dict = field(default_factory=dict)  # Small facts, such as a model name or a token count

@@ -20,6 +20,7 @@ modification time, the inode and the SHA-256 of the file it describes. If the
 time or the inode differs, as after the cache was copied, the file is hashed
 again and kept if the hash matches. On Linux a time's tick can be a few
 milliseconds, so the inode tells apart two files of one size from one tick.
+
 Writes of one key take its lock, so the last record describes the last file,
 and a read that saw the record change while it looked returns nothing. If the
 size differs, or the bytes differ from the hash, the file is fetched again. A
@@ -39,6 +40,7 @@ path is not safe to mount while something reads it. A snapshot, made by
 SHA-256 of its content, and makes the copy read-only. Nothing in provcat writes to a snapshot again, so a mount of
 one never changes.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -64,6 +66,7 @@ META = ".provcat"
 
 
 def default_root() -> Path:
+    """Return the default cache root directory from environment variables or home."""
     env = os.environ.get("PROVCAT_CACHE")
     if env:
         return Path(env)
@@ -72,6 +75,7 @@ def default_root() -> Path:
 
 
 def _fold(name: str) -> str:
+    """Normalize a path name to NFC and casefold it for twin detection."""
     return unicodedata.normalize("NFC", name).casefold()
 
 
@@ -92,6 +96,7 @@ def find_twins(paths: Iterable[tuple[str, ...]]) -> tuple[str, str] | None:
 
 
 def _sha256(p: Path) -> str:
+    """Compute the hexadecimal SHA-256 digest of a file."""
     h = hashlib.sha256()
     with p.open("rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
@@ -100,6 +105,7 @@ def _sha256(p: Path) -> str:
 
 
 def _digest(store: str, key: Iterable[str]) -> str:
+    """Return the SHA-256 digest identifying a store and key pair."""
     return hashlib.sha256("\0".join([store, *key]).encode()).hexdigest()
 
 
@@ -120,7 +126,7 @@ class LocalCache:
 
     def __init__(
         self,
-        root: str | Path | None = None,  # The cache folder; None takes PROVCAT_CACHE, then XDG_CACHE_HOME/provcat, then ~/.cache/provcat
+        root: str | Path | None = None,  # Cache folder; None uses PROVCAT_CACHE, XDG, or ~/.cache/provcat
     ):
         self.root = Path(root) if root else default_root()
 
@@ -133,15 +139,19 @@ class LocalCache:
         return self.root.joinpath(_check_segment(store), *[_check_segment(k) for k in key])
 
     def _record(self, kind: str, store: str, key: Iterable[str]) -> Path:
+        """Return the JSON metadata path for a cache record."""
         return self.root / META / kind / f"{_digest(store, key)}.json"
 
     def _tmpdir(self) -> Path:
+        """Ensure and return the temporary staging directory under the cache."""
         d = self.root / META / "tmp"
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def _write_atomic(self, dest: Path, fill: Callable[[Path], None],
-                      before_replace: Callable[[Path], None] | None = None) -> None:
+    def _write_atomic(
+        self, dest: Path, fill: Callable[[Path], None], before_replace: Callable[[Path], None] | None = None
+    ) -> None:
+        """Write to a temporary file and atomically replace the destination."""
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self._tmpdir(), prefix="f-")
@@ -162,6 +172,7 @@ class LocalCache:
 
     @staticmethod
     def _read_json(p: Path) -> dict | None:
+        """Read a JSON object from disk, returning None if missing or invalid."""
         try:
             data = json.loads(p.read_text())
             return data if isinstance(data, dict) else None
@@ -169,10 +180,12 @@ class LocalCache:
             return None
 
     def _write_json(self, p: Path, data: dict) -> None:
+        """Serialize a mapping as JSON and write it atomically to disk."""
         self._write_atomic(p, lambda t: t.write_text(json.dumps(data)))
 
     @staticmethod
     def _fingerprint(p: Path) -> dict:
+        """Return size, modification time, inode, and SHA-256 hash of a file."""
         st = p.stat()
         return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "ino": st.st_ino, "sha256": _sha256(p)}
 
@@ -225,7 +238,7 @@ class LocalCache:
         self,
         store: str,  # The store's name
         key: list[str],  # The path segments under the store
-        fill: Callable[[Path], str | None],  # Writes the file at the temporary path it is given, and may return its version
+        fill: Callable[[Path], str | None],  # Writes the temporary file and may return its version
         version: str | None = None,  # The version to record, when fill returns none
     ) -> Path:  # The cached file
         """Write a file with fill, then record its version.
@@ -237,11 +250,13 @@ class LocalCache:
         got: dict = {}
 
         def run(tmp: Path) -> None:
+            """Populate the temporary file and capture its version."""
             got["version"] = fill(tmp) or version
             if got["version"] is None:
                 raise StoreError(f"no version for {p}")
 
         def measure(tmp: Path) -> None:
+            """Record the file fingerprint before renaming it into place."""
             # Measure the temporary file, not p: another writer may replace p at any time.
             # A rename keeps the modification time, so the measure describes p after the rename.
             got["file"] = self._fingerprint(tmp)
@@ -253,8 +268,10 @@ class LocalCache:
             with self.lock(store, key):
                 self._record("meta", store, key).unlink(missing_ok=True)
                 self._write_atomic(p, run, measure)
-                self._write_json(self._record("meta", store, key),
-                                 {"store": store, "key": key, "version": got["version"], "file": got["file"]})
+                self._write_json(
+                    self._record("meta", store, key),
+                    {"store": store, "key": key, "version": got["version"], "file": got["file"]},
+                )
         except OSError as e:
             raise StoreError(f"cannot write {p} in the cache: {e}") from e
         return p
@@ -364,6 +381,7 @@ class LocalCache:
             raise StoreError(f"cannot lock {self.path(store, key)} in the cache: {e}") from e
 
     def _install(self, store: str, key: list[str], version: str, fill: Callable[[Path], None]) -> Path:
+        """Populate a temporary folder and atomically move it into the cache."""
         dest = self.path(store, key)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -444,6 +462,7 @@ def tree_digest(
 
 
 def kind_of(p: Path) -> str:
+    """Return whether a path is a folder or a file."""
     return "folder" if p.is_dir() and not p.is_symlink() else "file"
 
 
@@ -475,6 +494,7 @@ def _freeze(p: Path, *, top: bool = True) -> None:
 
 
 def _thaw(p: Path) -> None:
+    """Restore write permissions on a file or directory tree."""
     if p.is_dir():
         p.chmod(0o755)
         for f in p.rglob("*"):
@@ -492,6 +512,7 @@ def copy_readonly(src: Path, dest: Path) -> None:
 
 
 def _remove(p: Path) -> None:
+    """Make a cached file or directory writable and remove it."""
     _thaw(p)
     if p.is_dir():
         shutil.rmtree(p)
@@ -541,6 +562,7 @@ def snapshot(cache: LocalCache, src: Path, name: str) -> tuple[Path, str]:
 
 
 def tree_digest_or_none(p: Path) -> str | None:
+    """Return the tree digest of a path, or None if hashing fails."""
     try:
         return tree_digest(p)
     except (StoreError, OSError):

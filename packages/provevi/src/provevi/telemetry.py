@@ -2,21 +2,23 @@
 
 During a run, provrun turns off each path by which a library records or
 sends data, such as MLflow's autolog or LiteLLM's callbacks. The operator
-approves exceptions in a policy file, which this module reads and checks::
+approves exceptions in a policy file, which this module reads and checks.
 
-    version: 1
-    libraries:
-      pydantic-ai:
-        versions: ">=2.64,<2.65"    # the versions that were tested
-        telemetry: [logfire]        # the destinations its instrumentation may feed
-    destinations:
-      logfire:
-        kind: logfire               # logfire, otlp, mlflow or live
-        receives: usage             # names, usage or bodies
-        endpoint: https://logfire-us.pydantic.dev
-    hosts:
-      - logfire-us.pydantic.dev     # a host that a destination may send to
-      - .amazonaws.com              # a leading dot: any host under the domain
+```yaml
+version: 1
+libraries:
+  pydantic-ai:
+    versions: ">=2.64,<2.65"    # the versions that were tested
+    telemetry: [logfire]        # the destinations its instrumentation may feed
+destinations:
+  logfire:
+    kind: logfire               # logfire, otlp, mlflow or live
+    receives: usage             # names, usage or bodies
+    endpoint: https://logfire-us.pydantic.dev
+hosts:
+  - logfire-us.pydantic.dev     # a host that a destination may send to
+  - .amazonaws.com              # a leading dot: any host under the domain
+```
 
 A run file's ``telemetry`` section can narrow the policy with ``narrow``, but
 never widen it. ``attributes_for`` gives the span attributes that a
@@ -33,6 +35,7 @@ belongs to the firewall or the container that runs it.
 
 provrun applies the policy. This module only reads, checks and describes it.
 """
+
 from __future__ import annotations
 
 import functools
@@ -52,9 +55,26 @@ from .errors import ProveviError
 from .events import sha256_bytes
 
 __all__ = [
-    "BLOCKED", "LEVELS", "MLFLOW_DATABASES", "MODEL_KEYS", "PROBLEM", "RUN_MODEL_KEYS", "Destination", "Library",
-    "TelemetryPolicy", "attributes_for", "blocked_data", "distribution_of", "load_yaml", "normal_endpoint",
-    "otlp_traces_target", "plain_attribute", "plain_experiment", "plain_name", "plain_span_name", "span_libraries",
+    "BLOCKED",
+    "LEVELS",
+    "MLFLOW_DATABASES",
+    "MODEL_KEYS",
+    "PROBLEM",
+    "RUN_MODEL_KEYS",
+    "Destination",
+    "Library",
+    "TelemetryPolicy",
+    "attributes_for",
+    "blocked_data",
+    "distribution_of",
+    "load_yaml",
+    "normal_endpoint",
+    "otlp_traces_target",
+    "plain_attribute",
+    "plain_experiment",
+    "plain_name",
+    "plain_span_name",
+    "span_libraries",
     "split_body",
 ]
 
@@ -79,16 +99,38 @@ _DEFAULT_PORTS = {"http": 80, "https": 443, "postgresql": 5432, "mysql": 3306, "
 # A destination at the level "names" receives only these attributes. Every
 # attribute not named here, or under usage, counts as a body, so a new
 # attribute that a library adds never leaves the evidence by mistake.
-_NAMES = frozenset({
-    "gen_ai.operation.name", "gen_ai.system", "gen_ai.provider.name", "gen_ai.request.model",
-    "gen_ai.response.model", "gen_ai.response.id", "gen_ai.response.finish_reasons", "gen_ai.agent.name",
-    "gen_ai.tool.name", "gen_ai.tool.call.id", "mlflow.spanType", "mlflow.llm.model", "mlflow.llm.provider",
-    "provrun.run_id", "provrun.step", "provrun.component", "error.type", "server.address", "server.port",
-})
-_USAGE = frozenset({
-    "gen_ai.request.temperature", "gen_ai.request.max_tokens", "gen_ai.request.top_p",
-    "mlflow.chat.tokenUsage", "mlflow.llm.cost",
-})
+_NAMES = frozenset(
+    {
+        "gen_ai.operation.name",
+        "gen_ai.system",
+        "gen_ai.provider.name",
+        "gen_ai.request.model",
+        "gen_ai.response.model",
+        "gen_ai.response.id",
+        "gen_ai.response.finish_reasons",
+        "gen_ai.agent.name",
+        "gen_ai.tool.name",
+        "gen_ai.tool.call.id",
+        "mlflow.spanType",
+        "mlflow.llm.model",
+        "mlflow.llm.provider",
+        "provrun.run_id",
+        "provrun.step",
+        "provrun.component",
+        "error.type",
+        "server.address",
+        "server.port",
+    }
+)
+_USAGE = frozenset(
+    {
+        "gen_ai.request.temperature",
+        "gen_ai.request.max_tokens",
+        "gen_ai.request.top_p",
+        "mlflow.chat.tokenUsage",
+        "mlflow.llm.cost",
+    }
+)
 _USAGE_PREFIXES = ("gen_ai.usage.",)
 # A name is one word of these characters. A value with a space, or longer than
 # this, may hold text from a prompt, so it counts as a body.
@@ -97,6 +139,7 @@ _LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
 
 def _is_name(value: Any) -> bool:
+    """Return whether a value is allowed for a names-level attribute."""
     if isinstance(value, bool):
         return True
     if isinstance(value, int):
@@ -109,10 +152,12 @@ def _is_name(value: Any) -> bool:
 
 
 def _is_number(value: Any) -> bool:
+    """Return whether a value is an int or float, excluding bool."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _is_usage(value: Any) -> bool:
+    """Return whether a value is allowed for a usage-level attribute."""
     if _is_number(value):
         return True
     if isinstance(value, Mapping):
@@ -155,10 +200,10 @@ def attributes_for(
 
 def distribution_of(
     module: str,  # A module's dotted name, such as `opentelemetry.sdk.trace`
-) -> str | None:  # The distribution's name, as pip knows it, such as `opentelemetry-sdk`, or a guess; `None` for an empty name
+) -> str | None:  # Distribution name such as `opentelemetry-sdk`, a guess, or `None` if empty
     """Find the distribution that installed a module, to name a library in a report.
 
-    When it cannot tell, it guesses: a module that no distribution installed gives its own top name, as a
+    When it cannot tell, it guesses. A module that no distribution installed gives its own top name, as a
     program may name its own. To decide what the policy approves, use ``span_libraries``, which does not
     guess."""
     top = module.split(".")[0]
@@ -220,7 +265,7 @@ def span_libraries(
     """Find the names that the policy may know a span's library by.
 
     It gives the scope name only if a distribution of that name is installed and the name has no dot, and the
-    distribution whose files hold the scope's module. It does not guess: a scope whose module no installed
+    distribution whose files hold the scope's module. It does not guess. A scope whose module no installed
     distribution holds, or any scope when the installed packages cannot be read, gives no name, so the policy
     approves none of its spans. A process reads the installed packages once, and does not see a change to them
     after that; ``span_libraries.cache_clear()`` and the same call on ``_shipped`` and ``_files`` make it read
@@ -259,7 +304,8 @@ _NOT_PLAIN = re.compile(
     r"|(^|/)(?!(hf\.co|huggingface\.co|modelscope\.cn|registry\.ollama\.ai)/)([A-Za-z0-9_-]+\.)+[A-Za-z]{2,}\.?"
     r"(:\d+)?/|(^|/)[0-9.]*\.[0-9.]*(:\d+)?/|(^|/)[0-9A-F]*:[0-9A-F:]*:[0-9A-F]*/|(^|/)[^/:]+:\d+/"
     r"|(^|/)localhost\.?(:\d+)?/|(^|/)[^/@]+@[^/]+/",
-    re.IGNORECASE)
+    re.IGNORECASE,
+)
 # A path that does not start with "/" but is still a path: one with a hidden
 # part, such as home/someone/.ssh/id_rsa; one from a drive, such as C:/x; one
 # from a folder of the root, such as etc/passwd or run/secrets/x; one through
@@ -274,7 +320,8 @@ _PATH = re.compile(
     r"|htpasswd|kubeconfig|secrets?)$"
     r"|/[^/]*\.(pem|key|p12|pfx|ppk|crt|der|gpg|asc|env|json|ya?ml|toml|ini|cfg|conf|properties|txt|netrc|kdbx"
     r"|db|sqlite|tfstate|csv)(\.[^/]*)?$",
-    re.IGNORECASE)
+    re.IGNORECASE,
+)
 # A common API key or token, by its prefix and the run of characters that
 # follows it, so that a name such as hf_transfer or sk-learn is not one:
 # OpenAI and Anthropic (sk-), Stripe (sk_, rk_, pk_ with live or test),
@@ -282,11 +329,13 @@ _PATH = re.compile(
 # xapp-), AWS access keys (AKIA, ASIA), Google (AIza), Hugging Face (hf_),
 # npm (npm_), webhook secrets (whsec_) and JSON web tokens (eyJ). A shape
 # test cannot catch every secret.
-_KEY = re.compile(r"(^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{16,}|[srp]k_(live|test)_[A-Za-z0-9]{10,}"
-                  r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}"
-                  r"|xox[abposre]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[A-Z0-9]{16}"
-                  r"|AIza[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|whsec_[A-Za-z0-9]{20,}"
-                  r"|eyJ[A-Za-z0-9_-]{10,})")
+_KEY = re.compile(
+    r"(^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{16,}|[srp]k_(live|test)_[A-Za-z0-9]{10,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}"
+    r"|xox[abposre]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[A-Z0-9]{16}"
+    r"|AIza[A-Za-z0-9_-]{30,}|hf_[A-Za-z0-9]{30,}|npm_[A-Za-z0-9]{30,}|whsec_[A-Za-z0-9]{20,}"
+    r"|eyJ[A-Za-z0-9_-]{10,})"
+)
 # A span name below bodies: one word, or two, such as "chat gpt-4o".
 _SPAN_NAME = re.compile(r"[A-Za-z0-9_.:-]{1,200}( [A-Za-z0-9_.:-]{1,200})?")
 
@@ -298,14 +347,16 @@ def plain_name(
 ) -> bool:  # Whether a place below bodies may get the value
     """Tell whether a value is a plain name, which a place below bodies may get.
 
-    A plain name is a name, as the levels say, that holds no URL, no user and password, no setting such as
-    ``token=x``, no path from ``/``, no path that looks like one of a machine's files, such as
-    ``home/someone/.ssh/id_rsa`` or ``x/key.pem``, no part before a ``/`` that is a URL's scheme, a host or an
-    email, such as ``https:/host/x`` or ``x/host.com/a``, and no more than one ``/``, and none that starts
-    like a common API key, such as ``sk-`` or ``ghp_``. A secret or a path can pass the levels' test of a
-    name, so a place below bodies should get only plain names. A name such as ``ns:model@tag`` looks like
-    ``user:password@host``, so it is not plain. A whole number and a yes or no are plain, as they are names; a
-    number with a fraction is not, nor is an empty list.
+    A plain name is a name, as the levels say, with no URL, no user and password, no setting such as
+    ``token=x``, and no path from ``/``. It also has no path like a machine's files, such as
+    ``home/someone/.ssh/id_rsa`` or ``x/key.pem``, and no part before a ``/`` that is a URL scheme, host or
+    email, such as ``https:/host/x`` or ``x/host.com/a``. It may hold at most one ``/`` and may not start like
+    a common API key, such as ``sk-`` or ``ghp_``.
+
+    A secret or a path can pass the levels' test of a name, so a place below bodies should get only plain
+    names. A name such as ``ns:model@tag`` looks like ``user:password@host``, so it is not plain. A whole
+    number and a yes or no are plain, as they are names; a number with a fraction is not, nor is an empty
+    list.
 
     ``org/model`` is plain, and ``tmp/a/b`` is not. A model name such as ``openrouter/meta-llama/llama-3-70b``
     has two ``/`` too, so a text in declared may have more. It must pass every other test. Raises TypeError
@@ -315,8 +366,10 @@ def plain_name(
     if not _is_name(value) or (isinstance(value, (list, tuple)) and not value):
         return False
     texts = [value] if isinstance(value, str) else list(value) if isinstance(value, (list, tuple)) else []
-    return not any(_NOT_PLAIN.search(t) or _PATH.search(t) or _KEY.search(t)
-                   or (t.count("/") > 1 and t not in declared) for t in texts)
+    return not any(
+        _NOT_PLAIN.search(t) or _PATH.search(t) or _KEY.search(t) or (t.count("/") > 1 and t not in declared)
+        for t in texts
+    )
 
 
 #: The keys of a library's span whose value is a model's name, which may have
@@ -334,7 +387,7 @@ def plain_attribute(
     key: str,  # The attribute's or the data's key
     value: Any,  # Its value
     *,
-    model_keys: Collection[str] = MODEL_KEYS,  # The keys whose value is a model's name; RUN_MODEL_KEYS for provrun's own events
+    model_keys: Collection[str] = MODEL_KEYS,  # Keys holding a model name; `RUN_MODEL_KEYS` for provrun
 ) -> bool:  # Whether a place below bodies may get the value
     """Tell whether a value is a plain name for its key.
 
@@ -352,8 +405,10 @@ def plain_attribute(
 
 # An experiment's URI, or its pin: experiment://, then parts of name
 # characters, then perhaps ?at=commit: and a hash.
-_EXPERIMENT = re.compile(r"experiment://([A-Za-z0-9_][A-Za-z0-9_.-]{0,199}/){0,15}[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}"
-                         r"(\?at=commit:[0-9a-f]{7,128})?")
+_EXPERIMENT = re.compile(
+    r"experiment://([A-Za-z0-9_][A-Za-z0-9_.-]{0,199}/){0,15}[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}"
+    r"(\?at=commit:[0-9a-f]{7,128})?"
+)
 
 
 def plain_experiment(
@@ -366,10 +421,13 @@ def plain_experiment(
     branch, a host or any other setting is not plain."""
     if not isinstance(value, str) or _EXPERIMENT.fullmatch(value) is None:
         return False
-    path = value[len("experiment://"):].split("?", 1)[0]
+    path = value[len("experiment://") :].split("?", 1)[0]
     # A host's name is caught only before a "/", so each part is tested with one after it.
-    return (plain_name(path, declared=[path]) and plain_name(path + "/x", declared=[path + "/x"])
-            and all(plain_name(p) for p in path.split("/")))
+    return (
+        plain_name(path, declared=[path])
+        and plain_name(path + "/x", declared=[path + "/x"])
+        and all(plain_name(p) for p in path.split("/"))
+    )
 
 
 def plain_span_name(
@@ -378,8 +436,9 @@ def plain_span_name(
     """Tell whether a span's name is one that a place below bodies may get.
 
     It must be one or two words of name characters, such as ``chat gpt-4o``, each a plain name."""
-    return (isinstance(name, str) and _SPAN_NAME.fullmatch(name) is not None
-            and all(plain_name(w) for w in name.split(" ")))
+    return (
+        isinstance(name, str) and _SPAN_NAME.fullmatch(name) is not None and all(plain_name(w) for w in name.split(" "))
+    )
 
 
 def split_body(
@@ -441,7 +500,7 @@ class Destination:
     name: str  # The destination's name in the policy
     kind: str  # `logfire`, `otlp`, `mlflow` or `live`
     receives: str  # Its level, one of `LEVELS`
-    endpoint: str | None = None  # The URL it sends to; `None` for a live viewer, or an mlflow copy in the store's own file
+    endpoint: str | None = None  # Destination URL; `None` for live viewers or local mlflow copies
 
 
 @dataclass(frozen=True)
@@ -497,21 +556,32 @@ class TelemetryPolicy:
         for lib in libraries.values():
             for d in lib.telemetry:
                 if destinations[d].kind == "live":
-                    problems.append(f"library {lib.name!r} feeds {d!r}, a live viewer; a library's spans reach "
-                                    f"the viewer as span_recorded events")
+                    problems.append(
+                        f"library {lib.name!r} feeds {d!r}, a live viewer; a library's spans reach "
+                        f"the viewer as span_recorded events"
+                    )
         if problems:
             raise ProveviError(f"{source}: " + "; ".join(problems))
         return cls(libraries, destinations, hosts, source)
 
-    def to_dict(self) -> dict:  # `version`, `libraries` and `destinations` in name order, and `hosts` in the order given
+    def to_dict(
+        self,
+    ) -> dict:  # `version`, `libraries` and `destinations` in name order, and `hosts` in the order given
         """The policy as a document that from_dict reads back."""
         return {
             "version": POLICY_VERSION,
-            "libraries": {n: {"versions": lib.versions, "telemetry": list(lib.telemetry)}
-                          for n, lib in sorted(self.libraries.items())},
-            "destinations": {n: {k: v for k, v in (("kind", d.kind), ("receives", d.receives),
-                                                    ("endpoint", d.endpoint)) if v is not None}
-                             for n, d in sorted(self.destinations.items())},
+            "libraries": {
+                n: {"versions": lib.versions, "telemetry": list(lib.telemetry)}
+                for n, lib in sorted(self.libraries.items())
+            },
+            "destinations": {
+                n: {
+                    k: v
+                    for k, v in (("kind", d.kind), ("receives", d.receives), ("endpoint", d.endpoint))
+                    if v is not None
+                }
+                for n, d in sorted(self.destinations.items())
+            },
             "hosts": list(self.hosts),
         }
 
@@ -571,8 +641,8 @@ class TelemetryPolicy:
 
     def check_installed(
         self,
-        versions: Mapping[str, str] | None = None,  # Each distribution's version; `None` for the versions installed in this Python
-    ) -> list[str]:  # One problem each; empty when every approved library is at a version the policy names, or is not installed
+        versions: Mapping[str, str] | None = None,  # Distribution versions; `None` checks this Python
+    ) -> list[str]:  # Problems found; empty when installed libraries match the policy
         """Find each approved library that is installed at a version the policy does not name."""
         problems = []
         for name, lib in sorted(self.libraries.items()):
@@ -589,7 +659,7 @@ class TelemetryPolicy:
 
     def narrow(
         self,
-        section: Any,  # A run file's parsed `telemetry` section, with `libraries`, `destinations` and `hosts`; `None` keeps the policy
+        section: Any,  # Parsed `telemetry` section; `None` keeps the policy unchanged
         source: str = "the run file",  # Where the section came from, for messages and the new source
     ) -> TelemetryPolicy:  # The narrowed policy
         """Narrow the policy by a run file's telemetry section.
@@ -623,8 +693,9 @@ class TelemetryPolicy:
                 if receives not in LEVELS:
                     problems.append(f"destination {name!r} receives {receives!r}; use one of {', '.join(LEVELS)}")
                 elif LEVELS.index(receives) > LEVELS.index(base.receives):
-                    problems.append(f"destination {name!r} would receive {receives}, more than the policy's "
-                                    f"{base.receives}")
+                    problems.append(
+                        f"destination {name!r} would receive {receives}, more than the policy's {base.receives}"
+                    )
                 else:
                     destinations[name] = Destination(name, base.kind, receives, base.endpoint)
         libraries = {n: lib for n, lib in self.libraries.items()}
@@ -648,15 +719,16 @@ class TelemetryPolicy:
                     problems.append(f"library {raw!r} is a mapping")
                     continue
                 _keys(spec, {"telemetry"}, f"library {raw!r}", problems)
-                telemetry = _names(spec.get("telemetry", list(base.telemetry)), f"library {raw!r} telemetry",
-                                   problems)
+                telemetry = _names(spec.get("telemetry", list(base.telemetry)), f"library {raw!r} telemetry", problems)
                 for d in telemetry:
                     if d not in base.telemetry:
                         problems.append(f"library {raw!r} may not feed {d!r} under the policy")
                 libraries[name] = Library(name, base.versions, tuple(d for d in telemetry if d in base.telemetry))
         # A library keeps only the destinations that are still there.
-        libraries = {n: Library(n, lib.versions, tuple(d for d in lib.telemetry if d in destinations))
-                     for n, lib in libraries.items()}
+        libraries = {
+            n: Library(n, lib.versions, tuple(d for d in lib.telemetry if d in destinations))
+            for n, lib in libraries.items()
+        }
         hosts = self.hosts
         if "hosts" in section:
             hosts = _hosts(section["hosts"], "hosts", problems)
@@ -665,8 +737,11 @@ class TelemetryPolicy:
                     problems.append(f"host {h!r} is not allowed by the policy")
             # A destination on a host that the section cut goes too, as it
             # would send past the run's hosts; its libraries no longer feed it.
-            cut = {n for n, d in destinations.items()
-                   if d.endpoint is not None and _endpoint_problem(d.name, d.kind, d.endpoint, hosts) is not None}
+            cut = {
+                n
+                for n, d in destinations.items()
+                if d.endpoint is not None and _endpoint_problem(d.name, d.kind, d.endpoint, hosts) is not None
+            }
             # One that the section names itself is a mistake, not a cut.
             named = set(section.get("destinations") or {}) if isinstance(section.get("destinations"), dict) else set()
             for spec in (section.get("libraries") or {}).values() if isinstance(section.get("libraries"), dict) else ():
@@ -675,32 +750,36 @@ class TelemetryPolicy:
             for n in sorted(cut & named):
                 problems.append(f"destination {n!r} sends to a host that the section cuts from hosts")
             destinations = {n: d for n, d in destinations.items() if n not in cut}
-            libraries = {n: Library(n, lib.versions, tuple(d for d in lib.telemetry if d in destinations))
-                         for n, lib in libraries.items()}
+            libraries = {
+                n: Library(n, lib.versions, tuple(d for d in lib.telemetry if d in destinations))
+                for n, lib in libraries.items()
+            }
         if problems:
             raise ProveviError(f"{source}: " + "; ".join(problems))
         return TelemetryPolicy(libraries, destinations, hosts, f"{self.source}, narrowed by {source}")
 
     def _covers(self, entry: str) -> bool:
+        """Return whether this policy's hosts cover a host or domain entry."""
         if entry.startswith("."):
             return any(e.startswith(".") and (entry == e or entry.endswith(e)) for e in self.hosts)
         return self.allows_host(entry)
 
 
 def _allowed(host: str, entries: tuple[str, ...]) -> bool:
+    """Return whether a host matches any entry in an allowed host list."""
     host = host.lower().rstrip(".")
     return bool(host) and any(host == e or (e.startswith(".") and host.endswith(e)) for e in entries)
 
 
 def _no_duplicates(loader, node, deep=False):
+    """Construct a YAML mapping while rejecting duplicate keys."""
     import yaml
 
     seen = set()
     for key_node, _ in node.value:
         key = loader.construct_object(key_node, deep=deep)
         if key in seen:
-            raise yaml.constructor.ConstructorError(None, None, f"the key {key!r} is named twice",
-                                                    key_node.start_mark)
+            raise yaml.constructor.ConstructorError(None, None, f"the key {key!r} is named twice", key_node.start_mark)
         seen.add(key)
     return loader.construct_mapping(node, deep=deep)
 
@@ -714,6 +793,8 @@ def load_yaml(
     import yaml
 
     class StrictLoader(yaml.SafeLoader):
+        """Safe YAML loader that rejects duplicate mapping keys."""
+
         pass
 
     StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicates)
@@ -721,12 +802,14 @@ def load_yaml(
 
 
 def _keys(doc: dict, allowed: set[str], what: str, problems: list[str]) -> None:
+    """Record a problem for each key in doc not in allowed."""
     for k in doc:
         if k not in allowed:
             problems.append(f"{what} has an unknown key {k!r}")
 
 
 def _names(value: Any, what: str, problems: list[str]) -> list[str]:
+    """Validate a list of non-empty strings, recording a problem if invalid."""
     if value is None:
         return []
     if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
@@ -736,20 +819,24 @@ def _names(value: Any, what: str, problems: list[str]) -> list[str]:
 
 
 def _hosts(value: Any, what: str, problems: list[str]) -> tuple[str, ...]:
+    """Validate and normalize a list of host or domain patterns."""
     hosts = []
     for raw in _names(value, what, problems):
         h = raw.lower()
         dotted = h.startswith(".")
         labels = (h[1:] if dotted else h).split(".")
         if (not all(_LABEL.fullmatch(label) for label in labels)) or (dotted and len(labels) < 2):
-            problems.append(f"{what}: {raw!r} is not a host name; write api.example.com, or .example.com "
-                            "for each host under a domain")
+            problems.append(
+                f"{what}: {raw!r} is not a host name; write api.example.com, or .example.com "
+                "for each host under a domain"
+            )
         else:
             hosts.append(h)
     return tuple(hosts)
 
 
 def _destinations(value: Any, hosts: tuple[str, ...], problems: list[str]) -> dict[str, Destination]:
+    """Parse and validate policy destinations against allowed hosts."""
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -793,6 +880,7 @@ def _destinations(value: Any, hosts: tuple[str, ...], problems: list[str]) -> di
 
 
 def _libraries(value: Any, destinations: set[str], problems: list[str]) -> dict[str, Library]:
+    """Parse and validate policy library rules against known destinations."""
     if value is None:
         return {}
     if not isinstance(value, dict):
@@ -814,7 +902,7 @@ def _libraries(value: Any, destinations: set[str], problems: list[str]) -> dict[
                 raise InvalidSpecifier(repr(versions))
             SpecifierSet(versions)
         except InvalidSpecifier:
-            problems.append(f"library {raw!r} needs versions, such as \">=2.64,<2.65\", not {versions!r}")
+            problems.append(f'library {raw!r} needs versions, such as ">=2.64,<2.65", not {versions!r}')
             continue
         telemetry = _names(spec.get("telemetry"), f"library {raw!r} telemetry", problems)
         for d in telemetry:
@@ -824,8 +912,8 @@ def _libraries(value: Any, destinations: set[str], problems: list[str]) -> dict[
     return out
 
 
-
 def _scheme(url: str) -> str:
+    """Return the normalized URL scheme, stripping SQLAlchemy driver suffixes."""
     scheme = urlsplit(url).scheme.lower()
     base = scheme.split("+", 1)[0]
     # Only a database URL names a driver, as postgresql+psycopg does.
@@ -839,9 +927,11 @@ _PROTOCOLS = ("grpc", "http/protobuf", "http/json")
 # None of them names a server, a socket or a file, so the URL's place stays
 # its host. The normal form drops them.
 _SAFE_QUERY = {
-    "postgresql": {"sslmode": re.compile(r"disable|allow|prefer|require|verify-ca|verify-full"),
-                   "connect_timeout": re.compile(r"[0-9]{1,4}"),
-                   "application_name": re.compile(r"[A-Za-z0-9_.-]{1,64}")},
+    "postgresql": {
+        "sslmode": re.compile(r"disable|allow|prefer|require|verify-ca|verify-full"),
+        "connect_timeout": re.compile(r"[0-9]{1,4}"),
+        "application_name": re.compile(r"[A-Za-z0-9_.-]{1,64}"),
+    },
     "mysql": {"charset": re.compile(r"[a-z0-9_]{1,32}"), "connect_timeout": re.compile(r"[0-9]{1,4}")},
 }
 
@@ -850,6 +940,7 @@ _KEPT_QUERY = ("sslmode=",)
 
 
 def _safe_query(scheme: str, query: str) -> bool:
+    """Return whether every query parameter is allowed for a database scheme."""
     allowed = _SAFE_QUERY.get(scheme, {})
     seen = set()
     for item in query.split("&"):
@@ -870,13 +961,16 @@ def normal_endpoint(
     and the allowed settings of its query but sslmode, which stays, so that a policy can ask for TLS. A sqlite
     URL keeps only its path.
 
-    Raises ProveviError for anything that two URL parsers could read as two different places: a backslash, a
-    space, a control character or a #; a host that is not ASCII, because two standards of international names
-    read some hosts differently; a user in an http or https URL; a % in the host; a port of 0 or an empty
-    port; a path with . or .. segments or //; a query, which can name another server, as ?host= does, except
-    the settings in _SAFE_QUERY, such as sslmode=require; a host list; a relative sqlite path; an mssql URL
-    with no port or no database, which ODBC can read as the name of a data source. Also for a URL that is not
-    http, https or a database."""
+    Raises ProveviError for a URL that is not http, https or a database, or for anything that two URL parsers
+    could read as two different places. Rejected forms include:
+
+    - a backslash, a space, a control character or ``#``;
+    - a non-ASCII host, because two standards of international names read some hosts differently;
+    - a user in an http or https URL, a ``%`` in the host, a host list, or a port of 0 or empty;
+    - a path with ``.`` or ``..`` segments or ``//``, or a relative sqlite path;
+    - a query, which can name another server as ``?host=`` does, except the settings in ``_SAFE_QUERY``, such
+      as ``sslmode=require``;
+    - an mssql URL with no port or no database, which ODBC can read as the name of a data source."""
     if not isinstance(url, str) or _BAD_CHARS.search(url):
         raise ProveviError(f"{url!r}: an endpoint has no backslash, space, control character or #")
     if not url.isascii():
@@ -899,10 +993,14 @@ def normal_endpoint(
         raise ProveviError(f"{url!r}: an http or https endpoint names no user or password")
     if url.endswith("?") or (parts.query and not _safe_query(scheme, parts.query)):
         allowed = ", ".join(_SAFE_QUERY.get(scheme, ())) or "none"
-        raise ProveviError(f"{url!r}: an endpoint has no query, because a query can name another server; "
-                           f"the settings allowed for {scheme} are {allowed}")
+        raise ProveviError(
+            f"{url!r}: an endpoint has no query, because a query can name another server; "
+            f"the settings allowed for {scheme} are {allowed}"
+        )
     if scheme == "mssql" and (port is None or parts.path.strip("/") == ""):
-        raise ProveviError(f"{url!r}: write an mssql URL with a port and a database, so ODBC cannot read it as a data source")
+        raise ProveviError(
+            f"{url!r}: write an mssql URL with a port and a database, so ODBC cannot read it as a data source"
+        )
     hostport = parts.netloc.rpartition("@")[2]
     if hostport.endswith(":") or port == 0:
         raise ProveviError(f"{url!r}: write a port from 1 to 65535, or none")
@@ -919,6 +1017,7 @@ def normal_endpoint(
 
 
 def _path(url: str, path: str, keep_slash: bool = False) -> str:
+    """Validate a URL path and optionally strip trailing slashes."""
     segments = path.split("/")
     if "%" in path or any(seg in (".", "..") for seg in segments) or "//" in path.rstrip("/"):
         raise ProveviError(f"{url!r}: write the path with no %, no . or .. segments and no //")
@@ -926,6 +1025,7 @@ def _path(url: str, path: str, keep_slash: bool = False) -> str:
 
 
 def _endpoint_problem(name: str, kind: str, endpoint: str, hosts: tuple[str, ...]) -> str | None:
+    """Validate a destination endpoint against its kind and allowed hosts."""
     scheme = _scheme(endpoint)
     allowed = ("http", "https") + (MLFLOW_DATABASES if kind == "mlflow" else ())
     if scheme not in allowed:
@@ -953,14 +1053,20 @@ def otlp_traces_target(
 
     OTEL_EXPORTER_OTLP_TRACES_ENDPOINT wins, and is used as it is. Otherwise OTEL_EXPORTER_OTLP_ENDPOINT is
     used, with /v1/traces added over HTTP but not over gRPC. A variable that is set but empty counts as not
-    set. The protocol comes from OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, then OTEL_EXPORTER_OTLP_PROTOCOL, then
+    set. A gRPC endpoint written as host:port gets https://, or http:// when
+    OTEL_EXPORTER_OTLP_TRACES_INSECURE or OTEL_EXPORTER_OTLP_INSECURE is true.
+
+    The protocol comes from OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, then OTEL_EXPORTER_OTLP_PROTOCOL, then
     OTEL_TRACES_EXPORTER (otlp_proto_grpc or otlp_proto_http), and is http/protobuf, the specification's
-    default, otherwise. provrun must make the exporter of that protocol. A gRPC endpoint written as host:port
-    gets https://, or http:// when OTEL_EXPORTER_OTLP_TRACES_INSECURE or OTEL_EXPORTER_OTLP_INSECURE is true.
-    Raises ProveviError for a protocol that is not grpc, http/protobuf or http/json."""
-    protocol = (environ.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL") or environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
-                or {"otlp_proto_grpc": "grpc", "otlp_proto_http": "http/protobuf"}.get(
-                    (environ.get("OTEL_TRACES_EXPORTER") or "").strip().lower(), "http/protobuf"))
+    default, otherwise. provrun must make the exporter of that protocol. Raises ProveviError for a protocol
+    that is not grpc, http/protobuf or http/json."""
+    protocol = (
+        environ.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+        or environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
+        or {"otlp_proto_grpc": "grpc", "otlp_proto_http": "http/protobuf"}.get(
+            (environ.get("OTEL_TRACES_EXPORTER") or "").strip().lower(), "http/protobuf"
+        )
+    )
     protocol = protocol.strip().lower()
     if protocol not in _PROTOCOLS:
         raise ProveviError(f"OTLP protocol {protocol!r} is not one of {', '.join(_PROTOCOLS)}")
@@ -973,7 +1079,8 @@ def otlp_traces_target(
     else:
         return None
     if protocol == "grpc" and "://" not in url:
-        insecure = (environ.get("OTEL_EXPORTER_OTLP_TRACES_INSECURE") or environ.get("OTEL_EXPORTER_OTLP_INSECURE")
-                    or "").strip().lower() == "true"
+        insecure = (
+            environ.get("OTEL_EXPORTER_OTLP_TRACES_INSECURE") or environ.get("OTEL_EXPORTER_OTLP_INSECURE") or ""
+        ).strip().lower() == "true"
         url = ("http://" if insecure else "https://") + url
     return protocol, url

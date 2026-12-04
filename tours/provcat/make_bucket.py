@@ -1,4 +1,5 @@
 """Make an empty bucket on the tour's moto server, with versioning on."""
+
 import os
 import sys
 

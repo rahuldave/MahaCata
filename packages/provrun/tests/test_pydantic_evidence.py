@@ -1,12 +1,12 @@
 """The PydanticAI evidence capability: every model request and every tool, with fake models."""
+
 import asyncio
 from types import SimpleNamespace
 
 from pydantic import BaseModel
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import (ModelResponse, NativeToolCallPart, NativeToolReturnPart, TextPart,
-                                  ToolCallPart)
+from pydantic_ai.messages import ModelResponse, NativeToolCallPart, NativeToolReturnPart, TextPart, ToolCallPart
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from pydantic_ai.toolsets import FunctionToolset
 
@@ -82,11 +82,13 @@ def test_an_output_tool_is_recorded(tmp_path):
 
 def test_a_tool_the_provider_ran_is_recorded_as_parsed(tmp_path):
     def fn(messages, info):
-        return ModelResponse(parts=[
-            NativeToolCallPart("web_search", {"query": "q"}, tool_call_id="n1", provider_name="test"),
-            NativeToolReturnPart("web_search", {"hits": 3}, tool_call_id="n1", provider_name="test"),
-            TextPart("found 3"),
-        ])
+        return ModelResponse(
+            parts=[
+                NativeToolCallPart("web_search", {"query": "q"}, tool_call_id="n1", provider_name="test"),
+                NativeToolReturnPart("web_search", {"hits": 3}, tool_call_id="n1", provider_name="test"),
+                TextPart("found 3"),
+            ]
+        )
 
     ctx = recorder(tmp_path)
     Agent(FunctionModel(fn), capabilities=[evidence_capability(ctx)]).run_sync("go")
@@ -102,11 +104,13 @@ def test_a_tool_the_provider_ran_is_recorded_as_parsed(tmp_path):
 
 def test_a_tool_the_provider_ran_is_a_child_of_its_model_call(tmp_path, spans):
     def fn(messages, info):
-        return ModelResponse(parts=[
-            NativeToolCallPart("web_search", {"query": "q"}, tool_call_id="n1", provider_name="test"),
-            NativeToolReturnPart("web_search", {"hits": 3}, tool_call_id="n1", provider_name="test"),
-            TextPart("found 3"),
-        ])
+        return ModelResponse(
+            parts=[
+                NativeToolCallPart("web_search", {"query": "q"}, tool_call_id="n1", provider_name="test"),
+                NativeToolReturnPart("web_search", {"hits": 3}, tool_call_id="n1", provider_name="test"),
+                TextPart("found 3"),
+            ]
+        )
 
     ctx = recorder(tmp_path)
     Agent(FunctionModel(fn), capabilities=[evidence_capability(ctx)]).run_sync("go")
@@ -137,13 +141,13 @@ def test_a_deferred_call_is_not_a_failure(tmp_path):
         return ModelResponse(parts=[TextPart("ok")])
 
     ctx = recorder(tmp_path)
-    agent = Agent(FunctionModel(fn), output_type=[str, DeferredToolRequests],
-                  capabilities=[evidence_capability(ctx)])
+    agent = Agent(FunctionModel(fn), output_type=[str, DeferredToolRequests], capabilities=[evidence_capability(ctx)])
     agent.tool(later)
     first = agent.run_sync("go")
     assert isinstance(first.output, DeferredToolRequests)
-    agent.run_sync(message_history=first.all_messages(),
-                   deferred_tool_results=DeferredToolResults(approvals={"d1": True}))
+    agent.run_sync(
+        message_history=first.all_messages(), deferred_tool_results=DeferredToolResults(approvals={"d1": True})
+    )
     evs = events(tmp_path, ctx)
     assert "step_failed" not in [e.type for e in evs]
     calls = [e.data for e in evs if e.type == "tool_called"]
@@ -159,7 +163,8 @@ def test_model_called_names_the_model_that_answered(tmp_path):
 
     good = FunctionModel(lambda m, i: ModelResponse(parts=[TextPart("ok")]), model_name="good")
     ctx = recorder(tmp_path)
-    Agent(FallbackModel(FunctionModel(bad, model_name="bad"), good),
-          capabilities=[evidence_capability(ctx)]).run_sync("go")
+    Agent(FallbackModel(FunctionModel(bad, model_name="bad"), good), capabilities=[evidence_capability(ctx)]).run_sync(
+        "go"
+    )
     [model] = [e for e in events(tmp_path, ctx) if e.type == "model_called"]
     assert model.data["answered_by"] == "good"

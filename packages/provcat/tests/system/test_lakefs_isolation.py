@@ -10,6 +10,7 @@ keys, and each server refuses the other server's keys.
 - PROVCAT_SYSTEM_LAKEFS_DATA and PROVCAT_SYSTEM_LAKEFS_B_DATA: the blockstore
   paths, so cleanup deletes the storage folders too.
 """
+
 import os
 import uuid
 
@@ -30,10 +31,14 @@ def _need(var):
 @pytest.fixture
 def servers():
     a_url, b_url = _need("PROVCAT_SYSTEM_LAKEFS"), _need("PROVCAT_SYSTEM_LAKEFS_B")
-    a = LakefsBackend(a_url, os.environ.get("PROVCAT_SYSTEM_LAKEFS_PROFILE", "lakefs"),
-                      os.environ.get("PROVCAT_SYSTEM_LAKEFS_DATA"))
-    b = LakefsBackend(b_url, os.environ.get("PROVCAT_SYSTEM_LAKEFS_B_PROFILE", "lakefs-b"),
-                      os.environ.get("PROVCAT_SYSTEM_LAKEFS_B_DATA"))
+    a = LakefsBackend(
+        a_url, os.environ.get("PROVCAT_SYSTEM_LAKEFS_PROFILE", "lakefs"), os.environ.get("PROVCAT_SYSTEM_LAKEFS_DATA")
+    )
+    b = LakefsBackend(
+        b_url,
+        os.environ.get("PROVCAT_SYSTEM_LAKEFS_B_PROFILE", "lakefs-b"),
+        os.environ.get("PROVCAT_SYSTEM_LAKEFS_B_DATA"),
+    )
     yield a, b
     cleanup_all(a, b)  # server B is cleaned up even when server A fails
 
@@ -60,9 +65,15 @@ def test_one_lakefs_for_each_org_keeps_them_apart(servers, tmp_path):
             "lakefs-mixab": store(a, profile_b),
             "lakefs-mixba": store(b, profile_a),
         },
-        "schemes": {"t": {"parts": ["org", "repo", "env"], "rest": "path",
-                          "target": "lakefs-{org}://{repo}/{ref}/{path}", "ref": "{env}",
-                          "match": {"org": "[a-z0-9]{1,20}"}}},
+        "schemes": {
+            "t": {
+                "parts": ["org", "repo", "env"],
+                "rest": "path",
+                "target": "lakefs-{org}://{repo}/{ref}/{path}",
+                "ref": "{env}",
+                "match": {"org": "[a-z0-9]{1,20}"},
+            }
+        },
     }
     c = Catalog(cfg, cache_root=tmp_path / "cache")
 

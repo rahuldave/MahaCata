@@ -1,4 +1,5 @@
 """The example run files and policies load, and a spec refuses settings that can carry a key."""
+
 from pathlib import Path
 
 import pytest
@@ -38,5 +39,10 @@ def test_spec_refuses_setting_that_can_carry_a_key(setting):
 
 
 def test_spec_takes_ordinary_settings():
-    AgentSpec(name="a", backend="litellm", model="m", prompt="p",
-              settings={"max_tokens": 10, "temperature": 0, "reasoning_effort": "low"})
+    AgentSpec(
+        name="a",
+        backend="litellm",
+        model="m",
+        prompt="p",
+        settings={"max_tokens": 10, "temperature": 0, "reasoning_effort": "low"},
+    )

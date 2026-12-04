@@ -1,4 +1,5 @@
 """Make a read-only snapshot of one commit of the orders, for a program to read."""
+
 import sys
 
 from provcat import Catalog

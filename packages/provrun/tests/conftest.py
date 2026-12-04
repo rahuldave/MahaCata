@@ -14,8 +14,11 @@ def no_hooks(monkeypatch, tmp_path_factory):
     # none from the machine's own shell may reach a test.
     import os
 
-    for key in [k for k in os.environ if k.startswith(("OTEL_", "LOGFIRE_", "MLFLOW_", "LITELLM_"))
-                or k in ("ANTHROPIC_LOG", "OPENAI_LOG")]:
+    for key in [
+        k
+        for k in os.environ
+        if k.startswith(("OTEL_", "LOGFIRE_", "MLFLOW_", "LITELLM_")) or k in ("ANTHROPIC_LOG", "OPENAI_LOG")
+    ]:
         monkeypatch.delenv(key)
     monkeypatch.setattr(hooks, "DEFAULT_FILE", tmp_path_factory.mktemp("hooks") / "none.yaml")
     hooks._forget_process_app()

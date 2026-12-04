@@ -12,6 +12,7 @@ such as Foundry, starts a run, is asked about it later, and can cancel it:
 start returns at once and result waits for the task. It writes
 ``sandbox_started`` and ``sandbox_completed`` around the run.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -37,11 +38,11 @@ class RunResult:
     output: str  # The agent's answer, as text
     duration: float  # The run's time in seconds; an in-process backend sets it
     usage: dict[str, int] = field(default_factory=dict)  # The token counts, such as input_tokens and output_tokens
-    data: dict[str, Any] = field(default_factory=dict)  # More that a backend reports; the built-in backends leave it empty
+    data: dict[str, Any] = field(default_factory=dict)  # Extra data reported by a backend; built-ins leave it empty
 
 
 class Pieces:
-    """The pieces of one streamed model request: when the first came, and the text so far.
+    """The pieces of one streamed model request, with when the first came and the text so far.
 
     If the request fails partway, its ``step_failed`` holds the text that was
     already handed on, so the evidence has all that a viewer saw. A backend
@@ -165,23 +166,43 @@ class InProcessBackend(Backend):
         "Run the agent, between sandbox_started and sandbox_completed, within the timeout in agent.limits."
 
     async def _supervise(self, ctx: RunContext, agent: AgentSpec, run: RunSpec) -> RunResult:
+        """Run execute under timeout supervision and emit sandbox start and completion events."""
         name = self.__class__.__name__
-        ctx.recorder.emit("sandbox_started", name, refs=[ctx.run_uri],
-                          data={"agent": agent.name, "backend": self.name, "model": agent.model,
-                                "inputs": [i.agent_path for i in run.inputs]})
+        ctx.recorder.emit(
+            "sandbox_started",
+            name,
+            refs=[ctx.run_uri],
+            data={
+                "agent": agent.name,
+                "backend": self.name,
+                "model": agent.model,
+                "inputs": [i.agent_path for i in run.inputs],
+            },
+        )
         start = time.monotonic()
         with ctx.active():
             timeout = agent.limits.get("timeout")
             try:
                 result = await asyncio.wait_for(self.execute(ctx, agent, run), timeout)
             except BaseException as e:
-                ctx.recorder.emit("sandbox_completed", name, refs=[ctx.run_uri],
-                                  data={"status": "failed", "error": f"{e.__class__.__name__}: {e}",
-                                        "duration": time.monotonic() - start})
+                ctx.recorder.emit(
+                    "sandbox_completed",
+                    name,
+                    refs=[ctx.run_uri],
+                    data={
+                        "status": "failed",
+                        "error": f"{e.__class__.__name__}: {e}",
+                        "duration": time.monotonic() - start,
+                    },
+                )
                 raise
         result.duration = time.monotonic() - start
-        ctx.recorder.emit("sandbox_completed", name, refs=[ctx.run_uri],
-                          data={"status": "completed", "duration": result.duration, "usage": result.usage})
+        ctx.recorder.emit(
+            "sandbox_completed",
+            name,
+            refs=[ctx.run_uri],
+            data={"status": "completed", "duration": result.duration, "usage": result.usage},
+        )
         return result
 
     async def start(

@@ -1,4 +1,5 @@
 """provr's exit codes, as docs/provrun.md's table of the command `provr` gives them."""
+
 import json
 from pathlib import Path
 

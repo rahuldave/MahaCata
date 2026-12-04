@@ -1,4 +1,5 @@
 """The MLflow destination: a sealed run is copied into the place the policy approves, and only there."""
+
 import json
 import os
 import socket
@@ -52,9 +53,15 @@ def test_a_sealed_run_is_copied_into_the_store_s_own_file_at_the_level(catalog, 
     assert {"run", "model_called"} <= set(spans)
     assert not [k for k in spans["model_called"].attributes if k.startswith("gen_ai.usage.")]
     [route] = created(out)["destinations"]
-    assert route == {"kind": "mlflow", "variable": "MLFLOW_TRACKING_URI", "url": "<the store's own file>",
-                     "destination": "own", "receives": "names", "sending": True,
-                     "note": "copied into MLflow after the run is sealed"}
+    assert route == {
+        "kind": "mlflow",
+        "variable": "MLFLOW_TRACKING_URI",
+        "url": "<the store's own file>",
+        "destination": "own",
+        "receives": "names",
+        "sending": True,
+        "note": "copied into MLflow after the run is sealed",
+    }
 
 
 def test_an_approved_tracking_uri_gets_the_copy_with_usage(catalog, runs, store, tmp_path, monkeypatch):
@@ -82,9 +89,15 @@ def test_a_tracking_uri_the_policy_does_not_approve_gets_nothing(catalog, runs, 
 
 
 def test_no_variable_and_no_own_place_is_no_destination(catalog, runs, store):
-    policy = TelemetryPolicy.from_dict({"version": 1, "destinations": {
-        "elsewhere": {"kind": "mlflow", "receives": "names", "endpoint": "https://mlflow.example"}},
-        "hosts": ["mlflow.example"]})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "destinations": {
+                "elsewhere": {"kind": "mlflow", "receives": "names", "endpoint": "https://mlflow.example"}
+            },
+            "hosts": ["mlflow.example"],
+        }
+    )
     out = run(catalog, runs, store=store, policy=policy)
     assert out.mlflow is None and created(out)["destinations"] == []
 
@@ -105,8 +118,12 @@ def test_a_copy_that_fails_warns_and_keeps_the_run(catalog, runs, store, monkeyp
     with pytest.warns(UserWarning, match="was not copied into MLflow: MLflow cannot be reached"):
         out = run(catalog, runs, store=store, policy=own())
     assert out.status == "completed"
-    assert out.mlflow == {"destination": "own", "receives": "names", "copied": False,
-                          "error": "MLflow cannot be reached"}
+    assert out.mlflow == {
+        "destination": "own",
+        "receives": "names",
+        "copied": False,
+        "error": "MLflow cannot be reached",
+    }
 
 
 def test_any_error_of_the_copy_never_raises(catalog, runs, store, monkeypatch):
@@ -139,8 +156,13 @@ def test_a_server_that_does_not_answer_is_given_up_in_time(catalog, runs, store,
         uri = f"http://127.0.0.1:{silent.getsockname()[1]}"
         monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
         monkeypatch.setattr(destinations, "COPY_SECONDS", 5)
-        policy = TelemetryPolicy.from_dict({"version": 1, "destinations": {
-            "server": {"kind": "mlflow", "receives": "names", "endpoint": uri}}, "hosts": ["127.0.0.1"]})
+        policy = TelemetryPolicy.from_dict(
+            {
+                "version": 1,
+                "destinations": {"server": {"kind": "mlflow", "receives": "names", "endpoint": uri}},
+                "hosts": ["127.0.0.1"],
+            }
+        )
         start = time.monotonic()
         with pytest.warns(UserWarning, match="took more than 5 seconds"):
             out = run(catalog, runs, store=store, policy=policy)
@@ -151,9 +173,13 @@ def test_a_server_that_does_not_answer_is_given_up_in_time(catalog, runs, store,
 def test_a_variable_that_would_redirect_the_copy_is_refused_as_the_run_starts(catalog, runs, store, monkeypatch):
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.example")
     monkeypatch.setenv("HTTPS_PROXY", "http://user:s3cret@proxy.example:3128")
-    policy = TelemetryPolicy.from_dict({"version": 1, "destinations": {
-        "server": {"kind": "mlflow", "receives": "names", "endpoint": "https://mlflow.example"}},
-        "hosts": ["mlflow.example"]})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "destinations": {"server": {"kind": "mlflow", "receives": "names", "endpoint": "https://mlflow.example"}},
+            "hosts": ["mlflow.example"],
+        }
+    )
     out = run(catalog, runs, store=store, policy=policy)
     assert out.mlflow is None
     [route] = created(out)["destinations"]
@@ -202,9 +228,13 @@ def test_the_copy_gets_the_policy_as_the_run_narrowed_it(monkeypatch, tmp_path):
     import subprocess
     from types import SimpleNamespace
 
-    policy = TelemetryPolicy.from_dict({"version": 1, "destinations": {
-        "srv": {"kind": "mlflow", "receives": "names", "endpoint": "https://mlflow.example"}},
-        "hosts": ["api.openai.com", "mlflow.example"]}).narrow({"hosts": ["api.openai.com"]})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "destinations": {"srv": {"kind": "mlflow", "receives": "names", "endpoint": "https://mlflow.example"}},
+            "hosts": ["api.openai.com", "mlflow.example"],
+        }
+    ).narrow({"hosts": ["api.openai.com"]})
     sent = {}
 
     def fake(cmd, input, **kw):
@@ -222,3 +252,45 @@ def test_relative_paths_still_copy(catalog, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     out = run(catalog, Path("runs"), store=SqliteStore(Path("e.db")), policy=own())
     assert out.mlflow["copied"] is True, out.mlflow
+
+
+def test_copy_subprocess_entrypoint_handles_success_and_error(tmp_path, monkeypatch, capsys):
+    import base64
+    import io
+    import pickle
+    import sys
+    from dataclasses import asdict
+    from provevi import ProveviError, mlflow_copy
+    from provevi.mlflow_copy import MlflowCopy
+    from provrun import _copy
+
+    policy_b64 = base64.b64encode(pickle.dumps(own())).decode()
+    fake_copy = MlflowCopy(
+        run_id="run-1",
+        destination="own",
+        level="bodies",
+        tracking_uri="sqlite:///e.db",
+        experiment_id="1",
+        mlflow_run_id="r1",
+        trace_id="t1",
+        spans=2,
+    )
+    monkeypatch.setattr(mlflow_copy, "copy_run", lambda store, run_id, policy, folder: fake_copy)
+    req = {
+        "store": {"kind": "file", "root": str(tmp_path)},
+        "run_id": "run-1",
+        "policy": policy_b64,
+        "folder": str(tmp_path),
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(req)))
+    assert _copy.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"copy": asdict(fake_copy)}
+
+    def boom(*a, **kw):
+        raise ProveviError("denied")
+
+    monkeypatch.setattr(mlflow_copy, "copy_run", boom)
+    req["store"] = {"kind": "sqlite", "path": str(tmp_path / "e.db")}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(req)))
+    assert _copy.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"error": "denied"}

@@ -1,4 +1,5 @@
 """Catalog.open_file, and the fsspec file system over the catalog."""
+
 import json
 
 import fsspec
@@ -44,8 +45,9 @@ def cat(tmp_path):
     (root / "ds" / "sub").mkdir(parents=True)
     (root / "ds" / "a.csv").write_bytes(b"0123456789")
     (root / "ds" / "sub" / "b.csv").write_bytes(b"B")
-    yield Catalog({"stores": {"files": {"driver": "file", "root": str(root)}}, "schemes": SCHEMES},
-                  cache_root=tmp_path / "cache")
+    yield Catalog(
+        {"stores": {"files": {"driver": "file", "root": str(root)}}, "schemes": SCHEMES}, cache_root=tmp_path / "cache"
+    )
     for s in list(_registry):
         if isinstance(_registry[s], type) and issubclass(_registry[s], CatalogFileSystem):
             del _registry[s]
@@ -56,8 +58,9 @@ SEEN = []
 
 def rec(ctx, req, next):
     out = next(req)
-    SEEN.append((req.spot, str(req.physical) if req.physical else None,
-                 {k: v for k, v in req.args.items() if k != "metadata"}))
+    SEEN.append(
+        (req.spot, str(req.physical) if req.physical else None, {k: v for k, v in req.args.items() if k != "metadata"})
+    )
     return out
 
 
@@ -211,9 +214,13 @@ def test_a_physical_uri_works_on_the_object_but_is_not_registered(cat):
 
 
 def test_a_scheme_that_fsspec_knows_is_refused(tmp_path):
-    c = Catalog({"stores": {"files": {"driver": "file", "root": str(tmp_path)}},
-                 "schemes": {"memory": {"parts": ["name"], "target": "files:///{name}"}}},
-                cache_root=tmp_path / "c")
+    c = Catalog(
+        {
+            "stores": {"files": {"driver": "file", "root": str(tmp_path)}},
+            "schemes": {"memory": {"parts": ["name"], "target": "files:///{name}"}},
+        },
+        cache_root=tmp_path / "c",
+    )
     with pytest.raises(ConfigError, match="'memory' is already an fsspec protocol"):
         c.fs()
     assert c.fs(register=False).catalog is c
@@ -233,6 +240,7 @@ def test_a_catalog_of_another_app_cannot_take_a_scheme_over(cat, tmp_path):
         def hook(ctx, req, next):
             seen[name] += 1
             return next(req)
+
         return hook
 
     a = Catalog(cat.config, cache_root=tmp_path / "a", hooks={"*": [count("a")]}, app="tenantA")
@@ -301,8 +309,7 @@ def test_lines_and_whole_reads_run_one_hook_each(hooked, tmp_path):
     hooked(rec)
     (tmp_path / "root").mkdir()
     (tmp_path / "root" / "l.txt").write_bytes(b"one\ntwo\nthree")
-    c = Catalog({"stores": {"files": {"driver": "file", "root": str(tmp_path / "root")}}},
-                cache_root=tmp_path / "c")
+    c = Catalog({"stores": {"files": {"driver": "file", "root": str(tmp_path / "root")}}}, cache_root=tmp_path / "c")
     with c.open_file("files:///l.txt") as f:
         assert list(f) == [b"one\n", b"two\n", b"three"]
         f.seek(0)

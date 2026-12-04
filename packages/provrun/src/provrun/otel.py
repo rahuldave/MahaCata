@@ -8,6 +8,7 @@ which has no release and no schema URL yet. So provrun claims no schema URL,
 and keeps the names here, in one place, to change them together. When no
 tracer provider is set, the spans record nothing and cost little.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -69,8 +70,13 @@ def run(run_id: str, agent: str) -> Iterator[trace.Span]:
     """The root span of one run, current while the run goes on, so that each
     top-level step is its child. It starts a new trace, even inside a span of
     the caller's, so that a run is one trace of its own."""
-    attributes = {"provrun.run_id": run_id, "provrun.step": "run", "provrun.component": "runner",
-                  "gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": agent}
+    attributes = {
+        "provrun.run_id": run_id,
+        "provrun.step": "run",
+        "provrun.component": "runner",
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": agent,
+    }
     with _tracer.start_as_current_span("run", context=Context(), attributes=attributes) as s:
         if s.is_recording():
             OURS.add(s.get_span_context().span_id)
@@ -78,6 +84,7 @@ def run(run_id: str, agent: str) -> Iterator[trace.Span]:
 
 
 def annotate(s: trace.Span, data: dict) -> None:
+    """Copy known scalar GenAI attributes from step data onto span s."""
     for key, name in _ATTRIBUTES.items():
         value = data.get(key)
         if isinstance(value, (str, int, float, bool)):
@@ -99,5 +106,8 @@ def ids(s: trace.Span) -> dict:
     if not ctx.is_valid or not s.is_recording():
         return {}
     parent = s.parent
-    return {"trace_id": format(ctx.trace_id, "032x"), "span_id": format(ctx.span_id, "016x"),
-            "parent_span_id": format(parent.span_id, "016x") if parent is not None and parent.is_valid else None}
+    return {
+        "trace_id": format(ctx.trace_id, "032x"),
+        "span_id": format(ctx.span_id, "016x"),
+        "parent_span_id": format(parent.span_id, "016x") if parent is not None and parent.is_valid else None,
+    }

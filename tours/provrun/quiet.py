@@ -1,5 +1,6 @@
 """A program that switches on a library's own telemetry before it starts a
 run: a LiteLLM callback, and the root logger at DEBUG, writing to a file."""
+
 import logging
 import os
 

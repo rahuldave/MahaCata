@@ -11,6 +11,8 @@ dependencies = [
 
 [tool.uv]
 package = false
+# tool.uv.default-groups is a part of python, the python profile, from jnprofile-python at 310c1f5. The record is parts."pyproject.toml" in .agents/stack.json.
+default-groups = "all"
 
 [tool.uv.workspace]
 members = ["packages/*"]
@@ -28,6 +30,7 @@ markers = [
     "integration: servers on this machine, such as moto and the cloud emulators",
     "system: real services on the network; set the environment variable named in the test",
 ]
+pythonpath = ["."]
 
 [dependency-groups]
 dev = [
@@ -46,7 +49,14 @@ dev = [
 docs = [
     "smalldocs>=0.5.6",
 ]
+lint = [
+    "ruff>=0.17.6",
+]
 system = [
     "azure-mgmt-resource>=26.0.0",
     "azure-mgmt-storage>=25.3.0",
+]
+test = [
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
 ]

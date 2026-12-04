@@ -28,19 +28,22 @@ def test_selector_value_may_hold_colons():
     assert parse("x://a/b?at=ts:2026-01-01T10:00:00").selector.value == "2026-01-01T10:00:00"
 
 
-@pytest.mark.parametrize("bad", [
-    "noscheme",
-    "S3://bucket/key",
-    "s3://bucket/../etc",
-    "s3://bucket/a/./b",
-    "s3://bucket/a%2Fb",
-    "s3://bucket/a/%2E%2E/b",
-    "s3://bucket/a//b",
-    "s3://bucket/a#frag",
-    "s3://bucket/a?x=1",
-    "s3://bucket/a?at=nokind",
-    "s3://bucket/a?at=branch:x&y=2",
-])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "noscheme",
+        "S3://bucket/key",
+        "s3://bucket/../etc",
+        "s3://bucket/a/./b",
+        "s3://bucket/a%2Fb",
+        "s3://bucket/a/%2E%2E/b",
+        "s3://bucket/a//b",
+        "s3://bucket/a#frag",
+        "s3://bucket/a?x=1",
+        "s3://bucket/a?at=nokind",
+        "s3://bucket/a?at=branch:x&y=2",
+    ],
+)
 def test_rejects(bad):
     with pytest.raises(UriError):
         parse(bad)

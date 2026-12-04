@@ -1,4 +1,5 @@
 """Telemetry control: the policy, the environment and provrun's providers."""
+
 import asyncio
 import json
 import os
@@ -21,8 +22,9 @@ AGENT = AgentSpec(name="q", backend="litellm", model="openai/gpt-x", prompt="p")
 POLICY = {
     "version": 1,
     "libraries": {"litellm": {"versions": ">=1", "telemetry": ["collector"]}},
-    "destinations": {"collector": {"kind": "otlp", "receives": "usage",
-                                   "endpoint": "https://collector.example/v1/traces"}},
+    "destinations": {
+        "collector": {"kind": "otlp", "receives": "usage", "endpoint": "https://collector.example/v1/traces"}
+    },
     "hosts": ["api.openai.com", "collector.example"],
 }
 
@@ -36,6 +38,7 @@ def watched():
 
 def seeing(seen):
     """A LiteLLM backend whose model call keeps a copy of the watched variables."""
+
     async def acompletion(**kw):
         seen.append(watched())
         choice = SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")
@@ -46,8 +49,9 @@ def seeing(seen):
 
 def run(catalog, runs, env="dev", **kw):
     kw.setdefault("backend", seeing([]))
-    return asyncio.run(run_agent(AGENT, catalog=catalog, runs_root=runs, org="acme", domain="benefits",
-                                 env=env, actor="tester", **kw))
+    return asyncio.run(
+        run_agent(AGENT, catalog=catalog, runs_root=runs, org="acme", domain="benefits", env=env, actor="tester", **kw)
+    )
 
 
 def created(out):
@@ -60,15 +64,23 @@ def policy_file(tmp_path, doc=POLICY):
     return p
 
 
-NOISY = {"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector.example:4318", "OTEL_SDK_DISABLED": "true",
-         "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer s3cr3t-otlp",
-         "OTEL_TRACES_EXPORTER": "console", "LOGFIRE_TOKEN": "s3cr3t-token", "LITELLM_LOG": "DEBUG",
-         "LITELLM_MODE": "DEV", "ANTHROPIC_LOG": "debug"}
+NOISY = {
+    "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector.example:4318",
+    "OTEL_SDK_DISABLED": "true",
+    "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer s3cr3t-otlp",
+    "OTEL_TRACES_EXPORTER": "console",
+    "LOGFIRE_TOKEN": "s3cr3t-token",
+    "LITELLM_LOG": "DEBUG",
+    "LITELLM_MODE": "DEV",
+    "ANTHROPIC_LOG": "debug",
+}
 
 
-URLS = {"MLFLOW_TRACKING_URI": "postgresql://mlflow:pa55word@db.example:5432/mlflow?sslkey=k3y",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://user:pw@collector.example/v1/traces?token=t0ken#frag",
-        "LITELLM_MASTER_KEY": "sk-m4ster"}
+URLS = {
+    "MLFLOW_TRACKING_URI": "postgresql://mlflow:pa55word@db.example:5432/mlflow?sslkey=k3y",
+    "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://user:pw@collector.example/v1/traces?token=t0ken#frag",
+    "LITELLM_MASTER_KEY": "sk-m4ster",
+}
 
 
 def test_a_run_keeps_the_variables_and_records_them(catalog, runs, monkeypatch):
@@ -80,15 +92,25 @@ def test_a_run_keeps_the_variables_and_records_them(catalog, runs, monkeypatch):
     [env] = seen
     for k, v in telemetry.SETTINGS.items():
         assert env[k] == v
-    for k in ("OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_HEADERS", "OTEL_SDK_DISABLED",
-              "OTEL_TRACES_EXPORTER", "LOGFIRE_TOKEN", "ANTHROPIC_LOG"):
+    for k in (
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_SDK_DISABLED",
+        "OTEL_TRACES_EXPORTER",
+        "LOGFIRE_TOKEN",
+        "ANTHROPIC_LOG",
+    ):
         assert env[k] == NOISY[k]  # kept as the user set it
     assert {k: os.environ.get(k) for k in NOISY} == NOISY  # the settings put back after the run
     record = created(out)
     assert record["policy"] == TelemetryPolicy.deny_all().digest()
     assert record["variables"] == {
-        "LOGFIRE_TOKEN": None, "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector.example:4318",
-        "OTEL_EXPORTER_OTLP_HEADERS": None, "OTEL_SDK_DISABLED": None, "OTEL_TRACES_EXPORTER": None}
+        "LOGFIRE_TOKEN": None,
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector.example:4318",
+        "OTEL_EXPORTER_OTLP_HEADERS": None,
+        "OTEL_SDK_DISABLED": None,
+        "OTEL_TRACES_EXPORTER": None,
+    }
     assert record["overridden"] == {"LITELLM_LOG": "DEBUG", "LITELLM_MODE": "DEV"}
     text = (out.folder / "evidence" / "events.jsonl").read_text()
     assert "s3cr3t" not in text  # a token or a header by its name only
@@ -101,34 +123,38 @@ def test_a_place_is_recorded_without_its_credentials(catalog, runs, monkeypatch)
     assert created(out)["variables"] == {
         "LITELLM_MASTER_KEY": None,
         "MLFLOW_TRACKING_URI": "postgresql://db.example:5432",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://collector.example"}
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://collector.example",
+    }
     text = (out.folder / "evidence" / "events.jsonl").read_text()
     assert not [secret for secret in ("pa55word", "k3y", "pw@", "t0ken", "frag", "m4ster") if secret in text]
 
 
-@pytest.mark.parametrize("value, recorded", [
-    ("sqlite:////var/data/mlflow.db", "sqlite:<path not recorded>"),
-    ("file:///home/someone/mlruns", "file:<path not recorded>"),
-    ("databricks", "databricks"),
-    ("databricks-uc", "databricks-uc"),
-    ("http://[::1]:4318/v1/traces", "http://[::1]:4318"),
-    ("http://h:notaport/x", "<not recorded: not a valid URL>"),
-    ("https://h.example?key=x", "https://h.example"),
-    # The review's forms: each would keep a secret.
-    ("user:secretpw@collector:4317", "<not recorded: not a URL>"),
-    ("tok123@collector:4317", "<not recorded: not a URL>"),
-    ("//u:pw@host:4317/x", "<not recorded: not a URL>"),
-    ("dns:///u:pw@h", "<not recorded: not a URL>"),
-    ("https://hooks.example/services/T00/B00/XXXXSECRET", "https://hooks.example"),
-    ("https://h.example/p;token=abc", "https://h.example"),
-    ("http://user:p/ss@host:4318", "<not recorded: not a valid URL>"),
-    ("sk-ant-abc123", "<not recorded: not a URL>"),
-    # The second review's forms.
-    ("http://alice:1234?@mlflow.internal", "<not recorded: not a URL>"),
-    ("http://alice:99#x@host/", "<not recorded: not a URL>"),
-    ("alice:hunter2", "<not recorded: not a URL>"),
-    ("localhost:5000", "<not recorded: not a URL>"),
-])
+@pytest.mark.parametrize(
+    "value, recorded",
+    [
+        ("sqlite:////var/data/mlflow.db", "sqlite:<path not recorded>"),
+        ("file:///home/someone/mlruns", "file:<path not recorded>"),
+        ("databricks", "databricks"),
+        ("databricks-uc", "databricks-uc"),
+        ("http://[::1]:4318/v1/traces", "http://[::1]:4318"),
+        ("http://h:notaport/x", "<not recorded: not a valid URL>"),
+        ("https://h.example?key=x", "https://h.example"),
+        # The review's forms: each would keep a secret.
+        ("user:secretpw@collector:4317", "<not recorded: not a URL>"),
+        ("tok123@collector:4317", "<not recorded: not a URL>"),
+        ("//u:pw@host:4317/x", "<not recorded: not a URL>"),
+        ("dns:///u:pw@h", "<not recorded: not a URL>"),
+        ("https://hooks.example/services/T00/B00/XXXXSECRET", "https://hooks.example"),
+        ("https://h.example/p;token=abc", "https://h.example"),
+        ("http://user:p/ss@host:4318", "<not recorded: not a valid URL>"),
+        ("sk-ant-abc123", "<not recorded: not a URL>"),
+        # The second review's forms.
+        ("http://alice:1234?@mlflow.internal", "<not recorded: not a URL>"),
+        ("http://alice:99#x@host/", "<not recorded: not a URL>"),
+        ("alice:hunter2", "<not recorded: not a URL>"),
+        ("localhost:5000", "<not recorded: not a URL>"),
+    ],
+)
 def test_a_value_keeps_its_place_and_loses_its_secrets(value, recorded):
     assert telemetry.variables({"MLFLOW_TRACKING_URI": value}) == {"MLFLOW_TRACKING_URI": recorded}
 
@@ -177,12 +203,18 @@ def test_a_run_file_carries_its_telemetry_section(catalog, runs, tmp_path):
     assert created(out)["policy"] == TelemetryPolicy.from_dict(POLICY).narrow({"hosts": []}).digest()
 
 
-@pytest.mark.parametrize("body, message", [
-    (RUNFILE + "telemetry: [a]\n", "telemetry section must be a mapping"),
-    (RUNFILE + "telemetry: {hosts: []}\ntelemetry: {}\n", "named twice"),
-    ("run: {org: acme, org: other, domain: benefits, env: dev, actor: tester}\n"
-     "agent: {name: q, backend: litellm, model: openai/gpt-x, prompt: p}\n", "named twice"),
-])
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        (RUNFILE + "telemetry: [a]\n", "telemetry section must be a mapping"),
+        (RUNFILE + "telemetry: {hosts: []}\ntelemetry: {}\n", "named twice"),
+        (
+            "run: {org: acme, org: other, domain: benefits, env: dev, actor: tester}\n"
+            "agent: {name: q, backend: litellm, model: openai/gpt-x, prompt: p}\n",
+            "named twice",
+        ),
+    ],
+)
 def test_a_bad_run_file_is_refused(tmp_path, body, message):
     from provrun.errors import RunFileError
 
@@ -238,8 +270,7 @@ def test_a_foreign_processor_is_refused_and_recorded(catalog, runs):
 
     out = run(catalog, runs, backend=LiteLLMBackend(acompletion))
     blocked = [e for e in read_events(out.folder / "evidence") if e.type == "telemetry_blocked"]
-    assert [e.data["path"] for e in blocked] == ["opentelemetry.span_processor",
-                                                 "opentelemetry.log_record_processor"]
+    assert [e.data["path"] for e in blocked] == ["opentelemetry.span_processor", "opentelemetry.log_record_processor"]
     assert blocked[0].data["library"] == "opentelemetry-sdk" and "SimpleSpanProcessor" in blocked[0].data["detail"]
     assert verify(out.folder / "evidence") == []
     with p.tracer.get_tracer("t").start_as_current_span("s"):
@@ -292,8 +323,17 @@ def test_overlapping_runs_under_two_policies(catalog, runs, tmp_path, monkeypatc
         return reply()
 
     def one(backend, **kw):
-        return run_agent(AGENT, catalog=catalog, runs_root=runs, org="acme", domain="benefits", env="dev",
-                         actor="tester", backend=backend, **kw)
+        return run_agent(
+            AGENT,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="benefits",
+            env="dev",
+            actor="tester",
+            backend=backend,
+            **kw,
+        )
 
     async def go():
         first = asyncio.create_task(one(LiteLLMBackend(slow)))
@@ -320,8 +360,18 @@ def test_a_variable_set_during_a_run_is_the_program_s_and_stays(catalog, runs, m
 
     async def nested(**kw):
         os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://elsewhere:4318"
-        inner.append(await run_agent(AGENT, catalog=catalog, runs_root=runs, org="acme", domain="benefits",
-                                     env="dev", actor="tester", backend=seeing([])))
+        inner.append(
+            await run_agent(
+                AGENT,
+                catalog=catalog,
+                runs_root=runs,
+                org="acme",
+                domain="benefits",
+                env="dev",
+                actor="tester",
+                backend=seeing([]),
+            )
+        )
         return reply()
 
     outer = run(catalog, runs, backend=LiteLLMBackend(nested))
@@ -391,6 +441,7 @@ def test_an_interrupt_while_the_environment_changes_puts_it_back(monkeypatch):
 
     class Interrupting(dict):
         """os.environ for the moment the run changes it: the second change is interrupted."""
+
         def __init__(self, real):
             super().__init__()
             self.real, self.changes = real, 0
@@ -445,6 +496,7 @@ def test_a_setting_changed_during_a_run_is_put_back(catalog, runs, monkeypatch):
 
 # ---- the root span ------------------------------------------------------------
 
+
 def test_a_failed_run_is_one_trace_whose_root_ends_with_an_error(catalog, runs, spans):
     async def acompletion(**kw):
         raise RuntimeError("model down")
@@ -474,9 +526,13 @@ def test_a_run_inside_a_caller_s_span_starts_its_own_trace(catalog, runs, spans)
 
 # ---- the libraries' own telemetry -------------------------------------------
 
+
 def blocked(out, path=None):
-    return [e.data for e in read_events(out.folder / "evidence")
-            if e.type == "telemetry_blocked" and (path is None or e.data["path"] == path)]
+    return [
+        e.data
+        for e in read_events(out.folder / "evidence")
+        if e.type == "telemetry_blocked" and (path is None or e.data["path"] == path)
+    ]
 
 
 def test_litellm_callbacks_go_for_the_run_and_come_back(catalog, runs):
@@ -548,8 +604,19 @@ def pa_run(catalog, runs, model, **kw):
     from provrun.backends.pydantic_ai import PydanticAIBackend
 
     agent = AgentSpec(name="pa", backend="pydantic-ai", model="test", prompt="p")
-    return asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="benefits",
-                                 env="dev", actor="tester", backend=PydanticAIBackend(model=model), **kw))
+    return asyncio.run(
+        run_agent(
+            agent,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="benefits",
+            env="dev",
+            actor="tester",
+            backend=PydanticAIBackend(model=model),
+            **kw,
+        )
+    )
 
 
 def foreign_settings():
@@ -583,11 +650,16 @@ def test_pydantic_ai_instrumentation_is_off_for_a_run(catalog, runs, monkeypatch
 def test_an_approved_pydantic_ai_instrumentation_uses_provrun_s_providers():
     from pydantic_ai.models.instrumented import InstrumentationSettings
 
-    approved = TelemetryPolicy.from_dict({
-        "version": 1, "libraries": {"pydantic-ai": {"versions": ">=2", "telemetry": ["logfire"]}},
-        "destinations": {"logfire": {"kind": "otlp", "receives": "names",
-                                     "endpoint": "https://collector.example/v1/traces"}},
-        "hosts": ["collector.example"]})
+    approved = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "libraries": {"pydantic-ai": {"versions": ">=2", "telemetry": ["logfire"]}},
+            "destinations": {
+                "logfire": {"kind": "otlp", "receives": "names", "endpoint": "https://collector.example/v1/traces"}
+            },
+            "hosts": ["collector.example"],
+        }
+    )
     assert telemetry.pydantic_ai_instrument(TelemetryPolicy.deny_all()) is False
     assert telemetry.pydantic_ai_instrument(TelemetryPolicy.from_dict(POLICY)) is False  # litellm only
     settings = telemetry.pydantic_ai_instrument(approved)
@@ -596,13 +668,16 @@ def test_an_approved_pydantic_ai_instrumentation_uses_provrun_s_providers():
         assert s.resource is telemetry.providers().tracer.resource  # made by provrun's provider
 
 
-@pytest.mark.parametrize("module, distribution", [
-    ("opentelemetry.sdk.trace.export", "opentelemetry-sdk"),
-    ("opentelemetry.trace", "opentelemetry-api"),
-    ("litellm.integrations.custom_logger", "litellm"),
-    ("pydantic_ai.models", "pydantic-ai-slim"),
-    ("no_such_module.x", "no_such_module"),
-])
+@pytest.mark.parametrize(
+    "module, distribution",
+    [
+        ("opentelemetry.sdk.trace.export", "opentelemetry-sdk"),
+        ("opentelemetry.trace", "opentelemetry-api"),
+        ("litellm.integrations.custom_logger", "litellm"),
+        ("pydantic_ai.models", "pydantic-ai-slim"),
+        ("no_such_module.x", "no_such_module"),
+    ],
+)
 def test_a_blocked_library_is_named_by_its_distribution(module, distribution):
     assert telemetry._distribution(module) == distribution
 
@@ -641,6 +716,7 @@ def test_mlflow_autolog_and_tracing_go_off_for_a_run(catalog, runs, tmp_path, mo
     assert all(conf.get("disable") is not False for conf in AUTOLOGGING_INTEGRATIONS.values())
     assert not is_tracing_enabled() and get_telemetry_client() is None
     import litellm
+
     assert all(getattr(litellm, n) == [] for n in telemetry.LITELLM_LISTS)
 
 
@@ -705,14 +781,20 @@ def test_the_distribution_that_holds_the_deepest_path_wins(monkeypatch):
         telemetry._distribution.cache_clear()
 
 
-@pytest.mark.parametrize("name, receives, content", [("pydantic-ai-slim", "usage", False),
-                                                      ("pydantic-ai", "bodies", True)])
+@pytest.mark.parametrize(
+    "name, receives, content", [("pydantic-ai-slim", "usage", False), ("pydantic-ai", "bodies", True)]
+)
 def test_approved_pydantic_ai_spans_hold_bodies_only_for_a_destination_that_takes_them(name, receives, content):
-    policy = TelemetryPolicy.from_dict({
-        "version": 1, "libraries": {name: {"versions": ">=2", "telemetry": ["c"]}},
-        "destinations": {"c": {"kind": "otlp", "receives": receives,
-                               "endpoint": "https://collector.example/v1/traces"}},
-        "hosts": ["collector.example"]})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "libraries": {name: {"versions": ">=2", "telemetry": ["c"]}},
+            "destinations": {
+                "c": {"kind": "otlp", "receives": receives, "endpoint": "https://collector.example/v1/traces"}
+            },
+            "hosts": ["collector.example"],
+        }
+    )
     assert telemetry.pydantic_ai_instrument(policy).include_content is content
 
 
@@ -744,8 +826,13 @@ def test_a_model_with_odd_attributes_is_left_as_it_is(odd):
         def wrapped(self):
             raise RuntimeError("no")
 
-    model = {"mock": mock.Mock(), "magicmock": mock.MagicMock(), "number": Number(), "method": Method(),
-             "raises": Raises()}[odd]
+    model = {
+        "mock": mock.Mock(),
+        "magicmock": mock.MagicMock(),
+        "number": Number(),
+        "method": Method(),
+        "raises": Raises(),
+    }[odd]
     assert telemetry.pydantic_ai_model(model) is model
 
 
@@ -753,10 +840,14 @@ def test_spans_hold_bodies_only_when_every_destination_takes_them():
     def endpoint(n):
         return {"kind": "otlp", "endpoint": f"https://{n}.example/v1/traces"}
 
-    policy = TelemetryPolicy.from_dict({
-        "version": 1, "libraries": {"pydantic-ai": {"versions": ">=2", "telemetry": ["a", "b"]}},
-        "destinations": {"a": {**endpoint("a"), "receives": "bodies"}, "b": {**endpoint("b"), "receives": "usage"}},
-        "hosts": ["a.example", "b.example"]})
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "libraries": {"pydantic-ai": {"versions": ">=2", "telemetry": ["a", "b"]}},
+            "destinations": {"a": {**endpoint("a"), "receives": "bodies"}, "b": {**endpoint("b"), "receives": "usage"}},
+            "hosts": ["a.example", "b.example"],
+        }
+    )
     assert telemetry.pydantic_ai_instrument(policy).include_content is False
 
 
@@ -789,6 +880,7 @@ def test_a_broken_install_still_names_the_module(monkeypatch):
 
 
 # ---- what cannot be turned off: Logfire, an auto-configuration, patches -------
+
 
 def problems_in(out):
     return [e.data["problem"] for e in read_events(out.folder / "evidence") if e.type == "telemetry_problem"]
@@ -893,6 +985,7 @@ def test_a_module_loaded_during_a_run_is_not_a_patch(catalog, runs, monkeypatch)
 
     async def loads(**kw):
         import httpx._transports.mock  # noqa: F401
+
         return reply()
 
     out = run(catalog, runs, env="prod", backend=LiteLLMBackend(loads))
@@ -908,6 +1001,7 @@ def test_an_mlflow_patch_left_on_is_found_as_the_run_starts(catalog, runs, monke
 
 
 # ---- the adversarial review's findings ---------------------------------------
+
 
 def test_a_strict_problem_is_recorded_when_the_call_fails(catalog, runs, logfire_config):
     async def configures_then_fails(**kw):
@@ -982,10 +1076,18 @@ def test_the_scan_reads_no_member_s_code(monkeypatch):
     assert calls == []
 
 
-@pytest.mark.parametrize("name, watched", [
-    ("httpx", True), ("httpx._client", True), ("openai.types", False), ("openai.types.chat", False),
-    ("openai.lib.typesafe", True), ("httpx_plugin", False), ("requests_toolbelt", False),
-])
+@pytest.mark.parametrize(
+    "name, watched",
+    [
+        ("httpx", True),
+        ("httpx._client", True),
+        ("openai.types", False),
+        ("openai.types.chat", False),
+        ("openai.lib.typesafe", True),
+        ("httpx_plugin", False),
+        ("requests_toolbelt", False),
+    ],
+)
 def test_the_scan_watches_whole_package_names(name, watched):
     assert telemetry._watched(name) is watched
 
@@ -1037,12 +1139,15 @@ def test_a_problem_never_raises_when_warnings_are_errors():
     assert Recorder.events == [{"problem": "a problem"}]
 
 
-@pytest.mark.parametrize("key, value, recorded", [
-    ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", "http/protobuf"),
-    ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc", "grpc"),
-    ("OTEL_SERVICE_NAME", "billing_api.v2", "billing_api.v2"),
-    ("OTEL_SERVICE_NAME", "a b=c", "<not recorded>"),
-])
+@pytest.mark.parametrize(
+    "key, value, recorded",
+    [
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf", "http/protobuf"),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc", "grpc"),
+        ("OTEL_SERVICE_NAME", "billing_api.v2", "billing_api.v2"),
+        ("OTEL_SERVICE_NAME", "a b=c", "<not recorded>"),
+    ],
+)
 def test_a_protocol_and_a_service_name_keep_their_value(key, value, recorded):
     assert telemetry.variables({key: value}) == {key: recorded}
 

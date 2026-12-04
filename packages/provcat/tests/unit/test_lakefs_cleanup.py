@@ -1,4 +1,5 @@
 """The lakeFS system backend deletes only the storage folders it made."""
+
 import os
 
 import pytest
@@ -66,8 +67,11 @@ def test_a_failure_does_not_stop_the_rest(data, tmp_path):
     outside.mkdir()
     (outside / "keep").write_text("k")
     os.symlink(outside, data / "provcat-test-link")
-    b = backend(data, ["provcat-test-link", "provcat-test-ccc", "provcat-test-aaa", "notmine", "x/../../y"],
-                fail={"provcat-test-ccc"})
+    b = backend(
+        data,
+        ["provcat-test-link", "provcat-test-ccc", "provcat-test-aaa", "notmine", "x/../../y"],
+        fail={"provcat-test-ccc"},
+    )
     with pytest.raises(RuntimeError) as e:
         b.cleanup()
     msg = str(e.value)

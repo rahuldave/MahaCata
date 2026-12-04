@@ -2,6 +2,7 @@
 
 These start real processes and talk to them over HTTP on this machine, so
 they are integration tests."""
+
 import configparser
 import os
 import signal
@@ -20,7 +21,7 @@ SCRIPT = Path(__file__).parents[2] / "scripts" / "lakefs_acl_local.py"
 # keeps its users, groups and keys in state.json beside that file, and logs
 # each call. FAKE_EMPTY_KEYS makes it hand out empty keys, and FAKE_DIE makes
 # the named program stop by itself after start.
-FAKE = textwrap.dedent('''\
+FAKE = textwrap.dedent("""\
     #!{python}
     import base64, json, os, re, signal, sys, threading, time, uuid
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +31,8 @@ FAKE = textwrap.dedent('''\
     config = Path(sys.argv[sys.argv.index("--config") + 1])
     host, port = re.search(r"listen_address: (\\S+):(\\d+)", config.read_text()).groups()
     state_file = config.parent / f"state-{{name}}.json"
-    state = json.loads(state_file.read_text()) if state_file.exists() else {{"users": {{}}, "groups": {{}}, "policies": {{}}, "keys": {{}}, "attached": {{}}}}
+    default_state = {{"users": {{}}, "groups": {{}}, "policies": {{}}, "keys": {{}}, "attached": {{}}}}
+    state = json.loads(state_file.read_text()) if state_file.exists() else default_state
     if name == "acl-server" and not state_file.exists():
         # As the real server's first start: the Admins group with its policy.
         state["groups"]["Admins"] = []
@@ -143,7 +145,7 @@ FAKE = textwrap.dedent('''\
         time.sleep(1); log.write(f"{{name}} died\\n"); log.close(); os._exit(3)
     while True:
         time.sleep(1)
-    ''')
+    """)
 
 
 def free_port():
@@ -165,13 +167,31 @@ def world(tmp_path):
 
 def start(world, *extra, **env):
     tmp, build, home, port, acl_port = world
-    args = [sys.executable, str(SCRIPT), "--dir", str(home), "--lakefs", str(build / "lakefs"),
-            "--acl-server", str(build / "acl-server"), "--port", str(port),
-            "--acl-port", str(acl_port), "--wait", "10",
-            # The fakes have no policy cache, so a repair need not wait for one.
-            "--cache-seconds", "0", "--admin-wait", "6", *extra]
-    return subprocess.Popen(args, env=dict(os.environ, **env), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            text=True)
+    args = [
+        sys.executable,
+        str(SCRIPT),
+        "--dir",
+        str(home),
+        "--lakefs",
+        str(build / "lakefs"),
+        "--acl-server",
+        str(build / "acl-server"),
+        "--port",
+        str(port),
+        "--acl-port",
+        str(acl_port),
+        "--wait",
+        "10",
+        # The fakes have no policy cache, so a repair need not wait for one.
+        "--cache-seconds",
+        "0",
+        "--admin-wait",
+        "6",
+        *extra,
+    ]
+    return subprocess.Popen(
+        args, env=dict(os.environ, **env), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
 
 
 def wait_ready(proc, seconds=30):
@@ -181,8 +201,7 @@ def wait_ready(proc, seconds=30):
     import threading
 
     lines: queue.Queue = queue.Queue()
-    threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout] + [lines.put(None)],
-                     daemon=True).start()
+    threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout] + [lines.put(None)], daemon=True).start()
     seen = []
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -404,7 +423,7 @@ def test_paths_in_the_configs_survive_yaml(tmp_path):
 @pytest.mark.parametrize("dies", ["lakefs", "acl-server"])
 def test_a_program_that_stops_by_itself_stops_the_other(world, dies):
     proc = start(world, FAKE_DIE=dies)
-    code, _, err = proc.wait(timeout=60), *proc.communicate()
+    code, _, _ = proc.wait(timeout=60), *proc.communicate()
     assert code == 1
     calls = (world[2] / "calls.log").read_text()
     assert f"{dies} died" in calls
@@ -509,8 +528,13 @@ def test_repair_admin_undoes_each_lockout_as_it_starts(world):
     out = wait_ready(proc)
     code, _, err = stop(proc)
     assert code == 0, err
-    for done in ("made the Admins group", "attached ACL(_-_)Admins to Admins", "put the admin back in Admins",
-                 "detached deny-me from the admin", "made new admin keys"):
+    for done in (
+        "made the Admins group",
+        "attached ACL(_-_)Admins to Admins",
+        "put the admin back in Admins",
+        "detached deny-me from the admin",
+        "made new admin keys",
+    ):
         assert done in out, out
     calls = (home / "calls.log").read_text()
     assert "acl-server DELETE /api/v1/auth/users/admin/policies/deny-me auth" in calls
@@ -532,7 +556,6 @@ def test_repair_admin_makes_a_deleted_admin_new_keys(world):
 
 
 def test_repair_admin_in_place_on_a_running_setup(world):
-    home = world[2]
     proc = start(world)
     wait_ready(proc)
     try:

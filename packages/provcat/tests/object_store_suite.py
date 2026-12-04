@@ -5,6 +5,7 @@ the real clouds and lakeFS. Each of those modules imports everything here and
 gives its own ``backend`` fixture. A backend makes buckets, writes and deletes
 objects with the cloud's Python SDK, and names URIs for the store "lake".
 """
+
 import uuid
 from pathlib import Path
 
@@ -15,6 +16,8 @@ from provcat.errors import StoreError, UriError
 
 
 class S3Backend:
+    """Test harness backend for S3 and S3-compatible servers."""
+
     def __init__(self, endpoint=None, profile=None):
         import boto3
 
@@ -31,36 +34,46 @@ class S3Backend:
     account_versions = False  # true where versioning is set for the whole account, as on Azure
 
     def uri(self, bucket, key=""):
+        """Build a physical lake URI for an S3 bucket and optional key."""
         return f"lake://{bucket}/{key}".rstrip("/")
 
     def make_bucket(self, name, versioned=False):
+        """Create an S3 bucket and optionally enable object versioning."""
         self.client.create_bucket(Bucket=name)
         self.created.append(name)
         if versioned:
             self.client.put_bucket_versioning(Bucket=name, VersioningConfiguration={"Status": "Enabled"})
 
     def cleanup(self):
+        """Delete all object versions, delete markers, and buckets created by this backend."""
         for name in self.created:
             # Every version and delete marker, so a versioned bucket empties too.
             pages = self.client.get_paginator("list_object_versions").paginate(Bucket=name)
             for page in pages:
-                keys = [{"Key": o["Key"], "VersionId": o["VersionId"]}
-                        for o in page.get("Versions", []) + page.get("DeleteMarkers", [])]
+                keys = [
+                    {"Key": o["Key"], "VersionId": o["VersionId"]}
+                    for o in page.get("Versions", []) + page.get("DeleteMarkers", [])
+                ]
                 if keys:
                     self.client.delete_objects(Bucket=name, Delete={"Objects": keys})
             self.client.delete_bucket(Bucket=name)
 
     def put(self, bucket, key, data):
+        """Upload raw bytes directly to an S3 bucket key."""
         self.client.put_object(Bucket=bucket, Key=key, Body=data)
 
     def delete(self, bucket, key):
+        """Delete a key directly from an S3 bucket."""
         self.client.delete_object(Bucket=bucket, Key=key)
 
     def get(self, bucket, key):
+        """Download raw bytes directly from an S3 bucket key."""
         return self.client.get_object(Bucket=bucket, Key=key)["Body"].read()
 
 
 class GcsBackend:
+    """Test harness backend for Google Cloud Storage and local GCS emulators."""
+
     def __init__(self, endpoint=None, project=None):
         from google.cloud import storage
 
@@ -68,8 +81,9 @@ class GcsBackend:
         if endpoint:
             from google.auth.credentials import AnonymousCredentials
 
-            self.client = storage.Client(project="test", credentials=AnonymousCredentials(),
-                                         client_options={"api_endpoint": endpoint})
+            self.client = storage.Client(
+                project="test", credentials=AnonymousCredentials(), client_options={"api_endpoint": endpoint}
+            )
             self.store = {"lake": {"driver": "gcs", "endpoint_url": endpoint, "anonymous": True}}
         else:
             self.client = storage.Client(project=project)
@@ -77,34 +91,42 @@ class GcsBackend:
         self.created = []
 
     def uri(self, bucket, key=""):
+        """Build a physical lake URI for a GCS bucket and optional key."""
         return f"lake://{bucket}/{key}".rstrip("/")
 
     versions = True
     account_versions = False
 
     def make_bucket(self, name, versioned=False):
+        """Create a GCS bucket with optional object versioning."""
         bucket = self.client.bucket(name)
         bucket.versioning_enabled = versioned
         self.client.create_bucket(bucket, location="us-east1")
         self.created.append(name)
 
     def cleanup(self):
+        """Delete all object generations and buckets created by this backend."""
         for name in self.created:
             for blob in self.client.list_blobs(name, versions=True):
                 blob.bucket.blob(blob.name, generation=blob.generation).delete()
             self.client.bucket(name).delete()
 
     def put(self, bucket, key, data):
+        """Upload raw bytes directly to a GCS blob."""
         self.client.bucket(bucket).blob(key).upload_from_string(data)
 
     def delete(self, bucket, key):
+        """Delete a blob directly from a GCS bucket."""
         self.client.bucket(bucket).blob(key).delete()
 
     def get(self, bucket, key):
+        """Download raw bytes directly from a GCS blob."""
         return self.client.bucket(bucket).blob(key).download_as_bytes()
 
 
 class AzureBackend:
+    """Test harness backend for Azure Blob Storage and ADLS Gen2."""
+
     def __init__(self, connection, monkeypatch):
         from azure.storage.blob import BlobServiceClient
 
@@ -118,31 +140,38 @@ class AzureBackend:
         self.account_versions = True  # Azure turns versioning on for a whole account
 
     def uri(self, bucket, key=""):
+        """Build a physical lake URI for an Azure account, container, and optional key."""
         return f"lake://{self.account}/{bucket}/{key}".rstrip("/")
 
     def make_bucket(self, name, versioned=False):
+        """Create an Azure Blob container for a test run."""
         if versioned and not self.versions:
             raise ValueError("this Azure account keeps no versions")
         self.client.create_container(name)
         self.created.append(name)
 
     def cleanup(self):
+        """Delete all Azure containers created by this backend."""
         for name in self.created:
             self.client.delete_container(name)
 
     def put(self, bucket, key, data):
+        """Upload raw bytes or an ADLS Gen2 folder marker directly to an Azure container."""
         if self.hns and key.endswith("/"):
             # ADLS Gen2 refuses a name that ends in "/". Its folders are blobs
             # with the metadata hdi_isfolder.
             self.client.get_container_client(bucket).upload_blob(
-                key.rstrip("/"), b"", overwrite=True, metadata={"hdi_isfolder": "true"})
+                key.rstrip("/"), b"", overwrite=True, metadata={"hdi_isfolder": "true"}
+            )
             return
         self.client.get_container_client(bucket).upload_blob(key, data, overwrite=True)
 
     def delete(self, bucket, key):
+        """Delete a blob directly from an Azure container."""
         self.client.get_container_client(bucket).delete_blob(key)
 
     def get(self, bucket, key):
+        """Download raw bytes directly from an Azure container."""
         return self.client.get_container_client(bucket).download_blob(key).readall()
 
 
@@ -171,13 +200,16 @@ class LakefsBackend(S3Backend):
         self.auth = base64.b64encode(f"{creds.access_key}:{creds.secret_key}".encode()).decode()
 
     def _api(self, method, path, body=None):
+        """Send an authenticated request to the lakeFS REST API."""
         import json
         import urllib.request
 
-        req = urllib.request.Request(f"{self.endpoint}/api/v1{path}", method=method,
-                                     data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"Authorization": "Basic " + self.auth,
-                                              "Content-Type": "application/json"})
+        req = urllib.request.Request(
+            f"{self.endpoint}/api/v1{path}",
+            method=method,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={"Authorization": "Basic " + self.auth, "Content-Type": "application/json"},
+        )
         with urllib.request.urlopen(req) as resp:
             text = resp.read()
             try:
@@ -186,23 +218,29 @@ class LakefsBackend(S3Backend):
                 return text.decode()
 
     def commit(self, repo, branch, message):
+        """Create a lakeFS commit on a branch and return its commit ID."""
         return self._api("POST", f"/repositories/{repo}/branches/{branch}/commits", {"message": message})["id"]
 
     def branch(self, repo, name, source):
+        """Create a new lakeFS branch from a source reference."""
         self._api("POST", f"/repositories/{repo}/branches", {"name": name, "source": source})
 
     def merge(self, repo, source, destination):
+        """Merge a source reference into a destination branch in lakeFS."""
         return self._api("POST", f"/repositories/{repo}/refs/{source}/merge/{destination}", {})
 
     def log(self, repo, ref):
+        """Return the commit log entries for a lakeFS reference."""
         return self._api("GET", f"/repositories/{repo}/refs/{ref}/commits?amount=1000")["results"]
 
     def make_bucket(self, name, versioned=False):
+        """Create a lakeFS repository backed by local block storage."""
         # Recorded first, so a create that times out after the server made
         # the repository is still cleaned up.
         self.created.append(name)
-        self._api("POST", "/repositories", {"name": name, "storage_namespace": f"local://{name}",
-                                             "default_branch": "main"})
+        self._api(
+            "POST", "/repositories", {"name": name, "storage_namespace": f"local://{name}", "default_branch": "main"}
+        )
 
     @staticmethod
     def data_folder(value):
@@ -223,8 +261,10 @@ class LakefsBackend(S3Backend):
         problems = []
         data = self.data_dir
         if data is not None and not data.is_dir():
-            problems.append(f"{data} is not a folder, so no storage folder was deleted; "
-                            "set PROVCAT_SYSTEM_LAKEFS_DATA to the blockstore path of lakeFS")
+            problems.append(
+                f"{data} is not a folder, so no storage folder was deleted; "
+                "set PROVCAT_SYSTEM_LAKEFS_DATA to the blockstore path of lakeFS"
+            )
             data = None
         for name in self.created:
             try:
@@ -266,6 +306,7 @@ def cleanup_all(*backends):
 
 @pytest.fixture
 def bucket(backend):
+    """Create a populated temporary bucket or repository for a test."""
     # Bucket names are global on AWS and GCS, so make them unique and plain.
     name = "provcat-test-" + uuid.uuid4().hex[:12]
     backend.make_bucket(name)
@@ -276,10 +317,12 @@ def bucket(backend):
 
 
 def cat(backend, tmp_path, offline=False):
+    """Build a Catalog configured with the test backend and an isolated cache."""
     return Catalog({"stores": backend.store}, cache_root=tmp_path / "cache", offline=offline)
 
 
 def test_fetch_file_and_refetch_after_change(backend, bucket, tmp_path):
+    """Verify fetching a file caches it and refetches when its remote version changes."""
     c = cat(backend, tmp_path)
     uri = backend.uri(bucket, "main/data/a.txt")
     p = c.fetch(uri)
@@ -292,6 +335,7 @@ def test_fetch_file_and_refetch_after_change(backend, bucket, tmp_path):
 
 
 def test_folder_fetch_adds_and_prunes(backend, bucket, tmp_path):
+    """Verify folder fetches download new files and prune deleted ones from the cache."""
     c = cat(backend, tmp_path)
     folder = c.fetch(backend.uri(bucket, "main/data"))
     assert (folder / "a.txt").read_bytes() == b"A1"
@@ -304,6 +348,7 @@ def test_folder_fetch_adds_and_prunes(backend, bucket, tmp_path):
 
 
 def test_stat_and_list(backend, bucket, tmp_path):
+    """Verify stat and list metadata and NotFound errors for files, folders, and missing keys."""
     c = cat(backend, tmp_path)
     assert c.stat(backend.uri(bucket, "main/top.txt")).kind == "file"
     assert c.stat(backend.uri(bucket, "main/top.txt")).size == 1
@@ -319,12 +364,14 @@ def test_stat_and_list(backend, bucket, tmp_path):
 
 
 def test_missing_bucket(backend, tmp_path):
+    """Verify listing a non-existent bucket raises NotFound."""
     c = cat(backend, tmp_path)
     with pytest.raises(NotFound):
         c.list(backend.uri("nosuchbucket" + uuid.uuid4().hex[:6], "x"))
 
 
 def test_offline(backend, bucket, tmp_path):
+    """Verify offline mode serves cached files and raises OfflineMiss for uncached URIs."""
     cat(backend, tmp_path).fetch(backend.uri(bucket, "main/data"))
     off = cat(backend, tmp_path, offline=True)
     assert off.read(backend.uri(bucket, "main/data/sub/b.txt")) == b"B1"
@@ -336,6 +383,7 @@ def test_offline(backend, bucket, tmp_path):
 
 
 def test_case_twins_are_refused(backend, bucket, tmp_path):
+    """Verify folder fetches reject paths that collide under case folding."""
     backend.put(bucket, "main/twins/Dir/a", b"1")
     backend.put(bucket, "main/twins/dir/b", b"2")
     with pytest.raises(StoreError, match="one name"):
@@ -343,6 +391,7 @@ def test_case_twins_are_refused(backend, bucket, tmp_path):
 
 
 def test_folder_markers_are_folders(backend, bucket, tmp_path):
+    """Verify empty trailing-slash folder markers are treated as empty folders."""
     if isinstance(backend, GcsBackend) and backend.emulated:
         pytest.skip("fake-gcs-server drops objects whose names end in /; tests/system covers real GCS")
     backend.put(bucket, "main/empty/", b"")
@@ -354,6 +403,7 @@ def test_folder_markers_are_folders(backend, bucket, tmp_path):
 
 
 def test_listings_follow_every_page(backend, bucket, tmp_path):
+    """Verify list and folder fetch iterate across every listing page."""
     # Review of the cloud drivers, finding 8: force pages of 2 entries.
     if isinstance(backend, GcsBackend) and backend.emulated:
         pytest.skip("fake-gcs-server sends no next-page token; tests/system checks paging on real GCS")
@@ -368,11 +418,21 @@ def test_listings_follow_every_page(backend, bucket, tmp_path):
     names = sorted(str(e.uri).rsplit("/", 1)[1] for e in c.list(backend.uri(bucket, "main/many")))
     assert names == ["a.txt", "d0", "d1", "d2", "f0.txt", "f1.txt", "f2.txt", "f3.txt", "f4.txt"]
     folder = c.fetch(backend.uri(bucket, "main/many"))
-    assert sorted(p.name for p in folder.rglob("*.txt")) == ["a.txt", "f0.txt", "f1.txt", "f2.txt", "f3.txt",
-                                                             "f4.txt", "x.txt", "x.txt", "x.txt"]
+    assert sorted(p.name for p in folder.rglob("*.txt")) == [
+        "a.txt",
+        "f0.txt",
+        "f1.txt",
+        "f2.txt",
+        "f3.txt",
+        "f4.txt",
+        "x.txt",
+        "x.txt",
+        "x.txt",
+    ]
 
 
 def test_put_read_overwrite_and_delete(backend, bucket, tmp_path):
+    """Verify putting, overwriting, reading, and deleting single objects."""
     c = cat(backend, tmp_path)
     uri = backend.uri(bucket, "main/w/new.txt")
     [entry] = c.put(uri, b"W1")
@@ -390,19 +450,23 @@ def test_put_read_overwrite_and_delete(backend, bucket, tmp_path):
 
 
 def test_put_a_folder(backend, bucket, tmp_path):
+    """Verify putting a local directory uploads all nested files recursively."""
     src = tmp_path / "src"
     (src / "sub").mkdir(parents=True)
     (src / "x.csv").write_bytes(b"X")
     (src / "sub" / "y.csv").write_bytes(b"Y")
     c = cat(backend, tmp_path)
     written = c.put(backend.uri(bucket, "main/out"), src)
-    assert sorted(str(e.uri) for e in written) == [backend.uri(bucket, "main/out/sub/y.csv"),
-                                                   backend.uri(bucket, "main/out/x.csv")]
+    assert sorted(str(e.uri) for e in written) == [
+        backend.uri(bucket, "main/out/sub/y.csv"),
+        backend.uri(bucket, "main/out/x.csv"),
+    ]
     folder = c.fetch(backend.uri(bucket, "main/out"))
     assert (folder / "x.csv").read_bytes() == b"X" and (folder / "sub" / "y.csv").read_bytes() == b"Y"
 
 
 def test_writes_need_an_object_and_a_connection(backend, bucket, tmp_path):
+    """Verify writes reject bucket root URIs and offline catalogs."""
     with pytest.raises(UriError):
         cat(backend, tmp_path).put(backend.uri(bucket), b"x")  # the bucket itself
     with pytest.raises(OfflineMiss):
@@ -410,6 +474,7 @@ def test_writes_need_an_object_and_a_connection(backend, bucket, tmp_path):
 
 
 def test_put_and_delete_refuse_a_folder(backend, bucket, tmp_path):
+    """Verify put and delete refuse existing folder prefixes without modifying files inside."""
     # Review of the write feature, findings 4 and 5.
     c = cat(backend, tmp_path)
     with pytest.raises(StoreError, match="a folder"):
@@ -421,8 +486,10 @@ def test_put_and_delete_refuse_a_folder(backend, bucket, tmp_path):
 
 # Versions and commits, on a bucket that keeps every version
 
+
 @pytest.fixture
 def vbucket(backend):
+    """Create a populated versioned bucket for versioning and commit tests."""
     if not backend.versions:
         pytest.skip("this backend keeps no versions")
     name = "provcat-test-" + uuid.uuid4().hex[:12]
@@ -434,6 +501,7 @@ def vbucket(backend):
 
 
 def test_pin_a_file_gives_its_version(backend, vbucket, tmp_path):
+    """Verify pinning a file returns a version selector that keeps reading the old bytes."""
     c = cat(backend, tmp_path)
     pinned = c.pin(backend.uri(vbucket, "main/t/a.csv"))
     assert pinned.selector.kind == "version"
@@ -449,6 +517,7 @@ def test_pin_a_file_gives_its_version(backend, vbucket, tmp_path):
 
 
 def test_commit_keeps_a_folder_as_it_was(backend, vbucket, tmp_path):
+    """Verify committing a folder preserves its snapshot across later mutations and offline reads."""
     c = cat(backend, tmp_path)
     folder = backend.uri(vbucket, "main/t")
     first = c.commit(folder, "first", {"run": "42"})
@@ -462,7 +531,9 @@ def test_commit_keeps_a_folder_as_it_was(backend, vbucket, tmp_path):
     with pytest.raises(NotFound):
         c.stat(f"{folder}/c.csv?at={first.selector}")
     assert sorted((str(e.uri), e.kind) for e in c.list(first)) == [
-        (f"{folder}/a.csv?at={first.selector}", "file"), (f"{folder}/sub?at={first.selector}", "folder")]
+        (f"{folder}/a.csv?at={first.selector}", "file"),
+        (f"{folder}/sub?at={first.selector}", "folder"),
+    ]
     got = c.fetch(first)
     assert sorted(str(p.relative_to(got)) for p in got.rglob("*") if p.is_file()) == ["a.csv", "sub/b.csv"]
     assert (got / "a.csv").read_bytes() == b"A1"
@@ -489,6 +560,7 @@ def test_commit_keeps_a_folder_as_it_was(backend, vbucket, tmp_path):
 
 
 def test_a_changed_commit_is_refused(backend, vbucket, tmp_path):
+    """Verify reading a commit manifest tampered with in storage raises StoreError."""
     c = cat(backend, tmp_path)
     first = c.commit(backend.uri(vbucket, "main/t"), "first")
     key = f".provcat/commits/{first.selector.value}.json"
@@ -498,6 +570,7 @@ def test_a_changed_commit_is_refused(backend, vbucket, tmp_path):
 
 
 def test_branch_copies_a_branch_or_a_commit(backend, vbucket, tmp_path):
+    """Verify creating a bucket branch copies from another branch or a commit ID."""
     c = cat(backend, tmp_path)
     first = c.commit(backend.uri(vbucket, "main/t"), "first")
     backend.put(vbucket, "main/t/a.csv", b"A2")
@@ -518,6 +591,7 @@ def test_branch_copies_a_branch_or_a_commit(backend, vbucket, tmp_path):
 
 
 def test_writes_keep_out_of_the_commits_and_fixed_versions(backend, vbucket, tmp_path):
+    """Verify writes reject .provcat paths, fixed versions, and invalid commit selectors."""
     c = cat(backend, tmp_path)
     with pytest.raises(UriError, match="holds provcat's commits"):
         c.put(backend.uri(vbucket, ".provcat/commits/x.json"), b"x")
@@ -535,6 +609,7 @@ def test_writes_keep_out_of_the_commits_and_fixed_versions(backend, vbucket, tmp
 
 
 def test_a_bucket_without_versions_refuses_pins_and_commits(backend, bucket, tmp_path):
+    """Verify unversioned buckets refuse pins and commits while still allowing branch copies."""
     if not backend.versions or backend.account_versions:
         pytest.skip("this backend has no bucket without versions")
     c = cat(backend, tmp_path)
@@ -551,7 +626,9 @@ def test_a_bucket_without_versions_refuses_pins_and_commits(backend, bucket, tmp
 
 # Files opened through the catalog
 
+
 def test_an_open_file_reads_the_version_of_its_open(backend, vbucket, tmp_path):
+    """Verify open_file pins on read and writes new files cleanly on write."""
     c = cat(backend, tmp_path)
     uri = backend.uri(vbucket, "main/t/a.csv")
     f = c.open_file(uri)
@@ -566,6 +643,7 @@ def test_an_open_file_reads_the_version_of_its_open(backend, vbucket, tmp_path):
 
 
 def test_a_bucket_without_versions_cannot_be_opened(backend, bucket, tmp_path):
+    """Verify open_file refuses unversioned buckets while plain read still succeeds."""
     if not backend.versions or backend.account_versions:
         pytest.skip("this backend has no bucket without versions")
     c = cat(backend, tmp_path)

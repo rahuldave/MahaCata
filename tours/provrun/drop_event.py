@@ -1,6 +1,7 @@
 """Delete one event of a run from a sqlite evidence store, to show that the
 check finds it.
     drop_event.py DB RUN SEQ"""
+
 import sqlite3
 import sys
 

@@ -20,6 +20,7 @@ the test fails. Everything is made and deleted with the Python SDKs.
   it, cleanup also deletes the storage folder of each repository it made,
   because lakeFS keeps that folder when a repository is deleted.
 """
+
 import os
 import uuid
 
@@ -81,17 +82,26 @@ def azure_accounts():
         if not made:
             groups.create_or_update(group, {"location": location, "tags": {"purpose": "provcat system test"}})
         account = f"provcat{kind[0]}{suffix}"  # 3 to 24 lowercase letters and digits
-        storage.storage_accounts.begin_create(group, account, models.StorageAccountCreateParameters(
-            location=location, kind="StorageV2", sku=models.Sku(name="Standard_LRS"),
-            properties=models.StorageAccountPropertiesCreateParameters(
-                is_hns_enabled=kind == "adls", minimum_tls_version="TLS1_2", allow_blob_public_access=False),
-        )).result()
+        storage.storage_accounts.begin_create(
+            group,
+            account,
+            models.StorageAccountCreateParameters(
+                location=location,
+                kind="StorageV2",
+                sku=models.Sku(name="Standard_LRS"),
+                properties=models.StorageAccountPropertiesCreateParameters(
+                    is_hns_enabled=kind == "adls", minimum_tls_version="TLS1_2", allow_blob_public_access=False
+                ),
+            ),
+        ).result()
         if kind == "blob":
             storage.blob_services.set_service_properties(
-                group, account, models.BlobServiceProperties(is_versioning_enabled=True))
+                group, account, models.BlobServiceProperties(is_versioning_enabled=True)
+            )
         key = storage.storage_accounts.list_keys(group, account).keys_property[0].value
-        made[kind] = (f"DefaultEndpointsProtocol=https;AccountName={account};AccountKey={key};"
-                      "EndpointSuffix=core.windows.net")
+        made[kind] = (
+            f"DefaultEndpointsProtocol=https;AccountName={account};AccountKey={key};EndpointSuffix=core.windows.net"
+        )
         if kind == "blob":
             _wait_for_versions(made[kind])
         return made[kind]
@@ -123,17 +133,22 @@ def backend(request, monkeypatch):
         b = AzureBackend(request.getfixturevalue("azure_accounts")("blob"), monkeypatch)
         b.versions = True
     else:
-        b = LakefsBackend(_need("PROVCAT_SYSTEM_LAKEFS"),
-                          os.environ.get("PROVCAT_SYSTEM_LAKEFS_PROFILE", "lakefs"),
-                          os.environ.get("PROVCAT_SYSTEM_LAKEFS_DATA"))
+        b = LakefsBackend(
+            _need("PROVCAT_SYSTEM_LAKEFS"),
+            os.environ.get("PROVCAT_SYSTEM_LAKEFS_PROFILE", "lakefs"),
+            os.environ.get("PROVCAT_SYSTEM_LAKEFS_DATA"),
+        )
     yield b
     b.cleanup()
 
 
 @pytest.fixture
 def lakefs(monkeypatch):
-    b = LakefsBackend(_need("PROVCAT_SYSTEM_LAKEFS"), os.environ.get("PROVCAT_SYSTEM_LAKEFS_PROFILE", "lakefs"),
-                      os.environ.get("PROVCAT_SYSTEM_LAKEFS_DATA"))
+    b = LakefsBackend(
+        _need("PROVCAT_SYSTEM_LAKEFS"),
+        os.environ.get("PROVCAT_SYSTEM_LAKEFS_PROFILE", "lakefs"),
+        os.environ.get("PROVCAT_SYSTEM_LAKEFS_DATA"),
+    )
     yield b
     b.cleanup()
 
@@ -192,8 +207,10 @@ def test_lakefs_ts_ignores_merged_commits(lakefs, tmp_path):
     assert c.read(uri) == b"feature v1"  # after the merge
     assert str(c.pin(f"{uri}?at=ts:{between}")) == lakefs.uri(repo, f"{m}/a.csv")
     assert c.read(f"{uri}?at=ts:{between}") == b"main v1"
-    assert sorted(str(e.uri) for e in c.list(lakefs.uri(repo))) == [lakefs.uri(repo, "feature"),
-                                                                    lakefs.uri(repo, "main")]
+    assert sorted(str(e.uri) for e in c.list(lakefs.uri(repo))) == [
+        lakefs.uri(repo, "feature"),
+        lakefs.uri(repo, "main"),
+    ]
 
 
 def test_lakefs_merge(lakefs, tmp_path):

@@ -1,8 +1,8 @@
 """One model call through LiteLLM, with the inputs in the message.
 
 A text input goes into the user message as text. A PDF or an image goes in as
-a content block, as a base64 data URI. A folder is refused, and so is a tool:
-an agent that reads folders or calls tools needs the PydanticAI backend.
+a content block, as a base64 data URI. A folder is refused, and so is a tool.
+An agent that reads folders or calls tools needs the PydanticAI backend.
 
 The answer is written to /output/response.txt, so every backend leaves its
 output in the same place.
@@ -17,6 +17,7 @@ logger is on. It stays set for the rest of the process, because LiteLLM's
 loggers run after the call returns. A value that someone set already is
 kept, with a warning if it is not "true".
 """
+
 from __future__ import annotations
 
 import base64
@@ -36,21 +37,32 @@ if TYPE_CHECKING:
 __all__ = ["LiteLLMBackend"]
 
 # Model settings that are passed on to litellm.acompletion.
-SETTINGS = frozenset({
-    "temperature", "top_p", "max_tokens", "max_completion_tokens", "seed", "stop",
-    "presence_penalty", "frequency_penalty", "reasoning_effort", "response_format", "thinking",
-    "mock_response",  # litellm answers with this text and calls no model; for examples and tests
-})
+SETTINGS = frozenset(
+    {
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "max_completion_tokens",
+        "seed",
+        "stop",
+        "presence_penalty",
+        "frequency_penalty",
+        "reasoning_effort",
+        "response_format",
+        "thinking",
+        "mock_response",  # litellm answers with this text and calls no model; for examples and tests
+    }
+)
 TEXT_TYPES = ("text/", "application/json", "application/xml", "application/yaml")
 
 
-async def _streamed(ctx: RunContext, call, agent: AgentSpec, messages: list,
-                    pieces: Pieces) -> tuple[str, Any, Any]:
+async def _streamed(ctx: RunContext, call, agent: AgentSpec, messages: list, pieces: Pieces) -> tuple[str, Any, Any]:
     """Ask for the reply in pieces, hand each piece to the run as it comes,
     and give back the whole text, the usage and why the model stopped. The
     usage comes in the last chunk."""
-    stream = await call(model=agent.model, messages=messages, stream=True,
-                        stream_options={"include_usage": True}, **agent.settings)
+    stream = await call(
+        model=agent.model, messages=messages, stream=True, stream_options={"include_usage": True}, **agent.settings
+    )
     usage, finish = None, None
     async for chunk in stream:
         usage = getattr(chunk, "usage", None) or usage
@@ -64,6 +76,7 @@ async def _streamed(ctx: RunContext, call, agent: AgentSpec, messages: list,
 
 
 def _mime(name: str) -> str:
+    """Guess the MIME type for a filename, defaulting Markdown and unknown files."""
     return mimetypes.guess_type(name)[0] or ("text/markdown" if name.endswith(".md") else "application/octet-stream")
 
 
@@ -77,6 +90,7 @@ def content_block(i: StagedInput) -> dict:
 
 
 def build_messages(agent: AgentSpec, run: RunSpec) -> list[dict]:
+    """Build chat messages from the agent instructions, staged input files, and prompt."""
     messages: list[dict] = []
     if agent.instructions:
         messages.append({"role": "system", "content": agent.instructions})
@@ -99,7 +113,9 @@ def build_messages(agent: AgentSpec, run: RunSpec) -> list[dict]:
 def _redact_data_uris(messages: list[dict]) -> list[dict]:
     """The messages with each data URI replaced by its length, for the payload;
     the inputs themselves are in the evidence through their digests."""
+
     def fix(v: Any) -> Any:
+        """Replace data URI strings recursively with a short length placeholder."""
         if isinstance(v, str) and v.startswith("data:"):
             return f"<data URI, {len(v)} characters>"
         if isinstance(v, dict):
@@ -107,6 +123,7 @@ def _redact_data_uris(messages: list[dict]) -> list[dict]:
         if isinstance(v, list):
             return [fix(x) for x in v]
         return v
+
     return fix(messages)
 
 
@@ -117,8 +134,11 @@ def guard_otel_span() -> None:
     """Make LiteLLM's OpenTelemetry loggers write their own span, not provrun's."""
     value = os.environ.setdefault(OTEL_SPAN_SETTING, "true")
     if value.lower() != "true":
-        warnings.warn(f"{OTEL_SPAN_SETTING}={value}: an OpenTelemetry logger of LiteLLM will write "
-                      f"onto provrun's model_called span", stacklevel=2)
+        warnings.warn(
+            f"{OTEL_SPAN_SETTING}={value}: an OpenTelemetry logger of LiteLLM will write "
+            f"onto provrun's model_called span",
+            stacklevel=2,
+        )
 
 
 class LiteLLMBackend(InProcessBackend):
@@ -130,11 +150,12 @@ class LiteLLMBackend(InProcessBackend):
 
     def __init__(
         self,
-        completion: Any = None,  # An async function like litellm.acompletion to call instead, for tests; None is LiteLLM's
+        completion: Any = None,  # Async function like litellm.acompletion for tests; None uses LiteLLM
     ):
         self._completion = completion  # for tests: an async function like litellm.acompletion
 
     def _acompletion(self):
+        """Return the configured completion callable or import litellm.acompletion."""
         if self._completion is not None:
             return self._completion
         try:
@@ -163,15 +184,21 @@ class LiteLLMBackend(InProcessBackend):
             raise ValueError(f"settings that litellm does not take here: {sorted(unknown)}")
         messages = build_messages(agent, run)
         shown = _redact_data_uris(messages)
-        ctx.recorder.emit("prompt_rendered", self.__class__.__name__,
-                          refs=[i.uri for i in run.inputs], payload=shown,
-                          data={"messages": len(messages)})
+        ctx.recorder.emit(
+            "prompt_rendered",
+            self.__class__.__name__,
+            refs=[i.uri for i in run.inputs],
+            payload=shown,
+            data={"messages": len(messages)},
+        )
         call = self._acompletion()
         guard_otel_span()
         telemetry.recheck(getattr(ctx, "telemetry", None))  # LiteLLM may have been loaded just now, with callbacks set
-        with ctx.recorder.step("model_called", self.__class__.__name__,
-                               data={"model": agent.model, "settings": agent.settings,
-                                     "streamed": agent.stream}) as step:
+        with ctx.recorder.step(
+            "model_called",
+            self.__class__.__name__,
+            data={"model": agent.model, "settings": agent.settings, "streamed": agent.stream},
+        ) as step:
             pieces = Pieces()
             try:
                 if agent.stream:
@@ -187,11 +214,15 @@ class LiteLLMBackend(InProcessBackend):
                     usage = getattr(response, "usage", None)
                     finish = getattr(response.choices[0], "finish_reason", None)
             finally:
-                telemetry.recheck(getattr(ctx, "telemetry", None), fail=False)  # a call can leave a callback in the lists
+                telemetry.recheck(
+                    getattr(ctx, "telemetry", None), fail=False
+                )  # a call can leave a callback in the lists
             if getattr(ctx, "telemetry", None) is not None:
                 getattr(ctx, "telemetry", None).fail_if_found()
-            tokens = {"input_tokens": getattr(usage, "prompt_tokens", 0) or 0,
-                      "output_tokens": getattr(usage, "completion_tokens", 0) or 0}
+            tokens = {
+                "input_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+                "output_tokens": getattr(usage, "completion_tokens", 0) or 0,
+            }
             step.data.update(tokens, finish_reason=finish)
             step.payload = json.dumps({"request": shown, "response": text}, ensure_ascii=False)
         (run.output_dir / "response.txt").write_text(text, encoding="utf-8")

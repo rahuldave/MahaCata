@@ -1,4 +1,5 @@
 """A run that names its experiment, or its parent run: the pin, the hash and the parent in run_created."""
+
 import asyncio
 
 import boto3
@@ -14,10 +15,17 @@ from provrun.runner import run_agent, run_file_sync
 from provrun.spec import AgentSpec, InputSpec
 
 EXP = "experiment://acme/risk/dev/credit/q"
-SCHEMES = {"experiment": {"parts": ["org", "team", "env", "project", "name"], "rest": "path",
-                          "target": "s3://exps/{ref}/{org}/{team}/{env}/{project}/{name}/{path}", "ref": "main"}}
-EVAL = Experiment("agent-eval", "Does a retrieval step raise accuracy?", ("data+table://acme/risk/dev/evals/q",),
-                  ("accuracy",))
+SCHEMES = {
+    "experiment": {
+        "parts": ["org", "team", "env", "project", "name"],
+        "rest": "path",
+        "target": "s3://exps/{ref}/{org}/{team}/{env}/{project}/{name}/{path}",
+        "ref": "main",
+    }
+}
+EVAL = Experiment(
+    "agent-eval", "Does a retrieval step raise accuracy?", ("data+table://acme/risk/dev/evals/q",), ("accuracy",)
+)
 RUN = """
 run: {org: acme, domain: risk, env: dev, actor: tester}
 experiment: EXPERIMENT
@@ -82,8 +90,14 @@ def test_a_run_can_name_an_old_version_by_its_pin(tmp_path, docs, catalog, runs)
 
 
 def test_a_run_that_names_no_experiment_records_none(docs, catalog, runs):
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p", settings={"mock_response": "x"},
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="m",
+        prompt="p",
+        settings={"mock_response": "x"},
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
     out = asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="r", env="dev", actor="t"))
     assert not {"experiment", "experiment_pin", "experiment_sha256", "parent_run"} & set(created(out))
 
@@ -97,8 +111,13 @@ def test_an_experiment_that_is_not_there_stops_the_run_before_it_starts(tmp_path
 
 def test_an_experiment_in_a_store_with_no_commits_stops_the_run_before_it_starts(tmp_path, docs, runs):
     # A folder on this machine keeps no versions, so an experiment there cannot be pinned.
-    loose = {"experiment": {"parts": ["org", "team", "env", "project", "name"], "rest": "path",
-                            "target": f"file://{tmp_path}/exps/{{org}}/{{name}}/{{path}}"}}
+    loose = {
+        "experiment": {
+            "parts": ["org", "team", "env", "project", "name"],
+            "rest": "path",
+            "target": f"file://{tmp_path}/exps/{{org}}/{{name}}/{{path}}",
+        }
+    }
     (tmp_path / "exps" / "acme" / "q").mkdir(parents=True)
     (tmp_path / "exps" / "acme" / "q" / "experiment.yaml").write_bytes(EVAL.to_bytes())
     catalog = Catalog({"schemes": loose}, cache_root=tmp_path / "cache")
@@ -114,8 +133,14 @@ def test_a_run_file_names_an_experiment_by_its_uri_only(tmp_path, docs, value):
 
 
 def test_a_child_run_records_its_parent(docs, catalog, runs):
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p", settings={"mock_response": "x"},
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="m",
+        prompt="p",
+        settings={"mock_response": "x"},
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
     kw = dict(catalog=catalog, runs_root=runs, org="acme", domain="r", env="dev", actor="t")
     parent = asyncio.run(run_agent(agent, **kw))
     child = asyncio.run(run_agent(agent, parent_run=parent.run_id, **kw))
@@ -165,8 +190,14 @@ def test_an_experiment_argument_takes_the_place_of_the_run_file_s(tmp_path, docs
 
 
 def test_a_parent_run_that_is_not_in_the_store_stops_the_run_before_it_starts(docs, catalog, runs):
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p", settings={"mock_response": "x"},
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="m",
+        prompt="p",
+        settings={"mock_response": "x"},
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
     kw = dict(catalog=catalog, runs_root=runs, org="acme", domain="r", env="dev", actor="t")
     with pytest.raises(RunSettingError, match="not in the evidence store"):
         asyncio.run(run_agent(agent, parent_run="run-20260101T000000Z-0a1b2c3d", **kw))
@@ -176,8 +207,14 @@ def test_a_parent_run_that_is_not_in_the_store_stops_the_run_before_it_starts(do
 def test_a_parent_run_is_looked_for_in_the_run_s_own_store(tmp_path, docs, catalog, runs):
     from provevi import SqliteStore
 
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p", settings={"mock_response": "x"},
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="m",
+        prompt="p",
+        settings={"mock_response": "x"},
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
     kw = dict(catalog=catalog, runs_root=runs, org="acme", domain="r", env="dev", actor="t")
     in_files = asyncio.run(run_agent(agent, **kw))
     store = SqliteStore(tmp_path / "evidence.db")
@@ -197,16 +234,36 @@ def test_a_store_that_cannot_read_runs_back_takes_the_parent_unchecked(docs, cat
         def open_run(self, run_id, folder):
             return FileRunWriter(folder)
 
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p", settings={"mock_response": "x"},
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
-    out = asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="r", env="dev",
-                                actor="t", store=WriteOnly(), parent_run="run-20260101T000000Z-0a1b2c3d"))
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="m",
+        prompt="p",
+        settings={"mock_response": "x"},
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
+    out = asyncio.run(
+        run_agent(
+            agent,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="r",
+            env="dev",
+            actor="t",
+            store=WriteOnly(),
+            parent_run="run-20260101T000000Z-0a1b2c3d",
+        )
+    )
     assert created(out)["parent_run"] == "run-20260101T000000Z-0a1b2c3d"
 
 
 def grants(out):
-    return [(e.type, e.refs[0], e.data.get("mode"), e.data.get("purpose")) for e in read_events(out.folder / "evidence")
-            if e.type.startswith("access_")]
+    return [
+        (e.type, e.refs[0], e.data.get("mode"), e.data.get("purpose"))
+        for e in read_events(out.folder / "evidence")
+        if e.type.startswith("access_")
+    ]
 
 
 def test_the_broker_grants_the_experiment_and_the_run_records_it(tmp_path, docs, catalog, runs):
@@ -215,8 +272,10 @@ def test_the_broker_grants_the_experiment_and_the_run_records_it(tmp_path, docs,
     assert out.status == "completed", out.error
     events = read_events(out.folder / "evidence")
     assert [e.type for e in events[:3]] == ["run_created", "access_requested", "access_granted"]
-    assert grants(out)[:2] == [("access_requested", EXP, "pinned_read", "experiment"),
-                               ("access_granted", EXP, "pinned_read", None)]
+    assert grants(out)[:2] == [
+        ("access_requested", EXP, "pinned_read", "experiment"),
+        ("access_granted", EXP, "pinned_read", None),
+    ]
     assert events[2].data["decision"] == "grant" and events[2].data["policy"] == "stub"
     assert verify_run(out.folder, catalog=catalog).ok
 
@@ -235,8 +294,9 @@ def refused(out, catalog, experiment, reason):
     assert check.ok, check.problems
 
 
-def test_the_broker_refuses_an_experiment_of_another_environment_before_it_is_read(tmp_path, docs, catalog,
-                                                                                    runs, monkeypatch):
+def test_the_broker_refuses_an_experiment_of_another_environment_before_it_is_read(
+    tmp_path, docs, catalog, runs, monkeypatch
+):
     prod = "experiment://acme/risk/prod/credit/q"
     write_experiment(catalog, prod, EVAL, "first")
     import provevi
@@ -253,15 +313,25 @@ def test_a_broker_passed_in_decides_the_experiment_too(tmp_path, docs, catalog, 
 
     write_experiment(catalog, EXP, EVAL, "first")
     only_inputs = StubBroker([f"file://{docs}/report.txt"], physical_schemes=catalog.stores.keys())
-    refused(run_file_sync(run_file(tmp_path, docs), catalog=catalog, runs_root=runs, broker=only_inputs),
-            catalog, EXP, "allow list")
+    refused(
+        run_file_sync(run_file(tmp_path, docs), catalog=catalog, runs_root=runs, broker=only_inputs),
+        catalog,
+        EXP,
+        "allow list",
+    )
     both = StubBroker([f"file://{docs}/report.txt", EXP], physical_schemes=catalog.stores.keys())
     assert run_file_sync(run_file(tmp_path, docs), catalog=catalog, runs_root=runs, broker=both).status == "completed"
 
 
 def test_an_input_cannot_ask_for_pinned_read(docs, catalog, runs):
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p", settings={"mock_response": "x"},
-                      inputs=[InputSpec(f"file://{docs}/report.txt", mode="pinned_read")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="m",
+        prompt="p",
+        settings={"mock_response": "x"},
+        inputs=[InputSpec(f"file://{docs}/report.txt", mode="pinned_read")],
+    )
     with pytest.raises(RunSettingError, match="pinned_read"):
         asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="r", env="dev", actor="t"))
     assert not runs.exists() or not list(runs.iterdir())
@@ -304,8 +374,9 @@ def test_a_grant_that_expired_before_the_run_opened_fails_the_run(tmp_path, docs
     from provrun.access import StubBroker
 
     write_experiment(catalog, EXP, EVAL, "first")
-    stale = StubBroker([f"file://{docs}/report.txt", EXP], physical_schemes=catalog.stores.keys(),
-                       ttl=timedelta(seconds=-1))
+    stale = StubBroker(
+        [f"file://{docs}/report.txt", EXP], physical_schemes=catalog.stores.keys(), ttl=timedelta(seconds=-1)
+    )
     out = run_file_sync(run_file(tmp_path, docs), catalog=catalog, runs_root=runs, broker=stale)
     assert out.status == "failed" and "expired" in str(out.error)
     types = [e.type for e in read_events(out.folder / "evidence")]
@@ -317,28 +388,48 @@ def test_a_grant_that_expired_before_the_run_opened_fails_the_run(tmp_path, docs
 def test_an_experiment_on_a_branch_must_be_in_the_allow_list_itself(tmp_path, docs, catalog, runs):
     write_experiment(catalog, EXP, EVAL, "first")
     branch = EXP + "?at=branch:main"
-    refused(run_file_sync(run_file(tmp_path, docs, branch), catalog=catalog, runs_root=runs), catalog, branch,
-            "selector")
+    refused(
+        run_file_sync(run_file(tmp_path, docs, branch), catalog=catalog, runs_root=runs), catalog, branch, "selector"
+    )
     agent = run_file(tmp_path, docs).agent
-    out = asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="risk", env="dev",
-                                actor="t", experiment=branch, allow=[branch]))
+    out = asyncio.run(
+        run_agent(
+            agent,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="risk",
+            env="dev",
+            actor="t",
+            experiment=branch,
+            allow=[branch],
+        )
+    )
     assert out.status == "completed", out.error
     # A commit names one version only, so the run's own may be pinned to it.
     pinned = created(out)["experiment_pin"]
     assert run_file_sync(run_file(tmp_path, docs, pinned), catalog=catalog, runs_root=runs).status == "completed"
 
 
-def test_a_bad_environment_is_refused_before_the_broker_or_the_catalog_hears_of_it(docs, catalog, runs,
-                                                                                    monkeypatch):
+def test_a_bad_environment_is_refused_before_the_broker_or_the_catalog_hears_of_it(docs, catalog, runs, monkeypatch):
     import provevi
 
     asked = []
     monkeypatch.setattr(provevi, "read_experiment", lambda *a: asked.append(a))
-    agent = AgentSpec(name="q", backend="litellm", model="m", prompt="p", settings={"mock_response": "x"},
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="m",
+        prompt="p",
+        settings={"mock_response": "x"},
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
     with pytest.raises(RunSettingError, match="env"):
-        asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="r", env="Bad Env",
-                              actor="t", experiment=EXP))
+        asyncio.run(
+            run_agent(
+                agent, catalog=catalog, runs_root=runs, org="acme", domain="r", env="Bad Env", actor="t", experiment=EXP
+            )
+        )
     assert asked == []
 
 
@@ -350,8 +441,9 @@ def test_a_commit_selector_that_names_no_commit_id_must_be_in_the_allow_list(tmp
 
 
 @pytest.mark.parametrize("expires, ok", [("2999-01-01T00:00:00", True), ("tomorrow", False), (12345, False)])
-def test_a_grant_s_expiry_with_no_zone_is_utc_and_one_that_does_not_parse_stops_the_run(tmp_path, docs, catalog,
-                                                                                         runs, expires, ok):
+def test_a_grant_s_expiry_with_no_zone_is_utc_and_one_that_does_not_parse_stops_the_run(
+    tmp_path, docs, catalog, runs, expires, ok
+):
     from dataclasses import replace
 
     from provrun.access import StubBroker
@@ -376,8 +468,12 @@ def test_an_experiment_that_ends_with_a_slash_allows_no_folder(tmp_path, docs, c
     from provrun.runner import _own_experiment
 
     assert _own_experiment(EXP + "/") == []
-    refused(run_file_sync(run_file(tmp_path, docs, EXP + "/"), catalog=catalog, runs_root=runs), catalog, EXP + "/",
-            "allow list")
+    refused(
+        run_file_sync(run_file(tmp_path, docs, EXP + "/"), catalog=catalog, runs_root=runs),
+        catalog,
+        EXP + "/",
+        "allow list",
+    )
 
 
 def test_a_refused_experiment_is_in_the_store_s_access_rows_but_has_no_runs(tmp_path, docs, catalog, runs):
@@ -449,8 +545,19 @@ def test_a_refused_experiment_with_a_parent_not_in_the_store_is_a_setting_error(
     prod = "experiment://acme/risk/prod/credit/q"
     agent = run_file(tmp_path, docs, prod).agent
     with pytest.raises(RunSettingError, match="not in the evidence store"):
-        asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="risk", env="dev",
-                              actor="t", experiment=prod, parent_run="run-20260101T000000Z-00000000"))
+        asyncio.run(
+            run_agent(
+                agent,
+                catalog=catalog,
+                runs_root=runs,
+                org="acme",
+                domain="risk",
+                env="dev",
+                actor="t",
+                experiment=prod,
+                parent_run="run-20260101T000000Z-00000000",
+            )
+        )
     assert not runs.exists() or not list(runs.iterdir())
 
 
@@ -463,8 +570,11 @@ def test_a_grant_for_another_request_than_the_experiment_is_a_setting_error(tmp_
     class Odd(StubBroker):
         def decide_early(self, scope, uri, mode, purpose=""):
             g = super().decide_early(scope, uri, mode, purpose)
-            return {"none": None, "elsewhere": replace(g, uri="file:///elsewhere"),
-                    "other mode": replace(g, mode="mounted_snapshot")}[answer]
+            return {
+                "none": None,
+                "elsewhere": replace(g, uri="file:///elsewhere"),
+                "other mode": replace(g, mode="mounted_snapshot"),
+            }[answer]
 
     write_experiment(catalog, EXP, EVAL, "first")
     odd = Odd([f"file://{docs}/report.txt", EXP], physical_schemes=catalog.stores.keys())

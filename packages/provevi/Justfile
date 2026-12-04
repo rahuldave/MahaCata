@@ -1,0 +1,33 @@
+# provevi: package recipes. `just provevi` (or `just` here) lists them.
+set positional-arguments
+
+root := source_directory() / "../.."
+pkg := source_directory()
+
+[private]
+default:
+    @just --justfile {{quote(source_file())}} --list --unsorted
+
+# Format provevi code with ruff; extra arguments go to ruff: just provevi fmt --check
+fmt *args:
+    uv run --project {{quote(root)}} ruff format {{quote(pkg)}} "$@"
+
+# Check provevi formatting without modifying files
+fmt-check:
+    uv run --project {{quote(root)}} ruff format --check {{quote(pkg)}}
+
+# Lint provevi code with ruff; extra arguments go to ruff: just provevi lint --fix
+lint *args:
+    uv run --project {{quote(root)}} ruff check {{quote(pkg)}} "$@"
+
+# Run provevi tests with pytest; extra arguments go to pytest: just provevi test -k sqlite
+test *args:
+    uv run --project {{quote(root)}} pytest {{quote(pkg / "tests")}} "$@"
+
+# Run the provevi tour
+tour *args:
+    bash {{quote(root / "tours/provevi/run.sh")}} "$@"
+
+# Run the provevi tutorial
+tutorial *args:
+    bash {{quote(root / "tours/provevi-tutorial/run.sh")}} "$@"

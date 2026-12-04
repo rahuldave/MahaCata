@@ -31,19 +31,20 @@ devices and names that climb with ``..`` are left out. A folder that holds two
 names one disk could store as one, for example ``Guide.md`` and ``guide.md``, is
 refused.
 
-Git LFS: both the contents API and the tarball give the pointer file of a file
-that Git LFS keeps, not its content. So after a download the store looks for
-pointer files, which are under 1024 bytes, and asks the Git LFS batch API of
-the repository for their content, 100 objects at a time. It checks the size and
-the SHA-256 of each object against its pointer. The LFS server is on the web
-host of GitHub, ``github.com`` for ``api.github.com``, and the token goes there
-as well. The download links that the batch API gives carry their own headers,
-and the token never goes to them. A repository that names another LFS server in
-``.lfsconfig`` is not supported, and neither is a pointer that names Git LFS
-extensions. A file that looks like a pointer but whose object the LFS server
-does not have fails the fetch. ``list`` gives the size of the pointer of an LFS
-file, because the contents API lists it so; ``stat`` gives the size of the
-content.
+Git LFS support handles pointer files. Both the contents API and the tarball
+give the pointer file of a file that Git LFS keeps, not its content. After a
+download the store looks for pointer files under 1024 bytes, and asks the Git
+LFS batch API of the repository for their content, 100 objects at a time. It
+checks the size and the SHA-256 of each object against its pointer.
+
+The LFS server is on the web host of GitHub, ``github.com`` for
+``api.github.com``, and the token goes there as well. The download links that
+the batch API gives carry their own headers, and the token never goes to them.
+A repository that names another LFS server in ``.lfsconfig`` is not supported,
+and neither is a pointer that names Git LFS extensions. A file that looks like
+a pointer but whose object the LFS server does not have fails the fetch.
+``list`` gives the size of the pointer of an LFS file, because the contents API
+lists it so; ``stat`` gives the size of the content.
 
 Options:
 
@@ -59,6 +60,7 @@ The token goes only to the host of ``api_url`` and, for Git LFS, to the web host
 of the same GitHub. A redirect to another host, for example the tarball download
 host, does not carry it.
 """
+
 from __future__ import annotations
 
 import json
@@ -93,9 +95,11 @@ _MAX_COMMITS = 10_000  # a ts: search reads at most this many commits
 _SETTLE = 600  # seconds; a ts: pin closer to now than this is not cached
 _LFS_BATCH = 100  # objects in one request to the Git LFS batch API
 _POINTER_MAX = 1024  # a Git LFS pointer file is smaller than this
-_POINTER = re.compile(rb"version https://git-lfs\.github\.com/spec/v1\n"
-                      rb"((?:ext-[0-9]-[a-z0-9]+ sha256:[0-9a-f]{64}\n)*)"
-                      rb"oid sha256:([0-9a-f]{64})\nsize ([0-9]{1,19})\n")
+_POINTER = re.compile(
+    rb"version https://git-lfs\.github\.com/spec/v1\n"
+    rb"((?:ext-[0-9]-[a-z0-9]+ sha256:[0-9a-f]{64}\n)*)"
+    rb"oid sha256:([0-9a-f]{64})\nsize ([0-9]{1,19})\n"
+)
 _LFS_JSON = "application/vnd.git-lfs+json"
 # The cache records this suffix with the commit. Files cached before the store
 # read Git LFS content may be pointer files, and they do not have it, so they
@@ -116,7 +120,10 @@ def lfs_pointer(data: bytes) -> tuple[str, int, bool] | None:
 
 
 class _DropAuthOnHostChange(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that drops Authorization headers across hosts and blocks non-HTTP schemes."""
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Strip Authorization when redirecting to a different scheme or host."""
         if urlsplit(newurl).scheme not in ("http", "https"):
             return None  # urllib would follow ftp: too; the 3xx then stays an error
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -137,6 +144,7 @@ def _reply_guard(fn):
 
     @functools.wraps(fn)
     def run(self, uri, *args):
+        """Execute the wrapped method and translate unexpected response shape errors."""
         try:
             return fn(self, uri, *args)
         except (KeyError, TypeError, AttributeError, IndexError) as e:
@@ -147,11 +155,14 @@ def _reply_guard(fn):
 
 @register_driver
 class GithubStore(Store):
+    """Read-only store driver for GitHub repositories with Git LFS support."""
+
     driver = "github"
     fetch_pins = True  # fetch pins a branch first, so the catalog pins it before the hooks at fetch
     ts_names_branch = True  # ts:BRANCH@TIME; see Catalog.resolve
 
     def option_types(self):
+        """Return the configuration options accepted by GithubStore."""
         return {"api_url": str, "token_env": list, "use_gh_cli": bool, "timeout": (int, float)}
 
     def __init__(self, *args, **kw):
@@ -165,24 +176,31 @@ class GithubStore(Store):
     # requests
 
     def _gh_host(self) -> str:
+        """Return the GitHub web hostname corresponding to the configured API URL."""
         host = urlsplit(self.api).hostname or "github.com"
         return "github.com" if host == "api.github.com" else host
 
     @property
     def token(self) -> str | None:
+        """Return the cached GitHub authentication token from environment or gh CLI."""
         if self._token is False:
             names = self.options.get("token_env", ["GITHUB_TOKEN", "GH_TOKEN"])
             self._token = next((os.environ[n] for n in names if os.environ.get(n)), None)
             if self._token is None and self.options.get("use_gh_cli", True) and shutil.which("gh"):
                 try:
-                    out = subprocess.run(["gh", "auth", "token", "--hostname", self._gh_host()],
-                                         capture_output=True, text=True, timeout=10)
+                    out = subprocess.run(
+                        ["gh", "auth", "token", "--hostname", self._gh_host()],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
                     self._token = (out.stdout.strip() or None) if out.returncode == 0 else None
                 except (OSError, subprocess.SubprocessError):
                     self._token = None
         return self._token or None
 
     def _open(self, uri: Uri, path: str, accept: str):
+        """Open an authenticated GitHub API request and translate HTTP errors."""
         headers = {"Accept": accept, "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "provcat"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -199,13 +217,17 @@ class GithubStore(Store):
                 pass
             hint = ""
             if e.code in (401, 403, 429) and "too large" not in detail.lower():
-                hint = (". Set GITHUB_TOKEN, or log in with gh, if the repository is private "
-                        "or the rate limit is used up")
-            raise StoreError(f"{uri}: GitHub said {e.code} {e.reason}" + (f": {detail}" if detail else "") + hint) from e
+                hint = (
+                    ". Set GITHUB_TOKEN, or log in with gh, if the repository is private or the rate limit is used up"
+                )
+            raise StoreError(
+                f"{uri}: GitHub said {e.code} {e.reason}" + (f": {detail}" if detail else "") + hint
+            ) from e
         except (urllib.error.URLError, OSError) as e:
             raise StoreError(f"{uri}: cannot reach {self.api}: {e}") from e
 
     def _json(self, uri: Uri, path: str):
+        """Fetch and decode a JSON response from the GitHub API."""
         try:
             with self._open(uri, path, "application/vnd.github+json") as r:
                 return json.loads(r.read())
@@ -217,15 +239,17 @@ class GithubStore(Store):
         https://SUB.ghe.com for api.SUB.ghe.com, and https://HOST for GitHub
         Enterprise Server at https://HOST/api/v3."""
         u = urlsplit(self.api)
-        netloc = u.netloc[len("api."):] if u.netloc.startswith("api.") else u.netloc
+        netloc = u.netloc[len("api.") :] if u.netloc.startswith("api.") else u.netloc
         path = u.path.rstrip("/")
         path = path[: -len("/api/v3")] if path.endswith("/api/v3") else path
         return f"{u.scheme}://{netloc}{path}"
 
     def _lfs_batch(self, pinned: Uri, owner: str, repo: str, objects: list[dict]) -> list[dict]:
+        """Request download actions for a batch of Git LFS objects."""
         url = f"{self._web()}/{quote(owner, safe='')}/{quote(repo, safe='')}.git/info/lfs/objects/batch"
-        body = json.dumps({"operation": "download", "transfers": ["basic"], "objects": objects,
-                           "hash_algo": "sha256"}).encode()
+        body = json.dumps(
+            {"operation": "download", "transfers": ["basic"], "objects": objects, "hash_algo": "sha256"}
+        ).encode()
         headers = {"Accept": _LFS_JSON, "Content-Type": _LFS_JSON, "User-Agent": "provcat"}
         if self.token:
             headers["Authorization"] = "Basic " + base64.b64encode(f"x-access-token:{self.token}".encode()).decode()
@@ -234,7 +258,11 @@ class GithubStore(Store):
             with _OPENER.open(req, timeout=self.timeout) as r:
                 out = json.loads(r.read())
         except urllib.error.HTTPError as e:
-            hint = ". Set GITHUB_TOKEN, or log in with gh, if the repository is private" if e.code in (401, 403, 404) else ""
+            hint = (
+                ". Set GITHUB_TOKEN, or log in with gh, if the repository is private"
+                if e.code in (401, 403, 404)
+                else ""
+            )
             raise StoreError(f"{pinned}: the Git LFS server said {e.code} {e.reason}{hint}") from e
         except (ValueError, RecursionError) as e:
             raise StoreError(f"{pinned}: the Git LFS server sent a reply that is not JSON: {e}") from e
@@ -261,8 +289,10 @@ class GithubStore(Store):
         headers.setdefault("User-Agent", "provcat")
         digest, got = hashlib.sha256(), 0
         try:
-            with _OPENER.open(urllib.request.Request(href, headers=headers), timeout=self.timeout) as r, \
-                    dest.open("wb") as f:
+            with (
+                _OPENER.open(urllib.request.Request(href, headers=headers), timeout=self.timeout) as r,
+                dest.open("wb") as f,
+            ):
                 while chunk := r.read(1 << 20):
                     got += len(chunk)
                     if got > size:
@@ -291,13 +321,14 @@ class GithubStore(Store):
             except OSError as e:
                 raise StoreError(f"{pinned}: cannot read {p.name} in the cache: {e}") from e
             if ptr and ptr[2]:
-                raise StoreError(f"{pinned}: {p.name} is a Git LFS pointer that names extensions, "
-                                 "which provcat cannot apply")
+                raise StoreError(
+                    f"{pinned}: {p.name} is a Git LFS pointer that names extensions, which provcat cannot apply"
+                )
             if ptr:
                 wanted.setdefault(ptr[:2], []).append(p)
         todo = list(wanted)
         for i in range(0, len(todo), _LFS_BATCH):
-            part = todo[i: i + _LFS_BATCH]
+            part = todo[i : i + _LFS_BATCH]
             replies = self._lfs_batch(pinned, owner, repo, [{"oid": o, "size": n} for o, n in part])
             by_oid = {r.get("oid"): r for r in replies if isinstance(r, dict)}
             for oid, size in part:
@@ -306,8 +337,9 @@ class GithubStore(Store):
                     raise StoreError(f"{pinned}: the Git LFS server did not answer for object {oid}")
                 if obj.get("error"):
                     err = obj["error"]
-                    raise StoreError(f"{pinned}: the Git LFS server has no object {oid} "
-                                     f"({err.get('code')}: {err.get('message')})")
+                    raise StoreError(
+                        f"{pinned}: the Git LFS server has no object {oid} ({err.get('code')}: {err.get('message')})"
+                    )
                 first, *rest = wanted[(oid, size)]
                 try:
                     fd, name = tempfile.mkstemp(dir=scratch, prefix="lfs-")
@@ -331,6 +363,7 @@ class GithubStore(Store):
     # URIs
 
     def locate(self, uri: Uri) -> tuple[str, str, str]:
+        """Parse a GitHub URI into owner, repository name, and relative path."""
         if not uri.authority or not uri.segments:
             raise UriError(f"{uri}: write github://owner/repo/path")
         sel = uri.selector
@@ -339,6 +372,7 @@ class GithubStore(Store):
         return uri.authority, uri.segments[0], "/".join(uri.segments[1:])
 
     def _repo_path(self, owner: str, repo: str) -> str:
+        """Build the percent-encoded GitHub REST API prefix for a repository."""
         return f"/repos/{quote(owner, safe='')}/{quote(repo, safe='')}"
 
     def _commit_of_ref(self, uri: Uri, base: str, kind: str, name: str) -> str:
@@ -362,6 +396,7 @@ class GithubStore(Store):
         page, more = 1, True
 
         def learn(c: dict) -> None:
+            """Record a commit committer timestamp and its first parent SHA."""
             try:
                 made = datetime.fromisoformat(c["commit"]["committer"]["date"].replace("z", "Z"))
             except ValueError:
@@ -393,11 +428,14 @@ class GithubStore(Store):
             if parent is None:
                 raise NotFound(f"{uri}: {branch} has no commit at or before {moment.isoformat()}")
             sha = parent
-        raise StoreError(f"{uri}: read {_MAX_COMMITS} commits of {branch} without reaching "
-                         f"{moment.isoformat()}; use commit: or a stage")
+        raise StoreError(
+            f"{uri}: read {_MAX_COMMITS} commits of {branch} without reaching "
+            f"{moment.isoformat()}; use commit: or a stage"
+        )
 
     @_reply_guard
     def pin(self, uri: Uri, cache: LocalCache) -> Uri:
+        """Pin a GitHub branch, tag, or timestamp URI to a full 40-character commit SHA."""
         owner, repo, _ = self.locate(uri)
         sel = uri.selector
         if sel is not None and sel.kind == "commit" and _SHA.fullmatch(sel.value):
@@ -435,26 +473,32 @@ class GithubStore(Store):
         return uri.with_selector(Selector("commit", sha))
 
     def _key(self, pinned: Uri) -> list[str]:
+        """Return the cache key segments for a pinned GitHub URI."""
         return [pinned.authority, *pinned.segments[:1], pinned.selector.value, *pinned.segments[1:]]
 
     def _cached(self, pinned: Uri, cache: LocalCache) -> Path | None:
+        """Return the cached file or folder path for a pinned GitHub URI, or None."""
         key, version = self._key(pinned), pinned.selector.value + _CACHE_TAG
         return cache.get(self.name, key, version) or cache.covered(self.name, key, version, min_len=3)
 
     # Store interface
 
     def stat(self, uri: Uri, cache: LocalCache) -> Entry:
+        """Describe a file or folder in a GitHub repository."""
         pinned = self.pin(uri, cache)
         if self.offline:
             hit = self._cached(pinned, cache)
             if hit is None:
                 raise OfflineMiss(f"{uri}: commit {pinned.selector.value} is not in the cache")
             sha = pinned.selector.value
-            return Entry(pinned, "folder", None, sha) if hit.is_dir() else Entry(pinned, "file", hit.stat().st_size, sha)
+            return (
+                Entry(pinned, "folder", None, sha) if hit.is_dir() else Entry(pinned, "file", hit.stat().st_size, sha)
+            )
         return self.stat_pinned(pinned)
 
     @_reply_guard
     def stat_pinned(self, pinned: Uri) -> Entry:
+        """Describe a file or folder at an already-pinned GitHub commit."""
         owner, repo, path = self.locate(pinned)
         sha = pinned.selector.value
         if not path:
@@ -463,10 +507,13 @@ class GithubStore(Store):
         if isinstance(out, list):
             return Entry(pinned, "folder", None, sha)
         if not isinstance(out, dict) or out.get("type") != "file":
-            raise StoreError(f"{pinned}: is a {out.get('type') if isinstance(out, dict) else 'thing'}, not a file or folder")
+            raise StoreError(
+                f"{pinned}: is a {out.get('type') if isinstance(out, dict) else 'thing'}, not a file or folder"
+            )
         return Entry(pinned, "file", out.get("size"), sha)
 
     def list(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+        """List direct entries inside a GitHub repository folder."""
         pinned = self.pin(uri, cache)
         if self.offline:
             raise OfflineMiss(f"{uri}: offline, and only fetch and stat can use the cache")
@@ -474,6 +521,7 @@ class GithubStore(Store):
 
     @_reply_guard
     def list_pinned(self, pinned: Uri) -> list[Entry]:
+        """List direct entries inside a folder at an already-pinned GitHub commit."""
         owner, repo, path = self.locate(pinned)
         sha = pinned.selector.value
         out = self._json(pinned, f"{self._repo_path(owner, repo)}/contents/{quote(path)}?ref={sha}")
@@ -493,6 +541,7 @@ class GithubStore(Store):
         return entries
 
     def fetch(self, uri: Uri, cache: LocalCache) -> Path:
+        """Fetch a GitHub file or folder into the cache, resolving Git LFS pointers."""
         pinned = self.pin(uri, cache)
         hit = self._cached(pinned, cache)
         if hit is not None:
@@ -505,18 +554,27 @@ class GithubStore(Store):
             return self._download_file(pinned, key, cache)
 
         def fill(tmp: Path) -> None:
+            """Extract the folder tarball and hydrate any Git LFS pointer files."""
             self._extract(pinned, tmp)
             self._lfs_fill(pinned, [p for p in tmp.rglob("*") if p.is_file()], tmp.parent)
 
         return cache.install_folder(self.name, key, sha + _CACHE_TAG, fill)
 
     def _download_file(self, pinned: Uri, key: list[str], cache: LocalCache) -> Path:
+        """Download a single file from GitHub and hydrate it if it is a Git LFS pointer."""
         owner, repo, path = self.locate(pinned)
         sha = pinned.selector.value
 
         def fill(tmp: Path) -> str:
-            with self._open(pinned, f"{self._repo_path(owner, repo)}/contents/{quote(path)}?ref={sha}",
-                            "application/vnd.github.raw") as r, tmp.open("wb") as f:
+            """Write raw file contents into the temporary path and return its cache version."""
+            with (
+                self._open(
+                    pinned,
+                    f"{self._repo_path(owner, repo)}/contents/{quote(path)}?ref={sha}",
+                    "application/vnd.github.raw",
+                ) as r,
+                tmp.open("wb") as f,
+            ):
                 shutil.copyfileobj(r, f, 1 << 20)
             self._lfs_fill(pinned, [tmp], tmp.parent)
             return sha + _CACHE_TAG
@@ -529,7 +587,9 @@ class GithubStore(Store):
         sha = pinned.selector.value
         want = tuple(path.split("/")) if path else ()
         with tempfile.TemporaryFile() as raw:
-            with self._open(pinned, f"{self._repo_path(owner, repo)}/tarball/{sha}", "application/vnd.github+json") as r:
+            with self._open(
+                pinned, f"{self._repo_path(owner, repo)}/tarball/{sha}", "application/vnd.github+json"
+            ) as r:
                 shutil.copyfileobj(r, raw, 1 << 20)
             raw.seek(0)
             try:
@@ -539,15 +599,17 @@ class GithubStore(Store):
                         parts = PurePosixPath(m.name).parts[1:]  # drop the top folder, owner-repo-sha
                         if len(parts) <= len(want) or parts[: len(want)] != want:
                             continue
-                        rel = parts[len(want):]
+                        rel = parts[len(want) :]
                         if not (m.isfile() or m.isdir()) or any(p in ("..", ".", "") or "\\" in p for p in rel):
                             continue  # links, devices and climbing names
                         m.name = "/".join(rel)
                         members.append(m)
                     twins = find_twins(tuple(m.name.split("/")) for m in members)
                     if twins:
-                        raise StoreError(f"{pinned}: {twins[0]!r} and {twins[1]!r} would be one name on a "
-                                         "disk that ignores case or Unicode form; fetch the files one by one")
+                        raise StoreError(
+                            f"{pinned}: {twins[0]!r} and {twins[1]!r} would be one name on a "
+                            "disk that ignores case or Unicode form; fetch the files one by one"
+                        )
                     tar.extractall(dest, members=members, filter="data")
             except (tarfile.TarError, OSError) as e:
                 raise StoreError(f"{pinned}: cannot unpack the tarball: {e}") from e

@@ -1,10 +1,12 @@
 """An fsspec file system over a Catalog. It needs ``provcat[fs]``.
 
-    fs = catalog.fs()
-    with fs.open("data+table://acme/nlp/prod/corpora/wiki/part-0.csv") as f:
-        rows = f.read()
-    with fsspec.open("data+table://acme/nlp/prod/corpora/wiki/part-0.csv") as f:
-        ...
+```python
+fs = catalog.fs()
+with fs.open("data+table://acme/nlp/prod/corpora/wiki/part-0.csv") as f:
+    rows = f.read()
+with fsspec.open("data+table://acme/nlp/prod/corpora/wiki/part-0.csv") as f:
+    ...
+```
 
 The file system is a thin adapter. Each method calls a Catalog method, so the
 hooks of the app run at every spot, and the base cache is the only cache.
@@ -25,6 +27,7 @@ the file even when a ``with`` block fails, so the partial file is put. Inside
 an error. fsspec's caching layers, such as ``simplecache::``, keep copies
 that the hooks do not see, so do not use them over a catalog.
 """
+
 from __future__ import annotations
 
 import shutil
@@ -54,12 +57,14 @@ def _name(u: Uri) -> str:
 
 
 def _missing(e: NotFound) -> FileNotFoundError:
+    """Wrap a NotFound error as a FileNotFoundError for fsspec callers."""
     err = FileNotFoundError(str(e))
     err.__cause__ = e
     return err
 
 
 def _who(catalog) -> str:
+    """Format the app, principal, and tenant of a catalog for error messages."""
     c = catalog.context
     return f"app {c.app!r}, principal {c.principal!r} and tenant {c.tenant!r}"
 
@@ -80,7 +85,7 @@ class CatalogFileSystem(AbstractFileSystem):
 
     def __init__(
         self,
-        catalog: Catalog | None = None,  # The catalog to read and write through; None takes the bound one, or Catalog.open()
+        catalog: Catalog | None = None,  # Catalog to use; None takes the bound one or Catalog.open()
         **kw: Any,  # Options for fsspec's AbstractFileSystem
     ):
         super().__init__(**kw)
@@ -102,10 +107,9 @@ class CatalogFileSystem(AbstractFileSystem):
         """Make a file system over a catalog; by default, register its logical schemes with fsspec.
 
         A later catalog with the same app, principal, tenant and hooks takes
-        the scheme over. One with another context, or other hooks, is
-        refused, so fsspec never runs one caller's reads through another's
-        hooks; it uses register=False, or replace=True to take the scheme
-        over on purpose, for example when a notebook cell runs again."""
+        the scheme over. One with another context or other hooks is refused, so
+        fsspec never runs one caller's reads through another's hooks. Use
+        register=False instead, or replace=True when a notebook cell runs again."""
         if not register:
             return cls(catalog=catalog)
         schemes = tuple(sorted(getattr(catalog.resolver, "specs", {})))
@@ -113,17 +117,22 @@ class CatalogFileSystem(AbstractFileSystem):
             current = _registry.get(s)
             ours = isinstance(current, type) and issubclass(current, CatalogFileSystem)
             if not ours and (current is not None or s in known_implementations):
-                raise ConfigError(f"the logical scheme {s!r} is already an fsspec protocol; "
-                                  f"rename the scheme to use it with fsspec")
+                raise ConfigError(
+                    f"the logical scheme {s!r} is already an fsspec protocol; rename the scheme to use it with fsspec"
+                )
             before = getattr(current, "_bound", None) if ours else None
             if before is None or replace:
                 continue
             if before.context != catalog.context:
-                raise ConfigError(f"the scheme {s!r} is registered by a catalog of {_who(before)}, and this one "
-                                  f"is of {_who(catalog)}; use fs(register=False), or fs(replace=True)")
+                raise ConfigError(
+                    f"the scheme {s!r} is registered by a catalog of {_who(before)}, and this one "
+                    f"is of {_who(catalog)}; use fs(register=False), or fs(replace=True)"
+                )
             if not before.hooks.same_as(catalog.hooks):
-                raise ConfigError(f"the scheme {s!r} is registered by a catalog with other hooks; "
-                                  f"use fs(register=False), or fs(replace=True)")
+                raise ConfigError(
+                    f"the scheme {s!r} is registered by a catalog with other hooks; "
+                    f"use fs(register=False), or fs(replace=True)"
+                )
         bound = type("BoundCatalogFileSystem", (cls,), {"_bound": catalog, "protocol": schemes or cls.protocol})
         for s in schemes:
             register_implementation(s, bound, clobber=True)
@@ -131,6 +140,7 @@ class CatalogFileSystem(AbstractFileSystem):
 
     @classmethod
     def _strip_protocol(cls, path):
+        """Return paths unchanged because provcat keeps full URIs as paths."""
         if isinstance(path, list):
             return [cls._strip_protocol(p) for p in path]
         return str(path)
@@ -144,14 +154,21 @@ class CatalogFileSystem(AbstractFileSystem):
 
     @staticmethod
     def _parent(path):
+        """Return the parent URI string of a catalog path."""
         u = parse(path)
         if not u.segments:
             return _name(u)
         return _name(Uri(u.scheme, u.authority, u.segments[:-1], u.selector))
 
     def _info(self, name: str, e: Entry) -> dict:
-        return {"name": name, "size": e.size or 0, "type": "file" if e.kind == "file" else "directory",
-                "version": e.version, "uri": str(e.uri)}
+        """Convert a store Entry into an fsspec info dictionary."""
+        return {
+            "name": name,
+            "size": e.size or 0,
+            "type": "file" if e.kind == "file" else "directory",
+            "version": e.version,
+            "uri": str(e.uri),
+        }
 
     def info(
         self,
@@ -202,10 +219,10 @@ class CatalogFileSystem(AbstractFileSystem):
         paths = path if isinstance(path, list) else [path]
         if any("?at=" in str(p) for p in paths):
             assume_literal = True  # "?" there starts a selector, not a pattern
-        return super().expand_path(path, recursive=recursive, maxdepth=maxdepth,
-                                   assume_literal=assume_literal, **kw)
+        return super().expand_path(path, recursive=recursive, maxdepth=maxdepth, assume_literal=assume_literal, **kw)
 
     def _open(self, path, mode="rb", block_size=None, autocommit=True, cache_options=None, **kw):
+        """Open a file through Catalog.open_file and translate NotFound errors."""
         path = self._strip_protocol(path)
         try:
             return self.catalog.open_file(path, mode, autocommit=autocommit)
@@ -236,8 +253,10 @@ class CatalogFileSystem(AbstractFileSystem):
         """Copy a file by reading it through the catalog and writing it back.
 
         provcat ignores the keyword arguments that fsspec passes."""
-        with self.catalog.open_file(self._strip_protocol(path1)) as src, \
-                self.catalog.open_file(self._strip_protocol(path2), "wb") as dst:
+        with (
+            self.catalog.open_file(self._strip_protocol(path1)) as src,
+            self.catalog.open_file(self._strip_protocol(path2), "wb") as dst,
+        ):
             shutil.copyfileobj(src, dst)
 
     def mkdir(

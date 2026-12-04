@@ -20,6 +20,7 @@ PATH. The defaults are lakeFS 1.86.0
 built from source in ~/Projects/lakeFS, its config in ~/.local/share/provcat/lakefs, and
 the container lakefs-postgres published on 127.0.0.1:55440.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -93,6 +94,7 @@ def find_program(name: str) -> Path:
 
 
 def docker(*args: str) -> subprocess.CompletedProcess:
+    """Run a docker CLI command and capture its output."""
     try:
         return subprocess.run(["docker", *args], capture_output=True, text=True)
     except FileNotFoundError:
@@ -100,6 +102,7 @@ def docker(*args: str) -> subprocess.CompletedProcess:
 
 
 def wait_for(port: int, container: str, seconds: int = 60) -> bool:
+    """Wait until Postgres accepts connections on the published local port."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         try:
@@ -115,11 +118,11 @@ def wait_for(port: int, container: str, seconds: int = 60) -> bool:
 def run_lakefs(program: Path, home: Path, env: dict) -> int:
     """Run lakeFS until it exits. A signal asks it to stop, and a second
     request or the grace time ends it."""
-    proc = subprocess.Popen([str(program), "--config", str(home / "config.yaml"), "run"],
-                            cwd=home, env=env)
+    proc = subprocess.Popen([str(program), "--config", str(home / "config.yaml"), "run"], cwd=home, env=env)
     asked = []
 
     def stop(signum, frame):
+        """Forward a stop signal to the lakeFS child process."""
         if proc.poll() is None:
             asked.append(time.monotonic())
             proc.send_signal(signal.SIGKILL if len(asked) > 2 else signal.SIGTERM)
@@ -134,6 +137,7 @@ def run_lakefs(program: Path, home: Path, env: dict) -> int:
 
 
 def main() -> None:
+    """Parse CLI arguments, start Postgres if needed, and run local lakeFS."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--lakefs", default="~/Projects/lakeFS/lakefs", help="the lakefs program, or its name on the PATH")
     ap.add_argument("--lakefs-dir", default="~/.local/share/provcat/lakefs", help="the folder with config.yaml")
@@ -142,8 +146,9 @@ def main() -> None:
     ap.add_argument("--wait", type=int, default=60, help="seconds to wait for Postgres")
     args = ap.parse_args()
     program, home = find_program(args.lakefs), Path(args.lakefs_dir).expanduser().resolve()
-    env = dict(os.environ, LAKEFS_DATABASE_POSTGRES_CONNECTION_STRING=connection_string(home / "config.yaml",
-                                                                                         args.port))
+    env = dict(
+        os.environ, LAKEFS_DATABASE_POSTGRES_CONNECTION_STRING=connection_string(home / "config.yaml", args.port)
+    )
     state = docker("inspect", "-f", "{{.State.Running}}", args.container)
     if state.returncode:
         sys.exit(f"docker: {state.stderr.strip() or 'cannot inspect ' + args.container}")

@@ -1,6 +1,7 @@
 """Print the span ID and the parent span ID of each event of a run that has
 one, and then each trace ID that those events hold.
     spans.py RUN"""
+
 import json
 import os
 import sys

@@ -1,4 +1,4 @@
-"""The copy in MLflow: a sealed run, rebuilt from its evidence in MLflow's tables.
+"""The copy in MLflow, a sealed run rebuilt from its evidence in MLflow's tables.
 
 The evidence is the record of a run, and MLflow holds a copy for its viewer,
 its search and its assessments. ``copy_run`` reads a sealed run from a store,
@@ -42,6 +42,7 @@ no span, as events of the root span.
 ``prove mlflow RUN`` makes the copy, and ``prove ui`` opens MLflow's viewer
 on the store's own file.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -60,8 +61,16 @@ from .checks import verify
 from .errors import ProveviError
 from .events import EvidenceEvent, sha256_bytes
 from .store import EvidenceStore, FileStore
-from .telemetry import RUN_MODEL_KEYS, TelemetryPolicy, attributes_for, normal_endpoint, plain_attribute, plain_name, \
-    plain_span_name, span_libraries
+from .telemetry import (
+    RUN_MODEL_KEYS,
+    TelemetryPolicy,
+    attributes_for,
+    normal_endpoint,
+    plain_attribute,
+    plain_name,
+    plain_span_name,
+    span_libraries,
+)
 
 __all__ = ["MlflowCopy", "copy_run", "refuse_redirects", "tracking_target", "ui_command"]
 
@@ -75,8 +84,11 @@ UNFINISHED_TAG = "provevi.copy.unfinished"
 
 # Set before MLflow is imported: no usage telemetry, no note to agents, and
 # no links printed to standard output.
-_MLFLOW_ENV = {"MLFLOW_DISABLE_TELEMETRY": "true", "MLFLOW_DISABLE_AGENT_HINT": "1",
-               "MLFLOW_SUPPRESS_PRINTING_URL_TO_STDOUT": "true"}
+_MLFLOW_ENV = {
+    "MLFLOW_DISABLE_TELEMETRY": "true",
+    "MLFLOW_DISABLE_AGENT_HINT": "1",
+    "MLFLOW_SUPPRESS_PRINTING_URL_TO_STDOUT": "true",
+}
 # The GenAI operation of each step that has one, as provrun's spans name it.
 _OPERATION = {"model_called": "chat", "tool_called": "execute_tool", "sandbox_started": "invoke_agent"}
 # Step data that becomes a span attribute, with the attribute's name.
@@ -99,8 +111,17 @@ _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,255}")
 # HTTP client of MLflow reads the proxies, and libpq reads the PG variables,
 # from the process's environment.
 _PROXIES = ("http_proxy", "https_proxy", "all_proxy")
-_PG = ("PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGSERVICE", "PGSERVICEFILE", "PGSYSCONFDIR", "PGSSLMODE",
-       "PGREQUIRESSL")
+_PG = (
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGSYSCONFDIR",
+    "PGSSLMODE",
+    "PGREQUIRESSL",
+)
 # Variables that change which servers the copy trusts, or load an
 # authentication plugin, which runs code of its own.
 _TRUST = ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "MLFLOW_TRACKING_SERVER_CERT_PATH", "MLFLOW_TRACKING_AUTH")
@@ -110,6 +131,7 @@ _MYSQL = ("MYSQL_HOST", "MYSQL_TCP_PORT", "MYSQL_UNIX_PORT", "MYSQL_PWD")
 @dataclass(frozen=True)
 class MlflowCopy:
     """Where a run was copied in MLflow, and what the copy holds."""
+
     run_id: str  # provrun's run ID
     destination: str  # The name of the policy's mlflow destination that approved the copy
     level: str  # The destination's level, which says what the copy holds
@@ -119,13 +141,13 @@ class MlflowCopy:
     trace_id: str | None  # MLflow's ID of the run's trace; `None` when it wrote none
     spans: int  # The number of spans in the trace
     assessments: int = 0  # The number of assessments copied onto the trace
-    replaced: list[str] = field(default_factory=list)  # MLflow's IDs of the earlier copies of the run, now deleted, or marked deleted on a tracking server
+    replaced: list[str] = field(default_factory=list)  # MLflow IDs of earlier copies now deleted
 
 
 def tracking_target(
     policy: TelemetryPolicy,  # The telemetry policy, whose mlflow destination must match
     store: EvidenceStore,  # The store, whose own file takes the copy when MLFLOW_TRACKING_URI is unset
-    environ: Mapping[str, str] | None = None,  # The environment to read MLFLOW_TRACKING_URI from; `None` for `os.environ`
+    environ: Mapping[str, str] | None = None,  # Environment for MLFLOW_TRACKING_URI; `None` uses `os.environ`
 ) -> tuple[str, str, str]:  # The destination's name, its level and the tracking URI
     """Find where a copy of a run goes, and at what level, from MLFLOW_TRACKING_URI.
 
@@ -140,8 +162,9 @@ def tracking_target(
     if url is None:
         path = getattr(store, "path", None)
         if isinstance(store, FileStore) or path is None:
-            raise ProveviError("the file store has no file for MLflow's tables; set MLFLOW_TRACKING_URI, "
-                               "or use a sqlite store")
+            raise ProveviError(
+                "the file store has no file for MLflow's tables; set MLFLOW_TRACKING_URI, or use a sqlite store"
+            )
         url = f"sqlite:///{path}"
     return dest.name, dest.receives, url
 
@@ -151,14 +174,14 @@ def copy_run(
     run_id: str,  # The run's ID
     policy: TelemetryPolicy,  # The telemetry policy, which approves the place and gives the level
     *,
-    environ: Mapping[str, str] | None = None,  # The environment to read MLFLOW_TRACKING_URI from; `None` for `os.environ`. The redirect variables are always read from `os.environ`
+    environ: Mapping[str, str] | None = None,  # Environment for MLFLOW_TRACKING_URI; `None` uses `os.environ`
     folder: Path | None = None,  # The run's evidence folder, which the file store needs
 ) -> MlflowCopy:  # Where the copy went and what it holds
     """Copy one sealed run into MLflow.
 
-    The copy goes to the place, and at the level, that the policy approves for MLFLOW_TRACKING_URI. A copy
-    made before is deleted first. Raises ProveviError if the run does not verify, if the policy approves no
-    place, or if MLflow cannot write there."""
+    The copy goes to the place, and at the level, that the policy approves for MLFLOW_TRACKING_URI. Redirect
+    variables are always read from os.environ. A copy made before is deleted first. Raises ProveviError if
+    the run does not verify, if the policy approves no place, or if MLflow cannot write there."""
     if not isinstance(run_id, str) or not _RUN_ID.fullmatch(run_id):
         raise ProveviError(f"{run_id!r} is not a run ID that MLflow can be searched for")
     record = store.read_run(run_id, folder)
@@ -189,8 +212,9 @@ def copy_run(
         except ProveviError:
             raise
         except Exception as e:  # MLflow's errors, and SQLAlchemy's and requests' errors that pass through it
-            raise ProveviError(f"MLflow at {shown} cannot take the copy of {run_id}: "
-                               f"{e.__class__.__name__}: {_shown_error(e, url)}") from e
+            raise ProveviError(
+                f"MLflow at {shown} cannot take the copy of {run_id}: {e.__class__.__name__}: {_shown_error(e, url)}"
+            ) from e
         finally:
             if blocked and sys.modules.get("litellm", 0) is None:
                 del sys.modules["litellm"]
@@ -242,8 +266,10 @@ def refuse_redirects(
     else:
         found = []
     if found:
-        raise ProveviError(f"{', '.join(found)} would send the copy somewhere other than the approved place, or change which servers it trusts; "
-                           "unset them to copy")
+        raise ProveviError(
+            f"{', '.join(found)} would send the copy somewhere other than the approved place, "
+            "or change which servers it trusts; unset them to copy"
+        )
 
 
 @contextlib.contextmanager
@@ -275,8 +301,9 @@ def _mlflow_env(sqlite_file: Path | None):
     # A proxy that the system settings name, as macOS and Windows do, is used
     # with no variable set. A no_proxy of * makes the HTTP client skip every proxy.
     want.update(NO_PROXY="*", no_proxy="*")
-    want["_MLFLOW_SERVER_ARTIFACT_ROOT"] = ((sqlite_file.parent / "mlflow-artifacts").as_uri()
-                                            if sqlite_file is not None else "mlflow-artifacts:/")
+    want["_MLFLOW_SERVER_ARTIFACT_ROOT"] = (
+        (sqlite_file.parent / "mlflow-artifacts").as_uri() if sqlite_file is not None else "mlflow-artifacts:/"
+    )
     old = {k: os.environ.get(k) for k in want}
     os.environ.update(want)
     try:
@@ -300,6 +327,7 @@ def _shown(url: str | None) -> str:
 
 
 def _sqlite_path(url: str) -> Path | None:
+    """Extract an absolute Path from a sqlite tracking URI, or return None for other schemes."""
     scheme, _, rest = url.partition(":")
     if scheme.lower().split("+", 1)[0] != "sqlite":  # with or without a driver, as sqlite+pysqlite
         return None
@@ -323,6 +351,7 @@ def _wal(path: Path) -> None:
 
 
 def _client(url: str):
+    """Import MLflow, verify its version, disable telemetry, and return an MlflowClient."""
     loaded = "mlflow" in sys.modules
     try:
         import mlflow
@@ -330,8 +359,9 @@ def _client(url: str):
     except ImportError as e:
         raise ProveviError("the copy in MLflow needs MLflow; install provevi[mlflow]") from e
     if not mlflow.__version__.startswith(MLFLOW_TESTED + "."):
-        raise ProveviError(f"the copy is tested with MLflow {MLFLOW_TESTED}, and MLflow {mlflow.__version__} "
-                           "is installed")
+        raise ProveviError(
+            f"the copy is tested with MLflow {MLFLOW_TESTED}, and MLflow {mlflow.__version__} is installed"
+        )
     if loaded:
         # MLflow reads MLFLOW_DISABLE_TELEMETRY at import; one imported earlier
         # must read it again.
@@ -342,6 +372,7 @@ def _client(url: str):
 
 
 def _ns(time: str) -> int:
+    """Convert an ISO 8601 timestamp string to Unix epoch nanoseconds."""
     t = datetime.fromisoformat(time)
     if t.tzinfo is None:
         t = t.replace(tzinfo=timezone.utc)
@@ -356,6 +387,7 @@ def _keep(value: Any, level: str) -> bool:
 
 
 def _write(client, events: list[EvidenceEvent], record, level: str, sqlite_file: Path | None) -> dict:
+    """Create the MLflow experiment and run, populate them, and clean up on failure."""
     created, ending = events[0], events[-1]
     data = created.data
     # The experiment that the run names, else its agent class. Each part of
@@ -388,12 +420,19 @@ def _write(client, events: list[EvidenceEvent], record, level: str, sqlite_file:
     known = f"tr-{trace}" if isinstance(trace, str) else None  # the ID that the copy gives the trace
     replaced = _delete_earlier(client, experiment_id, created.run_id, known)
 
-    tags = {RUN_TAG: created.run_id, "provrun.org": data.get("org"), "provrun.domain": data.get("domain"),
-            "provrun.env": data.get("env"), "provrun.actor": created.actor, "provrun.mode": data.get("mode")}
+    tags = {
+        RUN_TAG: created.run_id,
+        "provrun.org": data.get("org"),
+        "provrun.domain": data.get("domain"),
+        "provrun.env": data.get("env"),
+        "provrun.actor": created.actor,
+        "provrun.mode": data.get("mode"),
+    }
     tags = {k: str(v) for k, v in tags.items() if v is not None and _keep(v, level)}
     tags[UNFINISHED_TAG] = "true"  # until the copy is whole; a killed copy keeps it
-    run = client.create_run(experiment_id, start_time=_ns(created.time) // 1_000_000, tags=tags,
-                            run_name=created.run_id)
+    run = client.create_run(
+        experiment_id, start_time=_ns(created.time) // 1_000_000, tags=tags, run_name=created.run_id
+    )
     mlflow_run_id = run.info.run_id
     try:
         return _fill(client, experiment_id, mlflow_run_id, events, record, level, replaced)
@@ -404,8 +443,10 @@ def _write(client, events: list[EvidenceEvent], record, level: str, sqlite_file:
         raise
 
 
-def _fill(client, experiment_id: str, mlflow_run_id: str, events: list[EvidenceEvent], record, level: str,
-          replaced: list[str]) -> dict:
+def _fill(
+    client, experiment_id: str, mlflow_run_id: str, events: list[EvidenceEvent], record, level: str, replaced: list[str]
+) -> dict:
+    """Log params, metrics, inputs, trace, assessments, and final status for a copied run."""
     created, ending = events[0], events[-1]
     data = created.data
     spec = data.get("spec") if isinstance(data.get("spec"), dict) else {}
@@ -413,10 +454,12 @@ def _fill(client, experiment_id: str, mlflow_run_id: str, events: list[EvidenceE
     params = {k: v if isinstance(v, str) else json.dumps(v, sort_keys=True) for k, v in params.items()}
     from mlflow.entities import Dataset, DatasetInput, Param
 
-    kept = [Param(k, v) for k, v in sorted(params.items()) if level == "bodies"
-            or plain_attribute(k, v, model_keys=RUN_MODEL_KEYS)]
-    client.log_batch(mlflow_run_id, params=kept,
-                     metrics=_metrics(events, created.time) if level != "names" else [])
+    kept = [
+        Param(k, v)
+        for k, v in sorted(params.items())
+        if level == "bodies" or plain_attribute(k, v, model_keys=RUN_MODEL_KEYS)
+    ]
+    client.log_batch(mlflow_run_id, params=kept, metrics=_metrics(events, created.time) if level != "names" else [])
     datasets = [_dataset(e, Dataset, level) for e in events if e.type == "input_staged" and e.refs]
     if datasets:
         client.log_inputs(mlflow_run_id, datasets=[DatasetInput(d) for d in datasets])
@@ -426,8 +469,14 @@ def _fill(client, experiment_id: str, mlflow_run_id: str, events: list[EvidenceE
     status = "FINISHED" if ending.type == "run_completed" else "FAILED"
     client.set_terminated(mlflow_run_id, status=status, end_time=_ns(ending.time) // 1_000_000)
     client.delete_tag(mlflow_run_id, UNFINISHED_TAG)
-    return {"experiment_id": experiment_id, "mlflow_run_id": mlflow_run_id, "trace_id": trace_id, "spans": n,
-            "assessments": assessed, "replaced": replaced}
+    return {
+        "experiment_id": experiment_id,
+        "mlflow_run_id": mlflow_run_id,
+        "trace_id": trace_id,
+        "spans": n,
+        "assessments": assessed,
+        "replaced": replaced,
+    }
 
 
 def _delete_earlier(client, experiment_id: str, run_id: str, trace_id: str | None = None) -> list[str]:
@@ -435,8 +484,11 @@ def _delete_earlier(client, experiment_id: str, run_id: str, trace_id: str | Non
     holds no quote, as copy_run checks, and each match is checked again. A
     copy killed before it linked its trace to its run leaves the trace alone,
     so trace_id, the ID that the copy gives the trace, is deleted too."""
-    earlier = [r for r in client.search_runs([experiment_id], filter_string=f"tags.`{RUN_TAG}` = '{run_id}'")
-               if r.data.tags.get(RUN_TAG) == run_id]
+    earlier = [
+        r
+        for r in client.search_runs([experiment_id], filter_string=f"tags.`{RUN_TAG}` = '{run_id}'")
+        if r.data.tags.get(RUN_TAG) == run_id
+    ]
     for r in earlier:
         traces = client.search_traces(locations=[experiment_id], run_id=r.info.run_id)
         _remove(client, experiment_id, r.info.run_id, *[t.info.trace_id for t in traces])
@@ -453,8 +505,10 @@ def _trace_of(client, trace_id: str, run_id: str) -> bool:
         trace = client.get_trace(trace_id)
     except Exception:
         return False
-    return trace is not None and any(s.attributes.get("provrun.run_id") == run_id
-                                     and s.attributes.get("provrun.step") == "run" for s in trace.data.spans)
+    return trace is not None and any(
+        s.attributes.get("provrun.run_id") == run_id and s.attributes.get("provrun.step") == "run"
+        for s in trace.data.spans
+    )
 
 
 def _remove(client, experiment_id: str, mlflow_run_id: str, *trace_ids: str | None) -> None:
@@ -482,15 +536,17 @@ def _delete_inputs(store, experiment_id: str, mlflow_run_id: str) -> None:
     with store.ManagedSessionMaker() as session:
         inputs = session.query(SqlInput.input_uuid).filter(SqlInput.destination_id == mlflow_run_id)
         session.query(SqlInputTag).filter(SqlInputTag.input_uuid.in_(inputs.scalar_subquery())).delete(
-            synchronize_session=False)
+            synchronize_session=False
+        )
         session.query(SqlInput).filter(SqlInput.destination_id == mlflow_run_id).delete(synchronize_session=False)
         named = session.query(SqlInput.source_id).filter(SqlInput.source_type == "DATASET")
-        session.query(SqlDataset).filter(SqlDataset.experiment_id == int(experiment_id),
-                                         SqlDataset.dataset_uuid.not_in(named.scalar_subquery())).delete(
-            synchronize_session=False)
+        session.query(SqlDataset).filter(
+            SqlDataset.experiment_id == int(experiment_id), SqlDataset.dataset_uuid.not_in(named.scalar_subquery())
+        ).delete(synchronize_session=False)
 
 
 def _metrics(events: list[EvidenceEvent], start: str) -> list:
+    """Compute call and token count metrics from a run's events."""
     from mlflow.entities import Metric
 
     totals = {"model_calls": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0}
@@ -526,8 +582,9 @@ def _dataset(event: EvidenceEvent, Dataset, level: str):
     return Dataset(name=name[:500], digest=digest, source_type="provcat", source=text)
 
 
-def _write_trace(client, experiment_id: str, mlflow_run_id: str, events: list[EvidenceEvent], record,
-                 level: str) -> tuple[str | None, int]:
+def _write_trace(
+    client, experiment_id: str, mlflow_run_id: str, events: list[EvidenceEvent], record, level: str
+) -> tuple[str | None, int]:
     """Write the run's spans, and give the trace's MLflow ID and the number of
     spans. A run whose steps recorded no spans has no trace."""
     created, ending = events[0], events[-1]
@@ -537,12 +594,28 @@ def _write_trace(client, experiment_id: str, mlflow_run_id: str, events: list[Ev
         return None, 0
     from mlflow.entities import Span
 
-    root_attrs = {"provrun.run_id": created.run_id, "provrun.step": "run", "provrun.component": created.component,
-                  "gen_ai.operation.name": "invoke_agent", "gen_ai.agent.name": created.data.get("agent")}
+    root_attrs = {
+        "provrun.run_id": created.run_id,
+        "provrun.step": "run",
+        "provrun.component": created.component,
+        "gen_ai.operation.name": "invoke_agent",
+        "gen_ai.agent.name": created.data.get("agent"),
+    }
     loose = [e for e in events if e.data.get("span_id") is None or e.data.get("trace_id") != trace]
-    protos = [_proto(trace, root, None, "run", _ns(created.time), _ns(ending.time), root_attrs, level,
-                     error=ending.type != "run_completed",
-                     span_events=loose if level == "bodies" else [])]
+    protos = [
+        _proto(
+            trace,
+            root,
+            None,
+            "run",
+            _ns(created.time),
+            _ns(ending.time),
+            root_attrs,
+            level,
+            error=ending.type != "run_completed",
+            span_events=loose if level == "bodies" else [],
+        )
+    ]
     for e in events:
         if e.data.get("trace_id") != trace or e.data.get("span_id") in (None, root):
             continue
@@ -568,8 +641,19 @@ def _write_trace(client, experiment_id: str, mlflow_run_id: str, events: list[Ev
         # A step with no start time is a span of no length, so that its
         # children keep their parent.
         start = _ns(e.data["started_at"]) if e.data.get("started_at") else _ns(e.time)
-        protos.append(_proto(trace, e.data["span_id"], e.data.get("parent_span_id"), e.type,
-                             start, _ns(e.time), attrs, level, error=e.type == "step_failed"))
+        protos.append(
+            _proto(
+                trace,
+                e.data["span_id"],
+                e.data.get("parent_span_id"),
+                e.type,
+                start,
+                _ns(e.time),
+                attrs,
+                level,
+                error=e.type == "step_failed",
+            )
+        )
     # With no location, the trace's MLflow ID is tr- and provrun's trace ID,
     # which is the ID that a tracking server gives the same spans.
     spans = [Span.from_otel_proto(p) for p in protos]
@@ -577,8 +661,9 @@ def _write_trace(client, experiment_id: str, mlflow_run_id: str, events: list[Ev
     trace_id = spans[0].trace_id
     got = _read_back(client, trace_id, len(spans))
     if got is None or len(got.data.spans) != len(spans):
-        raise ProveviError(f"MLflow kept {0 if got is None else len(got.data.spans)} of the {len(spans)} spans "
-                           f"of {created.run_id}")
+        raise ProveviError(
+            f"MLflow kept {0 if got is None else len(got.data.spans)} of the {len(spans)} spans of {created.run_id}"
+        )
     client.link_traces_to_run([trace_id], mlflow_run_id)
     client.set_trace_tag(trace_id, RUN_TAG, created.run_id)
     return trace_id, len(spans)
@@ -631,12 +716,14 @@ def _write_assessments(client, trace_id: str, record, events: list[EvidenceEvent
         if level != "bodies" and not plain_name(who):
             who = "provevi"
         source = str(row["source"] or "").upper()
-        feedback = Feedback(name=row["name"], value=value,
-                            source=AssessmentSource(source_type=source if source in _SOURCES else "CODE",
-                                                    source_id=who),
-                            rationale=row["rationale"] if level == "bodies" else None,
-                            span_id=row["target_id"] if row["target_kind"] == "span" else None,
-                            metadata={"provevi.assessment_id": str(row["id"])})
+        feedback = Feedback(
+            name=row["name"],
+            value=value,
+            source=AssessmentSource(source_type=source if source in _SOURCES else "CODE", source_id=who),
+            rationale=row["rationale"] if level == "bodies" else None,
+            span_id=row["target_id"] if row["target_kind"] == "span" else None,
+            metadata={"provevi.assessment_id": str(row["id"])},
+        )
         client._tracing_client.log_assessment(trace_id, feedback)  # MlflowClient has no public call for it
         n += 1
     return n
@@ -651,6 +738,7 @@ def _value_shown(value: Any, level: str) -> bool:
 
 
 def _payload(record, digest: str | None) -> Any:
+    """Read a run payload as JSON or replacement-decoded UTF-8 text."""
     if not digest:
         return None
     raw = record.payload_bytes(digest)
@@ -683,25 +771,55 @@ def _library_proto(trace: str, e: EvidenceEvent, record, level: str):
             attrs["provrun.links"] = json.dumps(body["links"], sort_keys=True, default=str)
     start = data.get("start_time") if isinstance(data.get("start_time"), int) else _ns(e.time)
     end = data.get("end_time") if isinstance(data.get("end_time"), int) else start
-    p = _proto(trace, data["span_id"], data.get("parent_span_id"), name, start, max(start, end), attrs, level,
-               error=data.get("status") == "ERROR")
+    p = _proto(
+        trace,
+        data["span_id"],
+        data.get("parent_span_id"),
+        name,
+        start,
+        max(start, end),
+        attrs,
+        level,
+        error=data.get("status") == "ERROR",
+    )
     from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 
     for ev in span_events:
-        added = p.events.add(time_unix_nano=ev["timestamp"] if isinstance(ev.get("timestamp"), int) else start,
-                             name=str(ev.get("name") or "event"))
+        added = p.events.add(
+            time_unix_nano=ev["timestamp"] if isinstance(ev.get("timestamp"), int) else start,
+            name=str(ev.get("name") or "event"),
+        )
         for k, v in (ev.get("attributes") or {}).items():
-            added.attributes.append(KeyValue(key=str(k), value=AnyValue(
-                string_value=v if isinstance(v, str) else json.dumps(v, sort_keys=True, default=str))))
+            added.attributes.append(
+                KeyValue(
+                    key=str(k),
+                    value=AnyValue(
+                        string_value=v if isinstance(v, str) else json.dumps(v, sort_keys=True, default=str)
+                    ),
+                )
+            )
     return p
 
 
-def _proto(trace: str, span: str, parent: str | None, name: str, start: int, end: int, attrs: dict, level: str,
-           *, error: bool = False, span_events: list[EvidenceEvent] = ()):
+def _proto(
+    trace: str,
+    span: str,
+    parent: str | None,
+    name: str,
+    start: int,
+    end: int,
+    attrs: dict,
+    level: str,
+    *,
+    error: bool = False,
+    span_events: list[EvidenceEvent] = (),
+):
+    """Build an OpenTelemetry Span protobuf filtered for a telemetry level."""
     from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
     from opentelemetry.proto.trace.v1 import trace_pb2
 
     def value(v: Any) -> AnyValue:
+        """Encode a Python attribute value as an OpenTelemetry AnyValue."""
         if isinstance(v, bool):
             return AnyValue(bool_value=v)
         if isinstance(v, int):
@@ -710,8 +828,14 @@ def _proto(trace: str, span: str, parent: str | None, name: str, start: int, end
             return AnyValue(double_value=v)
         return AnyValue(string_value=v if isinstance(v, str) else json.dumps(v, sort_keys=True, default=str))
 
-    p = trace_pb2.Span(trace_id=bytes.fromhex(trace), span_id=bytes.fromhex(span), name=name,
-                       kind=trace_pb2.Span.SPAN_KIND_INTERNAL, start_time_unix_nano=start, end_time_unix_nano=end)
+    p = trace_pb2.Span(
+        trace_id=bytes.fromhex(trace),
+        span_id=bytes.fromhex(span),
+        name=name,
+        kind=trace_pb2.Span.SPAN_KIND_INTERNAL,
+        start_time_unix_nano=start,
+        end_time_unix_nano=end,
+    )
     if parent:
         p.parent_span_id = bytes.fromhex(parent)
     kept = {k: v for k, v in attrs.items() if v is not None}
@@ -730,19 +854,28 @@ def _proto(trace: str, span: str, parent: str | None, name: str, start: int, end
     return p
 
 
-
 def ui_command(
     path: Path,  # The store's SQLite file
     port: int,  # The port on 127.0.0.1
-) -> tuple[list[str], dict[str, str]]:  # The command, and its environment: this process's, without its MLflow and OpenTelemetry variables, plus provevi's MLflow settings, which turn off MLflow's telemetry
+) -> tuple[list[str], dict[str, str]]:  # Command argv and sanitized environment with telemetry off
     """Make the command that serves MLflow's viewer on the store's file, on 127.0.0.1 only.
 
-    It puts the file in WAL mode, where it stays."""
+    It puts the file in WAL mode, where it stays. The environment drops MLFLOW_ and OTEL_ variables and adds
+    provevi MLflow settings that turn off telemetry."""
     path = Path(path)
     _wal(path)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("MLFLOW_", "OTEL_"))}
     env.update(_MLFLOW_ENV)
-    command = [str(Path(sys.executable).with_name("mlflow")), "server", "--host", "127.0.0.1", "--port", str(port),
-               "--backend-store-uri", f"sqlite:///{path}",
-               "--default-artifact-root", (path.parent / "mlflow-artifacts").as_uri()]
+    command = [
+        str(Path(sys.executable).with_name("mlflow")),
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--backend-store-uri",
+        f"sqlite:///{path}",
+        "--default-artifact-root",
+        (path.parent / "mlflow-artifacts").as_uri(),
+    ]
     return command, env

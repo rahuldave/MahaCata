@@ -5,8 +5,12 @@ import pytest
 
 from provcat import Catalog, NotFound
 
-pytestmark = [pytest.mark.system,
-              pytest.mark.skipif(not os.environ.get("PROVCAT_SYSTEM_HF"), reason="set PROVCAT_SYSTEM_HF=1 to call huggingface.co")]
+pytestmark = [
+    pytest.mark.system,
+    pytest.mark.skipif(
+        not os.environ.get("PROVCAT_SYSTEM_HF"), reason="set PROVCAT_SYSTEM_HF=1 to call huggingface.co"
+    ),
+]
 
 GPT2 = "hf://models/hf-internal-testing/tiny-random-gpt2"
 GPT2_SHA = "71034c5d8bde858ff824298bdedc65515b97d2b9"  # main since 2024
@@ -61,12 +65,16 @@ def test_live_hf_writes_nothing_to_the_hub_cache(tmp_path):
     """huggingface_hub reads HF_HOME when it is imported, so this runs in a new process."""
     import subprocess
     import sys
+
     home = tmp_path / "hf_home"
-    code = ("from provcat import Catalog; import sys; "
-            "c = Catalog({'stores': {'hf': {'token_env': []}}}, cache_root=sys.argv[1]); "
-            f"c.fetch('{GPT2}/model.safetensors?at=commit:{GPT2_SHA}'); "
-            f"c.fetch('{GPT2}/config.json?at=commit:{GPT2_SHA}')")
-    subprocess.run([sys.executable, "-c", code, str(tmp_path / "cache")], check=True,
-                   env={**os.environ, "HF_HOME": str(home)})
+    code = (
+        "from provcat import Catalog; import sys; "
+        "c = Catalog({'stores': {'hf': {'token_env': []}}}, cache_root=sys.argv[1]); "
+        f"c.fetch('{GPT2}/model.safetensors?at=commit:{GPT2_SHA}'); "
+        f"c.fetch('{GPT2}/config.json?at=commit:{GPT2_SHA}')"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "cache")], check=True, env={**os.environ, "HF_HOME": str(home)}
+    )
     big = [p for p in home.rglob("*") if p.is_file() and p.stat().st_size > 100_000]
     assert not (home / "hub").exists() and big == []

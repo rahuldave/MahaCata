@@ -1,6 +1,7 @@
 """Print the payload of the first event of a type in a run's evidence.
     payload.py RUN TYPE
 A payload is a file in the run's evidence/payloads, named by its SHA-256."""
+
 import json
 import os
 import sys

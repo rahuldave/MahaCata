@@ -1,4 +1,5 @@
 """The live feed of a run: start_run, follow and result, with no network and no keys."""
+
 import asyncio
 import json
 
@@ -133,13 +134,31 @@ def test_a_dropped_viewer_comes_back_with_no_gap(rf, catalog, runs, monkeypatch)
 
 def test_an_error_in_the_feed_never_fails_a_run(catalog, runs, docs):
     # A strict run fails when a sink fails; the feed keeps its own errors.
-    agent = AgentSpec(name="q", backend="litellm", model="openai/gpt-4o-mini", prompt="p", stream=True,
-                      settings={"mock_response": "42 million"}, inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="openai/gpt-4o-mini",
+        prompt="p",
+        stream=True,
+        settings={"mock_response": "42 million"},
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
     closed = asyncio.new_event_loop()
     closed.close()
     feed = LiveFeed(closed, level="bodies")
-    out = asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="b", env="dev",
-                                mode="strict", actor="t", feed=feed))
+    out = asyncio.run(
+        run_agent(
+            agent,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="b",
+            env="dev",
+            mode="strict",
+            actor="t",
+            feed=feed,
+        )
+    )
     assert out.status == "completed", out.error
 
 
@@ -167,6 +186,7 @@ def test_a_cancelled_run_ends_its_feed_and_is_sealed(rf, catalog, runs, docs, mo
 
     def slow(self, ctx, grant):
         import time
+
         time.sleep(0.3)
         return original(self, ctx, grant)
 
@@ -191,14 +211,29 @@ def test_a_cancelled_run_ends_its_feed_and_is_sealed(rf, catalog, runs, docs, mo
 
 
 def test_at_the_bodies_level_the_feed_carries_the_pieces_in_order(catalog, runs, docs):
-    agent = AgentSpec(name="q", backend="litellm", model="openai/gpt-4o-mini", prompt="p", stream=True,
-                      settings={"mock_response": "Revenue was 42 million."},
-                      inputs=[InputSpec(f"file://{docs}/report.txt")])
+    agent = AgentSpec(
+        name="q",
+        backend="litellm",
+        model="openai/gpt-4o-mini",
+        prompt="p",
+        stream=True,
+        settings={"mock_response": "Revenue was 42 million."},
+        inputs=[InputSpec(f"file://{docs}/report.txt")],
+    )
 
     async def go():
         feed = LiveFeed(asyncio.get_running_loop())
-        out = await run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="b", env="dev",
-                              actor="t", feed=feed, policy=watched("bodies"))
+        out = await run_agent(
+            agent,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="b",
+            env="dev",
+            actor="t",
+            feed=feed,
+            policy=watched("bodies"),
+        )
         await asyncio.sleep(0)  # let the last items reach the loop
         return feed.items, out
 
@@ -281,12 +316,16 @@ def test_a_policy_with_no_live_viewer_shows_only_the_end(rf, catalog, runs):
     assert items == [{"n": 1, "type": "done", "status": "completed", "run_id": out.run_id}]
 
 
-@pytest.mark.parametrize("section, live", [
-    ("{}", {"destination": None, "receives": None, "feed": True}),
-    ("{browser: {receives: names}}", {"destination": "browser", "receives": "names", "feed": True}),
-])
-def test_a_run_file_can_lower_the_level_and_run_created_records_the_viewer(tmp_path, docs, catalog, runs, section,
-                                                                            live):
+@pytest.mark.parametrize(
+    "section, live",
+    [
+        ("{}", {"destination": None, "receives": None, "feed": True}),
+        ("{browser: {receives: names}}", {"destination": "browser", "receives": "names", "feed": True}),
+    ],
+)
+def test_a_run_file_can_lower_the_level_and_run_created_records_the_viewer(
+    tmp_path, docs, catalog, runs, section, live
+):
     f = tmp_path / "run.yaml"
     f.write_text(RUN.replace("INPUT", f"file://{docs}/report.txt") + f"telemetry:\n  destinations: {section}\n")
 
@@ -328,6 +367,7 @@ def test_a_run_cancelled_while_it_is_sealed_ends_its_feed_as_replay_does(rf, cat
     def slow(self, error=None):
         sealing.set()
         import time
+
         time.sleep(0.5)
         return original(self, error)
 

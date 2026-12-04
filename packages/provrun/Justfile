@@ -1,0 +1,33 @@
+# provrun: package recipes. `just provrun` (or `just` here) lists them.
+set positional-arguments
+
+root := source_directory() / "../.."
+pkg := source_directory()
+
+[private]
+default:
+    @just --justfile {{quote(source_file())}} --list --unsorted
+
+# Format provrun code with ruff; extra arguments go to ruff: just provrun fmt --check
+fmt *args:
+    uv run --project {{quote(root)}} ruff format {{quote(pkg)}} "$@"
+
+# Check provrun formatting without modifying files
+fmt-check:
+    uv run --project {{quote(root)}} ruff format --check {{quote(pkg)}}
+
+# Lint provrun code with ruff; extra arguments go to ruff: just provrun lint --fix
+lint *args:
+    uv run --project {{quote(root)}} ruff check {{quote(pkg)}} "$@"
+
+# Run provrun tests with pytest; extra arguments go to pytest: just provrun test -k broker
+test *args:
+    uv run --project {{quote(root)}} pytest {{quote(pkg / "tests")}} "$@"
+
+# Run the provrun tour; pass --online to call a real model (needs ANTHROPIC_API_KEY)
+tour *args:
+    bash {{quote(root / "tours/provrun/run.sh")}} "$@"
+
+# Run the provrun tutorial; pass --online to call a real model (needs ANTHROPIC_API_KEY)
+tutorial *args:
+    bash {{quote(root / "tours/provrun-tutorial/run.sh")}} "$@"

@@ -207,7 +207,7 @@ An enterprise keeps its evidence in Postgres, not in SQLite. A small org keeps S
 
 1. Run the tests of all three packages.
 2. Ask an adversarial reviewer, a subagent on the strongest model, to break the change. Fix each finding, with a test for each.
-3. Update the docs in the same commit, and check that the site builds, as `CLAUDE.md` says.
+3. Update the docs in the same commit, and check that the site builds, as `AGENTS.md` says.
 
 ## Out of scope for this plan
 

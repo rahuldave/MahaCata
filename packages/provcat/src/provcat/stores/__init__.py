@@ -1,6 +1,6 @@
 """Stores read and write physical URIs. One driver class serves one kind of storage.
 
-This follows the Perl URI module: the URI scheme picks the class. A store is a
+This follows the Perl URI module, where the URI scheme picks the class. A store is a
 named instance of a driver with options, so two stores, such as ``s3://`` and a
 configured ``s3-acme://``, can use the same driver with different endpoints.
 Register a new driver with ``register_driver``.
@@ -25,6 +25,7 @@ with a StoreError.
 Every method takes the cache, because pinning a moving name records what it
 pointed at, and offline mode reads only the cache.
 """
+
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
@@ -53,7 +54,7 @@ class Entry:
 
 
 class Store(ABC):
-    """The interface of a store driver: read, and maybe write, the physical URIs of one kind of storage.
+    """The interface of a store driver that reads, and may write, the physical URIs of one kind of storage.
 
     A subclass sets ``driver``, the name that ``driver:`` in the configuration
     picks, and is registered with ``register_driver``."""
@@ -71,9 +72,9 @@ class Store(ABC):
     def __init__(
         self,
         name: str,  # The store's name in the configuration, which is also the scheme of its URIs
-        options: dict | None = None,  # The store's options from the configuration, without driver; each is checked against option_types
+        options: dict | None = None,  # Store options without driver, checked against option_types
         *,
-        offline: bool = False,  # Work from the cache alone; a driver raises OfflineMiss for what the cache does not hold
+        offline: bool = False,  # Read only from cache; missing items raise OfflineMiss
     ):
         self.name = name
         self.options = dict(options or {})
@@ -124,7 +125,10 @@ class Store(ABC):
         uri: Uri,  # A physical URI in this store
         cache: LocalCache,  # The cache, where a remote store copies the file or folder
     ) -> Path:  # A local path that holds the file or folder
-        """Return a local path that holds a file or folder: a copy in the cache, or the file itself for a local store."""
+        """Return a local path holding a file or folder.
+
+        Remote stores return a copy in the cache; local stores return the file itself.
+        """
 
     def read(
         self,
@@ -160,12 +164,16 @@ DRIVERS: dict[str, type[Store]] = {}  # Each driver class under its name, as reg
 def register_driver(
     cls: type[Store],  # A Store subclass; its driver attribute is the name it registers under
 ) -> type[Store]:  # The same class, so this works as a class decorator
-    """Make a driver class available to the configuration under its ``driver`` name. A later class with the same name replaces it."""
+    """Register a driver class under its ``driver`` name.
+
+    A later class with the same name replaces the previous registration.
+    """
     DRIVERS[cls.driver] = cls
     return cls
 
 
 def make_store(name: str, raw: dict, *, offline: bool = False) -> Store:
+    """Validate raw store configuration and instantiate its registered driver."""
     if not isinstance(raw, dict):
         raise ConfigError(f"stores.{name} must be a mapping")
     options = dict(raw)
@@ -176,7 +184,13 @@ def make_store(name: str, raw: dict, *, offline: bool = False) -> Store:
     return cls(name, options, offline=offline)
 
 
-DEFAULT_STORES = {"file": {"driver": "file"}, "s3": {"driver": "s3"}, "github": {"driver": "github"},
-                  "gs": {"driver": "gcs"}, "az": {"driver": "azure"}, "hf": {"driver": "hf"}}
+DEFAULT_STORES = {
+    "file": {"driver": "file"},
+    "s3": {"driver": "s3"},
+    "github": {"driver": "github"},
+    "gs": {"driver": "gcs"},
+    "az": {"driver": "azure"},
+    "hf": {"driver": "hf"},
+}
 
 from . import azure, gcs, github, hf, lakefs, local, s3  # noqa: E402,F401  (registers the drivers)

@@ -2,16 +2,16 @@
 
 The broker decides whether a run may use one URI in one mode, and returns a
 grant. A grant names the decision, not a credential. Later brokers will read
-profiles and identities; ``StubBroker`` checks an allow list and the
-environment, and grants only reads: a read-only snapshot of an input, and a
-read of one version of the run's experiment.
+profiles and identities. ``StubBroker`` checks an allow list and the
+environment, and grants only a read-only snapshot of an input or a read of
+one version of the run's experiment.
 
 The modes:
 
 - ``mounted_snapshot``: a read-only snapshot of an input, staged for the agent.
 - ``pinned_read``: provrun reads one version of a catalog object itself, as it
   reads the run's experiment. The agent never sees it.
-- ``mounted_readwrite``, ``retrieval`` and ``api``: kept for later brokers;
+- ``mounted_readwrite``, ``retrieval`` and ``api`` are kept for later brokers;
   the stub grants none of them.
 
 A run asks for its experiment before its run folder is made, so the broker
@@ -33,6 +33,7 @@ The stub's rules:
   store of the catalog, including one that the configuration adds, such as
   ``lakefs-acme`` in the example configuration.
 """
+
 from __future__ import annotations
 
 import secrets
@@ -68,7 +69,7 @@ class AccessDenied(ProvrunError):
 
 @dataclass(frozen=True)
 class Grant:
-    """A broker's decision on one request: a URI in one mode.
+    """A broker's decision on one request for a URI in one mode.
 
     It names the decision, not a credential."""
 
@@ -82,14 +83,21 @@ class Grant:
 
     @property
     def granted(self) -> bool:
+        """Return True when the broker decision is grant."""
         return self.decision == "grant"
 
     def as_dict(
         self,
     ) -> dict:  # The grant's ID, mode, decision, reason, expiry and policy, under the names the evidence uses
-        "The grant as the data of an access_granted or access_denied event: every field but the URI."
-        return {"grant_id": self.id, "mode": self.mode, "decision": self.decision, "reason": self.reason,
-                "expires_at": self.expires_at, "policy": self.policy}
+        "The grant as the data of an access_granted or access_denied event, with every field but the URI."
+        return {
+            "grant_id": self.id,
+            "mode": self.mode,
+            "decision": self.decision,
+            "reason": self.reason,
+            "expires_at": self.expires_at,
+            "policy": self.policy,
+        }
 
 
 @dataclass(frozen=True)
@@ -97,6 +105,7 @@ class RunScope:
     """Who asks, for a request decided before the run opens.
 
     It has the fields of a RunContext that a broker reads."""
+
     run_id: str  # The ID that the run will have
     org: str  # The run's org
     domain: str  # The run's domain
@@ -126,8 +135,9 @@ class Broker(ABC):
         name = self.__class__.__name__
         ctx.recorder.emit("access_requested", name, refs=[uri], data={"mode": mode, "purpose": purpose})
         grant = self.decide(ctx, uri, mode, purpose)
-        ctx.recorder.emit("access_granted" if grant.granted else "access_denied", name,
-                          refs=[uri], data=grant.as_dict())
+        ctx.recorder.emit(
+            "access_granted" if grant.granted else "access_denied", name, refs=[uri], data=grant.as_dict()
+        )
         if not grant.granted:
             raise AccessDenied(grant)
         return grant
@@ -171,8 +181,9 @@ class Broker(ABC):
             raise AccessDenied(grant)
         ends = expiry(grant)
         if ends is not None and ends <= datetime.now(UTC):
-            grant = replace(grant, decision="deny", reason=f"the grant expired at {grant.expires_at}, "
-                                                          "before the run opened")
+            grant = replace(
+                grant, decision="deny", reason=f"the grant expired at {grant.expires_at}, before the run opened"
+            )
             ctx.recorder.emit("access_denied", name, refs=[grant.uri], data=grant.as_dict())
             raise AccessDenied(grant)
         ctx.recorder.emit("access_granted", name, refs=[grant.uri], data=grant.as_dict())
@@ -201,6 +212,7 @@ def expiry(grant: Grant) -> datetime | None:
 
 
 def _check_mode(mode: str) -> None:
+    """Raise ValueError when mode is not one of MODES."""
     if mode not in MODES:
         raise ValueError(f"access mode must be one of {MODES}, not {mode!r}")
 
@@ -226,6 +238,7 @@ class StubBroker(Broker):
         self.ttl = ttl
 
     def _allowed(self, plain: str) -> bool:
+        """Return True when plain matches an entry or folder prefix in the allow list."""
         for entry in self.allow:
             entry_plain = str(parse(entry).without_selector()) + ("/" if entry.endswith("/") else "")
             if entry_plain.endswith("/") and plain.startswith(entry_plain):
@@ -244,23 +257,29 @@ class StubBroker(Broker):
         "Decide one request by the stub's rules, which the module lists."
 
         def answer(ok: bool, reason: str) -> Grant:
+            """Build a Grant or deny record with a fresh ID and optional expiry."""
             expires = (datetime.now(UTC) + self.ttl).isoformat(timespec="seconds") if ok else None
-            return Grant(f"grant-{secrets.token_hex(6)}", uri, mode, "grant" if ok else "deny",
-                         reason, expires, "stub")
+            return Grant(f"grant-{secrets.token_hex(6)}", uri, mode, "grant" if ok else "deny", reason, expires, "stub")
 
         u = parse(uri)
         if mode not in GRANTED_BY_STUB:
             return answer(False, f"the stub broker grants only {' and '.join(GRANTED_BY_STUB)}, not {mode}")
         if u.selector is not None:
             if not any(parse(entry) == u for entry in self.allow if "?at=" in entry):
-                return answer(False, f"the selector ?at={u.selector} is not in the allow list; "
-                                     "a selector can name another branch or environment")
+                return answer(
+                    False,
+                    f"the selector ?at={u.selector} is not in the allow list; "
+                    "a selector can name another branch or environment",
+                )
         elif not self._allowed(str(u.without_selector())):
             return answer(False, "the URI is not in the allow list of the run")
         if u.scheme in self.physical:
             if ctx.env != "dev":
-                return answer(False, f"a physical {u.scheme} URI names no environment; "
-                                     f"the stub grants one only in dev, and the run is in {ctx.env}")
+                return answer(
+                    False,
+                    f"a physical {u.scheme} URI names no environment; "
+                    f"the stub grants one only in dev, and the run is in {ctx.env}",
+                )
             return answer(True, "in the allow list; physical URI in dev")
         if len(u.segments) < 2:
             return answer(False, "a logical URI needs the form scheme://org/domain/env/...")

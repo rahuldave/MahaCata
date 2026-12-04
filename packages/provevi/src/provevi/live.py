@@ -26,6 +26,7 @@ name, stays out. At ``names``, a value shows if it is a plain name, as
 ``plain_attribute`` says. ``usage`` adds the counts and timings. ``bodies``
 adds everything: all the data, the refs and the payload.
 """
+
 from __future__ import annotations
 
 import json
@@ -37,7 +38,15 @@ from .checks import verify
 from .errors import ProveviError
 from .events import EvidenceEvent
 from .store import EvidenceStore, RunRecord
-from .telemetry import LEVELS, RUN_MODEL_KEYS, attributes_for, plain_attribute, plain_experiment, plain_name, plain_span_name
+from .telemetry import (
+    LEVELS,
+    RUN_MODEL_KEYS,
+    attributes_for,
+    plain_attribute,
+    plain_experiment,
+    plain_name,
+    plain_span_name,
+)
 
 __all__ = ["answer_of", "payload_of", "replay", "shown_at"]
 
@@ -48,24 +57,60 @@ _SPAN = "span_recorded"
 # The keys of an event's data that a viewer below bodies may see, if the
 # value is a plain name. Any other key may hold what a person or a model
 # wrote, such as a note, a purpose or a file's name, so it stays out.
-_NAME_KEYS = frozenset({
-    "agent", "backend", "model", "answered_by", "tool", "org", "domain", "env", "mode", "decision", "status",
-    "kind", "sha256", "finish_reason", "streamed", "unchanged", "library", "grant_id", "policy",
-    "trace_id", "span_id", "parent_span_id", "started_at", "parent_run",
-})
+_NAME_KEYS = frozenset(
+    {
+        "agent",
+        "backend",
+        "model",
+        "answered_by",
+        "tool",
+        "org",
+        "domain",
+        "env",
+        "mode",
+        "decision",
+        "status",
+        "kind",
+        "sha256",
+        "finish_reason",
+        "streamed",
+        "unchanged",
+        "library",
+        "grant_id",
+        "policy",
+        "trace_id",
+        "span_id",
+        "parent_span_id",
+        "started_at",
+        "parent_run",
+    }
+)
 # The keys that hold an experiment's URI or pin, which show if plain_experiment
 # says so.
 _EXPERIMENT_KEYS = frozenset({"experiment", "experiment_pin"})
 # The keys whose numbers a viewer at usage may see: counts and timings.
-_USAGE_KEYS = frozenset({"input_tokens", "output_tokens", "first_token_ms", "duration", "size", "messages",
-                         "pieces", "start_time", "end_time"})
+_USAGE_KEYS = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        "first_token_ms",
+        "duration",
+        "size",
+        "messages",
+        "pieces",
+        "start_time",
+        "end_time",
+    }
+)
 
 
 def _number(value: Any) -> bool:
+    """Return whether a value is a finite int or float, excluding bool."""
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _plain_value(key: str, value: Any) -> bool:
+    """Return whether an attribute value is safe to show below bodies."""
     # A mapping, such as MLflow's token usage, shows only if each of its keys
     # is a plain name, as a key can hold a secret too.
     if isinstance(value, dict):
@@ -74,6 +119,7 @@ def _plain_value(key: str, value: Any) -> bool:
 
 
 def _shown_data(event: EvidenceEvent, level: str) -> dict:
+    """Filter event data fields allowed at a live viewer level."""
     data = {}
     for k, v in event.data.items():
         if event.type == _SPAN and k == "attributes" and isinstance(v, dict):
@@ -122,7 +168,7 @@ def shown_at(
 def payload_of(
     record: RunRecord,  # The run that holds the payload
     digest: str,  # The payload's SHA-256, as an event's `payload` names it
-) -> Any:  # Its JSON if it is JSON, else its text, with bytes that are not UTF-8 replaced; `None` when record does not hold it
+) -> Any:  # Parsed JSON, UTF-8 text with bad bytes replaced, or `None` if missing
     """Read a payload of a run.
 
     It cuts nothing by level, unlike shown_at and replay."""
@@ -150,8 +196,13 @@ def answer_of(
     if isinstance(response, str):
         return response
     if isinstance(response, list):
-        parts = [p.get("content") for m in response if isinstance(m, dict) for p in m.get("parts") or []
-                 if isinstance(p, dict) and p.get("part_kind") == "text" and isinstance(p.get("content"), str)]
+        parts = [
+            p.get("content")
+            for m in response
+            if isinstance(m, dict)
+            for p in m.get("parts") or []
+            if isinstance(p, dict) and p.get("part_kind") == "text" and isinstance(p.get("content"), str)
+        ]
         return "".join(parts) if parts else None
     return None
 
@@ -179,6 +230,7 @@ def replay(
 
 
 def _items(events: list[EvidenceEvent], record: RunRecord, level: str, run_id: str) -> Iterator[dict]:
+    """Yield numbered live feed items for a run's events."""
     items = []
     for e in events:
         items.append(shown_at(e, level, record))

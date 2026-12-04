@@ -1084,11 +1084,16 @@ The part of the script below makes the agent and runs it. `PROVRUN_TOUR_MODEL` c
 ```
 $ sed -n "/^model = /,/^    print()/p" tours/provrun/streamed.py
 model = os.environ.get("PROVRUN_TOUR_MODEL", "anthropic:claude-haiku-5-5")
-agent = Agent(model, tools=[revenue], capabilities=[evidence_capability(ctx)],
-              instructions="Use the revenue tool. Answer in one short sentence.")
+agent = Agent(
+    model,
+    tools=[revenue],
+    capabilities=[evidence_capability(ctx)],
+    instructions="Use the revenue tool. Answer in one short sentence.",
+)
 
 
 async def main() -> None:
+    """Stream the agent reply to stdout."""
     async with agent.run_stream("What was revenue in 2025?", model_settings={"max_tokens": 200}) as run:
         async for text in run.stream_text(delta=True):
             print(text, end="", flush=True)

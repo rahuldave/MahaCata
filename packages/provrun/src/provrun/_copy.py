@@ -7,6 +7,7 @@ place that cannot be reached. In a process of its own, neither reaches
 another run of the program, and the copy can be stopped after a time limit.
 It prints one line of JSON: the copy, or the error.
 """
+
 from __future__ import annotations
 
 import base64
@@ -20,6 +21,7 @@ __all__: list[str] = []
 
 
 def main() -> int:
+    """Read a copy request from standard input, copy the run to MLflow, and print one JSON line."""
     try:
         from provevi import FileStore, SqliteStore
         from provevi.mlflow_copy import copy_run

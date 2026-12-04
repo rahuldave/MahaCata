@@ -1,4 +1,5 @@
 """The real Hub class of the hf driver, against a fake Hub API on this machine."""
+
 import hashlib
 import json
 import threading
@@ -35,8 +36,10 @@ class FakeHubServer:
     def __init__(self):
         self.seen: list[str] = []
         self.auth: list[str | None] = []
-        self.commits = [{"id": SHA, "date": "2026-03-01T00:00:00.000Z"},
-                        {"id": OLD, "date": "2026-01-01T00:00:00.000Z"}]
+        self.commits = [
+            {"id": SHA, "date": "2026-03-01T00:00:00.000Z"},
+            {"id": OLD, "date": "2026-01-01T00:00:00.000Z"},
+        ]
         self.page_limit = None  # set by the client
         self.tree_page = 1  # entries in one page of a tree listing
         self.fail = {}  # path -> number of 503 replies to give first
@@ -53,8 +56,13 @@ class FakeHubServer:
             self.fail[path] -= 1
             return self.error(h, 503, "Busy")
         if path == API + "refs":
-            return self.json(h, {"branches": [{"name": "main", "ref": "refs/heads/main", "targetCommit": SHA}],
-                                 "tags": [{"name": "v1", "ref": "refs/tags/v1", "targetCommit": OLD}]})
+            return self.json(
+                h,
+                {
+                    "branches": [{"name": "main", "ref": "refs/heads/main", "targetCommit": SHA}],
+                    "tags": [{"name": "v1", "ref": "refs/tags/v1", "targetCommit": OLD}],
+                },
+            )
         if path.startswith(API + "revision/"):
             rev = path.rpartition("/")[2]
             if rev in (SHA, "main") or SHA.startswith(rev):
@@ -63,20 +71,25 @@ class FakeHubServer:
         if path.startswith(API + "commits/"):
             p, limit = int(q["p"][0]), int(q["limit"][0])
             self.page_limit = limit
-            return self.json(h, self.commits[p * limit:(p + 1) * limit])
+            return self.json(h, self.commits[p * limit : (p + 1) * limit])
         if method == "POST" and path == API + f"paths-info/{SHA}":
             n = int(h.headers["Content-Length"])
             want = parse_qs(h.rfile.read(n).decode())["paths"]
             got = [_entry(p) for p in want if p in FILES or any(f.startswith(p + "/") for f in FILES)]
             return self.json(h, got)
         if path.startswith(API + f"tree/{SHA}"):
-            sub = path[len(API + f"tree/{SHA}"):].strip("/")
+            sub = path[len(API + f"tree/{SHA}") :].strip("/")
             rec = q.get("recursive", ["False"])[0].lower() == "true"
             prefix = sub + "/" if sub else ""
-            names = sorted({f[:len(prefix)] + f[len(prefix):].split("/")[0] if not rec else f
-                            for f in FILES if f.startswith(prefix)})
+            names = sorted(
+                {
+                    f[: len(prefix)] + f[len(prefix) :].split("/")[0] if not rec else f
+                    for f in FILES
+                    if f.startswith(prefix)
+                }
+            )
             start = int(q.get("cursor", ["0"])[0])
-            page = names[start:start + self.tree_page]
+            page = names[start : start + self.tree_page]
             more = start + self.tree_page < len(names)
             link = None
             if more:
@@ -186,6 +199,7 @@ def test_real_hub_pins_stats_lists_and_fetches(server, tmp_path):
 
 def test_real_hub_checks_the_bytes(server, tmp_path, monkeypatch):
     import provcat.stores.hf as hfmod
+
     real = hfmod.Hub.download
 
     def flip(self, kind, repo, commit, item, dest):
@@ -200,6 +214,7 @@ def test_real_hub_checks_the_bytes(server, tmp_path, monkeypatch):
 @pytest.fixture
 def no_backoff_wait(monkeypatch):
     import huggingface_hub.utils._http as h
+
     monkeypatch.setattr(h.time, "sleep", lambda s: None)
 
 
@@ -218,6 +233,7 @@ def test_real_hub_refuses_a_page_link_to_another_host(server, tmp_path):
 
 def test_xet_files_use_xet_and_fall_back_to_http(server, tmp_path, monkeypatch):
     from huggingface_hub import file_download as fd
+
     server.xet.add("data/b.bin")
     used = []
 

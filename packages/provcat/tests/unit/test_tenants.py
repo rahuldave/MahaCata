@@ -1,5 +1,6 @@
 """A configuration for each tenant: the views, the name rules, and the
 resolver that refuses another tenant's URIs."""
+
 from pathlib import Path
 
 import pytest
@@ -11,19 +12,27 @@ from provcat.errors import ConfigError, ResolveError
 
 EXAMPLE = Path(__file__).parents[2] / "config" / "provcat.example.yaml"
 
-SCHEMES = {"t": {"parts": ["org", "name"], "target": "file-{org}:///{name}", "tenant": "org",
-                 "match": {"org": "[a-z0-9]+"}},
-           "open": {"parts": ["org", "name"], "target": "file:///{org}/{name}"}}
+SCHEMES = {
+    "t": {"parts": ["org", "name"], "target": "file-{org}:///{name}", "tenant": "org", "match": {"org": "[a-z0-9]+"}},
+    "open": {"parts": ["org", "name"], "target": "file:///{org}/{name}"},
+}
 
 
 def cfg(**more):
-    base = {"schemes": SCHEMES, "stores": {"shared-x": {"driver": "file"}},
-            "admin": {"stores": {"all": {"driver": "file"}}},
-            "tenants": {"acme": {"stores": {"file-acme": {"driver": "file"}},
-                                 "stages": {"t://acme/a": {"prod": "commit:1"}},
-                                 "cache": {"root": "/cache/acme"}},
-                        "globex": {"stores": {"file-globex": {"driver": "file"}}}},
-            "cache": {"root": "/cache/shared"}}
+    base = {
+        "schemes": SCHEMES,
+        "stores": {"shared-x": {"driver": "file"}},
+        "admin": {"stores": {"all": {"driver": "file"}}},
+        "tenants": {
+            "acme": {
+                "stores": {"file-acme": {"driver": "file"}},
+                "stages": {"t://acme/a": {"prod": "commit:1"}},
+                "cache": {"root": "/cache/acme"},
+            },
+            "globex": {"stores": {"file-globex": {"driver": "file"}}},
+        },
+        "cache": {"root": "/cache/shared"},
+    }
     base.update(more)
     return base
 
@@ -74,12 +83,15 @@ def test_a_name_in_two_parts_is_refused():
         view(c, "acme")
 
 
-@pytest.mark.parametrize("bad, match", [
-    ({"tenants": {"Acme": {}}}, "tenant name"),
-    ({"tenants": {"acme": {"schemes": {}}}}, "unknown section 'schemes'"),
-    ({"tenants": {"acme": []}}, "must be a mapping"),
-    ({"admin": {"tenants": {}}}, "unknown section"),
-])
+@pytest.mark.parametrize(
+    "bad, match",
+    [
+        ({"tenants": {"Acme": {}}}, "tenant name"),
+        ({"tenants": {"acme": {"schemes": {}}}}, "unknown section 'schemes'"),
+        ({"tenants": {"acme": []}}, "must be a mapping"),
+        ({"admin": {"tenants": {}}}, "unknown section"),
+    ],
+)
 def test_bad_tenant_sections(bad, match):
     with pytest.raises(ConfigError, match=match):
         view(bad)
@@ -146,7 +158,6 @@ def test_the_cli_takes_a_tenant(tmp_path, capsys):
     assert shown["tenant"] == "acme" and "file-globex" not in json.dumps(shown)
 
 
-
 @pytest.mark.parametrize("key", ["t://acme/a/", "t://%61cme/a"])
 def test_a_stage_written_another_way_is_the_same_name(key):
     # Review finding 1: a trailing "/" or a percent-encoding got past the check.
@@ -206,5 +217,15 @@ def test_an_empty_tenant_is_the_admin(tmp_path, monkeypatch):
 
 def test_the_tenant_part_must_pick_the_store():
     with pytest.raises(ResolveError, match="must be the part that picks the store"):
-        Catalog({"schemes": {"x": {"parts": ["org", "team"], "target": "s3-{org}://b/{team}",
-                                   "tenant": "team", "match": {"org": "[a-z]+"}}}})
+        Catalog(
+            {
+                "schemes": {
+                    "x": {
+                        "parts": ["org", "team"],
+                        "target": "s3-{org}://b/{team}",
+                        "tenant": "team",
+                        "match": {"org": "[a-z]+"},
+                    }
+                }
+            }
+        )

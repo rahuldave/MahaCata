@@ -211,7 +211,7 @@ A program that runs the catalog for others, such as an orchestrator, passes the 
 from provcat import Catalog, hooks
 
 cat = Catalog(config, hooks={"*": [record], "fetch": [hooks.logical_only]}, app="ingest", principal="alice")
-cat = Catalog(config, hooks=hooks.load("ingest", "hooks.yaml"))   # one app of a hooks file
+cat = Catalog(config, hooks=hooks.load("ingest", "hooks.yaml"))  # one app of a hooks file
 ```
 
 | Rule | What it means |
@@ -236,7 +236,7 @@ import fsspec
 from provcat import Catalog
 
 cat = Catalog.open()
-fs = cat.fs()                                    # also registers the logical schemes
+fs = cat.fs()  # also registers the logical schemes
 fs.ls("code://octocat/Hello-World/master")
 with fsspec.open("code://octocat/Hello-World/master/README", "rb") as f:
     data = f.read()

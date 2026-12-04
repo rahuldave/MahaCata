@@ -11,6 +11,7 @@ else, through the REST API, the S3 gateway and provcat.
 - PROVCAT_SYSTEM_LAKEFS_ACL_DATA=<folder>: the blockstore path, the data folder
   the script makes, so cleanup deletes the storage folders too.
 """
+
 import os
 import urllib.error
 import uuid
@@ -67,13 +68,25 @@ def test_one_lakefs_keeps_each_org_to_its_own_repositories(orgs, tmp_path):
     # other org's storage.
     stolen = f"globex-provcat-test-{tag}x"
     globex.created.append(stolen)  # globex may delete it, should the refusal ever fail
-    assert "fs:CreateRepository" in _refused(lambda: acme._api(
-        "POST", "/repositories", {"name": stolen, "storage_namespace": f"local://{stolen}",
-                                  "default_branch": "main"}))
+    assert "fs:CreateRepository" in _refused(
+        lambda: acme._api(
+            "POST",
+            "/repositories",
+            {"name": stolen, "storage_namespace": f"local://{stolen}", "default_branch": "main"},
+        )
+    )
     acme.created.append(f"acme-provcat-test-{tag}x")
-    assert "fs:AttachStorageNamespace" in _refused(lambda: acme._api(
-        "POST", "/repositories", {"name": f"acme-provcat-test-{tag}x",
-                                  "storage_namespace": f"local://{globex_repo}", "default_branch": "main"}))
+    assert "fs:AttachStorageNamespace" in _refused(
+        lambda: acme._api(
+            "POST",
+            "/repositories",
+            {
+                "name": f"acme-provcat-test-{tag}x",
+                "storage_namespace": f"local://{globex_repo}",
+                "default_branch": "main",
+            },
+        )
+    )
 
     # Each org lists only its own repositories, through the API and the gateway.
     for org, mine, theirs in ((acme, acme_repo, globex_repo), (globex, globex_repo, acme_repo)):
@@ -83,9 +96,11 @@ def test_one_lakefs_keeps_each_org_to_its_own_repositories(orgs, tmp_path):
         buckets = [b["Name"] for b in org.client.list_buckets()["Buckets"]]
         assert mine in buckets and theirs not in buckets
         assert "fs:ReadRepository" in _refused(lambda: org._api("GET", f"/repositories/{theirs}"))
-        for call in (lambda: org.client.get_object(Bucket=theirs, Key="main/a.csv"),
-                     lambda: org.client.list_objects_v2(Bucket=theirs, Prefix="main/"),
-                     lambda: org.client.put_object(Bucket=theirs, Key="main/x", Body=b"x")):
+        for call in (
+            lambda: org.client.get_object(Bucket=theirs, Key="main/a.csv"),
+            lambda: org.client.list_objects_v2(Bucket=theirs, Prefix="main/"),
+            lambda: org.client.put_object(Bucket=theirs, Key="main/x", Body=b"x"),
+        ):
             with pytest.raises(botocore.exceptions.ClientError) as e:
                 call()
             assert e.value.response["Error"]["Code"] in ("AccessDenied", "403")
@@ -95,12 +110,21 @@ def test_one_lakefs_keeps_each_org_to_its_own_repositories(orgs, tmp_path):
     def store(profile):
         return {"driver": "lakefs", "endpoint_url": acme.endpoint, "profile": profile}
 
-    c = Catalog({
-        "stores": {"lakefs-acme": store("lakefs-acme"), "lakefs-globex": store("lakefs-globex")},
-        "schemes": {"t": {"parts": ["org", "repo", "env"], "rest": "path",
-                          "target": "lakefs-{org}://{repo}/{ref}/{path}", "ref": "{env}",
-                          "match": {"org": "[a-z0-9]{1,20}"}}},
-    }, cache_root=tmp_path / "cache")
+    c = Catalog(
+        {
+            "stores": {"lakefs-acme": store("lakefs-acme"), "lakefs-globex": store("lakefs-globex")},
+            "schemes": {
+                "t": {
+                    "parts": ["org", "repo", "env"],
+                    "rest": "path",
+                    "target": "lakefs-{org}://{repo}/{ref}/{path}",
+                    "ref": "{env}",
+                    "match": {"org": "[a-z0-9]{1,20}"},
+                }
+            },
+        },
+        cache_root=tmp_path / "cache",
+    )
     assert c.read(f"t://acme/{acme_repo}/main/a.csv") == b"acme data"
     assert c.read(f"t://globex/{globex_repo}/main/b.csv") == b"globex data"
     assert c.read(str(c.pin(f"t://acme/{acme_repo}/main/a.csv"))) == b"acme data"
@@ -129,7 +153,7 @@ def test_an_org_cannot_link_the_storage_of_another(orgs):
     globex.put(globex_repo, "main/secret", b"globex secret")
     # The address stands in for one that acme guessed; the addresses are sequential.
     target = globex._api("GET", f"/repositories/{globex_repo}/refs/main/objects/stat?path=secret")["physical_address"]
-    relative = target[target.index("/data/") + 1:]
+    relative = target[target.index("/data/") + 1 :]
     sneaky = {
         "full address": target,
         "dots from its own data": f"local://{acme_repo}/data/../../{globex_repo}/{relative}",
@@ -139,10 +163,11 @@ def test_an_org_cannot_link_the_storage_of_another(orgs):
     for name, address in sneaky.items():
         key = name.replace(" ", "-")
         calls = {  # LinkPhysicalAddress, and the older StageObject
-            "link": (f"{branch}/staging/backing?path={key}",
-                     {"staging": {"physical_address": address}, "checksum": "x", "size_bytes": 13}),
-            "stage": (f"{branch}/objects?path={key}",
-                      {"physical_address": address, "checksum": "x", "size_bytes": 13}),
+            "link": (
+                f"{branch}/staging/backing?path={key}",
+                {"staging": {"physical_address": address}, "checksum": "x", "size_bytes": 13},
+            ),
+            "stage": (f"{branch}/objects?path={key}", {"physical_address": address, "checksum": "x", "size_bytes": 13}),
         }
         for call, (path, body) in calls.items():
             with pytest.raises(urllib.error.HTTPError) as e:
@@ -160,8 +185,11 @@ def test_an_org_cannot_link_the_storage_of_another(orgs):
             name = f"acme-provcat-test-{tag}{bare[0]}{n}"
             acme.created.append(name)
             with pytest.raises(urllib.error.HTTPError) as e:
-                acme._api("POST", f"/repositories?bare={bare}",
-                          {"name": name, "storage_namespace": namespace, "default_branch": "main"})
+                acme._api(
+                    "POST",
+                    f"/repositories?bare={bare}",
+                    {"name": name, "storage_namespace": namespace, "default_branch": "main"},
+                )
             assert e.value.code == 400 and "segments" in e.value.read().decode(), namespace
 
 
@@ -177,18 +205,24 @@ def test_an_org_cannot_commit_a_metarange_outside_its_storage(orgs):
     globex.make_bucket(globex_repo)
     globex.put(globex_repo, "main/secret", b"globex secret")
     globex.commit(globex_repo, "main", "globex")
-    theirs = globex._api("GET", f"/repositories/{globex_repo}/refs/main/commits?amount=1")["results"][0]["meta_range_id"]
+    theirs = globex._api("GET", f"/repositories/{globex_repo}/refs/main/commits?amount=1")["results"][0][
+        "meta_range_id"
+    ]
     acme.put(acme_repo, "main/a.csv", b"acme data")
     acme.commit(acme_repo, "main", "acme")
     for sneaky in ("../" * 12 + "etc/hosts", f"../{globex_repo}/{theirs}", f"..%2F{globex_repo}%2F{theirs}"):
         with pytest.raises(urllib.error.HTTPError) as e:
-            acme._api("POST", f"/repositories/{acme_repo}/branches/main/commits?source_metarange={sneaky}",
-                      {"message": "sneaky"})
+            acme._api(
+                "POST",
+                f"/repositories/{acme_repo}/branches/main/commits?source_metarange={sneaky}",
+                {"message": "sneaky"},
+            )
         assert e.value.code == 400, sneaky  # a refusal, not a server error (review 4, finding F3)
     # A real ID of globex's, which acme's storage does not hold (review 4, finding F2).
     with pytest.raises(urllib.error.HTTPError) as e:
-        acme._api("POST", f"/repositories/{acme_repo}/branches/main/commits?source_metarange={theirs}",
-                  {"message": "sneaky"})
+        acme._api(
+            "POST", f"/repositories/{acme_repo}/branches/main/commits?source_metarange={theirs}", {"message": "sneaky"}
+        )
     assert e.value.code == 404
     # The branch still works, and still holds only acme's data.
     listed = acme._api("GET", f"/repositories/{acme_repo}/refs/main/objects/ls")["results"]
@@ -200,8 +234,12 @@ def test_policies_can_be_listed_detached_and_deleted(orgs, monkeypatch):
     1.86.0 answered with 501, so the admin can take an org's access away."""
     admin = LakefsBackend(orgs["acme"].endpoint, "lakefs")
     name = f"provcat-test-{uuid.uuid4().hex[:12]}"
-    policy = {"id": name, "statement": [{"effect": "allow", "action": ["fs:ReadRepository"],
-                                         "resource": f"arn:lakefs:fs:::repository/{name}"}]}
+    policy = {
+        "id": name,
+        "statement": [
+            {"effect": "allow", "action": ["fs:ReadRepository"], "resource": f"arn:lakefs:fs:::repository/{name}"}
+        ],
+    }
     admin._api("POST", "/auth/policies", policy)
     try:
         listed = [p["id"] for p in admin._api("GET", f"/auth/policies?prefix={name}")["results"]]
@@ -225,8 +263,12 @@ def test_the_access_list_server_refuses_callers_without_the_token():
     import urllib.request
 
     for headers in ({}, {"Authorization": "Bearer wrong"}):
-        req = urllib.request.Request(f"{url}/api/v1/auth/users", method="POST", headers={
-            "Content-Type": "application/json", **headers}, data=json.dumps({"username": "intruder"}).encode())
+        req = urllib.request.Request(
+            f"{url}/api/v1/auth/users",
+            method="POST",
+            headers={"Content-Type": "application/json", **headers},
+            data=json.dumps({"username": "intruder"}).encode(),
+        )
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req, timeout=10)
         assert e.value.code == 401
@@ -241,8 +283,16 @@ def test_the_admin_cannot_lock_itself_out(orgs):
     for method, call_path, body in (
         ("DELETE", path, None),
         ("DELETE", "/auth/groups/Admins/policies/ACL%28_-_%29Admins", None),
-        ("PUT", path, {"id": "ACL(_-_)Admins", "statement": [  # a valid body, so the guard answers
-            {"effect": "allow", "action": ["fs:ReadRepository"], "resource": "*"}]}),
+        (
+            "PUT",
+            path,
+            {
+                "id": "ACL(_-_)Admins",
+                "statement": [  # a valid body, so the guard answers
+                    {"effect": "allow", "action": ["fs:ReadRepository"], "resource": "*"}
+                ],
+            },
+        ),
     ):
         with pytest.raises(urllib.error.HTTPError) as e:
             admin._api(method, call_path, body)
@@ -252,8 +302,9 @@ def test_the_admin_cannot_lock_itself_out(orgs):
     admin._api("GET", "/repositories")
 
 
-@pytest.mark.parametrize("lockout", ["leave Admins", "deny policy", "delete Admins", "deny group",
-                                     "delete keys", "delete user"])
+@pytest.mark.parametrize(
+    "lockout", ["leave Admins", "deny policy", "delete Admins", "deny group", "delete keys", "delete user"]
+)
 def test_repair_admin_undoes_a_lockout(orgs, lockout):
     """Reviews 6 and 7: the admin can still lock itself out through lakeFS.
     scripts/lakefs_acl_local.py --repair-admin puts it back, through the
@@ -290,8 +341,12 @@ def test_repair_admin_undoes_a_lockout(orgs, lockout):
     script = Path(__file__).parents[2] / "scripts" / "lakefs_acl_local.py"
     port = endpoint.rsplit(":", 1)[1]
     acl_port = os.environ.get("PROVCAT_SYSTEM_LAKEFS_ACL_SERVER", "http://127.0.0.1:8011").rsplit(":", 1)[1]
-    out = subprocess.run([sys.executable, str(script), "--dir", home, "--port", port, "--acl-port", acl_port,
-                          "--repair-admin"], capture_output=True, text=True, timeout=180)
+    out = subprocess.run(
+        [sys.executable, str(script), "--dir", home, "--port", port, "--acl-port", acl_port, "--repair-admin"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
     assert out.returncode == 0, out.stderr
     assert "made new admin keys" in out.stdout
     # The new keys, read again from the credentials file, can manage policies.
@@ -318,12 +373,21 @@ def test_each_org_writes_commits_and_branches_only_its_own(orgs, tmp_path, monke
     def store(profile):
         return {"driver": "lakefs", "endpoint_url": acme.endpoint, "profile": profile}
 
-    c = Catalog({
-        "stores": {"lakefs-acme": store("lakefs-acme"), "lakefs-globex": store("lakefs-globex")},
-        "schemes": {"t": {"parts": ["org", "repo", "env"], "rest": "path",
-                          "target": "lakefs-{org}://{repo}/{ref}/{path}", "ref": "{env}",
-                          "match": {"org": "[a-z0-9]{1,20}"}}},
-    }, cache_root=tmp_path / "cache")
+    c = Catalog(
+        {
+            "stores": {"lakefs-acme": store("lakefs-acme"), "lakefs-globex": store("lakefs-globex")},
+            "schemes": {
+                "t": {
+                    "parts": ["org", "repo", "env"],
+                    "rest": "path",
+                    "target": "lakefs-{org}://{repo}/{ref}/{path}",
+                    "ref": "{env}",
+                    "match": {"org": "[a-z0-9]{1,20}"},
+                }
+            },
+        },
+        cache_root=tmp_path / "cache",
+    )
 
     c.put(f"t://acme/{acme_repo}/main/out/a.csv", b"v1")
     pinned = c.commit(f"t://acme/{acme_repo}/main/out/a.csv", "first", {"run": "1"})

@@ -28,6 +28,7 @@ the last two; they matter to other callers of the capability.
 After the run, the whole message history is imported as one
 ``trace_imported`` event with confidence ``parsed``.
 """
+
 from __future__ import annotations
 
 import json
@@ -47,6 +48,7 @@ __all__ = ["PydanticAIBackend", "evidence_capability"]
 
 
 def _needs():
+    """Verify that optional pydantic-ai dependencies are installed."""
     try:
         import pydantic_ai  # noqa: F401
         import pydantic_ai_filesystem_sandbox  # noqa: F401
@@ -55,6 +57,7 @@ def _needs():
 
 
 def _dump(obj: Any) -> str:
+    """Serialize obj to JSON text without ASCII escaping, falling back to str."""
     return json.dumps(obj, ensure_ascii=False, default=str)
 
 
@@ -64,6 +67,7 @@ def _stream_handler(ctx: RunContext):
     from pydantic_ai.messages import PartDeltaEvent, PartStartEvent, TextPart, TextPartDelta
 
     async def handle(run_ctx, events) -> None:
+        """Forward streamed text parts to the run context and active Pieces tracker."""
         async for event in events:
             piece = None
             if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
@@ -80,40 +84,58 @@ def _stream_handler(ctx: RunContext):
 
 
 def evidence_capability(
-    ctx: RunContext,  # The run whose recorder takes the evidence: model_called, tool_called and the rest the module lists
+    ctx: RunContext,  # The run whose recorder takes model_called, tool_called and the other events
 ) -> AbstractCapability:  # A capability to pass in an agent's capabilities; it needs provrun[pydantic-ai]
     """Make the PydanticAI capability that writes provrun's evidence for one run.
 
     Code other than the backend can pass it to its own agent, streamed or not."""
     from pydantic_ai import ApprovalRequired, CallDeferred, ModelRetry
     from pydantic_ai.capabilities import AbstractCapability
-    from pydantic_ai.messages import (BaseToolCallPart, ModelMessagesTypeAdapter, NativeToolCallPart,
-                                      NativeToolReturnPart)
+    from pydantic_ai.messages import (
+        BaseToolCallPart,
+        ModelMessagesTypeAdapter,
+        NativeToolCallPart,
+        NativeToolReturnPart,
+    )
     from pydantic_ai_filesystem_sandbox import SandboxError
 
     def provider_tools(response, model_span) -> None:
+        """Record parsed tool_called events for provider-executed tools in response."""
         results = {p.tool_call_id: p for p in response.parts if isinstance(p, NativeToolReturnPart)}
         for part in response.parts:
             if not isinstance(part, NativeToolCallPart):
                 continue
             result = results.get(part.tool_call_id)
             component = f"provider:{part.tool_name}"
-            data = {"tool": part.tool_name, "id": part.tool_call_id, "provider_run": True,
-                    "provider": part.provider_name}
+            data = {
+                "tool": part.tool_name,
+                "id": part.tool_call_id,
+                "provider_run": True,
+                "provider": part.provider_name,
+            }
             # provrun did not see the call run, so its span marks only where the
             # call sits: a child of the model call whose response reported it.
             with otel.span("tool_called", ctx.recorder.run_id, component, parent=model_span) as s:
                 otel.annotate(s, data)
                 data.update(otel.ids(s))
-            ctx.recorder.emit("tool_called", component, confidence="parsed", data=data,
-                              payload=_dump({"args": part.args,
-                                             "result": result.content if result is not None else None}))
+            ctx.recorder.emit(
+                "tool_called",
+                component,
+                confidence="parsed",
+                data=data,
+                payload=_dump({"args": part.args, "result": result.content if result is not None else None}),
+            )
 
     class EvidenceCapability(AbstractCapability):
+        """PydanticAI capability that records model, tool, and output tool evidence."""
+
         async def wrap_model_request(self, run_ctx, *, request_context, handler):
-            with ctx.recorder.step("model_called", "PydanticAIBackend",
-                                   data={"model": request_context.model.model_name,
-                                         "streamed": bool(request_context.streaming)}) as step:
+            """Record a model_called step and provider tool events around one model request."""
+            with ctx.recorder.step(
+                "model_called",
+                "PydanticAIBackend",
+                data={"model": request_context.model.model_name, "streamed": bool(request_context.streaming)},
+            ) as step:
                 pieces = Pieces()
                 try:  # the backend's stream handler adds this request's pieces; a ctx with __slots__ goes without
                     ctx.pieces = pieces
@@ -134,21 +156,31 @@ def evidence_capability(
                 usage = response.usage
                 if response.model_name:
                     step.data["answered_by"] = response.model_name  # a FallbackModel names the one that answered
-                step.data.update(input_tokens=usage.input_tokens or 0, output_tokens=usage.output_tokens or 0,
-                                 finish_reason=response.finish_reason)
+                step.data.update(
+                    input_tokens=usage.input_tokens or 0,
+                    output_tokens=usage.output_tokens or 0,
+                    finish_reason=response.finish_reason,
+                )
                 pieces.record(step.data)
                 # Every tool call the model asks for, valid or not. PydanticAI checks the
                 # arguments before a tool runs, so tool_called misses a bad one.
-                step.data["tool_calls"] = [{"tool": part.tool_name, "id": part.tool_call_id}
-                                           for part in response.parts if isinstance(part, BaseToolCallPart)]
-                step.payload = json.dumps({
-                    "request": json.loads(ModelMessagesTypeAdapter.dump_json(request_context.messages)),
-                    "response": json.loads(ModelMessagesTypeAdapter.dump_json([response])),
-                }, ensure_ascii=False)
+                step.data["tool_calls"] = [
+                    {"tool": part.tool_name, "id": part.tool_call_id}
+                    for part in response.parts
+                    if isinstance(part, BaseToolCallPart)
+                ]
+                step.payload = json.dumps(
+                    {
+                        "request": json.loads(ModelMessagesTypeAdapter.dump_json(request_context.messages)),
+                        "response": json.loads(ModelMessagesTypeAdapter.dump_json([response])),
+                    },
+                    ensure_ascii=False,
+                )
             provider_tools(response, model_span)
             return response
 
         async def wrap_tool_execute(self, run_ctx, *, call, tool_def, args, handler):
+            """Record a tool_called step around one function tool execution."""
             name = call.tool_name
             try:
                 deferred = None
@@ -170,11 +202,13 @@ def evidence_capability(
             return result
 
         async def wrap_output_process(self, run_ctx, *, output_context, output, handler):
+            """Record a tool_called step when the agent answers through an output tool."""
             call = output_context.tool_call
             if call is None or run_ctx.partial_output:
                 return await handler(output)
-            with ctx.recorder.step("tool_called", f"tool:{call.tool_name}",
-                                   data={"tool": call.tool_name, "output_tool": True}) as step:
+            with ctx.recorder.step(
+                "tool_called", f"tool:{call.tool_name}", data={"tool": call.tool_name, "output_tool": True}
+            ) as step:
                 step.payload = _dump({"args": call.args})
                 result = await handler(output)
                 step.payload = _dump({"args": call.args, "result": result})
@@ -193,8 +227,8 @@ class PydanticAIBackend(InProcessBackend):
 
     def __init__(
         self,
-        model: Any = None,  # A PydanticAI Model to use instead of agent.model, for tests; None infers it from agent.model
-        registry: ToolRegistry | None = None,  # Where the agent's tools are found by name; None is a ToolRegistry of the entry points
+        model: Any = None,  # A PydanticAI Model instead of agent.model for tests; None infers from agent.model
+        registry: ToolRegistry | None = None,  # Tool registry by name; None loads entry points
     ):
         self._model = model  # for tests: a PydanticAI Model to use instead of agent.model
         self._registry = registry
@@ -219,13 +253,27 @@ class PydanticAIBackend(InProcessBackend):
 
         from ..tools import RunDeps, ToolRegistry
 
-        sandbox = Sandbox(SandboxConfig(mounts=[
-            Mount(host_path=run.input_dir, mount_point=run.agent_input, mode="ro"),
-            Mount(host_path=run.output_dir, mount_point=run.agent_output, mode="rw",
-                  write_approval=False, read_approval=False),
-            Mount(host_path=run.scratch_dir, mount_point=run.agent_scratch, mode="rw",
-                  write_approval=False, read_approval=False),
-        ]))
+        sandbox = Sandbox(
+            SandboxConfig(
+                mounts=[
+                    Mount(host_path=run.input_dir, mount_point=run.agent_input, mode="ro"),
+                    Mount(
+                        host_path=run.output_dir,
+                        mount_point=run.agent_output,
+                        mode="rw",
+                        write_approval=False,
+                        read_approval=False,
+                    ),
+                    Mount(
+                        host_path=run.scratch_dir,
+                        mount_point=run.agent_scratch,
+                        mode="rw",
+                        write_approval=False,
+                        read_approval=False,
+                    ),
+                ]
+            )
+        )
         registry = self._registry or ToolRegistry()
         toolsets = [FileSystemToolset(sandbox)]
         tools = registry.get(agent.tools)
@@ -233,34 +281,61 @@ class PydanticAIBackend(InProcessBackend):
             raise ValueError("the pydantic-ai backend runs in_process tools only")
         if tools:
             toolsets.append(FunctionToolset([t.fn for t in tools]))
-        model = telemetry.pydantic_ai_model(self._model if self._model is not None else infer_model(agent.model),
-                                            getattr(ctx, "telemetry", None))
-        pa = Agent(model, instructions=agent.instructions or None, deps_type=RunDeps, toolsets=toolsets,
-                   capabilities=[evidence_capability(ctx)], retries=agent.limits.get("retries", 2))
+        model = telemetry.pydantic_ai_model(
+            self._model if self._model is not None else infer_model(agent.model), getattr(ctx, "telemetry", None)
+        )
+        pa = Agent(
+            model,
+            instructions=agent.instructions or None,
+            deps_type=RunDeps,
+            toolsets=toolsets,
+            capabilities=[evidence_capability(ctx)],
+            retries=agent.limits.get("retries", 2),
+        )
         # Set after the agent is made: MLflow's autolog patches Agent.__init__ to
         # turn instrumentation on. The agent's own value wins over instrument_all.
         tel = getattr(ctx, "telemetry", None)
-        pa.instrument = telemetry.pydantic_ai_instrument(tel.policy if tel is not None else
-                                                         telemetry.TelemetryPolicy.deny_all())
+        pa.instrument = telemetry.pydantic_ai_instrument(
+            tel.policy if tel is not None else telemetry.TelemetryPolicy.deny_all()
+        )
         listing = ", ".join(i.agent_path for i in run.inputs) or "none"
-        prompt = (f"[Inputs, read-only: {listing}]\n[Write results under {run.agent_output}; "
-                  f"work under {run.agent_scratch}]\n\n{agent.prompt}")
-        ctx.recorder.emit("prompt_rendered", self.__class__.__name__, refs=[i.uri for i in run.inputs],
-                          payload={"instructions": agent.instructions, "prompt": prompt},
-                          data={"tools": agent.tools})
-        result = await pa.run(prompt, deps=RunDeps(sandbox, ctx),
-                              event_stream_handler=_stream_handler(ctx) if agent.stream else None,
-                              model_settings=agent.settings or None,
-                              usage_limits=UsageLimits(request_limit=agent.limits.get("request_limit", 25)))
+        prompt = (
+            f"[Inputs, read-only: {listing}]\n[Write results under {run.agent_output}; "
+            f"work under {run.agent_scratch}]\n\n{agent.prompt}"
+        )
+        ctx.recorder.emit(
+            "prompt_rendered",
+            self.__class__.__name__,
+            refs=[i.uri for i in run.inputs],
+            payload={"instructions": agent.instructions, "prompt": prompt},
+            data={"tools": agent.tools},
+        )
+        result = await pa.run(
+            prompt,
+            deps=RunDeps(sandbox, ctx),
+            event_stream_handler=_stream_handler(ctx) if agent.stream else None,
+            model_settings=agent.settings or None,
+            usage_limits=UsageLimits(request_limit=agent.limits.get("request_limit", 25)),
+        )
         output = result.output if isinstance(result.output, str) else json.dumps(result.output, default=str)
         messages = result.all_messages()
-        ctx.recorder.emit("trace_imported", "PydanticAIImporter", confidence="parsed",
-                          payload=ModelMessagesTypeAdapter.dump_json(messages).decode(),
-                          data={"messages": len(messages), "source": "pydantic_ai.all_messages"})
+        ctx.recorder.emit(
+            "trace_imported",
+            "PydanticAIImporter",
+            confidence="parsed",
+            payload=ModelMessagesTypeAdapter.dump_json(messages).decode(),
+            data={"messages": len(messages), "source": "pydantic_ai.all_messages"},
+        )
         response = run.output_dir / "response.txt"
         if not response.exists():
             response.write_text(output, encoding="utf-8")
         usage = result.usage
-        return RunResult(output, 0.0, usage={"input_tokens": usage.input_tokens or 0,
-                                             "output_tokens": usage.output_tokens or 0,
-                                             "requests": usage.requests or 0})
+        return RunResult(
+            output,
+            0.0,
+            usage={
+                "input_tokens": usage.input_tokens or 0,
+                "output_tokens": usage.output_tokens or 0,
+                "requests": usage.requests or 0,
+            },
+        )

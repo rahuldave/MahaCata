@@ -1,6 +1,7 @@
 """Commits on a versioned bucket, against a bucket kept in memory, so that the
 races a real bucket cannot stage on demand run here: files that change while
 a commit lists them, and two commits that want the same number."""
+
 import hashlib
 import json
 
@@ -54,7 +55,7 @@ class MemoryStore(ObjectStore):
         for k, (vid, data) in sorted(self._current(bucket).items()):
             if not k.startswith(prefix):
                 continue
-            rest = k[len(prefix):]
+            rest = k[len(prefix) :]
             if delimiter and "/" in rest:
                 folders.add(prefix + rest.split("/")[0] + "/")
             else:
@@ -326,10 +327,13 @@ def test_a_commit_with_no_time_is_named(cat):
         cat.pin("mem://b/main/t/sub")
 
 
-@pytest.mark.parametrize("time, message", [
-    ("2026-01-01T00:00:00.000", "without a zone"),
-    ("yesterday", "which is not a time"),
-])
+@pytest.mark.parametrize(
+    "time, message",
+    [
+        ("2026-01-01T00:00:00.000", "without a zone"),
+        ("yesterday", "which is not a time"),
+    ],
+)
 def test_a_bad_commit_time_is_named(cat, time, message):
     pinned = cat.commit("mem://b/main/t", "t")
     store = cat.stores["mem"]

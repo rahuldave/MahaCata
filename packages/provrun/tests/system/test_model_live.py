@@ -1,5 +1,6 @@
 """A real model, through LiteLLM: the token counts of a streamed reply are
 the ones that the provider reports, and match those of a reply in one piece."""
+
 import asyncio
 import os
 
@@ -10,8 +11,10 @@ from provrun.spec import AgentSpec, InputSpec
 
 MODEL = os.environ.get("PROVRUN_SYSTEM_MODEL")  # a LiteLLM model name, such as anthropic/claude-haiku-5-5
 
-pytestmark = [pytest.mark.system,
-              pytest.mark.skipif(not MODEL, reason="set PROVRUN_SYSTEM_MODEL, and its provider's key, to call a model")]
+pytestmark = [
+    pytest.mark.system,
+    pytest.mark.skipif(not MODEL, reason="set PROVRUN_SYSTEM_MODEL, and its provider's key, to call a model"),
+]
 
 
 def test_a_streamed_reply_counts_the_tokens_that_the_provider_reports(catalog, runs, docs, monkeypatch):
@@ -31,15 +34,23 @@ def test_a_streamed_reply_counts_the_tokens_that_the_provider_reports(catalog, r
                 if usage:
                     reported.append((True, usage.prompt_tokens, usage.completion_tokens))
                 yield chunk
+
         return chunks()
 
     monkeypatch.setattr(litellm, "acompletion", spy)
     tokens = {}
     for stream in (True, False):
-        agent = AgentSpec(name="q", backend="litellm", model=MODEL, stream=stream, prompt="Reply with the word yes.",
-                          inputs=[InputSpec(f"file://{docs}/report.txt")])
-        out = asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="r", env="dev",
-                                    actor="t"))
+        agent = AgentSpec(
+            name="q",
+            backend="litellm",
+            model=MODEL,
+            stream=stream,
+            prompt="Reply with the word yes.",
+            inputs=[InputSpec(f"file://{docs}/report.txt")],
+        )
+        out = asyncio.run(
+            run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="r", env="dev", actor="t")
+        )
         assert out.status == "completed", out.error
         tokens[stream] = out.result.usage
     print("reported by LiteLLM:", reported)  # with -s, to compare a count that looks wrong

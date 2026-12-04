@@ -1,5 +1,6 @@
 """The lakefs driver against moto, for the data, and a fake lakeFS REST API,
 for the commit logs."""
+
 import base64
 import json
 import threading
@@ -22,8 +23,13 @@ class FakeLakefs:
     """The commit-log endpoint of the lakeFS API for one repository, "repo".
     Branch main has C2 then C1; branch empty has only C0."""
 
-    LOGS = {"main": [(C2, T2), (C1, T1)], "empty": [(C0, T1 - 50)], C1: [(C1, T1)], C2: [(C2, T2), (C1, T1)],
-            "merged": [(MERGE, T1 + 20), (F, T1 + 10), (M, T1 + 5)]}
+    LOGS = {
+        "main": [(C2, T2), (C1, T1)],
+        "empty": [(C0, T1 - 50)],
+        C1: [(C1, T1)],
+        C2: [(C2, T2), (C1, T1)],
+        "merged": [(MERGE, T1 + 20), (F, T1 + 10), (M, T1 + 5)],
+    }
     FIRST_PARENT = {"merged": [(MERGE, T1 + 20), (M, T1 + 5)]}
 
     def __init__(self):
@@ -63,8 +69,9 @@ class FakeLakefs:
                 if len(parts) == 7 and parts[5] == "branches" and parts[4] == "repo":
                     return self.reply(200, {"id": parts[6]}) if parts[6] in fake.branches else self.reply(404, {})
                 if len(parts) == 6 and parts[5] == "branches" and parts[4] == "repo":
-                    return self.reply(200, {"results": [{"id": "empty"}, {"id": "main"}],
-                                            "pagination": {"has_more": False}})
+                    return self.reply(
+                        200, {"results": [{"id": "empty"}, {"id": "main"}], "pagination": {"has_more": False}}
+                    )
                 # /api/v1/repositories/<repo>/refs/<ref>/commits
                 if len(parts) != 8 or parts[3] != "repositories" or parts[5] != "refs" or parts[7] != "commits":
                     return self.reply(404, {"message": "not found"})
@@ -75,10 +82,15 @@ class FakeLakefs:
                 log = fake.LOGS[ref]
                 if q.get("first_parent") == ["true"]:
                     log = fake.FIRST_PARENT.get(ref, log)
-                page = log[start:start + amount]
+                page = log[start : start + amount]
                 more = start + amount < len(log)
-                self.reply(200, {"results": [{"id": c, "creation_date": t} for c, t in page],
-                                 "pagination": {"has_more": more, "next_offset": str(start + amount) if more else ""}})
+                self.reply(
+                    200,
+                    {
+                        "results": [{"id": c, "creation_date": t} for c, t in page],
+                        "pagination": {"has_more": more, "next_offset": str(start + amount) if more else ""},
+                    },
+                )
 
             def do_POST(self):
                 fake.auth.append(self.headers.get("Authorization"))
@@ -158,12 +170,15 @@ def test_pin_a_branch_to_its_commit(s3_endpoint, api, data, tmp_path):
     assert api.auth[0] == "Basic " + base64.b64encode(b"test:test").decode()
 
 
-@pytest.mark.parametrize("ts, body", [
-    (str(T1), b"first"),                 # exactly at C1
-    (str(T1 + 99), b"first"),            # between C1 and C2
-    (str(T2), b"second"),                # exactly at C2
-    ("2025-01-01", b"second"),           # after both
-])
+@pytest.mark.parametrize(
+    "ts, body",
+    [
+        (str(T1), b"first"),  # exactly at C1
+        (str(T1 + 99), b"first"),  # between C1 and C2
+        (str(T2), b"second"),  # exactly at C2
+        ("2025-01-01", b"second"),  # after both
+    ],
+)
 def test_ts_reads_the_commit_of_that_time(s3_endpoint, api, data, tmp_path, ts, body):
     c = cat(s3_endpoint, api, tmp_path)
     uri = f"lakefs://repo/main/t/a.csv?at=ts:{ts}"
@@ -215,12 +230,12 @@ def test_offline_uses_the_last_pin(s3_endpoint, api, data, tmp_path):
 
 
 def test_a_logical_uri_with_ts(s3_endpoint, api, data, tmp_path):
-    schemes = {"data+table": {"parts": ["org", "env", "name"], "target": "lakefs://{org}/{ref}/t/{name}",
-                              "ref": "{env}"}}
+    schemes = {
+        "data+table": {"parts": ["org", "env", "name"], "target": "lakefs://{org}/{ref}/t/{name}", "ref": "{env}"}
+    }
     c = cat(s3_endpoint, api, tmp_path, schemes=schemes)
     assert c.read(f"data+table://repo/main/a.csv?at=ts:{T1 + 1}") == b"first"
     assert c.read("data+table://repo/main/a.csv") == b"head"  # the branch, with what is not committed
-
 
 
 def test_ts_follows_the_branch_not_merged_commits(s3_endpoint, api, data, tmp_path):
@@ -268,7 +283,7 @@ def test_a_recent_time_is_not_remembered(s3_endpoint, api, data, tmp_path, monke
     # must not keep its answer.
     import provcat.stores.lakefs as lk
 
-    monkeypatch.setattr(lk, "_SETTLE", 10 ** 10)  # every time counts as recent
+    monkeypatch.setattr(lk, "_SETTLE", 10**10)  # every time counts as recent
     cat(s3_endpoint, api, tmp_path).pin(f"lakefs://repo/main/t/a.csv?at=ts:{T2}")
     with pytest.raises(OfflineMiss, match="never pinned"):
         cat(s3_endpoint, api, tmp_path, offline=True).pin(f"lakefs://repo/main/t/a.csv?at=ts:{T2}")
@@ -364,13 +379,18 @@ def test_api_errors_name_the_api(s3_endpoint, api, data, tmp_path):
         cat(s3_endpoint, api, tmp_path).pin("lakefs://repo/main/x")
 
 
-@pytest.mark.parametrize("message, want", [
-    # lakeFS with access control knows the keys, but a policy refuses the action.
-    ("insufficient permissions: not allowed to fs:ReadRepository",
-     r"does not allow these keys to do this \(401\): insufficient permissions: not allowed to fs:ReadRepository"),
-    # Keys that lakeFS does not know.
-    ("error authenticating request", r"refused the keys \(401\)"),
-])
+@pytest.mark.parametrize(
+    "message, want",
+    [
+        # lakeFS with access control knows the keys, but a policy refuses the action.
+        (
+            "insufficient permissions: not allowed to fs:ReadRepository",
+            r"does not allow these keys to do this \(401\): insufficient permissions: not allowed to fs:ReadRepository",
+        ),
+        # Keys that lakeFS does not know.
+        ("error authenticating request", r"refused the keys \(401\)"),
+    ],
+)
 def test_a_refusal_says_whether_the_keys_or_the_policy_failed(s3_endpoint, api, data, tmp_path, message, want):
     from provcat.errors import StoreError
 
@@ -383,14 +403,24 @@ def test_each_org_reads_with_its_own_keys(s3_endpoint, api, data, tmp_path, monk
     # Keys for each tenant: lakefs-{org} picks a store, and each store has its
     # own profile, so the API and the gateway see that org's keys only.
     creds = tmp_path / "credentials"
-    creds.write_text("[acme]\naws_access_key_id = ACMEKEY\naws_secret_access_key = acmesecret\n"
-                     "[globex]\naws_access_key_id = GLOBEXKEY\naws_secret_access_key = globexsecret\n")
+    creds.write_text(
+        "[acme]\naws_access_key_id = ACMEKEY\naws_secret_access_key = acmesecret\n"
+        "[globex]\naws_access_key_id = GLOBEXKEY\naws_secret_access_key = globexsecret\n"
+    )
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds))
     monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "none"))
     store = {"driver": "lakefs", "endpoint_url": s3_endpoint, "api_url": api.api_url}
-    cfg = {"stores": {"lakefs-acme": {**store, "profile": "acme"}, "lakefs-globex": {**store, "profile": "globex"}},
-           "schemes": {"t": {"parts": ["org", "env", "name"], "target": "lakefs-{org}://repo/{ref}/t/{name}",
-                             "ref": "{env}", "match": {"org": "[a-z0-9]{1,20}"}}}}
+    cfg = {
+        "stores": {"lakefs-acme": {**store, "profile": "acme"}, "lakefs-globex": {**store, "profile": "globex"}},
+        "schemes": {
+            "t": {
+                "parts": ["org", "env", "name"],
+                "target": "lakefs-{org}://repo/{ref}/t/{name}",
+                "ref": "{env}",
+                "match": {"org": "[a-z0-9]{1,20}"},
+            }
+        },
+    }
     c = Catalog(cfg, cache_root=tmp_path / "cache")
 
     def key(header):
@@ -426,12 +456,15 @@ def test_put_writes_to_a_branch_and_commit_pins_it(s3_endpoint, api, data, tmp_p
         c.stat("lakefs://repo/main/t/new.csv")
 
 
-@pytest.mark.parametrize("uri, match", [
-    (f"lakefs://repo/{C1}/t/x.csv", "is not a branch of repo"),
-    ("lakefs://nosuch/main/t/x.csv", "has no repository 'nosuch'"),
-    ("lakefs://repo/main/t/x.csv?at=ts:2026-01-01", "write to a branch"),
-    ("lakefs://repo/main", "name an object"),
-])
+@pytest.mark.parametrize(
+    "uri, match",
+    [
+        (f"lakefs://repo/{C1}/t/x.csv", "is not a branch of repo"),
+        ("lakefs://nosuch/main/t/x.csv", "has no repository 'nosuch'"),
+        ("lakefs://repo/main/t/x.csv?at=ts:2026-01-01", "write to a branch"),
+        ("lakefs://repo/main", "name an object"),
+    ],
+)
 def test_writes_go_only_to_an_object_on_a_branch(s3_endpoint, api, data, tmp_path, uri, match):
     with pytest.raises(ProvcatError, match=match):
         cat(s3_endpoint, api, tmp_path).put(uri, b"x")
@@ -503,28 +536,34 @@ def test_merge_merges_a_ref_into_a_branch_and_pins_it(s3_endpoint, api, data, tm
     assert body == {"message": "", "metadata": {}, "strategy": "source-wins"}
 
 
-@pytest.mark.parametrize("reply, match", [
-    ((409, {"reference": ""}), "both changed the same files; pass a strategy"),
-    ((400, {"message": "no changes"}), "nothing to merge; main already has everything in empty"),
-    ((400, {"message": "main: uncommitted changes (dirty branch)"}), "main has uncommitted changes"),
-    ((200, {"reference": ""}), "gave no merge commit id"),
-    ((500, {"message": "no changes were saved"}), "API error 500"),
-])
+@pytest.mark.parametrize(
+    "reply, match",
+    [
+        ((409, {"reference": ""}), "both changed the same files; pass a strategy"),
+        ((400, {"message": "no changes"}), "nothing to merge; main already has everything in empty"),
+        ((400, {"message": "main: uncommitted changes (dirty branch)"}), "main has uncommitted changes"),
+        ((200, {"reference": ""}), "gave no merge commit id"),
+        ((500, {"message": "no changes were saved"}), "API error 500"),
+    ],
+)
 def test_merge_errors_say_what_happened(s3_endpoint, api, data, tmp_path, reply, match):
     api.merge_reply = reply
     with pytest.raises(StoreError, match=match):
         cat(s3_endpoint, api, tmp_path).merge("lakefs://repo/main", "empty")
 
 
-@pytest.mark.parametrize("uri, source, strategy, err, match", [
-    ("lakefs://repo/main", "nosuch", None, NotFound, "no branch, tag or commit 'nosuch'"),
-    ("lakefs://repo/nosuch", "main", None, StoreError, "'nosuch' is not a branch of repo"),
-    (f"lakefs://repo/{C1}", "main", None, StoreError, "is not a branch of repo"),
-    ("lakefs://nosuch/main", "empty", None, NotFound, "has no repository 'nosuch'"),
-    ("lakefs://repo/main", "main", None, UriError, "cannot merge into itself"),
-    ("lakefs://repo/main", "", None, UriError, "needs a source"),
-    ("lakefs://repo/main", "empty", "theirs", UriError, "source-wins or dest-wins"),
-])
+@pytest.mark.parametrize(
+    "uri, source, strategy, err, match",
+    [
+        ("lakefs://repo/main", "nosuch", None, NotFound, "no branch, tag or commit 'nosuch'"),
+        ("lakefs://repo/nosuch", "main", None, StoreError, "'nosuch' is not a branch of repo"),
+        (f"lakefs://repo/{C1}", "main", None, StoreError, "is not a branch of repo"),
+        ("lakefs://nosuch/main", "empty", None, NotFound, "has no repository 'nosuch'"),
+        ("lakefs://repo/main", "main", None, UriError, "cannot merge into itself"),
+        ("lakefs://repo/main", "", None, UriError, "needs a source"),
+        ("lakefs://repo/main", "empty", "theirs", UriError, "source-wins or dest-wins"),
+    ],
+)
 def test_merge_refuses_what_it_cannot_do(s3_endpoint, api, data, tmp_path, uri, source, strategy, err, match):
     with pytest.raises(err, match=match):
         cat(s3_endpoint, api, tmp_path).merge(uri, source, strategy=strategy)
@@ -580,10 +619,27 @@ def test_merge_on_the_command_line(s3_endpoint, api, data, tmp_path, capsys):
     from provcat.cli import main
 
     cfg = tmp_path / "provcat.yaml"
-    cfg.write_text(yaml.safe_dump({"stores": {"lakefs": {"driver": "lakefs", "endpoint_url": s3_endpoint,
-                                                         "api_url": api.api_url}}}))
-    args = ["--config", str(cfg), "--cache", str(tmp_path / "cache"), "merge", "lakefs://repo/main",
-            "--from", "empty", "-m", "cli merge", "--meta", "k=v", "--strategy", "dest-wins"]
+    cfg.write_text(
+        yaml.safe_dump(
+            {"stores": {"lakefs": {"driver": "lakefs", "endpoint_url": s3_endpoint, "api_url": api.api_url}}}
+        )
+    )
+    args = [
+        "--config",
+        str(cfg),
+        "--cache",
+        str(tmp_path / "cache"),
+        "merge",
+        "lakefs://repo/main",
+        "--from",
+        "empty",
+        "-m",
+        "cli merge",
+        "--meta",
+        "k=v",
+        "--strategy",
+        "dest-wins",
+    ]
     assert main(args) == 0
     assert capsys.readouterr().out.strip() == "lakefs://repo/MERGECOMMIT"
     assert api.posts[-1][1] == {"message": "cli merge", "metadata": {"k": "v"}, "strategy": "dest-wins"}

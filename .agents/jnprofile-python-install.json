@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "package": "jnprofile-python",
+  "source_repository": "https://github.com/rahuldave/jnprofile-python",
+  "source_revision": "310c1f5cfab093ba1d4ef4cac3fcfe6a5e93107a",
+  "source_version": "v0.3.0",
+  "source_worktree_dirty": false,
+  "source_requested_commit": null,
+  "skills": [
+    "python-profile"
+  ],
+  "skill_folders": [
+    "python-profile"
+  ],
+  "extras": [
+    ".agents/just/python",
+    ".agents/targets/python"
+  ],
+  "merged_hooks": {},
+  "created_settings": [],
+  "seeds": {},
+  "managed_files": {
+    ".agents/just/python/api.just": "52df7ab0256d31b2cfeac341331895c07f44caf4f9c3e8d1ab495630df0cefeb",
+    ".agents/just/python/api_rule.py": "e27a62aa310251924ac2ec1af740fc482618f74f09ffb23d52766ad11148daac",
+    ".agents/just/python/base.just": "d1266325929dd7056d193a9374f793a6d3e532e72c5f1cbb1f7a5a8cd68290a5",
+    ".agents/just/python/docstring.just": "3eee7170d1836d3300e94f897f2d5f7b9596885a9877115a7fbf1d062be154cd",
+    ".agents/just/python/integration.just": "9c6867a3cda7849d559dacfb6defc2cfdfbf5da0e9078b9752747de51bb83ac1",
+    ".agents/just/python/lint.just": "87ff167e7b4bf4529729f88d21aad59619bada811d950d033c80581acde13725",
+    ".agents/just/python/steps.py": "0e692759bfb457bd339d311b70870c7403838914850734bcd8fd0bee35b5cf7e",
+    ".agents/just/python/test.just": "cd8504cbac6f35cdd630db9b8d3c64b7b127334d0e49b257fc89b4142cc70038",
+    ".agents/just/python/typecheck.just": "53ddc827b5713972bfe5edc964b3a993a9ccf3d7fe66b527e9fa8249e296fa44",
+    ".agents/skills/python-profile/SKILL.md": "53b8fde71ccf3eea0b0bc034a42b85cebfa2f945eaae7d353f4ea800e06284b9",
+    ".agents/targets/python/docs.md": "6a81a15d714319834a39674cc33ea26c61225dfbc06c2967591c205efb2a4a2c",
+    ".agents/targets/python/prose.md": "1285e39f817177195b380456e5b3e63a99c40be68d2971a0fb9b10b3e6100060",
+    ".agents/targets/python/review.md": "5adb9b4a755858154aa8394b669a2edf82c0a60e3aa8cacf4e80a5b57d61766a",
+    ".agents/targets/python/test-review.md": "31ccf8a50bd338c1fc42ad2dc8e10dca3236d60a5db93bd85407f98a26de906c"
+  },
+  "claude_links": [
+    "python-profile"
+  ]
+}

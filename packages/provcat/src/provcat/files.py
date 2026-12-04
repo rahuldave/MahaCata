@@ -8,6 +8,7 @@ writer used in a ``with`` block that ends in an error puts nothing, and so
 does a writer that is dropped without a close. A writer opened with
 autocommit off puts at ``commit()``, as fsspec transactions expect.
 """
+
 from __future__ import annotations
 
 import io
@@ -24,6 +25,7 @@ __all__ = ["CatalogReader", "CatalogWriter"]
 
 
 def _merge(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent byte ranges in sorted order."""
     out: list[tuple[int, int]] = []
     for start, end in sorted(ranges):
         if out and start <= out[-1][1]:
@@ -48,8 +50,8 @@ class CatalogReader(io.RawIOBase):
         uri: Uri,  # The URI as opened, logical or physical
         pinned: Uri,  # The pinned physical URI that the handle reads
         path: Path,  # The local copy of that version in the cache
-        block: Callable[..., Any],  # Called as block(start, length, read) for each read; it runs the read_block spot around read
-        done: Callable[[CatalogReader], None],  # Called with the handle at close; it runs the close spot
+        block: Callable[..., Any],  # Called as block(start, length, read) to run read_block hooks
+        done: Callable[[CatalogReader], None],  # Called with the handle at close to run close hooks
     ):
         super().__init__()
         self.uri, self.pinned, self.path = uri, pinned, path
@@ -84,6 +86,7 @@ class CatalogReader(io.RawIOBase):
         return self._f.seek(offset, whence)
 
     def _read(self, length: int, how: Callable[[int], Any]) -> Any:
+        """Perform a bounded read through the read_block hook and record its range."""
         self._checkClosed()
         start = self._f.tell()
         length = max(min(length, self.size - start), 0)
@@ -155,7 +158,7 @@ class CatalogWriter(io.RawIOBase):
     def __init__(
         self,
         uri: Uri,  # The URI to write, as opened
-        done: Callable[[CatalogWriter, Path], None],  # Called with the handle and the temporary file to put it; it runs the close spot and the put
+        done: Callable[[CatalogWriter, Path], None],  # Called at commit or close to put the staged file
         autocommit: bool = True,  # Put at close; off, put at commit()
     ):
         super().__init__()
@@ -184,6 +187,7 @@ class CatalogWriter(io.RawIOBase):
         return self._f.tell()
 
     def _cleanup(self) -> None:
+        """Close the temporary file and remove its staging directory."""
         if self._f is not None:
             self._f.close()
         if self._dir is not None:
@@ -191,7 +195,11 @@ class CatalogWriter(io.RawIOBase):
             self._dir = None
 
     def close(self) -> None:  # Closes the handle
-        """Close the handle. With autocommit it puts the file through the close spot; without, commit() or discard() comes later."""
+        """Close the handle.
+
+        With autocommit it puts the file through the close spot; without,
+        commit() or discard() comes later.
+        """
         if self.closed:
             return
         if not self.autocommit:

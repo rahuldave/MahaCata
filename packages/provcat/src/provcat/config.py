@@ -2,22 +2,22 @@
 
 A configuration is a dict with up to seven sections:
 
-- ``stores``: named store instances, each ``{driver: ..., <options>}``.
-- ``schemes``: logical URI schemes and their templates (see resolver.py).
-- ``stages``: stage pointers, ``{logical-uri: {stage-name: "kind:value"}}``.
-- ``entries``: rules for one logical name or prefix, ``{logical-uri: {target: ..., ref: ...}}``
+- `stores`: named store instances, each `{driver: ..., <options>}`.
+- `schemes`: logical URI schemes and their templates (see resolver.py).
+- `stages`: stage pointers, `{logical-uri: {stage-name: "kind:value"}}`.
+- `entries`: rules for one logical name or prefix, `{logical-uri: {target: ..., ref: ...}}`
   (see resolver.py).
-- ``cache``: ``{root: <folder>}``.
-- ``tenants``: ``{name: {stores: ..., stages: ..., entries: ..., cache: ...}}``, the part of
+- `cache`: `{root: <folder>}`.
+- `tenants`: `{name: {stores: ..., stages: ..., entries: ..., cache: ...}}`, the part of
   each tenant. The schemes are shared.
-- ``admin``: ``{stores: ..., stages: ..., entries: ..., cache: ...}``, the part that only the
+- `admin`: `{stores: ..., stages: ..., entries: ..., cache: ...}`, the part that only the
   admin sees, such as a store with keys that read every tenant's data.
 
-The view of one tenant, which ``ConfigSource.load(tenant)`` gives, is the shared
+The view of one tenant, which `ConfigSource.load(tenant)` gives, is the shared
 sections and that tenant's part. With no tenant it is the admin's view, the
 shared sections, the admin part and every tenant's part. A tenant may name only its own
 stores, stages and entries, so that no tenant can take over another's. Each scheme that
-names its tenant part, with ``tenant: org``, says whose a URI is.
+names its tenant part, with `tenant: org`, says whose a URI is.
 
 In etcd each tenant's part lives under ``<prefix>/tenants/<name>/<section>``,
 ``<prefix>/tenants/<name>/name`` marks the tenant, and ``<prefix>/tenants``
@@ -36,6 +36,7 @@ JSON under ``<prefix>/<section>`` and talks to the etcd v3 HTTP gateway, so it
 needs no etcd client library. ``save()`` replaces all sections in one etcd
 transaction, and deletes the sections that the new configuration does not have.
 """
+
 from __future__ import annotations
 
 import base64
@@ -79,8 +80,9 @@ def check(cfg: object, where: str) -> dict:
             raise ConfigError(f"{where}: {label} must be a mapping")
         for key, value in part.items():
             if key not in TENANT_SECTIONS:
-                raise ConfigError(f"{where}: {label}: unknown section {key!r}; "
-                                  f"it can have {', '.join(TENANT_SECTIONS)}")
+                raise ConfigError(
+                    f"{where}: {label}: unknown section {key!r}; it can have {', '.join(TENANT_SECTIONS)}"
+                )
             if not isinstance(value, dict):
                 raise ConfigError(f"{where}: {label}.{key} must be a mapping")
     return cfg
@@ -110,8 +112,10 @@ def _check_part(cfg: dict, name: str, part: dict, where: str) -> None:
     """A tenant names only its own stores, stages and entries."""
     for store in part.get("stores", {}):
         if not str(store).endswith("-" + name):
-            raise ConfigError(f"{where}: tenants.{name}: store {store!r} must end with -{name}, "
-                              f"as in lakefs-{name}, so it cannot pass for another tenant's")
+            raise ConfigError(
+                f"{where}: tenants.{name}: store {store!r} must end with -{name}, "
+                f"as in lakefs-{name}, so it cannot pass for another tenant's"
+            )
     schemes = cfg.get("schemes", {})
     for key in part.get("stages", {}):
         owner = _owner(str(key), schemes)
@@ -124,18 +128,20 @@ def _check_part(cfg: dict, name: str, part: dict, where: str) -> None:
         if not isinstance(target, str) or any("${" in str(v) for v in raw.values()):
             # The check reads the text before ${...} is filled in, so a filled-in
             # value could name any store.
-            raise ConfigError(f"{where}: tenants.{name}: the entry {key!r} must have a target "
-                              "with no ${...} values")
+            raise ConfigError(f"{where}: tenants.{name}: the entry {key!r} must have a target with no ${{...}} values")
         store, _, rest = target.partition("://")
         if not store.endswith("-" + name):
-            raise ConfigError(f"{where}: tenants.{name}: the entry {key!r} must go to a store that ends "
-                              f"with -{name}, not {store!r}")
+            raise ConfigError(
+                f"{where}: tenants.{name}: the entry {key!r} must go to a store that ends with -{name}, not {store!r}"
+            )
         place = rest.split("/", 1)[0].split("?", 1)[0]
         if place != name and not place.startswith(name + "-"):
             # As a template gives lakefs-{org}://{org}-data-..., so access
             # lists that grant acme-* keep holding.
-            raise ConfigError(f"{where}: tenants.{name}: the entry {key!r} must go to a bucket or "
-                              f"repository named {name} or {name}-..., not {place!r}")
+            raise ConfigError(
+                f"{where}: tenants.{name}: the entry {key!r} must go to a bucket or "
+                f"repository named {name} or {name}-..., not {place!r}"
+            )
 
 
 class View(dict):
@@ -195,6 +201,7 @@ def view(cfg: dict, tenant: str | None = None, where: str = "config") -> View:
 
 
 def _interpolate(cfg: dict, where: str) -> dict:
+    """Resolve OmegaConf interpolations in a configuration mapping."""
     from omegaconf import OmegaConf
     from omegaconf.errors import OmegaConfBaseException
 
@@ -205,7 +212,7 @@ def _interpolate(cfg: dict, where: str) -> dict:
 
 
 class ConfigSource(ABC):
-    """Where a configuration comes from: the interface of a configuration source.
+    """The interface of a configuration source, describing where a configuration comes from.
 
     A source gives the configuration as written, ``raw()``, or as one tenant
     sees it, ``load()``."""
@@ -287,7 +294,7 @@ class EtcdConfig(ConfigSource):
     ):
         if not url.startswith("etcd://"):
             raise ConfigError(f"etcd config must start with etcd://, got {url!r}")
-        hostport, _, prefix = url[len("etcd://"):].partition("/")
+        hostport, _, prefix = url[len("etcd://") :].partition("/")
         if not hostport:
             raise ConfigError(f"no host in {url!r}")
         if ":" not in hostport:
@@ -298,6 +305,7 @@ class EtcdConfig(ConfigSource):
         self.timeout = timeout
 
     def _call(self, op: str, body: dict) -> dict:
+        """Send a JSON request to an etcd v3 KV gateway endpoint."""
         req = urllib.request.Request(
             f"{self.base}/v3/kv/{op}",
             data=json.dumps(body).encode(),
@@ -316,6 +324,7 @@ class EtcdConfig(ConfigSource):
 
     @staticmethod
     def _b64(text: str) -> str:
+        """Encode UTF-8 text as a base64 string for the etcd HTTP API."""
         return base64.b64encode(text.encode()).decode()
 
     def get(
@@ -331,6 +340,7 @@ class EtcdConfig(ConfigSource):
         return value or None  # etcd leaves out an empty value; treat it as missing
 
     def _json(self, key: str):
+        """Read and decode a JSON value stored under an etcd key."""
         raw = self.get(key)
         if raw is None:
             return None
@@ -340,6 +350,7 @@ class EtcdConfig(ConfigSource):
             raise ConfigError(f"{self.location}: {key} is not JSON: {e}") from e
 
     def _tenant_names(self) -> list[str]:
+        """Return the validated list of tenant names stored in etcd."""
         names = self._json(f"{self.prefix}/tenants")
         if names is None:
             return []
@@ -360,6 +371,7 @@ class EtcdConfig(ConfigSource):
         return part
 
     def _admin(self) -> dict:
+        """Read the admin configuration sections from etcd."""
         part = {}
         for section in TENANT_SECTIONS:
             value = self._json(f"{self.prefix}/admin/{section}")
@@ -368,6 +380,7 @@ class EtcdConfig(ConfigSource):
         return part
 
     def _shared(self) -> dict:
+        """Read the shared top-level configuration sections from etcd."""
         cfg = {}
         for section in SECTIONS:
             if section in ("tenants", "admin"):
@@ -416,9 +429,11 @@ class EtcdConfig(ConfigSource):
         ops = []
 
         def put(key: str, value) -> None:
+            """Append a put operation for a JSON-encoded etcd key."""
             ops.append({"request_put": {"key": self._b64(key), "value": self._b64(json.dumps(value, sort_keys=True))}})
 
         def drop(key: str) -> None:
+            """Append a delete operation for an etcd key."""
             ops.append({"request_delete_range": {"key": self._b64(key)}})
 
         for section in SECTIONS:

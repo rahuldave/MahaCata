@@ -1,4 +1,5 @@
 """add_note: let the agent add a note or a citation to the evidence."""
+
 from __future__ import annotations
 
 from pydantic_ai import RunContext

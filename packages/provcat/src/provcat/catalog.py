@@ -23,16 +23,17 @@ read-only folder of the cache named by its content:
     snap = cat.snapshot("data+table://acme/shared/prod/agreements/qa_outputs")
     snap.pinned, snap.path, snap.digest
 
-A write goes to a branch: a URI with no ?at=, which writes to the scheme's
-default branch, or one with ?at=branch:NAME. Any other selector names a fixed
-version, which cannot change, so it is refused.
+A write goes to a branch, either a URI with no `?at=` (which writes to the
+scheme's default branch) or one with `?at=branch:NAME`. Any other selector
+names a fixed version, which cannot change, so it is refused.
 
 Every method runs through a lifecycle spot, where the hooks of the app run
-(see provcat.hooks). A caller can pass the hooks, as an orchestrator does:
-``Catalog(config, hooks=..., app=..., principal=...)``. Otherwise the app comes
+(see provcat.hooks). A caller can pass the hooks, as an orchestrator does, with
+`Catalog(config, hooks=..., app=..., principal=...)`. Otherwise the app comes
 from PROVCAT_APP, and its hooks from the proxy configuration. ``close`` runs
 the session spot again.
 """
+
 from __future__ import annotations
 
 import os
@@ -76,15 +77,15 @@ class Catalog:
 
     def __init__(
         self,
-        config: dict | None = None,  # The configuration: stores, schemes, stages, entries, cache, tenants; None for the default stores alone
+        config: dict | None = None,  # Configuration mapping; None uses default stores alone
         *,
-        cache_root: str | Path | None = None,  # The cache folder; None takes the app's cache_root, then cache.root, then the default
-        offline: bool = False,  # Work from the cache alone: what it does not hold raises OfflineMiss
-        resolver: Resolver | None = None,  # The resolver of logical URIs; None makes a TemplateResolver from the configuration
-        tenant: str | None = None,  # The tenant whose view of the configuration to use; None for the admin
-        app: str | None = None,  # The app whose hooks run. Without hooks= or principal=, it must be the process's app, from PROVCAT_APP, or None for that app. With hooks= or principal=, it names the caller's app; an app that the hooks file names needs its Proxy from hooks.load
-        hooks: Hooks | Proxy | dict | None = None,  # A caller's own hooks: a Hooks, a Proxy from hooks.load, or a dict of spot to hooks; the process's hooks run after them
-        principal: str | None = None,  # Who uses the catalog, as the hooks see it; None for the user of the process. As with hooks=, a process launched with PROVCAT_APP refuses it with ConfigError
+        cache_root: str | Path | None = None,  # Cache folder; None uses app, config, or default root
+        offline: bool = False,  # Work from the cache alone; missing entries raise OfflineMiss
+        resolver: Resolver | None = None,  # Logical URI resolver; None builds a TemplateResolver
+        tenant: str | None = None,  # Tenant view to load; None uses the admin view
+        app: str | None = None,  # App name for hooks; None uses PROVCAT_APP
+        hooks: Hooks | Proxy | dict | None = None,  # Caller hooks run before process hooks
+        principal: str | None = None,  # Principal name seen by hooks; None uses the process user
     ):
         tenant = tenant or None
         if hooks is not None or principal is not None:
@@ -97,8 +98,9 @@ class Catalog:
         cfg = check(config or {}, "config")
         if isinstance(cfg, View):
             if cfg.tenant != tenant:
-                raise ConfigError(f"this configuration is the view of {cfg.tenant or 'the admin'}, "
-                                  f"not of {tenant or 'the admin'}")
+                raise ConfigError(
+                    f"this configuration is the view of {cfg.tenant or 'the admin'}, not of {tenant or 'the admin'}"
+                )
         elif "tenants" in cfg or "admin" in cfg:
             cfg = view(cfg, tenant)
         elif tenant is not None:
@@ -108,8 +110,9 @@ class Catalog:
         self.offline = offline
         stores = {**DEFAULT_STORES, **cfg.get("stores", {})}
         self.stores: dict[str, Store] = {n: make_store(n, s or {}, offline=offline) for n, s in stores.items()}
-        self.resolver = resolver or TemplateResolver(cfg.get("schemes"), cfg.get("stages"), tenant,
-                                                     cfg.get("entries"), self._refs_in_path)
+        self.resolver = resolver or TemplateResolver(
+            cfg.get("schemes"), cfg.get("stages"), tenant, cfg.get("entries"), self._refs_in_path
+        )
         for entry in getattr(self.resolver, "entries", {}).values():
             if entry.store not in self.stores and self.resolver.serves(entry.key):
                 raise ConfigError(f"entries.{entry.key}: there is no store named {entry.store!r}")
@@ -148,17 +151,18 @@ class Catalog:
             pass  # the error from the body matters more
 
     def _run(self, spot: str, logical: Uri | None, physical: Uri | None, work, **args):
+        """Run a catalog operation through the configured hook chain for a spot."""
         return self.hooks.run(self.context, Request(spot, logical, physical, args), work)
 
     @classmethod
     def open(
         cls,
-        spec: str | ConfigSource | None = None,  # A YAML path, an etcd:// URL or a ConfigSource; None takes PROVCAT_CONFIG, then ./provcat.yaml, then the defaults
+        spec: str | ConfigSource | None = None,  # YAML path, etcd URL, ConfigSource, or None for default
         *,
-        tenant: str | None = None,  # The tenant; None takes PROVCAT_TENANT, and with none the catalog is the admin's
-        **kw: Any,  # The other arguments of Catalog, such as offline, cache_root, app and hooks
-    ) -> Catalog:  # A catalog over the configuration that the source loads for the tenant
-        """Open a catalog over a configuration source: a YAML file, etcd, or the defaults.
+        tenant: str | None = None,  # Tenant name; None uses PROVCAT_TENANT or the admin view
+        **kw: Any,  # Additional arguments forwarded to Catalog
+    ) -> Catalog:  # A catalog over the configuration loaded for the tenant
+        """Open a catalog over a configuration source, such as a YAML file, etcd, or the defaults.
 
         The other keyword arguments go to Catalog, such as offline, cache_root,
         resolver, app, hooks and principal."""
@@ -181,6 +185,7 @@ class Catalog:
         return self._run("resolve", u, None, lambda r: self._lookup(r.logical))
 
     def _lookup(self, u: Uri) -> Resolution:
+        """Resolve a parsed URI against the configured stores and resolver."""
         if u.scheme in self.stores:
             return Resolution(u, u)
         if not self.resolver.handles(u.scheme):
@@ -188,8 +193,10 @@ class Catalog:
             raise ResolveError(f"unknown scheme {u.scheme!r}; known: {', '.join(known)}")
         res = self.resolver.resolve(u)
         if res.physical.scheme not in self.stores:
-            raise ResolveError(f"{u} resolves to {res.physical}, but there is no store named "
-                               f"{res.physical.scheme!r}; add one to the configuration")
+            raise ResolveError(
+                f"{u} resolves to {res.physical}, but there is no store named "
+                f"{res.physical.scheme!r}; add one to the configuration"
+            )
         if res.ts_branch is not None and getattr(self.stores[res.physical.scheme], "ts_names_branch", False):
             # A GitHub URI has no branch in its path, so the time carries it.
             sel = Selector("ts", f"{res.ts_branch}@{res.physical.selector.value}")
@@ -203,14 +210,17 @@ class Catalog:
         return (None if u.scheme in self.stores else u), self.resolve(u).physical
 
     def _driver(self, u: Uri) -> Store:
+        """Return the store driver registered for the URI scheme."""
         if u.scheme not in self.stores:
             raise ResolveError(f"{u}: there is no store named {u.scheme!r}")
         return self.stores[u.scheme]
 
     def _pin(self, logical: Uri | None, u: Uri) -> Uri:
+        """Pin a physical URI through the pin hook spot."""
         return self._run("pin", logical, u, lambda r: self._driver(r.physical).pin(r.physical, self.cache))
 
     def _fetch(self, logical: Uri | None, u: Uri, pinned: bool = False) -> Path:
+        """Fetch a physical URI into the cache, pinning first when required."""
         if not pinned and getattr(self._driver(u), "fetch_pins", False):
             # This store pins inside fetch, so pin here first and let the
             # hooks at pin see the version.
@@ -220,7 +230,7 @@ class Catalog:
     def pin(
         self,
         uri: str | Uri,  # The URI to pin, logical or physical
-    ) -> Uri:  # The physical URI, with any branch or time replaced by a fixed version; StoreError where the store cannot pin, as for a file in a bucket without versioning or a bucket folder with no provcat commit
+    ) -> Uri:  # Physical URI pinned to a fixed version; StoreError if not pinnable
         """Resolve uri and replace its moving name with a fixed version. It runs the pin spot."""
         return self._pin(*self._store(uri))
 
@@ -228,7 +238,7 @@ class Catalog:
         self,
         uri: str | Uri,  # The URI of a file or a folder, logical or physical
     ) -> Entry:  # The file or the folder; NotFound when there is none
-        """Describe one file or folder: its kind, size and version. It runs the stat spot."""
+        """Describe one file or folder, including its kind, size and version. It runs the stat spot."""
         logical, u = self._store(uri)
         return self._run("stat", logical, u, lambda r: self._driver(r.physical).stat(r.physical, self.cache))
 
@@ -253,7 +263,7 @@ class Catalog:
     ) -> Snapshot:  # The pinned URI, the read-only copy, its digest and its kind
         """Pin a URI, fetch that version, and copy it into a read-only folder of the cache.
 
-        No later fetch changes the copy. The URI must be pinnable: a file
+        No later fetch changes the copy. The URI must be pinnable, such as a file
         or folder in lakeFS or GitHub, a file in a versioned bucket, a folder
         with a provcat commit, or a local file or folder. The file store pins a URI to
         itself; the digest still names the bytes. An object store without
@@ -263,6 +273,7 @@ class Catalog:
         logical, physical = self._store(u)
 
         def work(r: Request) -> Snapshot:
+            """Pin, fetch, and copy the target into a read-only snapshot."""
             pinned = self._pin(logical, r.physical)
             src = self._fetch(logical, pinned, pinned=True)
             name = pinned.segments[-1] if pinned.segments else (pinned.authority or "root")
@@ -285,7 +296,7 @@ class Catalog:
         self,
         uri: str | Uri,  # The URI of the file, logical or physical; a write takes a branch
         mode: str = "rb",  # "rb" to read, "wb" to write; any other mode raises ValueError
-        autocommit: bool = True,  # For a write: True puts the file at close; False puts nothing until the caller calls the handle's commit()
+        autocommit: bool = True,  # For writes: True puts on close; False waits for commit()
     ) -> CatalogReader | CatalogWriter:  # A CatalogReader for "rb", a CatalogWriter for "wb"
         """Open a file to read ("rb") or to write ("wb").
 
@@ -302,14 +313,17 @@ class Catalog:
             pinned = self._pin(logical, physical)
 
             def reader(r: Request) -> CatalogReader:
+                """Fetch the pinned file and construct a tracked CatalogReader."""
                 path = self._fetch(logical, r.physical, pinned=True)
                 if path.is_dir():
                     raise IsADirectoryError(f"{u} is a folder")
 
                 def block(start: int, length: int, read):
+                    """Run a single block read through the read_block hook spot."""
                     return self._run("read_block", logical, r.physical, read, offset=start, length=length)
 
                 def done(h: CatalogReader) -> None:
+                    """Notify the close hook spot with the ranges read."""
                     self._run("close", logical, r.physical, lambda r2: None, mode="rb", ranges=h.ranges)
 
                 made.append(CatalogReader(u, r.physical, path, block, done))
@@ -320,8 +334,13 @@ class Catalog:
             logical, physical = self._writable(u)
 
             def writer(r: Request) -> CatalogWriter:
+                """Construct a CatalogWriter wired to put through the close hook spot."""
+
                 def done(h: CatalogWriter, path: Path) -> None:
+                    """Run the close hook spot and upload the staged file."""
+
                     def put(r2: Request):
+                        """Upload the staged file and record the returned entries."""
                         h.entries = [self._put(logical, r2.physical, path)]
                         return h.entries
 
@@ -334,6 +353,7 @@ class Catalog:
         raise ValueError(f"mode {mode!r}: provcat opens a file with rb or wb")
 
     def _opened(self, made: list, *run, **args):
+        """Run the open hook spot and abandon created handles if an error occurs."""
         try:
             return self._run(*run, **args)
         except BaseException:
@@ -344,7 +364,7 @@ class Catalog:
     def fs(
         self,
         register: bool = True,  # Register the logical schemes of the catalog as fsspec protocols
-        replace: bool = False,  # Take a scheme over from a catalog that registered it with another context or other hooks
+        replace: bool = False,  # Take over a scheme registered by another catalog context or hooks
     ) -> CatalogFileSystem:  # A file system that reads and writes through this catalog
         """Make an fsspec file system over this catalog; it needs provcat[fs].
 
@@ -357,6 +377,7 @@ class Catalog:
     # Writes
 
     def _writable(self, uri: str | Uri) -> tuple[Uri | None, Uri]:
+        """Resolve a URI for writing and refuse fixed version selectors."""
         u = parse(uri)
         if u.selector is not None and u.selector.kind != "branch":
             raise UriError(f"{u}: ?at={u.selector} names a fixed version; write to a branch")
@@ -368,11 +389,13 @@ class Catalog:
             # write would land on the default one.
             plain = self._lookup(Uri(u.scheme, u.authority, u.segments)).physical
             if plain == physical:
-                raise UriError(f"{u}: scheme {u.scheme!r} does not use the branch in ?at=, "
-                               f"so the write would go to {physical}")
+                raise UriError(
+                    f"{u}: scheme {u.scheme!r} does not use the branch in ?at=, so the write would go to {physical}"
+                )
         return logical, physical
 
     def _put(self, logical: Uri | None, u: Uri, f: Path) -> Entry:
+        """Write a single local file to a physical URI through the put spot."""
         return self._run("put", logical, u, lambda r: self._driver(r.physical).put(r.physical, f, self.cache))
 
     def put(
@@ -415,6 +438,7 @@ class Catalog:
         self._run("delete", logical, u, lambda r: self._driver(r.physical).delete(r.physical, self.cache))
 
     def _history(self, spot: str, u: Uri, what: str) -> Store:
+        """Return the store for a history operation or raise StoreError if unsupported."""
         store = self._driver(u)
         if getattr(store, spot, None) is None:
             raise StoreError(f"{u}: store {store.name} ({store.driver}) has no {what}")
@@ -428,15 +452,21 @@ class Catalog:
     ) -> Uri:  # The physical URI of uri, pinned to the new commit
         """Commit the branch that a URI is on. It runs the commit spot.
 
-        The metadata records where the commit came from: a logical URI adds
+        The metadata records where the commit came from, and a logical URI adds
         provcat.uri. A store without commits raises StoreError."""
         logical, u = self._writable(uri)
         self._history("commit", u, "commits")
         meta = dict(metadata or {})
         if logical is not None:
             meta.setdefault("provcat.uri", str(logical))
-        return self._run("commit", logical, u, lambda r: self._driver(r.physical).commit(
-            r.physical, r.args["message"], r.args["metadata"]), message=message, metadata=meta)
+        return self._run(
+            "commit",
+            logical,
+            u,
+            lambda r: self._driver(r.physical).commit(r.physical, r.args["message"], r.args["metadata"]),
+            message=message,
+            metadata=meta,
+        )
 
     def branch(
         self,
@@ -446,8 +476,9 @@ class Catalog:
         """Make the branch that a URI names. A store without branches raises StoreError."""
         logical, u = self._writable(uri)
         self._history("branch", u, "branches")
-        return self._run("branch", logical, u, lambda r: self._driver(r.physical).branch(
-            r.physical, r.args["source"]), source=source)
+        return self._run(
+            "branch", logical, u, lambda r: self._driver(r.physical).branch(r.physical, r.args["source"]), source=source
+        )
 
     def merge(
         self,
@@ -466,6 +497,15 @@ class Catalog:
         meta = dict(metadata or {})
         if logical is not None:
             meta.setdefault("provcat.uri", str(logical))
-        return self._run("merge", logical, u, lambda r: self._driver(r.physical).merge(
-            r.physical, r.args["source"], r.args["message"], r.args["metadata"], r.args["strategy"]),
-            source=source, message=message, metadata=meta, strategy=strategy)
+        return self._run(
+            "merge",
+            logical,
+            u,
+            lambda r: self._driver(r.physical).merge(
+                r.physical, r.args["source"], r.args["message"], r.args["metadata"], r.args["strategy"]
+            ),
+            source=source,
+            message=message,
+            metadata=meta,
+            strategy=strategy,
+        )

@@ -2,6 +2,7 @@
 keys of it that a dotted path names, as JSON.
     event.py RUN TYPE [PATH [PATH...]]
 For example, event.py "$R1" run_created telemetry.redirects."""
+
 import json
 import os
 import sys

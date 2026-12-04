@@ -4,10 +4,12 @@ Each operation of the catalog passes through a spot, for example ``resolve``,
 ``pin`` or ``fetch``. A hook at a spot wraps the work of the catalog, as
 middleware wraps a request in a web framework:
 
-    def deny_physical(ctx, req, next):
-        if req.logical is None and req.spot != "session":
-            raise AccessDenied(f"{req.physical}: use a logical name")
-        return next(req)
+```python
+def deny_physical(ctx, req, next):
+    if req.logical is None and req.spot != "session":
+        raise AccessDenied(f"{req.physical}: use a logical name")
+    return next(req)
+```
 
 A recorder calls ``next`` and then records the request and the answer. A gate
 raises an error, or calls ``next``. Hooks run before the base cache, so a read
@@ -16,25 +18,30 @@ from the cache passes the gates too.
 A program that runs the catalog for others, such as an orchestrator, passes
 its hooks to each Catalog, so several apps can share one process. The hooks
 of the process, from the proxy configuration below, run last, next to the
-store, so they see the request that runs::
+store, so they see the request that runs:
 
-    cat = Catalog(config, hooks=Hooks({"*": [record]}), app="ingest", principal="alice")
-    cat = Catalog(config, hooks=hooks.load("ingest", "hooks.yaml"))
+```python
+cat = Catalog(config, hooks=Hooks({"*": [record]}), app="ingest", principal="alice")
+cat = Catalog(config, hooks=hooks.load("ingest", "hooks.yaml"))
+```
 
 Otherwise the proxy configuration gives each app its hooks. It is a local
 YAML file, in PROVCAT_HOOKS or at ``~/.config/provcat/hooks.yaml``:
 
-    apps:
-      default: {}
-      notebook:
-        cache_root: ~/.cache/provcat-notebook
-        "*": [provcat.log]
-        fetch: [provcat.logical_only]
+```yaml
+apps:
+  default: {}
+  notebook:
+    cache_root: ~/.cache/provcat-notebook
+    "*": [provcat.log]
+    fetch: [provcat.logical_only]
+```
 
 Each name is a Python entry point in the group ``provcat.hooks``. The hooks
 under ``"*"`` run at every spot, first. The app comes from PROVCAT_APP, which
 the process reads once, when it opens its first catalog.
 """
+
 from __future__ import annotations
 
 import getpass
@@ -56,8 +63,23 @@ from .uri import Uri
 __all__ = ["AccessDenied", "Context", "Request", "Hooks", "Proxy", "load", "log", "logical_only"]
 
 #: The lifecycle spots. A spot can run inside another: fetch inside open or snapshot, put inside close.
-SPOTS = ("session", "resolve", "pin", "stat", "list", "fetch", "snapshot",
-         "open", "read_block", "close", "put", "delete", "commit", "branch", "merge")
+SPOTS = (
+    "session",
+    "resolve",
+    "pin",
+    "stat",
+    "list",
+    "fetch",
+    "snapshot",
+    "open",
+    "read_block",
+    "close",
+    "put",
+    "delete",
+    "commit",
+    "branch",
+    "merge",
+)
 GROUP = "provcat.hooks"
 DEFAULT_FILE = Path("~/.config/provcat/hooks.yaml")
 
@@ -68,9 +90,9 @@ class AccessDenied(ProvcatError):
 
 @dataclass(frozen=True)
 class Context:
-    """Who uses the catalog: the app, the principal and the tenant."""
+    """Who uses the catalog, including the app, the principal and the tenant."""
 
-    app: str | None  # The app whose hooks run: "default" for the default section of a hooks file; None with no app and no hooks file
+    app: str | None  # App name; "default" for the default section, or None with no hooks file
     principal: str  # Who uses the catalog: a caller's principal=, or the user of the process
     tenant: str | None  # The tenant of the catalog; None for the admin
 
@@ -79,10 +101,10 @@ class Context:
 class Request:
     """One operation at one spot.
 
-    ``args`` holds the rest of the request: the message of a commit, the
-    source of a branch, ``event`` ("open" or "close") at ``session``, ``mode``
-    at ``open`` and ``close``, ``offset`` and ``length`` at ``read_block``, and
-    the merged ``ranges`` read at ``close``."""
+    ``args`` holds the rest of the request, including the message of a commit,
+    the source of a branch, and ``event`` ("open" or "close") at ``session``.
+    It also holds ``mode`` at ``open`` and ``close``, ``offset`` and ``length``
+    at ``read_block``, and the merged ``ranges`` read at ``close``."""
 
     spot: str  # The lifecycle spot, such as resolve, pin or fetch
     logical: Uri | None = None  # The logical URI that started the operation; None for a physical URI
@@ -98,8 +120,14 @@ def same(a: Any, b: Any) -> bool:
     same object. A hook's own __eq__ is not asked."""
     if a is b:
         return True
-    return (hasattr(a, "__self__") and hasattr(a, "__func__") and hasattr(b, "__self__")
-            and hasattr(b, "__func__") and a.__self__ is b.__self__ and a.__func__ is b.__func__)
+    return (
+        hasattr(a, "__self__")
+        and hasattr(a, "__func__")
+        and hasattr(b, "__self__")
+        and hasattr(b, "__func__")
+        and a.__self__ is b.__self__
+        and a.__func__ is b.__func__
+    )
 
 
 class Hooks:
@@ -112,7 +140,7 @@ class Hooks:
 
     def __init__(
         self,
-        chains: Mapping[str, list[Hook]] | None = None,  # Each spot, or "*", to its list of hooks; ConfigError for an unknown spot or a hook listed twice
+        chains: Mapping[str, list[Hook]] | None = None,  # Spot or "*" mapped to its hooks
     ):
         if chains is not None and not isinstance(chains, Mapping):
             raise ConfigError(f"hooks must be a mapping of spot to hooks, not {type(chains).__name__}")
@@ -145,8 +173,10 @@ class Hooks:
         other: Hooks,  # The hooks to compare with
     ) -> bool:  # Whether other runs the same hooks at each spot, in the same order
         """Compare two sets of hooks, hook by hook; a hook's own __eq__ is not asked."""
-        return all(len(self.chains[s]) == len(other.chains[s])
-                   and all(map(same, self.chains[s], other.chains[s])) for s in SPOTS)
+        return all(
+            len(self.chains[s]) == len(other.chains[s]) and all(map(same, self.chains[s], other.chains[s]))
+            for s in SPOTS
+        )
 
     def run(
         self,
@@ -158,6 +188,7 @@ class Hooks:
         chain = self.chains[req.spot]
 
         def call(i: int, r: Request) -> Any:
+            """Invoke the next hook in the chain or the underlying catalog work."""
             if r.spot != req.spot:
                 raise ProvcatError(f"a hook at {req.spot} changed the spot to {r.spot}")
             if i == len(chain):
@@ -177,16 +208,17 @@ class Proxy:
 
 
 def _registered() -> dict[str, Any]:
+    """Discover installed provcat.hooks entry points and reject duplicate names."""
     found: dict[str, Any] = {}
     for ep in entry_points(group=GROUP):
         if ep.name in found and found[ep.name].value != ep.value:
-            raise ConfigError(f"two packages register the hook {ep.name!r}: "
-                              f"{found[ep.name].value} and {ep.value}")
+            raise ConfigError(f"two packages register the hook {ep.name!r}: {found[ep.name].value} and {ep.value}")
         found[ep.name] = ep
     return found
 
 
 def _section(path: Path, app: str, data: Any) -> dict:
+    """Validate and return one app section from a parsed hooks file."""
     if not isinstance(data, dict) or set(data) != {"apps"} or not isinstance(data["apps"], dict):
         raise ConfigError(f"{path}: the file must hold one section, apps:")
     if app not in data["apps"]:
@@ -200,8 +232,7 @@ def _section(path: Path, app: str, data: Any) -> dict:
         raise ConfigError(f"{path}: apps.{app} must be a mapping")
     unknown = set(sec) - {"cache_root", "*", *SPOTS}
     if unknown:
-        raise ConfigError(f"{path}: apps.{app}: unknown keys {sorted(unknown)}; "
-                          f"the spots are {', '.join(SPOTS)}")
+        raise ConfigError(f"{path}: apps.{app}: unknown keys {sorted(unknown)}; the spots are {', '.join(SPOTS)}")
     return sec
 
 
@@ -219,8 +250,7 @@ def load(
     if not file.is_file():
         if app is None and not named:
             return Proxy(None, None, Hooks())
-        raise ConfigError(f"the hooks file {file} does not exist"
-                          + (f", so app {app!r} has no hooks" if app else ""))
+        raise ConfigError(f"the hooks file {file} does not exist" + (f", so app {app!r} has no hooks" if app else ""))
     try:
         data = yaml.safe_load(file.read_text())
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
@@ -236,11 +266,14 @@ def load(
     loaded: dict[str, Hook] = {}
 
     def hook(spot: str, n: Any) -> Hook:
+        """Load and cache one hook callable by entry point name."""
         if not isinstance(n, str):
             raise ConfigError(f"{file}: apps.{name}.{spot}: {n!r} is not a hook name")
         if n not in registered:
-            raise ConfigError(f"{file}: apps.{name}.{spot}: no hook named {n!r} is installed; "
-                              f"installed: {', '.join(sorted(registered)) or 'none'}")
+            raise ConfigError(
+                f"{file}: apps.{name}.{spot}: no hook named {n!r} is installed; "
+                f"installed: {', '.join(sorted(registered)) or 'none'}"
+            )
         if n not in loaded:
             try:
                 fn = registered[n].load()
@@ -252,6 +285,7 @@ def load(
         return loaded[n]
 
     def names(spot: str) -> list:
+        """Return and validate the list of hook names configured for a spot."""
         v = sec.get(spot, [])
         if not isinstance(v, list):
             raise ConfigError(f"{file}: apps.{name}.{spot} must be a list of hook names")
@@ -277,8 +311,10 @@ def given(hooks: Hooks | Proxy | Mapping | None, app: str | None) -> Proxy:
     refused unless the caller passes its Proxy from load()."""
     launched = process_app()
     if launched is not None:
-        raise ConfigError(f"this process was started as app {launched!r}, so its hooks come from "
-                          f"the hooks file; a caller cannot pass its own")
+        raise ConfigError(
+            f"this process was started as app {launched!r}, so its hooks come from "
+            f"the hooks file; a caller cannot pass its own"
+        )
     own = process_proxy()
     if isinstance(hooks, Proxy):
         if app is not None and app != hooks.app:
@@ -289,8 +325,9 @@ def given(hooks: Hooks | Proxy | Mapping | None, app: str | None) -> Proxy:
             raise ConfigError(f"the hooks given for app {hooks.app!r} are not those of the hooks file")
         return Proxy(hooks.app, hooks.cache_root or own.cache_root, hooks.hooks.then(own.hooks))
     if app is not None and app in _process_file_apps:
-        raise ConfigError(f"the hooks file has hooks for app {app!r}; pass hooks.load({app!r}) "
-                          f"to open the catalog as that app")
+        raise ConfigError(
+            f"the hooks file has hooks for app {app!r}; pass hooks.load({app!r}) to open the catalog as that app"
+        )
     if isinstance(hooks, Mapping):
         hooks = Hooks(hooks)
     if hooks is not None and not isinstance(getattr(hooks, "chains", None), dict):
@@ -340,7 +377,9 @@ def _apps_in_file() -> frozenset[str]:
     except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return frozenset()
     apps = data.get("apps") if isinstance(data, dict) else None
-    return frozenset(a for a in apps if isinstance(a, str) and a != "default") if isinstance(apps, dict) else frozenset()
+    return (
+        frozenset(a for a in apps if isinstance(a, str) and a != "default") if isinstance(apps, dict) else frozenset()
+    )
 
 
 def _forget_process_app() -> None:
@@ -356,8 +395,12 @@ def context(app: str | None, tenant: str | None, principal: str | None = None) -
     """Who uses a catalog: the app, the principal (by default the user of the
     process) and the tenant."""
     if principal is not None:
-        if not isinstance(principal, str) or not principal.isprintable() or principal.strip() != principal \
-                or not principal:
+        if (
+            not isinstance(principal, str)
+            or not principal.isprintable()
+            or principal.strip() != principal
+            or not principal
+        ):
             raise ConfigError(f"the principal must be a name, not {principal!r}")
         return Context(app, principal, tenant)
     try:
@@ -369,15 +412,19 @@ def context(app: str | None, tenant: str | None, principal: str | None = None) -
 
 # Hooks that come with provcat
 
+
 def log(
     ctx: Context,  # Who uses the catalog
     req: Request,  # The request at this spot
     next: Callable[[Request], Any],  # The rest of the chain and the work
 ) -> Any:  # What next returns, unchanged
     """A recorder: one JSON line on stderr for each request, after it ends."""
-    line = {"app": ctx.app, "spot": req.spot,
-            "logical": str(req.logical) if req.logical else None,
-            "physical": str(req.physical) if req.physical else None}
+    line = {
+        "app": ctx.app,
+        "spot": req.spot,
+        "logical": str(req.logical) if req.logical else None,
+        "physical": str(req.physical) if req.physical else None,
+    }
     line.update({k: str(v) for k, v in req.args.items()})
     try:
         out = next(req)
@@ -401,6 +448,5 @@ def logical_only(
     It holds back code that cooperates; code that writes its own
     configuration can name any place. The session spot always passes."""
     if req.spot != "session" and req.logical is None:
-        raise AccessDenied(f"{req.physical}: app {ctx.app or 'default'} reads and writes "
-                           f"only logical URIs")
+        raise AccessDenied(f"{req.physical}: app {ctx.app or 'default'} reads and writes only logical URIs")
     return next(req)

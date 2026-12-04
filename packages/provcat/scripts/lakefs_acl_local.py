@@ -4,10 +4,11 @@
 
 It runs two programs from the patched lakeFS 1.86.0 source build, the branch
 provcat of github.com/rahuldave/lakeFS: the access-list server, which keeps
-users, groups and policies, and a lakeFS that asks it who may do what. Each org gets a group, a user and a policy. The policy allows
-everything on the repositories whose names start with the org and a "-", and
-nothing else. So acme's keys work on acme-data and are refused on globex-data,
-and acme lists only its own repositories.
+users, groups and policies, and a lakeFS that asks it who may do what. Each org
+gets a group, a user and a policy. The policy allows everything on the
+repositories whose names start with the org and a "-", and nothing else. So
+acme's keys work on acme-data and are refused on globex-data, and acme lists
+only its own repositories.
 
 lakeFS runs with auth.ui_config.rbac set to external. In this mode lakeFS
 makes no users itself, so the first run makes the admin in the access-list
@@ -40,6 +41,7 @@ setup and repairs it first.
 Ctrl+C, kill or closing the terminal stops lakeFS and then the access-list
 server. The exit code is 0 after a requested stop, and 1 when a program fails.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -64,6 +66,7 @@ ORG = re.compile(r"[a-z0-9]{1,20}")  # the org rule of the example configuration
 
 
 def program(path: str) -> Path:
+    """Resolve a binary path and verify that it exists and is executable."""
     found = Path(path).expanduser().resolve()
     if not found.is_file():
         sys.exit(f"no program at {found}; build lakeFS 1.86.0 from source, as docs/setup.md shows")
@@ -73,6 +76,7 @@ def program(path: str) -> Path:
 
 
 def write_secret_file(path: Path, text: str) -> None:
+    """Create a new file with 0600 permissions and write secret text to it."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(text)
@@ -81,7 +85,9 @@ def write_secret_file(path: Path, text: str) -> None:
 def write_configs(home: Path, port: int, acl_port: int) -> None:
     """The two configuration files, made once. An existing file is kept."""
     if not (home / "acl.yaml").exists():
-        write_secret_file(home / "acl.yaml", f"""\
+        write_secret_file(
+            home / "acl.yaml",
+            f"""\
 listen_address: 127.0.0.1:{acl_port}
 database:
   type: local
@@ -89,9 +95,12 @@ database:
     path: {json.dumps(str(home / "acl-db"))}
 encrypt:
   secret_key: {secrets.token_hex(32)}
-""")
+""",
+        )
     if not (home / "lakefs.yaml").exists():
-        write_secret_file(home / "lakefs.yaml", f"""\
+        write_secret_file(
+            home / "lakefs.yaml",
+            f"""\
 listen_address: 127.0.0.1:{port}
 database:
   type: local
@@ -110,7 +119,8 @@ auth:
     rbac: external
 stats:
   enabled: false
-""")
+""",
+        )
 
 
 def api_token(home: Path) -> str:
@@ -129,26 +139,31 @@ def api_token(home: Path) -> str:
 def check_ports(home: Path, port: int, acl_port: int) -> None:
     """The configs keep the ports of the first run; a different port now
     would start a server where the script does not look."""
-    want = {"acl.yaml": [f"listen_address: 127.0.0.1:{acl_port}"],
-            "lakefs.yaml": [f"listen_address: 127.0.0.1:{port}",
-                            f"endpoint: http://127.0.0.1:{acl_port}/api/v1"]}
+    want = {
+        "acl.yaml": [f"listen_address: 127.0.0.1:{acl_port}"],
+        "lakefs.yaml": [f"listen_address: 127.0.0.1:{port}", f"endpoint: http://127.0.0.1:{acl_port}/api/v1"],
+    }
     for name, lines in want.items():
         text = (home / name).read_text().splitlines()
         for line in lines:
             if not any(have.strip() == line for have in text):
-                sys.exit(f"{home / name} was made with other ports; run with the ports of the first run, "
-                         f"or edit its listen_address and endpoint lines")
+                sys.exit(
+                    f"{home / name} was made with other ports; run with the ports of the first run, "
+                    f"or edit its listen_address and endpoint lines"
+                )
 
 
 def port_in_use(port: int) -> bool:
+    """Return True if a local service accepts connections on the given TCP port."""
     with socket.socket() as s:
         s.settimeout(1)
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
 class Api:
-    def __init__(self, port: int, keys: tuple[str, str] | None = None, token: str | None = None,
-                 name: str = "lakeFS"):
+    """Minimal JSON HTTP client for the local lakeFS and access-list servers."""
+
+    def __init__(self, port: int, keys: tuple[str, str] | None = None, token: str | None = None, name: str = "lakeFS"):
         self.base = f"http://127.0.0.1:{port}/api/v1"
         self.keys = keys
         self.token = token
@@ -161,8 +176,9 @@ class Api:
             headers["Authorization"] = "Basic " + base64.b64encode(":".join(self.keys).encode()).decode()
         elif self.token:
             headers["Authorization"] = "Bearer " + self.token
-        req = urllib.request.Request(self.base + path, method=method, headers=headers,
-                                     data=None if body is None else json.dumps(body).encode())
+        req = urllib.request.Request(
+            self.base + path, method=method, headers=headers, data=None if body is None else json.dumps(body).encode()
+        )
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 status, text = resp.status, resp.read()
@@ -190,6 +206,7 @@ class Api:
 
 
 def wait_for(url: str, proc: subprocess.Popen, seconds: int) -> bool:
+    """Wait until an HTTP health endpoint answers while the subprocess stays alive."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline and proc.poll() is None:
         try:
@@ -202,8 +219,11 @@ def wait_for(url: str, proc: subprocess.Popen, seconds: int) -> bool:
 
 CACHE_SECONDS = 25  # lakeFS caches a user's policies for 20 seconds, plus up to 3 of jitter
 ADMINS_POLICY = "ACL(_-_)Admins"
-ADMINS_STATEMENT = {"effect": "allow", "resource": "*",
-                    "action": ["fs:*", "auth:*", "ci:*", "retention:*", "branches:*", "pr:*"]}
+ADMINS_STATEMENT = {
+    "effect": "allow",
+    "resource": "*",
+    "action": ["fs:*", "auth:*", "ci:*", "retention:*", "branches:*", "pr:*"],
+}
 
 
 def repair_admin(home: Path, acl_port: int, token: str) -> list[str]:
@@ -282,11 +302,17 @@ def delete_keys(api: Api, user: str) -> None:
 
 def policy(org: str) -> dict:
     """Everything on the org's repositories, and on storage named for the org."""
-    return {"id": f"{org}-repos", "statement": [
-        {"effect": "allow", "action": ["fs:*"], "resource": f"arn:lakefs:fs:::repository/{org}-*"},
-        {"effect": "allow", "action": ["fs:AttachStorageNamespace"],
-         "resource": f"arn:lakefs:fs:::namespace/local://{org}-*"},
-    ]}
+    return {
+        "id": f"{org}-repos",
+        "statement": [
+            {"effect": "allow", "action": ["fs:*"], "resource": f"arn:lakefs:fs:::repository/{org}-*"},
+            {
+                "effect": "allow",
+                "action": ["fs:AttachStorageNamespace"],
+                "resource": f"arn:lakefs:fs:::namespace/local://{org}-*",
+            },
+        ],
+    }
 
 
 def set_up(home: Path, port: int, acl_port: int, orgs: list[str], token: str) -> list[str]:
@@ -297,6 +323,7 @@ def set_up(home: Path, port: int, acl_port: int, orgs: list[str], token: str) ->
     creds.read(creds_path)
 
     def save():
+        """Write the updated credentials file atomically to disk."""
         write_credentials(creds_path, creds)
 
     # With external access control, lakeFS leaves users to the access-list
@@ -315,8 +342,7 @@ def set_up(home: Path, port: int, acl_port: int, orgs: list[str], token: str) ->
         key = acl.must("POST", "/auth/users/admin/credentials")
         if not key.get("access_key_id") or not key.get("secret_access_key"):
             sys.exit("the access-list server made admin keys that are empty")
-        creds["lakefs"] = {"aws_access_key_id": key["access_key_id"],
-                           "aws_secret_access_key": key["secret_access_key"]}
+        creds["lakefs"] = {"aws_access_key_id": key["access_key_id"], "aws_secret_access_key": key["secret_access_key"]}
         save()
     admin = Api(port, (creds["lakefs"]["aws_access_key_id"], creds["lakefs"]["aws_secret_access_key"]))
     added = []
@@ -344,28 +370,42 @@ def set_up(home: Path, port: int, acl_port: int, orgs: list[str], token: str) ->
         key = admin.must("POST", f"/auth/users/{user}/credentials")
         if not key.get("access_key_id") or not key.get("secret_access_key"):
             sys.exit(f"lakeFS made keys for {user} that are empty")
-        creds[f"lakefs-{org}"] = {"aws_access_key_id": key["access_key_id"],
-                                  "aws_secret_access_key": key["secret_access_key"]}
+        creds[f"lakefs-{org}"] = {
+            "aws_access_key_id": key["access_key_id"],
+            "aws_secret_access_key": key["secret_access_key"],
+        }
         save()
         added.append(org)
     return added
 
 
 def main() -> None:
+    """Parse CLI arguments, prepare configs, and run or repair the local lakeFS ACL setup."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--dir", default="~/.local/share/provcat/lakefs-acl", help="the folder for configs, databases and data")
+    ap.add_argument(
+        "--dir", default="~/.local/share/provcat/lakefs-acl", help="the folder for configs, databases and data"
+    )
     ap.add_argument("--lakefs", default="~/Projects/lakeFS/lakefs", help="the lakefs program")
     ap.add_argument("--acl-server", default="~/Projects/lakeFS/acl-server", help="the access-list server")
     ap.add_argument("--port", type=int, default=8002, help="the lakeFS port on 127.0.0.1")
     ap.add_argument("--acl-port", type=int, default=8011, help="the access-list server port on 127.0.0.1")
     ap.add_argument("--org", action="append", help="an org to set up; give it once per org (default: acme, globex)")
     ap.add_argument("--wait", type=int, default=60, help="seconds to wait for each program")
-    ap.add_argument("--cache-seconds", type=int, default=CACHE_SECONDS,
-                    help="after a repair, how long lakeFS may still answer from its policy cache")
-    ap.add_argument("--admin-wait", type=int, default=90,
-                    help="after a repair, how long to wait for lakeFS to take the new admin keys")
-    ap.add_argument("--repair-admin", action="store_true",
-                    help="put the admin back, if it locked itself out through lakeFS")
+    ap.add_argument(
+        "--cache-seconds",
+        type=int,
+        default=CACHE_SECONDS,
+        help="after a repair, how long lakeFS may still answer from its policy cache",
+    )
+    ap.add_argument(
+        "--admin-wait",
+        type=int,
+        default=90,
+        help="after a repair, how long to wait for lakeFS to take the new admin keys",
+    )
+    ap.add_argument(
+        "--repair-admin", action="store_true", help="put the admin back, if it locked itself out through lakeFS"
+    )
     args = ap.parse_args()
     orgs = args.org or ["acme", "globex"]
     for org in orgs:
@@ -395,6 +435,7 @@ def main() -> None:
     asked: list[float] = []
 
     def stop(signum, frame):
+        """Record a termination signal so the serve loop exits cleanly."""
         asked.append(time.monotonic())
 
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -443,22 +484,31 @@ def serve(args, home, orgs, lakefs, acl, procs, asked) -> int:
     token = api_token(home)
     # Its cache made a deleted user or key look present for 20 seconds.
     acl_env = dict(os.environ, ACLSERVER_API_TOKEN=token, ACLSERVER_CACHE_ENABLED="false")
-    acl_proc = subprocess.Popen([str(acl), "--config", str(home / "acl.yaml"), "run"], cwd=home,
-                                env=acl_env, stdin=subprocess.DEVNULL, start_new_session=True)
+    acl_proc = subprocess.Popen(
+        [str(acl), "--config", str(home / "acl.yaml"), "run"],
+        cwd=home,
+        env=acl_env,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
     procs.append(acl_proc)
     if not wait_for(f"http://127.0.0.1:{args.acl_port}/_health", acl_proc, args.wait):
         print(f"the access-list server did not answer on 127.0.0.1:{args.acl_port}", file=sys.stderr)
         return 1
     if Api(args.acl_port)("GET", "/auth/users")[0] != 401:
         # A stock build ignores the token and takes every caller.
-        print(f"{acl} takes calls without the token; build the access-list server from the fork",
-              file=sys.stderr)
+        print(f"{acl} takes calls without the token; build the access-list server from the fork", file=sys.stderr)
         return 1
     # Its own commit cache: the default ~/lakefs/data/cache is shared by every
     # lakeFS of this user, and names its files by storage namespace only.
     env = dict(os.environ, LAKEFS_COMMITTED_LOCAL_CACHE_DIR=str(home / "cache"), LAKEFS_AUTH_API_TOKEN=token)
-    lakefs_proc = subprocess.Popen([str(lakefs), "--config", str(home / "lakefs.yaml"), "run"], cwd=home,
-                                   env=env, stdin=subprocess.DEVNULL, start_new_session=True)
+    lakefs_proc = subprocess.Popen(
+        [str(lakefs), "--config", str(home / "lakefs.yaml"), "run"],
+        cwd=home,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        start_new_session=True,
+    )
     procs.append(lakefs_proc)
     if not wait_for(f"http://127.0.0.1:{args.port}/_health", lakefs_proc, args.wait):
         print(f"lakeFS did not answer on 127.0.0.1:{args.port}", file=sys.stderr)
@@ -468,8 +518,11 @@ def serve(args, home, orgs, lakefs, acl, procs, asked) -> int:
         print("repaired the admin: " + "; ".join(done), flush=True)
         wait_for_admin(home, args.port, args.admin_wait, args.cache_seconds)
     added = set_up(home, args.port, args.acl_port, orgs, token)
-    print(f"lakeFS on http://127.0.0.1:{args.port}, with access control for {', '.join(orgs)}"
-          + (f" (new: {', '.join(added)})" if added else ""), flush=True)
+    print(
+        f"lakeFS on http://127.0.0.1:{args.port}, with access control for {', '.join(orgs)}"
+        + (f" (new: {', '.join(added)})" if added else ""),
+        flush=True,
+    )
     print(f"export AWS_SHARED_CREDENTIALS_FILE={home / 'credentials'}", flush=True)
     while not asked and all(p.poll() is None for p in procs):
         time.sleep(0.2)

@@ -9,6 +9,7 @@ each run::
     <evidence>/payloads/<sha256>       large payloads, named by their SHA-256
     <evidence>/manifest.json           written when the run is sealed
 """
+
 from __future__ import annotations
 
 import json
@@ -20,8 +21,17 @@ from pathlib import Path
 from .events import sha256_bytes
 
 __all__ = [
-    "EvidenceStore", "FileRunWriter", "FileStore", "FolderRecord", "JsonlSink", "PayloadStore", "RunRecord",
-    "RunWriter", "Sink", "check_store_uri", "open_store",
+    "EvidenceStore",
+    "FileRunWriter",
+    "FileStore",
+    "FolderRecord",
+    "JsonlSink",
+    "PayloadStore",
+    "RunRecord",
+    "RunWriter",
+    "Sink",
+    "check_store_uri",
+    "open_store",
 ]
 
 
@@ -66,7 +76,7 @@ class JsonlSink(Sink):
         size = os.fstat(self._fd).st_size
         try:
             while data:
-                data = data[os.write(self._fd, data):]
+                data = data[os.write(self._fd, data) :]
         except BaseException:
             os.ftruncate(self._fd, size)
             raise
@@ -94,7 +104,7 @@ class PayloadStore:
         self,
         data: bytes | str,  # The payload; a text is stored as UTF-8
     ) -> str:  # The payload's SHA-256, which is its file's name
-        """Store a payload once: a payload already stored is not written again."""
+        """Store a payload once. A payload already stored is not written again."""
         raw = data.encode() if isinstance(data, str) else data
         digest = sha256_bytes(raw)
         dest = self.root / digest
@@ -127,7 +137,7 @@ class PayloadStore:
 class RunWriter(Sink):
     """The evidence of one open run.
 
-    It is the recorder's first sink: an event counts as written only when the writer holds its line."""
+    It is the recorder's first sink. An event counts as written only when the writer holds its line."""
 
     @abstractmethod
     def put_payload(
@@ -150,7 +160,7 @@ class RunWriter(Sink):
     @abstractmethod
     def seal(
         self,
-        manifest: dict,  # The manifest: `run_id`, `events` (the count), `last` (the hash of the last line), `payloads`, `complete` and `problems`
+        manifest: dict,  # Manifest with `run_id`, `events`, `last`, `payloads`, `complete` and `problems`
     ) -> None:  # Records the manifest, or raises
         """Record the manifest. Called once, after close."""
 
@@ -300,7 +310,7 @@ class EvidenceStore(ABC):
 
 
 class FileRunWriter(RunWriter):
-    """The ``file`` store's writer: events.jsonl, payloads/ and manifest.json in the run's evidence folder."""
+    """The ``file`` store's writer for events.jsonl, payloads/ and manifest.json in the run's evidence folder."""
 
     def __init__(
         self,
@@ -356,7 +366,7 @@ class FileStore(EvidenceStore):
 
     def __init__(
         self,
-        root: str | Path | None = None,  # The runs root that read_run, list_runs and run_folder look in; `None` for the default runs root
+        root: str | Path | None = None,  # Runs root to search; `None` uses the default runs root
     ):
         self.root = root
 
@@ -416,8 +426,7 @@ def check_store_uri(
         return
     if uri.startswith("sqlite:"):
         if not uri.startswith("sqlite:///") or uri == "sqlite:///" or uri == "sqlite:////":
-            raise ProveviError(f"{uri!r} is not a sqlite URI; write sqlite:///relative.db or "
-                               "sqlite:////absolute.db")
+            raise ProveviError(f"{uri!r} is not a sqlite URI; write sqlite:///relative.db or sqlite:////absolute.db")
         if "?" in uri or "#" in uri:
             raise ProveviError(f"{uri!r} has a query or a fragment; a sqlite store URI takes only a path")
         return
@@ -428,7 +437,7 @@ def open_store(
     uri: str | None,  # `file`, or `None`, for the file store, or `sqlite:///path` for a SQLite file
     root: str | Path | None = None,  # The runs root of the file store; `None` for the default runs root
     *,
-    create: bool = True,  # Make the SQLite file if it is missing, and bring an older schema up to date; with False, a SQLite store only reads, and must exist
+    create: bool = True,  # Create or migrate a SQLite file; False opens an existing one read-only
 ) -> EvidenceStore:  # A `FileStore` or a `SqliteStore`
     """Open the store a URI names.
 

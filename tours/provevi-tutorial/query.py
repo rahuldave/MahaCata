@@ -2,6 +2,7 @@
     query.py STORE FILE
 STORE is a store URI, such as sqlite:///evidence.db, and FILE is the URI of
 an input, such as file:///tmp/provevi-tutorial/q3.txt."""
+
 import sys
 
 from provevi import open_store, verify

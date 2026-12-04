@@ -1,4 +1,5 @@
 """Resolution to snapshots, staging and the input check."""
+
 import os
 
 import pytest
@@ -12,9 +13,16 @@ from provrun.stagers import InProcessStager, InputCheckError
 
 def staged(tmp_path, catalog, docs):
     uris = [f"file://{docs}/report.txt", f"file://{docs}/notes"]
-    c = RunContext.open(org="acme", domain="benefits", env="dev", actor="tester",
-                        broker=StubBroker(uris, physical_schemes=catalog.stores.keys()),
-                        resolver=ProvcatResolver(catalog), catalog=catalog, runs_root=tmp_path / "runs")
+    c = RunContext.open(
+        org="acme",
+        domain="benefits",
+        env="dev",
+        actor="tester",
+        broker=StubBroker(uris, physical_schemes=catalog.stores.keys()),
+        resolver=ProvcatResolver(catalog),
+        catalog=catalog,
+        runs_root=tmp_path / "runs",
+    )
     snaps = [(u.rsplit("/", 1)[1], c.resolver.snapshot(c, c.broker.request(c, u, "mounted_snapshot"))) for u in uris]
     stager = InProcessStager()
     return c, stager, stager.stage(c, snaps), snaps

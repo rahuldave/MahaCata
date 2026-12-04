@@ -1,4 +1,5 @@
 """One test for each finding of the adversarial review of provrun."""
+
 import asyncio
 import json
 import shutil
@@ -25,19 +26,23 @@ from .test_bundle import RUN_SCHEME, aws  # noqa: F401  (the moto fixture)
 
 
 async def answer(**kw):
-    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="42"), finish_reason="stop")],
-                           usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1))
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="42"), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
+    )
 
 
 def litellm_agent(docs):
-    return AgentSpec(name="q", backend="litellm", model="m", prompt="p",
-                     inputs=[InputSpec(f"file://{docs}/report.txt")])
+    return AgentSpec(
+        name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")]
+    )
 
 
 def go(agent, catalog, runs, **kw):
     kw.setdefault("backend", LiteLLMBackend(answer))
-    return asyncio.run(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="benefits",
-                                 env="dev", actor="t", **kw))
+    return asyncio.run(
+        run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="benefits", env="dev", actor="t", **kw)
+    )
 
 
 def test_2_a_line_separator_in_a_value_keeps_one_event_on_one_line(catalog, runs, docs, capsys):
@@ -114,8 +119,7 @@ def test_8_a_changed_snapshot_is_found_before_the_agent_runs(catalog, runs, docs
         calls.append(kw)
         return await answer(**kw)
 
-    out = go(litellm_agent(docs), catalog, runs, resolver=TamperingResolver(catalog),
-             backend=LiteLLMBackend(record))
+    out = go(litellm_agent(docs), catalog, runs, resolver=TamperingResolver(catalog), backend=LiteLLMBackend(record))
     assert out.status == "failed" and isinstance(out.error, InputCheckError) and not calls
     assert "staged copy" in str(out.error)
 
@@ -163,8 +167,12 @@ def test_11_a_tool_call_that_fails_validation_is_still_recorded(catalog, runs):
 
     agent = AgentSpec(name="t", backend="pydantic-ai", model="test", prompt="p")
     out = go(agent, catalog, runs, backend=PydanticAIBackend(model=FunctionModel(fn)))
-    asked = [c["tool"] for e in read_events(out.folder / "evidence") if e.type == "model_called"
-             for c in e.data["tool_calls"]]
+    asked = [
+        c["tool"]
+        for e in read_events(out.folder / "evidence")
+        if e.type == "model_called"
+        for c in e.data["tool_calls"]
+    ]
     assert asked == ["delete_everything", "read_file"]
 
 

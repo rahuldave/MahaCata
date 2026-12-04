@@ -5,6 +5,7 @@
 An event shows as its type and the keys of the data that the level lets
 through. The text of an answer and the end show in full.
 """
+
 import json
 import os
 import sys

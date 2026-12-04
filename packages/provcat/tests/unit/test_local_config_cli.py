@@ -1,6 +1,3 @@
-import json
-import os
-
 import pytest
 
 from provcat import Catalog, ConfigError, EtcdConfig, NotFound, UriError, YamlConfig, open_config
@@ -66,7 +63,6 @@ def test_yaml_interpolates_environment(tmp_path, monkeypatch):
     assert YamlConfig(f).load()["stores"]["s3"]["endpoint_url"] == "http://e:1"
 
 
-
 def test_yaml_interpolates_any_reference_not_only_the_environment(tmp_path):
     # The load() docment says every ${...} is filled in.
     f = tmp_path / "c.yaml"
@@ -80,6 +76,7 @@ def test_bad_arguments_exit_with_status_2(capsys):
         main(["no-such-command"])
     assert e.value.code == 2
 
+
 def test_ls_into_a_closed_pipe(tmp_path):
     # Second review, finding 9: only cat handled a closed pipe.
     import subprocess
@@ -87,8 +84,13 @@ def test_ls_into_a_closed_pipe(tmp_path):
 
     for i in range(3000):
         (tmp_path / f"f{i:05}").write_text("x")
-    out = subprocess.run(f"{sys.executable} -m provcat.cli ls file://{tmp_path} | head -c 10; exit ${{PIPESTATUS[0]}}",
-                         shell=True, executable="/bin/bash", capture_output=True, text=True)
+    out = subprocess.run(
+        f"{sys.executable} -m provcat.cli ls file://{tmp_path} | head -c 10; exit ${{PIPESTATUS[0]}}",
+        shell=True,
+        executable="/bin/bash",
+        capture_output=True,
+        text=True,
+    )
     assert out.returncode == 0, out.stderr
     assert "Broken pipe" not in out.stderr
 
@@ -109,8 +111,9 @@ def test_cat_into_a_closed_pipe(tmp_path):
 
     big = tmp_path / "big.bin"
     big.write_bytes(b"x" * (1 << 22))
-    out = subprocess.run(f"{sys.executable} -m provcat.cli cat file://{big} | head -c 10",
-                         shell=True, capture_output=True, text=True)
+    out = subprocess.run(
+        f"{sys.executable} -m provcat.cli cat file://{big} | head -c 10", shell=True, capture_output=True, text=True
+    )
     assert out.stdout == "x" * 10
     assert "Traceback" not in out.stderr
 

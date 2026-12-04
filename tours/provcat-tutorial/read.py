@@ -1,4 +1,5 @@
 """Read a file by its logical URI from Python, and pin it."""
+
 import sys
 
 from provcat import Catalog

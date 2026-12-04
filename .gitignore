@@ -1,3 +1,25 @@
+# begin lines of jnterfaces, the installer, from jnterfaces at 9e1f22d.
+# Last written to .gitignore by `install_stack.py --profile python docs --target . --answer issues=top --answer docs-publish=no --answer integration=verify --answer tasker=git --answer review-model=strongest`. The record is parts.".gitignore" in .agents/stack.json.
+.agents/stack-log.jsonl
+.agents/stack-pending.json
+.agents/log/
+# end lines of jnterfaces. They stay while the project keeps .agents/stack.json.
+# begin lines of python, the python profile, from jnprofile-python at 310c1f5.
+# Last written to .gitignore by `install_stack.py --profile python docs --target . --answer issues=top --answer docs-publish=no --answer integration=verify --answer tasker=git --answer review-model=strongest`. The record is parts.".gitignore" in .agents/stack.json.
+.local/
+*.pyc
+# end lines of python. `just uninstall python` removes them.
+# begin lines of python:lint, the lint tool of the python profile, from jnprofile-python at 310c1f5.
+# Last written to .gitignore by `install_stack.py --profile python docs --target . --answer issues=top --answer docs-publish=no --answer integration=verify --answer tasker=git --answer review-model=strongest`. The record is parts.".gitignore" in .agents/stack.json.
+.ruff_cache/
+# end lines of python:lint. `just uninstall lint` removes them.
+# begin lines of python:test, the test tool of the python profile, from jnprofile-python at 310c1f5.
+# Last written to .gitignore by `install_stack.py --profile python docs --target . --answer issues=top --answer docs-publish=no --answer integration=verify --answer tasker=git --answer review-model=strongest`. The record is parts.".gitignore" in .agents/stack.json.
+.coverage
+htmlcov/
+.jnprofile-python/
+# end lines of python:test. `just uninstall test` removes them.
+
 # Python-generated files
 __pycache__/
 *.py[oc]

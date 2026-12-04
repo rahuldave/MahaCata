@@ -1,4 +1,5 @@
 """The blocking steps of a run go in threads, so a server's event loop goes on."""
+
 import asyncio
 import time
 from types import SimpleNamespace
@@ -34,12 +35,25 @@ class SlowResolver(ProvcatResolver):
 
 
 def _agent(docs):
-    return AgentSpec(name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")])
+    return AgentSpec(
+        name="q", backend="litellm", model="m", prompt="p", inputs=[InputSpec(f"file://{docs}/report.txt")]
+    )
 
 
 def _start(agent, catalog, runs, **kw):
-    return asyncio.create_task(run_agent(agent, catalog=catalog, runs_root=runs, org="acme", domain="b", env="dev",
-                                         actor="t", backend=LiteLLMBackend(acompletion), **kw))
+    return asyncio.create_task(
+        run_agent(
+            agent,
+            catalog=catalog,
+            runs_root=runs,
+            org="acme",
+            domain="b",
+            env="dev",
+            actor="t",
+            backend=LiteLLMBackend(acompletion),
+            **kw,
+        )
+    )
 
 
 def test_the_event_loop_goes_on_while_an_input_is_fetched(catalog, runs, docs):
@@ -86,6 +100,7 @@ def test_a_cancel_while_sealing_lets_the_seal_end(catalog, runs, docs, monkeypat
 
     async def go():
         task = _start(_agent(docs), catalog, runs)
+
         def collected():  # the outputs are recorded, so sealing comes next
             folders = list(runs.iterdir()) if runs.exists() else []
             try:  # the run opens in a thread, so its folder can come before its first line
@@ -145,8 +160,18 @@ def test_a_cancel_while_a_failed_run_is_sealed_reaches_the_caller(catalog, runs,
         raise RuntimeError("model down")
 
     async def go():
-        task = asyncio.create_task(run_agent(_agent(docs), catalog=catalog, runs_root=runs, org="acme", domain="b",
-                                             env="dev", actor="t", backend=LiteLLMBackend(down)))
+        task = asyncio.create_task(
+            run_agent(
+                _agent(docs),
+                catalog=catalog,
+                runs_root=runs,
+                org="acme",
+                domain="b",
+                env="dev",
+                actor="t",
+                backend=LiteLLMBackend(down),
+            )
+        )
         while not started:
             await asyncio.sleep(0.01)
         task.cancel()
@@ -157,14 +182,23 @@ def test_a_cancel_while_a_failed_run_is_sealed_reaches_the_caller(catalog, runs,
         started.clear()
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(None) as limit:
+
                 async def run_out():
                     while not started:
                         await asyncio.sleep(0.01)
                     limit.reschedule(asyncio.get_running_loop().time())
 
                 timer = asyncio.create_task(run_out())
-                await run_agent(_agent(docs), catalog=catalog, runs_root=runs, org="acme", domain="b",
-                                env="dev", actor="t", backend=LiteLLMBackend(down))
+                await run_agent(
+                    _agent(docs),
+                    catalog=catalog,
+                    runs_root=runs,
+                    org="acme",
+                    domain="b",
+                    env="dev",
+                    actor="t",
+                    backend=LiteLLMBackend(down),
+                )
         await timer
 
     asyncio.run(go())
@@ -209,8 +243,9 @@ def _slow_open(monkeypatch, seconds=0.5):
 
 
 @pytest.mark.parametrize("step", ["open", "start scan", "end scan"])
-def test_the_event_loop_goes_on_while_a_run_opens_and_while_its_libraries_are_scanned(catalog, runs, docs,
-                                                                                         monkeypatch, step):
+def test_the_event_loop_goes_on_while_a_run_opens_and_while_its_libraries_are_scanned(
+    catalog, runs, docs, monkeypatch, step
+):
     if step == "open":
         _slow_open(monkeypatch)
     else:
@@ -230,8 +265,7 @@ def test_the_event_loop_goes_on_while_a_run_opens_and_while_its_libraries_are_sc
 
 
 @pytest.mark.parametrize("step", ["open", "end scan", "end scan of a failed run"])
-def test_a_cancel_while_a_run_opens_or_its_libraries_are_scanned_still_seals_it(catalog, runs, docs, monkeypatch,
-                                                                                step):
+def test_a_cancel_while_a_run_opens_or_its_libraries_are_scanned_still_seals_it(catalog, runs, docs, monkeypatch, step):
     if step == "open":
         _slow_open(monkeypatch)
     else:
@@ -242,8 +276,18 @@ def test_a_cancel_while_a_run_opens_or_its_libraries_are_scanned_still_seals_it(
 
     async def go():
         backend = LiteLLMBackend(down if step == "end scan of a failed run" else acompletion)
-        task = asyncio.create_task(run_agent(_agent(docs), catalog=catalog, runs_root=runs, org="acme", domain="b",
-                                             env="dev", actor="t", backend=backend))
+        task = asyncio.create_task(
+            run_agent(
+                _agent(docs),
+                catalog=catalog,
+                runs_root=runs,
+                org="acme",
+                domain="b",
+                env="dev",
+                actor="t",
+                backend=backend,
+            )
+        )
 
         def at_step():
             if step == "open":

@@ -23,6 +23,7 @@ A program runs a run file the way ``provr run`` does::
 ``run_agent`` takes the parts one by one, and the broker, resolver, stager
 and backend can be passed in.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -54,7 +55,7 @@ __all__ = ["RunOutcome", "run_agent", "run_file", "run_file_sync"]
 
 @dataclass
 class RunOutcome:
-    """What a run gives back: its ID, status, folder and bundle, and its result or error.
+    """What a run gives back, including its ID, status, folder, bundle, and result or error.
 
     run_agent raises, and gives no outcome, for the errors its docstring lists."""
 
@@ -63,7 +64,7 @@ class RunOutcome:
     folder: Path  # The run folder
     bundle: Bundle  # Where the bundle went
     result: RunResult | None = None  # What the backend returned; None if the run failed before or in the backend
-    artifacts: list[Artifact] | None = None  # The files in the output folder, a failed run's too; None if none were collected
+    artifacts: list[Artifact] | None = None  # Files in the output folder, even on failure; None if not collected
     error: BaseException | None = None  # The Exception that failed the run; None for a run that completed
     mlflow: dict | None = None  # Where the sealed run was copied in MLflow, when the policy approves a place
 
@@ -73,15 +74,22 @@ class RunOutcome:
         """Give the summary that ``provr run`` prints, as plain values.
 
         It has ``mlflow`` only when the run was to be copied into MLflow."""
-        d = {"run_id": self.run_id, "status": self.status, "folder": str(self.folder),
-             "bundle": self.bundle.uri, "pinned": self.bundle.pinned, "note": self.bundle.note,
-             "error": f"{self.error.__class__.__name__}: {self.error}" if self.error else None}
+        d = {
+            "run_id": self.run_id,
+            "status": self.status,
+            "folder": str(self.folder),
+            "bundle": self.bundle.uri,
+            "pinned": self.bundle.pinned,
+            "note": self.bundle.note,
+            "error": f"{self.error.__class__.__name__}: {self.error}" if self.error else None,
+        }
         if self.mlflow is not None:
             d["mlflow"] = self.mlflow
         return d
 
 
 def input_name(uri: str, given: str | None) -> str:
+    """Return the staged filename for an input URI, using given or the final URI segment."""
     if given:
         return given
     from provcat import parse
@@ -99,7 +107,7 @@ async def run_agent(
     env: str,  # The run's environment, one part of the run URI; dev makes the evidence mode lenient by default
     actor: str,  # Who runs it; each event records it
     allow: list[str] | None = None,  # More URIs that the default StubBroker allows; unused when broker is given
-    broker: Broker | None = None,  # Decides each request; None is a StubBroker that allows the spec's inputs, the URIs in allow, and the experiment if it has no selector or a commit ID
+    broker: Broker | None = None,  # Decides each request; None uses StubBroker for inputs, allow, and experiment
     resolver: Resolver | None = None,  # Makes each input's snapshot; None is a ProvcatResolver on catalog
     stager: Stager | None = None,  # Stages the snapshots for the agent; None is an InProcessStager
     backend: Backend | None = None,  # Runs the agent; None loads the backend that the spec names
@@ -107,9 +115,9 @@ async def run_agent(
     mode: str | None = None,  # The evidence mode, "strict" or "lenient"; None is lenient in dev and strict elsewhere
     bundle_scheme: str | None = None,  # A logical scheme to write the bundle through; None keeps it in the run folder
     store: EvidenceStore | None = None,  # The provevi store for the evidence; None is the file store in the run folder
-    policy: TelemetryPolicy | str | Path | None = None,  # The operator's telemetry policy, or its file; None is the file that PROVRUN_TELEMETRY_POLICY names, else a policy that approves nothing
+    policy: TelemetryPolicy | str | Path | None = None,  # Policy or file; None uses env var or deny-all policy
     telemetry: dict | None = None,  # A run file's telemetry section, which narrows the policy
-    feed: Any = None,  # A provrun.live.LiveFeed, which gets each event and each piece of a streamed reply as they come; start_run makes one
+    feed: Any = None,  # LiveFeed receiving each event and streamed text piece; start_run creates one
     experiment: str | None = None,  # The URI of the experiment that the run belongs to
     parent_run: str | None = None,  # The ID of the run that started this one, which run_created records
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
@@ -122,22 +130,23 @@ async def run_agent(
     telemetry problem in strict mode. Any later Exception fails the run, and
     the outcome holds it, but for these, which are raised as the run ends:
 
-    - EvidenceError, when finishing the run fails: in strict mode, an event
-      that could not be written, such as run_completed, or a bundle that
-      could not be written; in either mode, evidence that could not be sealed;
-    - CancelledError, for a cancel;
+    - EvidenceError, when finishing the run fails. In strict mode, this covers
+      an event that could not be written, such as run_completed, or a bundle
+      that could not be written. In either mode, it covers evidence that could
+      not be sealed.
+    - CancelledError, for a cancel.
     - another BaseException that is not an Exception.
 
-    An error while the run opens, once its folder is made, such as a store
-    that cannot open the run or, in strict mode, a run_created that cannot
-    be written, is raised too: the folder is left, and there is no outcome.
+    An error while the run opens, once its folder is made, is raised too. Examples
+    include a store that cannot open the run or, in strict mode, a run_created
+    that cannot be written. The folder is left, and there is no outcome.
 
     A cancel before the run opens, while the telemetry is set up, the broker
     decides the experiment, the experiment is pinned or the parent run is
     checked, leaves no run folder and no run_failed. A cancel after that, or
     another BaseException, is raised once the run is sealed, with run_failed.
     A BaseException of its own kind is recorded as itself. A KeyboardInterrupt
-    or SystemExit raised in the agent reaches the run as a cancel: asyncio
+    or SystemExit raised in the agent reaches the run as a cancel. Asyncio
     raises it out of the backend's task, run_failed records CancelledError,
     and the caller gets the KeyboardInterrupt or SystemExit.
 
@@ -167,11 +176,27 @@ async def run_agent(
                 raise asyncio.CancelledError
             entered.result()
             # The environment is set now, before the backend imports its library.
-            outcome = await _run_agent(agent, tel, catalog=catalog, org=org, domain=domain, env=env, actor=actor,
-                                       allow=allow, broker=broker, resolver=resolver, stager=stager,
-                                       backend=backend, runs_root=runs_root, mode=mode,
-                                       bundle_scheme=bundle_scheme, store=store, feed=feed,
-                                       experiment=experiment, parent_run=parent_run)
+            outcome = await _run_agent(
+                agent,
+                tel,
+                catalog=catalog,
+                org=org,
+                domain=domain,
+                env=env,
+                actor=actor,
+                allow=allow,
+                broker=broker,
+                resolver=resolver,
+                stager=stager,
+                backend=backend,
+                runs_root=runs_root,
+                mode=mode,
+                bundle_scheme=bundle_scheme,
+                store=store,
+                feed=feed,
+                experiment=experiment,
+                parent_run=parent_run,
+            )
     finally:
         if tel.routes is not None:
             # Sending the last spans can take seconds, so it goes in a thread too.
@@ -182,9 +207,29 @@ async def run_agent(
     return outcome
 
 
-async def _run_agent(agent: AgentSpec, tel: Telemetry, *, catalog: Catalog, org: str, domain: str, env: str,
-                     actor: str, allow, broker, resolver, stager, backend, runs_root, mode, bundle_scheme,
-                     store, feed=None, experiment=None, parent_run=None) -> RunOutcome:
+async def _run_agent(
+    agent: AgentSpec,
+    tel: Telemetry,
+    *,
+    catalog: Catalog,
+    org: str,
+    domain: str,
+    env: str,
+    actor: str,
+    allow,
+    broker,
+    resolver,
+    stager,
+    backend,
+    runs_root,
+    mode,
+    bundle_scheme,
+    store,
+    feed=None,
+    experiment=None,
+    parent_run=None,
+) -> RunOutcome:
+    """Validate settings, check lineage, open the run context, and execute run steps."""
     if backend is None:
         try:
             backend = load_backend(agent.backend)
@@ -210,14 +255,32 @@ async def _run_agent(agent: AgentSpec, tel: Telemetry, *, catalog: Catalog, org:
             feed.level = tel.policy.live_level()
         # Opening makes the folder, opens the store and writes run_created, so
         # it runs in a thread too. A cancel waits for it, and then seals the run.
-        opened, cancelled = await _in_thread(functools.partial(
-            RunContext.open, org=org, domain=domain, env=env, actor=actor, broker=broker,
-            resolver=resolver or ProvcatResolver(catalog), catalog=catalog,
-            runs_root=runs_root, mode=mode, bundle_scheme=bundle_scheme, store=store,
-            run_id=run_id, trace=trace,
-            data={"agent": agent.name, "backend": agent.backend, "spec": agent.to_dict(),
-                  "telemetry": {**tel.record(), "live": _live(tel, feed)}, **lineage},
-            sinks=[feed] if feed is not None else None))
+        opened, cancelled = await _in_thread(
+            functools.partial(
+                RunContext.open,
+                org=org,
+                domain=domain,
+                env=env,
+                actor=actor,
+                broker=broker,
+                resolver=resolver or ProvcatResolver(catalog),
+                catalog=catalog,
+                runs_root=runs_root,
+                mode=mode,
+                bundle_scheme=bundle_scheme,
+                store=store,
+                run_id=run_id,
+                trace=trace,
+                data={
+                    "agent": agent.name,
+                    "backend": agent.backend,
+                    "spec": agent.to_dict(),
+                    "telemetry": {**tel.record(), "live": _live(tel, feed)},
+                    **lineage,
+                },
+                sinks=[feed] if feed is not None else None,
+            )
+        )
         if cancelled and opened.exception() is not None:
             raise asyncio.CancelledError  # no run was opened, so there is none to seal
         ctx = opened.result()
@@ -237,9 +300,15 @@ async def _run_agent(agent: AgentSpec, tel: Telemetry, *, catalog: Catalog, org:
 _RUN_ID = re.compile(r"run-\d{8}T\d{6}Z-[0-9a-f]{8}")
 
 
-async def _lineage(catalog: Catalog, experiment: str | None, parent_run: str | None,
-                   store: EvidenceStore | None, runs_root: Path | None, broker: Broker,
-                   scope: RunScope) -> tuple[dict, Grant | None]:
+async def _lineage(
+    catalog: Catalog,
+    experiment: str | None,
+    parent_run: str | None,
+    store: EvidenceStore | None,
+    runs_root: Path | None,
+    broker: Broker,
+    scope: RunScope,
+) -> tuple[dict, Grant | None]:
     """What run_created records of where the run belongs: the experiment, its
     pin and the SHA-256 of its file, and the parent run, each if given, with
     the broker's decision for the experiment. The broker decides the
@@ -261,8 +330,9 @@ async def _lineage(catalog: Catalog, experiment: str | None, parent_run: str | N
         except Exception as e:  # such as a broker that reads a field a RunScope does not have
             raise RunSettingError(f"the broker could not decide the experiment: {e.__class__.__name__}: {e}") from e
         if not isinstance(grant, Grant) or (grant.uri, grant.mode) != (experiment, "pinned_read"):
-            raise RunSettingError(f"the broker answered for another request than the experiment {experiment}: "
-                                  f"{grant!r}")
+            raise RunSettingError(
+                f"the broker answered for another request than the experiment {experiment}: {grant!r}"
+            )
         if grant.granted:
             try:
                 pinned = await _off_loop(read_experiment, catalog, experiment)
@@ -289,13 +359,16 @@ def _own_experiment(experiment: str | None) -> list[str]:
         selector = parse(experiment).selector
     except ProvcatError as e:
         raise RunSettingError(f"the experiment {experiment!r} is not a URI: {e}") from e
-    return [experiment] if selector is None or (selector.kind == "commit" and _COMMIT_ID.fullmatch(selector.value)) else []
+    return (
+        [experiment] if selector is None or (selector.kind == "commit" and _COMMIT_ID.fullmatch(selector.value)) else []
+    )
 
 
 _COMMIT_ID = re.compile(r"[0-9a-f]{7,64}")  # a commit ID in hex, as lakeFS, git and the object stores write it
 
 
 def _check_parent(parent_run: str, store: EvidenceStore | None, runs_root: Path | None) -> None:
+    """Verify that parent_run exists in the evidence store when the store supports reads."""
     from provevi import CannotReadBack, FileStore, ProveviError, RunNotFound
 
     # The file store writes each run under runs_root, so that is where to look.
@@ -315,8 +388,11 @@ def _live(tel: Telemetry, feed: Any) -> dict:
     """What run_created records of the live viewer: the policy's destination
     of kind live and its level, and whether the run has a feed."""
     viewer = next((d for d in tel.policy.destinations.values() if d.kind == "live"), None)
-    return {"destination": viewer.name if viewer is not None else None,
-            "receives": viewer.receives if viewer is not None else None, "feed": feed is not None}
+    return {
+        "destination": viewer.name if viewer is not None else None,
+        "receives": viewer.receives if viewer is not None else None,
+        "feed": feed is not None,
+    }
 
 
 async def _in_thread(fn, *args) -> tuple[asyncio.Future, bool]:
@@ -346,6 +422,7 @@ async def _off_loop(fn, *args):
 
 
 def _snapshots(ctx: RunContext, agent: AgentSpec) -> list:
+    """Request broker grants for all agent inputs and resolve each into a snapshot."""
     out = []
     for i in agent.inputs:
         grant = ctx.broker.request(ctx, i.uri, i.mode, purpose=agent.name)
@@ -353,9 +430,16 @@ def _snapshots(ctx: RunContext, agent: AgentSpec) -> list:
     return out
 
 
-async def _steps(ctx: RunContext, agent: AgentSpec, stager: Stager | None, backend: Backend,
-                 grant: Grant | None = None, *, cancelled_opening: bool = False
-                 ) -> tuple[RunOutcome, BaseException | None]:
+async def _steps(
+    ctx: RunContext,
+    agent: AgentSpec,
+    stager: Stager | None,
+    backend: Backend,
+    grant: Grant | None = None,
+    *,
+    cancelled_opening: bool = False,
+) -> tuple[RunOutcome, BaseException | None]:
+    """Run staging, backend execution, verification, output collection, and run sealing."""
     stager = stager or InProcessStager()
     outcome = RunOutcome(ctx.run_id, "failed", ctx.folder, Bundle(ctx.folder))
     error = None
@@ -407,12 +491,12 @@ async def run_file(
     catalog: Catalog,  # The catalog, as run_agent takes it
     runs_root: Path | None = None,  # The folder that holds run folders; None is provevi's default runs root
     mode: str | None = None,  # The evidence mode, "strict" or "lenient"; None is lenient in dev and strict elsewhere
-    bundle_scheme: str | Literal[False] | None = None,  # Takes the place of the run file's; False writes no bundle through the catalog
-    **parts: Any,  # broker, resolver, stager, backend, store, policy, feed, parent_run or experiment, passed to run_agent
+    bundle_scheme: str | Literal[False] | None = None,  # Overrides run file; False skips catalog bundle
+    **parts: Any,  # To run_agent: broker, resolver, stager, backend, store, policy, feed, parent_run or experiment
 ) -> RunOutcome:  # The outcome, as run_agent gives it
     """Run a checked run file through run_agent.
 
-    The other keyword arguments, ``**parts``, go to run_agent: broker,
+    The other keyword arguments, ``**parts``, go to run_agent, including broker,
     resolver, stager, backend, store, policy, feed, parent_run and
     experiment. run_agent gets the run file's settings, telemetry section and experiment;
     an experiment argument takes the place of the run file's. Without store,
@@ -424,9 +508,21 @@ async def run_file(
 
         parts["store"] = open_store(s.store)
     scheme = s.bundle_scheme if bundle_scheme is None else (None if bundle_scheme is False else bundle_scheme)
-    return await run_agent(rf.agent, catalog=catalog, org=s.org, domain=s.domain, env=s.env, actor=s.actor,
-                           allow=list(s.allow), runs_root=runs_root, mode=mode, bundle_scheme=scheme,
-                           telemetry=rf.telemetry, experiment=parts.pop("experiment", rf.experiment), **parts)
+    return await run_agent(
+        rf.agent,
+        catalog=catalog,
+        org=s.org,
+        domain=s.domain,
+        env=s.env,
+        actor=s.actor,
+        allow=list(s.allow),
+        runs_root=runs_root,
+        mode=mode,
+        bundle_scheme=scheme,
+        telemetry=rf.telemetry,
+        experiment=parts.pop("experiment", rf.experiment),
+        **parts,
+    )
 
 
 def run_file_sync(
