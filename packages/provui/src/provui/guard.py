@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from collections.abc import Callable
@@ -132,7 +133,8 @@ def _make_guard_dependency(spec: RequireSpec) -> Callable[[Request], Any]:
         if principal is None:
             raise HTTPException(status_code=401, detail="authentication required")
         request.state.principal = principal
-        resource_val = spec.resource(request) if callable(spec.resource) else spec.resource
+        raw_resource = spec.resource(request) if callable(spec.resource) else spec.resource
+        resource_val = await raw_resource if inspect.isawaitable(raw_resource) else raw_resource
         scope_val = spec.scope(request) if spec.scope is not None else {}
         grant = broker.decide_action(
             ActionRequest(
@@ -248,6 +250,7 @@ def verify_route_guards(
 ) -> None:  # Nothing; raises RouteGuardError on any unprotected /api/v1 route
     """Fail startup if any registered route under /api/v1 lacks an active @require guard."""
     unprotected: list[str] = []
+    spa_fallback = getattr(app.state, "spa_fallback_endpoint", None)
     for ctx in iter_route_contexts(app.routes):
         route = ctx.route
         path = ctx.path or ""
@@ -264,7 +267,7 @@ def verify_route_guards(
             continue
         if not isinstance(route, Route) or not _template_can_match_api(path):
             continue
-        if getattr(route.endpoint, "_provui_spa_fallback", False):
+        if spa_fallback is not None and route.endpoint is spa_fallback:
             continue
         has_spec = getattr(route.endpoint, "_provui_require", None) is not None
         guard_active = isinstance(route, GuardedAPIRoute) and getattr(route, "_provui_guard_active", False)

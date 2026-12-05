@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 import smalldocs.api as api
 
-PACKAGES = ["provcat", "provrun", "provevi"]
+PACKAGES = ["provcat", "provrun", "provevi", "provui"]
 
 # The modules that are internal on purpose, with nothing on their Reference page.
 # Every other module exports at least one name.
@@ -32,6 +32,7 @@ INTERNAL = {
     },
     "provrun": {"provrun.otel"},
     "provevi": set(),
+    "provui": set(),
 }
 
 

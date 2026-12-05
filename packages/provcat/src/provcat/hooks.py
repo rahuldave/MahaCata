@@ -79,6 +79,7 @@ SPOTS = (
     "commit",
     "branch",
     "merge",
+    "log",
 )
 GROUP = "provcat.hooks"
 DEFAULT_FILE = Path("~/.config/provcat/hooks.yaml")

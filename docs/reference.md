@@ -124,7 +124,11 @@ provcat reads its configuration from the first of these sources that exists:
 3. The file `provcat.yaml` in the current folder.
 4. The built-in defaults, which have the six stores and no logical schemes.
 
-A source that starts with `etcd://host:port/prefix` is etcd. Any other source is a YAML file. [packages/provcat/config/provcat.example.yaml](https://github.com/rahuldave/MahaCata/blob/main/packages/provcat/config/provcat.example.yaml) has every section, a logical scheme for each kind of data, and one entry. A value can read the environment with `${oc.env:NAME,default}`.
+A source that starts with `etcd://host:port/prefix` is etcd. Any other source is a YAML file. [packages/provcat/config/provcat.example.yaml](https://github.com/rahuldave/MahaCata/blob/main/packages/provcat/config/provcat.example.yaml) has every section, a logical scheme for each kind of data and one entry. Those schemes include `app://org/team/env/name` for cataloged applications. A value can read the environment with `${oc.env:NAME,default}`.
+
+`YamlConfig` is read-only by default. Pass `writable=True` to write changes through `YamlConfig.save()`. `YamlConfig.save()` validates the configuration, writes a `.bak` backup and replaces the file atomically.
+
+In Python, `Catalog.log(uri, limit=20)` lists `CommitInfo` records newest first on object stores and lakeFS repositories that record commits.
 
 To copy a YAML configuration into etcd, run the command below. It copies the `${...}` references as written, so each reader fills them in from its own environment. It also deletes the sections in etcd that the file does not have.
 
@@ -180,7 +184,7 @@ apps:
     fetch: [provcat.logical_only]
 ```
 
-The spots are `session`, `resolve`, `pin`, `stat`, `list`, `fetch`, `snapshot`, `open`, `read_block`, `close`, `put`, `delete`, `commit`, `branch` and `merge`.
+The spots are `session`, `resolve`, `pin`, `stat`, `list`, `fetch`, `snapshot`, `open`, `read_block`, `close`, `put`, `delete`, `commit`, `branch`, `merge` and `log`.
 
 | Rule | What it means |
 |---|---|

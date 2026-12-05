@@ -230,12 +230,20 @@ Decided on 2026-11-05. An experiment and an agent are different things. An exper
 
 ### Terms
 
+- **Application:** a runnable program, agent suite or workflow stored as a folder in the catalog at `app://org/team/env/name`. It sits above experiments, agents and runs.
 - **Experiment:** a question a team asks again and again in a project. Its runs may try many agents, or train many models.
 - **Agent class:** an agent's name, with the org, domain and environment of its runs, such as `acme/demo/dev/revenue-question`.
 - **Agent version:** the SHA-256 of an agent's spec, without its `prompt` and `inputs`, which are the task and not the agent. A changed model, instructions, tool or setting gives a new version.
 - **Instance:** one run of one agent version.
 - **Promotion:** writing an agent's spec to the catalog, so that another project, experiment or workflow can name it.
 - **Parent run:** the run that started this run, as a workflow starts its steps.
+
+### An application
+
+1. **An application is a folder in the catalog,** at `app://org/team/env/name`. It holds one file, `app.yaml`. On a store with commits, each commit of the folder pins a version of the application.
+2. **The file describes what the application is and how it connects to runs.** It has a `kind` (`agent`, `eval`, `workflow` or `service`), a `description` and an optional `owner`. It can also include default `experiments` and `agents`, an optional `entrypoint` (such as a script or run file) and `supports_online` when it accepts an online mode.
+3. **Tools find applications through the catalog.** The web UI and scripts scan configured `app://` entries and the `app` scheme to find applications alongside datasets and models, with no separate app database.
+4. **MahaCata's tutorials and tours use the same layout.** Walkthroughs that run a real or simulated LLM agent register as `kind: agent` (`tutorial`, `provrun-tutorial`, `provrun`, `provevi-tutorial` and `provevi`). Pure catalog walkthroughs register as `kind: workflow` (`provcat-tutorial` and `provcat`). Each records its repository script in `entrypoint`.
 
 ### An experiment
 

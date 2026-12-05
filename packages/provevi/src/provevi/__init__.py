@@ -19,6 +19,7 @@ An ``Experiment`` is a catalog object that runs name; ``write_experiment``
 and ``read_experiment`` write it and read it at a pin, through provcat.
 """
 
+from .apps import APP_FILE, APP_KINDS, AppManifest, PinnedApp, read_app, write_app
 from .checks import (
     ENDINGS,
     RunCheck,
@@ -117,6 +118,12 @@ __all__ = [
     "verify_outputs",
     "verify_run",
     "verify_store_copy",
+    "APP_FILE",
+    "APP_KINDS",
+    "AppManifest",
+    "PinnedApp",
+    "read_app",
+    "write_app",
     "KINDS",
     "Experiment",
     "PinnedExperiment",

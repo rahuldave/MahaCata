@@ -50,7 +50,7 @@ from ..cache import LocalCache
 from ..errors import NotFound, OfflineMiss, StoreError, UriError
 from ..timestamps import parse_ts
 from ..uri import Uri
-from . import Entry, register_driver
+from . import CommitInfo, Entry, register_driver
 from .s3 import S3Store
 
 __all__ = []
@@ -471,6 +471,48 @@ class LakefsStore(S3Store):
         if not isinstance(commit, str) or not commit:
             raise StoreError(f"{uri}: lakeFS gave no merge commit id")
         return Uri(uri.scheme, repo, (commit, *uri.segments[1:]))
+
+    def log(
+        self,
+        uri: Uri,  # Physical lakeFS URI naming a repository and branch, tag or commit
+        limit: int = 20,  # Maximum number of commits to return, newest first
+    ) -> list[CommitInfo]:  # Commit records, newest first
+        """List first-parent commits for a lakeFS ref, newest first."""
+        if limit < 1:
+            raise UriError(f"{uri}: log limit must be at least 1")
+        self._check_selector(uri)
+        self._online(uri)
+        repo, ref = uri.authority, uri.segments[0]
+        if uri.selector is not None:
+            moment = parse_ts(uri.selector.value)
+            if moment > datetime.now(UTC):
+                raise UriError(f"{uri}: {uri.selector} is in the future, so its commit could still change")
+            ref = self._commit_at(uri, repo, ref, moment)
+        out: list[CommitInfo] = []
+        try:
+            for commit in self._commits(uri, repo, ref):
+                made = commit.get("creation_date")
+                ts = (
+                    datetime.fromtimestamp(made, tz=UTC).isoformat().replace("+00:00", "Z")
+                    if isinstance(made, (int, float))
+                    else ""
+                )
+                parents = commit.get("parents") or []
+                parent = str(parents[0]) if parents else None
+                out.append(
+                    CommitInfo(
+                        id=str(commit.get("id") or ""),
+                        message=str(commit.get("message") or ""),
+                        time=ts,
+                        parent=parent,
+                        metadata={str(k): str(v) for k, v in (commit.get("metadata") or {}).items()},
+                    )
+                )
+                if len(out) >= limit:
+                    break
+        except NotFound:
+            raise self._missing(uri, repo, ref) from None
+        return out
 
 
 MERGE_STRATEGIES = (None, "source-wins", "dest-wins")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import threading
 from collections.abc import Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -12,10 +13,14 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from provcat import ConfigError as ProvcatConfigError
+from provcat import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
+from provevi import ProveviError, SqliteStore
 from provrun.access import Grant
 
 from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
+from .catalog_api import _source_display, catalog_api_router
 from .errors import AccessForbiddenError, ConfigError
 from .guard import (
     api_router,
@@ -73,6 +78,10 @@ class AppConfig:
     frontend_dist: Path | None = None  # Optional built frontend dist folder
     host: str = "127.0.0.1"  # Default bind host for provu serve
     port: int = 8000  # Default bind port for provu serve
+    catalog_config: str | None = None  # Optional provcat YAML path or etcd:// URL
+    catalog_writable: bool = False  # Opt-in atomic YAML writes when catalog_config is a file
+    catalog_cache: Path | None = None  # Optional provcat local cache root
+    evidence_db: Path | None = None  # Optional provevi SQLite evidence database path
 
     @classmethod
     def from_env(
@@ -102,8 +111,14 @@ class AppConfig:
             port = int(port_raw)
         except ValueError as exc:
             raise ConfigError(f"PROVUI_PORT must be an integer, got {port_raw!r}") from exc
+        if not 1 <= port <= 65535:
+            raise ConfigError("PROVUI_PORT must be between 1 and 65535")
         secure = env.get("PROVUI_SECURE_COOKIE", "").strip().lower() in {"1", "true", "yes"}
         dist_raw = env.get("PROVUI_FRONTEND_DIST", "").strip()
+        cat_cfg = env.get("PROVUI_CATALOG_CONFIG", "").strip() or None
+        cat_writable = env.get("PROVUI_CATALOG_WRITABLE", "").strip().lower() in {"1", "true", "yes"}
+        cat_cache = env.get("PROVUI_CATALOG_CACHE", "").strip()
+        evidence_raw = env.get("PROVUI_EVIDENCE_DB", "").strip()
         return cls(
             users_file=Path(users_raw),
             session_secret=secret,
@@ -113,6 +128,10 @@ class AppConfig:
             frontend_dist=Path(dist_raw) if dist_raw else None,
             host=env.get("PROVUI_HOST", "127.0.0.1").strip() or "127.0.0.1",
             port=port,
+            catalog_config=cat_cfg,
+            catalog_writable=cat_writable,
+            catalog_cache=Path(cat_cache) if cat_cache else None,
+            evidence_db=Path(evidence_raw) if evidence_raw else None,
         )
 
 
@@ -128,11 +147,17 @@ def _core_api_router() -> APIRouter:
         grant: Grant = Depends(current_grant),
     ) -> dict[str, object]:
         """Return authenticated server status, active providers and grant metadata."""
+        source: ConfigSource = request.app.state.catalog_source
+        backend, display_location = _source_display(source)
         return {
             "status": "ok",
-            "phase": 1,
+            "phase": 2,
             "auth_provider": request.app.state.auth_provider.name,
             "broker": request.app.state.broker.name,
+            "catalog_backend": backend,
+            "catalog_location": display_location,
+            "catalog_writable": bool(getattr(source, "writable", False)) or isinstance(source, EtcdConfig),
+            "evidence_configured": request.app.state.evidence_store is not None,
             "principal": principal.as_dict(),
             "grant": {"id": grant.id, "policy": grant.policy, "decision": grant.decision},
         }
@@ -158,7 +183,7 @@ def _core_api_router() -> APIRouter:
             "principal": principal.as_dict(),
             "broker_policy": grant.policy,
             "grant_id": grant.id,
-            "phase": 1,
+            "phase": 2,
             "tours_count": len(list_tours()),
             "auth_provider": request.app.state.auth_provider.name,
         }
@@ -220,8 +245,34 @@ def _mount_frontend(app: FastAPI, frontend_dist: Path) -> None:
             return FileResponse(candidate)
         return FileResponse(index_file)
 
-    setattr(spa_fallback, "_provui_spa_fallback", True)
+    app.state.spa_fallback_endpoint = spa_fallback
     app.add_api_route("/{full_path:path}", spa_fallback, methods=["GET"], include_in_schema=False)
+
+
+def _open_catalog_source(cfg: AppConfig) -> ConfigSource:
+    """Open and validate the configured provcat ConfigSource for provui."""
+    if cfg.catalog_config is None:
+        return EmptyConfig()
+    try:
+        if cfg.catalog_config.startswith("etcd://"):
+            return open_config(cfg.catalog_config)
+        source = YamlConfig(Path(cfg.catalog_config), writable=cfg.catalog_writable)
+        source.raw()
+        return source
+    except ProvcatConfigError as exc:
+        raise ConfigError(f"invalid PROVUI_CATALOG_CONFIG: {exc}") from exc
+
+
+def _open_evidence_store(cfg: AppConfig) -> SqliteStore | None:
+    """Open the configured provevi SQLite evidence store in read-only mode."""
+    if cfg.evidence_db is None:
+        return None
+    if not cfg.evidence_db.is_file():
+        raise ConfigError(f"evidence database does not exist: {cfg.evidence_db}")
+    try:
+        return SqliteStore(cfg.evidence_db, create=False)
+    except ProveviError as exc:
+        raise ConfigError(f"cannot open PROVUI_EVIDENCE_DB: {exc}") from exc
 
 
 def create_app(
@@ -229,6 +280,9 @@ def create_app(
     auth_provider: AuthProvider,  # AuthProvider authenticating requests and login routes
     broker: PermissionBroker | None = None,  # PermissionBroker; None uses AllowAllBroker
     frontend_dist: Path | None = None,  # Optional built frontend dist folder
+    catalog_source: ConfigSource | None = None,  # Optional provcat ConfigSource; None uses EmptyConfig
+    catalog_cache: Path | None = None,  # Optional provcat local cache root directory
+    evidence_store: SqliteStore | None = None,  # Optional provevi SQLite evidence store for lineage
     extra_routers: Iterable[APIRouter] = (),  # Optional additional routers to register
 ) -> FastAPI:  # Configured FastAPI application with verified /api/v1 route guards
     """Create the provui FastAPI application and verify all /api/v1 route guards."""
@@ -239,9 +293,14 @@ def create_app(
         verify_route_guards(application)
         yield
 
-    app = FastAPI(title="MahaCata UI", version="0.1.0", lifespan=_lifespan)
+    app = FastAPI(title="MahaCata UI", version="0.2.0", lifespan=_lifespan)
     app.state.auth_provider = auth_provider
     app.state.broker = broker or AllowAllBroker()
+    app.state.catalog_source = catalog_source or EmptyConfig()
+    app.state.catalog_cache = catalog_cache
+    app.state.evidence_store = evidence_store
+    app.state.config_lock = threading.Lock()
+    app.state.spa_fallback_endpoint = None
 
     @app.exception_handler(AccessForbiddenError)
     async def _forbidden_handler(_request: Request, exc: AccessForbiddenError) -> JSONResponse:
@@ -258,6 +317,7 @@ def create_app(
 
     app.include_router(auth_provider.login_routes())
     app.include_router(_core_api_router())
+    app.include_router(catalog_api_router())
     for extra in extra_routers:
         app.include_router(extra)
 
@@ -267,15 +327,25 @@ def create_app(
     return app
 
 
-def create_app_from_env(
-    environ: Mapping[str, str] | None = None,  # Environment mapping; None reads os.environ
-) -> FastAPI:  # Configured FastAPI application built from PROVUI_* variables
-    """Create the provui FastAPI application from PROVUI_* environment variables."""
-    cfg = AppConfig.from_env(environ)
+def _build_app_from_config(cfg: AppConfig) -> FastAPI:
+    """Build a FastAPI app from a validated AppConfig instance."""
     provider = PasswordFileAuthProvider(
         users_file=cfg.users_file,
         session_secret=cfg.session_secret,
         session_ttl=timedelta(seconds=cfg.session_ttl_seconds),
         secure_cookie=cfg.secure_cookie,
     )
-    return create_app(auth_provider=provider, frontend_dist=cfg.frontend_dist)
+    return create_app(
+        auth_provider=provider,
+        frontend_dist=cfg.frontend_dist,
+        catalog_source=_open_catalog_source(cfg),
+        catalog_cache=cfg.catalog_cache,
+        evidence_store=_open_evidence_store(cfg),
+    )
+
+
+def create_app_from_env(
+    environ: Mapping[str, str] | None = None,  # Environment mapping; None reads os.environ
+) -> FastAPI:  # Configured FastAPI application built from PROVUI_* variables
+    """Create the provui FastAPI application from PROVUI_* environment variables."""
+    return _build_app_from_config(AppConfig.from_env(environ))
