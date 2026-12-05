@@ -223,15 +223,24 @@ def load_users_file(
         roles = entry.get("roles")
         if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles):
             raise ConfigError(f"users[{index}] in {file_path} must define roles as a list of strings")
-        groups = entry.get("groups") or []
+        raw_groups = entry.get("groups")
+        groups = [] if raw_groups is None else raw_groups
         if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
             raise ConfigError(f"users[{index}] in {file_path} must define groups as a list of strings")
+        user_id = entry.get("id")
+        actor = entry.get("actor")
+        org = entry.get("org")
+        raw_display = entry.get("display_name")
+        if not isinstance(user_id, str) or not isinstance(actor, str) or not isinstance(org, str):
+            raise ConfigError(f"users[{index}] in {file_path} must define id, actor and org as strings")
+        if raw_display is not None and not isinstance(raw_display, str):
+            raise ConfigError(f"users[{index}] in {file_path} must define display_name as a string")
         try:
             principal = Principal(
-                id=str(entry.get("id", "")),
-                actor=str(entry.get("actor", "")),
-                display_name=str(entry.get("display_name") or entry.get("id", "")),
-                org=str(entry.get("org", "")),
+                id=user_id,
+                actor=actor,
+                display_name=raw_display if raw_display else user_id,
+                org=org,
                 roles=tuple(roles),
                 groups=tuple(groups),
                 auth_source="password_file",
@@ -403,14 +412,14 @@ class PasswordFileAuthProvider(AuthProvider):
         self.session_ttl = session_ttl
         self.secure_cookie = secure_cookie
         self.reload_on_mtime = reload_on_mtime
-        self._stamp: tuple[int, int] | None = None
+        self._stamp: tuple[int, int, int] | None = None
         self._users: dict[str, UserRecord] = {}
         self._load_users()
 
-    def _file_stamp(self) -> tuple[int, int]:
-        """Return the modification time in nanoseconds and byte size of users_file."""
+    def _file_stamp(self) -> tuple[int, int, int]:
+        """Return the modification time, byte size and inode of users_file."""
         stat = self.users_file.stat()
-        return stat.st_mtime_ns, stat.st_size
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
 
     def _load_users(self) -> dict[str, UserRecord]:
         """Load or reload user records from users_file when needed."""

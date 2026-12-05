@@ -160,3 +160,23 @@ def test_entries_round_trip_through_etcd(etcd, tmp_path):
     acme = Catalog(src.load("acme"), cache_root=tmp_path, tenant="acme")
     assert str(acme.resolve("t://acme/mine/x/y").physical) == "s3-acme://acme-mine/x/y"
     assert str(acme.resolve("t://acme/shared/z").physical) == "s3://shared/z"
+
+
+def test_apps_round_trip_through_etcd(etcd, tmp_path):
+    cfg = {
+        "apps": {"app://mahacata/tours/dev/provcat": {"kind": "workflow", "description": "Catalog tour"}},
+        "tenants": {
+            "acme": {
+                "apps": {"app://acme/risk/prod/revenue": {"kind": "agent", "description": "Revenue assistant"}},
+            }
+        },
+        "admin": {
+            "apps": {"app://ops/admin/prod/watchdog": {"kind": "service", "description": "Watchdog"}},
+        },
+    }
+    src = EtcdConfig(etcd.url + "/p")
+    src.save(cfg)
+    assert {"/p/apps", "/p/tenants/acme/apps", "/p/admin/apps"} <= set(etcd.kv)
+    assert src.raw() == cfg
+    acme = Catalog.open(src, cache_root=tmp_path, tenant="acme")
+    assert set(acme.config["apps"]) == {"app://mahacata/tours/dev/provcat", "app://acme/risk/prod/revenue"}

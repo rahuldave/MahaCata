@@ -29,14 +29,35 @@ pointed at, and offline mode reads only the cache.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..cache import LocalCache
 from ..errors import ConfigError, StoreError
 from ..uri import Uri
 
-__all__ = ["DRIVERS", "Entry", "Store", "register_driver"]
+__all__ = ["DRIVERS", "CommitInfo", "Entry", "Store", "register_driver"]
+
+
+@dataclass(frozen=True)
+class CommitInfo:
+    """One commit entry returned by ``Catalog.log()``."""
+
+    id: str  # Commit identifier (hash or lakeFS commit ID)
+    message: str  # Commit message
+    time: str  # ISO 8601 UTC timestamp of the commit
+    parent: str | None = None  # Parent commit identifier, or None for the initial commit
+    metadata: dict[str, str] = field(default_factory=dict)  # Key-value metadata stored on the commit
+
+    def as_dict(self) -> dict[str, object]:  # Plain dict ready for JSON serialization
+        """Return this commit record as a JSON-serializable dictionary."""
+        return {
+            "id": self.id,
+            "message": self.message,
+            "time": self.time,
+            "parent": self.parent,
+            "metadata": dict(self.metadata),
+        }
 
 
 @dataclass(frozen=True)

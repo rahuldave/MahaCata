@@ -48,14 +48,16 @@ def _sqlite(store: EvidenceStore, what: str):
 
 
 def cmd_runs(args) -> int:
-    """List runs in the store, optionally filtered by input, experiment, or agent."""
+    """List runs in the store, optionally filtered by input, experiment, app, or agent."""
     store = store_of(args)
-    if sum(bool(x) for x in (args.reading, args.experiment, args.agent)) > 1:
-        raise ProveviError("give one of --reading, --experiment and --agent")
+    if sum(bool(x) for x in (args.reading, args.experiment, args.app, args.agent)) > 1:
+        raise ProveviError("give one of --reading, --experiment, --app and --agent")
     if args.reading:
         runs = _sqlite(store, "which runs read a URI").runs_reading(args.reading)
     elif args.experiment:
         runs = _sqlite(store, "which runs belong to an experiment").runs_of_experiment(args.experiment)
+    elif args.app:
+        runs = _sqlite(store, "which runs belong to an app").runs_of_app(args.app)
     elif args.agent:
         runs = _sqlite(store, "which runs are of an agent").runs_of_agent(args.agent)
     else:
@@ -66,9 +68,16 @@ def cmd_runs(args) -> int:
 
 
 def cmd_experiments(args) -> int:
-    """List the experiments recorded in the store."""
-    for e in _sqlite(store_of(args), "which experiments there are").experiments():
-        print(f"{e['uri']}  {_count(e['versions'], 'version')}, {_count(e['runs'], 'run')}")
+    """List the experiments recorded in the store, optionally filtered by app or type."""
+    rows = _sqlite(store_of(args), "which experiments there are").experiments(app=args.app, exp_type=args.type)
+    for e in rows:
+        tags = []
+        if e.get("app"):
+            tags.append(f"app={e['app']}")
+        if e.get("type"):
+            tags.append(f"type={e['type']}")
+        extra = f"  [{', '.join(tags)}]" if tags else ""
+        print(f"{e['uri']}  {_count(e['versions'], 'version')}, {_count(e['runs'], 'run')}{extra}")
     return 0
 
 
@@ -308,9 +317,13 @@ def main(
         help="only the runs that named this experiment, such as "
         "experiment://acme/risk/dev/credit/q, or one pinned version",
     )
+    r.add_argument("--app", metavar="URI", help="only the runs of this application, such as app://acme/risk/prod/bot")
     r.add_argument("--agent", metavar="NAME", help="only the runs of this agent class, such as acme/demo/dev/q")
     r.set_defaults(fn=cmd_runs)
-    sub.add_parser("experiments", help="list the experiments that runs named").set_defaults(fn=cmd_experiments)
+    exps = sub.add_parser("experiments", help="list the experiments that runs named")
+    exps.add_argument("--app", metavar="URI", help="only experiments belonging to this application URI")
+    exps.add_argument("--type", metavar="TAG", help="only experiments with this compatibility type tag")
+    exps.set_defaults(fn=cmd_experiments)
     x = sub.add_parser("experiment", help="show an experiment's versions and their runs")
     xs = x.add_subparsers(dest="what", required=True)
     xshow = xs.add_parser("show", help="show an experiment's versions and their runs")

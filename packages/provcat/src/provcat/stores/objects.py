@@ -86,7 +86,7 @@ from urllib.parse import quote
 from ..cache import LocalCache, find_twins
 from ..errors import NotFound, OfflineMiss, StoreError, UriError
 from ..uri import Selector, Uri
-from . import Entry, Store
+from . import CommitInfo, Entry, Store
 
 __all__ = ["ObjectStore"]
 
@@ -859,3 +859,49 @@ class ObjectStore(Store):
         for src, version, to in plan:
             self._copy(uri, bucket, src, version, to)
         return uri
+
+    def log(
+        self,
+        uri: Uri,  # Physical URI of a folder in the bucket, optionally with ?at=commit:ID
+        limit: int = 20,  # Maximum number of commits to return, newest first
+    ) -> list[CommitInfo]:  # Commit records, newest first
+        """List provcat commits recorded on a folder, newest first."""
+        if limit < 1:
+            raise UriError(f"{uri}: log limit must be at least 1")
+        start_cid: str | None = None
+        if uri.selector is not None:
+            if uri.selector.kind != "commit":
+                raise UriError(f"{uri}: commit log only supports ?at=commit:ID on {self.driver}")
+            start_cid = self._selector(uri).value
+        self._online(uri)
+        bucket, key = self.locate(uri.without_selector())
+        prefix = self._log_prefix(key)
+        out: list[CommitInfo] = []
+        matched_start = start_cid is None
+        for _, objects in self._pages(uri, bucket, prefix, delimiter=False):
+            for k, _, _ in objects:
+                name = k[len(prefix) :] if k.startswith(prefix) else ""
+                if not name.isdigit():
+                    raise StoreError(f"{uri}: {k} is not a commit log entry; {META} is damaged")
+                cid = self._read_small(uri, bucket, k).decode(errors="replace").strip()
+                if not _COMMIT_ID.fullmatch(cid):
+                    raise StoreError(f"{uri}: {k} does not hold a commit ID; {META} is damaged")
+                if not matched_start:
+                    if cid != start_cid:
+                        continue
+                    matched_start = True
+                m = self._manifest(uri, cid, None)
+                out.append(
+                    CommitInfo(
+                        id=cid,
+                        message=str(m.get("message") or ""),
+                        time=str(m.get("time") or ""),
+                        parent=m.get("parent"),
+                        metadata={str(mk): str(mv) for mk, mv in (m.get("metadata") or {}).items()},
+                    )
+                )
+                if len(out) >= limit:
+                    return out
+        if not matched_start:
+            raise NotFound(f"{uri}: commit {start_cid} not found in log")
+        return out

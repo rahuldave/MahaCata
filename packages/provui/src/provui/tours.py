@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
-__all__ = ["TOURS", "TourEntry", "get_tour", "list_tours"]
+from provevi.apps import AppManifest
+
+__all__ = ["TOURS", "TourEntry", "get_tour", "list_tours", "tour_app_uri", "tour_to_app_manifest"]
+
+_APP_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
 
 @dataclass(frozen=True)
@@ -14,6 +19,7 @@ class TourEntry:
     id: str  # Stable tour identifier used in API paths
     title: str  # Short human-readable title
     kind: str  # "tutorial" or "tour"
+    app_kind: str  # Catalog app:// manifest kind ("agent" or "workflow")
     package: str  # Primary package covered ("all", "provcat", "provrun", "provevi")
     script: str  # Relative path to the shell script inside the repository
     supports_online: bool  # True when the script accepts --online for live services
@@ -25,6 +31,8 @@ class TourEntry:
             "id": self.id,
             "title": self.title,
             "kind": self.kind,
+            "app_kind": self.app_kind,
+            "default_app_uri": tour_app_uri(self),
             "package": self.package,
             "script": self.script,
             "supports_online": self.supports_online,
@@ -38,6 +46,7 @@ TOURS: tuple[TourEntry, ...] = (
         id="tutorial",
         title="Overall MahaCata Tutorial",
         kind="tutorial",
+        app_kind="agent",
         package="all",
         script="tours/tutorial/run.sh",
         supports_online=True,
@@ -47,6 +56,7 @@ TOURS: tuple[TourEntry, ...] = (
         id="provcat-tutorial",
         title="provcat Tutorial",
         kind="tutorial",
+        app_kind="workflow",
         package="provcat",
         script="tours/provcat-tutorial/run.sh",
         supports_online=False,
@@ -56,6 +66,7 @@ TOURS: tuple[TourEntry, ...] = (
         id="provrun-tutorial",
         title="provrun Tutorial",
         kind="tutorial",
+        app_kind="agent",
         package="provrun",
         script="tours/provrun-tutorial/run.sh",
         supports_online=True,
@@ -65,6 +76,7 @@ TOURS: tuple[TourEntry, ...] = (
         id="provevi-tutorial",
         title="provevi Tutorial",
         kind="tutorial",
+        app_kind="agent",
         package="provevi",
         script="tours/provevi-tutorial/run.sh",
         supports_online=False,
@@ -74,6 +86,7 @@ TOURS: tuple[TourEntry, ...] = (
         id="provcat",
         title="provcat Tour",
         kind="tour",
+        app_kind="workflow",
         package="provcat",
         script="tours/provcat/run.sh",
         supports_online=True,
@@ -83,6 +96,7 @@ TOURS: tuple[TourEntry, ...] = (
         id="provrun",
         title="provrun Tour",
         kind="tour",
+        app_kind="agent",
         package="provrun",
         script="tours/provrun/run.sh",
         supports_online=True,
@@ -92,6 +106,7 @@ TOURS: tuple[TourEntry, ...] = (
         id="provevi",
         title="provevi Tour",
         kind="tour",
+        app_kind="agent",
         package="provevi",
         script="tours/provevi/run.sh",
         supports_online=False,
@@ -112,3 +127,32 @@ def get_tour(
 ) -> TourEntry | None:  # Matching TourEntry, or None when not found
     """Look up an allowlisted tutorial or tour by its identifier."""
     return _BY_ID.get(tour_id)
+
+
+def tour_app_uri(
+    entry: TourEntry,  # Allowlisted tutorial or tour entry
+    *,
+    org: str = "mahacata",  # Catalog org segment
+    team: str = "tours",  # Catalog team segment
+    env: str = "dev",  # Catalog environment segment
+) -> str:  # Logical app:// URI for this tutorial or tour
+    """Build the logical ``app://`` URI for a MahaCata tutorial or tour."""
+    for label, value in (("org", org), ("team", team), ("env", env)):
+        if not isinstance(value, str) or not _APP_SEGMENT_RE.fullmatch(value):
+            raise ValueError(f"invalid {label} segment {value!r}; expected lowercase letters, digits, '-' or '_'")
+    return f"app://{org}/{team}/{env}/{entry.id}"
+
+
+def tour_to_app_manifest(
+    entry: TourEntry,  # Allowlisted tutorial or tour entry
+    *,
+    owner: str = "mahacata",  # Owning team or actor email written to app.yaml
+) -> AppManifest:  # Validated AppManifest describing this tutorial or tour
+    """Build the ``app.yaml`` manifest for a MahaCata tutorial or tour."""
+    return AppManifest(
+        kind=entry.app_kind,
+        description=f"{entry.title}: {entry.summary}",
+        owner=owner,
+        entrypoint=entry.script,
+        supports_online=entry.supports_online,
+    )

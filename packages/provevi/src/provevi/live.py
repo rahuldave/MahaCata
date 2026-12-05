@@ -42,6 +42,7 @@ from .telemetry import (
     LEVELS,
     RUN_MODEL_KEYS,
     attributes_for,
+    plain_app,
     plain_attribute,
     plain_experiment,
     plain_name,
@@ -83,11 +84,15 @@ _NAME_KEYS = frozenset(
         "parent_span_id",
         "started_at",
         "parent_run",
+        "app_sha256",
+        "experiment_type",
     }
 )
 # The keys that hold an experiment's URI or pin, which show if plain_experiment
 # says so.
 _EXPERIMENT_KEYS = frozenset({"experiment", "experiment_pin"})
+# The keys that hold an application URI, which show if plain_app says so.
+_APP_KEYS = frozenset({"app", "experiment_app"})
 # The keys whose numbers a viewer at usage may see: counts and timings.
 _USAGE_KEYS = frozenset(
     {
@@ -133,6 +138,8 @@ def _shown_data(event: EvidenceEvent, level: str) -> dict:
         elif k in _NAME_KEYS and not _number(v) and plain_attribute(k, v, model_keys=RUN_MODEL_KEYS):
             data[k] = v
         elif k in _EXPERIMENT_KEYS and plain_experiment(v):
+            data[k] = v
+        elif k in _APP_KEYS and plain_app(v):
             data[k] = v
     return data
 

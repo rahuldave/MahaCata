@@ -19,6 +19,7 @@ An ``Experiment`` is a catalog object that runs name; ``write_experiment``
 and ``read_experiment`` write it and read it at a pin, through provcat.
 """
 
+from .apps import APP_KINDS, AppManifest, AppRecord, delete_app, list_apps, read_app, write_app
 from .checks import (
     ENDINGS,
     RunCheck,
@@ -34,7 +35,14 @@ from .checks import (
 )
 from .errors import CannotReadBack, EvidenceError, ProveviError, RunNotFound
 from .events import CONFIDENCE, EvidenceEvent, canonical, now, sha256_bytes
-from .experiments import KINDS, Experiment, PinnedExperiment, read_experiment, write_experiment
+from .experiments import (
+    KINDS,
+    Experiment,
+    PinnedExperiment,
+    experiments_compatible,
+    read_experiment,
+    write_experiment,
+)
 from .live import answer_of, payload_of, replay, shown_at
 from .runs import default_runs_root, find_run, list_runs
 from .sqlite import SCHEMA_VERSION, SqliteRecord, SqliteRunWriter, SqliteStore
@@ -53,6 +61,7 @@ from .telemetry import (
     distribution_of,
     normal_endpoint,
     otlp_traces_target,
+    plain_app,
     plain_attribute,
     plain_experiment,
     plain_name,
@@ -117,9 +126,17 @@ __all__ = [
     "verify_outputs",
     "verify_run",
     "verify_store_copy",
+    "APP_KINDS",
+    "AppManifest",
+    "AppRecord",
+    "delete_app",
+    "list_apps",
+    "read_app",
+    "write_app",
     "KINDS",
     "Experiment",
     "PinnedExperiment",
+    "experiments_compatible",
     "read_experiment",
     "write_experiment",
     "BLOCKED",
@@ -136,6 +153,7 @@ __all__ = [
     "distribution_of",
     "normal_endpoint",
     "otlp_traces_target",
+    "plain_app",
     "plain_attribute",
     "plain_experiment",
     "plain_name",

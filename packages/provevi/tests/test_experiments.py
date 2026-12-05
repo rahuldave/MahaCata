@@ -210,6 +210,8 @@ def test_two_runs_of_one_version_name_one_pin_and_a_change_names_a_new_one(catal
         {
             "id": "acme/risk/dev/credit/q",
             "uri": EXP,
+            "app": None,
+            "type": None,
             "first_run": run_id(1),
             "created_at": "2026-11-05T00:00:00.000000Z",
             "versions": 2,
@@ -365,7 +367,7 @@ def test_an_older_store_s_experiments_become_agent_classes_and_its_runs_still_ve
     with pytest.raises(ProveviError, match="schema version 1"):
         SqliteStore(path, create=False)  # reading never migrates
     store = SqliteStore(path)
-    assert provevi.sqlite.schema_version(sqlite3.connect(path)) == 2
+    assert provevi.sqlite.schema_version(sqlite3.connect(path)) == provevi.sqlite.SCHEMA_VERSION
     assert [(a["id"], a["versions"], a["runs"]) for a in store.agents()] == [("acme/demo/dev/q", 2, 3)]
     assert store.agent("acme/demo/dev/q")["first_run"] == run_id(1)
     assert store.experiments() == [] and store.runs_of_agent("acme/demo/dev/q") == [run_id(n) for n in (1, 2, 3)]
@@ -399,3 +401,554 @@ def test_prove_lists_and_shows_experiments_and_agents(catalog, tmp_path, capsys)
     assert main(s + ["experiment", "show", "experiment://acme/risk/dev/credit/none"]) == 1
     assert "no run in the store names" in capsys.readouterr().err
     assert main(s + ["agent", "show", "acme/demo/dev/none"]) == 1
+
+
+def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys):
+    from provevi import EvidenceEvent, experiments_compatible, plain_app, shown_at
+
+    # Unset app and type produce byte-identical YAML to legacy experiments.
+    legacy = Experiment("agent-eval", "Legacy check", (), ("accuracy",))
+    assert "app:" not in legacy.to_bytes().decode() and "type:" not in legacy.to_bytes().decode()
+
+    app_uri = "app://acme/risk/prod/revenue-assistant"
+    other_app = "app://acme/risk/prod/other-app"
+    base_exp = Experiment("agent-eval", "Baseline prod", (), ("accuracy",), app=app_uri, type="revenue-qa")
+    canary_exp = Experiment("agent-eval", "Canary v2", (), ("accuracy",), app=app_uri)
+    standalone_same_type = Experiment("agent-eval", "Offline bench", (), ("accuracy",), type="revenue-qa")
+    unrelated_exp = Experiment("agent-eval", "Unrelated", (), ("f1",), app=other_app, type="triage")
+
+    # Roundtrip preserves app and type.
+    assert Experiment.from_bytes(base_exp.to_bytes()) == base_exp
+    assert base_exp.to_dict()["app"] == app_uri and base_exp.to_dict()["type"] == "revenue-qa"
+
+    # Validation errors for bad app / type.
+    for kwargs, match in [
+        ({"app": "data://acme/x"}, "must be an app:// URI"),
+        ({"app": "app://acme/a/../b"}, "is not a valid URI"),
+        ({"app": f"{app_uri}?at=branch:main"}, "must not carry a \\?at= selector"),
+        ({"app": "app://acme"}, "must include an org"),
+        ({"type": "   "}, "non-empty single-line text"),
+        ({"type": "a\nb"}, "non-empty single-line text"),
+    ]:
+        with pytest.raises(ProveviError, match=match):
+            Experiment("agent-eval", "Desc", **kwargs)
+
+    # experiments_compatible checks URI, same app, or same type.
+    p_base = write_experiment(catalog, "experiment://acme/risk/prod/revenue/base", base_exp, "v1")
+    p_canary = write_experiment(catalog, "experiment://acme/risk/prod/revenue/canary", canary_exp, "v1")
+    p_bench = write_experiment(catalog, "experiment://acme/risk/dev/revenue/bench", standalone_same_type, "v1")
+    p_other = write_experiment(catalog, "experiment://acme/risk/prod/other/triage", unrelated_exp, "v1")
+
+    assert experiments_compatible(p_base, p_base)
+    assert experiments_compatible(p_base, p_canary)  # same app
+    assert experiments_compatible(p_base, p_bench)  # same type
+    assert not experiments_compatible(p_base, p_other)
+    assert not experiments_compatible(p_canary, p_bench)  # different app, canary has no type
+    assert experiments_compatible(base_exp, canary_exp)
+    assert experiments_compatible({"uri": "experiment://a/b"}, {"uri": "experiment://a/b"})
+    with pytest.raises(ProveviError, match="cannot check compatibility"):
+        experiments_compatible(base_exp, 123)  # type: ignore[arg-type]
+
+    # SqliteStore records app_uri, app_sha256, experiment app & type across versions and supports comparability queries.
+    store = SqliteStore(tmp_path / "v3.db")
+
+    def _record_run(rid, *, pinned=None, app=None, app_sha=None):
+        data = {"org": "acme", "domain": "risk", "env": "prod", "agent": "q", "mode": "lenient", "spec": SPEC}
+        if app is not None:
+            data["app"] = app
+            if app_sha is not None:
+                data["app_sha256"] = app_sha
+        if pinned is not None:
+            data["experiment"] = pinned.uri
+            data["experiment_pin"] = pinned.pin
+            data["experiment_sha256"] = pinned.sha256
+            if pinned.experiment.app is not None:
+                data["experiment_app"] = pinned.experiment.app
+            if pinned.experiment.type is not None:
+                data["experiment_type"] = pinned.experiment.type
+        folder = tmp_path / "runs" / rid / "evidence"
+        w = store.open_run(rid, folder)
+        e0 = EvidenceEvent(
+            rid, 0, "2026-11-05T00:00:00.000000Z", "run_created", "RunContext", "you@example.com", data=data
+        )
+        e1 = EvidenceEvent(
+            rid,
+            1,
+            "2026-11-05T00:00:01.000000Z",
+            "run_completed",
+            "RunContext",
+            "you@example.com",
+            data={"status": "completed"},
+            prev=sha256_bytes(e0.line().encode()),
+        )
+        for ev in (e0, e1):
+            w.append(ev.line())
+        w.seal(
+            {
+                "run_id": rid,
+                "events": 2,
+                "last": sha256_bytes(e1.line().encode()),
+                "complete": True,
+                "payloads": [],
+            }
+        )
+        return e0
+
+    e0 = _record_run(run_id(1), pinned=p_base, app=app_uri, app_sha="a" * 64)
+    _record_run(run_id(2), pinned=p_canary, app=app_uri, app_sha="a" * 64)
+    _record_run(run_id(3), pinned=p_bench)
+    _record_run(run_id(4), pinned=p_other, app=other_app)
+    # Updating p_base to v2 with a different type must NOT break verification of run 1!
+    p_base_v2 = write_experiment(
+        catalog,
+        p_base.uri,
+        Experiment("agent-eval", "Baseline v2", (), ("accuracy",), app=app_uri, type="revenue-qa-v2"),
+        "v2",
+    )
+    _record_run(run_id(5), pinned=p_base_v2, app=app_uri, app_sha="a" * 64)
+    for n in (1, 2, 3, 4, 5):
+        chk = verify_run(tmp_path / "runs" / run_id(n), catalog=catalog, store=store)
+        assert chk.ok, chk.problems
+
+    assert store.run(run_id(1))["app_uri"] == app_uri
+    assert store.run(run_id(1))["app_sha256"] == "a" * 64
+    assert store.runs_of_app(app_uri) == [run_id(1), run_id(2), run_id(5)]
+    assert store.runs_of_experiments([p_base.uri, p_canary.uri]) == [run_id(1), run_id(2), run_id(5)]
+    assert store.runs_of_experiments([]) == []
+    assert [e["uri"] for e in store.experiments(app=app_uri)] == [p_base.uri, p_canary.uri]
+    assert [e["uri"] for e in store.experiments(exp_type="revenue-qa")] == [p_bench.uri]
+    assert [e["uri"] for e in store.comparable_experiments(p_canary.uri)] == [p_base.uri]
+    p_bench2 = write_experiment(
+        catalog,
+        "experiment://acme/risk/dev/revenue/bench-2",
+        Experiment("agent-eval", "Offline bench 2", (), ("accuracy",), type="revenue-qa"),
+        "v1",
+    )
+    _record_run(run_id(7), pinned=p_bench2)
+    assert [e["uri"] for e in store.comparable_experiments(p_bench.uri)] == [p_bench2.uri]
+    assert store.comparable_experiments("experiment://acme/risk/prod/missing/none") == []
+    # Standalone experiment with neither app nor type has no comparable experiments.
+    p_plain = write_experiment(catalog, "experiment://acme/risk/dev/solo/plain", legacy, "v1")
+    _record_run(run_id(6), pinned=p_plain)
+    assert store.comparable_experiments(p_plain.uri) == []
+
+    # Telemetry plain_app + live filtering below bodies.
+    assert plain_app(app_uri)
+    assert not plain_app(f"{app_uri}?at=branch:main")
+    assert not plain_app("https://example.com/a")
+    shown_names = shown_at(e0, "names")
+    assert shown_names is not None
+    assert shown_names["data"]["app"] == app_uri
+    assert shown_names["data"]["experiment_app"] == app_uri
+    assert shown_names["data"]["experiment_type"] == "revenue-qa"
+
+    # CLI flags: prove runs --app and prove experiments --app / --type.
+    cli_base = ["--runs", str(tmp_path / "runs"), "--store", f"sqlite:///{store.path}"]
+    assert main(cli_base + ["runs", "--app", app_uri]) == 0
+    assert capsys.readouterr().out.split() == [run_id(1), run_id(2), run_id(5)]
+    assert main(cli_base + ["experiments", "--app", app_uri]) == 0
+    exp_out = capsys.readouterr().out
+    assert p_base.uri in exp_out and p_canary.uri in exp_out and f"app={app_uri}" in exp_out
+    assert main(cli_base + ["experiments", "--type", "revenue-qa"]) == 0
+    type_out = capsys.readouterr().out
+    assert p_bench.uri in type_out and "type=revenue-qa" in type_out
+
+    # Schema v2 -> v3 migration backfills app_uri / app_sha256 / experiment app & type from run_created.
+    v2_path = tmp_path / "v2-upgrade.db"
+    conn = provevi.sqlite.connect(v2_path)
+    try:
+        for ver in (1, 2):
+            for step in provevi.sqlite.MIGRATIONS[ver]:
+                if callable(step):
+                    step(conn)
+                else:
+                    conn.execute(step)
+        conn.execute("INSERT OR REPLACE INTO provevi_meta VALUES ('schema_version', '2')")
+        # Seed a v2 run whose run_created event carries app/experiment_app/experiment_type plus one malformed line.
+        conn.execute(
+            "INSERT INTO provevi_runs (run_id, experiment_id, experiment_pin, experiment_sha256, status, started_at, "
+            "folder) VALUES (?, ?, ?, ?, 'completed', ?, ?)",
+            (run_id(1), "acme/risk/prod/revenue/base", p_base.pin, p_base.sha256, e0.time, str(tmp_path)),
+        )
+        conn.execute(
+            "INSERT INTO provevi_experiments (id, uri, first_run, created_at) VALUES (?, ?, ?, ?)",
+            ("acme/risk/prod/revenue/base", p_base.uri, run_id(1), e0.time),
+        )
+        conn.execute(
+            "INSERT INTO provevi_experiment_versions (experiment_id, pin, sha256, first_run, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("acme/risk/prod/revenue/base", p_base.pin, p_base.sha256, run_id(1), e0.time),
+        )
+        conn.execute(
+            "INSERT INTO provevi_events VALUES (?, 0, ?, ?, 'run_created', 'RunContext', 'you@example.com', "
+            "?, NULL, 'exact', NULL, NULL, NULL)",
+            (run_id(1), e0.line(), e0.time, "{}"),
+        )
+        conn.execute(
+            "INSERT INTO provevi_events VALUES ('bad-run', 0, 'not-json', ?, 'run_created', 'RunContext', "
+            "'you', '{}', NULL, 'exact', NULL, NULL, NULL)",
+            (e0.time,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    migrated = SqliteStore(v2_path)
+    assert migrated.run(run_id(1))["app_uri"] == app_uri
+    assert migrated.experiment(p_base.uri)["app"] == app_uri
+    assert migrated.experiment(p_base.uri)["type"] == "revenue-qa"
+
+    # Regression #7: v1 -> v2 -> v3 migration succeeds when v1 DB already has an experiment run.
+    v1_path = tmp_path / "v1-upgrade.db"
+    conn = provevi.sqlite.connect(v1_path)
+    try:
+        for step in provevi.sqlite.MIGRATIONS[1]:
+            if callable(step):
+                step(conn)
+            else:
+                conn.execute(step)
+        conn.execute("INSERT OR REPLACE INTO provevi_meta VALUES ('schema_version', '1')")
+        conn.execute(
+            "INSERT INTO provevi_runs (run_id, experiment_id, status, started_at, folder) "
+            "VALUES (?, ?, 'completed', ?, ?)",
+            (run_id(1), "acme/risk/prod/q", e0.time, str(tmp_path)),
+        )
+        conn.execute(
+            "INSERT INTO provevi_experiments (id, uri, org, domain, env, name, created_at) "
+            "VALUES (?, ?, 'acme', 'risk', 'prod', 'q', ?)",
+            ("acme/risk/prod/q", "experiment://acme/risk/prod/q", e0.time),
+        )
+        conn.execute(
+            "INSERT INTO provevi_events VALUES (?, 0, ?, ?, 'run_created', 'RunContext', 'you@example.com', "
+            "?, NULL, 'exact', NULL, NULL, NULL)",
+            (run_id(1), e0.line(), e0.time, "{}"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    migrated_v1 = SqliteStore(v1_path)
+    assert migrated_v1.run(run_id(1))["app_uri"] == app_uri
+    assert migrated_v1.experiment(p_base.uri)["app"] == app_uri
+    assert migrated_v1.experiment(p_base.uri)["type"] == "revenue-qa"
+
+    # Regression #8: v2 -> v3 clears provevi_experiments.(app_uri, exp_type) when newer version drops them.
+    p_base_v3 = write_experiment(
+        catalog,
+        p_base.uri,
+        Experiment("agent-eval", "Baseline v3 standalone", (), ("accuracy",)),
+        "v3",
+    )
+    e0_v3 = EvidenceEvent(
+        run_id(2),
+        0,
+        "2026-11-05T00:01:00.000000Z",
+        "run_created",
+        "RunContext",
+        "you@example.com",
+        data={
+            "org": "acme",
+            "domain": "risk",
+            "env": "prod",
+            "agent": "q",
+            "mode": "lenient",
+            "spec": SPEC,
+            "experiment": p_base_v3.uri,
+            "experiment_pin": p_base_v3.pin,
+            "experiment_sha256": p_base_v3.sha256,
+        },
+    )
+    v2_clear_path = tmp_path / "v2-clear.db"
+    conn = provevi.sqlite.connect(v2_clear_path)
+    try:
+        for ver in (1, 2):
+            for step in provevi.sqlite.MIGRATIONS[ver]:
+                if callable(step):
+                    step(conn)
+                else:
+                    conn.execute(step)
+        conn.execute("INSERT OR REPLACE INTO provevi_meta VALUES ('schema_version', '2')")
+        conn.execute(
+            "INSERT INTO provevi_experiments (id, uri, first_run, created_at) VALUES (?, ?, ?, ?)",
+            ("acme/risk/prod/revenue/base", p_base.uri, run_id(1), e0.time),
+        )
+        for rid, pin_obj, ev in [(run_id(1), p_base, e0), (run_id(2), p_base_v3, e0_v3)]:
+            conn.execute(
+                "INSERT INTO provevi_runs (run_id, experiment_id, experiment_pin, experiment_sha256, status, "
+                "started_at, folder) VALUES (?, ?, ?, ?, 'completed', ?, ?)",
+                (rid, "acme/risk/prod/revenue/base", pin_obj.pin, pin_obj.sha256, ev.time, str(tmp_path)),
+            )
+            conn.execute(
+                "INSERT INTO provevi_experiment_versions (experiment_id, pin, sha256, first_run, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("acme/risk/prod/revenue/base", pin_obj.pin, pin_obj.sha256, rid, ev.time),
+            )
+            conn.execute(
+                "INSERT INTO provevi_events VALUES (?, 0, ?, ?, 'run_created', 'RunContext', 'you@example.com', "
+                "?, NULL, 'exact', NULL, NULL, NULL)",
+                (rid, ev.line(), ev.time, "{}"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+    migrated_clear = SqliteStore(v2_clear_path)
+    assert migrated_clear.experiment(p_base.uri)["app"] is None
+    assert migrated_clear.experiment(p_base.uri)["type"] is None
+
+    # Regression #9: runs_of_app does NOT misattribute v1 runs when v2 reassigns the experiment to another app.
+    store_rebind = SqliteStore(tmp_path / "rebind.db")
+    p_move_v1 = write_experiment(
+        catalog,
+        "experiment://acme/risk/prod/revenue/movable",
+        Experiment("agent-eval", "v1 under app A", (), ("accuracy",), app=app_uri),
+        "v1",
+    )
+    p_move_v2 = write_experiment(
+        catalog,
+        "experiment://acme/risk/prod/revenue/movable",
+        Experiment("agent-eval", "v2 under app B", (), ("accuracy",), app=other_app),
+        "v2",
+    )
+    for rid_num, pinned_obj in [(10, p_move_v1), (11, p_move_v2)]:
+        rid = run_id(rid_num)
+        data = {
+            "org": "acme",
+            "domain": "risk",
+            "env": "prod",
+            "agent": "q",
+            "mode": "lenient",
+            "spec": SPEC,
+            "experiment": pinned_obj.uri,
+            "experiment_pin": pinned_obj.pin,
+            "experiment_sha256": pinned_obj.sha256,
+            "experiment_app": pinned_obj.experiment.app,
+        }
+        w = store_rebind.open_run(rid, tmp_path / "runs" / rid / "evidence")
+        ev0 = EvidenceEvent(rid, 0, "2026-11-05T00:00:00.000000Z", "run_created", "RunContext", "u", data=data)
+        ev1 = EvidenceEvent(
+            rid,
+            1,
+            "2026-11-05T00:00:01.000000Z",
+            "run_completed",
+            "RunContext",
+            "u",
+            data={"status": "completed"},
+            prev=sha256_bytes(ev0.line().encode()),
+        )
+        w.append(ev0.line())
+        w.append(ev1.line())
+        w.seal(
+            {"run_id": rid, "events": 2, "last": sha256_bytes(ev1.line().encode()), "complete": True, "payloads": []}
+        )
+    assert store_rebind.runs_of_app(app_uri) == [run_id(10)]
+    assert store_rebind.runs_of_app(other_app) == [run_id(11)]
+
+    # Regression #10: verify_run catches forged experiment_app/type/app mismatch, orphans, and SQLite tampering.
+    from provevi.experiments import experiment_problems
+
+    assert any("without an experiment" in p for p in experiment_problems(catalog, {"experiment_type": "orphan"}))
+    bad_store = SqliteStore(tmp_path / "bad-runs.db")
+    for rid_num, bad_data, expected_msg in [
+        (
+            20,
+            {
+                "org": "acme",
+                "domain": "risk",
+                "env": "prod",
+                "agent": "q",
+                "mode": "lenient",
+                "spec": SPEC,
+                "experiment": p_base.uri,
+                "experiment_pin": p_base.pin,
+                "experiment_sha256": p_base.sha256,
+                "experiment_app": other_app,
+                "experiment_type": "revenue-qa",
+            },
+            "experiment_app",
+        ),
+        (
+            21,
+            {
+                "org": "acme",
+                "domain": "risk",
+                "env": "prod",
+                "agent": "q",
+                "mode": "lenient",
+                "spec": SPEC,
+                "experiment": p_base.uri,
+                "experiment_pin": p_base.pin,
+                "experiment_sha256": p_base.sha256,
+                "experiment_app": app_uri,
+                "experiment_type": "forged-type",
+            },
+            "experiment_type",
+        ),
+        (
+            22,
+            {
+                "org": "acme",
+                "domain": "risk",
+                "env": "prod",
+                "agent": "q",
+                "mode": "lenient",
+                "spec": SPEC,
+                "app": other_app,
+                "experiment": p_base.uri,
+                "experiment_pin": p_base.pin,
+                "experiment_sha256": p_base.sha256,
+                "experiment_app": app_uri,
+                "experiment_type": "revenue-qa",
+            },
+            "belongs to",
+        ),
+        (
+            23,
+            {
+                "org": "acme",
+                "domain": "risk",
+                "env": "prod",
+                "agent": "q",
+                "mode": "lenient",
+                "spec": SPEC,
+                "experiment_type": "orphan-type",
+            },
+            "without an experiment",
+        ),
+    ]:
+        rid = run_id(rid_num)
+        folder = tmp_path / "runs" / rid / "evidence"
+        w = bad_store.open_run(rid, folder)
+        ev0 = EvidenceEvent(rid, 0, "2026-11-05T00:00:00.000000Z", "run_created", "RunContext", "u", data=bad_data)
+        ev1 = EvidenceEvent(
+            rid,
+            1,
+            "2026-11-05T00:00:01.000000Z",
+            "run_completed",
+            "RunContext",
+            "u",
+            data={"status": "completed"},
+            prev=sha256_bytes(ev0.line().encode()),
+        )
+        w.append(ev0.line())
+        w.append(ev1.line())
+        w.seal(
+            {"run_id": rid, "events": 2, "last": sha256_bytes(ev1.line().encode()), "complete": True, "payloads": []}
+        )
+        chk = verify_run(tmp_path / "runs" / rid, catalog=catalog)
+        assert not chk.ok
+        assert any(expected_msg in p for p in chk.problems), chk.problems
+
+    # SQLite tamper of provevi_experiments.(app_uri, exp_type) is caught on latest run of that experiment.
+    tamper_conn = provevi.sqlite.connect(store.path)
+    try:
+        tamper_conn.execute(
+            "UPDATE provevi_experiments SET app_uri = ?, exp_type = ? WHERE uri = ?",
+            (other_app, "tampered", p_base.uri),
+        )
+        tamper_conn.commit()
+    finally:
+        tamper_conn.close()
+    tampered_chk = verify_run(tmp_path / "runs" / run_id(5), catalog=catalog, store=store)
+    assert not tampered_chk.ok
+    assert any("is missing or differs from the run's" in p for p in tampered_chk.problems), tampered_chk.problems
+
+    # Round 2 regression #1: equal-timestamp tie-break and out-of-order concurrent writes verify cleanly.
+    race_store = SqliteStore(tmp_path / "race.db")
+    p_race_v1 = write_experiment(
+        catalog,
+        "experiment://acme/risk/prod/revenue/race",
+        Experiment("agent-eval", "Race v1", (), ("accuracy",), app=app_uri, type="type-v1"),
+        "v1",
+    )
+    p_race_v2 = write_experiment(
+        catalog,
+        "experiment://acme/risk/prod/revenue/race",
+        Experiment("agent-eval", "Race v2", (), ("accuracy",), app=app_uri, type="type-v2"),
+        "v2",
+    )
+
+    def _write_race_run(st: SqliteStore, rid: str, ts: str, pinned_obj) -> None:
+        data = {
+            "org": "acme",
+            "domain": "risk",
+            "env": "prod",
+            "agent": "q",
+            "mode": "lenient",
+            "spec": SPEC,
+            "app": app_uri,
+            "experiment": pinned_obj.uri,
+            "experiment_pin": pinned_obj.pin,
+            "experiment_sha256": pinned_obj.sha256,
+            "experiment_app": pinned_obj.experiment.app,
+            "experiment_type": pinned_obj.experiment.type,
+        }
+        w = st.open_run(rid, tmp_path / "runs" / rid / "evidence")
+        ev0 = EvidenceEvent(rid, 0, ts, "run_created", "RunContext", "u", data=data)
+        ev1 = EvidenceEvent(
+            rid,
+            1,
+            ts,
+            "run_completed",
+            "RunContext",
+            "u",
+            data={"status": "completed"},
+            prev=sha256_bytes(ev0.line().encode()),
+        )
+        w.append(ev0.line())
+        w.append(ev1.line())
+        w.seal(
+            {"run_id": rid, "events": 2, "last": sha256_bytes(ev1.line().encode()), "complete": True, "payloads": []}
+        )
+
+    # Equal timestamp where second commit has smaller run_id: larger run_id wins consistently.
+    rid_high = "run-20261105T000000Z-ffffffff"
+    rid_low = "run-20261105T000000Z-11111111"
+    _write_race_run(race_store, rid_high, "2026-11-05T00:00:00.000000Z", p_race_v1)
+    _write_race_run(race_store, rid_low, "2026-11-05T00:00:00.000000Z", p_race_v2)
+    assert race_store.experiment(p_race_v1.uri)["type"] == "type-v1"
+    for rid in (rid_high, rid_low):
+        chk = verify_run(tmp_path / "runs" / rid, catalog=catalog, store=race_store)
+        assert chk.ok, chk.problems
+
+    # Concurrent out-of-order commit: T2 commits before T1; T2's metadata stays and both verify cleanly.
+    race_store2 = SqliteStore(tmp_path / "race2.db")
+    rid_t2 = "run-20261105T000002Z-00000002"
+    rid_t1 = "run-20261105T000001Z-00000001"
+    _write_race_run(race_store2, rid_t2, "2026-11-05T00:00:02.000000Z", p_race_v2)
+    _write_race_run(race_store2, rid_t1, "2026-11-05T00:00:01.000000Z", p_race_v1)
+    assert race_store2.experiment(p_race_v1.uri)["type"] == "type-v2"
+    for rid in (rid_t2, rid_t1):
+        chk = verify_run(tmp_path / "runs" / rid, catalog=catalog, store=race_store2)
+        assert chk.ok, chk.problems
+
+    # Round 2 regression #2: runs_of_experiments enforces experiments_compatible and sorts chronologically.
+    chrono_store = SqliteStore(tmp_path / "chrono.db")
+    _write_race_run(chrono_store, "run-20261105T000000Z-zzzzzzzz", "2026-11-05T00:00:01.000000Z", p_base)
+    _write_race_run(chrono_store, "run-20261105T000000Z-aaaaaaaa", "2026-11-05T00:00:02.000000Z", p_canary)
+    _write_race_run(chrono_store, "run-20261105T000000Z-bbbbbbbb", "2026-11-05T00:00:03.000000Z", p_other)
+    with pytest.raises(ProveviError, match="not compatible"):
+        chrono_store.runs_of_experiments([p_base.uri, p_other.uri])
+    with pytest.raises(ProveviError, match="not compatible"):
+        store.runs_of_experiments([p_canary.uri, p_bench.uri])
+    # Later started_at with smaller run_id still sorts after earlier started_at.
+    assert chrono_store.runs_of_experiments([p_base.uri, p_canary.uri]) == [
+        "run-20261105T000000Z-zzzzzzzz",
+        "run-20261105T000000Z-aaaaaaaa",
+    ]
+
+    # Defensive coverage: invalid experiment.yaml matching its digest and malformed latest event line in SQLite.
+    bad_yaml_uri = "experiment://acme/risk/prod/revenue/bad-yaml"
+    bad_bytes = b"kind: invalid\n"
+    catalog.put(f"{bad_yaml_uri}/experiment.yaml", bad_bytes)
+    bad_pin = f"{bad_yaml_uri}?at={str(catalog.commit(bad_yaml_uri, 'bad yaml')).split('?at=', 1)[1]}"
+    bad_probs = experiment_problems(
+        catalog,
+        {"experiment": bad_yaml_uri, "experiment_pin": bad_pin, "experiment_sha256": sha256_bytes(bad_bytes)},
+    )
+    assert any("experiment's kind is" in p for p in bad_probs), bad_probs
+
+    corrupt_conn = provevi.sqlite.connect(race_store2.path)
+    try:
+        corrupt_conn.execute("UPDATE provevi_events SET line = 'not-json' WHERE run_id = ? AND seq = 0", (rid_t2,))
+        corrupt_conn.commit()
+    finally:
+        corrupt_conn.close()
+    assert any("is missing or differs from the run's" in p for p in race_store2.read_run(rid_t1).problems())

@@ -70,6 +70,7 @@ __all__ = [
     "load_yaml",
     "normal_endpoint",
     "otlp_traces_target",
+    "plain_app",
     "plain_attribute",
     "plain_experiment",
     "plain_name",
@@ -423,6 +424,25 @@ def plain_experiment(
         return False
     path = value[len("experiment://") :].split("?", 1)[0]
     # A host's name is caught only before a "/", so each part is tested with one after it.
+    return (
+        plain_name(path, declared=[path])
+        and plain_name(path + "/x", declared=[path + "/x"])
+        and all(plain_name(p) for p in path.split("/"))
+    )
+
+
+_APP_URI = re.compile(r"app://[A-Za-z0-9_.:/@+=-]{1,200}")
+
+
+def plain_app(
+    value: Any,  # An application URI, from an event's data
+) -> bool:  # Whether a place below bodies may get the value
+    """Tell whether an ``app://`` URI is safe to expose below ``bodies``.
+
+    Its path, and each part of it, must be a plain name with no query or fragment."""
+    if not isinstance(value, str) or _APP_URI.fullmatch(value) is None or "?" in value or "#" in value:
+        return False
+    path = value[len("app://") :]
     return (
         plain_name(path, declared=[path])
         and plain_name(path + "/x", declared=[path + "/x"])

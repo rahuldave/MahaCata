@@ -37,6 +37,9 @@ def cmd_run(args) -> int:
     rf = RunFile.load(args.runfile)
     catalog = Catalog.open(args.config, tenant=args.tenant)
     store = provevi.open_store(args.store) if args.store else None
+    extra: dict[str, str] = {}
+    if args.app:
+        extra["app"] = args.app
     outcome = run_file_sync(
         rf,
         catalog=catalog,
@@ -46,6 +49,7 @@ def cmd_run(args) -> int:
         store=store,
         policy=args.policy,
         parent_run=args.parent_run,
+        **extra,
     )
     print(json.dumps(outcome.to_dict(), indent=2))
     return 0 if outcome.status == "completed" else 1
@@ -85,6 +89,10 @@ def main(
         "--policy",
         help="the operator's telemetry policy file; by default the file that "
         "PROVRUN_TELEMETRY_POLICY names, else a policy that approves nothing",
+    )
+    r.add_argument(
+        "--app",
+        help="the cataloged application URI (app://org/team/env/name) this run belongs to",
     )
     r.add_argument(
         "--parent-run",

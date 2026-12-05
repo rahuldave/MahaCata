@@ -1,0 +1,1546 @@
+"""Guarded Phase 2 API endpoints for provcat catalog, app:// manifests and lineage."""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import ipaddress
+import json
+import re
+import socket
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import quote, urlsplit, urlunsplit
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+
+from provcat import (
+    Catalog,
+    ConfigError,
+    ConfigSource,
+    EtcdConfig,
+    NotFound,
+    OfflineMiss,
+    ResolveError,
+    StoreError,
+    UriError,
+    YamlConfig,
+)
+from provcat.config import view as config_view
+from provcat.hooks import AccessDenied
+from provcat.resolver import TemplateResolver
+from provcat.stores import DEFAULT_STORES, Store, make_store
+from provcat.uri import _SAFE, _SCHEME, parse, parse_selector
+from provevi import (
+    AppManifest,
+    ProveviError,
+    SqliteStore,
+    delete_app,
+    list_apps as list_config_apps,
+    read_app,
+    write_app,
+)
+from provrun.access import Grant
+
+from .broker import ActionRequest, PermissionBroker
+from .errors import AccessForbiddenError
+from .guard import api_router, current_grant, current_principal, require
+from .identity import ROLES, Principal
+from .tours import get_tour, list_tours, tour_app_uri, tour_to_app_manifest
+
+__all__ = ["catalog_api_router", "sanitize_store_options"]
+
+_SECRET_TOKENS = ("secret", "token", "password", "passwd", "key", "auth", "credential", "sas", "cookie")
+_MAX_PREVIEW_BYTES = 262_144
+_DEFAULT_PREVIEW_BYTES = 65_536
+_MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+_MAX_APPS_SCAN = 200
+_MAX_APPS_VISITS = 500
+_INTERPOLATION_RE = re.compile(r"\$\{")
+_PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
+_APP_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+_WEB_STORE_DRIVERS = frozenset({"s3", "lakefs", "gcs", "azure", "github", "hf"})
+_FORBIDDEN_WEB_STORE_OPTIONS = frozenset(
+    {"driver", "root", "token_env", "connection_string_env", "profile", "use_gh_cli"}
+)
+_URL_STORE_OPTIONS = frozenset({"endpoint_url", "api_url", "endpoint", "account_url"})
+_BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal"})
+
+
+def _redact_url_userinfo(value: str) -> str:
+    """Strip embedded username or password from a URL string when present."""
+    if "://" not in value or "@" not in value:
+        return value
+    parts = urlsplit(value)
+    if parts.username is None and parts.password is None:
+        return value
+    host = parts.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"***@{host}:{parts.port}" if parts.port is not None else f"***@{host}"
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def sanitize_store_options(
+    options: Mapping[str, Any],  # Raw store option mapping from provcat configuration
+) -> dict[str, Any]:  # Safe copy with credentials, URL userinfo and local roots redacted
+    """Redact credential-like options, URL userinfo and host root paths for UI display."""
+    clean: dict[str, Any] = {}
+    for key, val in options.items():
+        lower = str(key).lower()
+        if any(tok in lower for tok in _SECRET_TOKENS):
+            clean[key] = "***"
+        elif lower == "root":
+            clean[key] = "(rooted)"
+        elif isinstance(val, str):
+            clean[key] = _redact_url_userinfo(val)
+        elif isinstance(val, Mapping):
+            clean[key] = sanitize_store_options(val)
+        else:
+            clean[key] = val
+    return clean
+
+
+def _reject_interpolations(value: Any, field_name: str) -> None:
+    """Reject OmegaConf ${...} interpolation syntax in user-submitted config fields."""
+    if isinstance(value, str):
+        if _INTERPOLATION_RE.search(value):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{field_name}: OmegaConf interpolations (${{...}}) are not permitted via the web API",
+            )
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            _reject_interpolations(k, field_name)
+            _reject_interpolations(v, field_name)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_interpolations(item, field_name)
+
+
+def _check_host_not_private(option_name: str, host: str) -> None:
+    """Reject blocked hostnames and non-global or alternate-notation IP literals."""
+    if host in _BLOCKED_HOSTS or host.endswith(".localhost"):
+        raise HTTPException(status_code=400, detail=f"store option {option_name!r} targets a blocked host")
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            addr = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            addr = None
+    if addr is not None and (not addr.is_global or addr.is_multicast):
+        raise HTTPException(status_code=400, detail=f"store option {option_name!r} targets a non-global address")
+
+
+def _validate_web_store_options(driver: str, options: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate web-submitted store options against driver override, secret exfil and SSRF."""
+    if driver not in _WEB_STORE_DRIVERS:
+        allowed = ", ".join(sorted(_WEB_STORE_DRIVERS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"driver {driver!r} cannot be configured via the web API; allowed: {allowed}",
+        )
+    clean: dict[str, Any] = {}
+    for key, val in options.items():
+        lower = str(key).lower()
+        if lower in _FORBIDDEN_WEB_STORE_OPTIONS:
+            raise HTTPException(status_code=400, detail=f"store option {key!r} cannot be set via the web API")
+        if lower in _URL_STORE_OPTIONS:
+            if not isinstance(val, str) or not val:
+                raise HTTPException(status_code=400, detail=f"store option {key!r} must be a non-empty URL")
+            if "\\" in val or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in val):
+                raise HTTPException(status_code=400, detail=f"store option {key!r} contains invalid URL characters")
+            check_val = val
+            if lower == "account_url" and "{account}" in val:
+                try:
+                    raw_parts = urlsplit(val)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=400, detail=f"store option {key!r} is not a valid URL: {exc}"
+                    ) from None
+                if (
+                    not raw_parts.netloc.startswith("{account}.")
+                    or "{account}" in raw_parts.netloc[len("{account}.") :]
+                ):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="store option 'account_url' may use {account} only as the leading subdomain label",
+                    )
+                suffix_host = raw_parts.netloc[len("{account}.") :].split(":", 1)[0].lower().rstrip(".")
+                if not suffix_host or "." not in suffix_host:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="store option 'account_url' requires a full domain suffix after {account}.",
+                    )
+                _check_host_not_private(key, suffix_host)
+                check_val = val.replace("{account}", "acct")
+            if "{" in check_val or "}" in check_val:
+                raise HTTPException(status_code=400, detail=f"store option {key!r} must not contain template braces")
+            try:
+                parts = urlsplit(check_val)
+                _ = parts.port
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"store option {key!r} is not a valid URL: {exc}") from None
+            if "%" in parts.netloc or "@" in parts.netloc:
+                raise HTTPException(
+                    status_code=400, detail=f"store option {key!r} must not use percent-encoding or userinfo in host"
+                )
+            host = (parts.hostname or "").lower().rstrip(".")
+            if parts.scheme not in ("http", "https") or not host:
+                raise HTTPException(status_code=400, detail=f"store option {key!r} must be an http or https URL")
+            _check_host_not_private(key, host)
+        clean[key] = val
+    return clean
+
+
+def _canonical_uri_str(uri: str) -> str:
+    """Canonicalize a catalog URI string (stripping trailing slashes) for broker checks."""
+    try:
+        return str(parse(uri))
+    except UriError:
+        return uri.rstrip("/") or uri
+
+
+def _canonical_resource(kind: str, uri: str) -> str:
+    """Normalize a catalog element identifier into its canonical broker resource string."""
+    if kind == "store":
+        return uri if uri.startswith("store:") else f"store:{uri}"
+    if kind == "scheme":
+        return uri if "://" in uri else f"{uri}://"
+    return _canonical_uri_str(uri)
+
+
+def _query_uri_resource(request: Request) -> str:
+    """Extract and canonicalize the 'uri' query parameter for @require broker checks."""
+    uri = request.query_params.get("uri")
+    return _canonical_uri_str(uri) if uri else "*"
+
+
+async def _read_json_body(request: Request) -> dict[str, Any]:
+    """Parse a JSON object body from request without consuming FastAPI's cached body."""
+    raw = await request.body()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+async def _post_element_resource(request: Request) -> str:
+    """Extract the canonical broker resource from a POST /catalog/elements JSON body."""
+    body = await _read_json_body(request)
+    kind = body.get("kind")
+    if kind in ("object", "stage") and isinstance(body.get("uri"), str) and body["uri"]:
+        return _canonical_resource(kind, body["uri"])
+    if kind == "entry" and isinstance(body.get("prefix"), str) and body["prefix"]:
+        return _canonical_resource("entry", body["prefix"])
+    if kind in ("scheme", "store") and isinstance(body.get("name"), str) and body["name"]:
+        return _canonical_resource(kind, body["name"])
+    return f"config:{kind}" if isinstance(kind, str) and kind else "config"
+
+
+async def _body_uri_resource(request: Request) -> str:
+    """Extract and canonicalize the target URI from a JSON POST body for @require checks."""
+    body = await _read_json_body(request)
+    uri = body.get("uri")
+    if isinstance(uri, str) and uri:
+        return _canonical_uri_str(uri)
+    q_uri = request.query_params.get("uri")
+    return _canonical_uri_str(q_uri) if q_uri else "*"
+
+
+def _default_tour_org(principal: Principal | None) -> str:
+    """Choose the default catalog org segment for registering built-in tour apps."""
+    if principal is not None and isinstance(principal.org, str) and _APP_SEGMENT_RE.fullmatch(principal.org):
+        return principal.org
+    return "mahacata"
+
+
+async def _register_tours_resource(request: Request) -> str:
+    """Extract the target app:// scope from a POST /apps/tours JSON body."""
+    body = await _read_json_body(request)
+    principal: Principal | None = getattr(request.state, "principal", None)
+    org = body.get("org") if isinstance(body.get("org"), str) and body["org"] else _default_tour_org(principal)
+    team = body.get("team") if isinstance(body.get("team"), str) and body["team"] else "tours"
+    env = body.get("env") if isinstance(body.get("env"), str) and body["env"] else "dev"
+    if not all(_APP_SEGMENT_RE.fullmatch(seg) for seg in (org, team, env)):
+        return "app://*"
+    tour_ids = body.get("tour_ids")
+    if (
+        isinstance(tour_ids, list)
+        and len(tour_ids) == 1
+        and isinstance(tour_ids[0], str)
+        and _APP_SEGMENT_RE.fullmatch(tour_ids[0])
+    ):
+        return f"app://{org}/{team}/{env}/{tour_ids[0]}"
+    return f"app://{org}/{team}/{env}/*"
+
+
+def _delete_element_resource(request: Request) -> str:
+    """Extract the canonical broker resource for DELETE /catalog/elements."""
+    kind = request.query_params.get("kind") or "uri"
+    uri = request.query_params.get("uri") or "config"
+    return _canonical_resource(kind, uri)
+
+
+def _permissions_resource(request: Request) -> str:
+    """Extract the canonical broker resource for GET /catalog/permissions."""
+    kind = request.query_params.get("kind") or "uri"
+    uri = request.query_params.get("uri") or "config"
+    return _canonical_resource(kind, uri)
+
+
+def _is_read_only_store(store: Store) -> bool:
+    """Return True when a store driver does not implement put()."""
+    return type(store).put is Store.put
+
+
+def _is_unrooted_file_store(store: Store) -> bool:
+    """Return True for a file driver store without a confined root directory."""
+    return store.driver == "file" and not store.options.get("root")
+
+
+def _store_capabilities(store: Store) -> dict[str, bool]:
+    """Summarize read-only and history capabilities of a catalog store."""
+    return {
+        "read_only": _is_read_only_store(store),
+        "supports_commits": callable(getattr(store, "commit", None)),
+        "supports_branches": callable(getattr(store, "branch", None)),
+        "supports_merges": callable(getattr(store, "merge", None)),
+        "supports_log": callable(getattr(store, "log", None)),
+    }
+
+
+def _is_writable_source(source: ConfigSource) -> bool:
+    """Return True when the configured provcat ConfigSource accepts save()."""
+    return bool(getattr(source, "writable", False)) or isinstance(source, EtcdConfig)
+
+
+def _source_display(source: ConfigSource) -> tuple[str, str]:
+    """Return a safe (backend_kind, display_location) pair without leaking host paths."""
+    if isinstance(source, EtcdConfig):
+        return "etcd", _redact_url_userinfo(source.location)
+    if isinstance(source, YamlConfig):
+        return "yaml", source.path.name
+    return "default", source.location
+
+
+def _open_catalog(request: Request, principal: Principal, *, tenant: str | None = None) -> tuple[Catalog, Any]:
+    """Load the tenant or admin view and open a fresh Catalog without PROVCAT_TENANT drift."""
+    source: ConfigSource = request.app.state.catalog_source
+    cache_root: Path | None = request.app.state.catalog_cache
+    loaded_view = source.load(tenant)
+    cat = Catalog(loaded_view, cache_root=cache_root, tenant=tenant, app="provui", principal=principal.actor)
+    return cat, loaded_view
+
+
+def _assert_safe_store(cat: Catalog, uri: str) -> tuple[Any, Store]:
+    """Resolve uri and reject access to unrooted host file:// stores."""
+    res = cat.resolve(uri)
+    store = cat.stores[res.physical.scheme]
+    if _is_unrooted_file_store(store):
+        raise HTTPException(
+            status_code=403,
+            detail="unrooted file:// stores are not accessible via the web API; configure a rooted store",
+        )
+    return res, store
+
+
+@contextmanager
+def _domain_errors() -> Iterator[None]:
+    """Translate provcat, provevi and directory errors into HTTPException."""
+    try:
+        yield
+    except NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except AccessDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except OfflineMiss as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except (IsADirectoryError, UriError, ConfigError, ResolveError, StoreError, ProveviError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+def _store_boundary(store: Store) -> str:
+    """Build a non-secret summary of a store's storage boundary."""
+    if store.driver == "file":
+        return "rooted local folder" if store.options.get("root") else "unrooted local filesystem (blocked in web API)"
+    endpoint = store.options.get("endpoint_url")
+    if isinstance(endpoint, str) and endpoint:
+        return f"{store.driver} @ {_redact_url_userinfo(endpoint)}"
+    return f"{store.driver} store ({store.name})"
+
+
+def _hook_summary(cat: Catalog) -> list[str]:
+    """Summarize active provcat hook names configured on a Catalog."""
+    names: list[str] = []
+    for spot, funcs in cat.hooks.chains.items():
+        for fn in funcs:
+            label = getattr(fn, "__name__", type(fn).__name__)
+            names.append(f"{spot}:{label}")
+    return sorted(set(names))
+
+
+def _section_owner(raw: dict[str, Any], section: str, key: str) -> str | None:
+    """Return 'admin', the tenant name that defines key in section, or None for shared."""
+    admin_part = raw.get("admin")
+    if isinstance(admin_part, Mapping) and key in (admin_part.get(section) or {}):
+        return "admin"
+    for tenant_name, part in (raw.get("tenants") or {}).items():
+        if isinstance(part, Mapping) and key in (part.get(section) or {}):
+            return str(tenant_name)
+    return None
+
+
+def _target_bucket(raw: dict[str, Any], tenant: str | None) -> dict[str, Any]:
+    """Return the mutable section mapping for shared (None), 'admin' or a tenant."""
+    if not tenant:
+        return raw
+    if tenant == "admin":
+        admin = raw.setdefault("admin", {})
+        return admin
+    tenants = raw.setdefault("tenants", {})
+    if tenant not in tenants or not isinstance(tenants[tenant], dict):
+        tenants[tenant] = {}
+    return tenants[tenant]
+
+
+def _all_containers(raw: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """Return top-level, admin and every tenant mapping in a raw config."""
+    out: list[Mapping[str, Any]] = [raw]
+    if isinstance(raw.get("admin"), Mapping):
+        out.append(raw["admin"])
+    for part in (raw.get("tenants") or {}).values():
+        if isinstance(part, Mapping):
+            out.append(part)
+    return out
+
+
+def _uri_matches_prefix(uri_str: str, prefix: str) -> bool:
+    """Return True when uri_str equals prefix or sits under prefix by whole path segments."""
+    clean_uri = uri_str.split("?", 1)[0].rstrip("/")
+    clean_prefix = prefix.split("?", 1)[0].rstrip("/")
+    return clean_uri == clean_prefix or clean_uri.startswith(clean_prefix + "/")
+
+
+def _validate_and_save(source: ConfigSource, updated: dict[str, Any]) -> None:
+    """Validate scheme/store names, stages, resolver rules and tenant views before saving."""
+    for scheme_name in (updated.get("schemes") or {}).keys():
+        if not isinstance(scheme_name, str) or not _SCHEME.fullmatch(scheme_name):
+            raise ConfigError(f"invalid scheme name {scheme_name!r}")
+
+    tenant_names: list[str | None] = [None, *sorted((updated.get("tenants") or {}).keys())]
+    for tenant_name in tenant_names:
+        checked_view = config_view(updated, tenant_name, source.location)
+        stores_cfg = checked_view.get("stores") or {}
+        for store_name, spec in stores_cfg.items():
+            if not isinstance(store_name, str) or not _SCHEME.fullmatch(store_name):
+                raise ConfigError(f"invalid store name {store_name!r}")
+            if isinstance(spec, Mapping) and not any(
+                isinstance(v, str) and _INTERPOLATION_RE.search(v) for v in spec.values()
+            ):
+                make_store(store_name, dict(spec))
+
+        for stage_uri, stage_map in (checked_view.get("stages") or {}).items():
+            parsed_stage_uri = parse(stage_uri)
+            if parsed_stage_uri.selector is not None:
+                raise ConfigError(f"stages.{stage_uri}: stage keys must not carry ?at=")
+            for target in (stage_map or {}).values():
+                parse_selector(str(target))
+
+        resolver = TemplateResolver(
+            checked_view.get("schemes"),
+            checked_view.get("stages"),
+            checked_view.tenant,
+            checked_view.get("entries"),
+        )
+        known_stores = set(DEFAULT_STORES) | set(stores_cfg)
+        clash = sorted(n for n in known_stores if resolver.handles(n))
+        if clash:
+            raise ConfigError(f"{clash} are both stores and logical schemes; rename one")
+        for entry in resolver.entries.values():
+            if entry.store not in known_stores and resolver.serves(entry.key):
+                raise ConfigError(f"entries.{entry.key}: there is no store named {entry.store!r}")
+
+    source.save(updated)
+
+
+class ElementCreatePayload(BaseModel):
+    """Request body for POST /api/v1/catalog/elements."""
+
+    kind: Literal["entry", "stage", "scheme", "store", "object"]
+    uri: str | None = None
+    prefix: str | None = None
+    name: str | None = None
+    stage: str | None = None
+    target: str | None = None
+    ref: str | None = None
+    tenant: str | None = None
+    parts: list[str] = Field(default_factory=list)
+    rest: str | None = None
+    tenant_part: str | None = None
+    match: dict[str, str] = Field(default_factory=dict)
+    driver: str | None = None
+    options: dict[str, Any] = Field(default_factory=dict)
+    content: str | None = None
+    content_b64: str | None = None
+
+
+class CommitPayload(BaseModel):
+    """Request body for POST /api/v1/catalog/commit."""
+
+    uri: str
+    message: str
+    metadata: dict[str, str] = Field(default_factory=dict)
+
+
+class BranchPayload(BaseModel):
+    """Request body for POST /api/v1/catalog/branch."""
+
+    uri: str
+    source: str
+
+
+class MergePayload(BaseModel):
+    """Request body for POST /api/v1/catalog/merge."""
+
+    uri: str
+    source: str
+    message: str = ""
+    metadata: dict[str, str] = Field(default_factory=dict)
+    strategy: str | None = None
+
+
+class AppWritePayload(BaseModel):
+    """Request body for POST /api/v1/apps."""
+
+    uri: str
+    kind: str
+    description: str
+    owner: str = ""
+    default_experiment: str | None = None
+    canary_experiments: list[str] = Field(default_factory=list)
+    experiments: list[str] = Field(default_factory=list)
+    agents: list[str] = Field(default_factory=list)
+    entrypoint: str = ""
+    supports_online: bool = False
+    tenant: str | None = None
+
+
+class RegisterTourAppsPayload(BaseModel):
+    """Request body for POST /api/v1/apps/tours."""
+
+    org: str | None = None
+    team: str = "tours"
+    env: str = "dev"
+    tour_ids: list[str] | None = None
+    tenant: str | None = None
+
+
+def _scheme_static_root(spec: Mapping[str, Any]) -> str | None:
+    """Return the static physical URI prefix before the first full-segment placeholder, if any."""
+    parts = list(spec.get("parts") or [])
+    target = str(spec.get("target") or "").split("?", 1)[0]
+    default_ref = spec.get("ref")
+    if parts and target and "{ref}" in target and isinstance(default_ref, str) and "{" not in default_ref:
+        target = target.replace("{ref}", default_ref)
+    if "://" not in target or "{" not in target:
+        return None
+    scheme_part, rest = target.split("://", 1)
+    if "{" in scheme_part or "}" in scheme_part:
+        return None
+    authority, sep, path_part = rest.partition("/")
+    if not sep or "{" in authority or "}" in authority:
+        return None
+    prefix_segs: list[str] = []
+    for seg in path_part.split("/"):
+        if "{" in seg or "}" in seg:
+            if not _PLACEHOLDER_RE.fullmatch(seg):
+                return None
+            break
+        if seg:
+            prefix_segs.append(seg)
+    if not authority:
+        static_root = f"{scheme_part}:///{'/'.join(prefix_segs)}" if prefix_segs else f"{scheme_part}://"
+    else:
+        static_root = (
+            f"{scheme_part}://{authority}/{'/'.join(prefix_segs)}" if prefix_segs else f"{scheme_part}://{authority}"
+        )
+    try:
+        parse(static_root)
+    except UriError:
+        return None
+    return static_root
+
+
+def _encode_logical_uri(scheme: str, segments: tuple[str, ...]) -> str:
+    """Encode logical URI segments safely with provcat's URI character rules."""
+    return f"{scheme}://" + "/".join(quote(seg, safe=_SAFE) for seg in segments)
+
+
+def _discover_catalog_items(
+    cat: Catalog,
+    loaded_view: Mapping[str, Any],
+    scheme_filter: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Discover real cataloged data objects and folders across entries, schemes and stages."""
+    stages_by_uri: dict[str, list[str]] = {}
+    for uri_key, stage_map in (loaded_view.get("stages") or {}).items():
+        canon_stage = str(parse(uri_key).without_selector())
+        stages_by_uri[canon_stage] = sorted(set(stages_by_uri.get(canon_stage, ())) | set((stage_map or {}).keys()))
+    items: dict[str, dict[str, Any]] = {}
+    roots: dict[str, dict[str, Any]] = {}
+    visits = 0
+    truncated = False
+
+    def _record_item(uri_str: str, parent_uri: str | None) -> dict[str, Any] | None:
+        """Resolve, stat and record one discovered catalog item."""
+        nonlocal visits, truncated
+        if len(items) >= _MAX_APPS_SCAN or visits >= _MAX_APPS_VISITS:
+            truncated = True
+            return None
+        try:
+            parsed = parse(uri_str)
+            canon_uri = str(parsed.without_selector())
+            if parsed.scheme == "app" or (not scheme_filter and parsed.scheme in ("experiment", "run")):
+                return None
+            if scheme_filter and parsed.scheme != scheme_filter:
+                return None
+            if canon_uri in items:
+                return items[canon_uri]
+            visits += 1
+            res, store = _assert_safe_store(cat, canon_uri)
+            entry = cat.stat(canon_uri)
+        except (HTTPException, NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+            return None
+        name = parsed.segments[-1] if parsed.segments else parsed.authority
+        item = {
+            "uri": canon_uri,
+            "scheme": parsed.scheme,
+            "name": name,
+            "parent_uri": parent_uri,
+            "physical": str(res.physical),
+            "kind": entry.kind,
+            "size": entry.size,
+            "version": entry.version,
+            "store": store.name,
+            "driver": store.driver,
+            "read_only": _is_read_only_store(store),
+            "stages": stages_by_uri.get(canon_uri, []),
+        }
+        items[canon_uri] = item
+        return item
+
+    def _expand_folder(folder_uri: str, scheme_name: str, source_kind: str) -> None:
+        """List direct children of a catalog folder root into discovered items."""
+        nonlocal visits, truncated
+        roots.setdefault(
+            folder_uri,
+            {
+                "uri": folder_uri,
+                "scheme": scheme_name,
+                "label": folder_uri.split("://", 1)[1],
+                "kind": "folder",
+                "source": source_kind,
+            },
+        )
+        if visits >= _MAX_APPS_VISITS or len(items) >= _MAX_APPS_SCAN:
+            truncated = True
+            return
+        visits += 1
+        try:
+            children = cat.list(folder_uri)
+        except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+            return
+        for child in children:
+            if child.uri.segments:
+                seg = child.uri.segments[-1]
+                if seg == ".provcat":
+                    continue
+                child_logical = f"{folder_uri.rstrip('/')}/{quote(seg, safe=_SAFE)}"
+                _record_item(child_logical, folder_uri)
+
+    # 1. Explicit entries
+    for entry_prefix in sorted((loaded_view.get("entries") or {}).keys()):
+        item = _record_item(entry_prefix, None)
+        if item is not None and item["kind"] == "folder":
+            _expand_folder(item["uri"], item["scheme"], "entry")
+
+    # 2. Logical schemes with a static physical root (excluding app config)
+    for scheme_name, spec in sorted((loaded_view.get("schemes") or {}).items()):
+        if (
+            scheme_name == "app"
+            or (not scheme_filter and scheme_name in ("experiment", "run"))
+            or (scheme_filter and scheme_name != scheme_filter)
+        ):
+            continue
+        if len(items) >= _MAX_APPS_SCAN or visits >= _MAX_APPS_VISITS:
+            truncated = True
+            break
+        parts = list(spec.get("parts") or [])
+        static_root = _scheme_static_root(spec)
+        store = cat.stores.get(parse(static_root).scheme) if static_root is not None else None
+        if not parts or static_root is None or store is None or _is_unrooted_file_store(store):
+            continue
+        depth = len(parts)
+        tenant_part = spec.get("tenant")
+        stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
+        while stack and len(items) < _MAX_APPS_SCAN and visits < _MAX_APPS_VISITS:
+            visits += 1
+            cur_uri, collected = stack.pop()
+            if len(collected) == depth:
+                candidate = _encode_logical_uri(scheme_name, collected)
+                item = _record_item(candidate, None)
+                if item is not None and item["kind"] == "folder":
+                    if spec.get("rest"):
+                        _expand_folder(candidate, scheme_name, "scheme")
+                    else:
+                        roots.setdefault(
+                            candidate,
+                            {
+                                "uri": candidate,
+                                "scheme": scheme_name,
+                                "label": "/".join(collected),
+                                "kind": "folder",
+                                "source": "scheme",
+                            },
+                        )
+                continue
+            try:
+                children = cat.list(cur_uri)
+            except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+                continue
+            part_name = parts[len(collected)]
+            for child in children:
+                if child.uri.segments:
+                    seg = child.uri.segments[-1]
+                    if seg == ".provcat":
+                        continue
+                    if cat.tenant is not None and tenant_part == part_name and seg != cat.tenant:
+                        continue
+                    next_parts = (*collected, seg)
+                    if len(next_parts) < depth and child.kind != "folder":
+                        continue
+                    stack.append((str(child.uri), next_parts))
+        if stack:
+            truncated = True
+
+    # 3. Staged URIs not already discovered
+    for stage_uri in sorted(stages_by_uri):
+        _record_item(stage_uri, None)
+
+    sorted_items = sorted(items.values(), key=lambda x: (x["scheme"], x["uri"]))
+    sorted_roots = sorted(roots.values(), key=lambda x: (x["scheme"], x["uri"]))
+    return sorted_items, sorted_roots, truncated
+
+
+def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog, apps and lineage endpoints
+    """Build the guarded /api/v1 router for provcat, app:// manifests and lineage."""
+    router = api_router(tags=["catalog"])
+
+    @router.get("/catalog/config")
+    @require("catalog.read", resource="config")
+    async def catalog_config(
+        request: Request,
+        tenant: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Return configured stores, schemes, entries, stages and tenant view metadata."""
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors():
+            raw = source.raw()
+            cat, loaded_view = _open_catalog(request, principal, tenant=tenant)
+
+        stores_out = []
+        for name in sorted(cat.stores):
+            store = cat.stores[name]
+            stores_out.append(
+                {
+                    "name": name,
+                    "driver": store.driver,
+                    "built_in": name in DEFAULT_STORES and name not in (loaded_view.get("stores") or {}),
+                    "tenant": _section_owner(raw, "stores", name),
+                    "options": sanitize_store_options(store.options),
+                    "boundary": _store_boundary(store),
+                    **_store_capabilities(store),
+                }
+            )
+
+        schemes_out = [
+            {
+                "name": name,
+                "parts": list(spec.get("parts") or []),
+                "rest": spec.get("rest"),
+                "target": spec.get("target"),
+                "ref": spec.get("ref"),
+                "tenant": spec.get("tenant"),
+                "match": dict(spec.get("match") or {}),
+            }
+            for name, spec in sorted((loaded_view.get("schemes") or {}).items())
+        ]
+
+        entries_out = [
+            {
+                "prefix": prefix_key,
+                "target": spec.get("target"),
+                "ref": spec.get("ref"),
+                "tenant": _section_owner(raw, "entries", prefix_key),
+            }
+            for prefix_key, spec in sorted((loaded_view.get("entries") or {}).items())
+        ]
+
+        stages_out = []
+        for uri_key, mapping in sorted((loaded_view.get("stages") or {}).items()):
+            owner = _section_owner(raw, "stages", uri_key)
+            for stage_name, target_val in sorted((mapping or {}).items()):
+                stages_out.append(
+                    {
+                        "uri": uri_key,
+                        "stage": stage_name,
+                        "target": target_val,
+                        "tenant": owner,
+                    }
+                )
+
+        visible_tenants = [tenant] if tenant else sorted((raw.get("tenants") or {}).keys())
+        backend, display_location = _source_display(source)
+        return {
+            "backend": backend,
+            "location": display_location,
+            "writable": _is_writable_source(source),
+            "tenant": loaded_view.tenant,
+            "tenants": visible_tenants,
+            "stores": stores_out,
+            "schemes": schemes_out,
+            "entries": entries_out,
+            "stages": stages_out,
+            "hooks": _hook_summary(cat),
+            "grant_id": grant.id,
+        }
+
+    @router.get("/catalog/items")
+    @require("catalog.read", resource="*")
+    async def catalog_items(
+        request: Request,
+        scheme: str | None = Query(default=None),
+        tenant: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List discovered cataloged data objects and browseable folders across configured schemes."""
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors():
+            cat, loaded_view = _open_catalog(request, principal, tenant=tenant)
+            items, roots, truncated = _discover_catalog_items(cat, loaded_view, scheme)
+        backend, display_location = _source_display(source)
+        return {
+            "backend": backend,
+            "location": display_location,
+            "writable": _is_writable_source(source),
+            "schemes": sorted(k for k in (loaded_view.get("schemes") or {}) if k != "app"),
+            "items": items,
+            "roots": roots,
+            "truncated": truncated,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/catalog/resolve")
+    @require("catalog.resolve", resource=_query_uri_resource)
+    async def catalog_resolve(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        pin: bool = Query(default=False),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Resolve a logical or physical URI and return its resolution trace and optional pin."""
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            res = cat.resolve(uri)
+        store = cat.stores[res.physical.scheme]
+        pinned_str: str | None = None
+        pin_error: str | None = None
+        if pin:
+            if _is_unrooted_file_store(store):
+                pin_error = "unrooted file:// stores cannot be pinned via the web API"
+            else:
+                with _domain_errors():
+                    try:
+                        pinned_str = str(cat.pin(uri))
+                    except (NotFound, StoreError, UriError, OfflineMiss, ResolveError) as exc:
+                        pin_error = str(exc)
+        return {
+            "logical": str(res.logical),
+            "physical": str(res.physical),
+            "via": list(res.via),
+            "pinned": pinned_str,
+            "pin_error": pin_error,
+            "store": store.name,
+            "driver": store.driver,
+            **_store_capabilities(store),
+            "grant_id": grant.id,
+        }
+
+    @router.get("/catalog/ls")
+    @require("catalog.read", resource=_query_uri_resource)
+    async def catalog_ls(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List direct child entries under a catalog folder URI."""
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            res, _ = _assert_safe_store(cat, uri)
+            entries = cat.list(uri)
+        return {
+            "uri": uri,
+            "physical": str(res.physical),
+            "entries": [
+                {
+                    "uri": str(entry.uri),
+                    "name": entry.uri.segments[-1] if entry.uri.segments else entry.uri.authority,
+                    "kind": entry.kind,
+                    "size": entry.size,
+                    "version": entry.version,
+                }
+                for entry in entries
+            ],
+            "grant_id": grant.id,
+        }
+
+    @router.get("/catalog/stat")
+    @require("catalog.read", resource=_query_uri_resource)
+    async def catalog_stat(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        include_log: bool = Query(default=True),
+        log_limit: int = Query(default=20, ge=1, le=100),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Return metadata, store capabilities and optional commit log for one catalog URI."""
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            res, store = _assert_safe_store(cat, uri)
+            entry = cat.stat(uri)
+        caps = _store_capabilities(store)
+        commits: list[dict[str, Any]] = []
+        log_error: str | None = None
+        if include_log and caps["supports_log"]:
+            with _domain_errors():
+                try:
+                    commits = [c.as_dict() for c in cat.log(uri, limit=log_limit)]
+                except (NotFound, StoreError, UriError, OfflineMiss, ResolveError) as exc:
+                    log_error = str(exc)
+        return {
+            "uri": uri,
+            "physical": str(res.physical),
+            "kind": entry.kind,
+            "size": entry.size,
+            "version": entry.version,
+            "store": store.name,
+            "driver": store.driver,
+            "commits": commits,
+            "log_error": log_error,
+            **caps,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/catalog/cat")
+    @require("catalog.read", resource=_query_uri_resource)
+    async def catalog_cat(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        max_bytes: int = Query(default=_DEFAULT_PREVIEW_BYTES, ge=1, le=_MAX_PREVIEW_BYTES),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Read a bounded byte preview of a catalog file URI."""
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            res, _ = _assert_safe_store(cat, uri)
+            with cat.open_file(uri, "rb") as handle:
+                raw = handle.read(max_bytes + 1)
+        truncated = len(raw) > max_bytes
+        sample = raw[:max_bytes]
+        digest = hashlib.sha256(sample).hexdigest()
+        try:
+            text: str | None = sample.decode("utf-8")
+            is_text = True
+            content_b64: str | None = None
+        except UnicodeDecodeError:
+            text = None
+            is_text = False
+            content_b64 = base64.b64encode(sample).decode("ascii")
+        return {
+            "uri": uri,
+            "physical": str(res.physical),
+            "bytes_read": len(sample),
+            "truncated": truncated,
+            "is_text": is_text,
+            "text": text,
+            "content_b64": content_b64,
+            "sample_sha256": digest,
+            "complete_sha256": None if truncated else digest,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/catalog/permissions")
+    @require("catalog.read", resource=_permissions_resource)
+    async def catalog_permissions(
+        request: Request,
+        uri: str = Query(default="config", min_length=1),
+        kind: Literal["uri", "store", "scheme", "entry", "stage"] = Query(default="uri"),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Return live broker effective permissions, active scope and policy placeholder."""
+        source: ConfigSource = request.app.state.catalog_source
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors():
+            raw = source.raw()
+            cat, _ = _open_catalog(request, principal)
+
+        canonical = _canonical_resource(kind, uri)
+        config_writable = _is_writable_source(source)
+        read_only = False
+        store_info: dict[str, Any] | None = None
+        tenant_owner: str | None = None
+
+        store_key = uri.removeprefix("store:")
+        if kind == "store" and store_key in cat.stores:
+            store = cat.stores[store_key]
+            if _is_unrooted_file_store(store):
+                raise HTTPException(
+                    status_code=403,
+                    detail="unrooted file:// stores are not accessible via the web API; configure a rooted store",
+                )
+            read_only = _is_read_only_store(store)
+            tenant_owner = _section_owner(raw, "stores", store_key)
+            store_info = {"name": store.name, "driver": store.driver, "boundary": _store_boundary(store)}
+        elif kind == "uri":
+            with _domain_errors():
+                try:
+                    res, store = _assert_safe_store(cat, uri)
+                    read_only = _is_read_only_store(store)
+                    store_info = {"name": store.name, "driver": store.driver, "boundary": _store_boundary(store)}
+                    tenant_owner = _section_owner(raw, "stores", store.name)
+                except (UriError, ResolveError, ConfigError, StoreError):
+                    read_only = False
+        elif kind in ("entry", "stage"):
+            read_only = not config_writable
+            tenant_owner = _section_owner(raw, "entries" if kind == "entry" else "stages", uri)
+            with _domain_errors():
+                try:
+                    res = cat.resolve(uri)
+                    store = cat.stores[res.physical.scheme]
+                    store_info = {"name": store.name, "driver": store.driver, "boundary": _store_boundary(store)}
+                except (UriError, ResolveError, ConfigError, StoreError):
+                    store_info = None
+        elif kind == "scheme":
+            read_only = not config_writable
+            scheme_cfg = (raw.get("schemes") or {}).get(uri)
+            if isinstance(scheme_cfg, Mapping):
+                tenant_owner = scheme_cfg.get("tenant")
+
+        effective = [entry.as_dict() for entry in broker.effective_permissions(canonical, ROLES, read_only=read_only)]
+        return {
+            "resource": canonical,
+            "kind": kind,
+            "broker": broker.name,
+            "read_only": read_only,
+            "effective": effective,
+            "scope": {
+                "tenant": tenant_owner,
+                "store": store_info,
+                "hooks": _hook_summary(cat),
+                "config_writable": config_writable,
+            },
+            "policy_rules": [],
+            "policy_placeholder": (
+                f"No explicit element ACL rules configured; broker uses default policy ({broker.name})."
+            ),
+            "grant_id": grant.id,
+        }
+
+    @router.post("/catalog/elements")
+    @require("catalog.write", resource=_post_element_resource)
+    async def create_catalog_element(
+        payload: ElementCreatePayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Add or update a catalog config element (entry, stage, scheme, store) or upload an object."""
+        if payload.kind == "object":
+            if not payload.uri:
+                raise HTTPException(status_code=400, detail="object upload requires uri")
+            if payload.content_b64 is not None:
+                try:
+                    raw_bytes = base64.b64decode(payload.content_b64, validate=True)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=f"invalid content_b64: {exc}") from None
+            elif payload.content is not None:
+                raw_bytes = payload.content.encode("utf-8")
+            else:
+                raise HTTPException(status_code=400, detail="object upload requires content or content_b64")
+            if len(raw_bytes) > _MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="object payload exceeds 2 MiB web upload limit")
+            with _domain_errors():
+                cat, _ = _open_catalog(request, principal)
+                res, store = _assert_safe_store(cat, payload.uri)
+                if _is_read_only_store(store):
+                    raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
+                written = cat.put(payload.uri, raw_bytes)
+                entry = written[0]
+            return {
+                "kind": "object",
+                "uri": payload.uri,
+                "physical": str(res.physical),
+                "size": entry.size,
+                "version": entry.version,
+                "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                "grant_id": grant.id,
+            }
+
+        source: ConfigSource = request.app.state.catalog_source
+        if not _is_writable_source(source):
+            raise HTTPException(status_code=400, detail=f"catalog config {source.location} is read-only")
+
+        _reject_interpolations(payload.model_dump(), "payload")
+
+        if payload.kind == "entry":
+            if not payload.prefix or not payload.target:
+                raise HTTPException(status_code=400, detail="entry requires prefix and target")
+            with request.app.state.config_lock, _domain_errors():
+                updated = copy.deepcopy(source.raw())
+                bucket = _target_bucket(updated, payload.tenant)
+                entries = bucket.setdefault("entries", {})
+                entry_val: dict[str, Any] = {"target": payload.target}
+                if payload.ref:
+                    entry_val["ref"] = payload.ref
+                entries[payload.prefix] = entry_val
+                _validate_and_save(source, updated)
+            return {"kind": "entry", "prefix": payload.prefix, "grant_id": grant.id}
+
+        if payload.kind == "stage":
+            if not payload.uri or not payload.stage or not payload.target:
+                raise HTTPException(status_code=400, detail="stage requires uri, stage and target")
+            with request.app.state.config_lock, _domain_errors():
+                updated = copy.deepcopy(source.raw())
+                bucket = _target_bucket(updated, payload.tenant)
+                stages = bucket.setdefault("stages", {})
+                uri_stages = stages.setdefault(payload.uri, {})
+                uri_stages[payload.stage] = payload.target
+                _validate_and_save(source, updated)
+            return {"kind": "stage", "uri": payload.uri, "stage": payload.stage, "grant_id": grant.id}
+
+        if payload.kind == "scheme":
+            if not payload.name or not payload.parts or not payload.target:
+                raise HTTPException(status_code=400, detail="scheme requires name, parts and target")
+            spec: dict[str, Any] = {"parts": list(payload.parts), "target": payload.target}
+            if payload.rest:
+                spec["rest"] = payload.rest
+            if payload.ref:
+                spec["ref"] = payload.ref
+            if payload.tenant_part:
+                spec["tenant"] = payload.tenant_part
+            if payload.match:
+                spec["match"] = dict(payload.match)
+            with request.app.state.config_lock, _domain_errors():
+                updated = copy.deepcopy(source.raw())
+                updated.setdefault("schemes", {})[payload.name] = spec
+                _validate_and_save(source, updated)
+            return {"kind": "scheme", "name": payload.name, "grant_id": grant.id}
+
+        # payload.kind == "store"
+        if not payload.name or not payload.driver:
+            raise HTTPException(status_code=400, detail="store requires name and driver")
+        clean_options = _validate_web_store_options(payload.driver, payload.options)
+        with request.app.state.config_lock, _domain_errors():
+            updated = copy.deepcopy(source.raw())
+            bucket = _target_bucket(updated, payload.tenant)
+            stores = bucket.setdefault("stores", {})
+            stores[payload.name] = {**clean_options, "driver": payload.driver}
+            _validate_and_save(source, updated)
+        return {"kind": "store", "name": payload.name, "grant_id": grant.id}
+
+    @router.delete("/catalog/elements")
+    @require("catalog.delete", resource=_delete_element_resource)
+    async def delete_catalog_element(
+        request: Request,
+        kind: Literal["entry", "stage", "scheme", "store", "object"] = Query(...),
+        uri: str = Query(..., min_length=1),
+        stage: str | None = Query(default=None),
+        tenant: str | None = Query(default=None),
+        dry_run: bool = Query(default=False),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Delete a catalog config element (with optional dry_run preview) or a stored object."""
+        if kind == "object":
+            with _domain_errors():
+                cat, _ = _open_catalog(request, principal)
+                res, store = _assert_safe_store(cat, uri)
+                if _is_read_only_store(store):
+                    raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
+                if dry_run:
+                    return {
+                        "dry_run": True,
+                        "kind": "object",
+                        "target": uri,
+                        "affected": [str(res.physical)],
+                        "grant_id": grant.id,
+                    }
+                cat.delete(uri)
+            return {"dry_run": False, "kind": "object", "deleted": uri, "grant_id": grant.id}
+
+        source: ConfigSource = request.app.state.catalog_source
+        if not dry_run and not _is_writable_source(source):
+            raise HTTPException(status_code=400, detail=f"catalog config {source.location} is read-only")
+
+        with request.app.state.config_lock, _domain_errors():
+            raw = source.raw()
+            updated = copy.deepcopy(raw)
+            section_map = {"entry": "entries", "stage": "stages", "scheme": "schemes", "store": "stores"}
+            section = section_map[kind]
+            owner = tenant if tenant is not None else _section_owner(updated, section, uri)
+            if owner == "admin":
+                container = updated.get("admin")
+                if not isinstance(container, dict):
+                    raise HTTPException(status_code=404, detail="admin section not found")
+            elif owner is not None and owner != "":
+                tenants_map = updated.get("tenants") or {}
+                if owner not in tenants_map or not isinstance(tenants_map[owner], dict):
+                    raise HTTPException(status_code=404, detail=f"tenant {owner!r} not found")
+                container = tenants_map[owner]
+            else:
+                container = updated
+            items = container.get(section) or {}
+
+            if kind == "stage":
+                if not stage:
+                    raise HTTPException(status_code=400, detail="deleting a stage requires the stage query parameter")
+                uri_stages = items.get(uri)
+                if not isinstance(uri_stages, dict) or stage not in uri_stages:
+                    raise HTTPException(status_code=404, detail=f"stage {stage!r} not found for {uri}")
+                affected = [f"{uri}?at=stage:{stage}"]
+                if dry_run:
+                    return {"dry_run": True, "kind": kind, "target": uri, "affected": affected, "grant_id": grant.id}
+                del uri_stages[stage]
+                if not uri_stages:
+                    del items[uri]
+            else:
+                if uri not in items:
+                    raise HTTPException(status_code=404, detail=f"{kind} {uri!r} not found")
+                affected = [uri]
+                containers = _all_containers(updated)
+                if kind == "entry":
+                    for scope_map in containers:
+                        for s_uri, s_map in (scope_map.get("stages") or {}).items():
+                            if _uri_matches_prefix(s_uri, uri):
+                                affected.extend(f"{s_uri}?at=stage:{s_name}" for s_name in (s_map or {}))
+                elif kind == "scheme":
+                    scheme_prefix = f"{uri}://"
+                    for scope_map in containers:
+                        affected.extend(
+                            e_uri for e_uri in (scope_map.get("entries") or {}) if e_uri.startswith(scheme_prefix)
+                        )
+                        affected.extend(
+                            s_uri for s_uri in (scope_map.get("stages") or {}) if s_uri.startswith(scheme_prefix)
+                        )
+                elif kind == "store":
+                    store_prefix = f"{uri}://"
+                    for scope_map in containers:
+                        for e_uri, e_spec in (scope_map.get("entries") or {}).items():
+                            if isinstance(e_spec, Mapping) and str(e_spec.get("target") or "").startswith(store_prefix):
+                                affected.append(e_uri)
+                if dry_run:
+                    return {"dry_run": True, "kind": kind, "target": uri, "affected": affected, "grant_id": grant.id}
+                del items[uri]
+
+            _validate_and_save(source, updated)
+        return {"dry_run": False, "kind": kind, "deleted": uri, "stage": stage, "grant_id": grant.id}
+
+    @router.post("/catalog/commit")
+    @require("catalog.write", resource=_body_uri_resource)
+    async def catalog_commit(
+        payload: CommitPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Commit a folder on a commit-capable store and return its pinned URI."""
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            _assert_safe_store(cat, payload.uri)
+            pinned = cat.commit(payload.uri, payload.message, payload.metadata or None)
+        return {"uri": payload.uri, "pinned": str(pinned), "grant_id": grant.id}
+
+    @router.post("/catalog/branch")
+    @require("catalog.write", resource=_body_uri_resource)
+    async def catalog_branch(
+        payload: BranchPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Create a new branch on a branch-capable catalog store."""
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            _assert_safe_store(cat, payload.uri)
+            created = cat.branch(payload.uri, payload.source)
+        return {"uri": payload.uri, "physical": str(created), "grant_id": grant.id}
+
+    @router.post("/catalog/merge")
+    @require("catalog.write", resource=_body_uri_resource)
+    async def catalog_merge(
+        payload: MergePayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Merge a source ref into the branch named by uri on a lakeFS store."""
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            _assert_safe_store(cat, payload.uri)
+            merged = cat.merge(
+                payload.uri,
+                payload.source,
+                payload.message,
+                payload.metadata or None,
+                payload.strategy,
+            )
+        return {"uri": payload.uri, "pinned": str(merged), "grant_id": grant.id}
+
+    @router.get("/apps")
+    @require("catalog.read", resource="app://*")
+    async def list_apps(
+        request: Request,
+        prefix: str | None = Query(default=None),
+        tenant: str | None = Query(default=None),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List cataloged applications registered in provcat configuration (YAML or etcd)."""
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors():
+            records = list_config_apps(source, tenant=tenant, prefix=prefix)
+        return {
+            "configured": True,
+            "writable": _is_writable_source(source),
+            "apps": [rec.as_dict() for rec in records],
+            "errors": [],
+            "grant_id": grant.id,
+        }
+
+    @router.get("/apps/show")
+    @require("catalog.read", resource=_query_uri_resource)
+    async def show_app(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        tenant: str | None = Query(default=None),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one cataloged application from provcat configuration."""
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors():
+            try:
+                rec = read_app(source, uri, tenant=tenant)
+            except ProveviError as exc:
+                if "no app " in str(exc):
+                    raise HTTPException(status_code=404, detail=str(exc)) from None
+                raise
+        return {"app": rec.as_dict(), "commits": [], "grant_id": grant.id}
+
+    @router.post("/apps")
+    @require("catalog.write", resource=_body_uri_resource)
+    async def upsert_app(
+        payload: AppWritePayload,
+        request: Request,
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Write or update one application record in provcat configuration (YAML or etcd)."""
+        source: ConfigSource = request.app.state.catalog_source
+        if not _is_writable_source(source):
+            _, label = _source_display(source)
+            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
+        _reject_interpolations(payload.model_dump(), "app")
+        with request.app.state.config_lock, _domain_errors():
+            manifest = AppManifest(
+                kind=payload.kind,
+                description=payload.description,
+                owner=payload.owner,
+                default_experiment=payload.default_experiment or None,
+                canary_experiments=tuple(payload.canary_experiments),
+                experiments=tuple(payload.experiments),
+                agents=tuple(payload.agents),
+                entrypoint=payload.entrypoint,
+                supports_online=payload.supports_online,
+            )
+            written = write_app(source, payload.uri, manifest, tenant=payload.tenant)
+        return {"app": written.as_dict(), "grant_id": grant.id}
+
+    @router.delete("/apps")
+    @require("catalog.delete", resource=_query_uri_resource)
+    async def remove_app(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        tenant: str | None = Query(default=None),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Delete one application record from provcat configuration (YAML or etcd)."""
+        source: ConfigSource = request.app.state.catalog_source
+        if not _is_writable_source(source):
+            _, label = _source_display(source)
+            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
+        with request.app.state.config_lock, _domain_errors():
+            try:
+                deleted = delete_app(source, uri, tenant=tenant)
+            except ProveviError as exc:
+                if "no app " in str(exc):
+                    raise HTTPException(status_code=404, detail=str(exc)) from None
+                raise
+        return {"deleted": deleted, "grant_id": grant.id}
+
+    @router.post("/apps/tours")
+    @require("catalog.write", resource=_register_tours_resource)
+    async def register_tour_apps(
+        request: Request,
+        payload: RegisterTourAppsPayload | None = None,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Register allowlisted MahaCata tutorials and tours in provcat's apps configuration."""
+        source: ConfigSource = request.app.state.catalog_source
+        if not _is_writable_source(source):
+            _, label = _source_display(source)
+            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
+        body = payload or RegisterTourAppsPayload()
+        _reject_interpolations(body.model_dump(), "tours")
+        org = body.org if body.org is not None else _default_tour_org(principal)
+        if body.tour_ids is None:
+            selected = list_tours()
+        else:
+            if not body.tour_ids:
+                raise HTTPException(status_code=400, detail="tour_ids must contain at least one tour identifier")
+            seen_ids: set[str] = set()
+            selected = []
+            for tid in body.tour_ids:
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                entry = get_tour(tid)
+                if entry is None:
+                    raise HTTPException(status_code=404, detail=f"unknown tour: {tid}")
+                selected.append(entry)
+
+        broker: PermissionBroker = request.app.state.broker
+        planned: list[tuple[str, AppManifest]] = []
+        with _domain_errors():
+            for entry in selected:
+                try:
+                    uri = tour_app_uri(entry, org=org, team=body.team, env=body.env)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                item_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.write", resource=uri)
+                )
+                if not item_grant.granted:
+                    raise AccessForbiddenError(item_grant)
+                manifest = tour_to_app_manifest(entry, owner=principal.actor or "mahacata")
+                _reject_interpolations(manifest.to_dict(), uri)
+                planned.append((uri, manifest))
+
+        with request.app.state.config_lock, _domain_errors():
+            updated = copy.deepcopy(source.raw())
+            registered: list[dict[str, Any]] = []
+            changed = False
+            for uri, manifest in planned:
+                existing_owner = _section_owner(updated, "apps", uri)
+                target_owner = existing_owner if body.tenant is None and existing_owner is not None else body.tenant
+                bucket = _target_bucket(updated, target_owner)
+                apps_map = bucket.setdefault("apps", {})
+                desired = manifest.to_dict()
+                if apps_map.get(uri) != desired:
+                    apps_map[uri] = desired
+                    changed = True
+                registered.append({"uri": uri, "sha256": manifest.digest(), "tenant": target_owner, "app": desired})
+            if changed:
+                _validate_and_save(source, updated)
+        return {
+            "registered": registered,
+            "count": len(registered),
+            "org": org,
+            "team": body.team,
+            "env": body.env,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/evidence/lineage")
+    @require("evidence.read", resource=_query_uri_resource)
+    async def evidence_lineage(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List runs from the SQLite evidence store that read uri or a pinned version of it."""
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            return {
+                "uri": uri,
+                "configured": False,
+                "runs": [],
+                "note": "No evidence database configured (set PROVUI_EVIDENCE_DB).",
+                "grant_id": grant.id,
+            }
+        with _domain_errors():
+            run_ids = store.runs_reading(uri)
+            runs_out: list[dict[str, Any]] = []
+            for run_id in run_ids:
+                row = store.run(run_id)
+                if row is None:
+                    continue
+                matched_inputs = [
+                    {
+                        "seq": inp["seq"],
+                        "uri": inp["uri"],
+                        "pinned": inp["pinned"],
+                        "sha256": inp["sha256"],
+                        "agent_path": inp["agent_path"],
+                    }
+                    for inp in store.inputs(run_id)
+                    if inp["uri"] == uri
+                    or inp["pinned"] == uri
+                    or (isinstance(inp["uri"], str) and inp["uri"].startswith(uri + "?"))
+                    or (isinstance(inp["pinned"], str) and inp["pinned"].startswith(uri + "?"))
+                ]
+                runs_out.append(
+                    {
+                        "run_id": row["run_id"],
+                        "status": row["status"],
+                        "actor": row["actor"],
+                        "org": row["org"],
+                        "domain": row["domain"],
+                        "env": row["env"],
+                        "agent_id": row["agent_id"],
+                        "experiment_id": row["experiment_id"],
+                        "experiment_pin": row["experiment_pin"],
+                        "started_at": row["started_at"],
+                        "ended_at": row["ended_at"],
+                        "inputs": matched_inputs,
+                    }
+                )
+        return {"uri": uri, "configured": True, "runs": runs_out, "grant_id": grant.id}
+
+    return router

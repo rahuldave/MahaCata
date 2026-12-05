@@ -1,16 +1,17 @@
 """Configuration sources.
 
-A configuration is a dict with up to seven sections:
+A configuration is a dict with up to eight sections:
 
 - `stores`: named store instances, each `{driver: ..., <options>}`.
 - `schemes`: logical URI schemes and their templates (see resolver.py).
 - `stages`: stage pointers, `{logical-uri: {stage-name: "kind:value"}}`.
 - `entries`: rules for one logical name or prefix, `{logical-uri: {target: ..., ref: ...}}`
   (see resolver.py).
+- `apps`: cataloged application records, `{app-uri: {kind: ..., description: ..., ...}}`.
 - `cache`: `{root: <folder>}`.
-- `tenants`: `{name: {stores: ..., stages: ..., entries: ..., cache: ...}}`, the part of
+- `tenants`: `{name: {stores: ..., stages: ..., entries: ..., apps: ..., cache: ...}}`, the part of
   each tenant. The schemes are shared.
-- `admin`: `{stores: ..., stages: ..., entries: ..., cache: ...}`, the part that only the
+- `admin`: `{stores: ..., stages: ..., entries: ..., apps: ..., cache: ...}`, the part that only the
   admin sees, such as a store with keys that read every tenant's data.
 
 The view of one tenant, which `ConfigSource.load(tenant)` gives, is the shared
@@ -43,6 +44,8 @@ import base64
 import json
 import os
 import re
+import shutil
+import tempfile
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -52,10 +55,51 @@ from .errors import ConfigError
 
 __all__ = ["View", "ConfigSource", "EmptyConfig", "YamlConfig", "EtcdConfig", "open_config"]
 
-SECTIONS = ("stores", "schemes", "stages", "entries", "cache", "tenants", "admin")
-TENANT_SECTIONS = ("stores", "stages", "entries", "cache")
+SECTIONS = ("stores", "schemes", "stages", "entries", "apps", "cache", "tenants", "admin")
+TENANT_SECTIONS = ("stores", "stages", "entries", "apps", "cache")
 DEFAULT_FILE = "provcat.yaml"
 TENANT_NAME = re.compile(r"[a-z0-9]{1,20}")  # as the org in the example schemes
+
+
+def _has_interpolation(obj: object) -> bool:
+    """Return True when obj or any nested value contains an OmegaConf interpolation marker."""
+    if isinstance(obj, str):
+        return "${" in obj
+    if isinstance(obj, dict):
+        return any(_has_interpolation(k) or _has_interpolation(v) for k, v in obj.items())
+    if isinstance(obj, (list, tuple)):
+        return any(_has_interpolation(v) for v in obj)
+    return False
+
+
+def _check_apps(apps: dict, where: str, tenant: str | None = None) -> None:
+    """Validate an apps configuration section's URI keys, mapping values and optional tenant ownership."""
+    from .errors import UriError
+    from .uri import parse
+
+    seen: set[str] = set()
+    for key, value in apps.items():
+        if not isinstance(key, str) or not key.startswith("app://"):
+            raise ConfigError(f"{where}: app key {key!r} must start with app://")
+        try:
+            u = parse(key)
+        except UriError as e:
+            raise ConfigError(f"{where}: invalid app URI {key!r}: {e}") from e
+        if u.selector is not None:
+            raise ConfigError(f"{where}: app URI {key!r} must not carry a ?at= selector")
+        if not u.authority or not u.segments:
+            raise ConfigError(f"{where}: app URI {key!r} must include an org and name")
+        canon = str(u)
+        if canon in seen:
+            raise ConfigError(f"{where}: duplicate app URI {canon!r}")
+        seen.add(canon)
+        if not isinstance(value, dict):
+            raise ConfigError(f"{where}: app {key!r} must be a mapping")
+        if tenant is not None:
+            if u.authority != tenant:
+                raise ConfigError(f"{where}: the app {key!r} is not a URI of {tenant}")
+            if _has_interpolation(value):
+                raise ConfigError(f"{where}: the app {key!r} must not contain ${{...}} values")
 
 
 def check(cfg: object, where: str) -> dict:
@@ -69,6 +113,8 @@ def check(cfg: object, where: str) -> dict:
             raise ConfigError(f"{where}: unknown section {key!r}; known: {', '.join(SECTIONS)}")
         if not isinstance(value, dict):
             raise ConfigError(f"{where}: section {key!r} must be a mapping")
+    if "apps" in cfg:
+        _check_apps(cfg["apps"], f"{where}: apps")
     parts = [(f"tenants.{n}", p) for n, p in cfg.get("tenants", {}).items()]
     for name in cfg.get("tenants", {}):
         if not isinstance(name, str) or not TENANT_NAME.fullmatch(name):
@@ -85,6 +131,8 @@ def check(cfg: object, where: str) -> dict:
                 )
             if not isinstance(value, dict):
                 raise ConfigError(f"{where}: {label}.{key} must be a mapping")
+        if "apps" in part:
+            _check_apps(part["apps"], f"{where}: {label}.apps")
     return cfg
 
 
@@ -142,6 +190,8 @@ def _check_part(cfg: dict, name: str, part: dict, where: str) -> None:
                 f"{where}: tenants.{name}: the entry {key!r} must go to a bucket or "
                 f"repository named {name} or {name}-..., not {place!r}"
             )
+    if "apps" in part:
+        _check_apps(part["apps"], f"{where}: tenants.{name}", tenant=name)
 
 
 class View(dict):
@@ -157,9 +207,9 @@ class View(dict):
 
 
 def _name(section: str, key: str) -> str:
-    """The form in which two names are the same: a stage key as the resolver
+    """The form in which two names are the same: a stage, entry or app key as the resolver
     reads it, so a trailing "/" or a percent-encoding is not a new name."""
-    if section not in ("stages", "entries"):
+    if section not in ("stages", "entries", "apps"):
         return key
     from .errors import UriError
     from .uri import parse
@@ -187,7 +237,7 @@ def view(cfg: dict, tenant: str | None = None, where: str = "config") -> View:
     for label, part in parts:
         if label != "admin":
             _check_part(cfg, label.split(".", 1)[1], part, where)
-        for section in ("stores", "stages", "entries"):
+        for section in ("stores", "stages", "entries", "apps"):
             mine = out.setdefault(section, {})
             names = {_name(section, k) for k in mine}
             for key, value in part.get(section, {}).items():
@@ -262,14 +312,20 @@ class EmptyConfig(ConfigSource):
 
 
 class YamlConfig(ConfigSource):
-    """Configuration in a YAML file, read with PyYAML. It cannot be saved."""
+    """Configuration in a YAML file, read with PyYAML.
+
+    Writes are refused unless ``writable=True`` is passed explicitly.
+    """
 
     def __init__(
         self,
         path: str | Path,  # The YAML file
+        *,
+        writable: bool = False,  # Allow atomic save() with a .bak backup when True
     ):
         self.path = Path(path)
         self.location = str(self.path)
+        self.writable = writable
 
     def raw(self) -> dict:  # The configuration as the file holds it
         """Read and check the file. ConfigError when it is missing or bad."""
@@ -282,6 +338,32 @@ class YamlConfig(ConfigSource):
         except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             raise ConfigError(f"{self.path}: {e}") from e
         return check(cfg, self.location)
+
+    def save(
+        self,
+        cfg: dict,  # The whole configuration, as written
+    ) -> None:  # Validates cfg, writes a .bak backup, and replaces the YAML file atomically
+        """Validate and atomically write cfg when writable=True."""
+        if not self.writable:
+            raise ConfigError(f"{self.location} is read-only")
+        import yaml
+
+        checked = check(cfg, self.location)
+        # Validate tenant isolation and section rules before touching disk.
+        view(checked, None, self.location)
+        text = yaml.safe_dump(checked, sort_keys=False, allow_unicode=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_file():
+            shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
+        fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=".provcat-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp_path, self.path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 class EtcdConfig(ConfigSource):
