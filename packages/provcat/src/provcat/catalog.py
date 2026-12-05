@@ -49,7 +49,7 @@ from .errors import ConfigError, ResolveError, StoreError, UriError
 from .files import CatalogReader, CatalogWriter
 from .hooks import Hooks, Proxy, Request
 from .resolver import Resolution, Resolver, TemplateResolver
-from .stores import DEFAULT_STORES, Entry, Store, make_store
+from .stores import DEFAULT_STORES, CommitInfo, Entry, Store, make_store
 from .uri import Selector, Uri, parse
 
 if TYPE_CHECKING:
@@ -508,4 +508,18 @@ class Catalog:
             message=message,
             metadata=meta,
             strategy=strategy,
+        )
+
+    def log(
+        self,
+        uri: str | Uri,  # Logical or physical URI on a store that records commits
+        limit: int = 20,  # Maximum number of commits to return, newest first
+    ) -> list[CommitInfo]:  # Commit records, newest first
+        """List commits recorded for a URI, newest first.
+
+        A store without commit logs raises StoreError."""
+        logical, u = self._store(uri)
+        self._history("log", u, "commit logs")
+        return self._run(
+            "log", logical, u, lambda r: self._driver(r.physical).log(r.physical, r.args["limit"]), limit=limit
         )

@@ -132,7 +132,7 @@ async def test_require_decorator_extractors_403_payload_and_openapi(tmp_path):
     broker = _DenyDeleteBroker()
     extra = api_router(tags=["test"])
 
-    @extra.delete("/catalog/elements")
+    @extra.delete("/test/elements")
     @require("catalog.delete", resource=from_query("uri"), scope=scope_from_query("org", "env"))
     async def delete_elem(
         uri: str,
@@ -158,7 +158,7 @@ async def test_require_decorator_extractors_403_payload_and_openapi(tmp_path):
     app = create_app(auth_provider=provider, broker=broker, extra_routers=[extra])
     # OpenAPI schema keeps normal query/path parameters intact without leaking guard internals.
     schema = app.openapi()
-    delete_params = [p["name"] for p in schema["paths"]["/api/v1/catalog/elements"]["delete"]["parameters"]]
+    delete_params = [p["name"] for p in schema["paths"]["/api/v1/test/elements"]["delete"]["parameters"]]
     assert delete_params == ["uri"]
 
     token = provider.issue_bearer_token(
@@ -181,7 +181,7 @@ async def test_require_decorator_extractors_403_payload_and_openapi(tmp_path):
         lit = await client.get("/api/v1/literal", headers=headers)
         assert lit.status_code == 200 and broker.seen[-1].resource == "const-res"
 
-        denied = await client.delete("/api/v1/catalog/elements?uri=data://acme/r/dev/x&org=acme", headers=headers)
+        denied = await client.delete("/api/v1/test/elements?uri=data://acme/r/dev/x&org=acme", headers=headers)
         assert denied.status_code == 403
         assert denied.json() == {
             "detail": "delete is disabled by test policy",

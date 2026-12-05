@@ -24,6 +24,7 @@ from .broker import (
     PermissionBroker,
     PermissionSummary,
 )
+from .catalog_api import catalog_api_router, sanitize_store_options
 from .errors import AccessForbiddenError, AuthError, ConfigError, ProvuiError, RouteGuardError
 from .guard import (
     GuardedAPIRoute,
@@ -64,6 +65,7 @@ __all__ = [
     "UserRecord",
     "add_user",
     "api_router",
+    "catalog_api_router",
     "create_app",
     "create_app_from_env",
     "current_grant",
@@ -77,6 +79,7 @@ __all__ = [
     "list_tours",
     "load_users_file",
     "require",
+    "sanitize_store_options",
     "save_users_file",
     "scope_from_query",
     "set_user_password",

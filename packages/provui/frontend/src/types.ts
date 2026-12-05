@@ -2,6 +2,8 @@ export type Role = "researcher" | "user" | "systems" | "compliance" | "executive
 
 export type SectionId = "dashboard" | "catalog" | "runs" | "evidence" | "tours" | "governance";
 
+export type CatalogTab = "config" | "browser" | "apps";
+
 export const ROLES: readonly Role[] = ["researcher", "user", "systems", "compliance", "executive"];
 
 export const SECTIONS: readonly { id: SectionId; label: string; phase: string }[] = [
@@ -36,6 +38,9 @@ export interface SystemHealth {
   phase: number;
   auth_provider: string;
   broker: string;
+  catalog_location?: string;
+  catalog_writable?: boolean;
+  evidence_configured?: boolean;
   principal: Principal;
   grant: {
     id: string;
@@ -72,5 +77,221 @@ export interface ToursResponse {
   tours: TourEntry[];
   execution_enabled: boolean;
   execution_note: string;
+  grant_id: string;
+}
+
+export interface CatalogStore {
+  name: string;
+  driver: string;
+  built_in: boolean;
+  tenant: string | null;
+  options: Record<string, unknown>;
+  boundary: string;
+  read_only: boolean;
+  supports_commits: boolean;
+  supports_branches: boolean;
+  supports_merges: boolean;
+  supports_log: boolean;
+}
+
+export interface CatalogScheme {
+  name: string;
+  parts: string[];
+  rest: string | null;
+  target: string;
+  ref: string | null;
+  tenant: string | null;
+  match: Record<string, string>;
+}
+
+export interface CatalogEntry {
+  prefix: string;
+  target: string;
+  ref: string | null;
+  tenant: string | null;
+}
+
+export interface CatalogStage {
+  uri: string;
+  stage: string;
+  target: string;
+  tenant: string | null;
+}
+
+export interface CatalogConfigResponse {
+  location: string;
+  writable: boolean;
+  tenant: string | null;
+  tenants: string[];
+  stores: CatalogStore[];
+  schemes: CatalogScheme[];
+  entries: CatalogEntry[];
+  stages: CatalogStage[];
+  hooks: string[];
+  grant_id: string;
+}
+
+export interface CatalogResolveResponse {
+  logical: string;
+  physical: string;
+  via: string[];
+  pinned: string | null;
+  pin_error: string | null;
+  store: string;
+  driver: string;
+  read_only: boolean;
+  supports_commits: boolean;
+  supports_branches: boolean;
+  supports_merges: boolean;
+  supports_log: boolean;
+  grant_id: string;
+}
+
+export interface CatalogLsEntry {
+  uri: string;
+  name: string;
+  kind: "file" | "folder";
+  size: number | null;
+  version: string | null;
+}
+
+export interface CatalogLsResponse {
+  uri: string;
+  physical: string;
+  entries: CatalogLsEntry[];
+  grant_id: string;
+}
+
+export interface CatalogCommit {
+  id: string;
+  message: string;
+  time: string;
+  parent: string | null;
+  metadata: Record<string, string>;
+}
+
+export interface CatalogStatResponse {
+  uri: string;
+  physical: string;
+  kind: "file" | "folder";
+  size: number | null;
+  version: string | null;
+  store: string;
+  driver: string;
+  read_only: boolean;
+  supports_commits: boolean;
+  supports_branches: boolean;
+  supports_merges: boolean;
+  supports_log: boolean;
+  commits: CatalogCommit[];
+  log_error: string | null;
+  grant_id: string;
+}
+
+export interface CatalogCatResponse {
+  uri: string;
+  physical: string;
+  bytes_read: number;
+  truncated: boolean;
+  is_text: boolean;
+  text: string | null;
+  content_b64: string | null;
+  sample_sha256: string;
+  complete_sha256: string | null;
+  grant_id: string;
+}
+
+export interface PermissionSummary {
+  role: string;
+  action: string;
+  decision: string;
+  reason: string;
+  policy: string;
+}
+
+export interface CatalogPermissionsResponse {
+  resource: string;
+  kind: string;
+  broker: string;
+  read_only: boolean;
+  effective: PermissionSummary[];
+  scope: {
+    tenant: string | null;
+    store: { name: string; driver: string; boundary: string } | null;
+    hooks: string[];
+    config_writable: boolean;
+  };
+  policy_rules: unknown[];
+  policy_placeholder: string;
+  grant_id: string;
+}
+
+export interface DeleteElementResponse {
+  dry_run: boolean;
+  kind: string;
+  target?: string;
+  deleted?: string;
+  stage?: string | null;
+  affected?: string[];
+  grant_id: string;
+}
+
+export interface AppManifest {
+  kind: "agent" | "eval" | "workflow" | "service";
+  description: string;
+  owner: string;
+  experiments: string[];
+  agents: string[];
+}
+
+export interface PinnedApp {
+  uri: string;
+  pin: string;
+  sha256: string;
+  pinned: boolean;
+  app: AppManifest;
+}
+
+export interface AppsListResponse {
+  configured: boolean;
+  apps: PinnedApp[];
+  errors?: { uri: string; error: string }[];
+  grant_id: string;
+}
+
+export interface AppShowResponse {
+  app: PinnedApp;
+  commits: CatalogCommit[];
+  grant_id: string;
+}
+
+export interface LineageInput {
+  seq: number;
+  uri: string;
+  pinned: string | null;
+  sha256: string | null;
+  agent_path: string | null;
+}
+
+export interface LineageRun {
+  run_id: string;
+  status: string;
+  actor: string | null;
+  org: string | null;
+  domain: string | null;
+  env: string | null;
+  agent_id: string | null;
+  experiment_id: string | null;
+  experiment_pin: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  inputs: LineageInput[];
+}
+
+export interface LineageResponse {
+  uri: string;
+  configured: boolean;
+  runs: LineageRun[];
+  note?: string;
   grant_id: string;
 }

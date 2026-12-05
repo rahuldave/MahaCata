@@ -73,6 +73,19 @@ schemes:
       env: "[a-z0-9][a-z0-9_-]{0,19}"
       domain: "[a-z0-9][a-z0-9-]{0,36}"    # {org}-data-{domain} stays within 63
 
+  # app://org/team/env/name, a folder that holds app.yaml;
+  # each commit of it pins one application version
+  app:
+    parts: [org, team, env, name]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{team}/{ref}/apps/{name}/{path}"
+    ref: "{env}"
+    tenant: org
+    match:
+      org: "[a-z0-9]{1,20}"
+      env: "[a-z0-9][a-z0-9_-]{0,19}"
+      team: "[a-z0-9][a-z0-9-]{0,38}"
+
   # experiment://org/team/env/project/name, a folder that holds experiment.yaml;
   # each commit of it is a version
   experiment:

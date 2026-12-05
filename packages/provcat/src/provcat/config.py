@@ -43,6 +43,8 @@ import base64
 import json
 import os
 import re
+import shutil
+import tempfile
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
@@ -262,14 +264,20 @@ class EmptyConfig(ConfigSource):
 
 
 class YamlConfig(ConfigSource):
-    """Configuration in a YAML file, read with PyYAML. It cannot be saved."""
+    """Configuration in a YAML file, read with PyYAML.
+
+    Writes are refused unless ``writable=True`` is passed explicitly.
+    """
 
     def __init__(
         self,
         path: str | Path,  # The YAML file
+        *,
+        writable: bool = False,  # Allow atomic save() with a .bak backup when True
     ):
         self.path = Path(path)
         self.location = str(self.path)
+        self.writable = writable
 
     def raw(self) -> dict:  # The configuration as the file holds it
         """Read and check the file. ConfigError when it is missing or bad."""
@@ -282,6 +290,32 @@ class YamlConfig(ConfigSource):
         except (yaml.YAMLError, OSError, UnicodeDecodeError) as e:
             raise ConfigError(f"{self.path}: {e}") from e
         return check(cfg, self.location)
+
+    def save(
+        self,
+        cfg: dict,  # The whole configuration, as written
+    ) -> None:  # Validates cfg, writes a .bak backup, and replaces the YAML file atomically
+        """Validate and atomically write cfg when writable=True."""
+        if not self.writable:
+            raise ConfigError(f"{self.location} is read-only")
+        import yaml
+
+        checked = check(cfg, self.location)
+        # Validate tenant isolation and section rules before touching disk.
+        view(checked, None, self.location)
+        text = yaml.safe_dump(checked, sort_keys=False, allow_unicode=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self.path.is_file():
+            shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
+        fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=".provcat-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            os.replace(tmp_path, self.path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 class EtcdConfig(ConfigSource):

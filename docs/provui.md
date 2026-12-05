@@ -4,19 +4,20 @@ title: provui
 
 `provui` is the unified web server and browser interface for MahaCata. It sits in its own workspace package (`packages/provui`) so web and authentication dependencies stay out of `provcat`, `provrun` and `provevi`.
 
-Phase 1 includes the FastAPI server, the React and TypeScript frontend scaffold, abstract authentication and permission interfaces, the `@require(...)` route guard and the `provu` CLI.
+Phase 1 covers the FastAPI server, the React and TypeScript frontend, authentication, the permission broker, the `@require(...)` route guard and the `provu` CLI. Phase 2 covers the `provcat` catalog browser and editor, the `app://` application registry, the live Permissions panel and reverse lineage from SQLite evidence stores.
 
 ## Architecture
 
-The Python server exposes versioned JSON endpoints under `/api/v1` and authentication routes under `/auth`. A React, TypeScript, Vite and Tailwind frontend lives in `packages/provui/frontend` and stores navigation state (`section`, `role` and search query) in URL query parameters.
+The Python server exposes versioned JSON endpoints under `/api/v1` and authentication routes under `/auth`. The frontend in `packages/provui/frontend` uses React, TypeScript, Vite and Tailwind. It stores navigation state (`section`, `role`, `tab`, `uri` and search query) in URL query parameters.
 
-- **`AuthProvider` and `PasswordFileAuthProvider`** verify credentials and turn an HTTP request into a `Principal`. Passwords use `scrypt` with a random per-user salt, and the server rejects plaintext passwords at startup.
-- **`PermissionBroker` and `AllowAllBroker`** evaluate every protected API action and return a `provrun.access.Grant`. `AllowAllBroker` grants all authenticated actions, writes a structured audit log entry and delegates run-time URI grants to `provrun.access.StubBroker`.
-- **`@require(...)` and `GuardedAPIRoute`** run authentication and broker authorization before endpoint dependencies. At startup, `verify_route_guards()` checks every route under `/api/v1` and raises `RouteGuardError` if any route lacks an active guard.
+- **`AuthProvider` and `PasswordFileAuthProvider`** verify credentials and turn an HTTP request into a `Principal`. Stored passwords use `scrypt` with a random per-user salt, and the server rejects plaintext passwords at startup.
+- **`PermissionBroker` and `AllowAllBroker`** evaluate every protected API action and return a `provrun.access.Grant`. `AllowAllBroker` grants all authenticated actions, writes a structured entry to the audit log and delegates run-time URI grants to `provrun.access.StubBroker`.
+- **`@require(...)` and `GuardedAPIRoute`** run authentication and broker authorization before endpoint dependencies. At startup, `verify_route_guards()` checks every route under `/api/v1` and raises `RouteGuardError` if any route has no active guard.
+- **Safety controls for the catalog** redact secret-like store options, URL credentials and root paths on the host filesystem from API responses. The web API blocks direct access to `file://` stores with no root, rejects new `driver: file` stores and rejects `${...}` interpolations in edited configuration fields.
 
 ## Stakeholder roles
 
-Every `Principal` holds one or more roles from `ROLES`.
+Every `Principal` has one or more roles from `ROLES`.
 
 | Role | Default focus |
 |---|---|
@@ -28,7 +29,7 @@ Every `Principal` holds one or more roles from `ROLES`.
 
 ## Manage users with `provu`
 
-Create a password file and add a user with `provu user add`.
+Run `provu user add` to create a password file and add a user.
 
 ```bash
 uv run provu user add \
@@ -40,23 +41,23 @@ uv run provu user add \
   --roles researcher,systems
 ```
 
-Rotate a password with `provu user passwd`. List accounts with `provu user list`, which does not print hashes.
+Use `provu user passwd` to rotate a password. `provu user list` lists accounts and does not print hashes.
 
 ```bash
 uv run provu user passwd --file /tmp/provui-users.yaml --id alice
 uv run provu user list --file /tmp/provui-users.yaml
 ```
 
-`provu` saves user files atomically with `0600` permissions, and the server reloads the file automatically when it changes on disk.
+`provu` saves user files atomically with `0600` permissions, and the server reloads the file when it changes on disk.
 
 ## Run the server and frontend
 
-Set `PROVUI_USERS_FILE` and `PROVUI_SESSION_SECRET` (at least 16 bytes), then start the API server.
+Set `PROVUI_USERS_FILE` and `PROVUI_SESSION_SECRET` (at least 16 bytes), then start the API server. Pass `--catalog` for a `provcat` YAML file or etcd URL, and add `--catalog-writable` to turn on atomic YAML writes. Pass `--evidence-db` to connect a `provevi` SQLite database for reverse lineage.
 
 ```bash
 export PROVUI_USERS_FILE=/tmp/provui-users.yaml
 export PROVUI_SESSION_SECRET="replace-with-a-long-random-secret"
-uv run provu serve --port 8000
+uv run provu serve --port 8000 --catalog provcat.yaml --evidence-db runs/evidence.db
 ```
 
 Start the Vite development server in another terminal. It proxies `/auth`, `/api` and `/healthz` to port 8000. Or build a production bundle and point `PROVUI_FRONTEND_DIST` at `packages/provui/frontend/dist`.
@@ -77,12 +78,29 @@ just provui ui-dev
 | `PROVUI_SECURE_COOKIE` | `false` | Set `true` when serving behind HTTPS. |
 | `PROVUI_FRONTEND_DIST` | unset | Built frontend `dist` folder served by FastAPI. |
 | `PROVUI_HOST` | `127.0.0.1` | Bind host for `provu serve`. |
-| `PROVUI_PORT` | `8000` | Bind port for `provu serve`. |
+| `PROVUI_PORT` | `8000` | Bind port for `provu serve` (`1` to `65535`). |
+| `PROVUI_CATALOG_CONFIG` | unset | Path to a `provcat` YAML file or an `etcd://` URL. |
+| `PROVUI_CATALOG_WRITABLE` | `false` | Set `true` to turn on atomic `YamlConfig.save()` edits. |
+| `PROVUI_CATALOG_CACHE` | unset | Local cache directory passed to `provcat`. |
+| `PROVUI_EVIDENCE_DB` | unset | Read-only path to a `provevi` SQLite database for reverse lineage. |
 
-## Phase 1 HTTP routes
+## HTTP routes
+
+### Core and authentication
 
 - `GET /healthz` returns `{"status": "ok"}` without authentication.
 - `POST /auth/login`, `POST /auth/token`, `POST /auth/logout` and `GET /auth/me` handle session cookies and bearer tokens.
-- `GET /api/v1/system/health` (`policy.read`) returns server status, active auth provider, broker name and grant metadata.
-- `GET /api/v1/dashboard/{role}` (`dashboard.read`) returns stakeholder view metadata for any role in `ROLES`.
-- `GET /api/v1/tours` and `GET /api/v1/tours/{tour_id}` (`tour.read`) list the allowlisted repository tutorials and tours. Phase 3 adds out-of-process execution through the job queue.
+- `GET /api/v1/system/health` (`policy.read`) returns server status, active providers, the status of the catalog source and grant metadata.
+- `GET /api/v1/dashboard/{role}` (`dashboard.read`) returns view metadata for any stakeholder role in `ROLES`.
+- `GET /api/v1/tours` and `GET /api/v1/tours/{tour_id}` (`tour.read`) list the allowlisted repository tutorials and tours. Out-of-process execution through the job queue comes in Phase 3.
+
+### Catalog, applications and lineage
+
+- `GET /api/v1/catalog/config` (`catalog.read`) lists configured stores, schemes, entries, stages, tenant views and active hooks.
+- `GET /api/v1/catalog/resolve` (`catalog.resolve`) resolves a logical or physical URI, returns its `via` trace and pins it when `pin=true`.
+- `GET /api/v1/catalog/ls`, `GET /api/v1/catalog/stat` and `GET /api/v1/catalog/cat` (`catalog.read`) list folders, inspect metadata with commit logs and return bounded file previews.
+- `GET /api/v1/catalog/permissions` (`catalog.read`) evaluates live effective permissions from `PermissionBroker.effective_permissions()`, lists scope and boundary metadata, and includes the Phase 6 ACL placeholder.
+- `POST /api/v1/catalog/elements` (`catalog.write`) and `DELETE /api/v1/catalog/elements` (`catalog.delete`) add or delete config elements (with impact previews when `dry_run=true`) and write or delete stored objects.
+- `POST /api/v1/catalog/commit`, `POST /api/v1/catalog/branch` and `POST /api/v1/catalog/merge` (`catalog.write`) commit folders, create branches and merge branches on supported stores.
+- `GET /api/v1/apps`, `GET /api/v1/apps/show` (`catalog.read`) and `POST /api/v1/apps` (`catalog.write`) discover, inspect and write versioned `app.yaml` manifests under `app://`.
+- `GET /api/v1/evidence/lineage` (`evidence.read`) queries `SqliteStore.runs_reading()` to list runs that staged a URI or a pinned version of it.

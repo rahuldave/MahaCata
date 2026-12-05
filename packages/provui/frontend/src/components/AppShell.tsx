@@ -11,6 +11,7 @@ import {
   type ToursResponse,
 } from "../types";
 import type { NavState } from "../urlState";
+import { CatalogView } from "./CatalogView";
 
 interface AppShellProps {
   session: SessionResponse;
@@ -43,6 +44,7 @@ export function AppShell({ session, nav, onNavigate, onLogout, onAuthExpired }: 
           return;
         }
         setError(err instanceof Error ? err.message : "Failed to load workspace status.");
+        setDashboard(null);
       });
     return () => {
       active = false;
@@ -172,20 +174,28 @@ export function AppShell({ session, nav, onNavigate, onLogout, onAuthExpired }: 
                 </div>
 
                 <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Tutorials &amp; Tours</p>
-                  <p className="mt-2 text-sm font-semibold text-white">
-                    {dashboard?.tours_count ?? tours?.tours.length ?? 0} allowlisted scripts
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Catalog (Phase 2)</p>
+                  <p className="mt-2 truncate font-mono text-xs font-semibold text-white">
+                    {health?.catalog_location ?? "(built-in defaults)"}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    {health?.catalog_writable ? "Writable config" : "Read-only config"} &middot;{" "}
+                    {health?.evidence_configured ? "Lineage DB connected" : "No lineage DB"}
                   </p>
                   <button
                     type="button"
-                    onClick={() => onNavigate({ section: "tours" })}
+                    onClick={() => onNavigate({ section: "catalog", tab: "config" })}
                     className="mt-2 text-xs font-medium text-indigo-400 hover:text-indigo-300"
                   >
-                    Open Tutorials &amp; Tours &rarr;
+                    Open Catalog &rarr;
                   </button>
                 </div>
               </div>
             </section>
+          )}
+
+          {nav.section === "catalog" && (
+            <CatalogView nav={nav} onNavigate={onNavigate} onAuthExpired={onAuthExpired} />
           )}
 
           {nav.section === "tours" && (
@@ -228,13 +238,13 @@ export function AppShell({ session, nav, onNavigate, onLogout, onAuthExpired }: 
             </section>
           )}
 
-          {nav.section !== "dashboard" && nav.section !== "tours" && (
+          {nav.section !== "dashboard" && nav.section !== "catalog" && nav.section !== "tours" && (
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-8">
-              <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Phase 1 scaffold</p>
+              <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Upcoming phase</p>
               <h1 className="mt-1 text-2xl font-semibold capitalize text-white">{nav.section}</h1>
               <p className="mt-2 max-w-xl text-sm text-slate-400">
-                Authentication, route guards and the stakeholder layout are active. This section connects to live
-                provcat, provrun and provevi workflows in Phases 2 through 4.
+                Authentication, route guards and the Phase 2 Catalog UI are active. Runs, Evidence and Governance
+                workflows connect in Phases 3 through 5.
               </p>
             </section>
           )}

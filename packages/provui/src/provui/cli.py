@@ -7,11 +7,10 @@ import getpass
 import os
 import sys
 from collections.abc import Sequence
-from datetime import timedelta
 from pathlib import Path
 
-from .app import AppConfig, create_app
-from .auth import PasswordFileAuthProvider, add_user, load_users_file, set_user_password
+from .app import AppConfig, _build_app_from_config
+from .auth import add_user, load_users_file, set_user_password
 from .errors import ProvuiError
 from .identity import ROLES
 
@@ -68,6 +67,27 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
         default=None,
         help="Built frontend dist directory (overrides PROVUI_FRONTEND_DIST).",
     )
+    serve_cmd.add_argument(
+        "--catalog",
+        default=None,
+        help="provcat YAML config path or etcd:// URL (overrides PROVUI_CATALOG_CONFIG).",
+    )
+    serve_cmd.add_argument(
+        "--catalog-writable",
+        action="store_true",
+        default=False,
+        help="Allow atomic config writes to a YAML catalog file (sets PROVUI_CATALOG_WRITABLE=true).",
+    )
+    serve_cmd.add_argument(
+        "--catalog-cache",
+        default=None,
+        help="provcat local cache root directory (overrides PROVUI_CATALOG_CACHE).",
+    )
+    serve_cmd.add_argument(
+        "--evidence-db",
+        default=None,
+        help="provevi SQLite evidence database path (overrides PROVUI_EVIDENCE_DB).",
+    )
     return parser
 
 
@@ -82,14 +102,16 @@ def _run_serve(args: argparse.Namespace) -> int:
         env["PROVUI_PORT"] = str(args.port)
     if args.frontend_dist:
         env["PROVUI_FRONTEND_DIST"] = args.frontend_dist
+    if args.catalog:
+        env["PROVUI_CATALOG_CONFIG"] = args.catalog
+    if args.catalog_writable:
+        env["PROVUI_CATALOG_WRITABLE"] = "true"
+    if args.catalog_cache:
+        env["PROVUI_CATALOG_CACHE"] = args.catalog_cache
+    if args.evidence_db:
+        env["PROVUI_EVIDENCE_DB"] = args.evidence_db
     cfg = AppConfig.from_env(env)
-    provider = PasswordFileAuthProvider(
-        users_file=cfg.users_file,
-        session_secret=cfg.session_secret,
-        session_ttl=timedelta(seconds=cfg.session_ttl_seconds),
-        secure_cookie=cfg.secure_cookie,
-    )
-    app = create_app(auth_provider=provider, frontend_dist=cfg.frontend_dist)
+    app = _build_app_from_config(cfg)
     import uvicorn
 
     uvicorn.run(app, host=cfg.host, port=cfg.port)

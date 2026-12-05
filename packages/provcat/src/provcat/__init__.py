@@ -6,12 +6,13 @@ from .config import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_conf
 from .errors import ConfigError, NotFound, OfflineMiss, ProvcatError, ResolveError, StoreError, UriError
 from .hooks import AccessDenied, Context, Hooks, Request
 from .resolver import Resolution, Resolver, TemplateResolver
-from .stores import DRIVERS, Entry, Store, register_driver
+from .stores import DRIVERS, CommitInfo, Entry, Store, register_driver
 from .uri import Selector, Uri, parse
 
 __all__ = [
     "AccessDenied",
     "Catalog",
+    "CommitInfo",
     "ConfigError",
     "Context",
     "Hooks",
