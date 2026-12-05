@@ -1,4 +1,6 @@
 import type {
+  AppRecord,
+  AppRunsResponse,
   AppShowResponse,
   AppsListResponse,
   CatalogCatResponse,
@@ -10,13 +12,17 @@ import type {
   CatalogStatResponse,
   DashboardSummary,
   DeleteElementResponse,
+  ExperimentCompareResponse,
+  ExperimentDetailResponse,
+  ExperimentsListResponse,
   LineageResponse,
-  PinnedApp,
   RegisterTourAppsResponse,
   Role,
+  RunDetailResponse,
+  RunVerifyResponse,
+  RunsListResponse,
   SessionResponse,
   SystemHealth,
-  ToursResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -75,10 +81,6 @@ export function fetchDashboard(role: Role): Promise<DashboardSummary> {
   return requestJson<DashboardSummary>(`/api/v1/dashboard/${encodeURIComponent(role)}`);
 }
 
-export function fetchTours(): Promise<ToursResponse> {
-  return requestJson<ToursResponse>("/api/v1/tours");
-}
-
 export function fetchCatalogConfig(tenant?: string): Promise<CatalogConfigResponse> {
   const qs = tenant ? `?tenant=${encodeURIComponent(tenant)}` : "";
   return requestJson<CatalogConfigResponse>(`/api/v1/catalog/config${qs}`);
@@ -121,7 +123,8 @@ export function fetchCatalogPermissions(
 }
 
 export function createCatalogElement(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const uri = typeof payload.uri === "string" ? payload.uri : typeof payload.prefix === "string" ? payload.prefix : "config";
+  const uri =
+    typeof payload.uri === "string" ? payload.uri : typeof payload.prefix === "string" ? payload.prefix : "config";
   const params = new URLSearchParams({ uri });
   return requestJson<Record<string, unknown>>(`/api/v1/catalog/elements?${params.toString()}`, {
     method: "POST",
@@ -194,6 +197,11 @@ export function showApp(uri: string): Promise<AppShowResponse> {
   return requestJson<AppShowResponse>(`/api/v1/apps/show?${params.toString()}`);
 }
 
+export function fetchAppRuns(uri: string): Promise<AppRunsResponse> {
+  const params = new URLSearchParams({ uri });
+  return requestJson<AppRunsResponse>(`/api/v1/apps/runs?${params.toString()}`);
+}
+
 export function upsertApp(payload: {
   uri: string;
   kind: string;
@@ -205,11 +213,18 @@ export function upsertApp(payload: {
   agents: string[];
   entrypoint: string;
   supports_online: boolean;
-}): Promise<{ app: PinnedApp; grant_id: string }> {
+}): Promise<{ app: AppRecord; grant_id: string }> {
   const params = new URLSearchParams({ uri: payload.uri });
   return requestJson(`/api/v1/apps?${params.toString()}`, {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export function deleteApp(uri: string): Promise<{ deleted: string; grant_id: string }> {
+  const params = new URLSearchParams({ uri });
+  return requestJson(`/api/v1/apps?${params.toString()}`, {
+    method: "DELETE",
   });
 }
 
@@ -218,11 +233,56 @@ export function registerTourApps(payload?: {
   team?: string;
   env?: string;
   tour_ids?: string[];
-  message?: string;
 }): Promise<RegisterTourAppsResponse> {
   return requestJson<RegisterTourAppsResponse>("/api/v1/apps/tours", {
     method: "POST",
     body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export function fetchExperiments(filters?: { app?: string; type?: string }): Promise<ExperimentsListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.app) params.set("app", filters.app);
+  if (filters?.type) params.set("type", filters.type);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return requestJson<ExperimentsListResponse>(`/api/v1/experiments${qs}`);
+}
+
+export function showExperiment(uri: string): Promise<ExperimentDetailResponse> {
+  const params = new URLSearchParams({ uri });
+  return requestJson<ExperimentDetailResponse>(`/api/v1/experiments/show?${params.toString()}`);
+}
+
+export function compareExperiments(uris: string[]): Promise<ExperimentCompareResponse> {
+  const params = new URLSearchParams();
+  for (const u of uris) params.append("uris", u);
+  return requestJson<ExperimentCompareResponse>(`/api/v1/experiments/compare?${params.toString()}`);
+}
+
+export function fetchRuns(filters?: {
+  app?: string;
+  experiment?: string;
+  agent?: string;
+  status?: string;
+  limit?: number;
+}): Promise<RunsListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.app) params.set("app", filters.app);
+  if (filters?.experiment) params.set("experiment", filters.experiment);
+  if (filters?.agent) params.set("agent", filters.agent);
+  if (filters?.status) params.set("status", filters.status);
+  if (filters?.limit) params.set("limit", String(filters.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return requestJson<RunsListResponse>(`/api/v1/runs${qs}`);
+}
+
+export function showRun(runId: string): Promise<RunDetailResponse> {
+  return requestJson<RunDetailResponse>(`/api/v1/runs/${encodeURIComponent(runId)}`);
+}
+
+export function verifyRunById(runId: string): Promise<RunVerifyResponse> {
+  return requestJson<RunVerifyResponse>(`/api/v1/runs/${encodeURIComponent(runId)}/verify`, {
+    method: "POST",
   });
 }
 

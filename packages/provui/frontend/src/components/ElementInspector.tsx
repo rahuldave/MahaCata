@@ -6,6 +6,8 @@ interface ElementInspectorProps {
   resource: string;
   kind: "uri" | "store" | "scheme" | "entry" | "stage";
   showLineage?: boolean;
+  initialTab?: "permissions" | "lineage";
+  hideTabs?: boolean;
   onAuthExpired: () => void;
   onOpenRun?: (runId: string) => void;
 }
@@ -14,14 +16,20 @@ export function ElementInspector({
   resource,
   kind,
   showLineage = true,
+  initialTab = "permissions",
+  hideTabs = false,
   onAuthExpired,
   onOpenRun,
 }: ElementInspectorProps) {
-  const [activeTab, setActiveTab] = useState<"permissions" | "lineage">("permissions");
+  const [activeTab, setActiveTab] = useState<"permissions" | "lineage">(initialTab);
   const [perms, setPerms] = useState<CatalogPermissionsResponse | null>(null);
   const [lineage, setLineage] = useState<LineageResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   useEffect(() => {
     if (!showLineage && activeTab === "lineage") {
@@ -75,32 +83,34 @@ export function ElementInspector({
           </p>
           <p className="mt-0.5 break-all font-mono text-sm text-white">{resource}</p>
         </div>
-        <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={() => setActiveTab("permissions")}
-            className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-              activeTab === "permissions"
-                ? "bg-indigo-600 text-white"
-                : "border border-slate-700 text-slate-300 hover:border-slate-500"
-            }`}
-          >
-            Permissions
-          </button>
-          {showLineage && (
+        {!hideTabs && (
+          <div className="flex gap-2">
             <button
               type="button"
-              onClick={() => setActiveTab("lineage")}
+              onClick={() => setActiveTab("permissions")}
               className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                activeTab === "lineage"
+                activeTab === "permissions"
                   ? "bg-indigo-600 text-white"
                   : "border border-slate-700 text-slate-300 hover:border-slate-500"
               }`}
             >
-              Used by runs {lineage ? `(${lineage.runs.length})` : ""}
+              Permissions
             </button>
-          )}
-        </div>
+            {showLineage && (
+              <button
+                type="button"
+                onClick={() => setActiveTab("lineage")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  activeTab === "lineage"
+                    ? "bg-indigo-600 text-white"
+                    : "border border-slate-700 text-slate-300 hover:border-slate-500"
+                }`}
+              >
+                Used by runs {lineage ? `(${lineage.runs.length})` : ""}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {error && (

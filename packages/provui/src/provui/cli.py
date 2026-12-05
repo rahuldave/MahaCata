@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .app import AppConfig, _build_app_from_config
 from .auth import add_user, load_users_file, set_user_password
+from .demo import seed_demo
 from .errors import ProvuiError
 from .identity import ROLES
 
@@ -88,6 +89,19 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
         default=None,
         help="provevi SQLite evidence database path (overrides PROVUI_EVIDENCE_DB).",
     )
+
+    seed_cmd = sub.add_parser(
+        "seed-demo",
+        help="Bootstrap a fresh demo workspace (provcat.yaml, datasets, experiments and verified runs).",
+    )
+    seed_cmd.add_argument("--dir", required=True, dest="target_dir", help="Target directory for the demo workspace.")
+    seed_cmd.add_argument(
+        "--s3-endpoint",
+        required=True,
+        help="Versioned S3 endpoint URL (for example http://127.0.0.1:5055 for moto_server).",
+    )
+    seed_cmd.add_argument("--org", default="acme", help="Organization segment used in demo URIs (default: acme).")
+    seed_cmd.add_argument("--env", default="dev", help="Environment segment used in demo URIs (default: dev).")
     return parser
 
 
@@ -155,6 +169,18 @@ def main(
                 return 0
         if args.command == "serve":
             return _run_serve(args)
+        if args.command == "seed-demo":
+            summary = seed_demo(
+                Path(args.target_dir),
+                s3_endpoint=args.s3_endpoint,
+                org=args.org,
+                env=args.env,
+            )
+            print(
+                f"seeded {len(summary['apps'])} apps, {len(summary['experiments'])} experiments and "
+                f"{summary['verified_count']} verified runs in {args.target_dir}"
+            )
+            return 0
     except ProvuiError as exc:
         print(f"provu: {exc}", file=sys.stderr)
         return 1

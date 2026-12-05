@@ -22,6 +22,7 @@ from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
 from .catalog_api import _source_display, catalog_api_router
 from .errors import AccessForbiddenError, ConfigError
+from .noun_api import noun_api_router
 from .guard import (
     api_router,
     current_grant,
@@ -318,6 +319,7 @@ def create_app(
     app.include_router(auth_provider.login_routes())
     app.include_router(_core_api_router())
     app.include_router(catalog_api_router())
+    app.include_router(noun_api_router())
     for extra in extra_routers:
         app.include_router(extra)
 

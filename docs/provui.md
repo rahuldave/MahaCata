@@ -4,11 +4,11 @@ title: provui
 
 `provui` is the unified web server and browser interface for MahaCata. It sits in its own workspace package (`packages/provui`) so web and authentication dependencies stay out of `provcat`, `provrun` and `provevi`.
 
-Phase 1 covers the FastAPI server, the React and TypeScript frontend, authentication, the permission broker, the `@require(...)` route guard and the `provu` CLI. Phase 2 covers the `provcat` catalog browser and editor, the `app://` application registry, the live Permissions panel and reverse lineage from SQLite evidence stores.
+Phase 1 covers the FastAPI server, the React and TypeScript frontend, authentication, the permission broker, the `@require(...)` route guard and the `provu` CLI. Phase 2 adds the noun-first UI (`/apps`, `/experiments`, `/experiments/compare`, `/data`, `/runs/{run_id}`, `/audit` and `/systems`) with breadcrumbs, the config-backed `apps:` registry, experiment and run inspection, the live Permissions panel, reverse lineage and `provu seed-demo` to bootstrap a workspace from scratch.
 
 ## Architecture
 
-The Python server exposes versioned JSON endpoints under `/api/v1` and authentication routes under `/auth`. The frontend in `packages/provui/frontend` uses React, TypeScript, Vite and Tailwind. It stores navigation state (`section`, `role`, `tab`, `uri` and search query) in URL query parameters.
+The Python server exposes versioned JSON endpoints under `/api/v1`, authentication routes under `/auth` and a History API fallback for bookmarkable frontend paths. The frontend in `packages/provui/frontend` uses React, TypeScript, Vite and Tailwind with path-based routes (`/`, `/apps/...`, `/experiments/...`, `/experiments/compare`, `/data/...`, `/runs/{run_id}`, `/audit`, `/systems`) and clickable breadcrumbs on every page. Tutorials and tours are registered as cataloged apps whose experiments have `type: tutorial` or `type: tour`, so tutorial views load directly from the evidence database. Data pages show datasets, folders, previews and lineage. Physical store URIs, `files://` paths and resolution traces appear in an **Implementation** tab and under `/systems`.
 
 - **`AuthProvider` and `PasswordFileAuthProvider`** verify credentials and turn an HTTP request into a `Principal`. Stored passwords use `scrypt` with a random per-user salt, and the server rejects plaintext passwords at startup.
 - **`PermissionBroker` and `AllowAllBroker`** evaluate every protected API action and return a `provrun.access.Grant`. `AllowAllBroker` grants all authenticated actions, writes a structured entry to the audit log and delegates run-time URI grants to `provrun.access.StubBroker`.
@@ -67,6 +67,24 @@ just provui ui-install
 just provui ui-dev
 ```
 
+## Bootstrap a demo workspace from scratch
+
+Run `provu seed-demo` against a versioned S3 store (such as a local `moto_server` on port 5055) to create a demo workspace from scratch. Export dummy AWS credentials before starting `provu serve` so S3 reads succeed on hosts without `~/.aws/credentials`:
+
+```bash
+export AWS_ACCESS_KEY_ID=demo
+export AWS_SECRET_ACCESS_KEY=demo
+export AWS_DEFAULT_REGION=us-east-1
+uv run moto_server -p 5055 &
+uv run provu seed-demo --dir /tmp/provui-demo --s3-endpoint http://127.0.0.1:5055
+uv run provu serve --port 8000 \
+  --catalog /tmp/provui-demo/provcat.yaml --catalog-writable \
+  --catalog-cache /tmp/provui-demo/cache \
+  --evidence-db /tmp/provui-demo/evidence.db
+```
+
+The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type, `tutorial` and `tour` experiments, executes real runs, writes them to `evidence.db` and checks every run with `verify_run()`.
+
 ## Configuration variables
 
 | Variable | Default | Meaning |
@@ -103,6 +121,8 @@ just provui ui-dev
 - `GET /api/v1/catalog/permissions` (`catalog.read`) evaluates live effective permissions from `PermissionBroker.effective_permissions()`, lists scope and boundary metadata, and includes the Phase 6 ACL placeholder.
 - `POST /api/v1/catalog/elements` (`catalog.write`) and `DELETE /api/v1/catalog/elements` (`catalog.delete`) add or delete config elements (with impact previews when `dry_run=true`) and write or delete stored objects.
 - `POST /api/v1/catalog/commit`, `POST /api/v1/catalog/branch` and `POST /api/v1/catalog/merge` (`catalog.write`) commit folders, create branches and merge branches on supported stores.
-- `GET /api/v1/apps`, `GET /api/v1/apps/show` (`catalog.read`), `POST /api/v1/apps` (`catalog.write`) and `DELETE /api/v1/apps` (`catalog.delete`) list, inspect, write and remove application records in provcat's `apps` configuration (YAML or etcd). Each record can set `default_experiment`, `canary_experiments`, `entrypoint` and `supports_online`.
+- `GET /api/v1/apps`, `GET /api/v1/apps/show` (`catalog.read`), `POST /api/v1/apps` (`catalog.write`) and `DELETE /api/v1/apps` (`catalog.delete`) list, inspect, write and remove application records in provcat's `apps` configuration (YAML or etcd). `GET /api/v1/apps/runs` (`run.read`) lists runs and experiments for an application. Each record can set `default_experiment`, `canary_experiments`, `entrypoint` and `supports_online`.
 - `POST /api/v1/apps/tours` (`catalog.write`) registers MahaCata's allowlisted tutorials and tours in provcat's `apps` configuration (`kind: agent` for agent walkthroughs and `kind: workflow` for pure catalog walkthroughs).
+- `GET /api/v1/experiments` (`run.read`) lists experiments with `app` and `type` filters and returns distinct `types` in the store. `GET /api/v1/experiments/show` shows experiment versions, runs and comparable experiments, and `GET /api/v1/experiments/compare` compares runs across compatible experiments with `SqliteStore.runs_of_experiments()`.
+- `GET /api/v1/runs` (`run.read`) lists runs from SQLite. `GET /api/v1/runs/{run_id}` (`evidence.read`) returns one run's summary, events, inputs and access decisions, and `POST /api/v1/runs/{run_id}/verify` (`evidence.verify`) runs `verify_run()`.
 - `GET /api/v1/evidence/lineage` (`evidence.read`) queries `SqliteStore.runs_reading()` to list runs that staged a URI or a pinned version of it.

@@ -1,18 +1,16 @@
 export type Role = "researcher" | "user" | "systems" | "compliance" | "executive";
 
-export type SectionId = "dashboard" | "catalog" | "runs" | "evidence" | "tours" | "governance";
-
-export type CatalogTab = "data" | "apps" | "config";
+export type SectionId = "dashboard" | "apps" | "experiments" | "data" | "audit" | "systems";
 
 export const ROLES: readonly Role[] = ["researcher", "user", "systems", "compliance", "executive"];
 
-export const SECTIONS: readonly { id: SectionId; label: string; phase: string }[] = [
-  { id: "dashboard", label: "Dashboard", phase: "Phase 1" },
-  { id: "catalog", label: "Catalog", phase: "Phase 2" },
-  { id: "runs", label: "Runs & Experiments", phase: "Phase 3" },
-  { id: "evidence", label: "Evidence", phase: "Phase 4" },
-  { id: "tours", label: "Tutorials & Tours", phase: "Phase 1 / 3" },
-  { id: "governance", label: "Governance & Settings", phase: "Phase 2 / 4" },
+export const SECTIONS: readonly { id: SectionId; label: string; path: string }[] = [
+  { id: "dashboard", label: "Dashboard", path: "/" },
+  { id: "apps", label: "Apps", path: "/apps" },
+  { id: "experiments", label: "Experiments", path: "/experiments" },
+  { id: "data", label: "Data", path: "/data" },
+  { id: "audit", label: "Audit & Runs", path: "/audit" },
+  { id: "systems", label: "Systems", path: "/systems" },
 ];
 
 export interface Principal {
@@ -54,7 +52,7 @@ export interface DashboardSummary {
   role: Role;
   title: string;
   focus: string;
-  sections: SectionId[];
+  sections: string[];
   available_roles: Role[];
   principal: Principal;
   broker_policy: string;
@@ -62,25 +60,6 @@ export interface DashboardSummary {
   phase: number;
   tours_count: number;
   auth_provider: string;
-}
-
-export interface TourEntry {
-  id: string;
-  title: string;
-  kind: "tutorial" | "tour";
-  app_kind: "agent" | "workflow";
-  default_app_uri: string;
-  package: string;
-  script: string;
-  supports_online: boolean;
-  summary: string;
-}
-
-export interface ToursResponse {
-  tours: TourEntry[];
-  execution_enabled: boolean;
-  execution_note: string;
-  grant_id: string;
 }
 
 export interface CatalogStore {
@@ -286,7 +265,7 @@ export interface AppManifest {
   supports_online: boolean;
 }
 
-export interface PinnedApp {
+export interface AppRecord {
   uri: string;
   sha256: string;
   tenant?: string | null;
@@ -296,23 +275,176 @@ export interface PinnedApp {
 export interface AppsListResponse {
   configured: boolean;
   writable?: boolean;
-  apps: PinnedApp[];
+  apps: AppRecord[];
   errors?: { uri: string; error: string }[];
   grant_id: string;
 }
 
 export interface AppShowResponse {
-  app: PinnedApp;
+  app: AppRecord;
   commits: CatalogCommit[];
   grant_id: string;
 }
 
 export interface RegisterTourAppsResponse {
-  registered: PinnedApp[];
+  registered: AppRecord[];
   count: number;
   org: string;
   team: string;
   env: string;
+  grant_id: string;
+}
+
+export interface RunSummary {
+  run_id: string;
+  status: string;
+  actor: string | null;
+  org: string | null;
+  domain: string | null;
+  env: string | null;
+  mode: string | null;
+  app_uri: string | null;
+  app_sha256: string | null;
+  agent_id: string | null;
+  spec_sha256: string | null;
+  experiment_id: string | null;
+  experiment_pin: string | null;
+  experiment_sha256: string | null;
+  parent_run: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  pinned_bundle: string | null;
+  model: string | null;
+  backend: string | null;
+  agent: string | null;
+}
+
+export interface ExperimentSummary {
+  id: string;
+  uri: string;
+  app: string | null;
+  type: string | null;
+  first_run: string | null;
+  created_at: string | null;
+  versions: number;
+  runs: number;
+}
+
+export interface AppRunsResponse {
+  uri: string;
+  configured: boolean;
+  experiments: ExperimentSummary[];
+  runs: RunSummary[];
+  grant_id: string;
+}
+
+export interface ExperimentsListResponse {
+  configured: boolean;
+  experiments: ExperimentSummary[];
+  types: string[];
+  apps: string[];
+  grant_id: string;
+}
+
+export interface ExperimentVersionDetail {
+  pin: string;
+  sha256: string;
+  app: string | null;
+  type: string | null;
+  first_run: string | null;
+  created_at: string | null;
+  run_count: number;
+  runs: RunSummary[];
+}
+
+export interface ExperimentDetailResponse {
+  experiment: {
+    id: string;
+    uri: string;
+    app: string | null;
+    type: string | null;
+    first_run: string | null;
+    created_at: string | null;
+    latest_pin: string | null;
+    manifest: {
+      kind: string;
+      description: string;
+      inputs: string[];
+      metrics: string[];
+      app?: string;
+      type?: string;
+    } | null;
+  };
+  versions: ExperimentVersionDetail[];
+  runs: RunSummary[];
+  comparable: ExperimentSummary[];
+  grant_id: string;
+}
+
+export interface ExperimentCompareResponse {
+  experiments: {
+    id: string;
+    uri: string;
+    app: string | null;
+    type: string | null;
+    version_count: number;
+    run_count: number;
+  }[];
+  compatibility: string;
+  runs: RunSummary[];
+  grant_id: string;
+}
+
+export interface RunsListResponse {
+  configured: boolean;
+  runs: RunSummary[];
+  total: number;
+  grant_id: string;
+}
+
+export interface RunInputItem {
+  seq: number;
+  uri: string;
+  pinned: string | null;
+  sha256: string | null;
+  agent_path: string | null;
+}
+
+export interface RunAccessItem {
+  seq: number;
+  time: string;
+  decision: string;
+  uri: string;
+  grant_id: string | null;
+  mode: string | null;
+  reason: string | null;
+}
+
+export interface RunEventItem {
+  seq: number;
+  time: string;
+  type: string;
+  component: string | null;
+  actor: string | null;
+  confidence: string;
+  refs: string[];
+  data: Record<string, unknown>;
+}
+
+export interface RunDetailResponse {
+  run: RunSummary;
+  inputs: RunInputItem[];
+  access: RunAccessItem[];
+  events: RunEventItem[];
+  grant_id: string;
+}
+
+export interface RunVerifyResponse {
+  run_id: string;
+  ok: boolean;
+  problems: string[];
+  pinned: string | null;
+  experiment: string | null;
   grant_id: string;
 }
 

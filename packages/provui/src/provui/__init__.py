@@ -25,7 +25,9 @@ from .broker import (
     PermissionSummary,
 )
 from .catalog_api import catalog_api_router, sanitize_store_options
+from .demo import seed_demo
 from .errors import AccessForbiddenError, AuthError, ConfigError, ProvuiError, RouteGuardError
+from .noun_api import noun_api_router
 from .guard import (
     GuardedAPIRoute,
     RequireSpec,
@@ -78,10 +80,12 @@ __all__ = [
     "is_valid_password_hash",
     "list_tours",
     "load_users_file",
+    "noun_api_router",
     "require",
     "sanitize_store_options",
     "save_users_file",
     "scope_from_query",
+    "seed_demo",
     "set_user_password",
     "sign_token",
     "verify_password",

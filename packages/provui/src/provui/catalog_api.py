@@ -610,7 +610,7 @@ def _discover_catalog_items(
         try:
             parsed = parse(uri_str)
             canon_uri = str(parsed.without_selector())
-            if parsed.scheme == "app":
+            if parsed.scheme == "app" or (not scheme_filter and parsed.scheme in ("experiment", "run")):
                 return None
             if scheme_filter and parsed.scheme != scheme_filter:
                 return None
@@ -676,7 +676,11 @@ def _discover_catalog_items(
 
     # 2. Logical schemes with a static physical root (excluding app config)
     for scheme_name, spec in sorted((loaded_view.get("schemes") or {}).items()):
-        if scheme_name == "app" or (scheme_filter and scheme_name != scheme_filter):
+        if (
+            scheme_name == "app"
+            or (not scheme_filter and scheme_name in ("experiment", "run"))
+            or (scheme_filter and scheme_name != scheme_filter)
+        ):
             continue
         if len(items) >= _MAX_APPS_SCAN or visits >= _MAX_APPS_VISITS:
             truncated = True
