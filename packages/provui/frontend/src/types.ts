@@ -2,7 +2,7 @@ export type Role = "researcher" | "user" | "systems" | "compliance" | "executive
 
 export type SectionId = "dashboard" | "catalog" | "runs" | "evidence" | "tours" | "governance";
 
-export type CatalogTab = "config" | "browser" | "apps";
+export type CatalogTab = "data" | "apps" | "config";
 
 export const ROLES: readonly Role[] = ["researcher", "user", "systems", "compliance", "executive"];
 
@@ -38,6 +38,7 @@ export interface SystemHealth {
   phase: number;
   auth_provider: string;
   broker: string;
+  catalog_backend?: string;
   catalog_location?: string;
   catalog_writable?: boolean;
   evidence_configured?: boolean;
@@ -67,6 +68,8 @@ export interface TourEntry {
   id: string;
   title: string;
   kind: "tutorial" | "tour";
+  app_kind: "agent" | "workflow";
+  default_app_uri: string;
   package: string;
   script: string;
   supports_online: boolean;
@@ -119,6 +122,7 @@ export interface CatalogStage {
 }
 
 export interface CatalogConfigResponse {
+  backend: string;
   location: string;
   writable: boolean;
   tenant: string | null;
@@ -128,6 +132,40 @@ export interface CatalogConfigResponse {
   entries: CatalogEntry[];
   stages: CatalogStage[];
   hooks: string[];
+  grant_id: string;
+}
+
+export interface CatalogDataItem {
+  uri: string;
+  scheme: string;
+  name: string;
+  parent_uri: string | null;
+  physical: string;
+  kind: "file" | "folder";
+  size: number | null;
+  version: string | null;
+  store: string;
+  driver: string;
+  read_only: boolean;
+  stages: string[];
+}
+
+export interface CatalogRoot {
+  uri: string;
+  scheme: string;
+  label: string;
+  kind: "folder";
+  source: string;
+}
+
+export interface CatalogItemsResponse {
+  backend: string;
+  location: string;
+  writable: boolean;
+  schemes: string[];
+  items: CatalogDataItem[];
+  roots: CatalogRoot[];
+  truncated: boolean;
   grant_id: string;
 }
 
@@ -242,6 +280,8 @@ export interface AppManifest {
   owner: string;
   experiments: string[];
   agents: string[];
+  entrypoint: string;
+  supports_online: boolean;
 }
 
 export interface PinnedApp {
@@ -262,6 +302,15 @@ export interface AppsListResponse {
 export interface AppShowResponse {
   app: PinnedApp;
   commits: CatalogCommit[];
+  grant_id: string;
+}
+
+export interface RegisterTourAppsResponse {
+  registered: PinnedApp[];
+  count: number;
+  org: string;
+  team: string;
+  env: string;
   grant_id: string;
 }
 

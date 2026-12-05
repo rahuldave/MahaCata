@@ -20,7 +20,7 @@ from provrun.access import Grant
 
 from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
-from .catalog_api import catalog_api_router
+from .catalog_api import _source_display, catalog_api_router
 from .errors import AccessForbiddenError, ConfigError
 from .guard import (
     api_router,
@@ -148,12 +148,14 @@ def _core_api_router() -> APIRouter:
     ) -> dict[str, object]:
         """Return authenticated server status, active providers and grant metadata."""
         source: ConfigSource = request.app.state.catalog_source
+        backend, display_location = _source_display(source)
         return {
             "status": "ok",
             "phase": 2,
             "auth_provider": request.app.state.auth_provider.name,
             "broker": request.app.state.broker.name,
-            "catalog_location": source.location,
+            "catalog_backend": backend,
+            "catalog_location": display_location,
             "catalog_writable": bool(getattr(source, "writable", False)) or isinstance(source, EtcdConfig),
             "evidence_configured": request.app.state.evidence_store is not None,
             "principal": principal.as_dict(),

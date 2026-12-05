@@ -54,13 +54,22 @@ def test_app_manifest_validation_and_roundtrip() -> None:
         owner="risk-ml@example.com",
         experiments=("experiment://acme/risk/dev/credit/q",),
         agents=("acme/risk/dev/revenue-agent",),
+        entrypoint="tours/provrun-tutorial/run.sh",
+        supports_online=True,
     )
     raw = manifest.to_bytes()
     parsed = AppManifest.from_bytes(raw, "app.yaml")
     assert parsed == manifest
     assert parsed.to_dict()["kind"] == "agent"
+    assert parsed.to_dict()["entrypoint"] == "tours/provrun-tutorial/run.sh"
+    assert parsed.to_dict()["supports_online"] is True
     assert "agent" in APP_KINDS
     assert APP_FILE == "app.yaml"
+
+    # Older manifests without entrypoint/supports_online remain valid.
+    legacy = AppManifest.from_bytes(b"kind: workflow\ndescription: Catalog walk\n", "legacy.yaml")
+    assert legacy.entrypoint == ""
+    assert legacy.supports_online is False
 
     with pytest.raises(ProveviError, match="kind must be one of"):
         AppManifest(kind="bad", description="desc")
@@ -68,6 +77,10 @@ def test_app_manifest_validation_and_roundtrip() -> None:
         AppManifest(kind="agent", description="   ")
     with pytest.raises(ProveviError, match="owner must be text"):
         AppManifest(kind="agent", description="ok", owner=123)  # type: ignore[arg-type]
+    with pytest.raises(ProveviError, match="entrypoint must be single-line text"):
+        AppManifest(kind="agent", description="ok", entrypoint="a\nb")
+    with pytest.raises(ProveviError, match="supports_online must be true or false"):
+        AppManifest(kind="agent", description="ok", supports_online="yes")  # type: ignore[arg-type]
     with pytest.raises(ProveviError, match="experiments must be a list of texts"):
         AppManifest(kind="agent", description="ok", experiments="not-a-list")  # type: ignore[arg-type]
     with pytest.raises(ProveviError, match="agents must be a list of texts"):
@@ -115,6 +128,32 @@ def test_write_and_read_app_on_s3_commit_store(tmp_path: Path, monkeypatch: pyte
         written2 = write_app(cat, APP_URI, app_v2, "v2", require_commit=False)
         assert written2.pinned is True
         assert written2.pin != written.pin
+
+        # Unversioned S3 bucket works end-to-end with require_commit=False (both write_app and read_app).
+        s3.create_bucket(Bucket="unversioned-apps")
+        unver_cat = Catalog(
+            {
+                "schemes": {
+                    "app": {
+                        "parts": ["org", "team", "env", "name"],
+                        "rest": "path",
+                        "target": "s3://unversioned-apps/{ref}/{org}/{team}/{env}/{name}/{path}",
+                        "ref": "main",
+                    }
+                }
+            },
+            cache_root=tmp_path / "unver-cache",
+        )
+        unver_written = write_app(unver_cat, APP_URI, app_v1, "unversioned", require_commit=False)
+        assert unver_written.pinned is False and unver_written.pin == APP_URI
+        assert read_app(unver_cat, APP_URI, require_commit=False) == unver_written
+        with pytest.raises(StoreError, match="no provcat commit"):
+            read_app(unver_cat, APP_URI, require_commit=True)
+
+        # Suspended S3 versioning also degrades cleanly when require_commit=False.
+        s3.put_bucket_versioning(Bucket="unversioned-apps", VersioningConfiguration={"Status": "Suspended"})
+        susp_written = write_app(unver_cat, APP_URI, app_v2, "suspended", require_commit=False)
+        assert susp_written.pinned is False and read_app(unver_cat, APP_URI, require_commit=False) == susp_written
 
 
 def test_write_and_read_app_on_local_store_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -198,3 +237,21 @@ def test_write_and_read_app_on_lakefs_refs_in_path(tmp_path: Path, monkeypatch: 
     assert written.pinned is True
     assert written.pin == f"{APP_URI}?at=commit:{commit_id}"
     assert read_app(cat, written.pin) == written
+
+    # Identical rewrite on lakeFS ("nothing to commit") returns the existing pinned app when require_commit=False.
+    monkeypatch.setattr(
+        store,
+        "commit",
+        lambda uri, _msg, _meta=None: (_ for _ in ()).throw(StoreError(f"{uri}: nothing to commit on dev")),
+    )
+    again = write_app(cat, APP_URI, manifest, "no-op", require_commit=False)
+    assert again == written
+
+    # Unversioned bucket ("versioning is off") degrades to pinned=False when require_commit=False.
+    monkeypatch.setattr(
+        store,
+        "commit",
+        lambda _uri, _msg, _meta=None: (_ for _ in ()).throw(StoreError("versioning is off on bucket")),
+    )
+    unver = write_app(cat, APP_URI, manifest, "unversioned", require_commit=False)
+    assert unver.pinned is False and unver.pin == APP_URI

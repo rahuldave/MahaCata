@@ -18,6 +18,7 @@ The span receiver comes in Phase 6, and the `postgres` store in Phase 7. Neither
 - **Evidence:** the file `events.jsonl`, the folder `payloads/` and the file `manifest.json`, in `evidence/`.
 - **Store:** an object that keeps the evidence of runs. `FileStore` writes the files in each run folder, as provrun always has. `SqliteStore` also keeps every run in one SQLite file.
 - **Store URI:** the name of a store. `file` is the file store, and `sqlite:///evidence.db` is a SQLite file.
+- **Application:** a runnable program, agent suite or workflow in the catalog, such as `app://acme/risk/dev/revenue-assistant`. Its folder holds `app.yaml`.
 - **Experiment:** a question a team asks again and again in a project, such as `experiment://acme/risk/dev/credit/q`. It is a folder in the catalog, and each commit of it is a version. A run may name one.
 - **Agent class:** an agent's name in the org, domain and environment of its runs, such as `acme/demo/dev/revenue-question`. The store finds it in the runs.
 - **Agent version:** the SHA-256 of an agent's spec, without its `prompt` and its `inputs`, which are the task and not the agent.
@@ -176,6 +177,36 @@ You do not declare an agent class. The store finds it in the runs, as the agent'
 The hash covers the agent's `settings`, so a changed key in them makes a new version too, though the store's tables of parameters and agent versions never hold the settings. The `run_created` event still holds them, as part of the whole spec. A run also records its `parent_run`, when provrun sets it, for a run that another run started.
 
 The copy in MLflow goes in the experiment that the run names, or else in one named for its agent class.
+
+## Cataloged applications
+
+An application is a folder in the catalog, such as `app://acme/risk/dev/revenue-assistant`, and it holds one file, `app.yaml`. It sits above experiments, agents and runs, so tools can find applications through the catalog alongside data. [The design](provevi-design.md#an-application) explains how applications fit with experiments, agents and workflows.
+
+```yaml
+kind: agent
+description: Revenue Q&A assistant over quarterly filings.
+owner: risk-ml@example.com
+experiments:
+  - experiment://acme/risk/dev/credit/q
+agents:
+  - acme/risk/dev/revenue-agent
+entrypoint: runs/revenue.yaml
+supports_online: true
+```
+
+| Key | What it holds |
+|---|---|
+| `kind` | `agent`, `eval`, `workflow` or `service`. |
+| `description` | Short summary of what the application does. It must not be empty. |
+| `owner` | Optional owning team or email. |
+| `experiments` | Optional list of `experiment://` URIs linked to this application. |
+| `agents` | Optional list of agent class names linked to this application. |
+| `entrypoint` | Optional single-line path to a script or run file that launches the application. |
+| `supports_online` | Optional boolean (`true` or `false`) for whether the application accepts an online mode. |
+
+A file with another key is refused, and so is a single text where a list belongs.
+
+`write_app(catalog, uri, app, message)` writes `app.yaml` and commits the folder when the store supports commits. It returns a `PinnedApp` with the URI, the pin and the file's SHA-256. Pass `require_commit=False` to `write_app` on stores without commits, such as a rooted `file://` store. `read_app(catalog, uri)` reads the newest version, or the version that `?at=` names.
 
 ## Check a telemetry policy
 

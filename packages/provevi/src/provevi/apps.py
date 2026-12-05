@@ -10,6 +10,8 @@ An application sits above experiments, agents and runs at a logical URI such as
       - experiment://acme/risk/dev/credit/q
     agents:
       - acme/risk/dev/revenue-agent
+    entrypoint: runs/revenue.yaml
+    supports_online: true
 
 ``write_app`` writes and commits ``app.yaml`` on commit-capable stores, and
 ``read_app`` reads it at a pin.
@@ -36,7 +38,15 @@ APP_KINDS: tuple[str, ...] = ("agent", "eval", "workflow", "service")
 #: File name stored inside each ``app://`` folder.
 APP_FILE = "app.yaml"
 
-_KEYS = ("kind", "description", "owner", "experiments", "agents")
+_KEYS = ("kind", "description", "owner", "experiments", "agents", "entrypoint", "supports_online")
+_NO_COMMIT_MARKERS = (
+    "has no commits",
+    "no provcat commit",
+    "versioning is off",
+    "versioning is suspended",
+    "no blob versions",
+    "no version ID",
+)
 
 
 @dataclass(frozen=True)
@@ -48,6 +58,8 @@ class AppManifest:
     owner: str = ""  # Optional owning team or email
     experiments: tuple[str, ...] = field(default=())  # Default experiment:// URIs linked to this app
     agents: tuple[str, ...] = field(default=())  # Default agent class names linked to this app
+    entrypoint: str = ""  # Optional single-line script or run file path
+    supports_online: bool = False  # True when the application accepts an online execution mode
 
     def __post_init__(self) -> None:
         if self.kind not in APP_KINDS:
@@ -56,6 +68,10 @@ class AppManifest:
             raise ProveviError("an app needs a description")
         if not isinstance(self.owner, str):
             raise ProveviError("an app's owner must be text")
+        if not isinstance(self.entrypoint, str) or any(ch in self.entrypoint for ch in ("\x00", "\r", "\n")):
+            raise ProveviError("an app's entrypoint must be single-line text")
+        if not isinstance(self.supports_online, bool):
+            raise ProveviError("an app's supports_online must be true or false")
         for name, values in (("experiments", self.experiments), ("agents", self.agents)):
             if isinstance(values, str) or not all(isinstance(v, str) and v for v in values):
                 raise ProveviError(f"an app's {name} must be a list of texts")
@@ -70,6 +86,8 @@ class AppManifest:
             "owner": self.owner,
             "experiments": list(self.experiments),
             "agents": list(self.agents),
+            "entrypoint": self.entrypoint,
+            "supports_online": self.supports_online,
         }
 
     def to_bytes(self) -> bytes:  # UTF-8 YAML bytes
@@ -96,6 +114,8 @@ class AppManifest:
             if data.get(name) is not None and not isinstance(data[name], list):
                 raise ProveviError(f"{where}: an app's {name} must be a list of texts")
         owner = data.get("owner")
+        entrypoint = data.get("entrypoint")
+        supports_online = data.get("supports_online")
         try:
             return cls(
                 kind=data.get("kind"),  # type: ignore[arg-type]
@@ -103,6 +123,8 @@ class AppManifest:
                 owner="" if owner is None else owner,
                 experiments=tuple(data.get("experiments") or ()),
                 agents=tuple(data.get("agents") or ()),
+                entrypoint="" if entrypoint is None else entrypoint,
+                supports_online=False if supports_online is None else supports_online,
             )
         except ProveviError as exc:
             raise ProveviError(f"{where}: {exc}") from None
@@ -161,9 +183,12 @@ def write_app(
     try:
         catalog.commit(base, message)
     except StoreError as exc:
-        if "has no commits" not in str(exc):
-            raise
-        return PinnedApp(base, base, sha256_bytes(raw), app, pinned=False)
+        msg = str(exc)
+        if any(marker in msg for marker in _NO_COMMIT_MARKERS):
+            return PinnedApp(base, base, sha256_bytes(raw), app, pinned=False)
+        if "nothing to commit" in msg:
+            return read_app(catalog, base, require_commit=False)
+        raise
     return read_app(catalog, base, require_commit=False)
 
 
@@ -175,7 +200,20 @@ def read_app(
 ) -> PinnedApp:  # Parsed PinnedApp with pin and SHA-256
     """Read an ``app.yaml`` manifest from an ``app://`` folder."""
     base = _app_folder(uri)
-    pinned_uri = catalog.pin(uri)
+    from provcat.errors import StoreError
+
+    try:
+        pinned_uri = catalog.pin(uri)
+    except StoreError as exc:
+        if (
+            not require_commit
+            and ("?at=" not in uri or "?at=branch:" in uri)
+            and any(marker in str(exc) for marker in _NO_COMMIT_MARKERS)
+        ):
+            target = f"{base}/{APP_FILE}?{uri.split('?', 1)[1]}" if "?at=branch:" in uri else f"{base}/{APP_FILE}"
+            raw = catalog.read(target)
+            return PinnedApp(base, base, sha256_bytes(raw), AppManifest.from_bytes(raw, target), pinned=False)
+        raise
     pinned = str(pinned_uri)
     if "?at=commit:" in pinned:
         selector = pinned.split("?at=", 1)[1]

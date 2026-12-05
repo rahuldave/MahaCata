@@ -39,13 +39,13 @@ export function App() {
   }, [session?.active_role]);
 
   const handleNavigate = useCallback(
-    (patch: Partial<NavState>) => {
+    (patch: Partial<NavState>, opts?: { replace?: boolean }) => {
       const next: NavState = { ...nav, ...patch };
       setNav(next);
       const search = buildNavSearch(next);
       if (window.location.search !== search) {
         const onlyQueryChanged = patch.section === undefined && patch.role === undefined && patch.q !== undefined;
-        if (onlyQueryChanged) {
+        if (opts?.replace || onlyQueryChanged) {
           window.history.replaceState(null, "", `${window.location.pathname}${search}`);
         } else {
           window.history.pushState(null, "", `${window.location.pathname}${search}`);

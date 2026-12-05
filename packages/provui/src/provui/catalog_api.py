@@ -13,7 +13,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -28,18 +28,21 @@ from provcat import (
     ResolveError,
     StoreError,
     UriError,
+    YamlConfig,
 )
 from provcat.config import view as config_view
 from provcat.hooks import AccessDenied
 from provcat.resolver import TemplateResolver
 from provcat.stores import DEFAULT_STORES, Store, make_store
-from provcat.uri import _SCHEME, parse, parse_selector
+from provcat.uri import _SAFE, _SCHEME, parse, parse_selector
 from provevi import APP_FILE, AppManifest, ProveviError, SqliteStore, read_app, write_app
 from provrun.access import Grant
 
-from .broker import PermissionBroker
-from .guard import api_router, current_grant, current_principal, from_query, require
+from .broker import ActionRequest, PermissionBroker
+from .errors import AccessForbiddenError
+from .guard import api_router, current_grant, current_principal, require
 from .identity import ROLES, Principal
+from .tours import get_tour, list_tours, tour_app_uri, tour_to_app_manifest
 
 __all__ = ["catalog_api_router", "sanitize_store_options"]
 
@@ -51,6 +54,7 @@ _MAX_APPS_SCAN = 200
 _MAX_APPS_VISITS = 500
 _INTERPOLATION_RE = re.compile(r"\$\{")
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
+_APP_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _WEB_STORE_DRIVERS = frozenset({"s3", "lakefs", "gcs", "azure", "github", "hf"})
 _FORBIDDEN_WEB_STORE_OPTIONS = frozenset(
     {"driver", "root", "token_env", "connection_string_env", "profile", "use_gh_cli"}
@@ -187,13 +191,27 @@ def _validate_web_store_options(driver: str, options: Mapping[str, Any]) -> dict
     return clean
 
 
+def _canonical_uri_str(uri: str) -> str:
+    """Canonicalize a catalog URI string (stripping trailing slashes) for broker checks."""
+    try:
+        return str(parse(uri))
+    except UriError:
+        return uri.rstrip("/") or uri
+
+
 def _canonical_resource(kind: str, uri: str) -> str:
     """Normalize a catalog element identifier into its canonical broker resource string."""
     if kind == "store":
         return uri if uri.startswith("store:") else f"store:{uri}"
     if kind == "scheme":
         return uri if "://" in uri else f"{uri}://"
-    return uri
+    return _canonical_uri_str(uri)
+
+
+def _query_uri_resource(request: Request) -> str:
+    """Extract and canonicalize the 'uri' query parameter for @require broker checks."""
+    uri = request.query_params.get("uri")
+    return _canonical_uri_str(uri) if uri else "*"
 
 
 async def _read_json_body(request: Request) -> dict[str, Any]:
@@ -222,12 +240,40 @@ async def _post_element_resource(request: Request) -> str:
 
 
 async def _body_uri_resource(request: Request) -> str:
-    """Extract the target URI from a JSON POST body for @require broker checks."""
+    """Extract and canonicalize the target URI from a JSON POST body for @require checks."""
     body = await _read_json_body(request)
     uri = body.get("uri")
     if isinstance(uri, str) and uri:
-        return uri
-    return request.query_params.get("uri") or "*"
+        return _canonical_uri_str(uri)
+    q_uri = request.query_params.get("uri")
+    return _canonical_uri_str(q_uri) if q_uri else "*"
+
+
+def _default_tour_org(principal: Principal | None) -> str:
+    """Choose the default catalog org segment for registering built-in tour apps."""
+    if principal is not None and isinstance(principal.org, str) and _APP_SEGMENT_RE.fullmatch(principal.org):
+        return principal.org
+    return "mahacata"
+
+
+async def _register_tours_resource(request: Request) -> str:
+    """Extract the target app:// scope from a POST /apps/tours JSON body."""
+    body = await _read_json_body(request)
+    principal: Principal | None = getattr(request.state, "principal", None)
+    org = body.get("org") if isinstance(body.get("org"), str) and body["org"] else _default_tour_org(principal)
+    team = body.get("team") if isinstance(body.get("team"), str) and body["team"] else "tours"
+    env = body.get("env") if isinstance(body.get("env"), str) and body["env"] else "dev"
+    if not all(_APP_SEGMENT_RE.fullmatch(seg) for seg in (org, team, env)):
+        return "app://*"
+    tour_ids = body.get("tour_ids")
+    if (
+        isinstance(tour_ids, list)
+        and len(tour_ids) == 1
+        and isinstance(tour_ids[0], str)
+        and _APP_SEGMENT_RE.fullmatch(tour_ids[0])
+    ):
+        return f"app://{org}/{team}/{env}/{tour_ids[0]}"
+    return f"app://{org}/{team}/{env}/*"
 
 
 def _delete_element_resource(request: Request) -> str:
@@ -254,6 +300,21 @@ def _is_unrooted_file_store(store: Store) -> bool:
     return store.driver == "file" and not store.options.get("root")
 
 
+def _assert_safe_app_store(cat: Catalog, uri: str, *, require_writable: bool = False) -> Store:
+    """Verify an app:// folder and its app.yaml target resolve to safe (and optionally writable) stores."""
+    _, folder_store = _assert_safe_store(cat, uri)
+    clean_base = uri.split("?", 1)[0].rstrip("/")
+    stores_to_check = [folder_store]
+    if not clean_base.endswith("/" + APP_FILE):
+        _, file_store = _assert_safe_store(cat, f"{clean_base}/{APP_FILE}")
+        stores_to_check.append(file_store)
+    if require_writable:
+        for st in stores_to_check:
+            if _is_read_only_store(st):
+                raise HTTPException(status_code=400, detail=f"store {st.name} ({st.driver}) is read-only")
+    return folder_store
+
+
 def _store_capabilities(store: Store) -> dict[str, bool]:
     """Summarize read-only and history capabilities of a catalog store."""
     return {
@@ -268,6 +329,15 @@ def _store_capabilities(store: Store) -> dict[str, bool]:
 def _is_writable_source(source: ConfigSource) -> bool:
     """Return True when the configured provcat ConfigSource accepts save()."""
     return bool(getattr(source, "writable", False)) or isinstance(source, EtcdConfig)
+
+
+def _source_display(source: ConfigSource) -> tuple[str, str]:
+    """Return a safe (backend_kind, display_location) pair without leaking host paths."""
+    if isinstance(source, EtcdConfig):
+        return "etcd", _redact_url_userinfo(source.location)
+    if isinstance(source, YamlConfig):
+        return "yaml", source.path.name
+    return "default", source.location
 
 
 def _open_catalog(request: Request, principal: Principal, *, tenant: str | None = None) -> tuple[Catalog, Any]:
@@ -465,7 +535,60 @@ class AppWritePayload(BaseModel):
     owner: str = ""
     experiments: list[str] = Field(default_factory=list)
     agents: list[str] = Field(default_factory=list)
+    entrypoint: str = ""
+    supports_online: bool = False
     message: str = "Update app.yaml"
+
+
+class RegisterTourAppsPayload(BaseModel):
+    """Request body for POST /api/v1/apps/tours."""
+
+    org: str | None = None
+    team: str = "tours"
+    env: str = "dev"
+    tour_ids: list[str] | None = None
+    message: str = "Register built-in MahaCata tutorials and tours"
+
+
+def _scheme_static_root(spec: Mapping[str, Any]) -> str | None:
+    """Return the static physical URI prefix before the first full-segment placeholder, if any."""
+    parts = list(spec.get("parts") or [])
+    target = str(spec.get("target") or "").split("?", 1)[0]
+    default_ref = spec.get("ref")
+    if parts and target and "{ref}" in target and isinstance(default_ref, str) and "{" not in default_ref:
+        target = target.replace("{ref}", default_ref)
+    if "://" not in target or "{" not in target:
+        return None
+    scheme_part, rest = target.split("://", 1)
+    if "{" in scheme_part or "}" in scheme_part:
+        return None
+    authority, sep, path_part = rest.partition("/")
+    if not sep or "{" in authority or "}" in authority:
+        return None
+    prefix_segs: list[str] = []
+    for seg in path_part.split("/"):
+        if "{" in seg or "}" in seg:
+            if not _PLACEHOLDER_RE.fullmatch(seg):
+                return None
+            break
+        if seg:
+            prefix_segs.append(seg)
+    if not authority:
+        static_root = f"{scheme_part}:///{'/'.join(prefix_segs)}" if prefix_segs else f"{scheme_part}://"
+    else:
+        static_root = (
+            f"{scheme_part}://{authority}/{'/'.join(prefix_segs)}" if prefix_segs else f"{scheme_part}://{authority}"
+        )
+    try:
+        parse(static_root)
+    except UriError:
+        return None
+    return static_root
+
+
+def _encode_logical_uri(scheme: str, segments: tuple[str, ...]) -> str:
+    """Encode logical URI segments safely with provcat's URI character rules."""
+    return f"{scheme}://" + "/".join(quote(seg, safe=_SAFE) for seg in segments)
 
 
 def _discover_apps(cat: Catalog, raw_view: Mapping[str, Any], prefix: str | None) -> list[str]:
@@ -473,56 +596,198 @@ def _discover_apps(cat: Catalog, raw_view: Mapping[str, Any], prefix: str | None
     found: set[str] = set()
     for entry_prefix in (raw_view.get("entries") or {}).keys():
         if isinstance(entry_prefix, str) and entry_prefix.startswith("app://"):
-            base = entry_prefix.rstrip("/")
+            base = str(parse(entry_prefix).without_selector())
             if prefix is None or base.startswith(prefix):
                 found.add(base)
 
     app_spec = (raw_view.get("schemes") or {}).get("app")
     if isinstance(app_spec, Mapping):
         parts = list(app_spec.get("parts") or [])
-        target = str(app_spec.get("target") or "")
-        default_ref = app_spec.get("ref")
-        if parts and target and "{ref}" in target and isinstance(default_ref, str) and "{" not in default_ref:
-            target = target.replace("{ref}", default_ref)
-        match = _PLACEHOLDER_RE.search(target)
-        if match and "://" in target[: match.start()]:
-            raw_prefix = target[: match.start()]
-            if raw_prefix.endswith(":///"):
-                static_root: str | None = raw_prefix[:-1]
-            elif raw_prefix.endswith("://"):
-                static_root = None
-            else:
-                static_root = raw_prefix.rstrip("/")
-            store = cat.stores.get(parse(static_root).scheme) if static_root is not None else None
-            if static_root is not None and store is not None and not _is_unrooted_file_store(store):
-                depth = len(parts)
-                stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
-                visits = 0
-                while stack and len(found) < _MAX_APPS_SCAN and visits < _MAX_APPS_VISITS:
-                    visits += 1
-                    cur_uri, collected = stack.pop()
-                    if len(collected) == depth:
-                        candidate = "app://" + "/".join(collected)
-                        try:
-                            cat.stat(f"{candidate}/{APP_FILE}")
-                        except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied):
-                            continue
-                        found.add(candidate)
-                        continue
+        static_root = _scheme_static_root(app_spec)
+        store = cat.stores.get(parse(static_root).scheme) if static_root is not None else None
+        if static_root is not None and store is not None and not _is_unrooted_file_store(store):
+            depth = len(parts)
+            stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
+            visits = 0
+            while stack and len(found) < _MAX_APPS_SCAN and visits < _MAX_APPS_VISITS:
+                visits += 1
+                cur_uri, collected = stack.pop()
+                if len(collected) == depth:
+                    candidate = _encode_logical_uri("app", collected)
                     try:
-                        children = cat.list(cur_uri)
-                    except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied):
+                        _assert_safe_store(cat, candidate)
+                        _assert_safe_store(cat, f"{candidate}/{APP_FILE}")
+                        cat.stat(f"{candidate}/{APP_FILE}")
+                    except (HTTPException, NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied):
                         continue
-                    for child in children:
-                        if child.kind == "folder" and child.uri.segments:
-                            seg = child.uri.segments[-1]
-                            next_parts = (*collected, seg)
-                            if prefix is not None:
-                                partial = "app://" + "/".join(next_parts)
-                                if not (partial.startswith(prefix) or prefix.startswith(partial)):
-                                    continue
-                            stack.append((str(child.uri), next_parts))
+                    found.add(candidate)
+                    continue
+                try:
+                    children = cat.list(cur_uri)
+                except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied):
+                    continue
+                for child in children:
+                    if child.kind == "folder" and child.uri.segments:
+                        seg = child.uri.segments[-1]
+                        if seg == ".provcat":
+                            continue
+                        next_parts = (*collected, seg)
+                        if prefix is not None:
+                            partial = _encode_logical_uri("app", next_parts)
+                            if not (partial.startswith(prefix) or prefix.startswith(partial)):
+                                continue
+                        stack.append((str(child.uri), next_parts))
     return sorted(found)[:_MAX_APPS_SCAN]
+
+
+def _discover_catalog_items(
+    cat: Catalog,
+    loaded_view: Mapping[str, Any],
+    scheme_filter: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Discover real cataloged data objects and folders across entries, schemes and stages."""
+    stages_by_uri: dict[str, list[str]] = {}
+    for uri_key, stage_map in (loaded_view.get("stages") or {}).items():
+        canon_stage = str(parse(uri_key).without_selector())
+        stages_by_uri[canon_stage] = sorted(set(stages_by_uri.get(canon_stage, ())) | set((stage_map or {}).keys()))
+    items: dict[str, dict[str, Any]] = {}
+    roots: dict[str, dict[str, Any]] = {}
+    visits = 0
+    truncated = False
+
+    def _record_item(uri_str: str, parent_uri: str | None) -> dict[str, Any] | None:
+        """Resolve, stat and record one discovered catalog item."""
+        nonlocal visits, truncated
+        if len(items) >= _MAX_APPS_SCAN or visits >= _MAX_APPS_VISITS:
+            truncated = True
+            return None
+        try:
+            parsed = parse(uri_str)
+            canon_uri = str(parsed.without_selector())
+            if scheme_filter and parsed.scheme != scheme_filter:
+                return None
+            if canon_uri in items:
+                return items[canon_uri]
+            visits += 1
+            res, store = _assert_safe_store(cat, canon_uri)
+            entry = cat.stat(canon_uri)
+        except (HTTPException, NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+            return None
+        name = parsed.segments[-1] if parsed.segments else parsed.authority
+        item = {
+            "uri": canon_uri,
+            "scheme": parsed.scheme,
+            "name": name,
+            "parent_uri": parent_uri,
+            "physical": str(res.physical),
+            "kind": entry.kind,
+            "size": entry.size,
+            "version": entry.version,
+            "store": store.name,
+            "driver": store.driver,
+            "read_only": _is_read_only_store(store),
+            "stages": stages_by_uri.get(canon_uri, []),
+        }
+        items[canon_uri] = item
+        return item
+
+    def _expand_folder(folder_uri: str, scheme_name: str, source_kind: str) -> None:
+        """List direct children of a catalog folder root into discovered items."""
+        nonlocal visits, truncated
+        roots.setdefault(
+            folder_uri,
+            {
+                "uri": folder_uri,
+                "scheme": scheme_name,
+                "label": folder_uri.split("://", 1)[1],
+                "kind": "folder",
+                "source": source_kind,
+            },
+        )
+        if visits >= _MAX_APPS_VISITS or len(items) >= _MAX_APPS_SCAN:
+            truncated = True
+            return
+        visits += 1
+        try:
+            children = cat.list(folder_uri)
+        except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+            return
+        for child in children:
+            if child.uri.segments:
+                seg = child.uri.segments[-1]
+                if seg == ".provcat":
+                    continue
+                child_logical = f"{folder_uri.rstrip('/')}/{quote(seg, safe=_SAFE)}"
+                _record_item(child_logical, folder_uri)
+
+    # 1. Explicit entries
+    for entry_prefix in sorted((loaded_view.get("entries") or {}).keys()):
+        item = _record_item(entry_prefix, None)
+        if item is not None and item["kind"] == "folder":
+            _expand_folder(item["uri"], item["scheme"], "entry")
+
+    # 2. Logical schemes with a static physical root
+    for scheme_name, spec in sorted((loaded_view.get("schemes") or {}).items()):
+        if scheme_filter and scheme_name != scheme_filter:
+            continue
+        if len(items) >= _MAX_APPS_SCAN or visits >= _MAX_APPS_VISITS:
+            truncated = True
+            break
+        parts = list(spec.get("parts") or [])
+        static_root = _scheme_static_root(spec)
+        store = cat.stores.get(parse(static_root).scheme) if static_root is not None else None
+        if not parts or static_root is None or store is None or _is_unrooted_file_store(store):
+            continue
+        depth = len(parts)
+        tenant_part = spec.get("tenant")
+        stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
+        while stack and len(items) < _MAX_APPS_SCAN and visits < _MAX_APPS_VISITS:
+            visits += 1
+            cur_uri, collected = stack.pop()
+            if len(collected) == depth:
+                candidate = _encode_logical_uri(scheme_name, collected)
+                item = _record_item(candidate, None)
+                if item is not None and item["kind"] == "folder":
+                    if spec.get("rest") and scheme_name != "app":
+                        _expand_folder(candidate, scheme_name, "scheme")
+                    else:
+                        roots.setdefault(
+                            candidate,
+                            {
+                                "uri": candidate,
+                                "scheme": scheme_name,
+                                "label": "/".join(collected),
+                                "kind": "folder",
+                                "source": "scheme",
+                            },
+                        )
+                continue
+            try:
+                children = cat.list(cur_uri)
+            except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+                continue
+            part_name = parts[len(collected)]
+            for child in children:
+                if child.uri.segments:
+                    seg = child.uri.segments[-1]
+                    if seg == ".provcat":
+                        continue
+                    if cat.tenant is not None and tenant_part == part_name and seg != cat.tenant:
+                        continue
+                    next_parts = (*collected, seg)
+                    if len(next_parts) < depth and child.kind != "folder":
+                        continue
+                    stack.append((str(child.uri), next_parts))
+        if stack:
+            truncated = True
+
+    # 3. Staged URIs not already discovered
+    for stage_uri in sorted(stages_by_uri):
+        _record_item(stage_uri, None)
+
+    sorted_items = sorted(items.values(), key=lambda x: (x["scheme"], x["uri"]))
+    sorted_roots = sorted(roots.values(), key=lambda x: (x["scheme"], x["uri"]))
+    return sorted_items, sorted_roots, truncated
 
 
 def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog, apps and lineage endpoints
@@ -595,8 +860,10 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 )
 
         visible_tenants = [tenant] if tenant else sorted((raw.get("tenants") or {}).keys())
+        backend, display_location = _source_display(source)
         return {
-            "location": source.location,
+            "backend": backend,
+            "location": display_location,
             "writable": _is_writable_source(source),
             "tenant": loaded_view.tenant,
             "tenants": visible_tenants,
@@ -608,8 +875,34 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             "grant_id": grant.id,
         }
 
+    @router.get("/catalog/items")
+    @require("catalog.read", resource="*")
+    async def catalog_items(
+        request: Request,
+        scheme: str | None = Query(default=None),
+        tenant: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List discovered cataloged data objects and browseable folders across configured schemes."""
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors():
+            cat, loaded_view = _open_catalog(request, principal, tenant=tenant)
+            items, roots, truncated = _discover_catalog_items(cat, loaded_view, scheme)
+        backend, display_location = _source_display(source)
+        return {
+            "backend": backend,
+            "location": display_location,
+            "writable": _is_writable_source(source),
+            "schemes": sorted((loaded_view.get("schemes") or {}).keys()),
+            "items": items,
+            "roots": roots,
+            "truncated": truncated,
+            "grant_id": grant.id,
+        }
+
     @router.get("/catalog/resolve")
-    @require("catalog.resolve", resource=from_query("uri"))
+    @require("catalog.resolve", resource=_query_uri_resource)
     async def catalog_resolve(
         request: Request,
         uri: str = Query(..., min_length=1),
@@ -646,7 +939,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         }
 
     @router.get("/catalog/ls")
-    @require("catalog.read", resource=from_query("uri"))
+    @require("catalog.read", resource=_query_uri_resource)
     async def catalog_ls(
         request: Request,
         uri: str = Query(..., min_length=1),
@@ -675,7 +968,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         }
 
     @router.get("/catalog/stat")
-    @require("catalog.read", resource=from_query("uri"))
+    @require("catalog.read", resource=_query_uri_resource)
     async def catalog_stat(
         request: Request,
         uri: str = Query(..., min_length=1),
@@ -713,7 +1006,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         }
 
     @router.get("/catalog/cat")
-    @require("catalog.read", resource=from_query("uri"))
+    @require("catalog.read", resource=_query_uri_resource)
     async def catalog_cat(
         request: Request,
         uri: str = Query(..., min_length=1),
@@ -1101,7 +1394,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         errors: list[dict[str, str]] = []
         for app_uri in uris:
             try:
-                _assert_safe_store(cat, app_uri)
+                _assert_safe_app_store(cat, app_uri)
                 pinned = read_app(cat, app_uri, require_commit=False)
                 apps_out.append(pinned.as_dict())
             except HTTPException as exc:
@@ -1121,7 +1414,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         return {"configured": True, "apps": apps_out, "errors": errors, "grant_id": grant.id}
 
     @router.get("/apps/show")
-    @require("catalog.read", resource=from_query("uri"))
+    @require("catalog.read", resource=_query_uri_resource)
     async def show_app(
         request: Request,
         uri: str = Query(..., min_length=1),
@@ -1131,7 +1424,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         """Inspect one cataloged app:// application and its commit log when supported."""
         with _domain_errors():
             cat, _ = _open_catalog(request, principal)
-            _, store = _assert_safe_store(cat, uri)
+            store = _assert_safe_app_store(cat, uri)
             pinned = read_app(cat, uri, require_commit=False)
         commits: list[dict[str, Any]] = []
         if _store_capabilities(store)["supports_log"]:
@@ -1158,16 +1451,86 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 owner=payload.owner,
                 experiments=tuple(payload.experiments),
                 agents=tuple(payload.agents),
+                entrypoint=payload.entrypoint,
+                supports_online=payload.supports_online,
             )
             cat, _ = _open_catalog(request, principal)
-            _, store = _assert_safe_store(cat, payload.uri)
-            if _is_read_only_store(store):
-                raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
+            _assert_safe_app_store(cat, payload.uri, require_writable=True)
             written = write_app(cat, payload.uri, manifest, payload.message or "Update app.yaml", require_commit=False)
         return {"app": written.as_dict(), "grant_id": grant.id}
 
+    @router.post("/apps/tours")
+    @require("catalog.write", resource=_register_tours_resource)
+    async def register_tour_apps(
+        request: Request,
+        payload: RegisterTourAppsPayload | None = None,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Register allowlisted MahaCata tutorials and tours as cataloged app:// manifests."""
+        body = payload or RegisterTourAppsPayload()
+        org = body.org if body.org is not None else _default_tour_org(principal)
+        if body.tour_ids is None:
+            selected = list_tours()
+        else:
+            if not body.tour_ids:
+                raise HTTPException(status_code=400, detail="tour_ids must contain at least one tour identifier")
+            seen_ids: set[str] = set()
+            selected = []
+            for tid in body.tour_ids:
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                entry = get_tour(tid)
+                if entry is None:
+                    raise HTTPException(status_code=404, detail=f"unknown tour: {tid}")
+                selected.append(entry)
+
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors():
+            cat, loaded_view = _open_catalog(request, principal)
+            if "app" not in (loaded_view.get("schemes") or {}):
+                raise HTTPException(status_code=400, detail="no app:// scheme is configured in the active catalog")
+            planned: list[tuple[str, AppManifest, Store]] = []
+            for entry in selected:
+                try:
+                    uri = tour_app_uri(entry, org=org, team=body.team, env=body.env)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                item_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.write", resource=uri)
+                )
+                if not item_grant.granted:
+                    raise AccessForbiddenError(item_grant)
+                store = _assert_safe_app_store(cat, uri, require_writable=True)
+                planned.append((uri, tour_to_app_manifest(entry, owner=principal.actor or "mahacata"), store))
+
+            commit_msg = body.message or "Register built-in MahaCata tutorials and tours"
+            registered: list[dict[str, Any]] = []
+            for uri, manifest, store in planned:
+                try:
+                    existing = read_app(cat, uri, require_commit=False)
+                except (NotFound, ProveviError, StoreError, UriError, ResolveError, OfflineMiss):
+                    existing = None
+                if (
+                    existing is not None
+                    and existing.app == manifest
+                    and (existing.pinned or not _store_capabilities(store)["supports_commits"])
+                ):
+                    registered.append(existing.as_dict())
+                    continue
+                registered.append(write_app(cat, uri, manifest, commit_msg, require_commit=False).as_dict())
+        return {
+            "registered": registered,
+            "count": len(registered),
+            "org": org,
+            "team": body.team,
+            "env": body.env,
+            "grant_id": grant.id,
+        }
+
     @router.get("/evidence/lineage")
-    @require("evidence.read", resource=from_query("uri"))
+    @require("evidence.read", resource=_query_uri_resource)
     async def evidence_lineage(
         request: Request,
         uri: str = Query(..., min_length=1),

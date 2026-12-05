@@ -3,6 +3,7 @@ import type {
   AppsListResponse,
   CatalogCatResponse,
   CatalogConfigResponse,
+  CatalogItemsResponse,
   CatalogLsResponse,
   CatalogPermissionsResponse,
   CatalogResolveResponse,
@@ -11,6 +12,7 @@ import type {
   DeleteElementResponse,
   LineageResponse,
   PinnedApp,
+  RegisterTourAppsResponse,
   Role,
   SessionResponse,
   SystemHealth,
@@ -80,6 +82,14 @@ export function fetchTours(): Promise<ToursResponse> {
 export function fetchCatalogConfig(tenant?: string): Promise<CatalogConfigResponse> {
   const qs = tenant ? `?tenant=${encodeURIComponent(tenant)}` : "";
   return requestJson<CatalogConfigResponse>(`/api/v1/catalog/config${qs}`);
+}
+
+export function fetchCatalogItems(scheme?: string, tenant?: string): Promise<CatalogItemsResponse> {
+  const params = new URLSearchParams();
+  if (scheme) params.set("scheme", scheme);
+  if (tenant) params.set("tenant", tenant);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return requestJson<CatalogItemsResponse>(`/api/v1/catalog/items${qs}`);
 }
 
 export function resolveCatalogUri(uri: string, pin = true): Promise<CatalogResolveResponse> {
@@ -191,12 +201,27 @@ export function upsertApp(payload: {
   owner: string;
   experiments: string[];
   agents: string[];
+  entrypoint: string;
+  supports_online: boolean;
   message: string;
 }): Promise<{ app: PinnedApp; grant_id: string }> {
   const params = new URLSearchParams({ uri: payload.uri });
   return requestJson(`/api/v1/apps?${params.toString()}`, {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export function registerTourApps(payload?: {
+  org?: string;
+  team?: string;
+  env?: string;
+  tour_ids?: string[];
+  message?: string;
+}): Promise<RegisterTourAppsResponse> {
+  return requestJson<RegisterTourAppsResponse>("/api/v1/apps/tours", {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
   });
 }
 

@@ -16,7 +16,7 @@ import { CatalogView } from "./CatalogView";
 interface AppShellProps {
   session: SessionResponse;
   nav: NavState;
-  onNavigate: (next: Partial<NavState>) => void;
+  onNavigate: (next: Partial<NavState>, opts?: { replace?: boolean }) => void;
   onLogout: () => Promise<void>;
   onAuthExpired: () => void;
 }
@@ -174,20 +174,24 @@ export function AppShell({ session, nav, onNavigate, onLogout, onAuthExpired }: 
                 </div>
 
                 <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Catalog (Phase 2)</p>
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Data Catalog</p>
                   <p className="mt-2 truncate font-mono text-xs font-semibold text-white">
-                    {health?.catalog_location ?? "(built-in defaults)"}
+                    {health?.catalog_backend === "etcd"
+                      ? `etcd (${health.catalog_location})`
+                      : health?.catalog_backend === "yaml"
+                        ? "Catalog config loaded"
+                        : "Default catalog"}
                   </p>
                   <p className="mt-1 text-xs text-slate-400">
-                    {health?.catalog_writable ? "Writable config" : "Read-only config"} &middot;{" "}
+                    {health?.catalog_writable ? "Writable" : "Read-only"} &middot;{" "}
                     {health?.evidence_configured ? "Lineage DB connected" : "No lineage DB"}
                   </p>
                   <button
                     type="button"
-                    onClick={() => onNavigate({ section: "catalog", tab: "config" })}
+                    onClick={() => onNavigate({ section: "catalog", tab: "data" })}
                     className="mt-2 text-xs font-medium text-indigo-400 hover:text-indigo-300"
                   >
-                    Open Catalog &rarr;
+                    Browse Catalog Data &rarr;
                   </button>
                 </div>
               </div>
@@ -217,20 +221,34 @@ export function AppShell({ session, nav, onNavigate, onLogout, onAuthExpired }: 
                         <h2 className="text-base font-semibold text-white">{tour.title}</h2>
                         <p className="mt-0.5 font-mono text-xs text-slate-400">{tour.script}</p>
                       </div>
-                      <span className="rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 text-xs text-slate-300">
-                        {tour.package}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className="rounded-md border border-indigo-800 bg-indigo-950/60 px-2 py-0.5 text-xs text-indigo-300">
+                          {tour.app_kind}
+                        </span>
+                        <span className="rounded-md border border-slate-700 bg-slate-800 px-2 py-0.5 text-xs text-slate-300">
+                          {tour.package}
+                        </span>
+                      </div>
                     </div>
                     <p className="mt-3 text-sm text-slate-300">{tour.summary}</p>
-                    <div className="mt-4 flex items-center justify-between text-xs text-slate-400">
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                       <span>{tour.supports_online ? "Supports --online" : "Offline only"}</span>
-                      <button
-                        type="button"
-                        disabled={!tours?.execution_enabled}
-                        className="rounded-md border border-slate-700 px-3 py-1 font-medium text-slate-400 disabled:cursor-not-allowed disabled:opacity-60"
-                      >
-                        Run in Phase 3
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onNavigate({ section: "catalog", tab: "apps" })}
+                          className="rounded-md border border-indigo-800 px-2.5 py-1 font-medium text-indigo-300 hover:bg-indigo-950"
+                        >
+                          Catalog Apps
+                        </button>
+                        <button
+                          type="button"
+                          disabled={!tours?.execution_enabled}
+                          className="rounded-md border border-slate-700 px-3 py-1 font-medium text-slate-400 disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          Run in Phase 3
+                        </button>
+                      </div>
                     </div>
                   </article>
                 ))}

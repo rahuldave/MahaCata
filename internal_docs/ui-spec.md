@@ -235,18 +235,22 @@ The Catalog area exposes every provcat concept from [the provcat tour](../docs/t
 
 ### Browse catalog elements
 
-The Catalog page organizes elements into two linked views:
+The Catalog page opens on cataloged data and organizes work into three tabs:
 
-1. **Configuration elements:**
-   - **Stores.** Name, driver (`local`, `s3`, `gcs`, `azure`, `lakefs`, `github`, `hf`), read-only status, endpoint/bucket/repo summary and tenant ownership.
+1. **Data (default front page):**
+   - Discovers stored files and folders across configured schemes, entries and stages (`GET /api/v1/catalog/items`), with scheme filter chips and live search.
+   - Shows a two-pane browser. The left pane lists discovered items and folders. The right pane shows live file preview (`Catalog.open_file()`), resolution trace (`Catalog.resolve()` and `Resolution.via`), pinned URI (`Catalog.pin()`), upload/delete/commit/branch actions, Permissions and reverse lineage.
+   - Switches branch or selector (`?at=branch:`, `?at=commit:`, `?at=version:`, `?at=stage:`, `?at=ts:`).
+   - Redacts server filesystem paths from the catalog source summary and shows only the backend (`etcd` or `yaml`).
+2. **Applications (`app://`):**
+   - Discovers cataloged applications (`GET /api/v1/apps`) by scanning configured `app://` entries and the `app` scheme target.
+   - Creates or updates versioned `app.yaml` manifests (`POST /api/v1/apps`) and inspects commit history (`GET /api/v1/apps/show`).
+   - Registers MahaCata's built-in tutorials and tours as `app://` applications in one click (`POST /api/v1/apps/tours`).
+3. **Config (Systems):**
+   - **Stores.** Name, driver (`file`, `s3`, `gcs`, `azure`, `lakefs`, `github`, `hf`), read-only status, endpoint/bucket/repo summary and tenant ownership.
    - **Schemes.** Name (for example `data+table`, `model`, `code`, `artifact+prompt`, `artifact+card`, `files`, `experiment`, `run`, `app`), `parts`, `match` patterns, template and `tenant` key.
    - **Entries.** Logical prefix, target template, `ref` default and tenant scope.
    - **Stages.** Logical URI, stage name (for example `prod` or `staging`) and pinned target.
-2. **Store browser (objects and versions):**
-   - Pick any logical scheme or entry prefix to browse folders and files through `Catalog.list()` and `Catalog.stat()`.
-   - Switch branch or selector (`?at=branch:`, `?at=commit:`, `?at=version:`, `?at=stage:`, `?at=ts:`).
-   - Run live URI resolution (`Catalog.resolve()`) and display the full `Resolution.via` trace alongside the resulting physical URI and pinned URI (`Catalog.pin()`).
-   - Preview text/CSV/YAML/JSON file content (bounded by size limit) or download bytes.
 
 ### Add and delete catalog elements
 
@@ -286,7 +290,8 @@ Users navigate work through one hierarchy:
 Org  -->  Application / Project  -->  Environment (dev / staging / prod)  -->  Experiment  -->  Jobs & Runs
 ```
 
-- **Cataloged applications (`app://`).** Add an `app://org/team/env/name` (or `app://org/domain/env/name`) scheme in `provcat` whose folder holds `app.yaml` (`kind`, `description`, `owner`, default `experiments`, default `agents`). Its layout matches `experiment://` and `experiment.yaml`, and committing `app.yaml` pins each application version in the catalog.
+- **Cataloged applications (`app://`).** Add an `app://org/team/env/name` (or `app://org/domain/env/name`) scheme in `provcat` whose folder holds `app.yaml` (`kind`, `description`, `owner`, default `experiments`, default `agents`, optional `entrypoint` and `supports_online`). Its layout matches `experiment://` and `experiment.yaml`, and committing `app.yaml` pins each application version in the catalog. Tools discover applications from the catalog through `GET /api/v1/apps` and `GET /api/v1/catalog/items`.
+- **Built-in tutorials and tours as cataloged apps.** `POST /api/v1/apps/tours` writes MahaCata's seven allowlisted walkthroughs as `app://<org>/tours/<env>/<tour_id>` manifests so users can find them through the catalog and launch them through the Phase 3 job queue. Walkthroughs that run a real or simulated LLM agent use `kind: agent` (`tutorial`, `provrun-tutorial`, `provrun`, `provevi-tutorial` and `provevi`). Pure catalog walkthroughs use `kind: workflow` (`provcat-tutorial` and `provcat`). Each stores its repository script in `entrypoint` and records whether it accepts `--online` in `supports_online`.
 - **Project derivation.** When a run belongs to `experiment://<org>/<team>/<env>/<project>/<name>`, the project is `<project>`. When a run has no experiment, the UI groups it under its `app` or `domain` (or an optional `run.project` field on `RunSettings` and `provevi_runs`).
 - **Experiment management** (list, write and compare):
   - List all experiments (`SqliteStore.experiments()`) with version count, run count and latest pin.
@@ -367,12 +372,13 @@ All routes under `/api/v1` require authentication (HTTP 401) and pass through `@
 |---|---|---|
 | `POST /auth/login`, `POST /auth/logout`, `GET /auth/me` | public / authenticated | Sign in, sign out and fetch current `Principal`, roles and active view. |
 | `GET /api/v1/catalog/config` | `catalog.read` | List stores, schemes, entries, stages and tenant view metadata. |
+| `GET /api/v1/catalog/items` | `catalog.read` | Discover stored data objects and folders across configured schemes, entries and stages. |
 | `GET /api/v1/catalog/resolve` | `catalog.resolve` | Resolve logical URI to physical URI, `via` trace and optional pin. |
 | `GET /api/v1/catalog/ls`, `GET /api/v1/catalog/stat`, `GET /api/v1/catalog/cat` | `catalog.read` | Browse folders, inspect metadata and preview object bytes. |
 | `GET /api/v1/catalog/permissions` | `catalog.read` | Return live broker effective permissions, hooks and scope for a URI or element. |
 | `POST /api/v1/catalog/elements`, `DELETE /api/v1/catalog/elements` | `catalog.write` / `catalog.delete` | Add or delete config entries/stages/schemes or upload/delete store objects. |
 | `POST /api/v1/catalog/commit`, `POST /api/v1/catalog/branch`, `POST /api/v1/catalog/merge` | `catalog.write` | Commit folders, create branches and merge on lakeFS. |
-| `GET /api/v1/apps`, `POST /api/v1/apps`, `GET /api/v1/apps/show` | `catalog.read` / `catalog.write` | List cataloged applications (`app://`), write new `app.yaml` versions and inspect pins. |
+| `GET /api/v1/apps`, `POST /api/v1/apps`, `GET /api/v1/apps/show`, `POST /api/v1/apps/tours` | `catalog.read` / `catalog.write` | Discover cataloged applications (`app://`), write `app.yaml` versions, inspect pins and register built-in tutorials and tours as `app://` apps. |
 | `GET /api/v1/projects`, `GET /api/v1/experiments`, `POST /api/v1/experiments` | `run.read` / `run.create` | List project scopes, list experiments and write new experiment versions. |
 | `GET /api/v1/experiments/show`, `GET /api/v1/experiments/diff` | `run.read` | Show experiment versions and diff two pinned versions. |
 | `GET /api/v1/agents`, `GET /api/v1/agents/{name}` | `run.read` | List agent classes and spec versions (`spec_sha256`). |

@@ -10,18 +10,19 @@ export interface NavState {
 
 const VALID_SECTIONS = new Set<string>(SECTIONS.map((s) => s.id));
 const VALID_ROLES = new Set<string>(ROLES);
-const VALID_TABS = new Set<string>(["config", "browser", "apps"]);
+const VALID_TABS = new Set<string>(["data", "apps", "config"]);
 
 export function parseNavState(search: string, defaultRole: Role): NavState {
   const params = new URLSearchParams(search);
   const rawSection = params.get("section") ?? "dashboard";
   const rawRole = params.get("role") ?? defaultRole;
-  const rawTab = params.get("tab") ?? "config";
+  const rawTabParam = params.get("tab") ?? "data";
+  const normalizedTab = rawTabParam === "browser" ? "data" : rawTabParam;
   return {
     section: VALID_SECTIONS.has(rawSection) ? (rawSection as SectionId) : "dashboard",
     role: VALID_ROLES.has(rawRole) ? (rawRole as Role) : defaultRole,
     q: params.get("q") ?? "",
-    tab: VALID_TABS.has(rawTab) ? (rawTab as CatalogTab) : "config",
+    tab: VALID_TABS.has(normalizedTab) ? (normalizedTab as CatalogTab) : "data",
     uri: params.get("uri") ?? "",
   };
 }
