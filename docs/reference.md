@@ -124,7 +124,7 @@ provcat reads its configuration from the first of these sources that exists:
 3. The file `provcat.yaml` in the current folder.
 4. The built-in defaults, which have the six stores and no logical schemes.
 
-A source that starts with `etcd://host:port/prefix` is etcd. Any other source is a YAML file. [packages/provcat/config/provcat.example.yaml](https://github.com/rahuldave/MahaCata/blob/main/packages/provcat/config/provcat.example.yaml) has every section, a logical scheme for each kind of data and one entry. Those schemes include `app://org/team/env/name` for cataloged applications. A value can read the environment with `${oc.env:NAME,default}`.
+A source that starts with `etcd://host:port/prefix` is etcd. Any other source is a YAML file. [packages/provcat/config/provcat.example.yaml](https://github.com/rahuldave/MahaCata/blob/main/packages/provcat/config/provcat.example.yaml) has every section, a logical scheme for each kind of data, one entry and an example `apps` entry. The `apps` section registers cataloged applications (`app://org/team/env/name`) in YAML or etcd instead of in a data store. A value can read the environment with `${oc.env:NAME,default}`.
 
 `YamlConfig` is read-only by default. Pass `writable=True` to write changes through `YamlConfig.save()`. `YamlConfig.save()` validates the configuration, writes a `.bak` backup and replaces the file atomically.
 

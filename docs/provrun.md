@@ -86,6 +86,7 @@ These options go before the command name:
 | `--mode strict` or `--mode lenient` | The evidence mode. The default is `lenient` in `dev` and `strict` in every other environment. [What the evidence holds](#what-the-evidence-holds) says what each mode does. |
 | `--bundle-scheme SCHEME` | The provcat scheme that holds run bundles, such as `run`. It takes the place of the run file's `bundle_scheme`. [The bundle](#the-bundle) says more. |
 | `--policy FILE` | The operator's telemetry policy file. The default is the file that `PROVRUN_TELEMETRY_POLICY` names, or else a policy that approves nothing. |
+| `--app URI` | The application URI (`app://org/team/env/name`) this run belongs to. It takes the place of the run file's `app` and inherits the app's `default_experiment` when no experiment is named. |
 | `--parent-run RUN_ID` | The run that started this one. It must be in the same evidence store, and `run_created` records it. |
 
 `provr verify` takes `--config`, `--tenant`, `--bundle URI` and `--require-bundle` after the run, as `prove verify` does. [provevi's page](provevi.md#the-command-prove) says what each one does.
@@ -248,12 +249,13 @@ The server is an example, not a service to put on a network as it is. Any client
 
 ## The run file
 
-A run file has two sections, and two optional ones:
+A run file has two required sections, and three optional ones:
 
 - **`run`** names the org, the domain, the environment and the actor of the run. It can also hold `allow`, a list of more URIs that the stub broker allows, `bundle_scheme`, and `store`, the evidence store, such as `sqlite:///evidence.db`. [provevi's page](provevi.md) describes the stores. Any other key is refused. The org, the domain and the environment become parts of the run URI. So each must be one part, with no `/`, `?`, `#` or space. Each entry of `allow` must be a URI.
 - **`agent`** is an agent spec.
 - **`telemetry`**, which is optional, narrows the operator's telemetry policy for this run. "Control of library telemetry" below describes it.
 - **`experiment`**, which is optional, is the URI of the experiment that the run belongs to, such as `experiment://acme/risk/dev/credit/revenue`. "Name the experiment" below describes it.
+- **`app`**, which is optional, is the URI of the cataloged application that the run belongs to, such as `app://acme/risk/prod/revenue-assistant`. When a run names `app` with no `experiment` and the catalog's `apps` entry sets `default_experiment`, provrun attaches that experiment.
 
 | Key of the agent spec | Meaning |
 |---|---|
@@ -292,13 +294,17 @@ The broker decides before the run folder exists, so the run records its decision
 
 A broker that you pass in decides the experiment too, so its allow list must name it. Its `decide` gets a `RunScope` for the experiment, which holds the run's ID, org, domain, environment and actor, and nothing else. A broker that reads anything more stops the run with `RunSettingError`. So does a broker whose grant is for another URI or mode than the experiment's.
 
-Then provrun pins the experiment through the run's catalog, so the catalog's checks and hooks see the read. `run_created` records three keys, all of them or none:
+Then provrun pins the experiment through the run's catalog, so the catalog's checks and hooks see the read. `run_created` records the experiment keys `experiment`, `experiment_pin` and `experiment_sha256`, plus `experiment_app` and `experiment_type` when `experiment.yaml` sets them. When a run names an `app`, `run_created` also records `app` and `app_sha256` from the catalog's `apps` configuration:
 
 | Key | Meaning |
 |---|---|
-| `experiment` | The URI as the run file wrote it. |
+| `experiment` | The URI as the run file wrote it (or inherited from the app's `default_experiment`). |
 | `experiment_pin` | The URI pinned to the version, with `?at=commit:...`. |
 | `experiment_sha256` | The SHA-256 of `experiment.yaml` at that pin. |
+| `experiment_app` | Optional `app://` URI declared in `experiment.yaml`. |
+| `experiment_type` | Optional freeform compatibility `type` declared in `experiment.yaml`. |
+| `app` | Optional `app://` URI of the application this run belongs to. |
+| `app_sha256` | SHA-256 of the application's canonical manifest in catalog configuration when the app is registered there. |
 
 A URI with no `?at=` names the newest version, and one with `?at=commit:...` names that version. `prove verify --config` reads the experiment at the run's pin and checks its hash. `prove experiments` lists the experiments that runs name. An experiment that cannot be pinned stops the run before the run folder is made, with `RunSettingError`. A store with no commits, such as a folder on this machine, cannot pin one. [Step 15 of the tour](provrun-tour.md#step-15-name-the-experiment-a-run-belongs-to) runs one experiment at two versions.
 

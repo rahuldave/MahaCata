@@ -64,6 +64,86 @@ def test_yaml_config_save_atomic_backup_and_validation(tmp_path: Path, monkeypat
     assert leftovers == []
 
 
+def test_apps_config_section_validation_and_tenants(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "apps-provcat.yaml"
+    source = YamlConfig(cfg_path, writable=True)
+    cfg = {
+        "apps": {
+            "app://shared/tours/dev/provcat": {"kind": "workflow", "description": "Catalog tour"},
+        },
+        "admin": {
+            "apps": {
+                "app://ops/admin/prod/monitor": {"kind": "service", "description": "Ops monitor"},
+            }
+        },
+        "tenants": {
+            "acme": {
+                "apps": {
+                    "app://acme/risk/prod/revenue": {
+                        "kind": "agent",
+                        "description": "Revenue assistant",
+                        "supports_online": True,
+                    },
+                }
+            },
+            "globex": {
+                "apps": {
+                    "app://globex/ml/dev/scorer": {"kind": "eval", "description": "Scorer"},
+                }
+            },
+        },
+    }
+    source.save(cfg)
+
+    # Tenant view sees shared + its own apps only; admin view sees all apps.
+    acme_cat = Catalog.open(source, tenant="acme", cache_root=tmp_path / "cache")
+    assert acme_cat.config_source is source
+    assert set(acme_cat.config["apps"]) == {"app://shared/tours/dev/provcat", "app://acme/risk/prod/revenue"}
+
+    admin_cat = Catalog.open(source, cache_root=tmp_path / "cache")
+    assert set(admin_cat.config["apps"]) == {
+        "app://shared/tours/dev/provcat",
+        "app://ops/admin/prod/monitor",
+        "app://acme/risk/prod/revenue",
+        "app://globex/ml/dev/scorer",
+    }
+
+    # Validation errors.
+    for bad, match in [
+        ({"apps": {"data://acme/x": {"kind": "agent"}}}, "must start with app://"),
+        ({"apps": {"app://acme/a/../b": {"kind": "agent"}}}, "invalid app URI"),
+        ({"apps": {"app://acme/x?at=branch:main": {"kind": "agent"}}}, "must not carry a \\?at= selector"),
+        ({"apps": {"app://acme": {"kind": "agent"}}}, "must include an org and name"),
+        ({"apps": {"app://acme/x": "not-a-dict"}}, "must be a mapping"),
+        (
+            {"tenants": {"acme": {"apps": {"app://globex/x/dev/a": {"kind": "agent"}}}}},
+            "is not a URI of acme",
+        ),
+        (
+            {"tenants": {"acme": {"apps": {"app://acme/x/dev/a": {"nested": ["${oc.env:HOME}"]}}}}},
+            "must not contain",
+        ),
+        (
+            {
+                "apps": {"app://acme/x/dev/a": {"kind": "agent"}},
+                "tenants": {"acme": {"apps": {"app://acme/x/dev/a/": {"kind": "agent"}}}},
+            },
+            "is also named elsewhere",
+        ),
+        (
+            {
+                "apps": {
+                    "app://shared/x/dev/a": {"kind": "agent"},
+                    "app://shared/x/dev/a/": {"kind": "agent"},
+                },
+            },
+            "duplicate app URI",
+        ),
+    ]:
+        with pytest.raises(ConfigError, match=match):
+            source.save(bad)
+
+
 def test_object_store_and_catalog_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for key, val in {
         "AWS_ACCESS_KEY_ID": "test",

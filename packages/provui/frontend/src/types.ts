@@ -278,6 +278,8 @@ export interface AppManifest {
   kind: "agent" | "eval" | "workflow" | "service";
   description: string;
   owner: string;
+  default_experiment: string | null;
+  canary_experiments: string[];
   experiments: string[];
   agents: string[];
   entrypoint: string;
@@ -286,14 +288,14 @@ export interface AppManifest {
 
 export interface PinnedApp {
   uri: string;
-  pin: string;
   sha256: string;
-  pinned: boolean;
+  tenant?: string | null;
   app: AppManifest;
 }
 
 export interface AppsListResponse {
   configured: boolean;
+  writable?: boolean;
   apps: PinnedApp[];
   errors?: { uri: string; error: string }[];
   grant_id: string;

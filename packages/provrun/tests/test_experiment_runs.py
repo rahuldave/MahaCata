@@ -581,3 +581,166 @@ def test_a_grant_for_another_request_than_the_experiment_is_a_setting_error(tmp_
     with pytest.raises(RunSettingError, match="answered for another request"):
         run_file_sync(run_file(tmp_path, docs), catalog=catalog, runs_root=runs, broker=odd)
     assert not runs.exists() or not list(runs.iterdir())
+
+
+def test_app_default_experiment_canary_and_cli(tmp_path, docs, catalog, runs):
+    import yaml
+
+    from provcat import Catalog, YamlConfig
+    from provevi import AppManifest, SqliteStore, verify_run, write_app
+    from provrun import RunFile, RunFileError
+    from provrun.cli import main as provr_main
+
+    app_uri = "app://acme/risk/dev/revenue-assistant"
+    other_app = "app://acme/risk/dev/other-app"
+    base_exp_uri = "experiment://acme/risk/dev/revenue/baseline"
+    canary_exp_uri = "experiment://acme/risk/dev/revenue/canary"
+    other_exp_uri = "experiment://acme/risk/dev/other/exp"
+
+    # Set up a YAML config with schemes + apps (using the mocked S3 bucket from the catalog fixture).
+    cfg_path = tmp_path / "app-catalog.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump({"schemes": catalog.config["schemes"], "cache": {"root": str(tmp_path / "cache")}}),
+        encoding="utf-8",
+    )
+    src = YamlConfig(cfg_path, writable=True)
+    app_cat = Catalog.open(src)
+    write_experiment(
+        app_cat,
+        base_exp_uri,
+        Experiment("agent-eval", "Baseline prod", (), ("accuracy",), app=app_uri, type="revenue-qa"),
+        "base v1",
+    )
+    write_experiment(
+        app_cat,
+        canary_exp_uri,
+        Experiment("agent-eval", "Canary v2", (), ("accuracy",), app=app_uri),
+        "canary v1",
+    )
+    write_experiment(
+        app_cat,
+        other_exp_uri,
+        Experiment("agent-eval", "Other app exp", (), ("f1",), app=other_app, type="other"),
+        "other v1",
+    )
+    app_rec = write_app(
+        app_cat,
+        app_uri,
+        AppManifest(
+            kind="agent",
+            description="Revenue assistant",
+            default_experiment=base_exp_uri,
+            canary_experiments=(canary_exp_uri,),
+        ),
+    )
+    write_app(app_cat, other_app, AppManifest(kind="agent", description="No default experiment"))
+
+    # RunFile validation for invalid app values.
+    for bad_app, match in [
+        ("data://acme/x", "starts with app://"),
+        ("app://acme/a/../b", "app:"),
+        (f"{app_uri}?at=branch:main", "must not carry a \\?at= selector"),
+        ("app://acme", "must include an org and name"),
+    ]:
+        bad_rf = tmp_path / "bad-app.yaml"
+        bad_rf.write_text(
+            yaml.safe_dump(
+                {
+                    "app": bad_app,
+                    "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "t"},
+                    "agent": {
+                        "name": "q",
+                        "backend": "litellm",
+                        "model": "openai/gpt-4o-mini",
+                        "prompt": "p",
+                        "settings": {"mock_response": "42"},
+                        "inputs": [f"file://{docs}/report.txt"],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(RunFileError, match=match):
+            RunFile.load(bad_rf)
+
+    store = SqliteStore(tmp_path / "app-evidence.db")
+
+    # 1. Run naming app only inherits default_experiment and records app and experiment metadata.
+    prod_rf_path = tmp_path / "prod-run.yaml"
+    prod_rf_path.write_text(
+        yaml.safe_dump(
+            {
+                "app": app_uri,
+                "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "t"},
+                "agent": {
+                    "name": "q",
+                    "backend": "litellm",
+                    "model": "openai/gpt-4o-mini",
+                    "prompt": "p",
+                    "settings": {"mock_response": "42"},
+                    "inputs": [f"file://{docs}/report.txt"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rf = RunFile.load(prod_rf_path)
+    assert rf.app == app_uri
+    out_base = run_file_sync(rf, catalog=app_cat, runs_root=runs, store=store)
+    assert out_base.status == "completed"
+    c_base = created(out_base)
+    assert c_base["app"] == app_uri
+    assert c_base["app_sha256"] == app_rec.sha256
+    assert c_base["experiment"] == base_exp_uri
+    assert c_base["experiment_app"] == app_uri
+    assert c_base["experiment_type"] == "revenue-qa"
+    assert verify_run(out_base.folder, catalog=app_cat, store=store).ok
+
+    # 2. Canary run passes explicit canary experiment alongside app.
+    out_canary = run_file_sync(rf, catalog=app_cat, runs_root=runs, store=store, experiment=canary_exp_uri)
+    assert out_canary.status == "completed"
+    assert created(out_canary)["experiment"] == canary_exp_uri
+    assert verify_run(out_canary.folder, catalog=app_cat, store=store).ok
+    assert store.runs_of_app(app_uri) == sorted([out_base.run_id, out_canary.run_id])
+    assert [e["uri"] for e in store.comparable_experiments(base_exp_uri)] == [canary_exp_uri]
+
+    # 3. Unknown app and mismatched experiment.app raise RunSettingError before creating a run folder.
+    with pytest.raises(RunSettingError, match="cannot read the app"):
+        run_file_sync(rf, catalog=app_cat, runs_root=runs, store=store, app="app://acme/risk/dev/missing")
+    with pytest.raises(RunSettingError, match="belongs to app"):
+        run_file_sync(rf, catalog=app_cat, runs_root=runs, store=store, experiment=other_exp_uri)
+
+    # 4. CLI `provr run --app` overrides app on a run file with no app/experiment.
+    plain_rf_path = tmp_path / "plain-run.yaml"
+    plain_rf_path.write_text(
+        yaml.safe_dump(
+            {
+                "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "t"},
+                "agent": {
+                    "name": "q",
+                    "backend": "litellm",
+                    "model": "openai/gpt-4o-mini",
+                    "prompt": "p",
+                    "settings": {"mock_response": "ok"},
+                    "inputs": [f"file://{docs}/report.txt"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc = provr_main(
+        [
+            "--runs",
+            str(runs),
+            "--store",
+            f"sqlite:///{store.path}",
+            "run",
+            str(plain_rf_path),
+            "--config",
+            str(cfg_path),
+            "--app",
+            other_app,
+        ]
+    )
+    assert rc == 0
+    assert len(store.runs_of_app(other_app)) == 1

@@ -41,6 +41,7 @@ import sqlite3
 import tempfile
 import threading
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from .errors import EvidenceError, ProveviError, RunNotFound
@@ -51,7 +52,7 @@ from .store import EvidenceStore, FileRunWriter, RunRecord, RunWriter
 __all__ = ["SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
 
 #: The schema version that this provevi writes.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _V1 = """
 CREATE TABLE provevi_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -134,9 +135,9 @@ CREATE INDEX provevi_runs_experiment ON provevi_runs (experiment_id, experiment_
 
 def _v2_versions(conn: sqlite3.Connection) -> None:
     """Fill each run's spec hash and its agent class's versions, and each
-    agent class's first run, from the runs' run_created events. It uses
-    derive as the check does, so the rows it writes are the ones the check
-    of each run wants."""
+    agent class's first run, from the runs' run_created events. Uses v2 table
+    columns so v1 -> v2 -> v3 migrations run cleanly before v3 adds app_uri
+    and exp_type."""
     rows = conn.execute(
         "SELECT run_id, line FROM provevi_events WHERE type = 'run_created' ORDER BY time, run_id"
     ).fetchall()
@@ -147,8 +148,77 @@ def _v2_versions(conn: sqlite3.Connection) -> None:
             continue  # the check of the run reports the line
         want = derive(event, None, False)
         conn.execute("UPDATE provevi_runs SET spec_sha256 = ? WHERE run_id = ?", (want["run"]["spec_sha256"], run_id))
-        for sql, args in _agent_rows(want, run_id, event):
-            conn.execute(sql, args)
+        if want["agent"] is not None:
+            a = want["agent"]
+            conn.execute(
+                "INSERT INTO provevi_agents (id, org, domain, env, name, first_run, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET first_run = "
+                "COALESCE(provevi_agents.first_run, excluded.first_run)",
+                (a["id"], a["org"], a["domain"], a["env"], a["name"], run_id, event.actor, event.time),
+            )
+            if want["run"]["spec_sha256"] is not None:
+                kept = {k: v for k, v in want["spec"].items() if k in PARAMS}
+                conn.execute(
+                    "INSERT OR IGNORE INTO provevi_agent_versions VALUES (?, ?, ?, ?, ?)",
+                    (a["id"], want["run"]["spec_sha256"], canonical(kept), run_id, event.time),
+                )
+        if want["experiment"] is not None:
+            e = want["experiment"]
+            conn.execute(
+                "INSERT OR IGNORE INTO provevi_experiments (id, uri, first_run, created_at) VALUES (?, ?, ?, ?)",
+                (e["id"], e["uri"], run_id, event.time),
+            )
+            if want["experiment_version"] is not None:
+                v = want["experiment_version"]
+                conn.execute(
+                    "INSERT OR IGNORE INTO provevi_experiment_versions "
+                    "(experiment_id, pin, sha256, first_run, created_at) VALUES (?, ?, ?, ?, ?)",
+                    (v["experiment_id"], v["pin"], v["sha256"], run_id, event.time),
+                )
+
+
+_V3 = """
+ALTER TABLE provevi_runs ADD COLUMN app_uri TEXT;
+ALTER TABLE provevi_runs ADD COLUMN app_sha256 TEXT;
+ALTER TABLE provevi_experiments ADD COLUMN app_uri TEXT;
+ALTER TABLE provevi_experiments ADD COLUMN exp_type TEXT;
+ALTER TABLE provevi_experiment_versions ADD COLUMN app_uri TEXT;
+ALTER TABLE provevi_experiment_versions ADD COLUMN exp_type TEXT;
+CREATE INDEX provevi_runs_app ON provevi_runs (app_uri);
+CREATE INDEX provevi_experiments_app ON provevi_experiments (app_uri);
+CREATE INDEX provevi_experiments_type ON provevi_experiments (exp_type)
+"""
+
+
+def _v3_apps_and_types(conn: sqlite3.Connection) -> None:
+    """Backfill run app metadata and experiment app/type columns from run_created events."""
+    rows = conn.execute(
+        "SELECT run_id, line FROM provevi_events WHERE type = 'run_created' ORDER BY time, run_id"
+    ).fetchall()
+    for run_id, line in rows:
+        try:
+            event = EvidenceEvent.from_line(line)
+        except (ValueError, TypeError):
+            continue
+        want = derive(event, None, False)
+        run = want["run"]
+        if run["app_uri"] is not None or run["app_sha256"] is not None:
+            conn.execute(
+                "UPDATE provevi_runs SET app_uri = ?, app_sha256 = ? WHERE run_id = ?",
+                (run["app_uri"], run["app_sha256"], run_id),
+            )
+        if want["experiment"] is not None:
+            e = want["experiment"]
+            conn.execute(
+                "UPDATE provevi_experiments SET app_uri = ?, exp_type = ? WHERE id = ?",
+                (e["app_uri"], e["exp_type"], e["id"]),
+            )
+        if want["experiment_version"] is not None:
+            v = want["experiment_version"]
+            conn.execute(
+                "UPDATE provevi_experiment_versions SET app_uri = ?, exp_type = ? WHERE experiment_id = ? AND pin = ?",
+                (v["app_uri"], v["exp_type"], v["experiment_id"], v["pin"]),
+            )
 
 
 #: The steps that bring a schema to each version, from the one before it.
@@ -158,6 +228,7 @@ def _v2_versions(conn: sqlite3.Connection) -> None:
 MIGRATIONS = {
     1: [st.strip() for st in _V1.split(";") if st.strip()],
     2: [st.strip() for st in _V2.split(";") if st.strip()] + [_v2_versions],
+    3: [st.strip() for st in _V3.split(";") if st.strip()] + [_v3_apps_and_types],
 }
 
 #: The settings of a run kept in provevi_run_params, taken from run_created.
@@ -315,6 +386,16 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
         if exp_uri is not None and exp_uri.startswith("experiment://")
         else None
     )
+    raw_app = _text(d.get("app"))
+    app_uri = raw_app.split("?", 1)[0].rstrip("/") if raw_app is not None and raw_app.startswith("app://") else None
+    app_sha = _text(d.get("app_sha256")) if app_uri is not None else None
+    raw_exp_app = _text(d.get("experiment_app"))
+    exp_app = (
+        raw_exp_app.split("?", 1)[0].rstrip("/")
+        if raw_exp_app is not None and raw_exp_app.startswith("app://")
+        else None
+    )
+    exp_type = _text(d.get("experiment_type"))
     values = {"agent": agent, "mode": d.get("mode"), **{k: spec.get(k) for k in PARAMS if k in spec}}
     if ending is not None:
         status, ended_at = ending.type.removeprefix("run_"), ending.time
@@ -324,6 +405,8 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
         "run": {
             "agent_id": agent_id,
             "spec_sha256": version,
+            "app_uri": app_uri,
+            "app_sha256": app_sha,
             "experiment_id": experiment,
             "experiment_pin": exp_pin,
             "experiment_sha256": exp_sha,
@@ -341,10 +424,18 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
         "agent": None
         if agent_id is None
         else {"id": agent_id, "org": org, "domain": domain, "env": env, "name": agent},
-        "experiment": None if experiment is None else {"id": experiment, "uri": f"experiment://{experiment}"},
+        "experiment": None
+        if experiment is None
+        else {"id": experiment, "uri": f"experiment://{experiment}", "app_uri": exp_app, "exp_type": exp_type},
         "experiment_version": None
         if experiment is None or exp_pin is None or exp_sha is None
-        else {"experiment_id": experiment, "pin": exp_pin, "sha256": exp_sha},
+        else {
+            "experiment_id": experiment,
+            "pin": exp_pin,
+            "sha256": exp_sha,
+            "app_uri": exp_app,
+            "exp_type": exp_type,
+        },
         "spec": spec,
     }
 
@@ -374,14 +465,36 @@ def _agent_rows(want: dict, run_id: str, event: EvidenceEvent) -> list[tuple[str
     if want["experiment"] is not None:
         e = want["experiment"]
         out.append(
-            ("INSERT OR IGNORE INTO provevi_experiments VALUES (?, ?, ?, ?)", (e["id"], e["uri"], run_id, event.time))
+            (
+                "INSERT INTO provevi_experiments (id, uri, first_run, created_at, app_uri, exp_type) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
+                "app_uri = excluded.app_uri, exp_type = excluded.exp_type "
+                "WHERE NOT EXISTS ("
+                "SELECT 1 FROM provevi_events ev JOIN provevi_runs r ON r.run_id = ev.run_id "
+                "WHERE r.experiment_id = excluded.id AND ev.type = 'run_created' "
+                "AND (ev.time > ? OR (ev.time = ? AND ev.run_id > ?))"
+                ")",
+                (
+                    e["id"],
+                    e["uri"],
+                    run_id,
+                    event.time,
+                    e["app_uri"],
+                    e["exp_type"],
+                    event.time,
+                    event.time,
+                    run_id,
+                ),
+            )
         )
         if want["experiment_version"] is not None:
             v = want["experiment_version"]
             out.append(
                 (
-                    "INSERT OR IGNORE INTO provevi_experiment_versions VALUES (?, ?, ?, ?, ?)",
-                    (v["experiment_id"], v["pin"], v["sha256"], run_id, event.time),
+                    "INSERT OR IGNORE INTO provevi_experiment_versions "
+                    "(experiment_id, pin, sha256, first_run, created_at, app_uri, exp_type) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (v["experiment_id"], v["pin"], v["sha256"], run_id, event.time, v["app_uri"], v["exp_type"]),
                 )
             )
     return out
@@ -520,6 +633,53 @@ class SqliteStore(EvidenceStore):
             rows = self._query("SELECT run_id FROM provevi_runs WHERE experiment_id = ? ORDER BY run_id", (name,))
         return [r[0] for r in rows]
 
+    def runs_of_app(
+        self,
+        app: str,  # An application URI, such as app://acme/risk/prod/revenue-assistant
+    ) -> list[str]:  # The run IDs, sorted
+        """List runs belonging to an application, either directly or through their pinned experiment version."""
+        canon = app.split("?", 1)[0].rstrip("/")
+        rows = self._query(
+            "SELECT DISTINCT r.run_id FROM provevi_runs r "
+            "LEFT JOIN provevi_experiment_versions v ON v.experiment_id = r.experiment_id AND v.pin = r.experiment_pin "
+            "WHERE r.app_uri = ? OR v.app_uri = ? "
+            "ORDER BY r.run_id",
+            (canon, canon),
+        )
+        return [r[0] for r in rows]
+
+    def runs_of_experiments(
+        self,
+        experiments: list[str] | tuple[str, ...],  # Experiment URIs or names to query together
+    ) -> list[str]:  # The run IDs across those experiments, ordered chronologically
+        """List runs across a set of compatible experiments, ordered chronologically.
+
+        Raises ProveviError if any two found experiments are not compatible under
+        `experiments_compatible()` (no shared `app` and no shared `type`)."""
+        from .experiments import experiments_compatible
+
+        names = sorted({e.split("?", 1)[0].removeprefix("experiment://").rstrip("/") for e in experiments if e})
+        if not names:
+            return []
+        marks = ", ".join("?" for _ in names)
+        if len(names) > 1:
+            exp_rows = self._query(
+                f"SELECT id, uri, app_uri, exp_type FROM provevi_experiments WHERE id IN ({marks}) ORDER BY id",
+                tuple(names),
+            )
+            found = [{"uri": r["uri"], "app": r["app_uri"], "type": r["exp_type"]} for r in exp_rows]
+            for i, left in enumerate(found):
+                for right in found[i + 1 :]:
+                    if not experiments_compatible(left, right):
+                        raise ProveviError(
+                            f"experiments {left['uri']} and {right['uri']} are not compatible (no shared app or type)"
+                        )
+        rows = self._query(
+            f"SELECT run_id FROM provevi_runs WHERE experiment_id IN ({marks}) ORDER BY started_at, run_id",
+            tuple(names),
+        )
+        return [r[0] for r in rows]
+
     def runs_of_agent(
         self,
         agent: str,  # An agent class, such as `acme/demo/dev/revenue-agent`
@@ -535,13 +695,59 @@ class SqliteStore(EvidenceStore):
             rows = self._query("SELECT run_id FROM provevi_runs WHERE agent_id = ? ORDER BY run_id", (agent,))
         return [r[0] for r in rows]
 
-    def experiments(self) -> list[dict]:  # `id`, `uri`, `first_run`, `created_at`, `versions` and `runs` of each, by ID
-        """List the experiments that runs named, with their numbers of versions and of runs."""
+    def experiments(
+        self,
+        *,
+        app: str | None = None,  # Optional app:// URI filter
+        exp_type: str | None = None,  # Optional compatibility type tag filter
+    ) -> list[dict]:  # `id`, `uri`, `app`, `type`, `first_run`, `created_at`, `versions` and `runs` of each, by ID
+        """List the experiments that runs named, optionally filtered by app or compatibility type."""
+        clauses: list[str] = []
+        args: list[Any] = []
+        if app is not None:
+            clauses.append("e.app_uri = ?")
+            args.append(app.split("?", 1)[0].rstrip("/"))
+        if exp_type is not None:
+            clauses.append("e.exp_type = ?")
+            args.append(exp_type)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         rows = self._query(
-            "SELECT e.id, e.uri, e.first_run, e.created_at, "
+            "SELECT e.id, e.uri, e.app_uri AS app, e.exp_type AS type, e.first_run, e.created_at, "
             "(SELECT count(*) FROM provevi_experiment_versions v WHERE v.experiment_id = e.id) AS versions, "
             "(SELECT count(*) FROM provevi_runs r WHERE r.experiment_id = e.id) AS runs "
-            "FROM provevi_experiments e ORDER BY e.id"
+            f"FROM provevi_experiments e {where}ORDER BY e.id",
+            tuple(args),
+        )
+        return [dict(r) for r in rows]
+
+    def comparable_experiments(
+        self,
+        experiment: str,  # An experiment's URI or name
+    ) -> list[dict]:  # Other experiments sharing the same app or compatibility type, by ID
+        """Return other experiments in the store whose runs are comparable with ``experiment``.
+
+        Two experiments are comparable when they share the same non-empty ``app`` or the same ``type``."""
+        name = experiment.split("?", 1)[0].removeprefix("experiment://")
+        base = self._query("SELECT id, app_uri, exp_type FROM provevi_experiments WHERE id = ?", (name,))
+        if not base:
+            return []
+        app_uri, exp_type = base[0]["app_uri"], base[0]["exp_type"]
+        matchers: list[str] = []
+        args: list[Any] = [name]
+        if app_uri:
+            matchers.append("e.app_uri = ?")
+            args.append(app_uri)
+        if exp_type:
+            matchers.append("e.exp_type = ?")
+            args.append(exp_type)
+        if not matchers:
+            return []
+        rows = self._query(
+            "SELECT e.id, e.uri, e.app_uri AS app, e.exp_type AS type, e.first_run, e.created_at, "
+            "(SELECT count(*) FROM provevi_experiment_versions v WHERE v.experiment_id = e.id) AS versions, "
+            "(SELECT count(*) FROM provevi_runs r WHERE r.experiment_id = e.id) AS runs "
+            f"FROM provevi_experiments e WHERE e.id != ? AND ({' OR '.join(matchers)}) ORDER BY e.id",
+            tuple(args),
         )
         return [dict(r) for r in rows]
 
@@ -551,16 +757,20 @@ class SqliteStore(EvidenceStore):
     ) -> dict | None:  # Experiment dict with `versions` and their `runs`, or `None` if absent
         """Describe an experiment, with each version that runs reported, oldest first, and its runs.
 
-        Returns id, uri, first_run, created_at and versions (each with pin, sha256, first_run, created_at and
-        runs), or None when no run named it."""
+        Returns id, uri, app, type, first_run, created_at and versions (each with pin, sha256, app, type,
+        first_run, created_at and runs), or None when no run named it."""
         name = experiment.split("?", 1)[0].removeprefix("experiment://")
-        rows = self._query("SELECT id, uri, first_run, created_at FROM provevi_experiments WHERE id = ?", (name,))
+        rows = self._query(
+            "SELECT id, uri, app_uri AS app, exp_type AS type, first_run, created_at "
+            "FROM provevi_experiments WHERE id = ?",
+            (name,),
+        )
         if not rows:
             return None
         versions = []
         for v in self._query(
-            "SELECT pin, sha256, first_run, created_at FROM provevi_experiment_versions "
-            "WHERE experiment_id = ? ORDER BY created_at, first_run, pin",
+            "SELECT pin, sha256, app_uri AS app, exp_type AS type, first_run, created_at "
+            "FROM provevi_experiment_versions WHERE experiment_id = ? ORDER BY created_at, first_run, pin",
             (name,),
         ):
             runs = [
@@ -626,8 +836,8 @@ class SqliteStore(EvidenceStore):
     ) -> dict | None:  # The columns of the run's row and `params`; `None` when there is no such run
         """The run's row, and its settings as ``params``."""
         rows = self._query(
-            "SELECT run_id, agent_id, spec_sha256, experiment_id, experiment_pin, experiment_sha256, "
-            "org, domain, env, actor, status, started_at, ended_at, "
+            "SELECT run_id, agent_id, spec_sha256, app_uri, app_sha256, experiment_id, experiment_pin, "
+            "experiment_sha256, org, domain, env, actor, status, started_at, ended_at, parent_run, "
             "mode, folder, last_hash, manifest_sha256, sealed_at, bundle_uri, pinned_bundle "
             "FROM provevi_runs WHERE run_id = ?",
             (run_id,),
@@ -804,12 +1014,14 @@ class SqliteRunWriter(RunWriter):
         out = _agent_rows(want, self.run_id, event)
         out.append(
             (
-                "UPDATE provevi_runs SET agent_id = ?, spec_sha256 = ?, experiment_id = ?, experiment_pin = ?, "
-                "experiment_sha256 = ?, org = ?, domain = ?, env = ?, actor = ?, mode = ?, parent_run = ?, "
-                "started_at = ? WHERE run_id = ?",
+                "UPDATE provevi_runs SET agent_id = ?, spec_sha256 = ?, app_uri = ?, app_sha256 = ?, "
+                "experiment_id = ?, experiment_pin = ?, experiment_sha256 = ?, org = ?, domain = ?, env = ?, "
+                "actor = ?, mode = ?, parent_run = ?, started_at = ? WHERE run_id = ?",
                 (
                     run["agent_id"],
                     run["spec_sha256"],
+                    run["app_uri"],
+                    run["app_sha256"],
                     run["experiment_id"],
                     run["experiment_pin"],
                     run["experiment_sha256"],
@@ -1089,13 +1301,30 @@ class SqliteRecord(RunRecord):
                         f"{want['agent']['id']} differ from the run's"
                     )
         if want["experiment"] is not None:
-            got = self._q("SELECT id, uri FROM provevi_experiments WHERE id = ?", (want["experiment"]["id"],))
-            if not got or dict(got[0]) != want["experiment"]:
-                problems.append(f"the experiment {want['experiment']['id']} is missing or differs from the run's")
+            exp_id = want["experiment"]["id"]
+            got = self._q("SELECT id, uri, app_uri, exp_type FROM provevi_experiments WHERE id = ?", (exp_id,))
+            latest_rows = self._q(
+                "SELECT e.line FROM provevi_events e "
+                "JOIN provevi_runs r ON r.run_id = e.run_id "
+                "WHERE r.experiment_id = ? AND e.type = 'run_created' "
+                "ORDER BY e.time DESC, e.run_id DESC LIMIT 1",
+                (exp_id,),
+            )
+            latest_exp = want["experiment"]
+            if latest_rows and isinstance(latest_rows[0]["line"], str):
+                try:
+                    latest_ev = EvidenceEvent.from_line(latest_rows[0]["line"])
+                    derived_latest = derive(latest_ev, None, False)["experiment"]
+                    if derived_latest is not None:
+                        latest_exp = derived_latest
+                except (ValueError, TypeError):
+                    pass
+            if not got or dict(got[0]) != latest_exp:
+                problems.append(f"the experiment {exp_id} is missing or differs from the run's")
         if want["experiment_version"] is not None:
             v = want["experiment_version"]
             got = self._q(
-                "SELECT experiment_id, pin, sha256 FROM provevi_experiment_versions "
+                "SELECT experiment_id, pin, sha256, app_uri, exp_type FROM provevi_experiment_versions "
                 "WHERE experiment_id = ? AND pin = ?",
                 (v["experiment_id"], v["pin"]),
             )

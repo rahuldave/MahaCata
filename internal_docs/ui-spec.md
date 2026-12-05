@@ -217,40 +217,47 @@ Both the broker and the active `TelemetryPolicy` govern access to evidence bodie
 
 The web application has one shared layout:
 
-- **Top bar.** Workspace/org selector, project and experiment filter, global URI or run-ID search, signed-in user menu and **Stakeholder View** switcher.
-- **Left navigation.** Four primary sections (**Dashboard**, **Catalog**, **Runs & Experiments**, **Evidence**), plus **Tutorials & Tours** and **Governance & Settings**.
+- **Top bar.** Workspace/org selector, global URI or run-ID search, signed-in user menu and **Stakeholder View** switcher.
+- **Left navigation and path routes.** Six top-level sections, each with bookmarkable path URLs and clickable breadcrumbs instead of query-parameter tabs:
+  1. **Dashboard (`/`).** Role-tailored summary.
+  2. **Apps (`/apps` and `/apps/{org}/{team}/{env}/{name}`).** Applications registered in catalog config (`apps:` in YAML or etcd), with drill-down views for `default_experiment`, `canary_experiments`, linked eval `experiments`, `agents` and runs.
+  3. **Experiments (`/experiments`, `/experiments/{org}/{team}/{env}/{project}/{name}` and `/experiments/compare`).** Standalone and app-linked experiments, filterable by `app` or compatibility `type`. Run comparison works only across compatible experiments (same `app` or same `type`).
+  4. **Data (`/data` and `/data/{scheme}/{path...}`).** Domain datasets, tables, models, prompts, cards and code only (no `app` config and no raw `files://` buckets), with reverse lineage to `/runs/{run_id}`.
+  5. **Audit (`/audit`).** Compliance and operations views (verification health, denials, telemetry blocks and active jobs). Each item links to canonical `/runs/{run_id}` and `/agents/{org}/{domain}/{env}/{name}` pages with contextual breadcrumbs.
+  6. **Systems (`/systems/stores`, `/systems/schemes`, `/systems/entries`, `/systems/stages`, `/systems/files`, `/systems/policies`).** Catalog configuration and raw storage (`files://`) implementation details.
 - **Role-based default view.** Signing in opens the dashboard for the user's primary role. While `AllowAllBroker` is active, any user can switch to any other stakeholder view or open any section.
 
 | Role | Default dashboard focus | Primary sections used |
 |---|---|---|
-| `researcher` | Recent experiments, version diffs, active runs, pinned inputs and model token metrics. | Runs & Experiments, Evidence (payloads, spans, replay), Catalog (datasets, models, branches). |
-| `user` | Ready-to-run agent cards, simple run launcher form, recent answers and cited source documents. | Runs (simplified launcher and live output), Evidence (output preview and input citations). |
-| `systems` | Configured stores, cache stats, active in-flight runs, OTLP and MLflow destination status, telemetry blocks and library versions. | Catalog (stores, schemes, entries, stages, hooks), Governance & Settings, Runs (cancel, logs). |
-| `compliance` | Verification health summary, failed checks, tamper alerts, access grants and denials, telemetry blocks and reverse data lineage. | Evidence (verify, access log, telemetry audit, bundle pins), Catalog (Permissions panel, reverse lineage). |
-| `executive` | Cross-project run volume, completion and verification rates, token and cost summaries by org, project and model, active experiment rollups. | Dashboard (aggregates at `usage` level), Projects & Experiments summary. |
+| `researcher` | Recent experiments, version diffs, active runs, pinned inputs and model token metrics. | Apps, Experiments (versions, diffs, compatible comparisons), Data (datasets, models, branches). |
+| `user` | Ready-to-run app cards, simple run launcher form, recent answers and cited source documents. | Apps (launcher, runs and live output), Data (input citations). |
+| `systems` | Configured stores, cache stats, active in-flight runs, OTLP and MLflow destination status, telemetry blocks and library versions. | Systems (stores, schemes, entries, stages, hooks, files, policies), Audit (active jobs, cancel, logs). |
+| `compliance` | Verification health summary, failed checks, tamper alerts, access grants and denials, telemetry blocks and reverse data lineage. | Audit (verify, access log, telemetry audit, bundle pins), Data (Permissions panel, reverse lineage). |
+| `executive` | Cross-app run volume, completion and verification rates, token and cost summaries by org, app and model, active experiment rollups. | Dashboard (aggregates at `usage` level), Apps and Experiments summaries. |
 
 ## Catalog UI (provcat)
 
-The Catalog area exposes every provcat concept from [the provcat tour](../docs/tour.md) and [the provcat tutorial](../docs/provcat-tutorial.md). It also adds an `app://` application scheme and a Permissions panel for each element.
+The Data, Apps and Systems views cover every provcat concept from [the provcat tour](../docs/tour.md) and [the provcat tutorial](../docs/provcat-tutorial.md). They also add config-backed applications (`apps:` in YAML or etcd) and a Permissions panel for each element.
 
 ### Browse catalog elements
 
-The Catalog page opens on cataloged data and organizes work into three tabs:
+The UI keeps domain data, applications and storage configuration separate:
 
-1. **Data (default front page):**
-   - Discovers stored files and folders across configured schemes, entries and stages (`GET /api/v1/catalog/items`), with scheme filter chips and live search.
-   - Shows a two-pane browser. The left pane lists discovered items and folders. The right pane shows live file preview (`Catalog.open_file()`), resolution trace (`Catalog.resolve()` and `Resolution.via`), pinned URI (`Catalog.pin()`), upload/delete/commit/branch actions, Permissions and reverse lineage.
+1. **Data (`/data` and `/data/{scheme}/{path...}`):**
+   - Discovers stored domain datasets, tables, models, prompts, cards and code (`GET /api/v1/catalog/items`). It excludes `app` config and raw `files://` buckets.
+   - Shows a browseable hierarchy with breadcrumbs, live file preview (`Catalog.open_file()`), resolution trace (`Catalog.resolve()` and `Resolution.via`), pinned URI (`Catalog.pin()`), upload/delete/commit/branch actions, Permissions and reverse lineage.
    - Switches branch or selector (`?at=branch:`, `?at=commit:`, `?at=version:`, `?at=stage:`, `?at=ts:`).
    - Redacts server filesystem paths from the catalog source summary and shows only the backend (`etcd` or `yaml`).
-2. **Applications (`app://`):**
-   - Discovers cataloged applications (`GET /api/v1/apps`) by scanning configured `app://` entries and the `app` scheme target.
-   - Creates or updates versioned `app.yaml` manifests (`POST /api/v1/apps`) and inspects commit history (`GET /api/v1/apps/show`).
-   - Registers MahaCata's built-in tutorials and tours as `app://` applications in one click (`POST /api/v1/apps/tours`).
-3. **Config (Systems):**
+2. **Applications (`/apps` and `/apps/{org}/{team}/{env}/{name}`):**
+   - Reads and writes cataloged applications in provcat's `apps` configuration section (YAML or etcd) through `GET /api/v1/apps`, `GET /api/v1/apps/show`, `POST /api/v1/apps` and `DELETE /api/v1/apps`.
+   - Shows `default_experiment` (production baseline), `canary_experiments` (active canary deploys), linked eval `experiments`, `agents` and direct comparison of baseline against canary.
+   - Registers MahaCata's built-in tutorials and tours in catalog config in one click (`POST /api/v1/apps/tours`).
+3. **Systems (`/systems/...`):**
    - **Stores.** Name, driver (`file`, `s3`, `gcs`, `azure`, `lakefs`, `github`, `hf`), read-only status, endpoint/bucket/repo summary and tenant ownership.
-   - **Schemes.** Name (for example `data+table`, `model`, `code`, `artifact+prompt`, `artifact+card`, `files`, `experiment`, `run`, `app`), `parts`, `match` patterns, template and `tenant` key.
+   - **Schemes.** Name (for example `data+table`, `model`, `code`, `artifact+prompt`, `artifact+card`, `files`, `experiment`, `run`), `parts`, `match` patterns, template and `tenant` key.
    - **Entries.** Logical prefix, target template, `ref` default and tenant scope.
    - **Stages.** Logical URI, stage name (for example `prod` or `staging`) and pinned target.
+   - **Files (`files://`).** Browsing raw buckets and underlying storage.
 
 ### Add and delete catalog elements
 
@@ -290,13 +297,13 @@ Users navigate work through one hierarchy:
 Org  -->  Application / Project  -->  Environment (dev / staging / prod)  -->  Experiment  -->  Jobs & Runs
 ```
 
-- **Cataloged applications (`app://`).** Add an `app://org/team/env/name` (or `app://org/domain/env/name`) scheme in `provcat` whose folder holds `app.yaml` (`kind`, `description`, `owner`, default `experiments`, default `agents`, optional `entrypoint` and `supports_online`). Its layout matches `experiment://` and `experiment.yaml`, and committing `app.yaml` pins each application version in the catalog. Tools discover applications from the catalog through `GET /api/v1/apps` and `GET /api/v1/catalog/items`.
-- **Built-in tutorials and tours as cataloged apps.** `POST /api/v1/apps/tours` writes MahaCata's seven allowlisted walkthroughs as `app://<org>/tours/<env>/<tour_id>` manifests so users can find them through the catalog and launch them through the Phase 3 job queue. Walkthroughs that run a real or simulated LLM agent use `kind: agent` (`tutorial`, `provrun-tutorial`, `provrun`, `provevi-tutorial` and `provevi`). Pure catalog walkthroughs use `kind: workflow` (`provcat-tutorial` and `provcat`). Each stores its repository script in `entrypoint` and records whether it accepts `--online` in `supports_online`.
-- **Project derivation.** When a run belongs to `experiment://<org>/<team>/<env>/<project>/<name>`, the project is `<project>`. When a run has no experiment, the UI groups it under its `app` or `domain` (or an optional `run.project` field on `RunSettings` and `provevi_runs`).
+- **Cataloged applications (`apps:` in YAML / etcd).** Register applications at `app://org/team/env/name` in provcat's `apps` configuration section (`kind`, `description`, `owner`, optional `default_experiment`, `canary_experiments`, `experiments`, `agents`, `entrypoint` and `supports_online`). Application metadata stays in YAML or etcd and is not stored as files in data stores.
+- **Built-in tutorials and tours as cataloged apps.** `POST /api/v1/apps/tours` writes MahaCata's seven allowlisted walkthroughs into `apps:` (`app://<org>/tours/<env>/<tour_id>`) so users can find them under `/apps` and launch them through the Phase 3 job queue. Walkthroughs that run a real or simulated LLM agent use `kind: agent` (`tutorial`, `provrun-tutorial`, `provrun`, `provevi-tutorial` and `provevi`). Pure catalog walkthroughs use `kind: workflow` (`provcat-tutorial` and `provcat`). Each stores its repository script in `entrypoint` and records whether it accepts `--online` in `supports_online`.
+- **Experiment scope and comparability.** Experiments (`experiment://org/team/env/project/name`) may belong to an application (optional `app:`) or stand alone, and carry an optional freeform `type:` tag for compatibility. Runs are comparable within an experiment or across experiments that share the same `app` (such as `default_experiment` vs. `canary_experiments`) or the same `type`.
 - **Experiment management** (list, write and compare):
-  - List all experiments (`SqliteStore.experiments()`) with version count, run count and latest pin.
-  - Create or update an experiment (`kind` set to `agent-eval` or `ml`, plus `description`, `inputs` and `metrics`) through `provevi.experiments.write_experiment()`. The call commits a new version through `provcat` and returns its pin and SHA-256.
-  - Inspect version history (`SqliteStore.experiment(uri)` + `read_experiment()` at each pin) and diff two versions side by side (description, inputs, metrics).
+  - List standalone and app-linked experiments (`SqliteStore.experiments(app=..., exp_type=...)`) with version count, run count and latest pin.
+  - Create or update an experiment (`kind`, `description`, `inputs`, `metrics`, optional `app` and `type`) through `provevi.experiments.write_experiment()`. The call commits a new version through `provcat` and returns its pin and SHA-256.
+  - Inspect version history (`SqliteStore.experiment(uri)` + `read_experiment()` at each pin), diff two versions side by side, and compare runs across compatible experiments (`SqliteStore.comparable_experiments()`).
 - **Agent registry.** List agent classes (`SqliteStore.agents()`) and versions (`spec_sha256` from `SqliteStore.agent(name)`) to show which runs share the same backend, model, instructions, tools and limits.
 
 ### Persistent job queue and out-of-process workers
@@ -378,7 +385,7 @@ All routes under `/api/v1` require authentication (HTTP 401) and pass through `@
 | `GET /api/v1/catalog/permissions` | `catalog.read` | Return live broker effective permissions, hooks and scope for a URI or element. |
 | `POST /api/v1/catalog/elements`, `DELETE /api/v1/catalog/elements` | `catalog.write` / `catalog.delete` | Add or delete config entries/stages/schemes or upload/delete store objects. |
 | `POST /api/v1/catalog/commit`, `POST /api/v1/catalog/branch`, `POST /api/v1/catalog/merge` | `catalog.write` | Commit folders, create branches and merge on lakeFS. |
-| `GET /api/v1/apps`, `POST /api/v1/apps`, `GET /api/v1/apps/show`, `POST /api/v1/apps/tours` | `catalog.read` / `catalog.write` | Discover cataloged applications (`app://`), write `app.yaml` versions, inspect pins and register built-in tutorials and tours as `app://` apps. |
+| `GET /api/v1/apps`, `POST /api/v1/apps`, `DELETE /api/v1/apps`, `GET /api/v1/apps/show`, `POST /api/v1/apps/tours` | `catalog.read` / `catalog.write` / `catalog.delete` | Discover cataloged applications (`app://`) in provcat config (YAML or etcd), upsert or delete entries, inspect records and register built-in tutorials and tours as `app://` apps. |
 | `GET /api/v1/projects`, `GET /api/v1/experiments`, `POST /api/v1/experiments` | `run.read` / `run.create` | List project scopes, list experiments and write new experiment versions. |
 | `GET /api/v1/experiments/show`, `GET /api/v1/experiments/diff` | `run.read` | Show experiment versions and diff two pinned versions. |
 | `GET /api/v1/agents`, `GET /api/v1/agents/{name}` | `run.read` | List agent classes and spec versions (`spec_sha256`). |
@@ -406,14 +413,14 @@ Because of how `provrun` and `provevi` behave at runtime, the server follows fou
 
 Three small additions to existing packages, built before or alongside `packages/provui`, avoid duplicating logic in the UI:
 
-- **`provcat`.** Add the `app://` scheme template in catalog config, opt-in atomic `YamlConfig.save()` (using `config.check()`) and a public `Catalog.log(uri)` helper to list store commits.
-- **`provrun`.** Add `RunFile.from_dict()` and optional `app: str | None = None` and `project: str | None = None` fields on `RunSettings`. Reuse the existing `StubBroker` for run-time grants, and add a worker-friendly live event stream option for subprocess runs.
-- **`provevi`.** Add `app.yaml` manifest helpers parallel to `provevi.experiments`, add `parent_run` to `SqliteStore.run()`, plus `child_runs(run_id)` and `outputs(run_id)` queries. Also add `grant_id` and `policy` to `SqliteStore.access(run_id)`, and filter and pagination arguments to `SqliteStore.list_runs()`. Add a span-tree builder helper, a write API for `provevi_assessments` and `store.summary(...)` aggregates for dashboards.
+- **`provcat`.** Add the `apps` configuration section in YAML and etcd config (shared, per-tenant and admin views), opt-in atomic `YamlConfig.save()` (using `config.check()`) and a public `Catalog.log(uri)` helper to list store commits.
+- **`provrun`.** Add `RunFile.from_dict()` and optional `app: str | None = None` on `RunFile`, `run_agent` and `provr run --app` (inheriting `default_experiment` from catalog config). Reuse the existing `StubBroker` for run-time grants, and add a worker-friendly live event stream option for subprocess runs.
+- **`provevi`.** Add config-backed `AppManifest` and `apps` helpers (`list_apps`, `read_app`, `write_app`, `delete_app`), add optional `app` and `type` compatibility tags to `Experiment` with `experiments_compatible()`, add `app_uri` and `parent_run` to `SqliteStore.run()`, plus `runs_of_app()`, `runs_of_experiments()`, `comparable_experiments()`, `child_runs(run_id)` and `outputs(run_id)` queries. Also add `grant_id` and `policy` to `SqliteStore.access(run_id)`, and filter and pagination arguments to `SqliteStore.list_runs()`. Add a span-tree builder helper, a write API for `provevi_assessments` and `store.summary(...)` aggregates for dashboards.
 
 ## Delivery phases
 
 1. **Phase 1: Core server, auth, broker and route guard.** Create `packages/provui` with the FastAPI backend and the React, TypeScript, Vite and Tailwind frontend scaffold. Implement `AuthProvider`, `PasswordFileAuthProvider`, `PermissionBroker`, `AllowAllBroker` and the `@require(...)` decorator with its startup coverage check. Add session and login routes, allowlisted tutorials and tours catalog routes, and full pytest tests.
-2. **Phase 2: Catalog UI, `app://` scheme and Permissions panel.** Add `provcat` `app://` support and API routes, writable config support, store browser, URI resolution trace, add/delete/commit/branch workflows, reverse lineage links and the Permissions panel.
+2. **Phase 2: Catalog UI, config-backed `apps:` and Permissions panel.** Add `provcat` `apps:` config support and API routes, writable config support, store browser, URI resolution trace, add/delete/commit/branch workflows, reverse lineage links and the Permissions panel.
 3. **Phase 3: Out-of-process job queue, runs, experiments, tutorials, tours and live SSE.** Add the persistent `jobs` table and the subprocess worker supervisor with `reconcile_jobs()` and cancellation. Support `kind=tour` execution for all repository tutorials and tours, with live streamed output and an optional `--online` flag. Add application, project and experiment scopes, plus experiment authoring and diff. Add guided and YAML run launchers, one-click re-run on pinned inputs, and SSE streams with `Last-Event-ID`.
 4. **Phase 4: Evidence and verification UI.** Add the seven-tab Evidence workspace with verification (tamper diagnostics and external bundle check), event timeline, payload viewer and span waterfall. Also include the access log, inputs and outputs, telemetry governance, MLflow copy and filtered replay.
 5. **Phase 5: Stakeholder views.** Build the five role-tailored dashboards (`researcher`, `user`, `systems`, `compliance`, `executive`), role-view switcher and dashboard aggregate queries.
@@ -423,5 +430,5 @@ Three small additions to existing packages, built before or alongside `packages/
 
 1. **Frontend stack.** React, TypeScript, Vite and Tailwind CSS inside `packages/provui/frontend`, with URL-driven navigation.
 2. **Run execution.** Out-of-process worker subprocesses behind a persistent job queue from Phase 3.
-3. **Applications in catalog.** Add the `app://` scheme (`app.yaml`) in Phase 2 so applications sit above experiments, jobs and runs.
+3. **Applications in catalog config.** Store `app://` records in provcat's `apps:` configuration (YAML or etcd) rather than as `app.yaml` files inside data stores, so applications sit cleanly above experiments, jobs and runs.
 4. **Internal placement.** Keep this specification and monorepo notes in `internal_docs/`, outside the public smalldocs site.

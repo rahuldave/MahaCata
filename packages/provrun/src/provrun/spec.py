@@ -152,7 +152,7 @@ class RunSpec:
     env: dict[str, str] = field(default_factory=dict)  # Environment variables for the agent; no backend reads them yet
 
 
-def _read_run_file(path: Path) -> tuple[dict, AgentSpec, Any, str | None]:
+def _read_run_file(path: Path) -> tuple[dict, AgentSpec, Any, str | None, str | None]:
     """Read and validate the top-level sections of a YAML run file."""
     path = Path(path)
     try:
@@ -161,7 +161,7 @@ def _read_run_file(path: Path) -> tuple[dict, AgentSpec, Any, str | None]:
         raise RunFileError(f"cannot read the run file {path}: {e}") from e
     if not isinstance(doc, dict):
         raise RunFileError(f"{path}: a run file is a mapping with run and agent sections")
-    unknown = set(doc) - {"run", "agent", "telemetry", "experiment"}
+    unknown = set(doc) - {"run", "agent", "telemetry", "experiment", "app"}
     if unknown:
         raise RunFileError(f"{path}: unknown sections {sorted(unknown)}")
     if "agent" not in doc:
@@ -177,19 +177,34 @@ def _read_run_file(path: Path) -> tuple[dict, AgentSpec, Any, str | None]:
     experiment = doc.get("experiment")
     if experiment is not None and (not isinstance(experiment, str) or not experiment.startswith("experiment://")):
         raise RunFileError(f"{path}: experiment is the URI of an experiment, which starts with experiment://")
+    app = doc.get("app")
+    if app is not None:
+        if not isinstance(app, str) or not app.startswith("app://"):
+            raise RunFileError(f"{path}: app is the URI of an application, which starts with app://")
+        from provcat import UriError, parse
+
+        try:
+            parsed_app = parse(app)
+        except UriError as e:
+            raise RunFileError(f"{path}: app: {e}") from e
+        if parsed_app.selector is not None:
+            raise RunFileError(f"{path}: app must not carry a ?at= selector")
+        if not parsed_app.authority or not parsed_app.segments:
+            raise RunFileError(f"{path}: app must include an org and name")
+        app = str(parsed_app)
     try:
         agent = AgentSpec.from_dict(doc["agent"])
     except (TypeError, ValueError) as e:
         raise RunFileError(f"{path}: the agent section: {e}") from e
-    return dict(run), agent, telemetry, experiment
+    return dict(run), agent, telemetry, experiment, app
 
 
 def load_run_file(path: Path) -> tuple[dict, AgentSpec]:
     """Read a run file: a ``run`` section with org, domain, env and actor, an
-    ``agent`` section that is an agent spec, and an optional ``telemetry``
-    section and ``experiment``, which ``RunFile.load`` keeps. A key written twice is refused. The
+    ``agent`` section that is an agent spec, and optional ``telemetry``,
+    ``experiment`` and ``app`` sections, which ``RunFile.load`` keeps. A key written twice is refused. The
     run section comes back as it is written; ``RunFile.load`` also checks it."""
-    run, agent, _, _ = _read_run_file(path)
+    run, agent, _, _, _ = _read_run_file(path)
     return run, agent
 
 
@@ -248,6 +263,7 @@ class RunFile:
     agent: AgentSpec  # The agent section
     telemetry: dict | None = None  # The telemetry section, which narrows the operator's policy
     experiment: str | None = None  # The experiment the run belongs to, experiment://org/team/env/project/name
+    app: str | None = None  # Optional cataloged application URI, app://org/team/env/name
 
     @classmethod
     def load(
@@ -258,5 +274,5 @@ class RunFile:
 
         Raises RunFileError. The telemetry section is checked against the policy, and the experiment is pinned,
         when the run starts."""
-        run, agent, telemetry, experiment = _read_run_file(Path(path))
-        return cls(RunSettings.from_dict(run, f"{path}: the run section"), agent, telemetry, experiment)
+        run, agent, telemetry, experiment, app = _read_run_file(Path(path))
+        return cls(RunSettings.from_dict(run, f"{path}: the run section"), agent, telemetry, experiment, app)

@@ -1,50 +1,18 @@
-"""Tests for provevi.apps cataloged application manifests."""
+"""Tests for config-backed provevi.apps application manifests (YAML and etcd)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-import boto3
 import pytest
-from moto import mock_aws
 
-from provcat import Catalog, StoreError
-from provevi import APP_FILE, APP_KINDS, AppManifest, PinnedApp, ProveviError, read_app, write_app
+from provcat import Catalog, ConfigError, ConfigSource, YamlConfig
+from provevi import APP_KINDS, AppManifest, AppRecord, ProveviError, delete_app, list_apps, read_app, write_app
 
-APP_URI = "app://acme/risk/dev/revenue-assistant"
-
-
-def _s3_catalog(tmp_path: Path) -> Catalog:
-    return Catalog(
-        {
-            "schemes": {
-                "app": {
-                    "parts": ["org", "team", "env", "name"],
-                    "rest": "path",
-                    "target": "s3://apps-bucket/{ref}/{org}/{team}/{env}/{name}/{path}",
-                    "ref": "main",
-                }
-            }
-        },
-        cache_root=tmp_path / "cache",
-    )
-
-
-def _local_catalog(tmp_path: Path) -> Catalog:
-    root = tmp_path / "apps-store"
-    root.mkdir()
-    return Catalog(
-        {
-            "schemes": {
-                "app": {
-                    "parts": ["org", "team", "env", "name"],
-                    "rest": "path",
-                    "target": f"file://{root}/{{org}}/{{team}}/{{env}}/{{name}}/{{path}}",
-                }
-            }
-        },
-        cache_root=tmp_path / "cache",
-    )
+APP_URI = "app://acme/risk/prod/revenue-assistant"
+BASE_EXP = "experiment://acme/risk/prod/revenue/baseline"
+CANARY_EXP = "experiment://acme/risk/prod/revenue/canary-v2"
+EVAL_EXP = "experiment://acme/risk/dev/revenue/eval-q4"
 
 
 def test_app_manifest_validation_and_roundtrip() -> None:
@@ -52,206 +20,247 @@ def test_app_manifest_validation_and_roundtrip() -> None:
         kind="agent",
         description="Revenue Q&A assistant",
         owner="risk-ml@example.com",
-        experiments=("experiment://acme/risk/dev/credit/q",),
-        agents=("acme/risk/dev/revenue-agent",),
-        entrypoint="tours/provrun-tutorial/run.sh",
+        default_experiment=BASE_EXP,
+        canary_experiments=(CANARY_EXP,),
+        experiments=(EVAL_EXP,),
+        agents=("acme/risk/prod/revenue-agent",),
+        entrypoint="runs/revenue.yaml",
         supports_online=True,
     )
     raw = manifest.to_bytes()
-    parsed = AppManifest.from_bytes(raw, "app.yaml")
+    parsed = AppManifest.from_bytes(raw, "app")
     assert parsed == manifest
-    assert parsed.to_dict()["kind"] == "agent"
-    assert parsed.to_dict()["entrypoint"] == "tours/provrun-tutorial/run.sh"
-    assert parsed.to_dict()["supports_online"] is True
+    assert parsed.digest() == manifest.digest()
+    assert parsed.to_dict()["default_experiment"] == BASE_EXP
+    assert parsed.to_dict()["canary_experiments"] == [CANARY_EXP]
     assert "agent" in APP_KINDS
-    assert APP_FILE == "app.yaml"
 
-    # Older manifests without entrypoint/supports_online remain valid.
-    legacy = AppManifest.from_bytes(b"kind: workflow\ndescription: Catalog walk\n", "legacy.yaml")
-    assert legacy.entrypoint == ""
-    assert legacy.supports_online is False
+    # Older/minimal manifests without optional fields remain valid.
+    minimal = AppManifest.from_dict({"kind": "workflow", "description": "Catalog walk", "default_experiment": ""})
+    assert minimal.default_experiment is None
+    assert minimal.canary_experiments == ()
+    assert minimal.entrypoint == ""
+    assert minimal.supports_online is False
 
-    with pytest.raises(ProveviError, match="kind must be one of"):
-        AppManifest(kind="bad", description="desc")
-    with pytest.raises(ProveviError, match="needs a description"):
-        AppManifest(kind="agent", description="   ")
-    with pytest.raises(ProveviError, match="owner must be text"):
-        AppManifest(kind="agent", description="ok", owner=123)  # type: ignore[arg-type]
-    with pytest.raises(ProveviError, match="entrypoint must be single-line text"):
-        AppManifest(kind="agent", description="ok", entrypoint="a\nb")
-    with pytest.raises(ProveviError, match="supports_online must be true or false"):
-        AppManifest(kind="agent", description="ok", supports_online="yes")  # type: ignore[arg-type]
-    with pytest.raises(ProveviError, match="experiments must be a list of texts"):
-        AppManifest(kind="agent", description="ok", experiments="not-a-list")  # type: ignore[arg-type]
-    with pytest.raises(ProveviError, match="agents must be a list of texts"):
-        AppManifest(kind="agent", description="ok", agents=("",))
+    for kwargs, match in [
+        ({"kind": "bad", "description": "desc"}, "kind must be one of"),
+        ({"kind": "agent", "description": "   "}, "needs a description"),
+        ({"kind": "agent", "description": "ok", "owner": 123}, "owner must be text"),
+        ({"kind": "agent", "description": "ok", "default_experiment": "data://a/b"}, "must be an experiment:// URI"),
+        (
+            {"kind": "agent", "description": "ok", "default_experiment": "experiment://a/b/../c"},
+            "is not a valid URI",
+        ),
+        (
+            {"kind": "agent", "description": "ok", "default_experiment": f"{BASE_EXP}?at=commit:abc"},
+            "must not carry a \\?at= selector",
+        ),
+        ({"kind": "agent", "description": "ok", "default_experiment": "experiment://acme"}, "must include an org"),
+        ({"kind": "agent", "description": "ok", "canary_experiments": "not-a-list"}, "must be a list of texts"),
+        ({"kind": "agent", "description": "ok", "experiments": 123}, "must be a list of texts"),
+        ({"kind": "agent", "description": "ok", "agents": ("",)}, "must be a list of texts"),
+        ({"kind": "agent", "description": "ok", "entrypoint": "a\nb"}, "single-line text"),
+        ({"kind": "agent", "description": "ok", "supports_online": "yes"}, "true or false"),
+    ]:
+        with pytest.raises(ProveviError, match=match):
+            AppManifest(**kwargs)  # type: ignore[arg-type]
 
     with pytest.raises(ProveviError, match="is not YAML"):
-        AppManifest.from_bytes(b"\xff\xfe", "bad.yaml")
+        AppManifest.from_bytes(b"\xff\xfe", "bad")
     with pytest.raises(ProveviError, match="is not a mapping"):
-        AppManifest.from_bytes(b"- just-a-list\n", "bad.yaml")
+        AppManifest.from_bytes(b"- just-a-list\n", "bad")
     with pytest.raises(ProveviError, match="unknown keys"):
-        AppManifest.from_bytes(b"kind: agent\ndescription: ok\nextra: 1\n", "bad.yaml")
+        AppManifest.from_dict({"kind": "agent", "description": "ok", "extra": 1}, "bad")
     with pytest.raises(ProveviError, match="experiments must be a list of texts"):
-        AppManifest.from_bytes(b"kind: agent\ndescription: ok\nexperiments: foo\n", "bad.yaml")
+        AppManifest.from_dict({"kind": "agent", "description": "ok", "experiments": "foo"}, "bad")
     with pytest.raises(ProveviError, match="needs a description"):
-        AppManifest.from_bytes(b"kind: agent\ndescription: ''\n", "bad.yaml")
+        AppManifest.from_dict({"kind": "agent", "description": ""}, "bad")
 
 
-def test_write_and_read_app_on_s3_commit_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    for key, val in {
-        "AWS_ACCESS_KEY_ID": "test",
-        "AWS_SECRET_ACCESS_KEY": "test",
-        "AWS_DEFAULT_REGION": "us-east-1",
-    }.items():
-        monkeypatch.setenv(key, val)
+def test_config_backed_apps_yaml_catalog_and_tenants(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_path.write_text("tenants:\n  acme: {}\n  globex: {}\n", encoding="utf-8")
+    source = YamlConfig(cfg_path, writable=True)
+    cat = Catalog.open(source, cache_root=tmp_path / "cache")
 
-    with mock_aws():
-        s3 = boto3.client("s3")
-        s3.create_bucket(Bucket="apps-bucket")
-        s3.put_bucket_versioning(Bucket="apps-bucket", VersioningConfiguration={"Status": "Enabled"})
-        cat = _s3_catalog(tmp_path)
+    v1 = AppManifest(
+        kind="agent",
+        description="First version",
+        owner="alice@example.com",
+        default_experiment=BASE_EXP,
+        canary_experiments=(CANARY_EXP,),
+    )
+    written = write_app(cat, APP_URI + "/", v1, tenant="acme")
+    assert isinstance(written, AppRecord)
+    assert written.uri == APP_URI
+    assert written.tenant == "acme"
+    assert written.sha256 == v1.digest()
+    assert written.as_dict()["app"]["default_experiment"] == BASE_EXP
 
-        app_v1 = AppManifest(kind="agent", description="First version", owner="alice@example.com")
-        written = write_app(cat, APP_URI, app_v1, "init app")
-        assert isinstance(written, PinnedApp)
-        assert written.pinned is True
-        assert written.uri == APP_URI
-        assert "?at=commit:" in written.pin
-        assert written.as_dict()["app"]["owner"] == "alice@example.com"
+    # Readable via Catalog, ConfigSource (admin + tenant view), plain dict, and dict-backed Catalog (no config_source).
+    assert read_app(cat, APP_URI) == written
+    assert read_app(source, APP_URI, tenant="acme") == written
+    assert read_app({"apps": {APP_URI: v1.to_dict()}}, APP_URI).app == v1
+    dict_cat = Catalog({"apps": {APP_URI: v1.to_dict()}}, cache_root=tmp_path / "cache-dict")
+    assert read_app(dict_cat, APP_URI).tenant is None
+    assert [a.uri for a in list_apps(dict_cat)] == [APP_URI]
 
-        reloaded = read_app(cat, written.pin)
-        assert reloaded == written
+    # Shared and admin scopes.
+    shared_app = AppManifest(kind="workflow", description="Shared tour", entrypoint="tours/provcat/run.sh")
+    write_app(source, "app://mahacata/tours/dev/provcat", shared_app)
+    admin_app = AppManifest(kind="service", description="Admin monitor")
+    write_app(source, "app://ops/admin/prod/monitor", admin_app, tenant="admin")
 
-        # Non-require_commit also commits on commit-capable store.
-        app_v2 = AppManifest(kind="eval", description="Second version")
-        written2 = write_app(cat, APP_URI, app_v2, "v2", require_commit=False)
-        assert written2.pinned is True
-        assert written2.pin != written.pin
+    # Tenant acme sees shared + acme apps, not admin or globex.
+    acme_apps = list_apps(source, tenant="acme")
+    assert [a.uri for a in acme_apps] == [APP_URI, "app://mahacata/tours/dev/provcat"]
+    assert read_app(source, "app://ops/admin/prod/monitor").tenant == "admin"
+    assert [a.uri for a in list_apps(source, prefix="app://acme/risk")] == [APP_URI]
+    assert list_apps(source, prefix="app://ac") == []
 
-        # Unversioned S3 bucket works end-to-end with require_commit=False (both write_app and read_app).
-        s3.create_bucket(Bucket="unversioned-apps")
-        unver_cat = Catalog(
-            {
-                "schemes": {
-                    "app": {
-                        "parts": ["org", "team", "env", "name"],
-                        "rest": "path",
-                        "target": "s3://unversioned-apps/{ref}/{org}/{team}/{env}/{name}/{path}",
-                        "ref": "main",
+    # Updating an existing tenant app with tenant=None updates in place under its existing owner.
+    v2 = AppManifest(kind="agent", description="Second version", default_experiment=CANARY_EXP)
+    updated = write_app(cat, APP_URI, v2)
+    assert updated.tenant == "acme"
+    assert read_app(cat, APP_URI).app.default_experiment == CANARY_EXP
+
+    # Non-canonical trailing-slash key in raw config is normalized on update.
+    raw = source.raw()
+    raw["apps"]["app://shared/x/dev/dup/"] = shared_app.to_dict()
+    source.save(raw)
+    write_app(source, "app://shared/x/dev/dup", shared_app)
+    assert "app://shared/x/dev/dup/" not in source.raw()["apps"]
+    assert delete_app(source, "app://shared/x/dev/dup") == "app://shared/x/dev/dup"
+
+    # Deleting from specific tenant/admin scopes and missing app errors.
+    assert delete_app(cat, APP_URI, tenant="acme") == APP_URI
+    assert delete_app(source, "app://ops/admin/prod/monitor", tenant="admin") == "app://ops/admin/prod/monitor"
+    with pytest.raises(ProveviError, match="no app"):
+        read_app(cat, APP_URI)
+    with pytest.raises(ProveviError, match="no app"):
+        delete_app(cat, APP_URI)
+
+    # Error handling: bad URIs, bad app object, non-writable catalog, bad source types, tenant mismatch.
+    for bad_uri, match in [
+        ("data://acme/x", "is not an app URI"),
+        ("app://acme/a/../b", "is not a valid app URI"),
+        (f"{APP_URI}?at=commit:abc", "must not carry a \\?at= selector"),
+        ("app://acme", "must include an org"),
+    ]:
+        with pytest.raises(ProveviError, match=match):
+            read_app(cat, bad_uri)
+
+    with pytest.raises(ProveviError, match="must be an AppManifest"):
+        write_app(source, APP_URI, "bad")  # type: ignore[arg-type]
+    with pytest.raises(ProveviError, match="no writable ConfigSource"):
+        write_app(Catalog({}), APP_URI, v1)
+    with pytest.raises(ProveviError, match="cannot read apps"):
+        list_apps(123)  # type: ignore[arg-type]
+    with pytest.raises(ProveviError, match="cannot write apps"):
+        write_app(123, APP_URI, v1)  # type: ignore[arg-type]
+    with pytest.raises(ConfigError, match="is not a URI of globex"):
+        write_app(source, APP_URI, v1, tenant="globex")
+    with pytest.raises(ConfigError, match="read-only"):
+        write_app(YamlConfig(cfg_path, writable=False), APP_URI, v1)
+
+    # New tenant bucket creation when tenant does not exist yet in raw config.
+    new_tenant_rec = write_app(source, "app://initech/ml/dev/bot", v1, tenant="initech")
+    assert new_tenant_rec.tenant == "initech"
+    assert read_app(source, "app://initech/ml/dev/bot", tenant="initech") == new_tenant_rec
+    # Invalid key in raw mapping exercises _safe_canon fallback cleanly.
+    assert read_app({"apps": {"bad-key": {}, APP_URI: v1.to_dict()}}, APP_URI).app == v1
+
+
+def test_apps_tenant_acl_and_catalog_scope_isolation(tmp_path: Path) -> None:
+    # Single-tenant ACL source: raw() is forbidden, only raw_for("acme") works.
+    class TenantOnlyConfig(ConfigSource):
+        location = "etcd://restricted/acme"
+
+        def raw(self) -> dict:
+            raise AssertionError("raw() must not be called when tenant is specified")
+
+        def raw_for(self, tenant: str | None) -> dict:
+            assert tenant == "acme"
+            return {
+                "apps": {"app://shared/tours/dev/provcat": {"kind": "workflow", "description": "Tour"}},
+                "tenants": {
+                    "acme": {
+                        "apps": {APP_URI: {"kind": "agent", "description": "Acme app"}},
                     }
-                }
-            },
-            cache_root=tmp_path / "unver-cache",
-        )
-        unver_written = write_app(unver_cat, APP_URI, app_v1, "unversioned", require_commit=False)
-        assert unver_written.pinned is False and unver_written.pin == APP_URI
-        assert read_app(unver_cat, APP_URI, require_commit=False) == unver_written
-        with pytest.raises(StoreError, match="no provcat commit"):
-            read_app(unver_cat, APP_URI, require_commit=True)
+                },
+            }
 
-        # Suspended S3 versioning also degrades cleanly when require_commit=False.
-        s3.put_bucket_versioning(Bucket="unversioned-apps", VersioningConfiguration={"Status": "Suspended"})
-        susp_written = write_app(unver_cat, APP_URI, app_v2, "suspended", require_commit=False)
-        assert susp_written.pinned is False and read_app(unver_cat, APP_URI, require_commit=False) == susp_written
+        def save(self, data: dict) -> None:
+            raise AssertionError("not writable")
 
+    restricted = TenantOnlyConfig()
+    recs = list_apps(restricted, tenant="acme")
+    assert [r.uri for r in recs] == [APP_URI, "app://shared/tours/dev/provcat"]
+    assert read_app(restricted, APP_URI, tenant="acme").tenant == "acme"
+    assert read_app(restricted, "app://shared/tours/dev/provcat", tenant="acme").tenant is None
 
-def test_write_and_read_app_on_local_store_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cat = _local_catalog(tmp_path)
-    app = AppManifest(kind="workflow", description="Local workflow")
-
-    with pytest.raises(ProveviError, match="is not an app URI"):
-        write_app(cat, "data://acme/x", app, "msg")
-    with pytest.raises(ProveviError, match="name the app folder"):
-        write_app(cat, f"{APP_URI}/{APP_FILE}", app, "msg")
-    with pytest.raises(ProveviError, match="with no \\?at="):
-        write_app(cat, f"{APP_URI}?at=commit:abc", app, "msg")
-
-    written = write_app(cat, APP_URI, app, "local write", require_commit=False)
-    assert written.pinned is False
-    assert written.pin == APP_URI
-    assert read_app(cat, APP_URI, require_commit=False) == written
-
-    with pytest.raises(ProveviError, match="has no commits"):
-        read_app(cat, APP_URI, require_commit=True)
-
-    # Unexpected StoreError during commit is not swallowed when require_commit=False.
-    def _fail_commit(_uri, _msg):
-        raise StoreError("network timeout")
-
-    monkeypatch.setattr(cat, "commit", _fail_commit)
-    with pytest.raises(StoreError, match="network timeout"):
-        write_app(cat, APP_URI, app, "boom", require_commit=False)
-
-
-def test_write_and_read_app_on_lakefs_refs_in_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from provcat.stores.lakefs import LakefsStore
-    from provcat.uri import parse
-
-    cat = Catalog(
-        {
-            "stores": {"lakefs-acme": {"driver": "lakefs", "endpoint_url": "http://127.0.0.1:8000"}},
-            "schemes": {
-                "app": {
-                    "parts": ["org", "team", "env", "name"],
-                    "rest": "path",
-                    "target": "lakefs-{org}://{org}-ml-{team}/{ref}/apps/{name}/{path}",
-                    "ref": "{env}",
-                    "tenant": "org",
-                    "match": {"org": "[a-z0-9]+", "team": "[a-z0-9-]+", "env": "[a-z0-9_-]+"},
-                }
-            },
-        },
-        cache_root=tmp_path / "cache",
+    # Tenant-scoped Catalog enforces its own tenant on write_app and delete_app.
+    cfg_path = tmp_path / "tenant-iso.yaml"
+    cfg_path.write_text(
+        "apps:\n"
+        "  app://shared/tours/dev/provcat:\n"
+        "    kind: workflow\n"
+        "    description: Shared tour\n"
+        "tenants:\n"
+        "  acme: {}\n"
+        "  globex:\n"
+        "    apps:\n"
+        "      app://globex/ml/dev/scorer:\n"
+        "        kind: eval\n"
+        "        description: Globex scorer\n",
+        encoding="utf-8",
     )
-    store = cat.stores["lakefs-acme"]
-    assert isinstance(store, LakefsStore)
-    stored: dict[str, bytes] = {}
-    commit_id = "c" * 64
+    source = YamlConfig(cfg_path, writable=True)
+    acme_cat = Catalog.open(source, tenant="acme", cache_root=tmp_path / "cache-acme")
+    v1 = AppManifest(kind="agent", description="Scoped acme app")
 
-    monkeypatch.setattr(
-        store,
-        "put",
-        lambda uri, src, _cache: stored.__setitem__(uri.path, src.read_bytes()) or None,
-    )
-    monkeypatch.setattr(
-        store,
-        "commit",
-        lambda uri, _msg, _meta=None: parse(f"{uri.scheme}://{uri.authority}/{commit_id}/{'/'.join(uri.segments[1:])}"),
-    )
-    monkeypatch.setattr(
-        store,
-        "pin",
-        lambda uri, _cache: parse(f"{uri.scheme}://{uri.authority}/{commit_id}/{'/'.join(uri.segments[1:])}"),
-    )
+    # Omitting tenant on a tenant-scoped Catalog writes into tenants.acme.apps (never shared).
+    written = write_app(acme_cat, APP_URI, v1)
+    assert written.tenant == "acme"
+    assert APP_URI in source.raw()["tenants"]["acme"]["apps"]
+    assert APP_URI not in source.raw().get("apps", {})
 
-    def _fake_fetch(uri, _cache):
-        dest = tmp_path / "fetched-app.yaml"
-        dest.write_bytes(stored[f"dev/{'/'.join(uri.segments[1:])}"])
-        return dest
+    # Tenant-scoped Catalog refuses writing to another tenant or admin, and refuses deleting other tenants or shared.
+    with pytest.raises(ProveviError, match="cannot write apps"):
+        write_app(acme_cat, "app://globex/ml/dev/other", v1, tenant="globex")
+    with pytest.raises(ProveviError, match="cannot write apps"):
+        write_app(acme_cat, "app://ops/admin/prod/x", v1, tenant="admin")
+    with pytest.raises(ProveviError, match="cannot delete apps"):
+        delete_app(acme_cat, "app://globex/ml/dev/scorer", tenant="globex")
+    with pytest.raises(ProveviError, match="no app"):
+        delete_app(acme_cat, "app://shared/tours/dev/provcat")
+    with pytest.raises(ProveviError, match="no app"):
+        delete_app(acme_cat, "app://globex/ml/dev/scorer")
 
-    monkeypatch.setattr(store, "fetch", _fake_fetch)
+    # Deleting its own tenant app works cleanly.
+    assert delete_app(acme_cat, APP_URI) == APP_URI
+    assert APP_URI not in source.raw()["tenants"]["acme"].get("apps", {})
 
-    manifest = AppManifest(kind="agent", description="LakeFS-backed assistant", owner="ml@example.com")
-    written = write_app(cat, APP_URI, manifest, "commit on lakefs")
-    assert written.pinned is True
-    assert written.pin == f"{APP_URI}?at=commit:{commit_id}"
-    assert read_app(cat, written.pin) == written
-
-    # Identical rewrite on lakeFS ("nothing to commit") returns the existing pinned app when require_commit=False.
-    monkeypatch.setattr(
-        store,
-        "commit",
-        lambda uri, _msg, _meta=None: (_ for _ in ()).throw(StoreError(f"{uri}: nothing to commit on dev")),
-    )
-    again = write_app(cat, APP_URI, manifest, "no-op", require_commit=False)
-    assert again == written
-
-    # Unversioned bucket ("versioning is off") degrades to pinned=False when require_commit=False.
-    monkeypatch.setattr(
-        store,
-        "commit",
-        lambda _uri, _msg, _meta=None: (_ for _ in ()).throw(StoreError("versioning is off on bucket")),
-    )
-    unver = write_app(cat, APP_URI, manifest, "unversioned", require_commit=False)
-    assert unver.pinned is False and unver.pin == APP_URI
+    # Round 2 regression #3: read_app / list_apps honor tenant= for Catalog and Mapping sources.
+    write_app(source, APP_URI, v1, tenant="acme")
+    write_app(source, "app://ops/admin/prod/mon", v1, tenant="admin")
+    acme_cat_fresh = Catalog.open(source, tenant="acme", cache_root=tmp_path / "cache-acme-2")
+    assert [a.uri for a in list_apps(acme_cat_fresh)] == [APP_URI, "app://shared/tours/dev/provcat"]
+    admin_cat = Catalog.open(source, cache_root=tmp_path / "cache-admin")
+    assert [a.uri for a in list_apps(admin_cat, tenant="acme")] == [APP_URI, "app://shared/tours/dev/provcat"]
+    with pytest.raises(ProveviError, match="no app"):
+        read_app(admin_cat, "app://globex/ml/dev/scorer", tenant="acme")
+    with pytest.raises(ProveviError, match="no app"):
+        read_app(admin_cat, "app://ops/admin/prod/mon", tenant="acme")
+    with pytest.raises(ProveviError, match="cannot read apps"):
+        list_apps(acme_cat, tenant="globex")
+    with pytest.raises(ProveviError, match="cannot read apps"):
+        read_app(acme_cat, "app://globex/ml/dev/scorer", tenant="globex")
+    with pytest.raises(ProveviError, match="no ConfigSource"):
+        list_apps(Catalog({}), tenant="acme")
+    # Raw multi-tenant dict passed directly honors tenant= slicing.
+    raw_cfg = source.raw()
+    assert [a.uri for a in list_apps(raw_cfg, tenant="acme")] == [APP_URI, "app://shared/tours/dev/provcat"]
+    assert read_app(raw_cfg, APP_URI, tenant="acme").tenant == "acme"
+    with pytest.raises(ProveviError, match="no app"):
+        read_app(raw_cfg, "app://globex/ml/dev/scorer", tenant="acme")

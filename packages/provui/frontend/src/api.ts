@@ -199,11 +199,12 @@ export function upsertApp(payload: {
   kind: string;
   description: string;
   owner: string;
+  default_experiment?: string | null;
+  canary_experiments?: string[];
   experiments: string[];
   agents: string[];
   entrypoint: string;
   supports_online: boolean;
-  message: string;
 }): Promise<{ app: PinnedApp; grant_id: string }> {
   const params = new URLSearchParams({ uri: payload.uri });
   return requestJson(`/api/v1/apps?${params.toString()}`, {

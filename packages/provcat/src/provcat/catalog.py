@@ -107,6 +107,7 @@ class Catalog:
             raise ConfigError(f"no tenant {tenant!r}: the configuration has no tenants section")
         self.tenant = tenant
         self.config = cfg
+        self.config_source: ConfigSource | None = None
         self.offline = offline
         stores = {**DEFAULT_STORES, **cfg.get("stores", {})}
         self.stores: dict[str, Store] = {n: make_store(n, s or {}, offline=offline) for n, s in stores.items()}
@@ -170,7 +171,9 @@ class Catalog:
             tenant = os.environ.get("PROVCAT_TENANT")
         tenant = tenant or None
         source = spec if isinstance(spec, ConfigSource) else open_config(spec)
-        return cls(source.load(tenant), tenant=tenant, **kw)
+        cat = cls(source.load(tenant), tenant=tenant, **kw)
+        cat.config_source = source
+        return cat
 
     def resolve(
         self,

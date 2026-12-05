@@ -230,8 +230,8 @@ Decided on 2026-11-05. An experiment and an agent are different things. An exper
 
 ### Terms
 
-- **Application:** a runnable program, agent suite or workflow stored as a folder in the catalog at `app://org/team/env/name`. It sits above experiments, agents and runs.
-- **Experiment:** a question a team asks again and again in a project. Its runs may try many agents, or train many models.
+- **Application:** a runnable program, agent suite or workflow registered in provcat's `apps` configuration (YAML or etcd) at `app://org/team/env/name`. It sits above experiments, agents and runs.
+- **Experiment:** a question a team asks again and again, or a slice of production traffic such as a baseline or canary deploy. It may belong to an application or stand alone.
 - **Agent class:** an agent's name, with the org, domain and environment of its runs, such as `acme/demo/dev/revenue-question`.
 - **Agent version:** the SHA-256 of an agent's spec, without its `prompt` and `inputs`, which are the task and not the agent. A changed model, instructions, tool or setting gives a new version.
 - **Instance:** one run of one agent version.
@@ -240,18 +240,19 @@ Decided on 2026-11-05. An experiment and an agent are different things. An exper
 
 ### An application
 
-1. **An application is a folder in the catalog,** at `app://org/team/env/name`. It holds one file, `app.yaml`. On a store with commits, each commit of the folder pins a version of the application.
-2. **The file describes what the application is and how it connects to runs.** It has a `kind` (`agent`, `eval`, `workflow` or `service`), a `description` and an optional `owner`. It can also include default `experiments` and `agents`, an optional `entrypoint` (such as a script or run file) and `supports_online` when it accepts an online mode.
-3. **Tools find applications through the catalog.** The web UI and scripts scan configured `app://` entries and the `app` scheme to find applications alongside datasets and models, with no separate app database.
-4. **MahaCata's tutorials and tours use the same layout.** Walkthroughs that run a real or simulated LLM agent register as `kind: agent` (`tutorial`, `provrun-tutorial`, `provrun`, `provevi-tutorial` and `provevi`). Pure catalog walkthroughs register as `kind: workflow` (`provcat-tutorial` and `provcat`). Each records its repository script in `entrypoint`.
+1. **An application lives in catalog configuration, not in a data store.** provcat keeps application records under the `apps` section of its YAML file or etcd (shared, per-tenant under `tenants.<name>.apps`, or `admin.apps`), keyed by `app://org/team/env/name`. Data stores keep only data, models, code, experiments and run bundles.
+2. **The record describes the application and its experiments.** It has a `kind` (`agent`, `eval`, `workflow` or `service`), a `description` and an optional `owner`. It can name a `default_experiment` for steady-state production traffic, `canary_experiments` for canary deploys, offline `experiments`, `agents`, an optional `entrypoint` and `supports_online`.
+3. **Production runs and canaries use experiments.** A production run names its `app`. When it names no `experiment`, provrun attaches the app's `default_experiment` if one is set. A canary deploy directs new traffic to a separate experiment listed in `canary_experiments`. Promoting the canary updates `default_experiment` in YAML or etcd.
+4. **MahaCata's tutorials and tours use the same registry.** Walkthroughs that run a real or simulated LLM agent register as `kind: agent` (`tutorial`, `provrun-tutorial`, `provrun`, `provevi-tutorial` and `provevi`). Pure catalog walkthroughs register as `kind: workflow` (`provcat-tutorial` and `provcat`). Each records its repository script in `entrypoint`.
 
 ### An experiment
 
 1. **An experiment is a folder in the catalog,** at `experiment://org/team/env/project/name`. It holds one file, `experiment.yaml`. A commit of the folder is a version, so the store must have commits.
-2. **The file says what the runs share.** It has a `kind`, either `agent-eval` for an agentic experiment for evals or `ml` for a machine-learning experiment. It has a `description`, the `inputs` that every run reads, such as an eval set or a dataset, and the names of its `metrics`.
-3. **It holds no agent spec,** so one experiment can try many agents. The run file keeps its `agent:`, and names the experiment beside it with `experiment:`.
-4. **provrun pins the experiment** through the run's catalog, as it pins an input. It records three fields in `run_created`. `experiment` is the URI as written, `experiment_pin` is the URI pinned to a commit, and `experiment_sha256` is the hash of the file at that commit.
-5. **provevi keeps each version that the runs report.** `prove experiment show` lists the versions and the runs of each. `prove verify --config` reads the file at the pin, and checks its hash.
+2. **The file says what the runs share.** It has a `kind`, either `agent-eval` for an agentic experiment for evals or `ml` for a machine-learning experiment. It has a `description`, the `inputs` that every run reads, such as an eval set or a dataset, and the names of its `metrics`. It can also carry `app` (an `app://...` URI when the experiment serves an application) and `type` (a freeform string used as a compatibility tag). An experiment with neither `app` nor `type` stands alone, and `experiment.yaml` omits unset `app` and `type` keys so its bytes and hash match earlier versions.
+3. **Comparability is explicit.** Runs are comparable within one experiment, or across experiments that share the same `app` or the same `type`. Runs from unrelated apps with different types are not compared.
+4. **It holds no agent spec,** so one experiment can try many agents. The run file keeps its `agent:`, and names `experiment:` and optional `app:` beside it.
+5. **provrun pins the experiment** through the run's catalog, as it pins an input. It records `experiment`, `experiment_pin`, `experiment_sha256` and, when set, `experiment_app` and `experiment_type` in `run_created`. When a run names an `app`, `run_created` also records `app` and `app_sha256` (the digest of the catalog's app record).
+6. **provevi keeps each version that the runs report.** `prove experiment show` lists the versions and the runs of each. `prove experiments` can filter by `--app` or `--type`, and `SqliteStore.comparable_experiments()` finds experiments that share the same `app` or `type`. `prove verify --config` reads the experiment at the pin and checks its hash.
 
 ### An agent
 

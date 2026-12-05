@@ -119,6 +119,7 @@ async def run_agent(
     telemetry: dict | None = None,  # A run file's telemetry section, which narrows the policy
     feed: Any = None,  # LiveFeed receiving each event and streamed text piece; start_run creates one
     experiment: str | None = None,  # The URI of the experiment that the run belongs to
+    app: str | None = None,  # Optional cataloged app:// URI; inherits default_experiment when experiment is None
     parent_run: str | None = None,  # The ID of the run that started this one, which run_created records
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
@@ -195,6 +196,7 @@ async def run_agent(
                 store=store,
                 feed=feed,
                 experiment=experiment,
+                app=app,
                 parent_run=parent_run,
             )
     finally:
@@ -227,6 +229,7 @@ async def _run_agent(
     store,
     feed=None,
     experiment=None,
+    app=None,
     parent_run=None,
 ) -> RunOutcome:
     """Validate settings, check lineage, open the run context, and execute run steps."""
@@ -238,6 +241,16 @@ async def _run_agent(
     for i in agent.inputs:
         if i.mode == "pinned_read":  # the agent sees an input, and pinned_read is a read that it never sees
             raise RunSettingError(f"the input {i.uri} asks for pinned_read, which is only for provrun's own reads")
+    app_record = None
+    if app is not None:
+        from provevi import ProveviError, read_app
+
+        try:
+            app_record = read_app(catalog, app)
+        except (ProveviError, ProvcatError) as e:
+            raise RunSettingError(f"cannot read the app {app}: {e}") from e
+        if experiment is None and app_record.app.default_experiment is not None:
+            experiment = app_record.app.default_experiment
     if broker is None:
         allow = list(allow or []) + [i.uri for i in agent.inputs] + _own_experiment(experiment)
         broker = StubBroker(allow, physical_schemes=catalog.stores.keys())
@@ -245,7 +258,7 @@ async def _run_agent(
         check_segment(name, value)  # before the broker or the catalog hears of the run
     run_id = new_run_id()
     scope = RunScope(run_id, org, domain, env, actor)
-    lineage, grant = await _lineage(catalog, experiment, parent_run, store, runs_root, broker, scope)
+    lineage, grant = await _lineage(catalog, experiment, parent_run, store, runs_root, broker, scope, app_record)
     # The root span of the run: each top-level step is its child, so the run is
     # one trace. run_created and the event that ends the run record its IDs.
     with otel.run(run_id, agent.name) as root:
@@ -308,14 +321,17 @@ async def _lineage(
     runs_root: Path | None,
     broker: Broker,
     scope: RunScope,
+    app_record: Any = None,
 ) -> tuple[dict, Grant | None]:
-    """What run_created records of where the run belongs: the experiment, its
+    """What run_created records of where the run belongs: the app, the experiment, its
     pin and the SHA-256 of its file, and the parent run, each if given, with
     the broker's decision for the experiment. The broker decides the
     experiment before it is read, and the parent run must be one that the
     run's store holds. A refused experiment is not read, and run_created does
     not name it: the run records the refusal once it opens, and fails."""
     out: dict = {}
+    if app_record is not None:
+        out.update(app=app_record.uri, app_sha256=app_record.sha256)
     grant = None
     if experiment is not None:
         from provevi import ProveviError, read_experiment
@@ -338,7 +354,15 @@ async def _lineage(
                 pinned = await _off_loop(read_experiment, catalog, experiment)
             except (ProveviError, ProvcatError, OSError) as e:  # OSError from a store or a hook outside provcat
                 raise RunSettingError(f"cannot pin the experiment {experiment}: {e}") from e
+            if app_record is not None and pinned.experiment.app is not None and pinned.experiment.app != app_record.uri:
+                raise RunSettingError(
+                    f"experiment {experiment} belongs to app {pinned.experiment.app}, not {app_record.uri}"
+                )
             out.update(experiment=experiment, experiment_pin=pinned.pin, experiment_sha256=pinned.sha256)
+            if pinned.experiment.app is not None:
+                out["experiment_app"] = pinned.experiment.app
+            if pinned.experiment.type is not None:
+                out["experiment_type"] = pinned.experiment.type
     if parent_run is not None:
         await _off_loop(_check_parent, parent_run, store, runs_root)
         out["parent_run"] = parent_run
@@ -521,6 +545,7 @@ async def run_file(
         bundle_scheme=scheme,
         telemetry=rf.telemetry,
         experiment=parts.pop("experiment", rf.experiment),
+        app=parts.pop("app", rf.app),
         **parts,
     )
 

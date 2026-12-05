@@ -138,11 +138,12 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
   const [appKindForm, setAppKindForm] = useState<"agent" | "eval" | "workflow" | "service">("agent");
   const [appDescForm, setAppDescForm] = useState("");
   const [appOwnerForm, setAppOwnerForm] = useState("");
+  const [appDefaultExpForm, setAppDefaultExpForm] = useState("");
+  const [appCanaryExpsForm, setAppCanaryExpsForm] = useState("");
   const [appExpsForm, setAppExpsForm] = useState("");
   const [appAgentsForm, setAppAgentsForm] = useState("");
   const [appEntrypointForm, setAppEntrypointForm] = useState("");
   const [appSupportsOnlineForm, setAppSupportsOnlineForm] = useState(false);
-  const [appMsgForm, setAppMsgForm] = useState("Update app.yaml");
   const [registeringTours, setRegisteringTours] = useState(false);
 
   const handleApiError = useCallback(
@@ -435,6 +436,8 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
       setAppKindForm(detail.app.app.kind);
       setAppDescForm(detail.app.app.description);
       setAppOwnerForm(detail.app.app.owner);
+      setAppDefaultExpForm(detail.app.app.default_experiment || "");
+      setAppCanaryExpsForm((detail.app.app.canary_experiments ?? []).join("\n"));
       setAppExpsForm(detail.app.app.experiments.join("\n"));
       setAppAgentsForm(detail.app.app.agents.join("\n"));
       setAppEntrypointForm(detail.app.app.entrypoint || "");
@@ -472,6 +475,11 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
         kind: appKindForm,
         description: appDescForm.trim(),
         owner: appOwnerForm.trim(),
+        default_experiment: appDefaultExpForm.trim() || null,
+        canary_experiments: appCanaryExpsForm
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
         experiments: appExpsForm
           .split("\n")
           .map((s) => s.trim())
@@ -482,11 +490,9 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
           .filter(Boolean),
         entrypoint: appEntrypointForm.trim(),
         supports_online: appSupportsOnlineForm,
-        message: appMsgForm.trim() || "Update app.yaml",
       });
-      setAppsNotice(`Saved ${res.app.pin} (sha256: ${res.app.sha256.slice(0, 12)})`);
+      setAppsNotice(`Saved ${res.app.uri} (sha256: ${res.app.sha256.slice(0, 12)})`);
       loadApps();
-      loadItems();
       await handleInspectApp(res.app.uri);
     } catch (err) {
       handleApiError(err, setAppsError);
@@ -1076,22 +1082,16 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
                             entrypoint: {item.app.entrypoint}
                           </p>
                         )}
-                        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-slate-500">
-                          <span>
-                            owner: {item.app.owner || "—"} | sha256: {item.sha256.slice(0, 12)}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => onNavigate({ tab: "data", uri: item.uri })}
-                            className="font-sans text-[11px] text-indigo-400 hover:underline"
-                          >
-                            Open in Data &rarr;
-                          </button>
+                        <div className="mt-1 font-mono text-[11px] text-slate-500">
+                          owner: {item.app.owner || "—"} | sha256: {item.sha256.slice(0, 12)}
+                          {item.app.default_experiment ? ` | default: ${item.app.default_experiment}` : ""}
                         </div>
                       </div>
                     ))}
                   {(appsData?.apps.length ?? 0) === 0 && (
-                    <p className="text-xs text-slate-500">No app.yaml manifests found yet. Create one using the form.</p>
+                    <p className="text-xs text-slate-500">
+                      No applications registered in catalog config yet. Create one using the form or register the built-in tours.
+                    </p>
                   )}
                 </div>
               </section>
@@ -1100,7 +1100,7 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
                 onSubmit={(e) => void handleSaveApp(e)}
                 className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs"
               >
-                <h2 className="text-sm font-semibold text-white">Create or Update app.yaml</h2>
+                <h2 className="text-sm font-semibold text-white">Register or Update Application</h2>
                 <input
                   required
                   value={appUriForm}
@@ -1133,11 +1133,24 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
                   placeholder="Short description of this application"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
                 />
+                <input
+                  value={appDefaultExpForm}
+                  onChange={(e) => setAppDefaultExpForm(e.target.value)}
+                  placeholder="Optional default_experiment URI (steady-state baseline)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+                />
+                <textarea
+                  rows={2}
+                  value={appCanaryExpsForm}
+                  onChange={(e) => setAppCanaryExpsForm(e.target.value)}
+                  placeholder="Optional canary_experiments URIs (one per line)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+                />
                 <textarea
                   rows={2}
                   value={appExpsForm}
                   onChange={(e) => setAppExpsForm(e.target.value)}
-                  placeholder="Default experiment:// URIs (one per line)"
+                  placeholder="Linked eval or research experiment:// URIs (one per line)"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
                 />
                 <textarea
@@ -1162,17 +1175,11 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
                   />
                   Supports online / live-service mode (<span className="font-mono">--online</span>)
                 </label>
-                <input
-                  value={appMsgForm}
-                  onChange={(e) => setAppMsgForm(e.target.value)}
-                  placeholder="Commit message"
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-                />
                 <button
                   type="submit"
                   className="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-500"
                 >
-                  Save &amp; Commit app.yaml
+                  Save Application Config
                 </button>
               </form>
             </div>
@@ -1184,7 +1191,10 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h2 className="font-mono text-sm font-semibold text-white">{selectedApp.app.uri}</h2>
-                    <p className="mt-1 font-mono text-[11px] text-indigo-300">pin: {selectedApp.app.pin}</p>
+                    <p className="mt-1 font-mono text-[11px] text-indigo-300">
+                      sha256: {selectedApp.app.sha256.slice(0, 16)}
+                      {selectedApp.app.tenant ? ` | tenant: ${selectedApp.app.tenant}` : " | scope: shared"}
+                    </p>
                   </div>
                   <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
                     {selectedApp.app.app.kind}
@@ -1192,6 +1202,20 @@ export function CatalogView({ nav, onNavigate, onAuthExpired }: CatalogViewProps
                 </div>
                 <p className="mt-2 text-slate-300">{selectedApp.app.app.description}</p>
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <p className="font-semibold text-slate-400">Default Experiment (Baseline)</p>
+                    <p className="mt-1 font-mono text-[11px] text-slate-300">
+                      {selectedApp.app.app.default_experiment || "none"}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="font-semibold text-slate-400">Canary Experiments</p>
+                    <p className="mt-1 font-mono text-[11px] text-slate-300">
+                      {(selectedApp.app.app.canary_experiments ?? []).length > 0
+                        ? selectedApp.app.app.canary_experiments.join(", ")
+                        : "none"}
+                    </p>
+                  </div>
                   <div>
                     <p className="font-semibold text-slate-400">Entrypoint</p>
                     <p className="mt-1 font-mono text-[11px] text-slate-300">

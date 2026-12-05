@@ -96,13 +96,13 @@ just provui ui-dev
 
 ### Catalog, applications and lineage
 
-- `GET /api/v1/catalog/items` (`catalog.read`) lists discovered datasets, files, folders and applications across configured schemes, entries and stages.
+- `GET /api/v1/catalog/items` (`catalog.read`) lists discovered datasets, files and folders across configured data schemes, entries and stages (excluding `app` config).
 - `GET /api/v1/catalog/config` (`catalog.read`) lists configured stores, schemes, entries, stages, tenant views and active hooks.
 - `GET /api/v1/catalog/resolve` (`catalog.resolve`) resolves a logical or physical URI, returns its `via` trace and pins it when `pin=true`.
 - `GET /api/v1/catalog/ls`, `GET /api/v1/catalog/stat` and `GET /api/v1/catalog/cat` (`catalog.read`) list folders, inspect metadata with commit logs and return bounded file previews.
 - `GET /api/v1/catalog/permissions` (`catalog.read`) evaluates live effective permissions from `PermissionBroker.effective_permissions()`, lists scope and boundary metadata, and includes the Phase 6 ACL placeholder.
 - `POST /api/v1/catalog/elements` (`catalog.write`) and `DELETE /api/v1/catalog/elements` (`catalog.delete`) add or delete config elements (with impact previews when `dry_run=true`) and write or delete stored objects.
 - `POST /api/v1/catalog/commit`, `POST /api/v1/catalog/branch` and `POST /api/v1/catalog/merge` (`catalog.write`) commit folders, create branches and merge branches on supported stores.
-- `GET /api/v1/apps`, `GET /api/v1/apps/show` (`catalog.read`) and `POST /api/v1/apps` (`catalog.write`) discover, inspect and write versioned `app.yaml` manifests under `app://`. Manifests can set optional `entrypoint` and `supports_online` fields.
-- `POST /api/v1/apps/tours` (`catalog.write`) registers MahaCata's allowlisted tutorials and tours as `app://<org>/tours/<env>/<tour_id>` manifests (`kind: agent` for agent walkthroughs and `kind: workflow` for pure catalog walkthroughs).
+- `GET /api/v1/apps`, `GET /api/v1/apps/show` (`catalog.read`), `POST /api/v1/apps` (`catalog.write`) and `DELETE /api/v1/apps` (`catalog.delete`) list, inspect, write and remove application records in provcat's `apps` configuration (YAML or etcd). Each record can set `default_experiment`, `canary_experiments`, `entrypoint` and `supports_online`.
+- `POST /api/v1/apps/tours` (`catalog.write`) registers MahaCata's allowlisted tutorials and tours in provcat's `apps` configuration (`kind: agent` for agent walkthroughs and `kind: workflow` for pure catalog walkthroughs).
 - `GET /api/v1/evidence/lineage` (`evidence.read`) queries `SqliteStore.runs_reading()` to list runs that staged a URI or a pinned version of it.
