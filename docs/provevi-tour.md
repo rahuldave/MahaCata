@@ -314,7 +314,7 @@ snapshot_materialized    kind parent_span_id pinned sha256 span_id started_at tr
 input_staged             agent_path kind name parent_span_id sha256 span_id started_at trace_id
 sandbox_started          agent backend inputs model
 prompt_rendered          messages
-model_called             finish_reason input_tokens model output_tokens parent_span_id settings span_id started_at streamed trace_id
+model_called             cost_usd finish_reason input_tokens model output_tokens parent_span_id settings span_id started_at streamed trace_id
 {"n": 10, "text": "Revenue in 2025 was 42 million.", "type": "text"}
 sandbox_completed        duration status usage
 input_verified           name parent_span_id sha256 span_id started_at trace_id unchanged

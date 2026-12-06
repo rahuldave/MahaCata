@@ -1,8 +1,9 @@
 """provr: run an agent spec, and show or verify the evidence of a run.
 
-    provr run RUNFILE        run the agent in a run file and print the run ID
-    provr show RUN           print the events of a run
-    provr verify RUN         check the hash chain, the payloads and the outputs
+- `provr run RUNFILE`: run the agent in a run file and print the run ID.
+- `provr sweep SWEEPFILE`: run a setups x questions DAG sweep.
+- `provr show RUN`: print the events of a run.
+- `provr verify RUN`: check the hash chain, the payloads and the outputs.
 
 RUN is a run ID under the runs root, or the path of a run folder. A run file
 has a ``run`` section, with org, domain, env and actor, and an ``agent``
@@ -55,6 +56,31 @@ def cmd_run(args) -> int:
     return 0 if outcome.status == "completed" else 1
 
 
+def cmd_sweep(args) -> int:
+    """Execute the provr sweep subcommand and print the SweepResult as JSON."""
+    from provcat import Catalog
+
+    from .sweep import SweepSpec, run_sweep_sync
+
+    spec = SweepSpec.load(args.sweepfile)
+    catalog = Catalog.open(args.config, tenant=args.tenant)
+    store_uri = args.store or spec.settings.store
+    store = provevi.open_store(store_uri) if store_uri else None
+    result = run_sweep_sync(
+        spec,
+        catalog=catalog,
+        runs_root=args.runs,
+        mode=args.mode,
+        bundle_scheme=args.bundle_scheme,
+        store=store,
+        policy=args.policy,
+        app=args.app,
+        skip_existing=False if args.no_skip_existing else None,
+    )
+    print(json.dumps(result.to_dict(), indent=2))
+    return 0 if result.failed == 0 and result.skipped_dependency == 0 else 1
+
+
 def cmd_show(args) -> int:
     """Execute the provr show subcommand by delegating to provevi."""
     return provevi.cli.cmd_show(args)
@@ -100,6 +126,20 @@ def main(
         "same evidence store; run_created records it",
     )
     r.set_defaults(fn=cmd_run)
+    sw = sub.add_parser("sweep", help="run a cartesian setups x models x questions DAG sweep")
+    sw.add_argument("sweepfile")
+    sw.add_argument("--config", help="the provcat configuration")
+    sw.add_argument("--tenant", help="the provcat tenant")
+    sw.add_argument("--mode", choices=["strict", "lenient"], help="the evidence mode")
+    sw.add_argument("--bundle-scheme", help="the provcat scheme that holds run bundles, for example run")
+    sw.add_argument("--policy", help="the operator's telemetry policy file")
+    sw.add_argument("--app", help="the cataloged application URI this sweep belongs to")
+    sw.add_argument(
+        "--no-skip-existing",
+        action="store_true",
+        help="execute every cell even when a matching completed run exists in the store",
+    )
+    sw.set_defaults(fn=cmd_sweep)
     s = sub.add_parser("show", help="print the events of a run")
     s.add_argument("run")
     s.set_defaults(fn=cmd_show)

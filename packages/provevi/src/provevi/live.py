@@ -42,6 +42,7 @@ from .telemetry import (
     LEVELS,
     RUN_MODEL_KEYS,
     attributes_for,
+    level_of,
     plain_app,
     plain_attribute,
     plain_experiment,
@@ -98,6 +99,10 @@ _USAGE_KEYS = frozenset(
     {
         "input_tokens",
         "output_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+        "cost_usd",
+        "saved_cache_cost_usd",
         "first_token_ms",
         "duration",
         "size",
@@ -114,12 +119,20 @@ def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _plain_usage_mapping(mapping: dict[Any, Any]) -> bool:
+    """Return whether every key is a plain name and every value is a finite number."""
+    return all(plain_name(k) and _number(v) for k, v in mapping.items())
+
+
 def _plain_value(key: str, value: Any) -> bool:
     """Return whether an attribute value is safe to show below bodies."""
     # A mapping, such as MLflow's token usage, shows only if each of its keys
-    # is a plain name, as a key can hold a secret too.
+    # is a plain name and each value is a finite number, as a key can hold a secret too.
     if isinstance(value, dict):
-        return all(plain_name(k) for k in value)
+        return _plain_usage_mapping(value)
+    if isinstance(value, str) and level_of(key, value) == "usage":
+        parsed = json.loads(value)
+        return isinstance(parsed, dict) and _plain_usage_mapping(parsed)
     return not isinstance(value, (str, list, tuple)) or plain_attribute(key, value)
 
 

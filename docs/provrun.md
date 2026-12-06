@@ -67,6 +67,7 @@ To call another model, change `model` in the run file, and set the key of its pr
 | Command | What it does |
 |---|---|
 | `provr run RUNFILE` | Runs the agent in a run file, and prints the summary as JSON, with the run ID, the status and the run folder. |
+| `provr sweep SWEEPFILE` | Runs a cartesian setups, models and `depends_on` question DAG sweep, reusing matching completed runs in SQLite by default. |
 | `provr show RUN` | Prints the events of a run, one line for each, as `prove show` does. |
 | `provr verify RUN` | Checks the evidence, the outputs, the committed bundle and the experiment of a run. It calls the same code as `prove verify`. |
 
@@ -88,6 +89,8 @@ These options go before the command name:
 | `--policy FILE` | The operator's telemetry policy file. The default is the file that `PROVRUN_TELEMETRY_POLICY` names, or else a policy that approves nothing. |
 | `--app URI` | The application URI (`app://org/team/env/name`) this run belongs to. It takes the place of the run file's `app` and inherits the app's `default_experiment` when no experiment is named. |
 | `--parent-run RUN_ID` | The run that started this one. It must be in the same evidence store, and `run_created` records it. |
+
+`provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--app` and `--no-skip-existing` after the sweep file. It prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
 
 `provr verify` takes `--config`, `--tenant`, `--bundle URI` and `--require-bundle` after the run, as `prove verify` does. [provevi's page](provevi.md#the-command-prove) says what each one does.
 
@@ -130,7 +133,9 @@ On macOS `/tmp` is a link to `/private/tmp`, and `find_run` gives the real path.
 | `outcome.to_dict()` | The summary that `provr run` prints. It has `mlflow` only when the policy approves an MLflow place, as [below](#copy-a-sealed-run-into-mlflow). |
 | `find_run(run, root, ids_only=False)` | The absolute folder of a run, from its ID or its path. A run ID under `root` comes before a folder in the working directory. With `ids_only=True`, only a run ID is taken, so a name from a user cannot reach another folder. A missing run raises `RunNotFound`. |
 | `read_events(folder)` | The events in the evidence folder of a run, as `provr show` prints them. |
-| `run_agent(agent, catalog=..., org=..., ...)` | Runs an agent spec with the run settings given one by one. |
+| `run_agent(agent, catalog=..., org=..., ...)` | Runs an agent spec with the run settings given one by one. `AgentSpec` accepts optional `output_schema` and records offline `cost_usd`, `saved_cache_cost_usd`, `cached_tokens` and `reasoning_tokens` in `model_called` events. |
+| `run_sweep(spec, catalog=..., store=...)` | Executes a cartesian setups and `depends_on` question DAG sweep with provenance-native idempotent gap-fill. `run_sweep_sync` wraps it for synchronous callers. |
+| `run_judge_pass(store, run_ids=..., ...)` | Scores a batch of runs with a deterministic Python evaluator or an LLM judge run and writes rows to `provevi_assessments`. |
 
 `run_file` can run inside a server's event loop, such as FastAPI's, and several runs can go at once. A run does its slow plain-Python steps in threads, so the server goes on answering other requests while they run. These steps do the following:
 
@@ -269,6 +274,31 @@ A run file has two required sections, and three optional ones:
 | `settings` | Model settings, for example `temperature`. |
 | `limits` | `timeout` in seconds, `request_limit` and `retries`. |
 | `stream` | `true` asks the model for its reply in pieces, as "Streamed replies" below says. The default is `false`. |
+| `output_schema` | Optional JSON Schema mapping for structured output on `litellm`. LiteLLM passes `response_format` when unset and records `output_schema_valid` after validating the parsed JSON against the schema. |
+
+### Sweep files (`provr sweep`)
+
+A sweep file runs a cartesian matrix of `setups` (expanded over `model` or `models`) and `questions` through immutable `run_agent()` runs. Questions may declare `depends_on` to stage an upstream question's sealed `/output/response.txt` via its pinned bundle URI (with `parent_run` linked). With a SQLite store and `skip_existing: true` (the default), matching completed cells are reused without re-calling the model.
+
+```yaml
+run:
+  org: acme
+  domain: eval
+  env: dev
+  actor: alice@example.com
+  bundle_scheme: run
+  store: sqlite:///evidence.db
+setups:
+  - name: qa
+    backend: litellm
+    models: [openai/gpt-4o-mini, anthropic/claude-3-5-haiku]
+questions:
+  - id: q1
+    prompt: Extract Q4 revenue.
+  - id: q2
+    prompt: Verify the extracted figure.
+    depends_on: [q1]
+```
 
 ### Name the experiment
 

@@ -120,7 +120,7 @@ $ uv run prove --store $STORE access $RUN1
 
 ```
 $ uv run prove --store $STORE show $RUN1 | sed -n 9p | cut -c1-160
-   8 2026-11-02T19:21:50.516834Z model_called             LiteLLMBackend            {"finish_reason": "stop", "input_tokens": 10, "model": "openai/gpt-4o-mini",
+   8 2026-11-02T19:21:50.516834Z model_called             LiteLLMBackend            {"cost_usd": 1.35e-05, "finish_reason": "stop", "input_tokens": 10, "model": "o
 ```
 
 Keep only the types, to see the steps of a run in order:

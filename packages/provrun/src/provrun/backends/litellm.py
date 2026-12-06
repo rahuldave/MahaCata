@@ -28,6 +28,7 @@ import warnings
 from typing import TYPE_CHECKING, Any
 
 from .. import telemetry
+from ..cost import estimate_call_cost, extract_usage_details
 from . import InProcessBackend, Pieces, RunResult
 
 if TYPE_CHECKING:
@@ -56,12 +57,19 @@ SETTINGS = frozenset(
 TEXT_TYPES = ("text/", "application/json", "application/xml", "application/yaml")
 
 
-async def _streamed(ctx: RunContext, call, agent: AgentSpec, messages: list, pieces: Pieces) -> tuple[str, Any, Any]:
+async def _streamed(
+    ctx: RunContext,
+    call,
+    agent: AgentSpec,
+    messages: list,
+    pieces: Pieces,
+    call_settings: dict[str, Any],
+) -> tuple[str, Any, Any]:
     """Ask for the reply in pieces, hand each piece to the run as it comes,
     and give back the whole text, the usage and why the model stopped. The
     usage comes in the last chunk."""
     stream = await call(
-        model=agent.model, messages=messages, stream=True, stream_options={"include_usage": True}, **agent.settings
+        model=agent.model, messages=messages, stream=True, stream_options={"include_usage": True}, **call_settings
     )
     usage, finish = None, None
     async for chunk in stream:
@@ -159,6 +167,7 @@ class LiteLLMBackend(InProcessBackend):
         if self._completion is not None:
             return self._completion
         try:
+            os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
             import litellm
         except ImportError as e:
             raise ImportError("the litellm backend needs litellm: install provrun[litellm]") from e
@@ -194,6 +203,16 @@ class LiteLLMBackend(InProcessBackend):
         call = self._acompletion()
         guard_otel_span()
         telemetry.recheck(getattr(ctx, "telemetry", None))  # LiteLLM may have been loaded just now, with callbacks set
+        call_settings = dict(agent.settings)
+        if (
+            agent.output_schema is not None
+            and "response_format" not in call_settings
+            and "mock_response" not in call_settings
+        ):
+            call_settings["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {"name": agent.name, "schema": agent.output_schema},
+            }
         with ctx.recorder.step(
             "model_called",
             self.__class__.__name__,
@@ -203,13 +222,13 @@ class LiteLLMBackend(InProcessBackend):
             try:
                 if agent.stream:
                     try:
-                        text, usage, finish = await _streamed(ctx, call, agent, messages, pieces)
+                        text, usage, finish = await _streamed(ctx, call, agent, messages, pieces, call_settings)
                     except BaseException:
                         pieces.failed(step)
                         raise
                     pieces.record(step.data)
                 else:
-                    response = await call(model=agent.model, messages=messages, **agent.settings)
+                    response = await call(model=agent.model, messages=messages, **call_settings)
                     text = response.choices[0].message.content or ""
                     usage = getattr(response, "usage", None)
                     finish = getattr(response.choices[0], "finish_reason", None)
@@ -219,11 +238,26 @@ class LiteLLMBackend(InProcessBackend):
                 )  # a call can leave a callback in the lists
             if getattr(ctx, "telemetry", None) is not None:
                 getattr(ctx, "telemetry", None).fail_if_found()
-            tokens = {
-                "input_tokens": getattr(usage, "prompt_tokens", 0) or 0,
-                "output_tokens": getattr(usage, "completion_tokens", 0) or 0,
+            details = extract_usage_details(usage)
+            tokens: dict[str, Any] = {
+                "input_tokens": details["input_tokens"],
+                "output_tokens": details["output_tokens"],
             }
-            step.data.update(tokens, finish_reason=finish)
+            if details["cached_tokens"] > 0:
+                tokens["cached_tokens"] = details["cached_tokens"]
+            if details["reasoning_tokens"] > 0:
+                tokens["reasoning_tokens"] = details["reasoning_tokens"]
+            cost_info = estimate_call_cost(agent.model, **details)
+            step.data.update(tokens, **cost_info, finish_reason=finish)
+            if agent.output_schema is not None:
+                try:
+                    parsed = json.loads(text)
+                    import jsonschema
+
+                    jsonschema.validate(instance=parsed, schema=agent.output_schema)
+                    step.data["output_schema_valid"] = True
+                except Exception:
+                    step.data["output_schema_valid"] = False
             step.payload = json.dumps({"request": shown, "response": text}, ensure_ascii=False)
         (run.output_dir / "response.txt").write_text(text, encoding="utf-8")
-        return RunResult(text, 0.0, usage=tokens)
+        return RunResult(text, 0.0, usage={**tokens, **cost_info})

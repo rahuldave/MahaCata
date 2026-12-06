@@ -48,6 +48,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import sqlite3
@@ -98,6 +99,10 @@ _ATTRIBUTES = {
     "agent": "gen_ai.agent.name",
     "input_tokens": "gen_ai.usage.input_tokens",
     "output_tokens": "gen_ai.usage.output_tokens",
+    "cached_tokens": "gen_ai.usage.cached_tokens",
+    "reasoning_tokens": "gen_ai.usage.reasoning_tokens",
+    "cost_usd": "mlflow.llm.cost",
+    "saved_cache_cost_usd": "gen_ai.usage.saved_cache_cost_usd",
 }
 # The IDs and times that provrun stamps on an event's data.
 _STAMPED = {"trace_id", "span_id", "parent_span_id", "started_at"}
@@ -546,10 +551,13 @@ def _delete_inputs(store, experiment_id: str, mlflow_run_id: str) -> None:
 
 
 def _metrics(events: list[EvidenceEvent], start: str) -> list:
-    """Compute call and token count metrics from a run's events."""
+    """Compute call, token and cost metrics from a run's events."""
     from mlflow.entities import Metric
 
-    totals = {"model_calls": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0}
+    totals: dict[str, int | float] = {"model_calls": 0, "tool_calls": 0, "input_tokens": 0, "output_tokens": 0}
+    extra_int = {"cached_tokens": 0, "reasoning_tokens": 0}
+    extra_float = {"cost_usd": 0.0, "saved_cache_cost_usd": 0.0}
+    seen_extra: set[str] = set()
     for e in events:
         if e.type == "model_called":
             totals["model_calls"] += 1
@@ -557,8 +565,24 @@ def _metrics(events: list[EvidenceEvent], start: str) -> list:
                 v = e.data.get(k)
                 if isinstance(v, int) and not isinstance(v, bool):
                     totals[k] += v
+            for k in ("cached_tokens", "reasoning_tokens"):
+                v = e.data.get(k)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    extra_int[k] += v
+                    seen_extra.add(k)
+            for k in ("cost_usd", "saved_cache_cost_usd"):
+                v = e.data.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    extra_float[k] += float(v)
+                    seen_extra.add(k)
         elif e.type == "tool_called":
             totals["tool_calls"] += 1
+    for k, v in extra_int.items():
+        if k in seen_extra:
+            totals[k] = v
+    for k, v in extra_float.items():
+        if k in seen_extra:
+            totals[k] = round(v, 8)
     ms = _ns(events[-1].time) // 1_000_000
     return [Metric(k, v, ms, 0) for k, v in totals.items()]
 
@@ -627,7 +651,16 @@ def _write_trace(
             attrs["gen_ai.operation.name"] = _OPERATION[e.type]
         for key, name in _ATTRIBUTES.items():
             if key in e.data:
-                attrs[name] = e.data[key]
+                val = e.data[key]
+                if (
+                    name == "mlflow.llm.cost"
+                    and isinstance(val, (int, float))
+                    and not isinstance(val, bool)
+                    and math.isfinite(val)
+                ):
+                    attrs[name] = {"total_cost": float(val)}
+                else:
+                    attrs[name] = val
         if level == "bodies":
             rest = {k: v for k, v in e.data.items() if k not in _STAMPED and k not in _ATTRIBUTES}
             attrs["provrun.data"] = json.dumps(rest, sort_keys=True, default=str)
@@ -687,7 +720,7 @@ def _read_back(client, trace_id: str, n: int, *, wait: float = 30.0):
         time.sleep(0.2)
 
 
-_SOURCES = ("HUMAN", "LLM_JUDGE", "CODE")
+_SOURCES = {"HUMAN": "HUMAN", "JUDGE": "LLM_JUDGE", "LLM_JUDGE": "LLM_JUDGE", "CODE": "CODE"}
 
 
 def _write_assessments(client, trace_id: str, record, events: list[EvidenceEvent], level: str) -> int:
@@ -719,7 +752,7 @@ def _write_assessments(client, trace_id: str, record, events: list[EvidenceEvent
         feedback = Feedback(
             name=row["name"],
             value=value,
-            source=AssessmentSource(source_type=source if source in _SOURCES else "CODE", source_id=who),
+            source=AssessmentSource(source_type=_SOURCES.get(source, "CODE"), source_id=who),
             rationale=row["rationale"] if level == "bodies" else None,
             span_id=row["target_id"] if row["target_kind"] == "span" else None,
             metadata={"provevi.assessment_id": str(row["id"])},
@@ -815,7 +848,7 @@ def _proto(
     span_events: list[EvidenceEvent] = (),
 ):
     """Build an OpenTelemetry Span protobuf filtered for a telemetry level."""
-    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+    from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue, KeyValueList
     from opentelemetry.proto.trace.v1 import trace_pb2
 
     def value(v: Any) -> AnyValue:
@@ -826,6 +859,12 @@ def _proto(
             return AnyValue(int_value=v)
         if isinstance(v, float):
             return AnyValue(double_value=v)
+        if isinstance(v, dict):
+            return AnyValue(
+                kvlist_value=KeyValueList(
+                    values=[KeyValue(key=str(dk), value=value(dv)) for dk, dv in sorted(v.items())]
+                )
+            )
         return AnyValue(string_value=v if isinstance(v, str) else json.dumps(v, sort_keys=True, default=str))
 
     p = trace_pb2.Span(
