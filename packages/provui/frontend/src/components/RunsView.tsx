@@ -1,29 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
-import {
-  ApiError,
-  cancelJob,
-  fetchAgents,
-  fetchJobs,
-  fetchRerunSpec,
-  fetchRuns,
-  showAgent,
-  showRun,
-  verifyRunById,
-} from "../api";
-import type {
-  AgentDetailResponse,
-  AgentsListResponse,
-  JobsListResponse,
-  RunDetailResponse,
-  RunVerifyResponse,
-  RunsListResponse,
-} from "../types";
-import { appUriToPath, dataUriToPath, expUriToPath, runPath } from "../urlState";
+import { ApiError, cancelJob, fetchAgents, fetchJobs, fetchRuns, showAgent } from "../api";
+import type { AgentDetailResponse, AgentsListResponse, JobsListResponse, RunsListResponse } from "../types";
+import { appUriToPath, expUriToPath, runPath } from "../urlState";
+import { EvidenceWorkspace } from "./EvidenceWorkspace";
 import { LiveFeedPanel } from "./LiveFeedPanel";
-import { RunLauncher, type RunLauncherInitial } from "./RunLauncher";
+import { RunLauncher } from "./RunLauncher";
 
 interface RunsViewProps {
   runId: string | null;
+  defaultOrg: string;
+  defaultActor: string;
   searchQuery: string;
   onNavigate: (path: string) => void;
   onAuthExpired: () => void;
@@ -34,20 +20,15 @@ function shortName(uri: string): string {
   return segs[segs.length - 1] || uri;
 }
 
-export function RunsView({ runId, searchQuery, onNavigate, onAuthExpired }: RunsViewProps) {
+export function RunsView({ runId, defaultOrg, defaultActor, searchQuery, onNavigate, onAuthExpired }: RunsViewProps) {
   const [listData, setListData] = useState<RunsListResponse | null>(null);
   const [auditTab, setAuditTab] = useState<"runs" | "jobs" | "agents">("runs");
   const [jobsData, setJobsData] = useState<JobsListResponse | null>(null);
   const [agentsData, setAgentsData] = useState<AgentsListResponse | null>(null);
   const [selectedAgent, setSelectedAgent] = useState<AgentDetailResponse | null>(null);
   const [streamJobId, setStreamJobId] = useState<string | null>(null);
-  const [showRunStream, setShowRunStream] = useState(false);
-  const [launcherInitial, setLauncherInitial] = useState<RunLauncherInitial | null>(null);
   const [showLauncher, setShowLauncher] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>("");
-  const [detail, setDetail] = useState<RunDetailResponse | null>(null);
-  const [verifyRes, setVerifyRes] = useState<RunVerifyResponse | null>(null);
-  const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleApiError = useCallback(
@@ -66,60 +47,15 @@ export function RunsView({ runId, searchQuery, onNavigate, onAuthExpired }: Runs
   }, [handleApiError]);
 
   useEffect(() => {
+    if (runId) return;
     setError(null);
-    setVerifyRes(null);
-    setShowRunStream(false);
     setShowLauncher(false);
-    setLauncherInitial(null);
-    if (runId) {
-      showRun(runId)
-        .then(setDetail)
-        .catch((err) => {
-          setDetail(null);
-          handleApiError(err);
-        });
-      return;
-    }
-    setDetail(null);
     fetchRuns({ status: statusFilter || undefined })
       .then(setListData)
       .catch(handleApiError);
     loadJobs();
     fetchAgents().then(setAgentsData).catch(handleApiError);
   }, [runId, statusFilter, handleApiError, loadJobs]);
-
-  async function handlePrepareRerun(id: string) {
-    setError(null);
-    try {
-      const res = await fetchRerunSpec(id);
-      const rf = res.run_file;
-      setLauncherInitial({
-        org: String(rf.run.org || "acme"),
-        domain: String(rf.run.domain || "risk"),
-        env: String(rf.run.env || "dev"),
-        bundleScheme: typeof rf.run.bundle_scheme === "string" ? rf.run.bundle_scheme : undefined,
-        app: rf.app,
-        experiment: rf.experiment,
-        parentRun: res.parent_run,
-        agentName: String(rf.agent.name || "agent"),
-        backend: String(rf.agent.backend || "litellm"),
-        model: String(rf.agent.model || "gpt-4o-mini"),
-        prompt: String(rf.agent.prompt || ""),
-        instructions: String(rf.agent.instructions || ""),
-        inputs: Array.isArray(rf.agent.inputs)
-          ? rf.agent.inputs
-              .map((item) => (typeof item === "string" ? item : item?.uri || ""))
-              .filter(Boolean)
-          : [],
-        tools: Array.isArray(rf.agent.tools) ? rf.agent.tools.map(String) : [],
-        stream: typeof rf.agent.stream === "boolean" ? rf.agent.stream : true,
-        yaml: res.yaml,
-      });
-      setShowLauncher(true);
-    } catch (err) {
-      handleApiError(err);
-    }
-  }
 
   async function handleCancelJob(jobId: string) {
     setError(null);
@@ -140,239 +76,16 @@ export function RunsView({ runId, searchQuery, onNavigate, onAuthExpired }: Runs
     }
   }
 
-  async function handleVerify(id: string) {
-    setVerifying(true);
-    setError(null);
-    try {
-      const res = await verifyRunById(id);
-      setVerifyRes(res);
-    } catch (err) {
-      handleApiError(err);
-    } finally {
-      setVerifying(false);
-    }
-  }
-
-  // RUN DETAIL PAGE (/runs/{run_id})
+  // RUN EVIDENCE WORKSPACE (/runs/{run_id})
   if (runId) {
-    const run = detail?.run;
     return (
-      <div className="space-y-6">
-        {error && (
-          <div role="alert" className="rounded-lg border border-rose-800 bg-rose-950/60 px-4 py-3 text-sm text-rose-200">
-            {error}
-          </div>
-        )}
-
-        {detail && run && (
-          <>
-            <div className="flex flex-wrap items-start justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900 p-6">
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span
-                    className={`rounded px-2 py-0.5 font-medium ${
-                      run.status === "completed"
-                        ? "bg-emerald-950/80 text-emerald-300"
-                        : "bg-rose-950/80 text-rose-300"
-                    }`}
-                  >
-                    {run.status}
-                  </span>
-                  {run.mode && <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">mode: {run.mode}</span>}
-                  {run.model && <span className="font-mono text-slate-400">{run.model}</span>}
-                </div>
-                <h1 className="font-mono text-xl font-semibold text-white">{run.run_id}</h1>
-                <div className="flex flex-wrap gap-3 text-xs text-slate-400">
-                  {run.app_uri && (
-                    <button
-                      type="button"
-                      onClick={() => onNavigate(appUriToPath(run.app_uri!))}
-                      className="text-emerald-300 hover:underline"
-                    >
-                      App: {shortName(run.app_uri)}
-                    </button>
-                  )}
-                  {run.experiment_id && (
-                    <button
-                      type="button"
-                      onClick={() => onNavigate(expUriToPath(`experiment://${run.experiment_id}`))}
-                      className="text-indigo-300 hover:underline"
-                    >
-                      Experiment: {shortName(run.experiment_id)}
-                    </button>
-                  )}
-                  <span>actor: {run.actor || "—"}</span>
-                  <span>started: {run.started_at || "—"}</span>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowRunStream((v) => !v)}
-                  className="rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-200 hover:border-indigo-500"
-                >
-                  {showRunStream ? "Hide SSE Feed" : "Stream / Replay SSE"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handlePrepareRerun(run.run_id)}
-                  className="rounded-lg border border-emerald-700 bg-emerald-950/60 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/70"
-                >
-                  Reproduce / Re-run
-                </button>
-                <button
-                  type="button"
-                  disabled={verifying}
-                  onClick={() => void handleVerify(run.run_id)}
-                  className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-                >
-                  {verifying ? "Verifying..." : "Verify Evidence & Bundle"}
-                </button>
-              </div>
-            </div>
-
-            {showRunStream && (
-              <LiveFeedPanel
-                title={`SSE Feed for ${run.run_id}`}
-                streamUrl={`/api/v1/runs/${encodeURIComponent(run.run_id)}/events?level=bodies`}
-                onNavigate={onNavigate}
-                onAuthExpired={onAuthExpired}
-                onClose={() => setShowRunStream(false)}
-              />
-            )}
-
-            {showLauncher && (
-              <RunLauncher
-                initial={launcherInitial ?? undefined}
-                onNavigate={onNavigate}
-                onAuthExpired={onAuthExpired}
-                onClose={() => setShowLauncher(false)}
-              />
-            )}
-
-            {verifyRes && (
-              <div
-                className={`rounded-xl border p-4 text-xs ${
-                  verifyRes.ok
-                    ? "border-emerald-800 bg-emerald-950/40 text-emerald-200"
-                    : "border-rose-800 bg-rose-950/40 text-rose-200"
-                }`}
-              >
-                <p className="font-semibold">
-                  {verifyRes.ok
-                    ? "Verified: hash chain, outputs, bundle and pinned experiment match."
-                    : `Verification failed (${verifyRes.problems.length} issue${verifyRes.problems.length === 1 ? "" : "s"}).`}
-                </p>
-                {verifyRes.experiment && (
-                  <p className="mt-1 font-mono text-[11px] opacity-90">experiment pin: {verifyRes.experiment}</p>
-                )}
-                {verifyRes.pinned && (
-                  <p className="mt-0.5 font-mono text-[11px] opacity-90">bundle pin: {verifyRes.pinned}</p>
-                )}
-                {verifyRes.problems.length > 0 && (
-                  <ul className="mt-2 list-inside list-disc space-y-1 font-mono text-[11px]">
-                    {verifyRes.problems.map((p, i) => (
-                      <li key={i}>{p}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-
-            <div className="grid gap-4 lg:grid-cols-2">
-              <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                <h2 className="text-sm font-semibold text-white">Staged Inputs ({detail.inputs.length})</h2>
-                {detail.inputs.length === 0 ? (
-                  <p className="mt-2 text-xs text-slate-500">No staged inputs recorded.</p>
-                ) : (
-                  <ul className="mt-3 space-y-2 text-xs">
-                    {detail.inputs.map((inp) => (
-                      <li
-                        key={`${inp.seq}-${inp.uri}`}
-                        className="rounded-lg border border-slate-800 bg-slate-950/70 p-3"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onNavigate(dataUriToPath(inp.uri))}
-                          className="break-all text-left font-mono text-indigo-300 hover:underline"
-                        >
-                          {inp.uri}
-                        </button>
-                        {inp.pinned && (
-                          <p className="mt-1 break-all font-mono text-[11px] text-slate-400">pinned: {inp.pinned}</p>
-                        )}
-                        {inp.sha256 && (
-                          <p className="mt-0.5 font-mono text-[11px] text-slate-500">
-                            sha256: {inp.sha256.slice(0, 16)}
-                          </p>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-
-              <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                <h2 className="text-sm font-semibold text-white">Access Decisions ({detail.access.length})</h2>
-                {detail.access.length === 0 ? (
-                  <p className="mt-2 text-xs text-slate-500">No access decisions recorded.</p>
-                ) : (
-                  <ul className="mt-3 space-y-2 text-xs">
-                    {detail.access.map((a) => (
-                      <li
-                        key={`${a.seq}-${a.uri}`}
-                        className="rounded-lg border border-slate-800 bg-slate-950/70 p-3"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${
-                              a.decision === "granted"
-                                ? "bg-emerald-950/80 text-emerald-300"
-                                : "bg-rose-950/80 text-rose-300"
-                            }`}
-                          >
-                            {a.decision} ({a.mode || "—"})
-                          </span>
-                          <span className="font-mono text-[11px] text-slate-500">seq {a.seq}</span>
-                        </div>
-                        <p className="mt-1 break-all font-mono text-[11px] text-slate-300">{a.uri}</p>
-                        {a.reason && <p className="mt-0.5 text-[11px] text-slate-400">{a.reason}</p>}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-            </div>
-
-            <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-              <h2 className="text-sm font-semibold text-white">Evidence Timeline ({detail.events.length} events)</h2>
-              <div className="mt-3 overflow-x-auto">
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-slate-800 text-slate-400">
-                      <th className="py-2 pr-3 font-medium">Seq</th>
-                      <th className="px-2 py-2 font-medium">Event</th>
-                      <th className="px-2 py-2 font-medium">Component</th>
-                      <th className="px-2 py-2 font-medium">Time</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/70 font-mono">
-                    {detail.events.map((ev) => (
-                      <tr key={ev.seq}>
-                        <td className="py-2 pr-3 text-slate-500">{ev.seq}</td>
-                        <td className="px-2 py-2 text-indigo-300">{ev.type}</td>
-                        <td className="px-2 py-2 text-slate-300">{ev.component || "—"}</td>
-                        <td className="px-2 py-2 text-[11px] text-slate-400">{ev.time}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          </>
-        )}
-      </div>
+      <EvidenceWorkspace
+        runId={runId}
+        defaultOrg={defaultOrg}
+        defaultActor={defaultActor}
+        onNavigate={onNavigate}
+        onAuthExpired={onAuthExpired}
+      />
     );
   }
 
@@ -403,10 +116,7 @@ export function RunsView({ runId, searchQuery, onNavigate, onAuthExpired }: Runs
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => {
-              setLauncherInitial(null);
-              setShowLauncher((v) => !v);
-            }}
+            onClick={() => setShowLauncher((v) => !v)}
             className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
           >
             {showLauncher ? "Hide Launcher" : "+ Launch Run"}
@@ -451,7 +161,8 @@ export function RunsView({ runId, searchQuery, onNavigate, onAuthExpired }: Runs
 
       {showLauncher && (
         <RunLauncher
-          initial={launcherInitial ?? undefined}
+          defaultOrg={defaultOrg}
+          defaultActor={defaultActor}
           onNavigate={onNavigate}
           onAuthExpired={onAuthExpired}
           onClose={() => setShowLauncher(false)}

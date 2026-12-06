@@ -16,6 +16,8 @@ import { RunLauncher } from "./RunLauncher";
 
 interface AppsViewProps {
   appUri: string | null;
+  defaultOrg: string;
+  defaultActor: string;
   searchQuery: string;
   onNavigate: (path: string, opts?: { replace?: boolean }) => void;
   onAuthExpired: () => void;
@@ -28,7 +30,7 @@ function shortName(uri: string): string {
   return segs[segs.length - 1] || uri;
 }
 
-export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: AppsViewProps) {
+export function AppsView({ appUri, defaultOrg, defaultActor, searchQuery, onNavigate, onAuthExpired }: AppsViewProps) {
   const [listData, setListData] = useState<AppsListResponse | null>(null);
   const [kindFilter, setKindFilter] = useState<(typeof APP_KINDS)[number]>("all");
   const [detail, setDetail] = useState<AppShowResponse | null>(null);
@@ -44,7 +46,7 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
   const [registeringTours, setRegisteringTours] = useState(false);
 
   // Form state (shared by Create and Edit)
-  const [uriForm, setUriForm] = useState("app://acme/risk/dev/assistant");
+  const [uriForm, setUriForm] = useState(`app://${defaultOrg}/team/dev/new-app`);
   const [kindForm, setKindForm] = useState<"agent" | "eval" | "workflow" | "service">("agent");
   const [descForm, setDescForm] = useState("");
   const [ownerForm, setOwnerForm] = useState("");
@@ -271,12 +273,12 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
     </form>
   );
 
-  async function handleRunTour(tourId: string) {
+  async function handleRunTour(tourId: string, linkedAppUri?: string) {
     setRunningTour(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await runTour(tourId, tourOnline);
+      const res = await runTour(tourId, tourOnline, linkedAppUri);
       setTourJobId(res.job_id);
       setNotice(`Enqueued walkthrough job ${res.job_id}.`);
     } catch (err) {
@@ -347,7 +349,7 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
                     <button
                       type="button"
                       disabled={runningTour}
-                      onClick={() => void handleRunTour(tourId)}
+                      onClick={() => void handleRunTour(tourId, detail.app.uri)}
                       className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                     >
                       {runningTour ? "Starting..." : "Run Walkthrough"}
@@ -385,6 +387,8 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
                   experiment: defaultExp ?? undefined,
                   agentName: manifest.agents[0]?.split("/").pop() || shortName(detail.app.uri),
                 }}
+                defaultOrg={defaultOrg}
+                defaultActor={defaultActor}
                 onNavigate={onNavigate}
                 onAuthExpired={onAuthExpired}
                 onClose={() => setShowLauncher(false)}
@@ -626,7 +630,7 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
           <button
             type="button"
             onClick={() => {
-              setUriForm("app://acme/risk/dev/new-app");
+              setUriForm(`app://${defaultOrg}/team/dev/new-app`);
               setDescForm("");
               setOwnerForm("");
               setDefaultExpForm("");

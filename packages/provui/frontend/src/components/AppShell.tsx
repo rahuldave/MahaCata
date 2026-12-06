@@ -247,6 +247,8 @@ export function AppShell({
           {route.section === "apps" && (
             <AppsView
               appUri={route.appUri}
+              defaultOrg={session.principal.org}
+              defaultActor={session.principal.actor}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}
@@ -260,6 +262,8 @@ export function AppShell({
               isComparePage={route.pathname === "/experiments/compare"}
               typeFilter={route.expTypeFilter}
               appFilter={route.expAppFilter}
+              defaultOrg={session.principal.org}
+              defaultActor={session.principal.actor}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}
@@ -278,6 +282,8 @@ export function AppShell({
           {route.section === "audit" && (
             <RunsView
               runId={route.runId}
+              defaultOrg={session.principal.org}
+              defaultActor={session.principal.actor}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}

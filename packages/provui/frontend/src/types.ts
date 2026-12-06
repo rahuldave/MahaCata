@@ -636,3 +636,147 @@ export interface LiveFeedItem {
   data?: Record<string, unknown>;
   exit_code?: number;
 }
+
+export interface EvidenceEventDetail {
+  seq: number;
+  time: string;
+  type: string;
+  component: string | null;
+  actor: string | null;
+  confidence: string;
+  refs: string[];
+  prev: string | null;
+  payload: string | null;
+  data: Record<string, unknown>;
+  full_data?: Record<string, unknown>;
+}
+
+export interface EvidenceSpanItem {
+  span_id: string;
+  parent_span_id: string | null;
+  trace_id: string | null;
+  seq: number;
+  name: string;
+  type: string;
+  component: string;
+  library: string;
+  model: string | null;
+  tool: string | null;
+  status: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  first_token_ms: number | null;
+  depth: number;
+  offset_ms: number;
+  duration_ms: number;
+}
+
+export interface EvidenceAccessItem {
+  seq: number;
+  time?: string | null;
+  uri: string;
+  decision: string;
+  mode?: string | null;
+  reason?: string | null;
+  grant_id?: string | null;
+  policy?: string | null;
+  expires_at?: string | null;
+}
+
+export interface EvidenceInputItem {
+  seq: number;
+  uri: string;
+  pinned?: string | null;
+  sha256?: string | null;
+  agent_path?: string | null;
+  verified: boolean;
+  unchanged: boolean | null;
+}
+
+export interface EvidenceOutputItem {
+  seq: number;
+  path: string;
+  rel_path: string | null;
+  size: number | null;
+  sha256: string | null;
+  uri: string | null;
+  available: boolean;
+}
+
+export interface EvidenceTelemetrySummary {
+  policy_sha256: string | null;
+  policy_source: string | null;
+  destinations: Record<string, unknown>[];
+  live: Record<string, unknown> | null;
+  variables: Record<string, unknown>;
+  overridden: Record<string, unknown>;
+  redirects: unknown[];
+  imported_before: string[];
+  init_problems: unknown[];
+  blocked_events: { seq: number; time: string; component: string; data: Record<string, unknown> }[];
+  problem_events: { seq: number; time: string; component: string; data: Record<string, unknown> }[];
+}
+
+export interface EvidenceWorkspaceResponse {
+  run: RunSummary;
+  child_runs: RunSummary[];
+  has_bodies_access: boolean;
+  mlflow_available: boolean;
+  mlflow_level: string;
+  events: EvidenceEventDetail[];
+  spans: EvidenceSpanItem[];
+  total_duration_ms: number;
+  access: EvidenceAccessItem[];
+  inputs: EvidenceInputItem[];
+  outputs: EvidenceOutputItem[];
+  telemetry: EvidenceTelemetrySummary;
+  grant_id: string;
+}
+
+export interface EvidencePayloadResponse {
+  run_id: string;
+  sha256: string;
+  content: unknown;
+  size: number;
+  truncated: boolean;
+  grant_id: string;
+}
+
+export interface EvidenceOutputPreviewResponse {
+  run_id: string;
+  path: string;
+  size: number;
+  sha256: string | null;
+  truncated: boolean;
+  is_text: boolean;
+  text: string | null;
+  grant_id: string;
+}
+
+export interface EvidenceVerifyResponse extends RunVerifyResponse {
+  bundle?: string | null;
+  require_bundle?: boolean;
+}
+
+export interface EvidenceMlflowResponse {
+  run_id: string;
+  destination: string;
+  level: string;
+  tracking_uri: string;
+  experiment_id: string;
+  mlflow_run_id: string;
+  trace_id: string | null;
+  spans: number;
+  assessments: number;
+  replaced: string[];
+  grant_id: string;
+}
+
+export interface EvidenceReplayResponse {
+  run_id: string;
+  level: string;
+  items: LiveFeedItem[];
+  total: number;
+  truncated: boolean;
+  grant_id: string;
+}

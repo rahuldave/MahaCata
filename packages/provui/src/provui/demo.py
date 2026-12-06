@@ -198,7 +198,7 @@ def seed_demo(
         tour_exp_links: list[tuple[str, str, str, str]] = []
         for entry in list_tours():
             t_uri = tour_app_uri(entry, org=org, team="tours", env=env)
-            base_manifest = tour_to_app_manifest(entry, owner="mahacata")
+            base_manifest = tour_to_app_manifest(entry, owner=org)
             default_exp: str | None = None
             if entry.id in _TOUR_EXPERIMENTS:
                 exp_tail, exp_type, exp_desc = _TOUR_EXPERIMENTS[entry.id]

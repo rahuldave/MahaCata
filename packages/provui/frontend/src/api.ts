@@ -16,6 +16,12 @@ import type {
   CreateRunResponse,
   DashboardSummary,
   DeleteElementResponse,
+  EvidenceMlflowResponse,
+  EvidenceOutputPreviewResponse,
+  EvidencePayloadResponse,
+  EvidenceReplayResponse,
+  EvidenceVerifyResponse,
+  EvidenceWorkspaceResponse,
   ExperimentCompareResponse,
   ExperimentDetailResponse,
   ExperimentDiffResponse,
@@ -364,11 +370,61 @@ export function showAgent(name: string): Promise<AgentDetailResponse> {
   return requestJson<AgentDetailResponse>(`/api/v1/agents/${encoded}`);
 }
 
-export function runTour(tourId: string, online = false): Promise<RunTourResponse> {
+export function runTour(tourId: string, online = false, appUri?: string): Promise<RunTourResponse> {
   return requestJson<RunTourResponse>(`/api/v1/tours/${encodeURIComponent(tourId)}/run`, {
     method: "POST",
-    body: JSON.stringify({ online }),
+    body: JSON.stringify({ online, ...(appUri ? { app_uri: appUri } : {}) }),
   });
+}
+
+export function fetchEvidenceWorkspace(runId: string): Promise<EvidenceWorkspaceResponse> {
+  return requestJson<EvidenceWorkspaceResponse>(`/api/v1/evidence/runs/${encodeURIComponent(runId)}`);
+}
+
+export function fetchEvidencePayload(runId: string, sha256: string): Promise<EvidencePayloadResponse> {
+  return requestJson<EvidencePayloadResponse>(
+    `/api/v1/evidence/runs/${encodeURIComponent(runId)}/payloads/${encodeURIComponent(sha256)}`,
+  );
+}
+
+export function fetchEvidenceOutputPreview(runId: string, relPath: string): Promise<EvidenceOutputPreviewResponse> {
+  const encodedPath = relPath.split("/").map(encodeURIComponent).join("/");
+  return requestJson<EvidenceOutputPreviewResponse>(
+    `/api/v1/evidence/runs/${encodeURIComponent(runId)}/outputs/${encodedPath}`,
+  );
+}
+
+export function evidenceOutputDownloadUrl(runId: string, relPath: string): string {
+  const encodedPath = relPath.split("/").map(encodeURIComponent).join("/");
+  return `/api/v1/evidence/runs/${encodeURIComponent(runId)}/outputs/${encodedPath}?download=true`;
+}
+
+export function verifyRunEvidence(
+  runId: string,
+  payload?: { bundle?: string | null; require_bundle?: boolean },
+): Promise<EvidenceVerifyResponse> {
+  return requestJson<EvidenceVerifyResponse>(`/api/v1/evidence/runs/${encodeURIComponent(runId)}/verify`, {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export function exportRunToMlflow(runId: string, level?: string): Promise<EvidenceMlflowResponse> {
+  return requestJson<EvidenceMlflowResponse>(`/api/v1/evidence/runs/${encodeURIComponent(runId)}/mlflow`, {
+    method: "POST",
+    body: JSON.stringify(level ? { level } : {}),
+  });
+}
+
+export function fetchEvidenceReplay(
+  runId: string,
+  level: "names" | "usage" | "bodies",
+  limit = 500,
+): Promise<EvidenceReplayResponse> {
+  const params = new URLSearchParams({ level, limit: String(limit) });
+  return requestJson<EvidenceReplayResponse>(
+    `/api/v1/evidence/runs/${encodeURIComponent(runId)}/replay?${params.toString()}`,
+  );
 }
 
 export async function streamSse(
