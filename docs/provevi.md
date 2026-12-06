@@ -91,7 +91,7 @@ How the store writes:
 - **Each event is a row as it happens.** The row is committed only once the line is also in the run's `events.jsonl`. If the file write or the commit fails, both are taken back, and the recorder counts the event as lost. If the process dies between the two, the file holds one more line than the rows, and the check against the store reports it.
 - **The run folder holds the same files as the `file` store.** So the bundle that provrun commits is the same in both stores. The payload bytes live only in the run's `payloads/` folder, and the table records their hash, size and place.
 - **Many runs can write one file at once,** from threads or from processes. A writer waits up to a minute for another one.
-- **The file records its schema version.** Opening a file to write brings an older version up to date, one step at a time. A file of a newer provevi is refused. Version 1 called each agent class an experiment. Version 2 moves those rows to the agent tables, and fills each run's agent version from its events. Version 3 adds optional `app_uri` and `app_sha256` on runs, and `app_uri` and `exp_type` on experiments and experiment versions.
+- **The file records its schema version.** Opening a file to write brings an older version up to date, one step at a time. A file of a newer provevi is refused. Version 1 called each agent class an experiment. Version 2 moves those rows to the agent tables, and fills each run's agent version from its events. Version 3 adds optional `app_uri` and `app_sha256` on runs, and `app_uri` and `exp_type` on experiments and experiment versions. Version 4 adds `provevi_assessment_meta` and `provevi_pairwise` for structured assessment metadata and blind A/B pairwise comparisons.
 - **`SqliteStore(path, create=False)` only reads.** It writes nothing, and refuses a missing file, a file that holds no provevi evidence, and a file of another schema version. `prove` opens the store this way.
 - **provevi uses SQLite's WAL mode only.** A writer puts the file in WAL mode, which stays in the file. Every connection checks it, and a file in any other mode is refused. Even to read, SQLite writes a side file next to a WAL file, so the file's folder must be writable.
 - **A copy may leave WAL mode.** A copy made with `VACUUM INTO` is in another mode, so `prove` refuses it. Open the copy once to write, as `SqliteStore(path)` or `provr run` does, and it is in WAL mode again. A copy in a folder you cannot write must first be copied to one you can.
@@ -112,7 +112,9 @@ How the store writes:
 | `provevi_events` | Each event: its line, and its fields as columns, with the trace and span IDs. |
 | `provevi_event_refs` | Each URI that an event names. |
 | `provevi_payloads` | The SHA-256, size and place of each payload. |
-| `provevi_assessments` | Judgements on a run or an event. Nothing writes this table yet. |
+| `provevi_assessments` | Judgements on a run or a span, written by `record_assessment()` and queried by `assessments()`. |
+| `provevi_assessment_meta` | Optional structured metadata JSON for an assessment (such as scale bounds, rubric text or `judge_run_id`). |
+| `provevi_pairwise` | Blind A/B pairwise comparison votes between two runs, written by `record_pairwise()` and ranked by `elo_ratings()`. |
 | `provevi_grants`, `provevi_refusals`, `provevi_inputs`, `provevi_outputs` | Views over the events. |
 
 The agent's `settings` may hold secrets, so the run's settings and the agent's versions leave them out. The `run_created` event still holds the whole spec, in the file as in `events.jsonl`.
@@ -147,6 +149,14 @@ The store answers questions across runs:
 | `run(run_id)` | The run's row, with its settings as `params`. |
 | `access(run_id)` | The grants and refusals of a run, in order. |
 | `inputs(run_id)` | The inputs that a run staged, with their pinned URIs. |
+| `child_runs(run_id)` | Run IDs whose `parent_run` equals `run_id`, ordered by start time. |
+| `record_assessment(...)` | Writes one assessment row (and optional metadata JSON) for a run or span without mutating run evidence. |
+| `assessments(...)` | Lists assessments filtered by `run_id`, `target_kind`, `target_id`, `name`, `source` or `experiment`. |
+| `delete_assessment(assessment_id)` | Deletes one assessment and its metadata by ID. |
+| `record_pairwise(...)` | Records one blind A/B comparison vote (`a`, `b`, `tie`, `both_bad`) in `provevi_pairwise`. |
+| `pairwise_votes(...)` | Lists pairwise votes filtered by `experiment`, `question_key` or `run_id`. |
+| `elo_ratings(experiment=None, group_by="agent")` | Ranks agents, models or runs by Elo rating from recorded pairwise votes. |
+| `summary(...)` | Aggregates run counts, tokens, offline USD cost, cache savings, latency percentiles, composite scores and Cohen's kappa. |
 
 ## Experiments and agent classes
 
@@ -389,7 +399,7 @@ The destination that matches gives the level. A place that no destination matche
 | Level | What the copy holds |
 |---|---|
 | `names` | The experiment, the run with its tags, the settings that are names, but no name that holds a URL, a password, a setting such as `token=`, a path from `/` or a path with more than one `/`, though a model's name may have more. A name such as `ns:model@tag` looks like `user:password@host`, so it stays out too. The copy holds each input's SHA-256, and the spans with their names, models and IDs. A part of the experiment's name that is not a name, such as an agent called with free text, shows as the part's label, such as `agent` or `project`. A name whose whole looks like a path, such as `home/someone/.ssh/id_rsa`, shows as its labels and a short hash of it, such as `org/team/env/project/name-1a2b3c4d`. So two such experiments stay apart. An input whose name is not a name is called `input`. |
-| `usage` | Also the token counts on the spans, and the counts of tokens and calls as the run's metrics. |
+| `usage` | Also the token counts (`input_tokens`, `output_tokens`, `cached_tokens`, `reasoning_tokens`) and offline USD costs (`cost_usd` as `mlflow.llm.cost`, `saved_cache_cost_usd`) on the spans, and the counts of tokens, calls and costs as the run's metrics. |
 | `bodies` | Also every other setting, each input's URIs, each step's data and URIs, the request and response of each model call, and the events that had no span, as events of the root span. |
 
 The store's assessments of the run and of its spans go onto the trace. Below `bodies`, an assessment whose name is not a name stays out, and one whose author is not a name shows `provevi` as its author. Its value goes in at `names` if it is a name or a yes or no, and at `usage` if it is a number too. A rationale goes only with `bodies`.

@@ -1,0 +1,564 @@
+"""Tests for provevi v4 evaluation schema, assessments, pairwise Elo, summary rollups and MLflow cost copy."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+import provevi
+from provevi import (
+    EvidenceEvent,
+    ProveviError,
+    RunNotFound,
+    SCHEMA_VERSION,
+    SqliteStore,
+    TelemetryPolicy,
+    cohens_kappa,
+    compute_elo,
+    numeric_score,
+    parse_assessment_value,
+    percentile,
+    shown_at,
+    verify_run,
+)
+from provevi.mlflow_copy import copy_run
+
+
+def _write_cost_run(
+    store: SqliteStore,
+    runs_root: Path,
+    run_id: str,
+    *,
+    org: str = "acme",
+    domain: str = "risk",
+    env: str = "dev",
+    actor: str = "alice@example.com",
+    agent: str = "analyst",
+    model: str = "openai/gpt-4o-mini",
+    experiment: str | None = "experiment://acme/risk/dev/qa",
+    app: str | None = "app://acme/risk/dev/suite",
+    parent_run: str | None = None,
+    status: str = "completed",
+    started_at: str = "2026-12-06T00:00:00.000000Z",
+    ended_at: str = "2026-12-06T00:00:01.500000Z",
+    input_tokens: int = 1000,
+    output_tokens: int = 200,
+    cached_tokens: int = 400,
+    reasoning_tokens: int = 50,
+    cost_usd: float = 0.00024,
+    saved_cache_cost_usd: float = 0.00003,
+) -> tuple[Path, str]:
+    """Write a valid sealed run with model_called cost/cache/reasoning fields into store."""
+    folder = runs_root / run_id
+    ev_dir = folder / "evidence"
+    out_dir = folder / "output"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    resp = out_dir / "response.txt"
+    resp.write_text(f"answer from {agent}", encoding="utf-8")
+
+    writer = store.open_run(run_id, ev_dir)
+    prev = None
+    seq = 0
+
+    def emit(ev_type: str, time_s: str, data: dict, *, refs: tuple[str, ...] = (), component: str = "RunContext"):
+        nonlocal prev, seq
+        ev = EvidenceEvent(
+            run_id=run_id,
+            seq=seq,
+            time=time_s,
+            type=ev_type,
+            component=component,
+            actor=actor,
+            refs=refs,
+            data=data,
+            prev=prev,
+        )
+        line = ev.line()
+        writer.append(line)
+        prev = provevi.sha256_bytes(line.encode())
+        seq += 1
+        return ev
+
+    trace_hex = provevi.sha256_bytes(f"trace:{run_id}".encode())[:32]
+    root_hex = provevi.sha256_bytes(f"root:{run_id}".encode())[:16]
+    span_id = provevi.sha256_bytes(f"model:{run_id}".encode())[:16]
+
+    created_data: dict = {
+        "org": org,
+        "domain": domain,
+        "env": env,
+        "agent": agent,
+        "mode": "lenient",
+        "trace_id": trace_hex,
+        "span_id": root_hex,
+        "spec": {
+            "name": agent,
+            "backend": "litellm",
+            "model": model,
+            "prompt": "Summarize revenue.",
+            "instructions": "Be concise.",
+            "inputs": [],
+            "tools": [],
+            "settings": {},
+            "limits": {},
+            "stream": False,
+        },
+    }
+    if experiment:
+        created_data["experiment"] = experiment
+        created_data["experiment_pin"] = f"{experiment}?at=commit:abc1234"
+        created_data["experiment_sha256"] = "e" * 64
+    if app:
+        created_data["app"] = app
+        created_data["app_sha256"] = "a" * 64
+    if parent_run:
+        created_data["parent_run"] = parent_run
+
+    emit("run_created", started_at, created_data)
+    emit(
+        "model_called",
+        "2026-12-06T00:00:00.800000Z",
+        {
+            "trace_id": trace_hex,
+            "span_id": span_id,
+            "parent_span_id": root_hex,
+            "started_at": "2026-12-06T00:00:00.200000Z",
+            "model": model,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached_tokens": cached_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "cost_usd": cost_usd,
+            "saved_cache_cost_usd": saved_cache_cost_usd,
+            "finish_reason": "stop",
+        },
+        component="LiteLLMBackend",
+    )
+    out_bytes = resp.read_bytes()
+    emit(
+        "output_artifact_created",
+        "2026-12-06T00:00:01.000000Z",
+        {"path": "/output/response.txt", "size": len(out_bytes), "sha256": provevi.sha256_bytes(out_bytes)},
+        refs=(f"run://{org}/{domain}/{env}/{run_id}/output/response.txt",),
+    )
+    end_type = f"run_{status}" if status in ("completed", "failed", "cancelled") else "run_completed"
+    emit(end_type, ended_at, {"trace_id": trace_hex, "span_id": root_hex})
+    writer.seal({"run_id": run_id, "events": seq, "last": prev, "mode": "lenient", "complete": True, "payloads": []})
+    return folder, span_id
+
+
+def test_evals_statistics_helpers() -> None:
+    assert parse_assessment_value(None) is None
+    assert parse_assessment_value("0.85") == 0.85
+    assert parse_assessment_value("not-json") == "not-json"
+
+    assert numeric_score(True) == 1.0
+    assert numeric_score(False) == 0.0
+    assert numeric_score(4, scale_min=1.0, scale_max=5.0) == 0.75
+    assert numeric_score(2.0, scale_min=1.0, scale_max=1.0) == 1.0
+    assert numeric_score(float("nan")) is None
+    assert numeric_score("PASS") == 1.0
+    assert numeric_score("no") == 0.0
+    assert numeric_score("0.4") == 0.4
+    assert numeric_score("unknown") is None
+    assert numeric_score({"a": 1}) is None
+
+    assert percentile([], 50.0) is None
+    assert percentile([42.0], 95.0) == 42.0
+    assert percentile([10.0, 20.0, 30.0, 40.0], 50.0) == 25.0
+    assert percentile([10.0, 20.0, 30.0, 40.0], 0.0) == 10.0
+    assert percentile([10.0, 20.0, 30.0, 40.0], 100.0) == 40.0
+
+    assert cohens_kappa([])["kappa"] is None
+    assert cohens_kappa([("pass", "pass"), ("pass", "pass")])["kappa"] == 1.0
+    # Degenerate zero-denominator with non-perfect agreement returns 0.0
+    assert cohens_kappa([("a", "b")])["kappa"] == 0.0
+    k_res = cohens_kappa([("pass", "pass"), ("pass", "pass"), ("fail", "fail"), ("pass", "fail")])
+    assert k_res["n"] == 4 and 0.0 < k_res["kappa"] < 1.0
+    assert k_res["confusion_matrix"]["pass"]["fail"] == 1
+
+    elo = compute_elo(
+        [
+            {"player_a": "m1", "player_b": "m2", "winner": "a"},
+            {"player_a": "m1", "player_b": "m2", "winner": "b"},
+            {"player_a": "m1", "player_b": "m2", "winner": "tie"},
+            {"player_a": "m1", "player_b": "m2", "winner": "both_bad"},
+            {"player_a": "m1", "player_b": "m1", "winner": "a"},  # ignored
+            {"player_a": "m1", "player_b": "m2", "winner": "invalid"},  # ignored
+        ]
+    )
+    assert len(elo) == 2 and all(r["matches"] == 4 for r in elo)
+    assert sum(r["both_bad"] for r in elo) == 2
+
+
+def test_sqlite_v4_assessments_pairwise_elo_summary_and_mlflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "evidence.db"
+    runs_root = tmp_path / "runs"
+    store = SqliteStore(db_path)
+    assert SCHEMA_VERSION == 4
+
+    # Empty store summary & elo return clean defaults.
+    empty_sum = store.summary()
+    assert empty_sum["total_runs"] == 0 and empty_sum["by_group"] == []
+    assert store.elo_ratings() == []
+
+    f1, s1 = _write_cost_run(
+        store,
+        runs_root,
+        "run-20261206T000001Z-aaaaaaaa",
+        agent="setup-fast",
+        model="openai/gpt-4o-mini",
+        started_at="2026-12-06T00:00:00.000000Z",
+        ended_at="2026-12-06T00:00:01.000000Z",
+        cost_usd=0.0002,
+        saved_cache_cost_usd=0.00005,
+    )
+    f2, _s2 = _write_cost_run(
+        store,
+        runs_root,
+        "run-20261206T000002Z-bbbbbbbb",
+        agent="setup-strong",
+        model="anthropic/claude-sonnet-4",
+        parent_run="run-20261206T000001Z-aaaaaaaa",
+        started_at="2026-12-06T00:00:02.000000Z",
+        ended_at="2026-12-06T00:00:04.000000Z",
+        cost_usd=0.005,
+        saved_cache_cost_usd=0.0004,
+    )
+    _f3, _s3 = _write_cost_run(
+        store,
+        runs_root,
+        "run-20261206T000003Z-cccccccc",
+        agent="setup-strong",
+        model="anthropic/claude-sonnet-4",
+        status="failed",
+        started_at="2026-12-06T00:00:05.000000Z",
+        ended_at="bad-timestamp",
+        cost_usd=0.001,
+    )
+
+    assert store.child_runs("run-20261206T000001Z-aaaaaaaa") == ["run-20261206T000002Z-bbbbbbbb"]
+
+    # Record run and span assessments with and without metadata, plus validation checks.
+    a1 = store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000001Z-aaaaaaaa",
+        name="accuracy",
+        value=0.8,
+        rationale="mostly right",
+        source="human",
+        created_by="alice@example.com",
+        metadata={"scale_min": 0.0, "scale_max": 1.0},
+    )
+    store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000001Z-aaaaaaaa",
+        name="accuracy",
+        value=0.8,
+        rationale="judge agrees",
+        source="judge",
+        created_by="gpt-4o",
+        metadata={"judge_run_id": "run-judge-1", "scale_min": 0.0, "scale_max": 1.0},
+    )
+    store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000002Z-bbbbbbbb",
+        name="accuracy",
+        value=5,
+        source="human",
+        created_by="alice@example.com",
+        metadata={"scale_min": 1.0, "scale_max": 5.0},
+    )
+    store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000002Z-bbbbbbbb",
+        name="accuracy",
+        value=4,
+        source="judge",
+        created_by="gpt-4o",
+        metadata={"scale_min": 1.0, "scale_max": 5.0},
+    )
+    a_span = store.record_assessment(
+        target_kind="span",
+        target_id=s1,
+        name="grounded",
+        value=True,
+        source="code",
+        created_by="rule-check",
+    )
+    assert a1["id"].startswith("asmt-") and a_span["metadata"] == {}
+
+    # Query filters
+    assert len(store.assessments(run_id="run-20261206T000001Z-aaaaaaaa")) == 3
+    assert len(store.assessments(target_kind="span", target_id=s1, name="grounded", source="code")) == 1
+    assert len(store.assessments(experiment="experiment://acme/risk/dev/qa")) == 5
+
+    # Delete assessment
+    assert store.delete_assessment(a_span["id"]) is True
+    assert store.delete_assessment("asmt-missing") is False
+
+    # Reject non-finite float values in assessment value or metadata
+    with pytest.raises(ProveviError, match="non-finite"):
+        store.record_assessment(
+            target_kind="run", target_id="run-20261206T000001Z-aaaaaaaa", name="m", value=float("nan")
+        )
+    with pytest.raises(ProveviError, match="non-finite"):
+        store.record_assessment(
+            target_kind="run", target_id="run-20261206T000001Z-aaaaaaaa", name="m", value=[float("inf")]
+        )
+    with pytest.raises(ProveviError, match="non-finite"):
+        store.record_assessment(
+            target_kind="run",
+            target_id="run-20261206T000001Z-aaaaaaaa",
+            name="m",
+            value=1.0,
+            metadata={"bad": float("nan")},
+        )
+
+    # Record None-valued assessment (skipped in agreement), bool/string equivalence & bool scale bound
+    store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000001Z-aaaaaaaa",
+        name="nullable_metric",
+        value=None,
+        source="human",
+    )
+    store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000001Z-aaaaaaaa",
+        name="bool_metric",
+        value=True,
+        source="human",
+        metadata={"scale_min": False, "scale_max": True},
+    )
+    store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000001Z-aaaaaaaa",
+        name="bool_metric",
+        value="TRUE",
+        source="judge",
+    )
+    store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000002Z-bbbbbbbb",
+        name="bool_metric",
+        value="pass",
+        source="human",
+    )
+    store.record_assessment(
+        target_kind="run",
+        target_id="run-20261206T000002Z-bbbbbbbb",
+        name="bool_metric",
+        value="pass",
+        source="judge",
+    )
+
+    # Validation errors on record_assessment
+    with pytest.raises(ProveviError, match="target_kind"):
+        store.record_assessment(target_kind="other", target_id="r1", name="m", value=1)
+    with pytest.raises(ProveviError, match="target_id"):
+        store.record_assessment(target_kind="run", target_id="", name="m", value=1)
+    with pytest.raises(ProveviError, match="assessment name"):
+        store.record_assessment(target_kind="run", target_id="r1", name="", value=1)
+    with pytest.raises(ProveviError, match="source"):
+        store.record_assessment(target_kind="run", target_id="r1", name="m", value=1, source="bogus")
+    with pytest.raises(ProveviError, match="metadata"):
+        store.record_assessment(target_kind="run", target_id="r1", name="m", value=1, metadata="bad")  # type: ignore[arg-type]
+    with pytest.raises(RunNotFound):
+        store.record_assessment(target_kind="run", target_id="run-missing", name="m", value=1)
+    with pytest.raises(ProveviError, match="no span"):
+        store.record_assessment(target_kind="span", target_id="span-missing", name="m", value=1)
+
+    # Pairwise votes & Elo ratings
+    v1 = store.record_pairwise(
+        question_key="q1",
+        run_a="run-20261206T000001Z-aaaaaaaa",
+        run_b="run-20261206T000002Z-bbbbbbbb",
+        winner="b",
+        rationale="clearer citations",
+        created_by="alice@example.com",
+    )
+    assert v1["id"].startswith("pair-") and v1["experiment_id"] == "acme/risk/dev/qa"
+    assert (
+        len(store.pairwise_votes(experiment="experiment://acme/risk/dev/qa", question_key="q1", run_id=v1["run_a"]))
+        == 1
+    )
+
+    elo_agent = store.elo_ratings(experiment="experiment://acme/risk/dev/qa", group_by="agent")
+    assert elo_agent[0]["player"] == "acme/risk/dev/setup-strong" and elo_agent[0]["rating"] > 1500.0
+    elo_model = store.elo_ratings(group_by="model")
+    assert elo_model[0]["player"] == "anthropic/claude-sonnet-4"
+    elo_run = store.elo_ratings(group_by="run")
+    assert elo_run[0]["player"] == "run-20261206T000002Z-bbbbbbbb"
+
+    with pytest.raises(ProveviError, match="group_by"):
+        store.elo_ratings(group_by="invalid")
+    with pytest.raises(ProveviError, match="question_key"):
+        store.record_pairwise(question_key="", run_a=v1["run_a"], run_b=v1["run_b"], winner="a")
+    with pytest.raises(ProveviError, match="winner"):
+        store.record_pairwise(question_key="q1", run_a=v1["run_a"], run_b=v1["run_b"], winner="nope")
+    with pytest.raises(ProveviError, match="distinct"):
+        store.record_pairwise(question_key="q1", run_a=v1["run_a"], run_b=v1["run_a"], winner="a")
+    with pytest.raises(RunNotFound):
+        store.record_pairwise(question_key="q1", run_a="run-missing", run_b=v1["run_b"], winner="a")
+    with pytest.raises(RunNotFound):
+        store.record_pairwise(question_key="q1", run_a=v1["run_a"], run_b="run-missing", winner="a")
+
+    # Summary rollups with filters, cost, tokens, latency p50/p95 and Cohen's kappa
+    # Also verify tz-naive started_at / tz-aware ended_at does not crash _duration_ms.
+    _f_naive, _ = _write_cost_run(
+        store,
+        runs_root,
+        "run-20261206T000005Z-eeeeeeee",
+        agent="setup-fast",
+        started_at="2026-12-06T00:00:00.000000",
+        ended_at="2026-12-06T00:00:01.000000Z",
+        cost_usd=0.0,
+        saved_cache_cost_usd=0.0,
+        cached_tokens=0,
+        reasoning_tokens=0,
+    )
+    summ = store.summary(
+        org="acme",
+        domain="risk",
+        env="dev",
+        app="app://acme/risk/dev/suite",
+        experiment="experiment://acme/risk/dev/qa",
+        actor="alice@example.com",
+    )
+    assert summ["total_runs"] == 4
+    assert summ["status_counts"] == {"completed": 3, "failed": 1}
+    assert summ["tokens"]["cached_tokens"] == 1200 and summ["tokens"]["reasoning_tokens"] == 150
+    assert summ["cost"]["total_cost_usd"] == pytest.approx(0.0062)
+    assert summ["latency_ms"]["count"] == 3 and summ["latency_ms"]["p50"] == 1000.0
+    assert len(summ["by_group"]) == 2
+    assert summ["agreement"]["accuracy"]["n"] == 2
+    assert summ["agreement"]["bool_metric"]["kappa"] == 1.0
+    assert "nullable_metric" not in summ["agreement"]
+
+    # Immutable run evidence still verifies cleanly after assessments & pairwise writes!
+    assert provevi.verify(f1 / "evidence", "run-20261206T000001Z-aaaaaaaa") == []
+    assert provevi.verify(store.read_run("run-20261206T000001Z-aaaaaaaa"), "run-20261206T000001Z-aaaaaaaa") == []
+    assert provevi.verify_outputs(f1) == []
+    f_plain, _ = _write_cost_run(
+        store,
+        runs_root,
+        "run-20261206T000004Z-dddddddd",
+        agent="setup-plain",
+        experiment=None,
+        app=None,
+        started_at="2026-12-06T00:00:00.000000",
+        ended_at="2026-12-06T00:00:02.000000",
+    )
+    store.record_assessment(target_kind="run", target_id="run-20261206T000004Z-dddddddd", name="ok", value=True)
+    assert verify_run(f_plain, store=store).ok is True
+    # Cover naive timestamps and missing ended_at in summary latency calculation.
+    store._execute_write(
+        [("UPDATE provevi_runs SET ended_at = NULL WHERE run_id = ?", ("run-20261206T000003Z-cccccccc",))]
+    )
+    summ_all = store.summary(org="acme")
+    assert summ_all["latency_ms"]["count"] == 4
+
+    # Read-only store refuses writes cleanly.
+    ro = SqliteStore(db_path, create=False)
+    with pytest.raises(ProveviError, match="read-only"):
+        ro.record_assessment(target_kind="run", target_id=v1["run_a"], name="x", value=1)
+
+    # _execute_write surfaces sqlite connect/write errors as ProveviError and re-raises non-sqlite errors.
+    with pytest.raises(ProveviError, match="cannot write"):
+        store._execute_write([("INSERT INTO nonexistent_table VALUES (?)", (1,))])
+    with pytest.raises(TypeError):
+        store._execute_write([(123, ())])  # type: ignore[list-item]
+    with monkeypatch.context() as mp:
+        mp.setattr("provevi.sqlite.connect", lambda _p: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+        with pytest.raises(ProveviError, match="cannot open"):
+            store._execute_write([("SELECT 1", ())])
+
+    # live.shown_at exposes cost/cache/reasoning at usage & bodies, hides at names, and preserves usage JSON strings.
+    model_ev = next(
+        EvidenceEvent.from_line(line)
+        for line in store.read_run(v1["run_a"]).lines()
+        if json.loads(line)["type"] == "model_called"
+    )
+    at_names = shown_at(model_ev, "names")
+    at_usage = shown_at(model_ev, "usage")
+    assert at_names is not None and "cost_usd" not in at_names["data"] and "cached_tokens" not in at_names["data"]
+    assert at_usage is not None and at_usage["data"]["cost_usd"] == 0.0002 and at_usage["data"]["cached_tokens"] == 400
+    span_ev = EvidenceEvent(
+        run_id="r1",
+        seq=1,
+        time="2026-12-06T00:00:00Z",
+        type="span_recorded",
+        component="otel",
+        actor="a",
+        data={
+            "name": "chat",
+            "attributes": {
+                "mlflow.llm.cost": '{"total_cost": 0.001}',
+                "gen_ai.usage.cost": {"total_cost": 0.002},
+                "gen_ai.usage.secret_dict": {"sk-12345678901234567890": 1},
+                "gen_ai.usage.secret_url": '{"https://user:pw@host/x": 1}',
+                "gen_ai.usage.secret_key": '{"sk-12345678901234567890": 1}',
+                "gen_ai.usage.secret_path": '{"/etc/passwd": 1}',
+                "gen_ai.usage.bad_nan_str": '{"cost": NaN}',
+                "gen_ai.usage.bad_nan_dict": {"cost": float("nan")},
+                "gen_ai.usage.bad_inf_dict": {"cost": float("inf")},
+            },
+        },
+    )
+    span_usage = shown_at(span_ev, "usage")
+    assert span_usage is not None
+    assert span_usage["data"]["attributes"] == {
+        "mlflow.llm.cost": '{"total_cost": 0.001}',
+        "gen_ai.usage.cost": {"total_cost": 0.002},
+    }
+    nan_model_ev = EvidenceEvent(
+        run_id="r1",
+        seq=2,
+        time="2026-12-06T00:00:00Z",
+        type="model_called",
+        component="llm",
+        actor="a",
+        data={"model": "openai/gpt-4o-mini", "cost_usd": float("nan"), "input_tokens": 5},
+    )
+    nan_usage = shown_at(nan_model_ev, "usage")
+    assert nan_usage is not None and "cost_usd" not in nan_usage["data"] and nan_usage["data"]["input_tokens"] == 5
+
+    # mlflow_copy logs cost_usd (mlflow.llm.cost dict), saved_cache_cost_usd, cached_tokens, reasoning_tokens at usage
+    # AND maps source="judge" to LLM_JUDGE without double-encoding llm_cost!
+    ml_uri = f"sqlite:///{tmp_path / 'mlflow.db'}"
+    pol = TelemetryPolicy.from_dict(
+        {"version": 1, "destinations": {"ml": {"kind": "mlflow", "endpoint": ml_uri, "receives": "usage"}}}
+    )
+    copied = copy_run(store, v1["run_a"], pol, environ={"MLFLOW_TRACKING_URI": ml_uri}, folder=f1 / "evidence")
+    assert copied.mlflow_run_id and copied.spans >= 2 and copied.assessments >= 2
+
+    import mlflow
+
+    ml_client = mlflow.MlflowClient(tracking_uri=ml_uri)
+    trace = ml_client.get_trace(copied.trace_id)
+    assert trace is not None
+    cost_spans = [s for s in trace.data.spans if s.attributes.get("mlflow.llm.cost") is not None]
+    assert len(cost_spans) == 1 and cost_spans[0].attributes["mlflow.llm.cost"] == {"total_cost": 0.0002}
+    judge_asmts = [a for a in trace.info.assessments if a.source.source_type == "LLM_JUDGE"]
+    assert len(judge_asmts) >= 1
+
+    # Re-open SQLite DB directly to confirm metrics & spans.total_cost were persisted in MLflow.
+    ml_conn = sqlite3.connect(str(tmp_path / "mlflow.db"))
+    try:
+        metric_keys = {
+            r[0] for r in ml_conn.execute("SELECT key FROM metrics WHERE run_uuid = ?", (copied.mlflow_run_id,))
+        }
+        span_costs = [
+            r[0]
+            for r in ml_conn.execute("SELECT total_cost FROM spans WHERE trace_id = ?", (copied.trace_id,))
+            if r[0] is not None
+        ]
+    finally:
+        ml_conn.close()
+    assert {"cost_usd", "saved_cache_cost_usd", "cached_tokens", "reasoning_tokens"} <= metric_keys
+    assert span_costs == [pytest.approx(0.0002)]

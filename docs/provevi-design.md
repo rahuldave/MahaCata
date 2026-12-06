@@ -186,9 +186,11 @@ MLflow holds traces well, but most of a run is not a trace. MLflow has no natura
 | `provevi_events` | Every evidence event, with its hash-chain fields and its trace and span IDs. |
 | `provevi_event_refs` | One row per URI in an event, so that a search by URI is fast. |
 | `provevi_payloads` | The SHA-256, size and location of each payload. |
-| `provevi_assessments` | Judgements on an experiment, a run, an event or a span. |
+| `provevi_assessments` | Judgements on a run or a span, written through `SqliteStore.record_assessment()`. |
+| `provevi_assessment_meta` | Optional structured JSON metadata per assessment (Schema v4), such as scale bounds, rubric text or `judge_run_id`. |
+| `provevi_pairwise` | Blind A/B pairwise comparison votes between two runs (Schema v4), ranked through `SqliteStore.elo_ratings()`. |
 
-Grants, refusals, inputs and outputs are views over `provevi_events`, so the record has one copy. An experiment itself is a catalog object, and the tables keep only what the runs reported of it, as the section "Experiments, agents and workflows" says.
+Grants, refusals, inputs and outputs are views over `provevi_events`, so the record has one copy. Assessments and pairwise votes live in their own tables so adding or deleting evaluations never mutates `provevi_runs` or `provevi_events` and never breaks `verify_run()`. An experiment itself is a catalog object, and the tables keep only what the runs reported of it, as the section "Experiments, agents and workflows" says.
 
 ### The copy in MLflow
 

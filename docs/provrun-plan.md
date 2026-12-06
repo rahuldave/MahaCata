@@ -204,12 +204,18 @@ When this plan was written, the provcat cache kept one path for each store and k
 | `registry.py` | `load_backend` in `provrun.backends`, and `ToolRegistry` in `provrun.tools` | Keep the entry points. Rename the groups to `provrun.backends`, `provrun.stagers` and `provrun.tools`. |
 | Workspace protocol in the agent execution spec, section 2.8 | `RunSpec` folder layout | Keep `input/`, `output/` and `scratch/`. |
 
-These parts of the earlier runtime are not copied:
+These parts of the earlier runtime were adapted later on MahaCata's own provenance architecture (rather than copied verbatim):
 
-- the judge executors
+- **Cartesian sweeps and `depends_on` question DAGs** live in `provrun.sweep` (`SweepSpec`, `run_sweep`, `provr sweep`). Every cell runs through immutable `run_agent()`, stages upstream outputs from pinned bundle URIs (with `parent_run` linked), and reuses matching completed runs in `SqliteStore` for idempotent gap-fill.
+- **Judge passes** live in `run_judge_pass()`, running either a deterministic Python evaluator (`source="code"`) or an immutable `run_agent()` judge (`source="judge"`) and writing rows into `provevi_assessments`.
+- **Offline cost, cache savings and reasoning token accounting** live in `provrun.cost`, writing `cost_usd`, `saved_cache_cost_usd`, `cached_tokens` and `reasoning_tokens` into `model_called` events without network calls.
+- **Elo ratings, composite scores, Cohen's kappa and post-seal MLflow copies** live in `provevi` (`provevi.evals`, `SqliteStore` Schema v4 and `provevi.mlflow_copy`).
+
+These parts of the earlier runtime stay out:
+
+- live MLflow autologging (`mlflow.litellm.autolog()` and `mlflow.pydantic_ai.autolog()`)
 - the code that finds a file in `incoming/` from a file key
-- the question dependencies
-- MLflow, Elo and the scores
+- a separate mutable experiment database outside `provevi`
 
 ## Checks before each commit
 

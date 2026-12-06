@@ -35,6 +35,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from .. import otel, telemetry
+from ..cost import estimate_call_cost, extract_usage_details
 from . import InProcessBackend, Pieces, RunResult
 
 if TYPE_CHECKING:
@@ -156,11 +157,24 @@ def evidence_capability(
                 usage = response.usage
                 if response.model_name:
                     step.data["answered_by"] = response.model_name  # a FallbackModel names the one that answered
-                step.data.update(
-                    input_tokens=usage.input_tokens or 0,
-                    output_tokens=usage.output_tokens or 0,
-                    finish_reason=response.finish_reason,
-                )
+                details = extract_usage_details(usage)
+                usage_fields: dict[str, Any] = {
+                    "input_tokens": details["input_tokens"],
+                    "output_tokens": details["output_tokens"],
+                }
+                if details["cached_tokens"] > 0:
+                    usage_fields["cached_tokens"] = details["cached_tokens"]
+                if details["reasoning_tokens"] > 0:
+                    usage_fields["reasoning_tokens"] = details["reasoning_tokens"]
+                priced_model = response.model_name or request_context.model.model_name
+                cost_info = estimate_call_cost(priced_model, **details)
+                if (
+                    not cost_info
+                    and request_context.model.model_name
+                    and priced_model != request_context.model.model_name
+                ):
+                    cost_info = estimate_call_cost(request_context.model.model_name, **details)
+                step.data.update(usage_fields, **cost_info, finish_reason=response.finish_reason)
                 pieces.record(step.data)
                 # Every tool call the model asks for, valid or not. PydanticAI checks the
                 # arguments before a tool runs, so tool_called misses a bad one.

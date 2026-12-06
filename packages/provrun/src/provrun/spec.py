@@ -54,6 +54,7 @@ class AgentSpec:
     settings: dict[str, Any] = field(default_factory=dict)  # Model settings, for example temperature
     limits: dict[str, Any] = field(default_factory=dict)  # For example request_limit, retries, timeout in seconds
     stream: bool = False  # Ask for the reply in pieces; the evidence still records each whole response
+    output_schema: dict[str, Any] | None = None  # Optional JSON Schema mapping describing structured output
 
     def __post_init__(self):
         refused = sorted(k for k in self.settings if _SECRET_SETTING.search(k))
@@ -62,6 +63,8 @@ class AgentSpec:
                 f"agent spec: settings {refused} can carry a credential, and the spec goes into "
                 "the evidence; set the key in the environment of the provider instead"
             )
+        if self.output_schema is not None and not isinstance(self.output_schema, dict):
+            raise TypeError("agent spec: output_schema must be a JSON Schema mapping")
 
     @classmethod
     def from_dict(
@@ -83,6 +86,8 @@ class AgentSpec:
         for k in ("settings", "limits"):
             if k in d and not isinstance(d[k], dict):
                 raise TypeError(f"agent spec: {k} must be a mapping")
+        if d.get("output_schema") is not None and not isinstance(d["output_schema"], dict):
+            raise TypeError("agent spec: output_schema must be a JSON Schema mapping")
         if not isinstance(d.get("tools", []), list) or not all(isinstance(t, str) for t in d.get("tools", [])):
             raise TypeError("agent spec: tools must be a list of names")
         if not isinstance(d.get("inputs", []), list):
@@ -93,8 +98,11 @@ class AgentSpec:
     def to_dict(
         self,
     ) -> dict:  # Every field, the inputs as mappings too
-        "The spec as plain values, as run_created records it."
-        return asdict(self)
+        """The spec as plain values, as run_created records it."""
+        out = asdict(self)
+        if out.get("output_schema") is None:
+            out.pop("output_schema", None)
+        return out
 
 
 def check_uri(text, what: str) -> None:

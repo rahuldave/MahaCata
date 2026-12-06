@@ -36,23 +36,35 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import os
 import sqlite3
 import tempfile
 import threading
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from .errors import EvidenceError, ProveviError, RunNotFound
 from .checks import ENDINGS
+from .errors import EvidenceError, ProveviError, RunNotFound
+from .evals import (
+    ASSESSMENT_SOURCES,
+    PAIRWISE_WINNERS,
+    cohens_kappa,
+    compute_elo,
+    numeric_score,
+    parse_assessment_value,
+    percentile,
+)
 from .events import EvidenceEvent, canonical, now, sha256_bytes
 from .store import EvidenceStore, FileRunWriter, RunRecord, RunWriter
 
 __all__ = ["SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
 
 #: The schema version that this provevi writes.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _V1 = """
 CREATE TABLE provevi_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -221,6 +233,27 @@ def _v3_apps_and_types(conn: sqlite3.Connection) -> None:
             )
 
 
+_V4 = """
+CREATE TABLE provevi_assessment_meta (
+    assessment_id TEXT PRIMARY KEY,
+    metadata TEXT NOT NULL
+);
+CREATE INDEX provevi_assessments_target ON provevi_assessments (target_kind, target_id, name);
+CREATE TABLE provevi_pairwise (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT,
+    question_key TEXT NOT NULL,
+    run_a TEXT NOT NULL,
+    run_b TEXT NOT NULL,
+    winner TEXT NOT NULL,
+    rationale TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX provevi_pairwise_exp ON provevi_pairwise (experiment_id, question_key)
+"""
+
+
 #: The steps that bring a schema to each version, from the one before it.
 #: Each is a list of statements, so a later step may hold a trigger. A step
 #: may also hold a function of the connection, which moves data and changes
@@ -229,6 +262,7 @@ MIGRATIONS = {
     1: [st.strip() for st in _V1.split(";") if st.strip()],
     2: [st.strip() for st in _V2.split(";") if st.strip()] + [_v2_versions],
     3: [st.strip() for st in _V3.split(";") if st.strip()] + [_v3_apps_and_types],
+    4: [st.strip() for st in _V4.split(";") if st.strip()],
 }
 
 #: The settings of a run kept in provevi_run_params, taken from run_created.
@@ -869,6 +903,598 @@ class SqliteStore(EvidenceStore):
             "SELECT seq, uri, pinned, sha256, agent_path FROM provevi_inputs WHERE run_id = ? ORDER BY seq", (run_id,)
         )
         return [dict(r) for r in rows]
+
+    def child_runs(
+        self,
+        run_id: str,  # Parent run ID
+    ) -> list[str]:  # Child run IDs ordered by start time
+        """List run IDs whose parent_run equals run_id."""
+        rows = self._query(
+            "SELECT run_id FROM provevi_runs WHERE parent_run = ? ORDER BY started_at, run_id",
+            (run_id,),
+        )
+        return [r[0] for r in rows]
+
+    def _execute_write(self, statements: list[tuple[str, tuple]]) -> int:
+        """Run parameterized write statements in one IMMEDIATE transaction and return last rowcount."""
+        if not self.create:
+            raise ProveviError(f"evidence store {self.path} was opened read-only; reopen with create=True to write")
+        try:
+            conn = connect(self.path)
+        except sqlite3.Error as e:
+            raise ProveviError(f"cannot open the evidence file {self.path}: {e}") from e
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            last_count = 0
+            for sql, args in statements:
+                cur = conn.execute(sql, args)
+                last_count = cur.rowcount
+            conn.execute("COMMIT")
+            return last_count
+        except BaseException as e:
+            _rollback(conn)
+            if isinstance(e, sqlite3.Error):
+                raise ProveviError(f"cannot write the evidence file {self.path}: {e}") from e
+            raise
+        finally:
+            conn.close()
+
+    def record_assessment(
+        self,
+        *,
+        target_kind: str,  # Either "run" or "span"
+        target_id: str,  # Run ID or span ID being assessed
+        name: str,  # Rubric or metric name, such as "accuracy"
+        value: Any,  # JSON-serializable score, boolean or categorical label
+        rationale: str | None = None,  # Optional explanation for the assessment
+        source: str = "human",  # Provenance source: human, judge, code or imported
+        created_by: str | None = None,  # Actor email or judge model identifier
+        metadata: dict[str, Any] | None = None,  # Optional structured metadata (scale, judge_run_id)
+        assessment_id: str | None = None,  # Optional explicit ID; None generates asmt-<hex>
+    ) -> dict[str, Any]:  # Recorded assessment dictionary
+        """Write one assessment row for a sealed or active run or span without mutating run evidence."""
+        if target_kind not in ("run", "span"):
+            raise ProveviError(f"target_kind must be 'run' or 'span', got {target_kind!r}")
+        if not isinstance(target_id, str) or not target_id.strip():
+            raise ProveviError("target_id must be a non-empty string")
+        if not isinstance(name, str) or not name.strip():
+            raise ProveviError("assessment name must be a non-empty string")
+        if source not in ASSESSMENT_SOURCES:
+            raise ProveviError(f"source must be one of {', '.join(ASSESSMENT_SOURCES)}, got {source!r}")
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ProveviError("assessment metadata must be a mapping")
+
+        def _check_finite(obj: Any, what: str) -> None:
+            """Reject non-finite float values (NaN/Infinity) before writing JSON."""
+            if isinstance(obj, float) and not math.isfinite(obj):
+                raise ProveviError(f"assessment {what} must not contain non-finite float values")
+            if isinstance(obj, dict):
+                for v in obj.values():
+                    _check_finite(v, what)
+            elif isinstance(obj, (list, tuple)):
+                for item in obj:
+                    _check_finite(item, what)
+
+        _check_finite(value, "value")
+        if metadata is not None:
+            _check_finite(metadata, "metadata")
+        tid = target_id.strip()
+        clean_name = name.strip()
+        if target_kind == "run":
+            if not self._query("SELECT 1 FROM provevi_runs WHERE run_id = ?", (tid,)):
+                raise RunNotFound(f"no run {tid!r} in {self.path}")
+        else:
+            if not self._query("SELECT 1 FROM provevi_events WHERE span_id = ?", (tid,)):
+                raise ProveviError(f"no span {tid!r} in {self.path}")
+        aid = (
+            assessment_id.strip()
+            if isinstance(assessment_id, str) and assessment_id.strip()
+            else f"asmt-{uuid.uuid4().hex[:12]}"
+        )
+        created_at = now()
+        encoded_value = canonical(value) if value is not None else None
+        stmts: list[tuple[str, tuple]] = [
+            (
+                "INSERT OR REPLACE INTO provevi_assessments "
+                "(id, target_kind, target_id, name, value, rationale, source, created_by, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (aid, target_kind, tid, clean_name, encoded_value, rationale, source, created_by, created_at),
+            )
+        ]
+        if metadata:
+            stmts.append(
+                (
+                    "INSERT OR REPLACE INTO provevi_assessment_meta (assessment_id, metadata) VALUES (?, ?)",
+                    (aid, canonical(metadata)),
+                )
+            )
+        else:
+            stmts.append(("DELETE FROM provevi_assessment_meta WHERE assessment_id = ?", (aid,)))
+        self._execute_write(stmts)
+        return {
+            "id": aid,
+            "target_kind": target_kind,
+            "target_id": tid,
+            "name": clean_name,
+            "value": value,
+            "rationale": rationale,
+            "source": source,
+            "created_by": created_by,
+            "created_at": created_at,
+            "metadata": dict(metadata) if metadata else {},
+        }
+
+    def assessments(
+        self,
+        *,
+        run_id: str | None = None,  # Filter to assessments on run_id or its spans
+        target_kind: str | None = None,  # Optional filter: "run" or "span"
+        target_id: str | None = None,  # Optional exact target ID filter
+        name: str | None = None,  # Optional metric name filter
+        source: str | None = None,  # Optional source filter (human, judge, code, imported)
+        experiment: str | None = None,  # Optional experiment URI or ID filter
+    ) -> list[dict[str, Any]]:  # Matching assessments ordered by created_at, id
+        """Query assessments with optional filters by run, target, metric name, source or experiment."""
+        clauses: list[str] = []
+        args: list[Any] = []
+        if run_id is not None:
+            clauses.append(
+                "((a.target_kind = 'run' AND a.target_id = ?) OR "
+                "(a.target_kind = 'span' AND a.target_id IN "
+                "(SELECT span_id FROM provevi_events WHERE run_id = ? AND span_id IS NOT NULL)))"
+            )
+            args.extend([run_id, run_id])
+        if target_kind is not None:
+            clauses.append("a.target_kind = ?")
+            args.append(target_kind)
+        if target_id is not None:
+            clauses.append("a.target_id = ?")
+            args.append(target_id)
+        if name is not None:
+            clauses.append("a.name = ?")
+            args.append(name)
+        if source is not None:
+            clauses.append("a.source = ?")
+            args.append(source)
+        if experiment is not None:
+            exp_id = experiment.split("?", 1)[0].removeprefix("experiment://").rstrip("/")
+            clauses.append(
+                "((a.target_kind = 'run' AND a.target_id IN "
+                "(SELECT run_id FROM provevi_runs WHERE experiment_id = ?)) OR "
+                "(a.target_kind = 'span' AND a.target_id IN "
+                "(SELECT e.span_id FROM provevi_events e JOIN provevi_runs r ON r.run_id = e.run_id "
+                "WHERE r.experiment_id = ? AND e.span_id IS NOT NULL)))"
+            )
+            args.extend([exp_id, exp_id])
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        rows = self._query(
+            "SELECT a.id, a.target_kind, a.target_id, a.name, a.value, a.rationale, a.source, "
+            "a.created_by, a.created_at, m.metadata "
+            "FROM provevi_assessments a "
+            "LEFT JOIN provevi_assessment_meta m ON m.assessment_id = a.id "
+            f"{where}ORDER BY a.created_at, a.id",
+            tuple(args),
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            meta = json.loads(r["metadata"]) if isinstance(r["metadata"], str) and r["metadata"] else {}
+            out.append(
+                {
+                    "id": r["id"],
+                    "target_kind": r["target_kind"],
+                    "target_id": r["target_id"],
+                    "name": r["name"],
+                    "value": parse_assessment_value(r["value"]),
+                    "rationale": r["rationale"],
+                    "source": r["source"],
+                    "created_by": r["created_by"],
+                    "created_at": r["created_at"],
+                    "metadata": meta,
+                }
+            )
+        return out
+
+    def delete_assessment(
+        self,
+        assessment_id: str,  # ID of the assessment to delete
+    ) -> bool:  # True if an assessment row was removed
+        """Delete one assessment and its metadata by ID."""
+        deleted = self._execute_write(
+            [
+                ("DELETE FROM provevi_assessment_meta WHERE assessment_id = ?", (assessment_id,)),
+                ("DELETE FROM provevi_assessments WHERE id = ?", (assessment_id,)),
+            ]
+        )
+        return deleted > 0
+
+    def record_pairwise(
+        self,
+        *,
+        question_key: str,  # Prompt or question identifier shared by both runs
+        run_a: str,  # First compared run ID
+        run_b: str,  # Second compared run ID
+        winner: str,  # One of PAIRWISE_WINNERS: a, b, tie, both_bad
+        experiment: str | None = None,  # Optional experiment URI or ID; defaults to run_a's experiment
+        rationale: str | None = None,  # Optional human or judge rationale
+        created_by: str | None = None,  # Actor or judge identifier
+        vote_id: str | None = None,  # Optional explicit ID; None generates pair-<hex>
+    ) -> dict[str, Any]:  # Recorded pairwise vote dictionary
+        """Record one blind A/B pairwise comparison vote between two runs."""
+        if not isinstance(question_key, str) or not question_key.strip():
+            raise ProveviError("question_key must be a non-empty string")
+        if winner not in PAIRWISE_WINNERS:
+            raise ProveviError(f"winner must be one of {', '.join(PAIRWISE_WINNERS)}, got {winner!r}")
+        if run_a == run_b:
+            raise ProveviError("pairwise vote requires two distinct run IDs")
+        row_a = self._query("SELECT experiment_id FROM provevi_runs WHERE run_id = ?", (run_a,))
+        if not row_a:
+            raise RunNotFound(f"no run {run_a!r} in {self.path}")
+        if not self._query("SELECT 1 FROM provevi_runs WHERE run_id = ?", (run_b,)):
+            raise RunNotFound(f"no run {run_b!r} in {self.path}")
+        exp_id = (
+            experiment.split("?", 1)[0].removeprefix("experiment://").rstrip("/")
+            if isinstance(experiment, str) and experiment.strip()
+            else row_a[0]["experiment_id"]
+        )
+        pid = vote_id.strip() if isinstance(vote_id, str) and vote_id.strip() else f"pair-{uuid.uuid4().hex[:12]}"
+        created_at = now()
+        self._execute_write(
+            [
+                (
+                    "INSERT OR REPLACE INTO provevi_pairwise "
+                    "(id, experiment_id, question_key, run_a, run_b, winner, rationale, created_by, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (pid, exp_id, question_key.strip(), run_a, run_b, winner, rationale, created_by, created_at),
+                )
+            ]
+        )
+        return {
+            "id": pid,
+            "experiment_id": exp_id,
+            "question_key": question_key.strip(),
+            "run_a": run_a,
+            "run_b": run_b,
+            "winner": winner,
+            "rationale": rationale,
+            "created_by": created_by,
+            "created_at": created_at,
+        }
+
+    def pairwise_votes(
+        self,
+        *,
+        experiment: str | None = None,  # Optional experiment URI or ID filter
+        question_key: str | None = None,  # Optional question key filter
+        run_id: str | None = None,  # Optional filter for votes involving run_id
+    ) -> list[dict[str, Any]]:  # Matching pairwise votes in chronological order
+        """List pairwise comparison votes with optional filters."""
+        clauses: list[str] = []
+        args: list[Any] = []
+        if experiment is not None:
+            exp_id = experiment.split("?", 1)[0].removeprefix("experiment://").rstrip("/")
+            clauses.append("experiment_id = ?")
+            args.append(exp_id)
+        if question_key is not None:
+            clauses.append("question_key = ?")
+            args.append(question_key)
+        if run_id is not None:
+            clauses.append("(run_a = ? OR run_b = ?)")
+            args.extend([run_id, run_id])
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        rows = self._query(
+            "SELECT id, experiment_id, question_key, run_a, run_b, winner, rationale, created_by, created_at "
+            f"FROM provevi_pairwise {where}ORDER BY created_at, id",
+            tuple(args),
+        )
+        return [dict(r) for r in rows]
+
+    def elo_ratings(
+        self,
+        *,
+        experiment: str | None = None,  # Optional experiment filter
+        group_by: str = "agent",  # Player key: "agent", "model" or "run"
+    ) -> list[dict[str, Any]]:  # Ranked Elo leaderboard rows
+        """Compute Elo ratings from recorded pairwise votes grouped by agent, model or run."""
+        if group_by not in ("agent", "model", "run"):
+            raise ProveviError(f"group_by must be 'agent', 'model' or 'run', got {group_by!r}")
+        votes = self.pairwise_votes(experiment=experiment)
+        if not votes:
+            return []
+        run_ids = sorted({v["run_a"] for v in votes} | {v["run_b"] for v in votes})
+        marks = ", ".join("?" for _ in run_ids)
+        labels: dict[str, str] = {}
+        if group_by == "run":
+            labels = {rid: rid for rid in run_ids}
+        elif group_by == "agent":
+            for r in self._query(
+                f"SELECT run_id, agent_id FROM provevi_runs WHERE run_id IN ({marks})", tuple(run_ids)
+            ):
+                labels[r["run_id"]] = r["agent_id"] or r["run_id"]
+        else:
+            for r in self._query(
+                f"SELECT run_id, value FROM provevi_run_params WHERE key = 'model' AND run_id IN ({marks})",
+                tuple(run_ids),
+            ):
+                val = parse_assessment_value(r["value"])
+                labels[r["run_id"]] = str(val) if val else r["run_id"]
+            for rid in run_ids:
+                labels.setdefault(rid, rid)
+        matches = [
+            {
+                "player_a": labels.get(v["run_a"], v["run_a"]),
+                "player_b": labels.get(v["run_b"], v["run_b"]),
+                "winner": v["winner"],
+            }
+            for v in votes
+        ]
+        return compute_elo(matches)
+
+    def summary(
+        self,
+        *,
+        org: str | None = None,  # Optional org filter
+        domain: str | None = None,  # Optional domain filter
+        env: str | None = None,  # Optional environment filter
+        app: str | None = None,  # Optional app:// URI filter
+        experiment: str | None = None,  # Optional experiment URI or ID filter
+        actor: str | None = None,  # Optional actor filter
+    ) -> dict[str, Any]:  # Aggregated run counts, tokens, USD cost, latency percentiles, scores and agreement
+        """Compute cross-run cost, token, latency, assessment score and Cohen's kappa rollups."""
+        clauses: list[str] = []
+        args: list[Any] = []
+        for col, val in (("r.org", org), ("r.domain", domain), ("r.env", env), ("r.actor", actor)):
+            if val is not None:
+                clauses.append(f"{col} = ?")
+                args.append(val)
+        if app is not None:
+            canon_app = app.split("?", 1)[0].rstrip("/")
+            clauses.append("(r.app_uri = ? OR v.app_uri = ?)")
+            args.extend([canon_app, canon_app])
+        if experiment is not None:
+            exp_id = experiment.split("?", 1)[0].removeprefix("experiment://").rstrip("/")
+            clauses.append("r.experiment_id = ?")
+            args.append(exp_id)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        run_rows = self._query(
+            "SELECT DISTINCT r.run_id, r.agent_id, r.experiment_id, r.app_uri, r.org, r.domain, r.env, "
+            "r.actor, r.status, r.started_at, r.ended_at "
+            "FROM provevi_runs r "
+            "LEFT JOIN provevi_experiment_versions v ON v.experiment_id = r.experiment_id AND v.pin = r.experiment_pin "
+            f"{where}ORDER BY r.started_at, r.run_id",
+            tuple(args),
+        )
+        run_ids = [r["run_id"] for r in run_rows]
+        if not run_ids:
+            return {
+                "total_runs": 0,
+                "status_counts": {},
+                "tokens": {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0},
+                "cost": {"total_cost_usd": 0.0, "saved_cache_cost_usd": 0.0},
+                "latency_ms": {"p50": None, "p95": None, "mean": None, "count": 0},
+                "by_group": [],
+                "agreement": {},
+            }
+
+        marks = ", ".join("?" for _ in run_ids)
+        models: dict[str, str] = {}
+        for r in self._query(
+            f"SELECT run_id, value FROM provevi_run_params WHERE key = 'model' AND run_id IN ({marks})",
+            tuple(run_ids),
+        ):
+            val = parse_assessment_value(r["value"])
+            if val:
+                models[r["run_id"]] = str(val)
+
+        # Aggregate tokens and offline USD costs from immutable model_called events.
+        usage_by_run: dict[str, dict[str, float]] = {}
+        for ev_row in self._query(
+            f"SELECT run_id, data FROM provevi_events WHERE type = 'model_called' AND run_id IN ({marks})",
+            tuple(run_ids),
+        ):
+            rid = ev_row["run_id"]
+            bucket = usage_by_run.setdefault(
+                rid,
+                {
+                    "input_tokens": 0.0,
+                    "output_tokens": 0.0,
+                    "cached_tokens": 0.0,
+                    "reasoning_tokens": 0.0,
+                    "cost_usd": 0.0,
+                    "saved_cache_cost_usd": 0.0,
+                },
+            )
+            data = json.loads(ev_row["data"]) if isinstance(ev_row["data"], str) else {}
+            for key in ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens"):
+                v = data.get(key)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    bucket[key] += v
+            for key in ("cost_usd", "saved_cache_cost_usd"):
+                v = data.get(key)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                    bucket[key] += float(v)
+
+        # Fetch assessments targeting these runs (run-level) for scoring and human-vs-judge agreement.
+        asmt_rows = self._query(
+            "SELECT a.target_kind, a.target_id, a.name, a.value, a.source, m.metadata "
+            "FROM provevi_assessments a "
+            "LEFT JOIN provevi_assessment_meta m ON m.assessment_id = a.id "
+            f"WHERE a.target_kind = 'run' AND a.target_id IN ({marks}) ORDER BY a.created_at, a.id",
+            tuple(run_ids),
+        )
+
+        def _finite_bound(raw: Any, default: float) -> float:
+            """Return a finite float bound excluding bool, falling back to default."""
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+                return float(raw)
+            return default
+
+        def _agreement_label(val: Any) -> str:
+            """Normalize categorical, boolean and numeric values so equivalent ratings match."""
+            if isinstance(val, bool):
+                return "true" if val else "false"
+            if isinstance(val, (int, float)):
+                return f"{float(val):g}"
+            text = str(val).strip()
+            low = text.lower()
+            if low in ("true", "false"):
+                return low
+            return text
+
+        scores_by_run: dict[str, dict[str, list[float]]] = {}
+        human_labels: dict[tuple[str, str], str] = {}
+        judge_labels: dict[tuple[str, str], str] = {}
+        for a in asmt_rows:
+            decoded = parse_assessment_value(a["value"])
+            meta = json.loads(a["metadata"]) if isinstance(a["metadata"], str) and a["metadata"] else {}
+            s_min = _finite_bound(meta.get("scale_min"), 0.0)
+            s_max = _finite_bound(meta.get("scale_max"), 1.0)
+            num = numeric_score(decoded, scale_min=s_min, scale_max=s_max)
+            if num is not None:
+                scores_by_run.setdefault(a["target_id"], {}).setdefault(a["name"], []).append(num)
+            if decoded is None:
+                continue
+            label_key = (a["target_id"], a["name"])
+            if a["source"] == "human":
+                human_labels[label_key] = _agreement_label(decoded)
+            elif a["source"] == "judge":
+                judge_labels[label_key] = _agreement_label(decoded)
+
+        def _duration_ms(start_s: str | None, end_s: str | None) -> float | None:
+            """Return elapsed milliseconds between ISO timestamps, or None if unavailable."""
+            if not start_s or not end_s:
+                return None
+            try:
+                t0 = datetime.fromisoformat(start_s.replace("Z", "+00:00"))
+                t1 = datetime.fromisoformat(end_s.replace("Z", "+00:00"))
+                if t0.tzinfo is None:
+                    t0 = t0.replace(tzinfo=timezone.utc)
+                if t1.tzinfo is None:
+                    t1 = t1.replace(tzinfo=timezone.utc)
+                return max(0.0, (t1 - t0).total_seconds() * 1000.0)
+            except ValueError:
+                return None
+
+        status_counts: dict[str, int] = {}
+        all_latencies: list[float] = []
+        tot_tokens = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0}
+        tot_cost = 0.0
+        tot_saved = 0.0
+        groups: dict[tuple[str | None, str | None, str | None], dict[str, Any]] = {}
+
+        for r in run_rows:
+            rid = r["run_id"]
+            st = r["status"]
+            status_counts[st] = status_counts.get(st, 0) + 1
+            dur = _duration_ms(r["started_at"], r["ended_at"])
+            if dur is not None:
+                all_latencies.append(dur)
+            u = usage_by_run.get(rid, {})
+            in_tok = int(u.get("input_tokens", 0))
+            out_tok = int(u.get("output_tokens", 0))
+            cache_tok = int(u.get("cached_tokens", 0))
+            reas_tok = int(u.get("reasoning_tokens", 0))
+            c_usd = float(u.get("cost_usd", 0.0))
+            s_usd = float(u.get("saved_cache_cost_usd", 0.0))
+            tot_tokens["input_tokens"] += in_tok
+            tot_tokens["output_tokens"] += out_tok
+            tot_tokens["cached_tokens"] += cache_tok
+            tot_tokens["reasoning_tokens"] += reas_tok
+            tot_cost += c_usd
+            tot_saved += s_usd
+
+            gkey = (r["experiment_id"], r["agent_id"], models.get(rid))
+            grp = groups.setdefault(
+                gkey,
+                {
+                    "experiment_id": gkey[0],
+                    "agent_id": gkey[1],
+                    "model": gkey[2],
+                    "runs": 0,
+                    "completed": 0,
+                    "failed": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cached_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "cost_usd": 0.0,
+                    "saved_cache_cost_usd": 0.0,
+                    "_latencies": [],
+                    "_scores": {},
+                },
+            )
+            grp["runs"] += 1
+            if st == "completed":
+                grp["completed"] += 1
+            elif st in ("failed", "cancelled", "incomplete"):
+                grp["failed"] += 1
+            grp["input_tokens"] += in_tok
+            grp["output_tokens"] += out_tok
+            grp["cached_tokens"] += cache_tok
+            grp["reasoning_tokens"] += reas_tok
+            grp["cost_usd"] += c_usd
+            grp["saved_cache_cost_usd"] += s_usd
+            if dur is not None:
+                grp["_latencies"].append(dur)
+            for m_name, vals in scores_by_run.get(rid, {}).items():
+                grp["_scores"].setdefault(m_name, []).extend(vals)
+
+        by_group: list[dict[str, Any]] = []
+        for grp in groups.values():
+            metric_means = {k: round(sum(v) / len(v), 4) for k, v in sorted(grp["_scores"].items()) if v}
+            composite = round(sum(metric_means.values()) / len(metric_means), 4) if metric_means else None
+            by_group.append(
+                {
+                    "experiment_id": grp["experiment_id"],
+                    "agent_id": grp["agent_id"],
+                    "model": grp["model"],
+                    "runs": grp["runs"],
+                    "completed": grp["completed"],
+                    "failed": grp["failed"],
+                    "input_tokens": grp["input_tokens"],
+                    "output_tokens": grp["output_tokens"],
+                    "cached_tokens": grp["cached_tokens"],
+                    "reasoning_tokens": grp["reasoning_tokens"],
+                    "cost_usd": round(grp["cost_usd"], 8),
+                    "saved_cache_cost_usd": round(grp["saved_cache_cost_usd"], 8),
+                    "latency_p50_ms": percentile(grp["_latencies"], 50.0),
+                    "latency_p95_ms": percentile(grp["_latencies"], 95.0),
+                    "scores": metric_means,
+                    "composite_score": composite,
+                }
+            )
+        by_group.sort(
+            key=lambda item: (
+                -(item["composite_score"] if item["composite_score"] is not None else -1.0),
+                item["cost_usd"],
+                item["experiment_id"] or "",
+                item["agent_id"] or "",
+            )
+        )
+
+        # Human vs judge agreement per metric name.
+        pairs_by_metric: dict[str, list[tuple[str, str]]] = {}
+        for (rid, m_name), h_lbl in human_labels.items():
+            if (rid, m_name) in judge_labels:
+                pairs_by_metric.setdefault(m_name, []).append((h_lbl, judge_labels[(rid, m_name)]))
+        agreement = {m_name: cohens_kappa(pairs) for m_name, pairs in sorted(pairs_by_metric.items())}
+
+        return {
+            "total_runs": len(run_ids),
+            "status_counts": status_counts,
+            "tokens": tot_tokens,
+            "cost": {
+                "total_cost_usd": round(tot_cost, 8),
+                "saved_cache_cost_usd": round(tot_saved, 8),
+            },
+            "latency_ms": {
+                "p50": percentile(all_latencies, 50.0),
+                "p95": percentile(all_latencies, 95.0),
+                "mean": round(sum(all_latencies) / len(all_latencies), 3) if all_latencies else None,
+                "count": len(all_latencies),
+            },
+            "by_group": by_group,
+            "agreement": agreement,
+        }
 
 
 class SqliteRunWriter(RunWriter):

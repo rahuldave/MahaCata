@@ -20,6 +20,15 @@ and ``read_experiment`` write it and read it at a pin, through provcat.
 """
 
 from .apps import APP_KINDS, AppManifest, AppRecord, delete_app, list_apps, read_app, write_app
+from .evals import (
+    ASSESSMENT_SOURCES,
+    PAIRWISE_WINNERS,
+    cohens_kappa,
+    compute_elo,
+    numeric_score,
+    parse_assessment_value,
+    percentile,
+)
 from .checks import (
     ENDINGS,
     RunCheck,
@@ -127,10 +136,17 @@ __all__ = [
     "verify_run",
     "verify_store_copy",
     "APP_KINDS",
+    "ASSESSMENT_SOURCES",
     "AppManifest",
     "AppRecord",
+    "PAIRWISE_WINNERS",
+    "cohens_kappa",
+    "compute_elo",
     "delete_app",
     "list_apps",
+    "numeric_score",
+    "parse_assessment_value",
+    "percentile",
     "read_app",
     "write_app",
     "KINDS",
