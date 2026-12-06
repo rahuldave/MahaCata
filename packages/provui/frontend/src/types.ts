@@ -478,3 +478,161 @@ export interface LineageResponse {
   note?: string;
   grant_id: string;
 }
+
+export interface JobRecord {
+  job_id: string;
+  kind: string;
+  status: string;
+  actor: string;
+  app_uri: string | null;
+  experiment_uri: string | null;
+  run_id: string | null;
+  parent_run: string | null;
+  params: Record<string, unknown>;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  result: Record<string, unknown> | null;
+  error_message: string | null;
+  exit_code: number | null;
+}
+
+export interface JobsListResponse {
+  configured: boolean;
+  max_concurrent_jobs: number;
+  running_count: number;
+  jobs: JobRecord[];
+  grant_id: string;
+}
+
+export interface JobDetailResponse {
+  job: JobRecord;
+  log_tail: string[];
+  grant_id: string;
+}
+
+export interface CreateRunPayload {
+  yaml?: string;
+  run?: Record<string, unknown>;
+  agent?: Record<string, unknown>;
+  app?: string | null;
+  experiment?: string | null;
+  telemetry?: Record<string, unknown> | null;
+  parent_run?: string | null;
+  dry_run?: boolean;
+  mock_response?: string | null;
+  live_level?: "names" | "usage" | "bodies";
+}
+
+export interface CreateRunResponse {
+  job_id?: string;
+  status?: string;
+  job?: JobRecord;
+  dry_run?: boolean;
+  run_file?: Record<string, unknown>;
+  parent_run?: string | null;
+  live_level?: string | null;
+  telemetry_policy_sha256?: string;
+  grants?: { resource: string; decision: string; policy: string }[];
+  grant_id: string;
+}
+
+export interface RerunInputItem {
+  uri: string;
+  name?: string;
+}
+
+export interface RerunSpecResponse {
+  run_id: string;
+  parent_run: string;
+  run_file: {
+    run: {
+      org?: string;
+      domain?: string;
+      env?: string;
+      actor?: string;
+      bundle_scheme?: string;
+      allow?: string[];
+      [key: string]: unknown;
+    };
+    agent: {
+      name?: string;
+      backend?: string;
+      model?: string;
+      prompt?: string;
+      instructions?: string;
+      inputs?: Array<string | RerunInputItem>;
+      tools?: string[];
+      stream?: boolean;
+      [key: string]: unknown;
+    };
+    app?: string;
+    experiment?: string;
+  };
+  yaml: string;
+  grant_id: string;
+}
+
+export interface ExperimentDiffResponse {
+  left: { uri: string; pin: string; sha256: string; experiment: Record<string, unknown>; yaml: string };
+  right: { uri: string; pin: string; sha256: string; experiment: Record<string, unknown>; yaml: string };
+  changes: { field: string; left: unknown; right: unknown }[];
+  unified_diff: string;
+  grant_id: string;
+}
+
+export interface AgentSummary {
+  id: string;
+  first_run: string | null;
+  created_at: string | null;
+  versions: number;
+  runs: number;
+}
+
+export interface AgentsListResponse {
+  configured: boolean;
+  agents: AgentSummary[];
+  grant_id: string;
+}
+
+export interface AgentDetailResponse {
+  agent: {
+    id: string;
+    org: string;
+    domain: string;
+    env: string;
+    name: string;
+    first_run: string | null;
+    created_at: string | null;
+    versions: {
+      spec_sha256: string;
+      settings: Record<string, unknown>;
+      first_run: string | null;
+      created_at: string | null;
+      runs: string[];
+    }[];
+  };
+  grant_id: string;
+}
+
+export interface RunTourResponse {
+  job_id: string;
+  tour_id: string;
+  status: string;
+  job: JobRecord;
+  grant_id: string;
+}
+
+export interface LiveFeedItem {
+  n?: number;
+  type: string;
+  event?: string;
+  seq?: number;
+  time?: string;
+  run_id?: string;
+  status?: string;
+  text?: string;
+  component?: string;
+  data?: Record<string, unknown>;
+  exit_code?: number;
+}

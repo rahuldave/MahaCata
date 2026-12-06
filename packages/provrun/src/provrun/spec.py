@@ -152,6 +152,48 @@ class RunSpec:
     env: dict[str, str] = field(default_factory=dict)  # Environment variables for the agent; no backend reads them yet
 
 
+def _parse_run_doc(doc: Any, where: str) -> tuple[dict, AgentSpec, Any, str | None, str | None]:
+    """Validate the top-level sections of a parsed run file mapping."""
+    if not isinstance(doc, dict):
+        raise RunFileError(f"{where}: a run file is a mapping with run and agent sections")
+    unknown = set(doc) - {"run", "agent", "telemetry", "experiment", "app"}
+    if unknown:
+        raise RunFileError(f"{where}: unknown sections {sorted(unknown)}")
+    if "agent" not in doc:
+        raise RunFileError(f"{where}: no agent section")
+    run = doc.get("run") or {}
+    if not isinstance(run, dict):
+        raise RunFileError(f"{where}: the run section must be a mapping")
+    if not isinstance(doc["agent"], dict):
+        raise RunFileError(f"{where}: the agent section must be a mapping")
+    telemetry = doc.get("telemetry")
+    if telemetry is not None and not isinstance(telemetry, dict):
+        raise RunFileError(f"{where}: the telemetry section must be a mapping")
+    experiment = doc.get("experiment")
+    if experiment is not None and (not isinstance(experiment, str) or not experiment.startswith("experiment://")):
+        raise RunFileError(f"{where}: experiment is the URI of an experiment, which starts with experiment://")
+    app = doc.get("app")
+    if app is not None:
+        if not isinstance(app, str) or not app.startswith("app://"):
+            raise RunFileError(f"{where}: app is the URI of an application, which starts with app://")
+        from provcat import UriError, parse
+
+        try:
+            parsed_app = parse(app)
+        except UriError as e:
+            raise RunFileError(f"{where}: app: {e}") from e
+        if parsed_app.selector is not None:
+            raise RunFileError(f"{where}: app must not carry a ?at= selector")
+        if not parsed_app.authority or not parsed_app.segments:
+            raise RunFileError(f"{where}: app must include an org and name")
+        app = str(parsed_app)
+    try:
+        agent = AgentSpec.from_dict(doc["agent"])
+    except (TypeError, ValueError) as e:
+        raise RunFileError(f"{where}: the agent section: {e}") from e
+    return dict(run), agent, telemetry, experiment, app
+
+
 def _read_run_file(path: Path) -> tuple[dict, AgentSpec, Any, str | None, str | None]:
     """Read and validate the top-level sections of a YAML run file."""
     path = Path(path)
@@ -159,44 +201,7 @@ def _read_run_file(path: Path) -> tuple[dict, AgentSpec, Any, str | None, str | 
         doc = load_yaml(path.read_text()) or {}
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
         raise RunFileError(f"cannot read the run file {path}: {e}") from e
-    if not isinstance(doc, dict):
-        raise RunFileError(f"{path}: a run file is a mapping with run and agent sections")
-    unknown = set(doc) - {"run", "agent", "telemetry", "experiment", "app"}
-    if unknown:
-        raise RunFileError(f"{path}: unknown sections {sorted(unknown)}")
-    if "agent" not in doc:
-        raise RunFileError(f"{path}: no agent section")
-    run = doc.get("run") or {}
-    if not isinstance(run, dict):
-        raise RunFileError(f"{path}: the run section must be a mapping")
-    if not isinstance(doc["agent"], dict):
-        raise RunFileError(f"{path}: the agent section must be a mapping")
-    telemetry = doc.get("telemetry")
-    if telemetry is not None and not isinstance(telemetry, dict):
-        raise RunFileError(f"{path}: the telemetry section must be a mapping")
-    experiment = doc.get("experiment")
-    if experiment is not None and (not isinstance(experiment, str) or not experiment.startswith("experiment://")):
-        raise RunFileError(f"{path}: experiment is the URI of an experiment, which starts with experiment://")
-    app = doc.get("app")
-    if app is not None:
-        if not isinstance(app, str) or not app.startswith("app://"):
-            raise RunFileError(f"{path}: app is the URI of an application, which starts with app://")
-        from provcat import UriError, parse
-
-        try:
-            parsed_app = parse(app)
-        except UriError as e:
-            raise RunFileError(f"{path}: app: {e}") from e
-        if parsed_app.selector is not None:
-            raise RunFileError(f"{path}: app must not carry a ?at= selector")
-        if not parsed_app.authority or not parsed_app.segments:
-            raise RunFileError(f"{path}: app must include an org and name")
-        app = str(parsed_app)
-    try:
-        agent = AgentSpec.from_dict(doc["agent"])
-    except (TypeError, ValueError) as e:
-        raise RunFileError(f"{path}: the agent section: {e}") from e
-    return dict(run), agent, telemetry, experiment, app
+    return _parse_run_doc(doc, str(path))
 
 
 def load_run_file(path: Path) -> tuple[dict, AgentSpec]:
@@ -264,6 +269,33 @@ class RunFile:
     telemetry: dict | None = None  # The telemetry section, which narrows the operator's policy
     experiment: str | None = None  # The experiment the run belongs to, experiment://org/team/env/project/name
     app: str | None = None  # Optional cataloged application URI, app://org/team/env/name
+
+    @classmethod
+    def from_dict(
+        cls,
+        doc: dict[str, Any],  # In-memory mapping with run, agent and optional telemetry, experiment and app sections
+        where: str = "run file",  # Label included in validation error messages
+    ) -> RunFile:  # The checked run file
+        """Validate an in-memory run mapping without writing a temporary file.
+
+        Raises RunFileError, including when ``agent.settings`` holds secret-like keys."""
+        run, agent, telemetry, experiment, app = _parse_run_doc(doc, where)
+        return cls(RunSettings.from_dict(run, f"{where}: the run section"), agent, telemetry, experiment, app)
+
+    @classmethod
+    def from_yaml(
+        cls,
+        text: str,  # YAML text describing a run file (duplicate keys are refused)
+        where: str = "run file",  # Label included in validation error messages
+    ) -> RunFile:  # The checked run file
+        """Parse and validate a YAML run file string without writing a temporary file.
+
+        Raises RunFileError on invalid YAML, duplicate keys or invalid fields."""
+        try:
+            doc = load_yaml(text) or {}
+        except yaml.YAMLError as e:
+            raise RunFileError(f"cannot read {where}: {e}") from e
+        return cls.from_dict(doc, where=where)
 
     @classmethod
     def load(

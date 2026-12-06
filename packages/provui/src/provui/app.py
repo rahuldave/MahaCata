@@ -22,7 +22,6 @@ from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
 from .catalog_api import _source_display, catalog_api_router
 from .errors import AccessForbiddenError, ConfigError
-from .noun_api import noun_api_router
 from .guard import (
     api_router,
     current_grant,
@@ -32,6 +31,9 @@ from .guard import (
     verify_route_guards,
 )
 from .identity import ROLES, Principal
+from .jobs import JobStore, JobSupervisor
+from .jobs_api import jobs_api_router
+from .noun_api import noun_api_router
 from .tours import get_tour, list_tours
 
 __all__ = ["AppConfig", "create_app", "create_app_from_env"]
@@ -83,6 +85,10 @@ class AppConfig:
     catalog_writable: bool = False  # Opt-in atomic YAML writes when catalog_config is a file
     catalog_cache: Path | None = None  # Optional provcat local cache root
     evidence_db: Path | None = None  # Optional provevi SQLite evidence database path
+    jobs_db: Path | None = None  # Optional SQLite database path for persistent jobs queue
+    runs_root: Path | None = None  # Optional folder where worker run folders are written
+    max_concurrent_jobs: int = 2  # Maximum concurrent out-of-process worker subprocesses
+    repo_root: Path | None = None  # Optional repository root containing allowlisted tours/*/run.sh
 
     @classmethod
     def from_env(
@@ -114,12 +120,22 @@ class AppConfig:
             raise ConfigError(f"PROVUI_PORT must be an integer, got {port_raw!r}") from exc
         if not 1 <= port <= 65535:
             raise ConfigError("PROVUI_PORT must be between 1 and 65535")
+        jobs_cap_raw = env.get("PROVUI_MAX_CONCURRENT_JOBS", "2").strip()
+        try:
+            jobs_cap = int(jobs_cap_raw)
+        except ValueError as exc:
+            raise ConfigError(f"PROVUI_MAX_CONCURRENT_JOBS must be an integer, got {jobs_cap_raw!r}") from exc
+        if not 1 <= jobs_cap <= 32:
+            raise ConfigError("PROVUI_MAX_CONCURRENT_JOBS must be between 1 and 32")
         secure = env.get("PROVUI_SECURE_COOKIE", "").strip().lower() in {"1", "true", "yes"}
         dist_raw = env.get("PROVUI_FRONTEND_DIST", "").strip()
         cat_cfg = env.get("PROVUI_CATALOG_CONFIG", "").strip() or None
         cat_writable = env.get("PROVUI_CATALOG_WRITABLE", "").strip().lower() in {"1", "true", "yes"}
         cat_cache = env.get("PROVUI_CATALOG_CACHE", "").strip()
         evidence_raw = env.get("PROVUI_EVIDENCE_DB", "").strip()
+        jobs_raw = env.get("PROVUI_JOBS_DB", "").strip()
+        runs_raw = env.get("PROVUI_RUNS_ROOT", "").strip()
+        repo_raw = env.get("PROVUI_REPO_ROOT", "").strip()
         return cls(
             users_file=Path(users_raw),
             session_secret=secret,
@@ -133,6 +149,10 @@ class AppConfig:
             catalog_writable=cat_writable,
             catalog_cache=Path(cat_cache) if cat_cache else None,
             evidence_db=Path(evidence_raw) if evidence_raw else None,
+            jobs_db=Path(jobs_raw) if jobs_raw else None,
+            runs_root=Path(runs_raw) if runs_raw else None,
+            max_concurrent_jobs=jobs_cap,
+            repo_root=Path(repo_raw) if repo_raw else None,
         )
 
 
@@ -152,13 +172,14 @@ def _core_api_router() -> APIRouter:
         backend, display_location = _source_display(source)
         return {
             "status": "ok",
-            "phase": 2,
+            "phase": 3,
             "auth_provider": request.app.state.auth_provider.name,
             "broker": request.app.state.broker.name,
             "catalog_backend": backend,
             "catalog_location": display_location,
             "catalog_writable": bool(getattr(source, "writable", False)) or isinstance(source, EtcdConfig),
             "evidence_configured": request.app.state.evidence_store is not None,
+            "jobs_configured": request.app.state.job_supervisor is not None,
             "principal": principal.as_dict(),
             "grant": {"id": grant.id, "policy": grant.policy, "decision": grant.decision},
         }
@@ -171,7 +192,7 @@ def _core_api_router() -> APIRouter:
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, object]:
-        """Return stakeholder view metadata and Phase 1 status for one role."""
+        """Return stakeholder view metadata and current status for one role."""
         if role not in ROLES:
             raise HTTPException(status_code=404, detail=f"unknown stakeholder role {role!r}")
         meta = _ROLE_DESCRIPTIONS[role]
@@ -184,7 +205,7 @@ def _core_api_router() -> APIRouter:
             "principal": principal.as_dict(),
             "broker_policy": grant.policy,
             "grant_id": grant.id,
-            "phase": 2,
+            "phase": 3,
             "tours_count": len(list_tours()),
             "auth_provider": request.app.state.auth_provider.name,
         }
@@ -192,13 +213,20 @@ def _core_api_router() -> APIRouter:
     @router.get("/tours")
     @require("tour.read", resource="*")
     async def tours_index(
+        request: Request,
         grant: Grant = Depends(current_grant),
     ) -> dict[str, object]:
         """List the allowlisted MahaCata tutorials and tours."""
+        sup: JobSupervisor | None = request.app.state.job_supervisor
+        enabled = sup is not None and sup.repo_root is not None
         return {
             "tours": [entry.as_dict() for entry in list_tours()],
-            "execution_enabled": False,
-            "execution_note": "Interactive out-of-process tour execution arrives with the Phase 3 job queue.",
+            "execution_enabled": enabled,
+            "execution_note": (
+                "Out-of-process tour execution is enabled via the job queue."
+                if enabled
+                else "Configure a job queue and repository root to run tours from the UI."
+            ),
             "grant_id": grant.id,
         }
 
@@ -206,15 +234,18 @@ def _core_api_router() -> APIRouter:
     @require("tour.read", resource=from_path("tour_id"))
     async def tour_detail(
         tour_id: str,
+        request: Request,
         grant: Grant = Depends(current_grant),
     ) -> dict[str, object]:
         """Return details for one allowlisted tutorial or tour."""
         entry = get_tour(tour_id)
         if entry is None:
             raise HTTPException(status_code=404, detail=f"unknown tour {tour_id!r}")
+        sup: JobSupervisor | None = request.app.state.job_supervisor
+        enabled = sup is not None and sup.repo_root is not None
         return {
             "tour": entry.as_dict(),
-            "execution_enabled": False,
+            "execution_enabled": enabled,
             "grant_id": grant.id,
         }
 
@@ -276,6 +307,37 @@ def _open_evidence_store(cfg: AppConfig) -> SqliteStore | None:
         raise ConfigError(f"cannot open PROVUI_EVIDENCE_DB: {exc}") from exc
 
 
+def _detect_repo_root(explicit: Path | None) -> Path | None:
+    """Locate the repository root containing allowlisted tours/*/run.sh scripts."""
+    if explicit is not None:
+        return explicit.resolve()
+    for base in (Path.cwd(), Path(__file__).resolve().parent):
+        for candidate in (base, *base.parents):
+            if (candidate / "tours" / "tutorial" / "run.sh").is_file():
+                return candidate
+    return None
+
+
+def _build_job_supervisor(cfg: AppConfig) -> JobSupervisor | None:
+    """Create a JobSupervisor when jobs_db or evidence_db is configured."""
+    jobs_db = cfg.jobs_db
+    if jobs_db is None and cfg.evidence_db is not None:
+        jobs_db = cfg.evidence_db.parent / "jobs.db"
+    if jobs_db is None:
+        return None
+    runs_root = cfg.runs_root or (cfg.evidence_db.parent / "runs" if cfg.evidence_db else jobs_db.parent / "runs")
+    return JobSupervisor(
+        JobStore(jobs_db),
+        work_dir=jobs_db.parent / "jobs",
+        max_concurrent_jobs=cfg.max_concurrent_jobs,
+        catalog_config=cfg.catalog_config,
+        catalog_cache=cfg.catalog_cache,
+        evidence_db=cfg.evidence_db,
+        runs_root=runs_root,
+        repo_root=_detect_repo_root(cfg.repo_root),
+    )
+
+
 def create_app(
     *,
     auth_provider: AuthProvider,  # AuthProvider authenticating requests and login routes
@@ -284,22 +346,31 @@ def create_app(
     catalog_source: ConfigSource | None = None,  # Optional provcat ConfigSource; None uses EmptyConfig
     catalog_cache: Path | None = None,  # Optional provcat local cache root directory
     evidence_store: SqliteStore | None = None,  # Optional provevi SQLite evidence store for lineage
+    job_supervisor: JobSupervisor | None = None,  # Optional out-of-process JobSupervisor for Phase 3 jobs
     extra_routers: Iterable[APIRouter] = (),  # Optional additional routers to register
 ) -> FastAPI:  # Configured FastAPI application with verified /api/v1 route guards
     """Create the provui FastAPI application and verify all /api/v1 route guards."""
 
     @asynccontextmanager
     async def _lifespan(application: FastAPI):
-        """Verify route guards when the ASGI server starts."""
+        """Verify route guards and reconcile jobs on startup, shutting down workers on exit."""
         verify_route_guards(application)
-        yield
+        sup: JobSupervisor | None = application.state.job_supervisor
+        if sup is not None:
+            sup.reconcile_jobs()
+        try:
+            yield
+        finally:
+            if sup is not None:
+                sup.shutdown()
 
-    app = FastAPI(title="MahaCata UI", version="0.2.0", lifespan=_lifespan)
+    app = FastAPI(title="MahaCata UI", version="0.3.0", lifespan=_lifespan)
     app.state.auth_provider = auth_provider
     app.state.broker = broker or AllowAllBroker()
     app.state.catalog_source = catalog_source or EmptyConfig()
     app.state.catalog_cache = catalog_cache
     app.state.evidence_store = evidence_store
+    app.state.job_supervisor = job_supervisor
     app.state.config_lock = threading.Lock()
     app.state.spa_fallback_endpoint = None
 
@@ -320,6 +391,7 @@ def create_app(
     app.include_router(_core_api_router())
     app.include_router(catalog_api_router())
     app.include_router(noun_api_router())
+    app.include_router(jobs_api_router())
     for extra in extra_routers:
         app.include_router(extra)
 
@@ -343,6 +415,7 @@ def _build_app_from_config(cfg: AppConfig) -> FastAPI:
         catalog_source=_open_catalog_source(cfg),
         catalog_cache=cfg.catalog_cache,
         evidence_store=_open_evidence_store(cfg),
+        job_supervisor=_build_job_supervisor(cfg),
     )
 
 

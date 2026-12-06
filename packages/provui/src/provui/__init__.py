@@ -42,11 +42,16 @@ from .guard import (
     verify_route_guards,
 )
 from .identity import ROLES, Principal
+from .jobs import JOB_KINDS, JOB_STATUSES, TERMINAL_STATUSES, JobRecord, JobStore, JobSupervisor
+from .jobs_api import jobs_api_router
 from .tours import TOURS, TourEntry, get_tour, list_tours
 
 __all__ = [
     "CATALOG_ACTIONS",
+    "JOB_KINDS",
+    "JOB_STATUSES",
     "ROLES",
+    "TERMINAL_STATUSES",
     "TOURS",
     "AccessForbiddenError",
     "ActionRequest",
@@ -56,6 +61,9 @@ __all__ = [
     "AuthProvider",
     "ConfigError",
     "GuardedAPIRoute",
+    "JobRecord",
+    "JobStore",
+    "JobSupervisor",
     "PasswordFileAuthProvider",
     "PermissionBroker",
     "PermissionSummary",
@@ -78,6 +86,7 @@ __all__ = [
     "get_tour",
     "hash_password",
     "is_valid_password_hash",
+    "jobs_api_router",
     "list_tours",
     "load_users_file",
     "noun_api_router",

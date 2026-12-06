@@ -89,6 +89,27 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
         default=None,
         help="provevi SQLite evidence database path (overrides PROVUI_EVIDENCE_DB).",
     )
+    serve_cmd.add_argument(
+        "--jobs-db",
+        default=None,
+        help="SQLite jobs queue database path (overrides PROVUI_JOBS_DB).",
+    )
+    serve_cmd.add_argument(
+        "--runs-root",
+        default=None,
+        help="Folder where worker run folders are written (overrides PROVUI_RUNS_ROOT).",
+    )
+    serve_cmd.add_argument(
+        "--max-concurrent-jobs",
+        type=int,
+        default=None,
+        help="Maximum concurrent out-of-process worker jobs (overrides PROVUI_MAX_CONCURRENT_JOBS).",
+    )
+    serve_cmd.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root containing allowlisted tours/*/run.sh scripts (overrides PROVUI_REPO_ROOT).",
+    )
 
     seed_cmd = sub.add_parser(
         "seed-demo",
@@ -124,6 +145,14 @@ def _run_serve(args: argparse.Namespace) -> int:
         env["PROVUI_CATALOG_CACHE"] = args.catalog_cache
     if args.evidence_db:
         env["PROVUI_EVIDENCE_DB"] = args.evidence_db
+    if args.jobs_db:
+        env["PROVUI_JOBS_DB"] = args.jobs_db
+    if args.runs_root:
+        env["PROVUI_RUNS_ROOT"] = args.runs_root
+    if args.max_concurrent_jobs is not None:
+        env["PROVUI_MAX_CONCURRENT_JOBS"] = str(args.max_concurrent_jobs)
+    if args.repo_root:
+        env["PROVUI_REPO_ROOT"] = args.repo_root
     cfg = AppConfig.from_env(env)
     app = _build_app_from_config(cfg)
     import uvicorn

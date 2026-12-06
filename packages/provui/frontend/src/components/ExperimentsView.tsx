@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, compareExperiments, fetchExperiments, showExperiment } from "../api";
+import {
+  ApiError,
+  authorExperiment,
+  compareExperiments,
+  diffExperimentVersions,
+  fetchExperiments,
+  showExperiment,
+} from "../api";
 import type {
   ExperimentCompareResponse,
   ExperimentDetailResponse,
+  ExperimentDiffResponse,
   ExperimentsListResponse,
 } from "../types";
 import { appUriToPath, compareExpsPath, dataUriToPath, expUriToPath, runPath } from "../urlState";
+import { RunLauncher } from "./RunLauncher";
 
 interface ExperimentsViewProps {
   experimentUri: string | null;
@@ -45,7 +54,25 @@ export function ExperimentsView({
   const [detail, setDetail] = useState<ExperimentDetailResponse | null>(null);
   const [comparison, setComparison] = useState<ExperimentCompareResponse | null>(null);
   const [selectedForCompare, setSelectedForCompare] = useState<string[]>([]);
+  const [showAuthorForm, setShowAuthorForm] = useState(false);
+  const [showLauncher, setShowLauncher] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Author experiment form state
+  const [expUriForm, setExpUriForm] = useState("experiment://acme/risk/dev/revenue/new-exp");
+  const [expKindForm, setExpKindForm] = useState<"agent-eval" | "ml">("agent-eval");
+  const [expDescForm, setExpDescForm] = useState("");
+  const [expAppForm, setExpAppForm] = useState("");
+  const [expTypeForm, setExpTypeForm] = useState("");
+  const [expInputsForm, setExpInputsForm] = useState("");
+  const [expMetricsForm, setExpMetricsForm] = useState("accuracy");
+  const [expMsgForm, setExpMsgForm] = useState("commit experiment from provui");
+
+  // Version diff state
+  const [leftPin, setLeftPin] = useState("");
+  const [rightPin, setRightPin] = useState("");
+  const [diffRes, setDiffRes] = useState<ExperimentDiffResponse | null>(null);
 
   const handleApiError = useCallback(
     (err: unknown) => {
@@ -58,15 +85,24 @@ export function ExperimentsView({
     [onAuthExpired],
   );
 
+  const compareUrisKey = compareUris.join("\0");
+
   useEffect(() => {
     setError(null);
+    setNotice(null);
+    setLeftPin("");
+    setRightPin("");
+    setDiffRes(null);
+    setShowAuthorForm(false);
+    setShowLauncher(false);
     if (isComparePage) {
       setDetail(null);
-      if (compareUris.length === 0) {
+      const uris = compareUrisKey ? compareUrisKey.split("\0") : [];
+      if (uris.length === 0) {
         setComparison(null);
         return;
       }
-      compareExperiments(compareUris)
+      compareExperiments(uris)
         .then(setComparison)
         .catch((err) => {
           setComparison(null);
@@ -89,7 +125,7 @@ export function ExperimentsView({
     fetchExperiments({ app: appFilter || undefined, type: typeFilter || undefined })
       .then(setListData)
       .catch(handleApiError);
-  }, [isComparePage, compareUris, experimentUri, appFilter, typeFilter, handleApiError]);
+  }, [isComparePage, compareUrisKey, experimentUri, appFilter, typeFilter, handleApiError]);
 
   function updateFilters(next: { type?: string; app?: string }) {
     const params = new URLSearchParams();
@@ -104,6 +140,128 @@ export function ExperimentsView({
   function toggleCompare(uri: string) {
     setSelectedForCompare((prev) => (prev.includes(uri) ? prev.filter((u) => u !== uri) : [...prev, uri]));
   }
+
+  async function handleAuthorSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await authorExperiment({
+        uri: expUriForm.trim(),
+        kind: expKindForm,
+        description: expDescForm.trim(),
+        app: expAppForm.trim() || null,
+        type: expTypeForm.trim() || null,
+        inputs: expInputsForm
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        metrics: expMetricsForm
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        message: expMsgForm.trim() || "commit experiment from provui",
+      });
+      setNotice(`Committed ${res.pin} (sha256 ${res.sha256.slice(0, 12)}).`);
+      setShowAuthorForm(false);
+      if (experimentUri) {
+        showExperiment(experimentUri).then(setDetail).catch(handleApiError);
+      } else {
+        fetchExperiments({ app: appFilter || undefined, type: typeFilter || undefined })
+          .then(setListData)
+          .catch(handleApiError);
+      }
+    } catch (err) {
+      handleApiError(err);
+    }
+  }
+
+  async function handleDiffVersions() {
+    if (!leftPin || !rightPin) return;
+    setError(null);
+    try {
+      setDiffRes(await diffExperimentVersions(leftPin, rightPin));
+    } catch (err) {
+      setDiffRes(null);
+      handleApiError(err);
+    }
+  }
+
+  const renderAuthorForm = () => (
+    <form
+      onSubmit={(e) => void handleAuthorSubmit(e)}
+      className="space-y-3 rounded-xl border border-indigo-800/70 bg-slate-900 p-5 text-xs"
+    >
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-semibold text-white">Commit experiment.yaml Version</h2>
+        <button type="button" onClick={() => setShowAuthorForm(false)} className="text-slate-400 hover:text-white">
+          Cancel
+        </button>
+      </div>
+      <div className="grid gap-2 md:grid-cols-3">
+        <input
+          required
+          value={expUriForm}
+          onChange={(e) => setExpUriForm(e.target.value)}
+          placeholder="experiment://org/team/env/project/name"
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white md:col-span-2"
+        />
+        <select
+          value={expKindForm}
+          onChange={(e) => setExpKindForm(e.target.value as "agent-eval" | "ml")}
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+        >
+          <option value="agent-eval">agent-eval</option>
+          <option value="ml">ml</option>
+        </select>
+      </div>
+      <input
+        required
+        value={expDescForm}
+        onChange={(e) => setExpDescForm(e.target.value)}
+        placeholder="Description / question this experiment answers"
+        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+      />
+      <div className="grid gap-2 md:grid-cols-2">
+        <input
+          value={expAppForm}
+          onChange={(e) => setExpAppForm(e.target.value)}
+          placeholder="Optional app:// URI"
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+        />
+        <input
+          value={expTypeForm}
+          onChange={(e) => setExpTypeForm(e.target.value)}
+          placeholder="Optional compatibility type tag (e.g. revenue-qa)"
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+        />
+      </div>
+      <textarea
+        rows={2}
+        value={expInputsForm}
+        onChange={(e) => setExpInputsForm(e.target.value)}
+        placeholder="Declared input URIs (one per line)"
+        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+      />
+      <div className="grid gap-2 md:grid-cols-2">
+        <input
+          value={expMetricsForm}
+          onChange={(e) => setExpMetricsForm(e.target.value)}
+          placeholder="Metrics (comma-separated)"
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+        />
+        <input
+          value={expMsgForm}
+          onChange={(e) => setExpMsgForm(e.target.value)}
+          placeholder="Commit message"
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+        />
+      </div>
+      <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-500">
+        Commit Version
+      </button>
+    </form>
+  );
 
   // COMPARISON PAGE (/experiments/compare?uris=...)
   if (isComparePage) {
@@ -265,9 +423,38 @@ export function ExperimentsView({
                   <span className="rounded bg-slate-800/80 px-2 py-0.5 text-slate-400">Standalone experiment</span>
                 )}
               </div>
-              <h1 className="mt-2 text-2xl font-semibold text-white">{shortName(exp.uri)}</h1>
-              {exp.manifest?.description && <p className="mt-1 text-sm text-slate-300">{exp.manifest.description}</p>}
-              <p className="mt-2 font-mono text-xs text-slate-400">{exp.uri}</p>
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div>
+                  <h1 className="mt-2 text-2xl font-semibold text-white">{shortName(exp.uri)}</h1>
+                  {exp.manifest?.description && <p className="mt-1 text-sm text-slate-300">{exp.manifest.description}</p>}
+                  <p className="mt-2 font-mono text-xs text-slate-400">{exp.uri}</p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowLauncher((v) => !v)}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+                  >
+                    {showLauncher ? "Hide Launcher" : "Launch Run"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExpUriForm(exp.uri);
+                      setExpKindForm((exp.manifest?.kind as "agent-eval" | "ml") || "agent-eval");
+                      setExpDescForm(exp.manifest?.description || "");
+                      setExpAppForm(exp.app || "");
+                      setExpTypeForm(exp.type || "");
+                      setExpInputsForm((exp.manifest?.inputs ?? []).join("\n"));
+                      setExpMetricsForm((exp.manifest?.metrics ?? []).join(", "));
+                      setShowAuthorForm((v) => !v);
+                    }}
+                    className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-indigo-500"
+                  >
+                    {showAuthorForm ? "Close Editor" : "Commit New Version"}
+                  </button>
+                </div>
+              </div>
               {exp.manifest && (exp.manifest.inputs.length > 0 || exp.manifest.metrics.length > 0) && (
                 <div className="mt-4 grid gap-3 border-t border-slate-800 pt-4 text-xs sm:grid-cols-2">
                   <div>
@@ -294,6 +481,91 @@ export function ExperimentsView({
                 </div>
               )}
             </div>
+
+            {notice && (
+              <div className="rounded-lg border border-emerald-800 bg-emerald-950/60 px-4 py-3 text-sm text-emerald-200">
+                {notice}
+              </div>
+            )}
+
+            {showAuthorForm && renderAuthorForm()}
+
+            {showLauncher && (
+              <RunLauncher
+                initial={{
+                  experiment: exp.uri,
+                  app: exp.app ?? undefined,
+                  inputs: exp.manifest?.inputs ?? [],
+                }}
+                onNavigate={onNavigate}
+                onAuthExpired={onAuthExpired}
+                onClose={() => setShowLauncher(false)}
+              />
+            )}
+
+            {detail.versions.length >= 2 && (
+              <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+                <h2 className="text-sm font-semibold text-white">Diff Experiment Versions</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Left version pin"
+                    value={leftPin}
+                    onChange={(e) => setLeftPin(e.target.value)}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                  >
+                    <option value="">Select left version...</option>
+                    {detail.versions.map((v) => (
+                      <option key={v.pin} value={v.pin}>
+                        {v.pin.split("?at=commit:")[1]?.slice(0, 12) ?? v.pin} ({v.sha256.slice(0, 8)})
+                      </option>
+                    ))}
+                  </select>
+                  <span className="text-slate-400">vs</span>
+                  <select
+                    aria-label="Right version pin"
+                    value={rightPin}
+                    onChange={(e) => setRightPin(e.target.value)}
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                  >
+                    <option value="">Select right version...</option>
+                    {detail.versions.map((v) => (
+                      <option key={v.pin} value={v.pin}>
+                        {v.pin.split("?at=commit:")[1]?.slice(0, 12) ?? v.pin} ({v.sha256.slice(0, 8)})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!leftPin || !rightPin}
+                    onClick={() => void handleDiffVersions()}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                  >
+                    Compare Versions
+                  </button>
+                </div>
+                {diffRes && (
+                  <div className="space-y-2 border-t border-slate-800 pt-3">
+                    {diffRes.changes.length === 0 ? (
+                      <p className="text-slate-400">No field differences between selected versions.</p>
+                    ) : (
+                      <ul className="space-y-1">
+                        {diffRes.changes.map((c) => (
+                          <li key={c.field} className="font-mono text-[11px] text-slate-300">
+                            <span className="text-indigo-300">{c.field}</span>: {JSON.stringify(c.left)} &rarr;{" "}
+                            {JSON.stringify(c.right)}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {diffRes.unified_diff && (
+                      <pre className="max-h-60 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
+                        {diffRes.unified_diff}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
 
             {/* Comparable Experiments */}
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
@@ -418,16 +690,33 @@ export function ExperimentsView({
           </p>
         </div>
 
-        {selectedForCompare.length >= 2 && (
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
-            onClick={() => onNavigate(compareExpsPath(selectedForCompare))}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500"
+            onClick={() => setShowAuthorForm((v) => !v)}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-indigo-500"
           >
-            Compare Selected ({selectedForCompare.length})
+            {showAuthorForm ? "Close Form" : "+ Author Experiment"}
           </button>
-        )}
+          {selectedForCompare.length >= 2 && (
+            <button
+              type="button"
+              onClick={() => onNavigate(compareExpsPath(selectedForCompare))}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500"
+            >
+              Compare Selected ({selectedForCompare.length})
+            </button>
+          )}
+        </div>
       </div>
+
+      {notice && (
+        <div className="rounded-lg border border-emerald-800 bg-emerald-950/60 px-4 py-3 text-sm text-emerald-200">
+          {notice}
+        </div>
+      )}
+
+      {showAuthorForm && renderAuthorForm()}
 
       {error && (
         <div role="alert" className="rounded-lg border border-rose-800 bg-rose-950/60 px-4 py-3 text-sm text-rose-200">

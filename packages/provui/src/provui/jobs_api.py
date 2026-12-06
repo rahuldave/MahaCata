@@ -1,0 +1,851 @@
+"""Guarded Phase 3 API routes for jobs, run execution, SSE streams, experiments and tours."""
+
+from __future__ import annotations
+
+import asyncio
+import difflib
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import yaml
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from provcat import ConfigError, NotFound, StoreError, UriError
+from provevi import (
+    LEVELS,
+    EvidenceEvent,
+    Experiment,
+    ProveviError,
+    SqliteStore,
+    read_app,
+    read_experiment,
+    replay,
+    shown_at,
+    write_experiment,
+)
+from provevi.telemetry import TelemetryPolicy
+from provrun import RunFile, RunFileError
+from provrun.access import Grant
+
+from .broker import ActionRequest, PermissionBroker
+from .catalog_api import _assert_safe_store, _canonical_uri_str, _domain_errors, _open_catalog, _read_json_body
+from .errors import AccessForbiddenError, ProvuiError
+from .guard import api_router, current_grant, current_principal, from_path, require
+from .identity import Principal
+from .jobs import JOB_KINDS, JOB_STATUSES, TERMINAL_STATUSES, JobSupervisor, _JOB_ID_RE
+from .noun_api import _normalize_exp_uri, _validate_run_id
+from .worker import _assert_run_file_confined
+
+__all__ = ["jobs_api_router"]
+
+
+class CreateRunPayload(BaseModel):
+    """Request body for POST /api/v1/runs (guided fields or raw RunFile YAML)."""
+
+    yaml_text: str | None = Field(default=None, alias="yaml")
+    run: dict[str, Any] | None = None
+    agent: dict[str, Any] | None = None
+    app: str | None = None
+    experiment: str | None = None
+    telemetry: dict[str, Any] | None = None
+    parent_run: str | None = None
+    dry_run: bool = False
+    mock_response: str | None = None
+    live_level: str = "bodies"
+
+    model_config = {"populate_by_name": True}
+
+
+class CreateExperimentPayload(BaseModel):
+    """Request body for POST /api/v1/experiments to commit an experiment.yaml version."""
+
+    uri: str = Field(..., min_length=1)
+    kind: str = "agent-eval"
+    description: str = Field(..., min_length=1)
+    inputs: list[str] = Field(default_factory=list)
+    metrics: list[str] = Field(default_factory=list)
+    app: str | None = None
+    type: str | None = None
+    message: str = "commit experiment from provui"
+
+
+class RunTourPayload(BaseModel):
+    """Optional request body for POST /api/v1/tours/{tour_id}/run."""
+
+    online: bool = False
+
+
+def _validate_job_id(job_id: str) -> str:
+    """Validate that job_id matches the generated job-<hex> format."""
+    if not _JOB_ID_RE.fullmatch(job_id):
+        raise HTTPException(status_code=400, detail=f"invalid job ID: {job_id!r}")
+    return job_id
+
+
+def _validate_agent_name(name: str) -> str:
+    """Validate an agent class identifier against path traversal or control characters."""
+    clean = name.strip().strip("/")
+    if not clean or ".." in clean or any(ord(ch) < 32 for ch in clean):
+        raise HTTPException(status_code=400, detail=f"invalid agent name: {name!r}")
+    return clean
+
+
+def _agent_name_resource(request: Request) -> str:
+    """Canonicalize the path parameter for GET /api/v1/agents/{name:path} broker checks."""
+    raw = str(request.path_params.get("name", "*"))
+    return raw.strip().strip("/") or "*"
+
+
+def _parse_last_event_id(header_val: str | None, query_after: int) -> int:
+    """Parse SSE Last-Event-ID header with fallback to the after query parameter."""
+    if header_val is None or not header_val.strip():
+        return query_after
+    try:
+        parsed = int(header_val.strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Last-Event-ID must be a non-negative integer") from exc
+    if parsed < 0:
+        raise HTTPException(status_code=400, detail="Last-Event-ID must be a non-negative integer")
+    return parsed
+
+
+def _require_supervisor(request: Request) -> JobSupervisor:
+    """Fetch the configured JobSupervisor or raise HTTP 503 when job execution is disabled."""
+    sup: JobSupervisor | None = getattr(request.app.state, "job_supervisor", None)
+    if sup is None:
+        raise HTTPException(status_code=503, detail="job queue is not configured on this server")
+    return sup
+
+
+async def _create_run_resource(request: Request) -> str:
+    """Extract canonical app or experiment resource from YAML or guided JSON POST /api/v1/runs."""
+    body = await _read_json_body(request)
+    yaml_text = body.get("yaml")
+    if yaml_text is not None:
+        if isinstance(yaml_text, str) and yaml_text.strip():
+            try:
+                rf = RunFile.from_yaml(yaml_text, where="run request")
+                if rf.app:
+                    return _canonical_uri_str(rf.app)
+                if rf.experiment:
+                    return _canonical_uri_str(rf.experiment)
+            except RunFileError:
+                pass
+        return "*"
+    for key in ("app", "experiment"):
+        val = body.get(key)
+        if isinstance(val, str) and val.strip():
+            return _canonical_uri_str(val.strip())
+    return "*"
+
+
+async def _experiment_body_resource(request: Request) -> str:
+    """Extract canonical experiment:// resource from POST /api/v1/experiments for @require."""
+    body = await _read_json_body(request)
+    raw = body.get("uri")
+    if not isinstance(raw, str) or not raw.strip():
+        return "*"
+    clean = raw.split("?", 1)[0].strip().rstrip("/")
+    if not clean.startswith("experiment://"):
+        clean = f"experiment://{clean}"
+    return _canonical_uri_str(clean)
+
+
+def _diff_exp_resource(request: Request) -> str:
+    """Extract canonical experiment URI from left_pin query parameter for @require."""
+    raw = request.query_params.get("left_pin") or ""
+    clean = raw.split("?", 1)[0].strip().rstrip("/")
+    if not clean:
+        return "*"
+    if not clean.startswith("experiment://"):
+        clean = f"experiment://{clean}"
+    return _canonical_uri_str(clean)
+
+
+def _redact_text(text: str, roots: tuple[Path, ...]) -> str:
+    """Replace server filesystem roots inside streamed log lines with <work>."""
+    ordered = sorted(
+        {str(r.resolve()) for r in roots} | {str(r) for r in roots},
+        key=len,
+        reverse=True,
+    )
+    out = text
+    for root in ordered:
+        out = out.replace(root, "<work>")
+    return out
+
+
+def _filter_live_item(item: dict[str, Any], level: str | None) -> dict[str, Any] | None:
+    """Apply provevi visibility filtering (names/usage/bodies) to one live JSONL feed item."""
+    if level is None or level == "bodies":
+        return item
+    kind = item.get("type")
+    if kind == "text":
+        return None
+    if kind == "event":
+        ev = EvidenceEvent(
+            run_id=str(item.get("run_id") or ""),
+            seq=int(item.get("seq") or 0),
+            time=str(item.get("time") or ""),
+            type=str(item.get("event") or ""),
+            component=str(item.get("component") or ""),
+            actor=str(item.get("actor") or ""),
+            confidence="observed",
+            data=dict(item.get("data") or {}) if isinstance(item.get("data"), dict) else {},
+        )
+        cut = shown_at(ev, level)
+        if cut is None:  # pragma: no cover - validated LEVELS only
+            return None
+        if "n" in item:
+            return {"n": item["n"], **cut}
+        return cut
+    return item
+
+
+def _sse_frame(item: dict[str, Any]) -> str:
+    """Format one numbered feed item as an SSE frame."""
+    head = f"id: {item['n']}\n" if "n" in item else ""
+    return f"{head}data: {json.dumps(item)}\n\n"
+
+
+async def _tail_jsonl_sse(
+    request: Request,
+    supervisor: JobSupervisor,
+    job_id: str,
+    *,
+    after: int,
+    level: str | None = None,
+) -> AsyncIterator[str]:
+    """Incrementally stream newline-terminated JSONL items from a job as SSE frames."""
+    last_n = after
+    redact_roots = supervisor.redact_roots()
+    byte_offset = 0
+    pending = ""
+    done_seen = False
+
+    while True:
+        if await request.is_disconnected():
+            return
+        rec = supervisor.store.get(job_id)
+        if rec is None:
+            return
+        if rec.stream_path:
+            spath = Path(rec.stream_path)
+            if spath.is_file():
+                with spath.open("r", encoding="utf-8", errors="replace") as handle:
+                    handle.seek(byte_offset)
+                    chunk = handle.read()
+                    byte_offset = handle.tell()
+                if chunk:
+                    pending += chunk
+                    while "\n" in pending:
+                        raw, pending = pending.split("\n", 1)
+                        raw = raw.strip()
+                        if not raw:
+                            continue
+                        try:
+                            item = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("type") == "log" and isinstance(item.get("text"), str):
+                            item = {**item, "text": _redact_text(item["text"], redact_roots)}
+                        filtered = _filter_live_item(item, level)
+                        if filtered is None:
+                            continue
+                        n = filtered.get("n")
+                        if isinstance(n, int) and n <= last_n:
+                            if filtered.get("type") == "done":
+                                done_seen = True
+                            continue
+                        if isinstance(n, int):
+                            last_n = n
+                        yield _sse_frame(filtered)
+                        if filtered.get("type") == "done":
+                            return
+        if done_seen:
+            return
+        if rec.status in TERMINAL_STATUSES:
+            synth: dict[str, Any] = {"n": last_n + 1, "type": "done", "status": rec.status}
+            if rec.run_id is not None:
+                synth["run_id"] = rec.run_id
+            yield _sse_frame(synth)
+            return
+        await asyncio.sleep(0.05)
+
+
+def _run_file_to_dict(rf: RunFile) -> dict[str, Any]:
+    """Serialize a validated RunFile into a plain mapping suitable for spec.json and YAML."""
+    run_section: dict[str, Any] = {
+        "org": rf.settings.org,
+        "domain": rf.settings.domain,
+        "env": rf.settings.env,
+        "actor": rf.settings.actor,
+    }
+    if rf.settings.allow:
+        run_section["allow"] = list(rf.settings.allow)
+    if rf.settings.bundle_scheme:
+        run_section["bundle_scheme"] = rf.settings.bundle_scheme
+    if rf.settings.store:
+        run_section["store"] = rf.settings.store
+    out: dict[str, Any] = {
+        "run": run_section,
+        "agent": rf.agent.to_dict(),
+    }
+    if rf.telemetry is not None:
+        out["telemetry"] = dict(rf.telemetry)
+    if rf.experiment is not None:
+        out["experiment"] = rf.experiment
+    if rf.app is not None:
+        out["app"] = rf.app
+    return out
+
+
+def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal) -> RunFile:
+    """Parse guided fields or raw YAML into a validated RunFile bound to principal.actor."""
+    try:
+        if payload.yaml_text is not None:
+            raw_rf = RunFile.from_yaml(payload.yaml_text, where="run request")
+            doc = _run_file_to_dict(raw_rf)
+        else:
+            if not payload.run or not payload.agent:
+                raise HTTPException(status_code=400, detail="provide either 'yaml' or both 'run' and 'agent' sections")
+            doc = {"run": dict(payload.run), "agent": dict(payload.agent)}
+            if payload.app is not None:
+                doc["app"] = payload.app
+            if payload.experiment is not None:
+                doc["experiment"] = payload.experiment
+            if payload.telemetry is not None:
+                doc["telemetry"] = dict(payload.telemetry)
+        # Always bind actor to the authenticated principal to prevent actor spoofing.
+        doc["run"] = {**dict(doc["run"]), "actor": principal.actor}
+        return RunFile.from_dict(doc, where="run request")
+    except RunFileError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+def _diff_experiments(left: dict[str, Any], right: dict[str, Any]) -> list[dict[str, Any]]:
+    """Compute structured field-by-field differences between two experiment dicts."""
+    keys = ("kind", "description", "app", "type", "inputs", "metrics")
+    changes: list[dict[str, Any]] = []
+    for key in keys:
+        lv = left.get(key)
+        rv = right.get(key)
+        if lv != rv:
+            changes.append({"field": key, "left": lv, "right": rv})
+    return changes
+
+
+def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoints
+    """Build the guarded /api/v1 router for jobs, runs launch/SSE, experiment authoring, agents and tours."""
+    router = api_router(tags=["jobs"])
+
+    @router.get("/jobs")
+    @require("run.read", resource="*")
+    async def list_jobs(
+        request: Request,
+        status: str | None = Query(default=None),
+        kind: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=500),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List queued, active and finished out-of-process jobs."""
+        sup: JobSupervisor | None = getattr(request.app.state, "job_supervisor", None)
+        if sup is None:
+            return {
+                "configured": False,
+                "max_concurrent_jobs": 0,
+                "running_count": 0,
+                "jobs": [],
+                "grant_id": grant.id,
+            }
+        if status and status not in JOB_STATUSES:
+            raise HTTPException(status_code=400, detail=f"unknown status {status!r}")
+        if kind and kind not in JOB_KINDS:
+            raise HTTPException(status_code=400, detail=f"unknown job kind {kind!r}")
+        jobs = sup.store.list_jobs(status=status, kind=kind, limit=limit)
+        return {
+            "configured": True,
+            "max_concurrent_jobs": sup.max_concurrent_jobs,
+            "running_count": sup.store.count_running(),
+            "jobs": [j.to_public_dict() for j in jobs],
+            "grant_id": grant.id,
+        }
+
+    @router.get("/jobs/{job_id}")
+    @require("run.read", resource=from_path("job_id"))
+    async def show_job(
+        job_id: str,
+        request: Request,
+        tail_lines: int = Query(default=200, ge=1, le=1000),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one job's status, parameters, result and sanitized log tail."""
+        safe_id = _validate_job_id(job_id)
+        sup = _require_supervisor(request)
+        rec = sup.store.get(safe_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"no job {safe_id}")
+        log_tail = sup.store.tail_log(safe_id, max_lines=tail_lines, redact_roots=sup.redact_roots())
+        return {
+            "job": rec.to_public_dict(),
+            "log_tail": log_tail,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/jobs/{job_id}/events")
+    @require("evidence.read", resource=from_path("job_id"))
+    async def job_events(
+        job_id: str,
+        request: Request,
+        after: int = Query(default=0, ge=0),
+        level: str = Query(default="bodies"),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        """Stream live or completed job events as SSE with Last-Event-ID reconnect support."""
+        safe_id = _validate_job_id(job_id)
+        if level not in LEVELS:
+            raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        sup = _require_supervisor(request)
+        rec = sup.store.get(safe_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"no job {safe_id}")
+        start_after = _parse_last_event_id(last_event_id, after)
+        return StreamingResponse(
+            _tail_jsonl_sse(request, sup, safe_id, after=start_after, level=level),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @router.delete("/jobs/{job_id}")
+    @require("run.cancel", resource=from_path("job_id"))
+    async def cancel_job(
+        job_id: str,
+        request: Request,
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Cancel a queued or running worker job via SIGTERM with SIGKILL fallback."""
+        safe_id = _validate_job_id(job_id)
+        sup = _require_supervisor(request)
+        updated = await asyncio.to_thread(sup.cancel, safe_id)
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"no job {safe_id}")
+        return {
+            "cancelled": True,
+            "job": updated.to_public_dict(),
+            "grant_id": grant.id,
+        }
+
+    @router.post("/runs")
+    @require("run.create", resource=_create_run_resource)
+    async def create_run(
+        payload: CreateRunPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> JSONResponse:
+        """Validate a guided or YAML run request, preview pre-flight grants or enqueue a worker job."""
+        if payload.live_level not in LEVELS:
+            raise HTTPException(status_code=400, detail=f"live_level must be one of {', '.join(LEVELS)}")
+        parent_run = _validate_run_id(payload.parent_run) if payload.parent_run else None
+        rf = _build_and_validate_run_file(payload, principal)
+
+        # Forbid overriding server evidence store path from client run requests.
+        if rf.settings.store is not None:
+            raise HTTPException(status_code=400, detail="run.store cannot be overridden via the web API")
+
+        # Validate mock_response compatibility so pydantic-ai / tool runs never fail silently in worker.
+        if payload.mock_response is not None and (rf.agent.backend != "litellm" or rf.agent.tools):
+            raise HTTPException(
+                status_code=400,
+                detail="mock_response is only supported with the litellm backend and no tools",
+            )
+
+        # Enforce policy narrowing (never lets a run file widen the server's TelemetryPolicy).
+        base_policy = TelemetryPolicy.from_dict(
+            {"version": 1, "destinations": {"provui": {"kind": "live", "receives": payload.live_level}}},
+            source="provui",
+        )
+        try:
+            effective_policy = base_policy.narrow(rf.telemetry) if rf.telemetry else base_policy
+        except ProveviError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        # Open catalog to resolve inherited default_experiment and block unrooted host file:// stores.
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            inherited_exp: str | None = None
+            if rf.app and rf.experiment is None:
+                try:
+                    app_rec = read_app(cat, rf.app)
+                    inherited_exp = app_rec.app.default_experiment
+                except (ProveviError, UriError, ConfigError, StoreError, NotFound):
+                    inherited_exp = None
+
+            uri_checks: list[str] = [inp.uri for inp in rf.agent.inputs]
+            uri_checks.extend(rf.settings.allow)
+            if rf.experiment:
+                uri_checks.append(rf.experiment)
+            elif inherited_exp:
+                uri_checks.append(inherited_exp)
+            try:
+                _assert_run_file_confined(cat, rf, inherited_exp=inherited_exp)
+            except ProvuiError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from None
+
+        # Evaluate broker grants for every declared input, allow, app and experiment URI.
+        broker: PermissionBroker = request.app.state.broker
+        checked_resources = list(uri_checks)
+        if rf.app:
+            checked_resources.append(rf.app)
+        preflight_grants: list[dict[str, Any]] = []
+        for res_uri in checked_resources:
+            item_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="run.create", resource=_canonical_uri_str(res_uri))
+            )
+            if not item_grant.granted:
+                raise AccessForbiddenError(item_grant)
+            preflight_grants.append({"resource": res_uri, "decision": item_grant.decision, "policy": item_grant.policy})
+
+        rf_dict = _run_file_to_dict(rf)
+        effective_live = effective_policy.live_level()
+        if payload.dry_run:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "dry_run": True,
+                    "run_file": rf_dict,
+                    "parent_run": parent_run,
+                    "live_level": effective_live,
+                    "telemetry_policy_sha256": effective_policy.digest(),
+                    "grants": preflight_grants,
+                    "grant_id": grant.id,
+                },
+            )
+
+        sup = _require_supervisor(request)
+        try:
+            rec = sup.enqueue_run(
+                actor=principal.actor,
+                run_file_dict=rf_dict,
+                app_uri=rf.app,
+                experiment_uri=rf.experiment or inherited_exp,
+                parent_run=parent_run,
+                mock_response=payload.mock_response,
+                live_level=effective_live,
+            )
+        except ProvuiError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": rec.job_id,
+                "status": rec.status,
+                "job": rec.to_public_dict(),
+                "grant_id": grant.id,
+            },
+        )
+
+    @router.delete("/runs/{run_id}")
+    @require("run.cancel", resource=from_path("run_id"))
+    async def cancel_run(
+        run_id: str,
+        request: Request,
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Cancel the active out-of-process worker job associated with run_id."""
+        safe_id = _validate_run_id(run_id)
+        sup = _require_supervisor(request)
+        job = sup.store.find_by_run_id(safe_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"no job recorded for run {safe_id}")
+        updated = await asyncio.to_thread(sup.cancel, job.job_id)
+        assert updated is not None
+        return {
+            "cancelled": True,
+            "run_id": safe_id,
+            "job": updated.to_public_dict(),
+            "grant_id": grant.id,
+        }
+
+    @router.get("/runs/{run_id}/events")
+    @require("evidence.read", resource=from_path("run_id"))
+    async def run_events(
+        run_id: str,
+        request: Request,
+        after: int = Query(default=0, ge=0),
+        level: str = Query(default="bodies"),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        """Stream live SSE events for an active run or replay a sealed run via provevi.live.replay."""
+        safe_id = _validate_run_id(run_id)
+        if level not in LEVELS:
+            raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        start_after = _parse_last_event_id(last_event_id, after)
+
+        sup: JobSupervisor | None = getattr(request.app.state, "job_supervisor", None)
+        if sup is not None:
+            active_job = sup.store.find_by_run_id(safe_id)
+            if active_job is not None and active_job.status not in TERMINAL_STATUSES:
+                return StreamingResponse(
+                    _tail_jsonl_sse(request, sup, active_job.job_id, after=start_after, level=level),
+                    media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                )
+
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        if store.run(safe_id) is None:
+            raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+        try:
+            feed_iter = replay(store, safe_id, level)
+        except ProveviError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        async def _replay_stream() -> AsyncIterator[str]:
+            """Yield verified replay items after start_after as SSE frames."""
+            for item in feed_iter:
+                if await request.is_disconnected():
+                    return
+                if item["n"] <= start_after:
+                    continue
+                yield _sse_frame(item)
+
+        return StreamingResponse(
+            _replay_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @router.get("/runs/{run_id}/rerun-spec")
+    @require("run.read", resource=from_path("run_id"))
+    async def rerun_spec(
+        run_id: str,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Build a reproducible RunFile spec from a past run with full spec and pinned inputs."""
+        safe_id = _validate_run_id(run_id)
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        with _domain_errors():
+            row = store.run(safe_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+            inputs = store.inputs(safe_id)
+            # Recover full original AgentSpec (prompt, instructions, settings, stream, tools) from run_created.
+            spec_dict: dict[str, Any] = {}
+            record = store.read_run(safe_id)
+            for line in record.lines():
+                try:
+                    ev = EvidenceEvent.from_line(line)
+                except (ValueError, TypeError):
+                    continue
+                if ev.type == "run_created" and isinstance(ev.data.get("spec"), dict):
+                    spec_dict = dict(ev.data["spec"])
+                    break
+            params = row.get("params") or {}
+            run_env = row.get("env") or "dev"
+            rerun_inputs: list[dict[str, Any]] = []
+            for inp in inputs:
+                # StubBroker allows physical pinned URIs in dev; non-dev runs require logical URIs.
+                chosen_uri = (inp.get("pinned") or inp["uri"]) if run_env == "dev" else inp["uri"]
+                entry: dict[str, Any] = {"uri": chosen_uri}
+                if inp.get("agent_path"):
+                    entry["name"] = Path(inp["agent_path"]).name
+                rerun_inputs.append(entry)
+            agent_section: dict[str, Any] = {
+                "name": spec_dict.get("name") or params.get("agent") or "agent",
+                "backend": spec_dict.get("backend") or params.get("backend") or "litellm",
+                "model": spec_dict.get("model") or params.get("model") or "gpt-4o-mini",
+                "prompt": spec_dict.get("prompt") or "",
+                "instructions": spec_dict.get("instructions") or "",
+                "inputs": rerun_inputs,
+                "tools": list(spec_dict.get("tools") or []),
+                "settings": dict(spec_dict.get("settings") or {}),
+                "limits": dict(spec_dict.get("limits") or {}),
+                "stream": bool(spec_dict.get("stream", False)),
+            }
+            run_section: dict[str, Any] = {
+                "org": row.get("org") or principal.org,
+                "domain": row.get("domain") or "default",
+                "env": run_env,
+                "actor": principal.actor,
+            }
+            bundle_uri = row.get("bundle_uri")
+            if isinstance(bundle_uri, str) and "://" in bundle_uri:
+                run_section["bundle_scheme"] = bundle_uri.split("://", 1)[0]
+            run_file_doc: dict[str, Any] = {"run": run_section, "agent": agent_section}
+            if row.get("app_uri"):
+                run_file_doc["app"] = row["app_uri"]
+            if row.get("experiment_pin"):
+                run_file_doc["experiment"] = row["experiment_pin"]
+            elif row.get("experiment_id"):
+                exp_id = str(row["experiment_id"])
+                run_file_doc["experiment"] = exp_id if exp_id.startswith("experiment://") else f"experiment://{exp_id}"
+        return {
+            "run_id": safe_id,
+            "parent_run": safe_id,
+            "run_file": run_file_doc,
+            "yaml": yaml.safe_dump(run_file_doc, sort_keys=False, allow_unicode=True),
+            "grant_id": grant.id,
+        }
+
+    @router.post("/experiments")
+    @require("catalog.write", resource=_experiment_body_resource)
+    async def author_experiment(
+        payload: CreateExperimentPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Create or update an experiment.yaml version in provcat and return its commit pin."""
+        canon_uri = _normalize_exp_uri(payload.uri)
+        with _domain_errors():
+            exp = Experiment(
+                kind=payload.kind,
+                description=payload.description,
+                inputs=tuple(payload.inputs),
+                metrics=tuple(payload.metrics),
+                app=payload.app or None,
+                type=payload.type or None,
+            )
+            cat, _ = _open_catalog(request, principal)
+            _assert_safe_store(cat, canon_uri)
+            _assert_safe_store(cat, f"{canon_uri}/experiment.yaml")
+            pinned = write_experiment(cat, canon_uri, exp, message=payload.message.strip() or "commit experiment")
+        return {
+            "uri": pinned.uri,
+            "pin": pinned.pin,
+            "sha256": pinned.sha256,
+            "experiment": pinned.experiment.to_dict(),
+            "grant_id": grant.id,
+        }
+
+    @router.get("/experiments/diff")
+    @require("run.read", resource=_diff_exp_resource)
+    async def diff_experiment_versions(
+        request: Request,
+        left_pin: str = Query(..., min_length=1),
+        right_pin: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Compare two pinned experiment.yaml versions side by side and as a unified YAML diff."""
+        broker: PermissionBroker = request.app.state.broker
+        for pin_uri in (left_pin, right_pin):
+            base_uri = _normalize_exp_uri(pin_uri)
+            item_grant = broker.decide_action(ActionRequest(principal=principal, action="run.read", resource=base_uri))
+            if not item_grant.granted:
+                raise AccessForbiddenError(item_grant)
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            left_base = _normalize_exp_uri(left_pin)
+            right_base = _normalize_exp_uri(right_pin)
+            _assert_safe_store(cat, left_base)
+            _assert_safe_store(cat, f"{left_base}/experiment.yaml")
+            _assert_safe_store(cat, right_base)
+            _assert_safe_store(cat, f"{right_base}/experiment.yaml")
+            left_rec = read_experiment(cat, left_pin)
+            right_rec = read_experiment(cat, right_pin)
+        left_dict = left_rec.experiment.to_dict()
+        right_dict = right_rec.experiment.to_dict()
+        left_yaml = left_rec.experiment.to_bytes().decode("utf-8")
+        right_yaml = right_rec.experiment.to_bytes().decode("utf-8")
+        unified = "".join(
+            difflib.unified_diff(
+                left_yaml.splitlines(keepends=True),
+                right_yaml.splitlines(keepends=True),
+                fromfile=left_rec.pin,
+                tofile=right_rec.pin,
+            )
+        )
+        return {
+            "left": {
+                "uri": left_rec.uri,
+                "pin": left_rec.pin,
+                "sha256": left_rec.sha256,
+                "experiment": left_dict,
+                "yaml": left_yaml,
+            },
+            "right": {
+                "uri": right_rec.uri,
+                "pin": right_rec.pin,
+                "sha256": right_rec.sha256,
+                "experiment": right_dict,
+                "yaml": right_yaml,
+            },
+            "changes": _diff_experiments(left_dict, right_dict),
+            "unified_diff": unified,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/agents")
+    @require("run.read", resource="*")
+    async def list_agents(
+        request: Request,
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List recorded agent classes with version counts and run counts from SQLite."""
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            return {"configured": False, "agents": [], "grant_id": grant.id}
+        with _domain_errors():
+            agents = store.agents()
+        return {"configured": True, "agents": agents, "grant_id": grant.id}
+
+    @router.get("/agents/{name:path}")
+    @require("run.read", resource=_agent_name_resource)
+    async def show_agent(
+        name: str,
+        request: Request,
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one agent class and its recorded spec versions from SQLite."""
+        safe_name = _validate_agent_name(name)
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        with _domain_errors():
+            agent = store.agent(safe_name)
+        if agent is None:
+            raise HTTPException(status_code=404, detail=f"no agent {safe_name} in evidence store")
+        return {"agent": agent, "grant_id": grant.id}
+
+    @router.post("/tours/{tour_id}/run")
+    @require("tour.run", resource=from_path("tour_id"))
+    async def run_tour(
+        tour_id: str,
+        request: Request,
+        payload: RunTourPayload | None = None,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> JSONResponse:
+        """Enqueue an isolated out-of-process job for one allowlisted MahaCata tutorial or tour."""
+        sup = _require_supervisor(request)
+        body = payload or RunTourPayload()
+        try:
+            rec = sup.enqueue_tour(actor=principal.actor, tour_id=tour_id, online=body.online)
+        except ProvuiError as exc:
+            status_code = 404 if "unknown tour" in str(exc) else 400
+            raise HTTPException(status_code=status_code, detail=str(exc)) from None
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": rec.job_id,
+                "tour_id": tour_id,
+                "status": rec.status,
+                "job": rec.to_public_dict(),
+                "grant_id": grant.id,
+            },
+        )
+
+    return router

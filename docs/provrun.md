@@ -101,7 +101,7 @@ These options go before the command name:
 
 ## Use provrun from a program
 
-An orchestrator, or any other program, can do all that `provr run` and `provr show` do by calling provrun. `provr` only reads its arguments, calls these functions and prints. The library prints nothing, and it takes its catalog, runs root and settings as arguments.
+An orchestrator, or any other program, can do all that `provr run` and `provr show` do by calling provrun. `provr` only reads its arguments, calls these functions and prints. The library prints nothing, and it takes its catalog, runs root and settings as arguments. Use `RunFile.load()` for a file on disk, or `RunFile.from_dict()` and `RunFile.from_yaml()` to validate an in-memory run mapping or YAML string without writing a temporary file.
 
 ```python
 from provcat import Catalog
