@@ -22,6 +22,8 @@ interface ExperimentsViewProps {
   isComparePage: boolean;
   typeFilter: string;
   appFilter: string;
+  defaultOrg: string;
+  defaultActor: string;
   searchQuery: string;
   onNavigate: (path: string, opts?: { replace?: boolean }) => void;
   onAuthExpired: () => void;
@@ -46,6 +48,8 @@ export function ExperimentsView({
   isComparePage,
   typeFilter,
   appFilter,
+  defaultOrg,
+  defaultActor,
   searchQuery,
   onNavigate,
   onAuthExpired,
@@ -60,7 +64,7 @@ export function ExperimentsView({
   const [error, setError] = useState<string | null>(null);
 
   // Author experiment form state
-  const [expUriForm, setExpUriForm] = useState("experiment://acme/risk/dev/revenue/new-exp");
+  const [expUriForm, setExpUriForm] = useState(`experiment://${defaultOrg}/team/dev/project/new-exp`);
   const [expKindForm, setExpKindForm] = useState<"agent-eval" | "ml">("agent-eval");
   const [expDescForm, setExpDescForm] = useState("");
   const [expAppForm, setExpAppForm] = useState("");
@@ -497,6 +501,8 @@ export function ExperimentsView({
                   app: exp.app ?? undefined,
                   inputs: exp.manifest?.inputs ?? [],
                 }}
+                defaultOrg={defaultOrg}
+                defaultActor={defaultActor}
                 onNavigate={onNavigate}
                 onAuthExpired={onAuthExpired}
                 onClose={() => setShowLauncher(false)}

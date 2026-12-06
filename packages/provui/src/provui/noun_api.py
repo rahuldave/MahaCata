@@ -26,6 +26,7 @@ from .catalog_api import _canonical_uri_str, _domain_errors, _open_catalog
 from .errors import AccessForbiddenError
 from .guard import api_router, current_grant, current_principal, from_path, require
 from .identity import Principal
+from .worker import _BlockedFileStore, _is_unrooted_file
 
 __all__ = ["noun_api_router"]
 
@@ -139,14 +140,22 @@ def _sanitize_problems(
     run_folder: Path,
     store_path: Path,
     catalog_source: Any,
+    catalog_cache: Path | None = None,
 ) -> list[str]:
     """Strip server filesystem paths from verification problem strings."""
     replacements: list[tuple[str, str]] = [
         (str(run_folder.resolve()), "<run>"),
         (str(run_folder), "<run>"),
+        (str(run_folder.parent.resolve()), "<runs-root>"),
+        (str(run_folder.parent), "<runs-root>"),
         (str(store_path.resolve()), "<evidence-db>"),
         (str(store_path), "<evidence-db>"),
+        (str(store_path.parent.resolve()), "<evidence-dir>"),
+        (str(store_path.parent), "<evidence-dir>"),
     ]
+    if catalog_cache is not None:
+        replacements.append((str(catalog_cache.resolve()), "<cache>"))
+        replacements.append((str(catalog_cache), "<cache>"))
     cfg_path = getattr(catalog_source, "path", None)
     if isinstance(cfg_path, Path):
         replacements.append((str(cfg_path.resolve()), "<catalog>"))
@@ -468,8 +477,11 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 }
 
             def _cat_opener():
-                """Open the configured catalog for the current principal."""
+                """Open the configured catalog for the current principal with unrooted file stores blocked."""
                 cat, _ = _open_catalog(request, principal)
+                for name, store_obj in list(cat.stores.items()):
+                    if _is_unrooted_file(store_obj):
+                        cat.stores[name] = _BlockedFileStore(name, {})
                 return cat
 
             result = verify_run(run_folder, catalog=_cat_opener, store=store)
@@ -479,6 +491,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
             run_folder=run_folder,
             store_path=store.path,
             catalog_source=getattr(request.app.state, "catalog_source", None),
+            catalog_cache=getattr(request.app.state, "catalog_cache", None),
         )
         out["grant_id"] = grant.id
         return out

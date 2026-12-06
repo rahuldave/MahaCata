@@ -381,7 +381,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                     # System health & tours report Phase 3 + execution_enabled=True.
                     health = (await client.get("/api/v1/system/health", headers=headers)).json()
-                    assert health["phase"] == 3 and health["jobs_configured"] is True
+                    assert health["phase"] == 4 and health["jobs_configured"] is True
                     tours = (await client.get("/api/v1/tours", headers=headers)).json()
                     assert tours["execution_enabled"] is True
 
@@ -460,8 +460,14 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     assert done_rec.status == "completed", done_rec
                     assert done_rec.run_id is not None
 
-                    # Stream job SSE and verify level filtering + Last-Event-ID resume skips earlier events.
-                    job_sse = await client.get(f"/api/v1/jobs/{run_job_id}/events", headers=headers)
+                    # Stream job SSE and verify default usage omits text, bodies includes text, and Last-Event-ID works.
+                    usage_sse = await client.get(f"/api/v1/jobs/{run_job_id}/events", headers=headers)
+                    assert usage_sse.status_code == 200
+                    usage_items = _parse_sse(usage_sse.text)
+                    assert any(it["type"] == "event" for it in usage_items)
+                    assert not any(it["type"] == "text" for it in usage_items)
+
+                    job_sse = await client.get(f"/api/v1/jobs/{run_job_id}/events?level=bodies", headers=headers)
                     assert job_sse.status_code == 200
                     job_items = _parse_sse(job_sse.text)
                     assert any(it["type"] == "event" for it in job_items)
@@ -796,11 +802,12 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                                 )
                             ).status_code == 403
 
-                    # 4. Run allowlisted tour out-of-process, check log redaction + SSE stream.
+                    # 4. Run allowlisted tour out-of-process, check catalog app_uri resolution, log redaction + SSE.
                     t_resp = await client.post(
                         "/api/v1/tours/provcat-tutorial/run", json={"online": False}, headers=headers
                     )
                     assert t_resp.status_code == 202
+                    assert t_resp.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
                     tour_job_id = t_resp.json()["job_id"]
                     tour_done = await asyncio.to_thread(_wait_terminal, job_store, tour_job_id, 15.0)
                     assert tour_done.status == "completed"

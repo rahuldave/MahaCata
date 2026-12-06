@@ -21,23 +21,33 @@ from provevi import (
     Experiment,
     ProveviError,
     SqliteStore,
+    list_apps,
     read_app,
     read_experiment,
     replay,
     shown_at,
     write_experiment,
 )
+from provevi.apps import _canonical_app_uri
 from provevi.telemetry import TelemetryPolicy
 from provrun import RunFile, RunFileError
 from provrun.access import Grant
 
 from .broker import ActionRequest, PermissionBroker
-from .catalog_api import _assert_safe_store, _canonical_uri_str, _domain_errors, _open_catalog, _read_json_body
+from .catalog_api import (
+    _assert_safe_store,
+    _canonical_uri_str,
+    _default_tour_org,
+    _domain_errors,
+    _open_catalog,
+    _read_json_body,
+)
 from .errors import AccessForbiddenError, ProvuiError
 from .guard import api_router, current_grant, current_principal, from_path, require
 from .identity import Principal
 from .jobs import JOB_KINDS, JOB_STATUSES, TERMINAL_STATUSES, JobSupervisor, _JOB_ID_RE
 from .noun_api import _normalize_exp_uri, _validate_run_id
+from .tours import get_tour
 from .worker import _assert_run_file_confined
 
 __all__ = ["jobs_api_router"]
@@ -77,6 +87,7 @@ class RunTourPayload(BaseModel):
     """Optional request body for POST /api/v1/tours/{tour_id}/run."""
 
     online: bool = False
+    app_uri: str | None = None
 
 
 def _validate_job_id(job_id: str) -> str:
@@ -404,13 +415,21 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         job_id: str,
         request: Request,
         after: int = Query(default=0, ge=0),
-        level: str = Query(default="bodies"),
+        level: str = Query(default="usage"),
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+        principal: Principal = Depends(current_principal),
     ) -> StreamingResponse:
         """Stream live or completed job events as SSE with Last-Event-ID reconnect support."""
         safe_id = _validate_job_id(job_id)
         if level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        if level == "bodies":
+            broker: PermissionBroker = request.app.state.broker
+            b_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="evidence.bodies", resource=safe_id)
+            )
+            if not b_grant.granted:
+                raise AccessForbiddenError(b_grant)
         sup = _require_supervisor(request)
         rec = sup.store.get(safe_id)
         if rec is None:
@@ -579,13 +598,21 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         run_id: str,
         request: Request,
         after: int = Query(default=0, ge=0),
-        level: str = Query(default="bodies"),
+        level: str = Query(default="usage"),
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+        principal: Principal = Depends(current_principal),
     ) -> StreamingResponse:
         """Stream live SSE events for an active run or replay a sealed run via provevi.live.replay."""
         safe_id = _validate_run_id(run_id)
         if level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        if level == "bodies":
+            broker: PermissionBroker = request.app.state.broker
+            b_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="evidence.bodies", resource=safe_id)
+            )
+            if not b_grant.granted:
+                raise AccessForbiddenError(b_grant)
         start_after = _parse_last_event_id(last_event_id, after)
 
         sup: JobSupervisor | None = getattr(request.app.state, "job_supervisor", None)
@@ -832,8 +859,30 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         """Enqueue an isolated out-of-process job for one allowlisted MahaCata tutorial or tour."""
         sup = _require_supervisor(request)
         body = payload or RunTourPayload()
+        resolved_app_uri: str | None = None
+        if body.app_uri:
+            with _domain_errors():
+                resolved_app_uri = _canonical_app_uri(body.app_uri)
+        else:
+            entry = get_tour(tour_id)
+            if entry is not None:
+                try:
+                    cat, _ = _open_catalog(request, principal)
+                    matches = [a.uri for a in list_apps(cat) if a.app.entrypoint == entry.script]
+                    if matches:
+                        org_prefix = f"app://{_default_tour_org(principal)}/"
+                        resolved_app_uri = next((u for u in matches if u.startswith(org_prefix)), matches[0])
+                except (ProveviError, UriError, ConfigError, StoreError, NotFound):
+                    resolved_app_uri = None
+            if resolved_app_uri is None:
+                resolved_app_uri = f"app://{_default_tour_org(principal)}/tours/dev/{tour_id}"
         try:
-            rec = sup.enqueue_tour(actor=principal.actor, tour_id=tour_id, online=body.online)
+            rec = sup.enqueue_tour(
+                actor=principal.actor,
+                tour_id=tour_id,
+                online=body.online,
+                app_uri=resolved_app_uri,
+            )
         except ProvuiError as exc:
             status_code = 404 if "unknown tour" in str(exc) else 400
             raise HTTPException(status_code=status_code, detail=str(exc)) from None

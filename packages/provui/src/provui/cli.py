@@ -110,6 +110,16 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
         default=None,
         help="Repository root containing allowlisted tours/*/run.sh scripts (overrides PROVUI_REPO_ROOT).",
     )
+    serve_cmd.add_argument(
+        "--mlflow-tracking-uri",
+        default=None,
+        help="Server-approved MLflow tracking URI for verified evidence export (overrides PROVUI_MLFLOW_TRACKING_URI).",
+    )
+    serve_cmd.add_argument(
+        "--mlflow-level",
+        default=None,
+        help="Maximum telemetry level for MLflow copies: names, usage or bodies (overrides PROVUI_MLFLOW_LEVEL).",
+    )
 
     seed_cmd = sub.add_parser(
         "seed-demo",
@@ -153,6 +163,10 @@ def _run_serve(args: argparse.Namespace) -> int:
         env["PROVUI_MAX_CONCURRENT_JOBS"] = str(args.max_concurrent_jobs)
     if args.repo_root:
         env["PROVUI_REPO_ROOT"] = args.repo_root
+    if args.mlflow_tracking_uri:
+        env["PROVUI_MLFLOW_TRACKING_URI"] = args.mlflow_tracking_uri
+    if args.mlflow_level:
+        env["PROVUI_MLFLOW_LEVEL"] = args.mlflow_level
     cfg = AppConfig.from_env(env)
     app = _build_app_from_config(cfg)
     import uvicorn

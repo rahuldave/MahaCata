@@ -24,38 +24,44 @@ export interface RunLauncherInitial {
 
 interface RunLauncherProps {
   initial?: RunLauncherInitial;
+  defaultOrg: string;
+  defaultActor: string;
   onNavigate: (path: string) => void;
   onAuthExpired: () => void;
   onClose?: () => void;
   onJobStarted?: (jobId: string) => void;
 }
 
-const DEFAULT_DEMO_MOCK = "Offline demo answer: Q4 revenue increased 18% YoY according to the staged report.";
-
-export function RunLauncher({ initial, onNavigate, onAuthExpired, onClose, onJobStarted }: RunLauncherProps) {
+export function RunLauncher({
+  initial,
+  defaultOrg,
+  defaultActor,
+  onNavigate,
+  onAuthExpired,
+  onClose,
+  onJobStarted,
+}: RunLauncherProps) {
   const [mode, setMode] = useState<"guided" | "yaml">(initial?.yaml ? "yaml" : "guided");
-  const [org, setOrg] = useState(initial?.org || "acme");
-  const [domain, setDomain] = useState(initial?.domain || "risk");
-  const [env, setEnv] = useState(initial?.env || "dev");
-  const [appUri, setAppUri] = useState(initial?.app || "");
-  const [expUri, setExpUri] = useState(initial?.experiment || "");
-  const [parentRun, setParentRun] = useState(initial?.parentRun || "");
-  const [agentName, setAgentName] = useState(initial?.agentName || "revenue-agent");
-  const [backend, setBackend] = useState(initial?.backend || "litellm");
-  const [model, setModel] = useState(initial?.model || "gpt-4o-mini");
-  const [instructions, setInstructions] = useState(initial?.instructions || "Cite staged files accurately.");
-  const [prompt, setPrompt] = useState(initial?.prompt || "Summarize the staged report.");
+  const [org, setOrg] = useState(initial?.org ?? defaultOrg);
+  const [domain, setDomain] = useState(initial?.domain ?? "");
+  const [env, setEnv] = useState(initial?.env ?? "dev");
+  const [appUri, setAppUri] = useState(initial?.app ?? "");
+  const [expUri, setExpUri] = useState(initial?.experiment ?? "");
+  const [parentRun, setParentRun] = useState(initial?.parentRun ?? "");
+  const [agentName, setAgentName] = useState(initial?.agentName ?? "");
+  const [backend, setBackend] = useState(initial?.backend ?? "litellm");
+  const [model, setModel] = useState(initial?.model ?? "gpt-4o-mini");
+  const [instructions, setInstructions] = useState(initial?.instructions ?? "");
+  const [prompt, setPrompt] = useState(initial?.prompt ?? "");
   const [inputsText, setInputsText] = useState((initial?.inputs ?? []).join("\n"));
   const [toolsText, setToolsText] = useState((initial?.tools ?? []).join(", "));
   const [streamReply, setStreamReply] = useState(initial?.stream ?? true);
-  const [bundleScheme, setBundleScheme] = useState(initial?.bundleScheme ?? "run");
+  const [bundleScheme, setBundleScheme] = useState(initial?.bundleScheme ?? "");
   const [liveLevel, setLiveLevel] = useState<"names" | "usage" | "bodies">("bodies");
-  const initialAllowsMock =
-    !initial?.yaml && (initial?.backend || "litellm") === "litellm" && (initial?.tools?.length ?? 0) === 0;
-  const [mockResponse, setMockResponse] = useState(initialAllowsMock ? DEFAULT_DEMO_MOCK : "");
+  const [mockResponse, setMockResponse] = useState("");
   const [yamlText, setYamlText] = useState(
     initial?.yaml ||
-      `run:\n  org: ${initial?.org || "acme"}\n  domain: ${initial?.domain || "risk"}\n  env: ${initial?.env || "dev"}\n  actor: demo@example.com\n  bundle_scheme: run\nagent:\n  name: ${initial?.agentName || "revenue-agent"}\n  backend: ${initial?.backend || "litellm"}\n  model: ${initial?.model || "gpt-4o-mini"}\n  prompt: "${initial?.prompt || "Summarize the staged report."}"\n  stream: true\n`,
+      `run:\n  org: ${initial?.org ?? defaultOrg}\n  domain: ${initial?.domain || "default"}\n  env: ${initial?.env ?? "dev"}\n  actor: ${defaultActor}\nagent:\n  name: ${initial?.agentName || "assistant"}\n  backend: ${initial?.backend ?? "litellm"}\n  model: ${initial?.model ?? "gpt-4o-mini"}\n  prompt: "${initial?.prompt ?? ""}"\n  stream: true\n`,
   );
 
   const [preflight, setPreflight] = useState<CreateRunResponse | null>(null);
@@ -89,7 +95,7 @@ export function RunLauncher({ initial, onNavigate, onAuthExpired, onClose, onJob
         org: org.trim(),
         domain: domain.trim(),
         env: env.trim(),
-        actor: "ui-user",
+        actor: defaultActor,
         ...(bundleScheme.trim() ? { bundle_scheme: bundleScheme.trim() } : {}),
       },
       agent: {
@@ -155,12 +161,7 @@ export function RunLauncher({ initial, onNavigate, onAuthExpired, onClose, onJob
           </button>
           <button
             type="button"
-            onClick={() => {
-              if (mockResponse === DEFAULT_DEMO_MOCK) {
-                setMockResponse("");
-              }
-              setMode("yaml");
-            }}
+            onClick={() => setMode("yaml")}
             className={`rounded-lg px-3 py-1 font-medium ${
               mode === "yaml" ? "bg-indigo-600 text-white" : "border border-slate-700 text-slate-300"
             }`}
@@ -187,13 +188,13 @@ export function RunLauncher({ initial, onNavigate, onAuthExpired, onClose, onJob
             <input
               value={org}
               onChange={(e) => setOrg(e.target.value)}
-              placeholder="org (e.g. acme)"
+              placeholder={`org (e.g. ${defaultOrg})`}
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
             />
             <input
               value={domain}
               onChange={(e) => setDomain(e.target.value)}
-              placeholder="domain (e.g. risk)"
+              placeholder="domain (e.g. default)"
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
             />
             <input

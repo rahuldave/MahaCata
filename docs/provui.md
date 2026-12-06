@@ -4,7 +4,7 @@ title: provui
 
 `provui` is the unified web server and browser interface for MahaCata. It sits in its own workspace package (`packages/provui`) so web and authentication dependencies stay out of `provcat`, `provrun` and `provevi`.
 
-Phase 1 covers the FastAPI server, the React and TypeScript frontend, authentication, the permission broker, the `@require(...)` route guard and the `provu` CLI. Phase 2 adds the noun-first UI (`/apps`, `/experiments`, `/experiments/compare`, `/data`, `/runs/{run_id}`, `/audit` and `/systems`) with breadcrumbs, the config-backed `apps:` registry, experiment and run inspection, the live Permissions panel, reverse lineage and `provu seed-demo` to bootstrap a workspace from scratch.
+Phase 1 covers the FastAPI server, the React and TypeScript frontend, authentication, the permission broker, the `@require(...)` route guard and the `provu` CLI. Phase 2 adds the noun-first UI (`/apps`, `/experiments`, `/experiments/compare`, `/data`, `/runs/{run_id}`, `/audit` and `/systems`) with breadcrumbs, the config-backed `apps:` registry, experiment and run inspection, the live Permissions panel, reverse lineage and `provu seed-demo`. Phase 3 adds the persistent SQLite job queue, out-of-process worker subprocesses for runs and allowlisted tours, live SSE streams, guided and YAML run launchers, pinned re-runs, experiment authoring and version diffs, and the agents registry. Phase 4 adds the seven-tab Run Evidence workspace with external bundle verification, SHA-256 payload inspection, span waterfalls, output artifact previews, telemetry governance, MLflow export and policy-filtered replay.
 
 ## Architecture
 
@@ -105,6 +105,8 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 | `PROVUI_RUNS_ROOT` | beside `PROVUI_EVIDENCE_DB` | Folder where worker subprocesses write run directories. |
 | `PROVUI_MAX_CONCURRENT_JOBS` | `2` | Maximum concurrent worker subprocesses (`1` to `32`). |
 | `PROVUI_REPO_ROOT` | auto-detected | Repository root containing allowlisted `tours/*/run.sh` scripts. |
+| `PROVUI_MLFLOW_TRACKING_URI` | unset | Server-approved MLflow tracking URI for verified evidence export. |
+| `PROVUI_MLFLOW_LEVEL` | `usage` | Maximum telemetry visibility level for MLflow copies (`names`, `usage` or `bodies`). |
 
 ## HTTP routes
 
@@ -133,3 +135,9 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 - `GET /api/v1/runs` (`run.read`) lists runs, `POST /api/v1/runs` (`run.create`) validates guided or YAML run specs (with `dry_run=true` pre-flight checks) and enqueues isolated workers, and `DELETE /api/v1/runs/{run_id}` (`run.cancel`) stops active runs.
 - `GET /api/v1/runs/{run_id}` (`evidence.read`), `GET /api/v1/runs/{run_id}/events` (`evidence.read`), `GET /api/v1/runs/{run_id}/rerun-spec` (`run.read`) and `POST /api/v1/runs/{run_id}/verify` (`evidence.verify`) inspect runs, stream live SSE or replay sealed runs with `provevi.live.replay()`, prepare pinned re-runs and verify bundles.
 - `GET /api/v1/evidence/lineage` (`evidence.read`) queries `SqliteStore.runs_reading()` to list runs that staged a URI or a pinned version of it.
+- `GET /api/v1/evidence/runs/{run_id}` (`evidence.read`) returns the structured data for all seven Evidence tabs, including metadata, child runs, timeline events, span waterfalls, access decisions, verified inputs, output artifacts and telemetry governance.
+- `GET /api/v1/evidence/runs/{run_id}/payloads/{sha256}` (`evidence.bodies`) returns one SHA-256 verified payload with a bounded preview size.
+- `GET /api/v1/evidence/runs/{run_id}/outputs/{artifact_path}` (`evidence.read`) previews or downloads one recorded output artifact confined inside the run's output directory.
+- `POST /api/v1/evidence/runs/{run_id}/verify` (`evidence.verify`) runs `verify_run()` with optional external `bundle` URI and `require_bundle` zero-trust checks.
+- `POST /api/v1/evidence/runs/{run_id}/mlflow` (`evidence.export`) copies a verified run to the server-configured MLflow destination through `provevi.mlflow_copy.copy_run()`.
+- `GET /api/v1/evidence/runs/{run_id}/replay` (`evidence.read`, plus `evidence.bodies` for `bodies`) returns verified replay items from `provevi.live.replay()` at `names`, `usage` or `bodies`.

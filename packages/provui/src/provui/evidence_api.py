@@ -1,0 +1,980 @@
+"""Guarded Phase 4 API routes for the seven-tab Run Evidence and verification workspace."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, urlsplit
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+
+from provevi import (
+    LEVELS,
+    EvidenceEvent,
+    ProveviError,
+    SqliteStore,
+    TelemetryPolicy,
+    replay,
+    shown_at,
+    verify_run,
+)
+from provevi.events import sha256_bytes
+from provevi.mlflow_copy import copy_run
+from provevi.telemetry import normal_endpoint
+from provrun.access import Grant
+
+from .broker import ActionRequest, PermissionBroker
+from .catalog_api import _assert_safe_store, _canonical_uri_str, _domain_errors, _open_catalog
+from .errors import AccessForbiddenError, ProvuiError
+from .guard import api_router, current_grant, current_principal, from_path, require
+from .identity import Principal
+from .noun_api import _load_sanitized_runs, _sanitize_problems, _sanitize_run_row, _validate_run_id
+from .worker import _BlockedFileStore, _assert_uri_confined, _is_unrooted_file
+
+__all__ = ["evidence_api_router"]
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_ASCII_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
+_LEVEL_ORDER = {lvl: idx for idx, lvl in enumerate(LEVELS)}
+
+
+class VerifyEvidencePayload(BaseModel):
+    """Optional request body for POST /api/v1/evidence/runs/{run_id}/verify."""
+
+    bundle: str | None = None
+    require_bundle: bool = False
+
+
+class MlflowCopyPayload(BaseModel):
+    """Optional request body for POST /api/v1/evidence/runs/{run_id}/mlflow."""
+
+    level: str | None = None
+
+
+def _is_int(value: Any) -> bool:
+    """Return True when value is an int and not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_num(value: Any) -> bool:
+    """Return True when value is an int or float and not a bool."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _build_mlflow_policy(tracking_uri: str, level: str) -> TelemetryPolicy:
+    """Build and validate a single-destination TelemetryPolicy for tracking_uri at level."""
+    normal = normal_endpoint(tracking_uri)
+    parts = urlsplit(normal)
+    hosts: list[str] = []
+    if parts.scheme != "sqlite" and parts.hostname:
+        hosts.append(parts.hostname)
+    return TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "hosts": hosts,
+            "destinations": {
+                "provui_mlflow": {
+                    "kind": "mlflow",
+                    "endpoint": normal,
+                    "receives": level,
+                }
+            },
+        },
+        source="provui",
+    )
+
+
+def _redact_mlflow_tracking_uri(uri: str) -> str:
+    """Redact local SQLite directory paths from an MLflow tracking URI before returning it to clients."""
+    parts = urlsplit(uri)
+    if parts.scheme == "sqlite":
+        name = Path(parts.path).name or "mlflow.db"
+        return f"sqlite:///{name}"
+    return uri
+
+
+def _sanitize_mlflow_error(
+    message: str,
+    *,
+    tracking_uri: str,
+    store_path: Path,
+    run_folder: Path | None,
+) -> str:
+    """Scrub local filesystem paths and raw MLflow credentials from an error message."""
+    redacted_uri = _redact_mlflow_tracking_uri(normal_endpoint(tracking_uri))
+    replacements: list[tuple[str, str]] = [
+        (tracking_uri, redacted_uri),
+        (normal_endpoint(tracking_uri), redacted_uri),
+        (str(store_path.resolve()), "<evidence-db>"),
+        (str(store_path), "<evidence-db>"),
+        (str(store_path.parent.resolve()), "<evidence-dir>"),
+        (str(store_path.parent), "<evidence-dir>"),
+    ]
+    parts = urlsplit(normal_endpoint(tracking_uri))
+    if parts.scheme == "sqlite":
+        sqlite_path = Path(parts.path[1:]) if parts.path.startswith("//") else Path(parts.path)
+        replacements.extend(
+            [
+                (str(sqlite_path.resolve()), "<mlflow-db>"),
+                (str(sqlite_path), "<mlflow-db>"),
+                (str(sqlite_path.parent.resolve()), "<mlflow-dir>"),
+                (str(sqlite_path.parent), "<mlflow-dir>"),
+            ]
+        )
+    if run_folder is not None:
+        replacements.extend(
+            [
+                (str(run_folder.resolve()), "<run>"),
+                (str(run_folder), "<run>"),
+                (str(run_folder.parent.resolve()), "<runs-root>"),
+                (str(run_folder.parent), "<runs-root>"),
+            ]
+        )
+    ordered = sorted(
+        {(src, dst) for src, dst in replacements if src},
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    out = message
+    for src, dst in ordered:
+        out = out.replace(src, dst)
+    return out
+
+
+def _redact_policy_source(raw: Any) -> str | None:
+    """Strip host filesystem directories from a TelemetryPolicy source label."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    parts = raw.split(", narrowed by ")
+    sanitized: list[str] = []
+    for seg in parts:
+        clean = seg.strip()
+        if "/" in clean or "\\" in clean:
+            sanitized.append(Path(clean).name or "<policy>")
+        else:
+            sanitized.append(clean)
+    return ", narrowed by ".join(sanitized)
+
+
+def _parse_iso_ms(raw: Any) -> float | None:
+    """Parse an ISO-8601 timestamp string into epoch milliseconds, or return None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp() * 1000.0
+    except ValueError:
+        return None
+
+
+def _validate_rel_path(raw: str) -> str | None:
+    """Validate a clean relative artifact path with no traversal, backslashes or control chars."""
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("/")
+        or "\\" in cleaned
+        or ".." in Path(cleaned).parts
+        or any(ord(ch) < 32 for ch in cleaned)
+    ):
+        return None
+    return cleaned
+
+
+def _request_output_rel_path(raw_path: Any) -> str | None:
+    """Normalize a requested output artifact path without stripping a genuine output/ subfolder."""
+    if not isinstance(raw_path, str):
+        return None
+    cleaned = raw_path.strip()
+    if cleaned.startswith("/output/"):
+        cleaned = cleaned[len("/output/") :]
+    else:
+        cleaned = cleaned.lstrip("/")
+    return _validate_rel_path(cleaned)
+
+
+def _event_output_rel_path(ev: EvidenceEvent, run_id: str) -> str | None:
+    """Extract the relative output artifact path from ev.refs first, falling back to ev.data['path']."""
+    marker = f"/{run_id}/output/"
+    for ref in ev.refs:
+        ref_no_q = ref.split("?", 1)[0]
+        if marker in ref_no_q:
+            rel = _validate_rel_path(ref_no_q.split(marker, 1)[1])
+            if rel is not None:
+                return rel
+    return _request_output_rel_path(ev.data.get("path"))
+
+
+def _safe_output_file(run_folder: Path | None, rel_path: str) -> Path | None:
+    """Resolve a confined non-symlink file inside run_folder/output, or return None."""
+    if run_folder is None or run_folder.is_symlink():
+        return None
+    output_dir = run_folder / "output"
+    if output_dir.is_symlink() or not output_dir.is_dir():
+        return None
+    base = output_dir.resolve()
+    cur = output_dir
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(base) or not resolved.is_file():
+        return None
+    return resolved
+
+
+def _safe_run_folder(store: SqliteStore, run_id: str) -> Path | None:
+    """Return a validated, non-symlink run folder for run_id, or None if unavailable."""
+    folder = store.run_folder(run_id)
+    if (
+        folder is None
+        or folder.name != run_id
+        or folder.is_symlink()
+        or (folder / "evidence").is_symlink()
+        or not (folder / "evidence").is_dir()
+    ):
+        return None
+    return folder
+
+
+def _safe_payload_bytes(store: SqliteStore, run_id: str, sha256: str) -> bytes | None:
+    """Read and SHA-256 verify one payload confined inside run_folder/evidence/payloads."""
+    run_folder = _safe_run_folder(store, run_id)
+    if run_folder is None:
+        return None
+    payloads_dir = run_folder / "evidence" / "payloads"
+    if payloads_dir.is_symlink() or not payloads_dir.is_dir():
+        return None
+    target = payloads_dir / sha256
+    if target.is_symlink():
+        return None
+    resolved = target.resolve()
+    if not resolved.is_relative_to(payloads_dir.resolve()) or not resolved.is_file():
+        return None
+    raw = resolved.read_bytes()
+    if sha256_bytes(raw) != sha256:
+        raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
+    return raw
+
+
+def _decode_utf8_preview(chunk: bytes, *, max_bytes: int, truncated: bool) -> tuple[bool, str | None]:
+    """Decode a bounded preview buffer as UTF-8, trimming a partial trailing codepoint when truncated."""
+    if not truncated:
+        try:
+            return True, chunk.decode("utf-8")
+        except UnicodeDecodeError:
+            return False, None
+    snippet = chunk[:max_bytes]
+    try:
+        return True, snippet.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.end == len(snippet) and len(snippet) - exc.start < 4:
+            return True, snippet[: exc.start].decode("utf-8")
+        return False, None
+
+
+def _content_disposition_attachment(filename: str) -> str:
+    """Build an RFC 5987 ASCII-safe Content-Disposition attachment header."""
+    ascii_name = _SAFE_ASCII_FILENAME_RE.sub("_", filename) or "artifact"
+    encoded = quote(filename, safe="")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
+
+
+def _open_confined_catalog(request: Request, principal: Principal) -> Any:
+    """Open the configured provcat Catalog with any unrooted host file:// stores blocked."""
+    cat, _ = _open_catalog(request, principal)
+    for name, store_obj in list(cat.stores.items()):
+        if _is_unrooted_file(store_obj):
+            cat.stores[name] = _BlockedFileStore(name, {})
+    return cat
+
+
+def _build_span_waterfall(
+    events: list[EvidenceEvent],
+    *,
+    has_bodies: bool,
+) -> tuple[list[dict[str, Any]], float]:
+    """Build a normalized span waterfall tree, filtering fields via shown_at below bodies."""
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    for ev in events:
+        if has_bodies:
+            data = ev.data if isinstance(ev.data, dict) else {}
+            component: str | None = ev.component
+        else:
+            filtered = shown_at(ev, "usage") or {}
+            data = filtered.get("data") if isinstance(filtered.get("data"), dict) else {}
+            component = filtered.get("component") if isinstance(filtered.get("component"), str) else None
+
+        span_id = data.get("span_id")
+        if not isinstance(span_id, str) or not span_id:
+            continue
+        parent_id = data.get("parent_span_id") if isinstance(data.get("parent_span_id"), str) else None
+        trace_id = data.get("trace_id") if isinstance(data.get("trace_id"), str) else None
+
+        if ev.type in ("run_completed", "run_failed", "run_cancelled") and span_id in by_id:
+            end_ms = _parse_iso_ms(ev.time)
+            if end_ms is not None:
+                by_id[span_id]["_end_ms"] = end_ms
+            by_id[span_id]["status"] = ev.type.removeprefix("run_")
+            continue
+
+        if ev.type == "span_recorded":
+            st_ns = data.get("start_time")
+            et_ns = data.get("end_time")
+            start_ms = float(st_ns) / 1_000_000.0 if _is_num(st_ns) else _parse_iso_ms(ev.time)
+            end_ms = float(et_ns) / 1_000_000.0 if _is_num(et_ns) else start_ms
+            name = str(data.get("name") or "span")
+            library = str(data.get("library") or component or "")
+        else:
+            start_ms = _parse_iso_ms(data.get("started_at")) or _parse_iso_ms(ev.time)
+            end_ms = _parse_iso_ms(ev.time) or start_ms
+            name = ev.type
+            library = component or ""
+
+        entry: dict[str, Any] = {
+            "span_id": span_id,
+            "parent_span_id": parent_id,
+            "trace_id": trace_id,
+            "seq": ev.seq,
+            "name": name,
+            "type": ev.type,
+            "component": component,
+            "library": library,
+            "model": data.get("model") if isinstance(data.get("model"), str) else None,
+            "tool": data.get("tool") if isinstance(data.get("tool"), str) else None,
+            "status": str(data.get("status") or data.get("finish_reason") or "ok"),
+            "input_tokens": data.get("input_tokens") if _is_int(data.get("input_tokens")) else None,
+            "output_tokens": data.get("output_tokens") if _is_int(data.get("output_tokens")) else None,
+            "first_token_ms": data.get("first_token_ms") if _is_num(data.get("first_token_ms")) else None,
+            "_start_ms": start_ms,
+            "_end_ms": end_ms,
+        }
+        if span_id not in by_id:
+            order.append(span_id)
+        by_id[span_id] = entry
+
+    if not order:
+        return [], 0.0
+
+    starts = [by_id[sid]["_start_ms"] for sid in order if by_id[sid]["_start_ms"] is not None]
+    ends = [by_id[sid]["_end_ms"] for sid in order if by_id[sid]["_end_ms"] is not None]
+    min_ms = min(starts) if starts else 0.0
+    max_ms = max(ends) if ends else min_ms
+    total_ms = max(0.0, round(max_ms - min_ms, 2))
+
+    # Build depth via parent links (cycle-safe).
+    def _depth(sid: str) -> int:
+        """Compute parent-chain nesting depth for span sid without looping on cycles."""
+        seen: set[str] = {sid}
+        d = 0
+        cur = by_id[sid].get("parent_span_id")
+        while isinstance(cur, str) and cur in by_id and cur not in seen:
+            seen.add(cur)
+            d += 1
+            cur = by_id[cur].get("parent_span_id")
+        return d
+
+    spans_out: list[dict[str, Any]] = []
+    for sid in order:
+        item = by_id[sid]
+        s_ms = item["_start_ms"]
+        e_ms = item["_end_ms"]
+        offset = max(0.0, round(s_ms - min_ms, 2)) if s_ms is not None else 0.0
+        duration = max(0.0, round(e_ms - s_ms, 2)) if (s_ms is not None and e_ms is not None) else 0.0
+        spans_out.append(
+            {
+                "span_id": item["span_id"],
+                "parent_span_id": item["parent_span_id"],
+                "trace_id": item["trace_id"],
+                "seq": item["seq"],
+                "name": item["name"],
+                "type": item["type"],
+                "component": item["component"],
+                "library": item["library"],
+                "model": item["model"],
+                "tool": item["tool"],
+                "status": item["status"],
+                "input_tokens": item["input_tokens"],
+                "output_tokens": item["output_tokens"],
+                "first_token_ms": item["first_token_ms"],
+                "depth": _depth(sid),
+                "offset_ms": offset,
+                "duration_ms": duration,
+            }
+        )
+    return spans_out, total_ms
+
+
+def _extract_telemetry_governance(
+    events: list[EvidenceEvent],
+    *,
+    has_bodies: bool,
+) -> dict[str, Any]:
+    """Summarize active telemetry policy, gated by evidence.bodies and with host paths redacted."""
+    policy_sha256: str | None = None
+    policy_source: str | None = None
+    destinations: list[Any] = []
+    live_info: dict[str, Any] | None = None
+    variables: dict[str, Any] = {}
+    overridden: dict[str, Any] = {}
+    redirects: list[Any] = []
+    imported_before: list[str] = []
+    init_problems: list[Any] = []
+    blocked_events: list[dict[str, Any]] = []
+    problem_events: list[dict[str, Any]] = []
+
+    for ev in events:
+        if ev.type == "run_created" and isinstance(ev.data.get("telemetry"), dict):
+            tel = ev.data["telemetry"]
+            policy_sha256 = tel.get("policy") if isinstance(tel.get("policy"), str) else None
+            policy_source = _redact_policy_source(tel.get("policy_source"))
+            if isinstance(tel.get("destinations"), list):
+                if has_bodies:
+                    destinations = list(tel["destinations"])
+                else:
+                    destinations = [
+                        {k: item[k] for k in ("name", "kind", "receives") if k in item}
+                        for item in tel["destinations"]
+                        if isinstance(item, dict)
+                    ]
+            if isinstance(tel.get("live"), dict):
+                if has_bodies:
+                    live_info = dict(tel["live"])
+                else:
+                    live_info = {k: tel["live"][k] for k in ("level",) if k in tel["live"]}
+            if has_bodies:
+                if isinstance(tel.get("variables"), dict):
+                    variables = dict(tel["variables"])
+                if isinstance(tel.get("overridden"), dict):
+                    overridden = dict(tel["overridden"])
+                if isinstance(tel.get("redirects"), list):
+                    redirects = list(tel["redirects"])
+                if isinstance(tel.get("imported_before"), list):
+                    imported_before = [str(x) for x in tel["imported_before"]]
+                if isinstance(tel.get("problems"), list):
+                    init_problems = list(tel["problems"])
+        elif ev.type == "telemetry_blocked":
+            safe = shown_at(ev, "usage")
+            blocked_events.append(
+                {
+                    "seq": ev.seq,
+                    "time": ev.time,
+                    "component": ev.component if has_bodies else (safe.get("component") if safe else None),
+                    "data": safe.get("data", {}) if safe else {},
+                }
+            )
+        elif ev.type == "telemetry_problem":
+            safe = shown_at(ev, "usage")
+            problem_events.append(
+                {
+                    "seq": ev.seq,
+                    "time": ev.time,
+                    "component": ev.component if has_bodies else (safe.get("component") if safe else None),
+                    "data": safe.get("data", {}) if safe else {},
+                }
+            )
+
+    return {
+        "policy_sha256": policy_sha256,
+        "policy_source": policy_source,
+        "destinations": destinations,
+        "live": live_info,
+        "variables": variables,
+        "overridden": overridden,
+        "redirects": redirects,
+        "imported_before": imported_before,
+        "init_problems": init_problems,
+        "blocked_events": blocked_events,
+        "problem_events": problem_events,
+    }
+
+
+def _collect_child_runs(store: SqliteStore, parent_run_id: str) -> list[dict[str, Any]]:
+    """Return sanitized summaries of runs whose parent_run equals parent_run_id."""
+    child_ids: list[str] = []
+    for rid in store.list_runs():
+        if rid == parent_run_id:
+            continue
+        row = store.run(rid)
+        if row is not None and row.get("parent_run") == parent_run_id:
+            child_ids.append(rid)
+    return _load_sanitized_runs(store, reversed(child_ids))
+
+
+def _check_bodies_permission(request: Request, principal: Principal, run_id: str) -> Grant:
+    """Evaluate broker permission for evidence.bodies on run_id."""
+    broker: PermissionBroker = request.app.state.broker
+    return broker.decide_action(ActionRequest(principal=principal, action="evidence.bodies", resource=run_id))
+
+
+def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Evidence endpoints
+    """Build the guarded /api/v1 router for the Phase 4 seven-tab Evidence and verification workspace."""
+    router = api_router(tags=["evidence"])
+
+    @router.get("/evidence/runs/{run_id}")
+    @require("evidence.read", resource=from_path("run_id"))
+    async def get_run_evidence(
+        run_id: str,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Return full structured workspace data for all seven Evidence tabs of one run."""
+        safe_id = _validate_run_id(run_id)
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        bodies_grant = _check_bodies_permission(request, principal, safe_id)
+        has_bodies = bodies_grant.granted
+
+        with _domain_errors():
+            row = store.run(safe_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+            raw_inputs = store.inputs(safe_id)
+            raw_access = store.access(safe_id)
+            record = store.read_run(safe_id)
+            run_folder = _safe_run_folder(store, safe_id)
+            child_runs = _collect_child_runs(store, safe_id)
+
+            parsed_events: list[EvidenceEvent] = []
+            events_out: list[dict[str, Any]] = []
+            verified_uris: dict[str, bool] = {}
+            outputs_out: list[dict[str, Any]] = []
+            access_details_by_seq: dict[int, dict[str, Any]] = {}
+            access_events_out: list[dict[str, Any]] = []
+
+            for idx, line in enumerate(record.lines(), start=1):
+                try:
+                    ev = EvidenceEvent.from_line(line)
+                except (ValueError, TypeError):
+                    events_out.append(
+                        {
+                            "seq": idx,
+                            "time": "",
+                            "type": "corrupt_event",
+                            "component": None,
+                            "actor": None,
+                            "confidence": "unknown",
+                            "refs": [],
+                            "prev": None,
+                            "payload": None,
+                            "data": {"error": "malformed evidence event line"},
+                        }
+                    )
+                    continue
+
+                parsed_events.append(ev)
+                filtered = shown_at(ev, "usage")
+                ev_entry: dict[str, Any] = {
+                    "seq": ev.seq,
+                    "time": ev.time,
+                    "type": ev.type,
+                    "component": ev.component if has_bodies else (filtered.get("component") if filtered else None),
+                    "actor": ev.actor if has_bodies else (filtered.get("actor") if filtered else None),
+                    "confidence": ev.confidence,
+                    "refs": list(ev.refs) if has_bodies else [],
+                    "prev": ev.prev,
+                    "payload": ev.payload,
+                    "data": filtered.get("data", {}) if filtered else {},
+                }
+                if has_bodies:
+                    ev_entry["full_data"] = dict(ev.data)
+                events_out.append(ev_entry)
+
+                if ev.type == "input_verified":
+                    unchanged = bool(ev.data.get("unchanged", True))
+                    for ref in ev.refs:
+                        verified_uris[ref] = unchanged
+                elif ev.type == "output_artifact_created":
+                    rel = _event_output_rel_path(ev, safe_id)
+                    file_path = _safe_output_file(run_folder, rel) if rel else None
+                    outputs_out.append(
+                        {
+                            "seq": ev.seq,
+                            "path": ev.data.get("path") or (f"/output/{rel}" if rel else ""),
+                            "rel_path": rel,
+                            "size": ev.data.get("size"),
+                            "sha256": ev.data.get("sha256"),
+                            "uri": ev.refs[0] if ev.refs else None,
+                            "available": file_path is not None,
+                        }
+                    )
+                elif ev.type in ("access_requested", "access_granted", "access_denied"):
+                    acc_item = {
+                        "seq": ev.seq,
+                        "time": ev.time,
+                        "event": ev.type,
+                        "uri": ev.refs[0] if ev.refs else "",
+                        "decision": ev.data.get("decision")
+                        or (
+                            "granted"
+                            if ev.type == "access_granted"
+                            else "denied"
+                            if ev.type == "access_denied"
+                            else "requested"
+                        ),
+                        "mode": ev.data.get("mode"),
+                        "grant_id": ev.data.get("grant_id"),
+                        "policy": ev.data.get("policy"),
+                        "reason": ev.data.get("reason") or ev.data.get("purpose"),
+                        "expires_at": ev.data.get("expires_at"),
+                    }
+                    access_details_by_seq[ev.seq] = acc_item
+                    access_events_out.append(acc_item)
+
+            enriched_inputs: list[dict[str, Any]] = []
+            for inp in raw_inputs:
+                u = inp.get("uri") or ""
+                pin = inp.get("pinned") or ""
+                v = verified_uris.get(pin, verified_uris.get(u))
+                enriched_inputs.append({**inp, "verified": v is True, "unchanged": v})
+
+            enriched_access: list[dict[str, Any]] = []
+            seen_seqs: set[int] = set()
+            for row_acc in raw_access:
+                seq = row_acc.get("seq")
+                extra = access_details_by_seq.get(seq, {}) if isinstance(seq, int) else {}
+                if isinstance(seq, int):
+                    seen_seqs.add(seq)
+                enriched_access.append(
+                    {
+                        **row_acc,
+                        "time": extra.get("time"),
+                        "grant_id": extra.get("grant_id"),
+                        "policy": extra.get("policy"),
+                        "expires_at": extra.get("expires_at"),
+                    }
+                )
+            for item in access_events_out:
+                if item["seq"] not in seen_seqs and item["event"] != "access_requested":
+                    enriched_access.append(item)
+            enriched_access.sort(key=lambda item: int(item.get("seq") or 0))
+
+            spans, total_duration_ms = _build_span_waterfall(parsed_events, has_bodies=has_bodies)
+            telemetry = _extract_telemetry_governance(parsed_events, has_bodies=has_bodies)
+
+        mlflow_uri: str | None = getattr(request.app.state, "mlflow_tracking_uri", None)
+        mlflow_level: str = getattr(request.app.state, "mlflow_level", "usage")
+        return {
+            "run": _sanitize_run_row(row),
+            "child_runs": child_runs,
+            "has_bodies_access": has_bodies,
+            "mlflow_available": bool(mlflow_uri),
+            "mlflow_level": mlflow_level,
+            "events": events_out,
+            "spans": spans,
+            "total_duration_ms": total_duration_ms,
+            "access": enriched_access,
+            "inputs": enriched_inputs,
+            "outputs": outputs_out,
+            "telemetry": telemetry,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/evidence/runs/{run_id}/payloads/{sha256}")
+    @require("evidence.bodies", resource=from_path("run_id"))
+    async def get_run_payload(
+        run_id: str,
+        sha256: str,
+        request: Request,
+        max_bytes: int = Query(default=262144, ge=64, le=1048576),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Fetch one SHA-256 verified evidence payload confined to run_folder/evidence/payloads."""
+        safe_id = _validate_run_id(run_id)
+        clean_sha = sha256.strip().lower()
+        if not _SHA256_RE.fullmatch(clean_sha):
+            raise HTTPException(status_code=400, detail="payload sha256 must be 64 lowercase hex characters")
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        with _domain_errors():
+            if store.run(safe_id) is None:
+                raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+            raw_bytes = _safe_payload_bytes(store, safe_id, clean_sha)
+        if raw_bytes is None:
+            raise HTTPException(status_code=404, detail=f"no payload {clean_sha} for run {safe_id}")
+        try:
+            raw_obj: Any = json.loads(raw_bytes)
+        except (ValueError, RecursionError):
+            raw_obj = raw_bytes.decode("utf-8", errors="replace")
+        serialized = json.dumps(raw_obj, indent=2, ensure_ascii=False, sort_keys=True)
+        encoded = serialized.encode("utf-8")
+        truncated = len(encoded) > max_bytes
+        if truncated:
+            preview = encoded[:max_bytes].decode("utf-8", errors="ignore")
+            content: Any = preview
+        else:
+            content = raw_obj
+        return {
+            "run_id": safe_id,
+            "sha256": clean_sha,
+            "content": content,
+            "size": len(encoded),
+            "truncated": truncated,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/evidence/runs/{run_id}/outputs/{artifact_path:path}")
+    @require("evidence.read", resource=from_path("run_id"))
+    async def get_run_output_artifact(
+        run_id: str,
+        artifact_path: str,
+        request: Request,
+        download: bool = Query(default=False),
+        max_bytes: int = Query(default=131072, ge=64, le=1048576),
+        grant: Grant = Depends(current_grant),
+    ) -> Any:
+        """Preview or download one recorded output artifact confined inside run_folder/output."""
+        safe_id = _validate_run_id(run_id)
+        rel = _request_output_rel_path(artifact_path)
+        if rel is None:
+            raise HTTPException(status_code=400, detail=f"invalid output path: {artifact_path!r}")
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        with _domain_errors():
+            if store.run(safe_id) is None:
+                raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+            record = store.read_run(safe_id)
+            recorded_meta: dict[str, Any] | None = None
+            for line in record.lines():
+                try:
+                    ev = EvidenceEvent.from_line(line)
+                except (ValueError, TypeError):
+                    continue
+                if ev.type == "output_artifact_created" and _event_output_rel_path(ev, safe_id) == rel:
+                    recorded_meta = ev.data
+                    break
+            if recorded_meta is None:
+                raise HTTPException(status_code=404, detail=f"no recorded output {rel!r} for run {safe_id}")
+            run_folder = _safe_run_folder(store, safe_id)
+            target = _safe_output_file(run_folder, rel)
+            if target is None:
+                raise HTTPException(status_code=404, detail=f"output file {rel!r} is unavailable on this server")
+            file_size = target.stat().st_size
+
+        if download:
+            return FileResponse(
+                path=target,
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": _content_disposition_attachment(Path(rel).name),
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+        with target.open("rb") as fh:
+            chunk = fh.read(max_bytes + 4)
+        truncated = file_size > max_bytes
+        is_text, text = _decode_utf8_preview(chunk, max_bytes=max_bytes, truncated=truncated)
+        return {
+            "run_id": safe_id,
+            "path": rel,
+            "size": file_size,
+            "sha256": recorded_meta.get("sha256"),
+            "truncated": truncated,
+            "is_text": is_text,
+            "text": text,
+            "grant_id": grant.id,
+        }
+
+    @router.post("/evidence/runs/{run_id}/verify")
+    @require("evidence.verify", resource=from_path("run_id"))
+    async def verify_run_evidence(
+        run_id: str,
+        request: Request,
+        payload: VerifyEvidencePayload | None = None,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Run verify_run() with optional external bundle URI and require_bundle zero-trust check."""
+        safe_id = _validate_run_id(run_id)
+        body = payload or VerifyEvidencePayload()
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+
+        bundle_uri = body.bundle.strip() if isinstance(body.bundle, str) and body.bundle.strip() else None
+        if bundle_uri is not None:
+            broker: PermissionBroker = request.app.state.broker
+            b_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=_canonical_uri_str(bundle_uri))
+            )
+            if not b_grant.granted:
+                raise AccessForbiddenError(b_grant)
+
+        with _domain_errors():
+            row = store.run(safe_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+            if bundle_uri is not None:
+                cat_check, _ = _open_catalog(request, principal)
+                b_base, b_sep, b_qs = bundle_uri.partition("?")
+                suffix = f"{b_sep}{b_qs}" if b_sep else ""
+                check_uris = (
+                    bundle_uri,
+                    f"{b_base.rstrip('/')}/evidence/events.jsonl{suffix}",
+                    f"{b_base.rstrip('/')}/manifest.json{suffix}",
+                )
+                for uri_item in check_uris:
+                    try:
+                        _assert_uri_confined(cat_check, uri_item)
+                    except ProvuiError as exc:
+                        raise HTTPException(status_code=403, detail=str(exc)) from None
+                    _assert_safe_store(cat_check, uri_item)
+
+            run_folder = _safe_run_folder(store, safe_id)
+            if run_folder is None:
+                return {
+                    "run_id": safe_id,
+                    "ok": False,
+                    "problems": ["run folder is unavailable on this server"],
+                    "pinned": None,
+                    "experiment": None,
+                    "bundle": bundle_uri,
+                    "require_bundle": body.require_bundle,
+                    "grant_id": grant.id,
+                }
+
+            def _cat_opener():
+                """Open the configured catalog with unrooted file:// stores blocked."""
+                return _open_confined_catalog(request, principal)
+
+            result = await asyncio.to_thread(
+                verify_run,
+                run_folder,
+                catalog=_cat_opener,
+                bundle=bundle_uri,
+                require_bundle=body.require_bundle,
+                store=store,
+            )
+
+        out = result.to_dict()
+        out["problems"] = _sanitize_problems(
+            out["problems"],
+            run_folder=run_folder,
+            store_path=store.path,
+            catalog_source=getattr(request.app.state, "catalog_source", None),
+            catalog_cache=getattr(request.app.state, "catalog_cache", None),
+        )
+        out["bundle"] = bundle_uri
+        out["require_bundle"] = body.require_bundle
+        out["grant_id"] = grant.id
+        return out
+
+    @router.post("/evidence/runs/{run_id}/mlflow")
+    @require("evidence.export", resource=from_path("run_id"))
+    async def export_run_to_mlflow(
+        run_id: str,
+        request: Request,
+        payload: MlflowCopyPayload | None = None,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Copy one verified run to the server-approved MLflow destination via provevi.mlflow_copy."""
+        safe_id = _validate_run_id(run_id)
+        tracking_uri: str | None = getattr(request.app.state, "mlflow_tracking_uri", None)
+        server_level: str = getattr(request.app.state, "mlflow_level", "usage")
+        if not tracking_uri:
+            raise HTTPException(status_code=503, detail="MLflow destination is not configured on this server")
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+
+        body = payload or MlflowCopyPayload()
+        req_level = body.level or server_level
+        if req_level not in LEVELS:
+            raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        # Never widen beyond the server's configured MLflow ceiling.
+        effective_level = req_level if _LEVEL_ORDER[req_level] <= _LEVEL_ORDER[server_level] else server_level
+        if effective_level == "bodies":
+            bodies_grant = _check_bodies_permission(request, principal, safe_id)
+            if not bodies_grant.granted:
+                raise AccessForbiddenError(bodies_grant)
+
+        with _domain_errors():
+            if store.run(safe_id) is None:
+                raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+            run_folder = _safe_run_folder(store, safe_id)
+            evidence_folder = (run_folder / "evidence") if run_folder is not None else None
+            policy = _build_mlflow_policy(tracking_uri, effective_level)
+            try:
+                copied = await asyncio.to_thread(
+                    copy_run,
+                    store,
+                    safe_id,
+                    policy,
+                    environ={"MLFLOW_TRACKING_URI": tracking_uri},
+                    folder=evidence_folder,
+                )
+            except ProveviError as exc:
+                safe_detail = _sanitize_mlflow_error(
+                    str(exc),
+                    tracking_uri=tracking_uri,
+                    store_path=store.path,
+                    run_folder=run_folder,
+                )
+                raise HTTPException(status_code=400, detail=safe_detail) from None
+
+        return {
+            "run_id": copied.run_id,
+            "destination": copied.destination,
+            "level": copied.level,
+            "tracking_uri": _redact_mlflow_tracking_uri(copied.tracking_uri),
+            "experiment_id": copied.experiment_id,
+            "mlflow_run_id": copied.mlflow_run_id,
+            "trace_id": copied.trace_id,
+            "spans": copied.spans,
+            "assessments": copied.assessments,
+            "replaced": list(copied.replaced),
+            "grant_id": grant.id,
+        }
+
+    @router.get("/evidence/runs/{run_id}/replay")
+    @require("evidence.read", resource=from_path("run_id"))
+    async def replay_run_evidence(
+        run_id: str,
+        request: Request,
+        level: str = Query(default="usage"),
+        limit: int = Query(default=500, ge=1, le=2000),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Return verified policy-filtered replay items for run_id at names, usage or bodies."""
+        safe_id = _validate_run_id(run_id)
+        if level not in LEVELS:
+            raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        if level == "bodies":
+            bodies_grant = _check_bodies_permission(request, principal, safe_id)
+            if not bodies_grant.granted:
+                raise AccessForbiddenError(bodies_grant)
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        with _domain_errors():
+            if store.run(safe_id) is None:
+                raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+            all_items = list(replay(store, safe_id, level))
+        truncated = len(all_items) > limit
+        return {
+            "run_id": safe_id,
+            "level": level,
+            "items": all_items[:limit],
+            "total": len(all_items),
+            "truncated": truncated,
+            "grant_id": grant.id,
+        }
+
+    return router

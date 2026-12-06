@@ -591,6 +591,7 @@ class JobSupervisor:
         actor: str,  # Authenticated principal actor
         tour_id: str,  # Allowlisted tutorial or tour identifier
         online: bool = False,  # Pass --online when the tour supports it
+        app_uri: str | None = None,  # Optional catalog app:// URI linked to this walkthrough
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
     ) -> JobRecord:  # Enqueued or newly started tour JobRecord
         """Validate an allowlisted tour_id, enqueue a kind=tour job and dispatch if capacity allows."""
@@ -608,7 +609,7 @@ class JobSupervisor:
             rec = self.store.create_job(
                 "tour",
                 actor=actor,
-                app_uri=f"app://mahacata/tours/dev/{entry.id}",
+                app_uri=app_uri or f"app://mahacata/tours/dev/{entry.id}",
                 command=f"provui.worker tour {entry.id}",
                 params={"tour_id": entry.id, "online": online, "title": entry.title},
             )

@@ -15,13 +15,14 @@ from fastapi.responses import FileResponse, JSONResponse
 
 from provcat import ConfigError as ProvcatConfigError
 from provcat import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
-from provevi import ProveviError, SqliteStore
+from provevi import LEVELS, ProveviError, SqliteStore
 from provrun.access import Grant
 
 from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
 from .catalog_api import _source_display, catalog_api_router
 from .errors import AccessForbiddenError, ConfigError
+from .evidence_api import _build_mlflow_policy, evidence_api_router
 from .guard import (
     api_router,
     current_grant,
@@ -89,6 +90,8 @@ class AppConfig:
     runs_root: Path | None = None  # Optional folder where worker run folders are written
     max_concurrent_jobs: int = 2  # Maximum concurrent out-of-process worker subprocesses
     repo_root: Path | None = None  # Optional repository root containing allowlisted tours/*/run.sh
+    mlflow_tracking_uri: str | None = None  # Optional server-approved MLflow tracking URI
+    mlflow_level: str = "usage"  # Maximum telemetry visibility level for MLflow copies
 
     @classmethod
     def from_env(
@@ -136,6 +139,15 @@ class AppConfig:
         jobs_raw = env.get("PROVUI_JOBS_DB", "").strip()
         runs_raw = env.get("PROVUI_RUNS_ROOT", "").strip()
         repo_raw = env.get("PROVUI_REPO_ROOT", "").strip()
+        mlflow_uri = env.get("PROVUI_MLFLOW_TRACKING_URI", "").strip() or None
+        mlflow_level = env.get("PROVUI_MLFLOW_LEVEL", "usage").strip() or "usage"
+        if mlflow_level not in LEVELS:
+            raise ConfigError(f"PROVUI_MLFLOW_LEVEL must be one of {', '.join(LEVELS)}, got {mlflow_level!r}")
+        if mlflow_uri is not None:
+            try:
+                _build_mlflow_policy(mlflow_uri, mlflow_level)
+            except ProveviError as exc:
+                raise ConfigError(f"invalid PROVUI_MLFLOW_TRACKING_URI: {exc}") from exc
         return cls(
             users_file=Path(users_raw),
             session_secret=secret,
@@ -153,6 +165,8 @@ class AppConfig:
             runs_root=Path(runs_raw) if runs_raw else None,
             max_concurrent_jobs=jobs_cap,
             repo_root=Path(repo_raw) if repo_raw else None,
+            mlflow_tracking_uri=mlflow_uri,
+            mlflow_level=mlflow_level,
         )
 
 
@@ -172,7 +186,7 @@ def _core_api_router() -> APIRouter:
         backend, display_location = _source_display(source)
         return {
             "status": "ok",
-            "phase": 3,
+            "phase": 4,
             "auth_provider": request.app.state.auth_provider.name,
             "broker": request.app.state.broker.name,
             "catalog_backend": backend,
@@ -180,6 +194,7 @@ def _core_api_router() -> APIRouter:
             "catalog_writable": bool(getattr(source, "writable", False)) or isinstance(source, EtcdConfig),
             "evidence_configured": request.app.state.evidence_store is not None,
             "jobs_configured": request.app.state.job_supervisor is not None,
+            "mlflow_configured": bool(request.app.state.mlflow_tracking_uri),
             "principal": principal.as_dict(),
             "grant": {"id": grant.id, "policy": grant.policy, "decision": grant.decision},
         }
@@ -205,7 +220,7 @@ def _core_api_router() -> APIRouter:
             "principal": principal.as_dict(),
             "broker_policy": grant.policy,
             "grant_id": grant.id,
-            "phase": 3,
+            "phase": 4,
             "tours_count": len(list_tours()),
             "auth_provider": request.app.state.auth_provider.name,
         }
@@ -347,9 +362,18 @@ def create_app(
     catalog_cache: Path | None = None,  # Optional provcat local cache root directory
     evidence_store: SqliteStore | None = None,  # Optional provevi SQLite evidence store for lineage
     job_supervisor: JobSupervisor | None = None,  # Optional out-of-process JobSupervisor for Phase 3 jobs
+    mlflow_tracking_uri: str | None = None,  # Optional server-approved MLflow tracking URI
+    mlflow_level: str = "usage",  # Maximum visibility level for MLflow copies (names, usage, bodies)
     extra_routers: Iterable[APIRouter] = (),  # Optional additional routers to register
 ) -> FastAPI:  # Configured FastAPI application with verified /api/v1 route guards
     """Create the provui FastAPI application and verify all /api/v1 route guards."""
+    if mlflow_level not in LEVELS:
+        raise ConfigError(f"mlflow_level must be one of {', '.join(LEVELS)}, got {mlflow_level!r}")
+    if mlflow_tracking_uri is not None:
+        try:
+            _build_mlflow_policy(mlflow_tracking_uri, mlflow_level)
+        except ProveviError as exc:
+            raise ConfigError(f"invalid mlflow_tracking_uri: {exc}") from exc
 
     @asynccontextmanager
     async def _lifespan(application: FastAPI):
@@ -364,13 +388,15 @@ def create_app(
             if sup is not None:
                 sup.shutdown()
 
-    app = FastAPI(title="MahaCata UI", version="0.3.0", lifespan=_lifespan)
+    app = FastAPI(title="MahaCata UI", version="0.4.0", lifespan=_lifespan)
     app.state.auth_provider = auth_provider
     app.state.broker = broker or AllowAllBroker()
     app.state.catalog_source = catalog_source or EmptyConfig()
     app.state.catalog_cache = catalog_cache
     app.state.evidence_store = evidence_store
     app.state.job_supervisor = job_supervisor
+    app.state.mlflow_tracking_uri = mlflow_tracking_uri
+    app.state.mlflow_level = mlflow_level
     app.state.config_lock = threading.Lock()
     app.state.spa_fallback_endpoint = None
 
@@ -392,6 +418,7 @@ def create_app(
     app.include_router(catalog_api_router())
     app.include_router(noun_api_router())
     app.include_router(jobs_api_router())
+    app.include_router(evidence_api_router())
     for extra in extra_routers:
         app.include_router(extra)
 
@@ -416,6 +443,8 @@ def _build_app_from_config(cfg: AppConfig) -> FastAPI:
         catalog_cache=cfg.catalog_cache,
         evidence_store=_open_evidence_store(cfg),
         job_supervisor=_build_job_supervisor(cfg),
+        mlflow_tracking_uri=cfg.mlflow_tracking_uri,
+        mlflow_level=cfg.mlflow_level,
     )
 
 
