@@ -5,11 +5,14 @@ import {
   fetchAppRuns,
   fetchApps,
   registerTourApps,
+  runTour,
   showApp,
   upsertApp,
 } from "../api";
 import type { AppRunsResponse, AppShowResponse, AppsListResponse } from "../types";
 import { appUriToPath, compareExpsPath, expUriToPath, runPath } from "../urlState";
+import { LiveFeedPanel } from "./LiveFeedPanel";
+import { RunLauncher } from "./RunLauncher";
 
 interface AppsViewProps {
   appUri: string | null;
@@ -34,6 +37,10 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
   const [notice, setNotice] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showEditForm, setShowEditForm] = useState(false);
+  const [showLauncher, setShowLauncher] = useState(false);
+  const [tourOnline, setTourOnline] = useState(false);
+  const [tourJobId, setTourJobId] = useState<string | null>(null);
+  const [runningTour, setRunningTour] = useState(false);
   const [registeringTours, setRegisteringTours] = useState(false);
 
   // Form state (shared by Create and Edit)
@@ -92,6 +99,9 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
   );
 
   useEffect(() => {
+    setTourJobId(null);
+    setShowLauncher(false);
+    setTourOnline(false);
     if (appUri) {
       loadDetail(appUri);
     } else {
@@ -261,6 +271,21 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
     </form>
   );
 
+  async function handleRunTour(tourId: string) {
+    setRunningTour(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await runTour(tourId, tourOnline);
+      setTourJobId(res.job_id);
+      setNotice(`Enqueued walkthrough job ${res.job_id}.`);
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setRunningTour(false);
+    }
+  }
+
   // APP DETAIL PAGE (/apps/{org}/{team}/{env}/{name})
   if (appUri) {
     const manifest = detail?.app.app;
@@ -268,6 +293,8 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
     const canaries = manifest?.canary_experiments ?? [];
     const linkedExps = manifest?.experiments ?? [];
     const recordedExps = runsData?.experiments ?? [];
+    const tourMatch = manifest?.entrypoint?.match(/^tours\/([a-z0-9-]+)\/run\.sh$/);
+    const tourId = tourMatch ? tourMatch[1] : null;
 
     return (
       <div className="space-y-6">
@@ -304,7 +331,36 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
                   {detail.app.sha256.slice(0, 12)}
                 </p>
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {tourId && (
+                  <>
+                    {manifest.supports_online && (
+                      <label className="flex items-center gap-1.5 text-xs text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={tourOnline}
+                          onChange={(e) => setTourOnline(e.target.checked)}
+                        />
+                        --online
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      disabled={runningTour}
+                      onClick={() => void handleRunTour(tourId)}
+                      className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                    >
+                      {runningTour ? "Starting..." : "Run Walkthrough"}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowLauncher((v) => !v)}
+                  className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+                >
+                  {showLauncher ? "Hide Launcher" : "Launch Run"}
+                </button>
                 <button
                   type="button"
                   onClick={() => setShowEditForm((v) => !v)}
@@ -321,6 +377,30 @@ export function AppsView({ appUri, searchQuery, onNavigate, onAuthExpired }: App
                 </button>
               </div>
             </div>
+
+            {showLauncher && (
+              <RunLauncher
+                initial={{
+                  app: detail.app.uri,
+                  experiment: defaultExp ?? undefined,
+                  agentName: manifest.agents[0]?.split("/").pop() || shortName(detail.app.uri),
+                }}
+                onNavigate={onNavigate}
+                onAuthExpired={onAuthExpired}
+                onClose={() => setShowLauncher(false)}
+              />
+            )}
+
+            {tourJobId && (
+              <LiveFeedPanel
+                title={`Walkthrough Job ${tourJobId}`}
+                streamUrl={`/api/v1/jobs/${encodeURIComponent(tourJobId)}/events`}
+                jobId={tourJobId}
+                onNavigate={onNavigate}
+                onAuthExpired={onAuthExpired}
+                onClose={() => setTourJobId(null)}
+              />
+            )}
 
             {showEditForm && renderForm(true)}
 

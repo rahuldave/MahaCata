@@ -1,4 +1,6 @@
 import type {
+  AgentDetailResponse,
+  AgentsListResponse,
   AppRecord,
   AppRunsResponse,
   AppShowResponse,
@@ -10,15 +12,24 @@ import type {
   CatalogPermissionsResponse,
   CatalogResolveResponse,
   CatalogStatResponse,
+  CreateRunPayload,
+  CreateRunResponse,
   DashboardSummary,
   DeleteElementResponse,
   ExperimentCompareResponse,
   ExperimentDetailResponse,
+  ExperimentDiffResponse,
   ExperimentsListResponse,
+  JobDetailResponse,
+  JobRecord,
+  JobsListResponse,
   LineageResponse,
+  LiveFeedItem,
   RegisterTourAppsResponse,
+  RerunSpecResponse,
   Role,
   RunDetailResponse,
+  RunTourResponse,
   RunVerifyResponse,
   RunsListResponse,
   SessionResponse,
@@ -289,4 +300,156 @@ export function verifyRunById(runId: string): Promise<RunVerifyResponse> {
 export function fetchEvidenceLineage(uri: string): Promise<LineageResponse> {
   const params = new URLSearchParams({ uri });
   return requestJson<LineageResponse>(`/api/v1/evidence/lineage?${params.toString()}`);
+}
+
+export function fetchJobs(filters?: { status?: string; kind?: string; limit?: number }): Promise<JobsListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.status) params.set("status", filters.status);
+  if (filters?.kind) params.set("kind", filters.kind);
+  if (filters?.limit) params.set("limit", String(filters.limit));
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  return requestJson<JobsListResponse>(`/api/v1/jobs${qs}`);
+}
+
+export function showJob(jobId: string, tailLines = 200): Promise<JobDetailResponse> {
+  return requestJson<JobDetailResponse>(`/api/v1/jobs/${encodeURIComponent(jobId)}?tail_lines=${tailLines}`);
+}
+
+export function cancelJob(jobId: string): Promise<{ cancelled: boolean; job: JobRecord; grant_id: string }> {
+  return requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+}
+
+export function createRun(payload: CreateRunPayload): Promise<CreateRunResponse> {
+  return requestJson<CreateRunResponse>("/api/v1/runs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function cancelRun(runId: string): Promise<{ cancelled: boolean; run_id: string; job: JobRecord; grant_id: string }> {
+  return requestJson(`/api/v1/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+}
+
+export function fetchRerunSpec(runId: string): Promise<RerunSpecResponse> {
+  return requestJson<RerunSpecResponse>(`/api/v1/runs/${encodeURIComponent(runId)}/rerun-spec`);
+}
+
+export function authorExperiment(payload: {
+  uri: string;
+  kind: string;
+  description: string;
+  inputs: string[];
+  metrics: string[];
+  app?: string | null;
+  type?: string | null;
+  message?: string;
+}): Promise<{ uri: string; pin: string; sha256: string; experiment: Record<string, unknown>; grant_id: string }> {
+  return requestJson("/api/v1/experiments", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function diffExperimentVersions(leftPin: string, rightPin: string): Promise<ExperimentDiffResponse> {
+  const params = new URLSearchParams({ left_pin: leftPin, right_pin: rightPin });
+  return requestJson<ExperimentDiffResponse>(`/api/v1/experiments/diff?${params.toString()}`);
+}
+
+export function fetchAgents(): Promise<AgentsListResponse> {
+  return requestJson<AgentsListResponse>("/api/v1/agents");
+}
+
+export function showAgent(name: string): Promise<AgentDetailResponse> {
+  const encoded = name.split("/").map(encodeURIComponent).join("/");
+  return requestJson<AgentDetailResponse>(`/api/v1/agents/${encoded}`);
+}
+
+export function runTour(tourId: string, online = false): Promise<RunTourResponse> {
+  return requestJson<RunTourResponse>(`/api/v1/tours/${encodeURIComponent(tourId)}/run`, {
+    method: "POST",
+    body: JSON.stringify({ online }),
+  });
+}
+
+export async function streamSse(
+  url: string,
+  callbacks: {
+    onItem: (item: LiveFeedItem) => void;
+    onDone?: () => void;
+    onError?: (err: Error) => void;
+  },
+  options?: { lastEventId?: number; signal?: AbortSignal },
+): Promise<void> {
+  const headers: Record<string, string> = { Accept: "text/event-stream" };
+  if (options?.lastEventId && options.lastEventId > 0) {
+    headers["Last-Event-ID"] = String(options.lastEventId);
+  }
+  try {
+    const response = await fetch(url, {
+      credentials: "include",
+      headers,
+      signal: options?.signal,
+    });
+    if (!response.ok) {
+      let msg = response.statusText || "Stream failed";
+      try {
+        const body = (await response.json()) as { detail?: string };
+        if (body.detail) msg = body.detail;
+      } catch {
+        // non-JSON error
+      }
+      throw new ApiError(response.status, msg);
+    }
+    if (!response.body) {
+      callbacks.onDone?.();
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    const emitBlock = (block: string) => {
+      const dataLines = block
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim());
+      if (dataLines.length > 0) {
+        try {
+          const parsed = JSON.parse(dataLines.join("\n")) as LiveFeedItem;
+          callbacks.onItem(parsed);
+        } catch {
+          // ignore malformed frame
+        }
+      }
+    };
+
+    const drainFrames = (flushTrailing: boolean) => {
+      let sepIdx = buffer.indexOf("\n\n");
+      while (sepIdx >= 0) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        emitBlock(block);
+        sepIdx = buffer.indexOf("\n\n");
+      }
+      if (flushTrailing && buffer.trim()) {
+        emitBlock(buffer);
+        buffer = "";
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer += decoder.decode().replace(/\r\n/g, "\n");
+        drainFrames(true);
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      drainFrames(false);
+    }
+    callbacks.onDone?.();
+  } catch (err) {
+    if (options?.signal?.aborted) return;
+    callbacks.onError?.(err instanceof Error ? err : new Error("SSE stream error"));
+  }
 }
