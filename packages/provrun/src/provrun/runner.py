@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hashlib
 import re
 import warnings
 from dataclasses import dataclass, replace
@@ -44,13 +45,19 @@ from .backends import Backend, RunResult, load_backend
 from . import otel
 from .context import Bundle, RunContext, check_segment, evidence_mode, new_run_id
 from .errors import RunSettingError
+from .models import ModelResolver
 from .outputs import Artifact, Outputter
 from .resolve import ProvcatResolver, Resolver
-from .spec import AgentSpec, RunFile
+from .spec import AgentSpec, RunFile, StagedInput
 from .stagers import InProcessStager, Stager
 from .telemetry import Telemetry, load_policy
 
 __all__ = ["RunOutcome", "run_agent", "run_file", "run_file_sync"]
+
+
+def _valid_run_id(value: Any) -> bool:
+    """Return True if value is a valid root or dotted child run ID (<= 128 chars, no '..')."""
+    return isinstance(value, str) and len(value) <= 128 and ".." not in value and _RUN_ID.fullmatch(value) is not None
 
 
 @dataclass
@@ -121,6 +128,9 @@ async def run_agent(
     experiment: str | None = None,  # The URI of the experiment that the run belongs to
     app: str | None = None,  # Optional cataloged app:// URI; inherits default_experiment when experiment is None
     parent_run: str | None = None,  # The ID of the run that started this one, which run_created records
+    run_id: str | None = None,  # Optional explicit run ID (root or child <parent>.<setup>.<node>)
+    run_kind: str = "agent",  # Run kind recorded in run_created: "agent" (default) or "dag"
+    depends_on_runs: list[str] | None = None,  # Optional upstream run IDs for DAG child runs
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -162,8 +172,15 @@ async def run_agent(
     parent_run must be a run in the same evidence store, or under runs_root
     for the file store, or RunSettingError is raised; a store that cannot
     read runs back is not checked."""
-    if parent_run is not None and (not isinstance(parent_run, str) or not _RUN_ID.fullmatch(parent_run)):
+    if parent_run is not None and not _valid_run_id(parent_run):
         raise RunSettingError(f"parent_run must be a run ID, such as run-20260101T000000Z-0a1b2c3d; got {parent_run!r}")
+    if run_id is not None and not _valid_run_id(run_id):
+        raise RunSettingError(f"run_id must be a valid run ID (<= 128 chars, no '..'); got {run_id!r}")
+    if run_kind not in ("agent", "dag"):
+        raise RunSettingError(f"run_kind must be 'agent' or 'dag'; got {run_kind!r}")
+    if depends_on_runs is not None:
+        if not isinstance(depends_on_runs, list) or not all(_valid_run_id(d) for d in depends_on_runs):
+            raise RunSettingError("depends_on_runs must be a list of valid run IDs")
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -198,6 +215,9 @@ async def run_agent(
                 experiment=experiment,
                 app=app,
                 parent_run=parent_run,
+                run_id=run_id,
+                run_kind=run_kind,
+                depends_on_runs=depends_on_runs,
             )
     finally:
         if tel.routes is not None:
@@ -231,6 +251,9 @@ async def _run_agent(
     experiment=None,
     app=None,
     parent_run=None,
+    run_id=None,
+    run_kind="agent",
+    depends_on_runs=None,
 ) -> RunOutcome:
     """Validate settings, check lineage, open the run context, and execute run steps."""
     if backend is None:
@@ -241,6 +264,41 @@ async def _run_agent(
     for i in agent.inputs:
         if i.mode == "pinned_read":  # the agent sees an input, and pinned_read is a read that it never sees
             raise RunSettingError(f"the input {i.uri} asks for pinned_read, which is only for provrun's own reads")
+    eff_mode = evidence_mode(env, mode)
+    # Resolve registered model:// and prompt:// references through provcat before opening the run.
+    mres = ModelResolver()
+    model_manifest = await _off_loop(
+        functools.partial(mres.resolve_model, catalog, agent.model, env=env, mode=eff_mode)
+    )
+    extra_meta: dict[str, Any] = {}
+    exec_agent = agent
+    custom_prices: dict[str, dict[str, float]] | None = None
+    if model_manifest is not None:
+        resolved_model_str = model_manifest.backend_model_id(agent.backend)
+        custom_prices = model_manifest.custom_price_table(agent.backend)
+        extra_meta["model_uri"] = model_manifest.uri
+        extra_meta["model_pinned"] = model_manifest.pinned_uri
+        extra_meta["model_sha256"] = model_manifest.sha256
+        exec_agent = replace(exec_agent, model=resolved_model_str)
+    if exec_agent.instructions.startswith("prompt://"):
+        instr_text, instr_pin = await _off_loop(
+            functools.partial(mres.resolve_prompt, catalog, exec_agent.instructions, mode=eff_mode)
+        )
+        extra_meta["instructions_pinned"] = instr_pin
+        extra_meta["instructions_sha256"] = hashlib.sha256(instr_text.encode("utf-8")).hexdigest()
+        exec_agent = replace(exec_agent, instructions=instr_text)
+    if exec_agent.prompt.startswith("prompt://"):
+        prompt_text, prompt_pin = await _off_loop(
+            functools.partial(mres.resolve_prompt, catalog, exec_agent.prompt, mode=eff_mode)
+        )
+        extra_meta["prompt_pinned"] = prompt_pin
+        extra_meta["prompt_sha256"] = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+        exec_agent = replace(exec_agent, prompt=prompt_text)
+    if run_kind != "agent":
+        extra_meta["run_kind"] = run_kind
+    if depends_on_runs:
+        extra_meta["depends_on_runs"] = list(depends_on_runs)
+
     app_record = None
     if app is not None:
         from provevi import ProveviError, read_app
@@ -252,11 +310,11 @@ async def _run_agent(
         if experiment is None and app_record.app.default_experiment is not None:
             experiment = app_record.app.default_experiment
     if broker is None:
-        allow = list(allow or []) + [i.uri for i in agent.inputs] + _own_experiment(experiment)
+        allow = list(allow or []) + [i.uri for i in agent.inputs] + list(agent.skills) + _own_experiment(experiment)
         broker = StubBroker(allow, physical_schemes=catalog.stores.keys())
     for name, value in (("org", org), ("domain", domain), ("env", env)):
         check_segment(name, value)  # before the broker or the catalog hears of the run
-    run_id = new_run_id()
+    run_id = run_id if run_id is not None else new_run_id()
     scope = RunScope(run_id, org, domain, env, actor)
     lineage, grant = await _lineage(catalog, experiment, parent_run, store, runs_root, broker, scope, app_record)
     # The root span of the run: each top-level step is its child, so the run is
@@ -290,6 +348,7 @@ async def _run_agent(
                     "spec": agent.to_dict(),
                     "telemetry": {**tel.record(), "live": _live(tel, feed)},
                     **lineage,
+                    **extra_meta,
                 },
                 sinks=[feed] if feed is not None else None,
             )
@@ -298,11 +357,12 @@ async def _run_agent(
             raise asyncio.CancelledError  # no run was opened, so there is none to seal
         ctx = opened.result()
         ctx.telemetry = tel
+        ctx.custom_prices = custom_prices
         if feed is not None:
             feed.writer = ctx.recorder.writer
             ctx.on_text = feed.text
         tel.attach(ctx.recorder, trace.get("trace_id"))
-        outcome, error = await _steps(ctx, agent, stager, backend, grant, cancelled_opening=cancelled)
+        outcome, error = await _steps(ctx, exec_agent, stager, backend, grant, cancelled_opening=cancelled)
         if error is not None:
             root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
     if error is not None and not isinstance(error, Exception):
@@ -310,7 +370,7 @@ async def _run_agent(
     return outcome
 
 
-_RUN_ID = re.compile(r"run-\d{8}T\d{6}Z-[0-9a-f]{8}")
+_RUN_ID = re.compile(r"run-\d{8}T\d{6}Z-[0-9a-f]{8}(?:\.[a-z0-9_-]{1,64}){0,2}")
 
 
 async def _lineage(
@@ -454,6 +514,29 @@ def _snapshots(ctx: RunContext, agent: AgentSpec) -> list:
     return out
 
 
+def _stage_skills(ctx: RunContext, agent: AgentSpec, run: Any) -> None:
+    """Stage skill:// folders read-only under <run_folder>/skills/<name> when declared."""
+    if not agent.skills:
+        return
+    from provcat.cache import copy_readonly, tree_digest
+
+    skills_dir = ctx.folder / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    staged: list[StagedInput] = []
+    for skill_uri in agent.skills:
+        grant = ctx.broker.request(ctx, skill_uri, "mounted_snapshot", purpose=f"{agent.name}:skill")
+        snap = ctx.resolver.snapshot(ctx, grant)
+        name = input_name(skill_uri, None)
+        with ctx.recorder.step("input_staged", "SkillStager", refs=[snap.uri, snap.pinned]) as step:
+            copy_readonly(snap.path, skills_dir / name)
+            digest = tree_digest(skills_dir / name)
+            step.data.update(name=name, sha256=digest, kind=snap.kind, agent_path=f"/skills/{name}", role="skill")
+        staged.append(StagedInput(name, snap.uri, snap.pinned, digest, snap.kind, skills_dir / name, f"/skills/{name}"))
+    skills_dir.chmod(0o555)
+    run.skills = staged
+    run.skills_dir = skills_dir
+
+
 async def _steps(
     ctx: RunContext,
     agent: AgentSpec,
@@ -477,6 +560,7 @@ async def _steps(
         # Fetching, staging, checking and sealing block, so each runs in a thread.
         snapshots = await _off_loop(_snapshots, ctx, agent)
         run = await _off_loop(stager.stage, ctx, snapshots)
+        await _off_loop(_stage_skills, ctx, agent, run)
         outcome.result = await backend.run(ctx, agent, run)
         if ctx.telemetry is not None:
             await _off_loop(ctx.telemetry.end)  # the full scan; a strict run with a problem fails here

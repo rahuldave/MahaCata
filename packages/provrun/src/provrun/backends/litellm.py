@@ -88,6 +88,22 @@ def _mime(name: str) -> str:
     return mimetypes.guess_type(name)[0] or ("text/markdown" if name.endswith(".md") else "application/octet-stream")
 
 
+def _is_utf8_text(path: Any) -> bool:
+    """Sniff up to 64 KiB of a file to detect extensionless UTF-8 text without NUL bytes."""
+    try:
+        with path.open("rb") as f:
+            sample = f.read(65536)
+    except OSError:
+        return False
+    if b"\x00" in sample:
+        return False
+    try:
+        sample.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
 def content_block(i: StagedInput) -> dict:
     """The content block of one binary input."""
     mime = _mime(i.name)
@@ -106,7 +122,8 @@ def build_messages(agent: AgentSpec, run: RunSpec) -> list[dict]:
     for i in run.inputs:
         if i.kind != "file":
             raise ValueError(f"input {i.name} is a folder; the litellm backend takes files only")
-        if _mime(i.name).startswith(TEXT_TYPES):
+        mime = _mime(i.name)
+        if mime.startswith(TEXT_TYPES) or (mime == "application/octet-stream" and _is_utf8_text(i.host_path)):
             text = i.host_path.read_text(encoding="utf-8")
             blocks.append({"type": "text", "text": f"[Document: {i.agent_path}]\n{text}"})
         else:
@@ -247,7 +264,7 @@ class LiteLLMBackend(InProcessBackend):
                 tokens["cached_tokens"] = details["cached_tokens"]
             if details["reasoning_tokens"] > 0:
                 tokens["reasoning_tokens"] = details["reasoning_tokens"]
-            cost_info = estimate_call_cost(agent.model, **details)
+            cost_info = estimate_call_cost(agent.model, **details, custom_prices=getattr(ctx, "custom_prices", None))
             step.data.update(tokens, **cost_info, finish_reason=finish)
             if agent.output_schema is not None:
                 try:

@@ -736,7 +736,9 @@ class ObjectStore(Store):
             rel = k[len(prefix) :] if k.startswith(prefix) else ""
             if not current or size is None or not rel or rel.endswith("/") or (not key and _in_meta(rel)):
                 continue
-            if self._child(uri, rel) is None:
+            segs = rel.split("/")
+            has_ctrl = any(ord(ch) < 32 or ord(ch) == 127 for ch in rel)
+            if has_ctrl or META in segs or self._child(uri, rel) is None:
                 bad.append(k)
             else:
                 files[rel] = {"version": version, "size": size}

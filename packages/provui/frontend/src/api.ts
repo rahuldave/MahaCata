@@ -19,9 +19,13 @@ import type {
   EvalAssessment,
   EvalAssessmentsResponse,
   EvalEloRow,
+  EvalFilters,
+  EvalJudgeTraceResponse,
   EvalLeaderboardResponse,
   EvalPairwiseResponse,
   EvalPairwiseVote,
+  EvalRunsResponse,
+  EvalRunTraceResponse,
   EvidenceMlflowResponse,
   EvidenceOutputPreviewResponse,
   EvidencePayloadResponse,
@@ -36,6 +40,7 @@ import type {
   JobRecord,
   JobsListResponse,
   LineageResponse,
+  LintResultResponse,
   LiveFeedItem,
   RegisterTourAppsResponse,
   RerunSpecResponse,
@@ -537,6 +542,40 @@ export function enqueueEvalMlflowBatch(payload: {
   level?: "names" | "usage" | "bodies";
 }): Promise<{ job: JobRecord; grant_id: string }> {
   return requestJson<{ job: JobRecord; grant_id: string }>("/api/v1/evals/mlflow-batch", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchEvalRuns(filters?: EvalFilters & { experiment?: string; include_dag?: boolean }): Promise<EvalRunsResponse> {
+  const params = new URLSearchParams();
+  if (filters?.experiment) params.set("experiment", filters.experiment);
+  if (filters?.question) params.set("question", filters.question);
+  if (filters?.model) params.set("model", filters.model);
+  if (filters?.setup) params.set("setup", filters.setup);
+  if (filters?.input) params.set("input", filters.input);
+  if (filters?.status) params.set("status", filters.status);
+  if (filters?.judge) params.set("judge", filters.judge);
+  if (filters?.verdict) params.set("verdict", filters.verdict);
+  if (filters?.disagree) params.set("disagree", filters.disagree);
+  if (filters?.elo_status) params.set("elo_status", filters.elo_status);
+  if (filters?.include_dag) params.set("include_dag", "true");
+  const qs = params.toString();
+  return requestJson<EvalRunsResponse>(qs ? `/api/v1/evals/runs?${qs}` : "/api/v1/evals/runs");
+}
+
+export function fetchEvalRunTrace(runId: string, messages = false): Promise<EvalRunTraceResponse> {
+  const qs = messages ? "?messages=true" : "";
+  return requestJson<EvalRunTraceResponse>(`/api/v1/evals/runs/${encodeURIComponent(runId)}/trace${qs}`);
+}
+
+export function fetchEvalRunJudgeTrace(runId: string, messages = false): Promise<EvalJudgeTraceResponse> {
+  const qs = messages ? "?messages=true" : "";
+  return requestJson<EvalJudgeTraceResponse>(`/api/v1/evals/runs/${encodeURIComponent(runId)}/judge-trace${qs}`);
+}
+
+export function lintEvalSweep(payload: { sweep_yaml?: string; sweep?: Record<string, unknown> }): Promise<LintResultResponse> {
+  return requestJson<LintResultResponse>("/api/v1/evals/lint", {
     method: "POST",
     body: JSON.stringify(payload),
   });

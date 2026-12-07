@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,7 @@ __all__ = [
     "ENDINGS",
     "RunCheck",
     "bundle_pin",
+    "read_bundle_file",
     "read_events",
     "verify",
     "verify_against",
@@ -299,6 +301,34 @@ def bundle_pin(
     return pinned
 
 
+def read_bundle_file(
+    catalog: Catalog,  # Open provcat Catalog used to read the pinned bundle
+    pinned_bundle: str,  # Pinned bundle URI (?at=commit:<id>) of a sealed run
+    rel_path: str,  # Relative POSIX path inside the bundle, e.g. "output/response.txt"
+) -> bytes | None:  # File bytes when present, or None when missing
+    """Read one file inside a committed run bundle through ``catalog.fs()``."""
+    from provcat import NotFound, ProvcatError, parse
+
+    clean = rel_path.strip().lstrip("/")
+    if not clean:
+        raise EvidenceError("bundle file path must not be empty")
+    parts = clean.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise EvidenceError(f"invalid relative bundle path {rel_path!r}")
+    try:
+        target = parse(pinned_bundle)
+        for seg in parts:
+            target = target.child(seg)
+    except ProvcatError as e:
+        raise EvidenceError(f"invalid bundle URI {pinned_bundle!r}: {e}") from e
+    fs = catalog.fs(register=False)
+    try:
+        with fs.open(str(target), "rb") as f:
+            return f.read()
+    except (FileNotFoundError, NotFound):
+        return None
+
+
 def verify_bundle(
     run_folder: Path,  # The run folder, whose `evidence/` is compared
     pinned: str | None,  # The pinned URI of the committed bundle, with `?at=`; `None` when there is none
@@ -364,6 +394,8 @@ class RunCheck:
 def verify_store_copy(
     run_folder: Path,  # The run folder; its name is the run ID
     store: EvidenceStore,  # The store that holds the run
+    *,
+    verified_pinned: str | None = None,  # Pinned catalog bundle URI when verified without local disk
 ) -> list[str]:  # Problems (`in the store:` for store copy); empty if store cannot read back
     """Check a run as the store holds it, against its run folder.
 
@@ -396,17 +428,55 @@ def verify_store_copy(
         if not same:
             problems.append(f"{name} in the run folder differs from the store")
     if stored is not None:
-        try:
-            noted = json.loads((Path(run_folder) / "bundle.json").read_bytes())
-        except (OSError, ValueError, RecursionError):
-            noted = {}
-        noted = noted if isinstance(noted, dict) else {}
-        # A store column left empty means the store did not record the bundle,
-        # which provrun allows; a recorded value must match bundle.json.
-        for key, col in (("uri", "bundle_uri"), ("pinned", "pinned_bundle")):
-            if stored.get(col) is not None and noted.get(key) != stored.get(col):
-                problems.append(f"the store's {col} differs from bundle.json")
+        if verified_pinned is not None:
+            if stored.get("pinned_bundle") is not None and stored.get("pinned_bundle") != verified_pinned:
+                problems.append("the store's pinned_bundle differs from the verified bundle")
+        else:
+            try:
+                noted = json.loads((Path(run_folder) / "bundle.json").read_bytes())
+            except (OSError, ValueError, RecursionError):
+                noted = {}
+            noted = noted if isinstance(noted, dict) else {}
+            # A store column left empty means the store did not record the bundle,
+            # which provrun allows; a recorded value must match bundle.json.
+            for key, col in (("uri", "bundle_uri"), ("pinned", "pinned_bundle")):
+                if stored.get(col) is not None and noted.get(key) != stored.get(col):
+                    problems.append(f"the store's {col} differs from bundle.json")
     return problems
+
+
+def _verify_folder(
+    run_folder: Path,
+    *,
+    catalog: Catalog | Callable[[], Catalog] | None,
+    pinned: str | None,
+    require_bundle: bool,
+    store: EvidenceStore | None,
+    verified_pinned: str | None = None,
+) -> RunCheck:
+    """Run all evidence, store, output, bundle and experiment checks on one run folder."""
+    check = RunCheck(run_folder.name)
+    check.problems = verify(run_folder / "evidence", run_id=run_folder.name)
+    if store is not None and not check.problems:
+        from .store import FileStore
+
+        if not isinstance(store, FileStore):
+            check.problems = verify_store_copy(run_folder, store, verified_pinned=verified_pinned)
+    if check.problems:
+        return check
+    check.problems = verify_outputs(run_folder)
+    if verified_pinned is None:
+        try:
+            pinned = bundle_pin(run_folder, pinned)
+        except EvidenceError as e:
+            check.problems.append(str(e))
+            return check
+    check.problems += verify_bundle(run_folder, pinned, catalog, require=require_bundle)
+    check.pinned = pinned
+    check.problems += verify_experiment(run_folder, catalog)
+    created = read_events(run_folder / "evidence")[0].data
+    check.experiment = created.get("experiment_pin") if isinstance(created.get("experiment_pin"), str) else None
+    return check
 
 
 def verify_run(
@@ -421,32 +491,58 @@ def verify_run(
 
     It checks the evidence, then the outputs, then the committed bundle, then the version of the experiment
     that the run names, read at its pin, whose hash must match the run's. With a store that keeps its own
-    record, such as a SqliteStore, the run as the store holds it is checked too, and must match the folder. A
-    malformed run gives problems, never an exception."""
+    record, such as a SqliteStore, the run as the store holds it is checked too, and must match the folder.
+    When ``run_folder`` does not exist locally and a pinned bundle URI is available (via ``bundle``
+    or ``store``), the bundle is fetched through ``catalog.fs()`` into a temporary directory. It is
+    then verified directly from the catalog without needing local ``--runs-root``. A malformed run
+    gives problems, never an exception."""
     run_folder = Path(run_folder)
-    check = RunCheck(run_folder.name)
-    check.problems = verify(run_folder / "evidence", run_id=run_folder.name)
-    if store is not None and not check.problems:
-        from .store import FileStore
-
-        if not isinstance(store, FileStore):
-            check.problems = verify_store_copy(run_folder, store)
-    if check.problems:
-        return check
-    check.problems = verify_outputs(run_folder)
-    try:
-        pinned = bundle_pin(run_folder, bundle)
-    except EvidenceError as e:
-        check.problems.append(str(e))
-        return check
     if callable(catalog):
         catalog = _once(catalog)
-    check.problems += verify_bundle(run_folder, pinned, catalog, require=require_bundle)
-    check.pinned = pinned
-    check.problems += verify_experiment(run_folder, catalog)
-    created = read_events(run_folder / "evidence")[0].data
-    check.experiment = created.get("experiment_pin") if isinstance(created.get("experiment_pin"), str) else None
-    return check
+    if not (run_folder / "evidence").is_dir():
+        pinned = bundle
+        if pinned is None and store is not None and hasattr(store, "run"):
+            stored = store.run(run_folder.name)
+            if isinstance(stored, dict) and isinstance(stored.get("pinned_bundle"), str):
+                pinned = stored["pinned_bundle"]
+        if pinned and catalog is not None:
+            from provcat import ProvcatError, parse
+
+            try:
+                uri = parse(pinned)
+            except ProvcatError as e:
+                return RunCheck(run_folder.name, problems=[f"the bundle {pinned} is not a catalog URI: {e}"])
+            if uri.selector is None:
+                return RunCheck(
+                    run_folder.name,
+                    problems=[f"the bundle {pinned} is not pinned; give the URI with ?at= from the commit"],
+                )
+            try:
+                cat = catalog() if callable(catalog) else catalog
+                with tempfile.TemporaryDirectory(prefix="provevi-verify-") as tmp:
+                    fetched = Path(tmp) / run_folder.name
+                    cat.fs(register=False).get(pinned, fetched, recursive=True)
+                    return _verify_folder(
+                        fetched,
+                        catalog=cat,
+                        pinned=pinned,
+                        require_bundle=require_bundle,
+                        store=store,
+                        verified_pinned=pinned,
+                    )
+            except Exception as e:
+                return RunCheck(
+                    run_folder.name,
+                    problems=[f"cannot read the committed bundle {pinned}: {e}"],
+                    pinned=pinned,
+                )
+    return _verify_folder(
+        run_folder,
+        catalog=catalog,
+        pinned=bundle,
+        require_bundle=require_bundle,
+        store=store,
+    )
 
 
 def _once(open_catalog: Callable[[], Catalog]) -> Callable[[], Catalog]:

@@ -278,10 +278,21 @@ A run file has two required sections, and three optional ones:
 | `limits` | `timeout` in seconds, `request_limit` and `retries`. |
 | `stream` | `true` asks the model for its reply in pieces, as "Streamed replies" below says. The default is `false`. |
 | `output_schema` | Optional JSON Schema mapping for structured output on `litellm`. LiteLLM passes `response_format` when unset and records `output_schema_valid` after validating the parsed JSON against the schema. |
+| `skills` | Optional list of `skill://` catalog URIs staged read-only at `/skills/<name>`. |
+
+### Executors and catalog asset URIs
+
+Every `provrun` execution flows through a `RunExecutor` subclass in `provrun.executors`:
+
+- `SingleRunExecutor` executes one agent run and records `run_kind="agent"`.
+- `DagRunExecutor` opens one coordinator run (`run_kind="dag"`) and executes each child node with a dot-free child run ID `<parent>.<setup_slug>.<node_slug>` and explicit `depends_on_runs` edges.
+- `JudgeExecutor` (`CodeJudge` and `RubricJudge`) scores target runs and writes structured assessments to `provevi`.
+
+`ModelResolver` in `provrun.models` resolves `model://`, `agent://`, `prompt://` and `skill://` URIs from the catalog, applies offline pricing overrides and stages read-only `/skills` assets. `lint_sweep_spec()` validates a sweep YAML spec before execution without calling any model.
 
 ### Sweep files (`provr sweep`)
 
-A sweep file runs a cartesian matrix of `setups` (expanded over `model` or `models`) and `questions` through immutable `run_agent()` runs. Questions may declare `depends_on` to stage an upstream question's sealed `/output/response.txt` via its pinned bundle URI (with `parent_run` linked). With a SQLite store and `skip_existing: true` (the default), matching completed cells are reused without re-calling the model.
+A sweep file runs a cartesian matrix of `setups` (expanded over `model` or `models`) and `questions` through `DagRunExecutor`. The sweep creates one coordinator run (`run_kind="dag"`) and runs each cell as a child run (`<parent>.<setup_slug>.<question_slug>`). Questions may declare `depends_on` to stage an upstream question's sealed `/output/response.txt` via its pinned bundle URI, recording `depends_on_runs`. With a SQLite store and `skip_existing: true` (the default), matching completed cells are reused without re-calling the model.
 
 ```yaml
 run:

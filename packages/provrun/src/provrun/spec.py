@@ -55,6 +55,7 @@ class AgentSpec:
     limits: dict[str, Any] = field(default_factory=dict)  # For example request_limit, retries, timeout in seconds
     stream: bool = False  # Ask for the reply in pieces; the evidence still records each whole response
     output_schema: dict[str, Any] | None = None  # Optional JSON Schema mapping describing structured output
+    skills: list[str] = field(default_factory=list)  # Optional skill:// folder URIs staged read-only for the agent
 
     def __post_init__(self):
         refused = sorted(k for k in self.settings if _SECRET_SETTING.search(k))
@@ -65,6 +66,10 @@ class AgentSpec:
             )
         if self.output_schema is not None and not isinstance(self.output_schema, dict):
             raise TypeError("agent spec: output_schema must be a JSON Schema mapping")
+        if not isinstance(self.skills, list) or not all(isinstance(s, str) for s in self.skills):
+            raise TypeError("agent spec: skills must be a list of URI strings")
+        for s in self.skills:
+            check_uri(s, "agent spec: skill")
 
     @classmethod
     def from_dict(
@@ -90,6 +95,8 @@ class AgentSpec:
             raise TypeError("agent spec: output_schema must be a JSON Schema mapping")
         if not isinstance(d.get("tools", []), list) or not all(isinstance(t, str) for t in d.get("tools", [])):
             raise TypeError("agent spec: tools must be a list of names")
+        if not isinstance(d.get("skills", []), list) or not all(isinstance(s, str) for s in d.get("skills", [])):
+            raise TypeError("agent spec: skills must be a list of URI strings")
         if not isinstance(d.get("inputs", []), list):
             raise TypeError("agent spec: inputs must be a list")
         d["inputs"] = [_input(i) for i in d.get("inputs", [])]
@@ -102,6 +109,8 @@ class AgentSpec:
         out = asdict(self)
         if out.get("output_schema") is None:
             out.pop("output_schema", None)
+        if not out.get("skills"):
+            out.pop("skills", None)
         return out
 
 
@@ -158,6 +167,9 @@ class RunSpec:
     agent_output: str = "/output"  # Where the agent sees output_dir
     agent_scratch: str = "/scratch"  # Where the agent sees scratch_dir
     env: dict[str, str] = field(default_factory=dict)  # Environment variables for the agent; no backend reads them yet
+    skills: list[StagedInput] = field(default_factory=list)  # Staged skill:// folders, read-only
+    skills_dir: Path | None = None  # Folder holding staged skills, read-only when present
+    agent_skills: str = "/skills"  # Where the agent sees skills_dir
 
 
 def _parse_run_doc(doc: Any, where: str) -> tuple[dict, AgentSpec, Any, str | None, str | None]:

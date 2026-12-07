@@ -96,6 +96,15 @@ export function App() {
 
   const handleLoginSuccess = useCallback((data: SessionResponse) => {
     setSession(data);
+    if (window.location.pathname === "/login") {
+      const params = new URLSearchParams(window.location.search);
+      const nextRaw = params.get("next") ?? "/";
+      const safeNext = nextRaw.startsWith("/") && !nextRaw.startsWith("//") ? nextRaw : "/";
+      const url = new URL(safeNext, window.location.origin);
+      window.history.replaceState(null, "", `${url.pathname}${url.search}`);
+      setRoute(parseRoute(url.pathname, url.search, data.active_role));
+      return;
+    }
     setRoute(parseRoute(window.location.pathname, window.location.search, data.active_role));
   }, []);
 

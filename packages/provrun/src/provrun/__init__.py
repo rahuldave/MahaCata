@@ -20,18 +20,31 @@ from .context import RunContext, current_run, default_runs_root, find_run
 from .cost import BUNDLED_MODEL_PRICES, estimate_call_cost, extract_usage_details, lookup_model_prices
 from .errors import ProvrunError, RunFileError, RunNotFound, RunSettingError
 from .evidence import EvidenceError, read_events
+from .executors import (
+    CodeJudge,
+    DagRunExecutor,
+    JudgeExecutor,
+    RubricJudge,
+    RunExecutor,
+    SingleRunExecutor,
+    make_child_run_id,
+)
 from .live import LiveRun, start_run
+from .models import AgentManifest, ModelEndpoint, ModelManifest, ModelResolver
 from .outputs import Artifact, Outputter
 from .resolve import ProvcatResolver, Resolver, Snapshot
 from .runner import RunOutcome, run_agent, run_file, run_file_sync
 from .spec import AgentSpec, InputSpec, RunFile, RunSettings
 from .stagers import InProcessStager, InputCheckError, Stager
 from .sweep import (
+    LintIssue,
+    LintResult,
     SweepCellResult,
     SweepQuestion,
     SweepResult,
     SweepSetup,
     SweepSpec,
+    lint_sweep_spec,
     run_judge_pass,
     run_judge_pass_sync,
     run_sweep,
@@ -41,28 +54,40 @@ from .sweep import (
 
 __all__ = [
     "AccessDenied",
+    "AgentManifest",
     "AgentSpec",
     "Artifact",
     "BUNDLED_MODEL_PRICES",
     "Backend",
     "Broker",
+    "CodeJudge",
+    "DagRunExecutor",
     "EvidenceError",
     "Grant",
     "InProcessStager",
     "InputCheckError",
     "InputSpec",
+    "JudgeExecutor",
+    "LintIssue",
+    "LintResult",
     "LiveRun",
+    "ModelEndpoint",
+    "ModelManifest",
+    "ModelResolver",
     "Outputter",
     "ProvcatResolver",
     "ProvrunError",
     "Resolver",
+    "RubricJudge",
     "RunContext",
+    "RunExecutor",
     "RunFile",
     "RunFileError",
     "RunNotFound",
     "RunOutcome",
     "RunSettingError",
     "RunSettings",
+    "SingleRunExecutor",
     "Snapshot",
     "Stager",
     "StubBroker",
@@ -76,7 +101,9 @@ __all__ = [
     "estimate_call_cost",
     "extract_usage_details",
     "find_run",
+    "lint_sweep_spec",
     "lookup_model_prices",
+    "make_child_run_id",
     "read_events",
     "run_agent",
     "run_file",

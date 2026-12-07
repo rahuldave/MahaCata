@@ -1,4 +1,4 @@
-import { ROLES, type Role, type SectionId } from "./types";
+import { ROLES, type EvalFilters, type Role, type SectionId } from "./types";
 
 export interface RouteState {
   pathname: string;
@@ -15,6 +15,8 @@ export interface RouteState {
   runId: string | null;
   evalTab: string;
   evalExperiment: string;
+  evalRunId: string | null;
+  evalFilters: EvalFilters;
 }
 
 export interface BreadcrumbItem {
@@ -84,6 +86,44 @@ export function runPath(runId: string): string {
   return `/runs/${encodeURIComponent(runId)}`;
 }
 
+const EVAL_FILTER_KEYS: readonly (keyof EvalFilters)[] = [
+  "question",
+  "model",
+  "setup",
+  "input",
+  "status",
+  "judge",
+  "verdict",
+  "disagree",
+  "elo_status",
+];
+
+export function evalWorkbenchPath(
+  experimentUri: string,
+  tab: string,
+  filters?: EvalFilters,
+  runId?: string | null,
+): string {
+  const params = new URLSearchParams();
+  if (filters) {
+    for (const k of EVAL_FILTER_KEYS) {
+      const v = filters[k];
+      if (v) params.set(k, v);
+    }
+  }
+  const cleanExp = experimentUri.split("?", 1)[0].replace(/^experiment:\/\//, "").replace(/^\/+|\/+$/g, "");
+  if (cleanExp) {
+    const expSegs = cleanExp.split("/").map(canonicalSegment).join("/");
+    const suffix = runId ? `runs/${encodeURIComponent(runId)}` : tab || "info";
+    const qs = params.toString();
+    return `/evaluations/${expSegs}/${suffix}${qs ? `?${qs}` : ""}`;
+  }
+  if (tab && tab !== "info") params.set("tab", tab);
+  if (runId) params.set("run", runId);
+  const qs = params.toString();
+  return qs ? `/evaluations?${qs}` : "/evaluations";
+}
+
 export function parseRoute(pathname: string, search: string, defaultRole: Role): RouteState {
   const params = new URLSearchParams(search);
   const rawRole = params.get("role") ?? defaultRole;
@@ -100,6 +140,14 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
   let compareUris: string[] = [];
   let dataUri: string | null = null;
   let runId: string | null = null;
+  let evalTab = params.get("tab") ?? "info";
+  let evalExperiment = params.get("experiment") ?? "";
+  let evalRunId: string | null = params.get("run");
+  const evalFilters: EvalFilters = {};
+  for (const k of EVAL_FILTER_KEYS) {
+    const v = params.get(k);
+    if (v) evalFilters[k] = v;
+  }
 
   if (head === "apps") {
     section = "apps";
@@ -115,6 +163,26 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     }
   } else if (head === "evaluations") {
     section = "evaluations";
+    if (rawParts.length >= 6) {
+      evalExperiment = `experiment://${rawParts.slice(1, 6).map(canonicalSegment).join("/")}`;
+      const rest = rawParts.slice(6).map(safeDecode);
+      if (rest[0] === "runs" && rest[1]) {
+        evalTab = "runs";
+        evalRunId = rest[1];
+      } else if (rest.length > 0) {
+        evalTab = rest.join("/");
+      } else {
+        evalTab = "info";
+      }
+    }
+  } else if (head === "models" || head === "agents" || head === "prompts" || head === "skills" || head === "answers") {
+    section = "data";
+    const scheme = head.slice(0, -1);
+    if (rawParts.length > 1) {
+      const rest = rawParts.slice(1).map(canonicalSegment).join("/");
+      const at = params.get("at");
+      dataUri = `${scheme}://${rest}${at ? `?at=${at}` : ""}`;
+    }
   } else if (head === "data") {
     section = "data";
     if (rawParts.length > 1) {
@@ -148,8 +216,10 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     expAppFilter: params.get("app") ?? "",
     dataUri,
     runId,
-    evalTab: params.get("tab") ?? "leaderboard",
-    evalExperiment: params.get("experiment") ?? "",
+    evalTab,
+    evalExperiment,
+    evalRunId,
+    evalFilters,
   };
 }
 
@@ -207,7 +277,18 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
   }
 
   if (route.section === "evaluations") {
-    crumbs.push({ label: "Evaluations" });
+    if (!route.evalExperiment) {
+      crumbs.push({ label: "Evaluations" });
+      return crumbs;
+    }
+    crumbs.push({ label: "Evaluations", path: "/evaluations" });
+    const expName = route.evalExperiment.replace(/^experiment:\/\//, "").split("/").pop() ?? route.evalExperiment;
+    if (route.evalRunId) {
+      crumbs.push({ label: expName, path: evalWorkbenchPath(route.evalExperiment, "runs", route.evalFilters) });
+      crumbs.push({ label: route.evalRunId });
+    } else {
+      crumbs.push({ label: expName });
+    }
     return crumbs;
   }
 

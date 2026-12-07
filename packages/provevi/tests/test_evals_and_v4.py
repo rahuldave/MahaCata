@@ -199,7 +199,7 @@ def test_sqlite_v4_assessments_pairwise_elo_summary_and_mlflow(tmp_path: Path, m
     db_path = tmp_path / "evidence.db"
     runs_root = tmp_path / "runs"
     store = SqliteStore(db_path)
-    assert SCHEMA_VERSION == 4
+    assert SCHEMA_VERSION == 5
 
     # Empty store summary & elo return clean defaults.
     empty_sum = store.summary()
@@ -711,3 +711,358 @@ def test_prove_eval_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[s
         prove_main(["--store", "file", "assess", "add", "run-20261206T000010Z-11111111", "--name", "m", "--value", "1"])
         == 1
     )
+
+
+def test_sqlite_v5_dag_run_kind_depends_on_and_v4_migration(tmp_path: Path) -> None:
+    import sqlite3
+
+    from provevi import sha256_bytes
+    from provevi.sqlite import MIGRATIONS, connect, schema_version
+
+    # Build a v4 database directly and verify automatic migration to v5
+    db_path = tmp_path / "v4.db"
+    conn = connect(db_path)
+    for v in (1, 2, 3, 4):
+        for stmt in MIGRATIONS[v]:
+            stmt(conn) if callable(stmt) else conn.execute(stmt)
+        conn.execute("INSERT OR REPLACE INTO provevi_meta VALUES ('schema_version', ?)", (str(v),))
+    dag_ev = EvidenceEvent(
+        run_id="run-20261207T000000Z-dddddddd",
+        seq=0,
+        time="2026-12-07T00:00:00.000000Z",
+        type="run_created",
+        component="provrun",
+        actor="alice@example.com",
+        data={"org": "acme", "domain": "risk", "env": "dev", "agent": "dag-coord", "run_kind": "dag"},
+    )
+    conn.execute(
+        "INSERT INTO provevi_runs (run_id, org, domain, env, actor, status, started_at, folder) "
+        "VALUES (?, 'acme', 'risk', 'dev', 'alice@example.com', 'completed', ?, ?)",
+        (dag_ev.run_id, dag_ev.time, str(tmp_path / "dag" / "evidence")),
+    )
+    conn.execute(
+        "INSERT INTO provevi_events VALUES (?, 0, ?, ?, 'run_created', 'provrun', 'alice@example.com', "
+        "?, NULL, 'high', NULL, NULL, NULL)",
+        (dag_ev.run_id, dag_ev.line(), dag_ev.time, json.dumps(dag_ev.data)),
+    )
+    # Also insert one corrupt line to cover migration tolerance
+    conn.execute(
+        "INSERT INTO provevi_events VALUES ('run-corrupt', 0, 'not-json', ?, 'run_created', 'provrun', "
+        "'a', '{}', NULL, 'high', NULL, NULL, NULL)",
+        (dag_ev.time,),
+    )
+    conn.close()
+
+    store = SqliteStore(db_path)
+    assert schema_version(sqlite3.connect(db_path)) == 5
+    dag_row = store.run("run-20261207T000000Z-dddddddd")
+    assert dag_row is not None and dag_row["run_kind"] == "dag" and dag_row["depends_on_runs"] == []
+
+    # Now write a fresh DAG coordinator run + two leaf child runs with depends_on_runs
+    runs_root = tmp_path / "runs"
+    dag_id = "run-20261207T000001Z-00000001"
+    dag_ev_dir = runs_root / dag_id / "evidence"
+    w_dag = store.open_run(dag_id, dag_ev_dir)
+    e0 = EvidenceEvent(
+        run_id=dag_id,
+        seq=0,
+        time="2026-12-07T00:00:01.000000Z",
+        type="run_created",
+        component="provrun",
+        actor="alice@example.com",
+        data={
+            "org": "acme",
+            "domain": "risk",
+            "env": "dev",
+            "agent": "sweep-dag",
+            "run_kind": "dag",
+            "spec": {"name": "sweep-dag", "backend": "dag", "model": "dag"},
+        },
+    )
+    e1 = EvidenceEvent(
+        run_id=dag_id,
+        seq=1,
+        time="2026-12-07T00:00:05.000000Z",
+        type="run_completed",
+        component="provrun",
+        actor="alice@example.com",
+        prev=sha256_bytes(e0.line().encode()),
+    )
+    w_dag.append(e0.line())
+    w_dag.append(e1.line())
+    w_dag.seal(
+        {"run_id": dag_id, "events": 2, "last": sha256_bytes(e1.line().encode()), "payloads": [], "complete": True}
+    )
+
+    child1 = f"{dag_id}.fast.q1"
+    child2 = f"{dag_id}.fast.q2"
+    _write_cost_run(store, runs_root, child1, agent="fast", parent_run=dag_id)
+
+    c2_dir = runs_root / child2 / "evidence"
+    w_c2 = store.open_run(child2, c2_dir)
+    c0 = EvidenceEvent(
+        run_id=child2,
+        seq=0,
+        time="2026-12-07T00:00:03.000000Z",
+        type="run_created",
+        component="provrun",
+        actor="alice@example.com",
+        data={
+            "org": "acme",
+            "domain": "risk",
+            "env": "dev",
+            "agent": "fast",
+            "parent_run": dag_id,
+            "run_kind": "agent",
+            "depends_on_runs": [child1],
+            "spec": {"name": "fast", "backend": "litellm", "model": "openai/gpt-4o-mini"},
+        },
+    )
+    c1 = EvidenceEvent(
+        run_id=child2,
+        seq=1,
+        time="2026-12-07T00:00:04.000000Z",
+        type="run_completed",
+        component="provrun",
+        actor="alice@example.com",
+        prev=sha256_bytes(c0.line().encode()),
+    )
+    w_c2.append(c0.line())
+    w_c2.append(c1.line())
+    w_c2.seal(
+        {"run_id": child2, "events": 2, "last": sha256_bytes(c1.line().encode()), "payloads": [], "complete": True}
+    )
+
+    assert store.child_runs(dag_id) == [child1, child2]
+    row_c2 = store.run(child2)
+    assert row_c2 is not None and row_c2["run_kind"] == "agent" and row_c2["depends_on_runs"] == [child1]
+    assert verify_run(runs_root / dag_id, store=store).ok
+    assert verify_run(runs_root / child2, store=store).ok
+
+    # DAG coordinator runs stay excluded from summary() and refused in record_pairwise()
+    summary = store.summary(org="acme")
+    assert summary["total_runs"] == 2
+    with pytest.raises(ProveviError, match="DAG coordinator"):
+        store.record_pairwise(question_key="q1", run_a=dag_id, run_b=child1, winner="a")
+    with pytest.raises(ProveviError, match="DAG coordinator"):
+        store.record_pairwise(question_key="q1", run_a=child1, run_b=dag_id, winner="b")
+
+
+def test_catalog_first_bundle_read_and_verify_without_local_runs_root(tmp_path: Path) -> None:
+    import shutil
+
+    from provcat import Catalog
+    from provcat.stores import register_driver
+    from provcat.stores.objects import ObjectStore
+    from provevi import EvidenceError, read_bundle_file, sha256_bytes
+
+    @register_driver
+    class InMemObjStore(ObjectStore):
+        driver = "provevi_memobj"
+        buckets: dict = {}
+
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.n = 0
+
+        def locate(self, uri):
+            if uri.selector is not None:
+                self._selector(uri)
+            return uri.authority, uri.path
+
+        def _current(self, bucket):
+            return {k: v[-1] for k, v in self.buckets.get(bucket, {}).items() if v[-1][1] is not None}
+
+        def _head(self, uri, bucket, key):
+            cur = self._current(bucket).get(key)
+            if cur is None:
+                from provcat import NotFound
+
+                raise NotFound(f"{uri}: missing")
+            return len(cur[1]), cur[0]
+
+        def _pages(self, uri, bucket, prefix, delimiter, limit=None):
+            folders, objs = set(), []
+            for k, (vid, data) in sorted(self._current(bucket).items()):
+                if not k.startswith(prefix):
+                    continue
+                rest = k[len(prefix) :]
+                if delimiter and "/" in rest:
+                    folders.add(prefix + rest.split("/")[0] + "/")
+                else:
+                    objs.append((k, len(data), vid))
+            yield sorted(folders), objs
+
+        def _get(self, uri, bucket, key, out):
+            _, vid = self._head(uri, bucket, key)
+            out.write(self._current(bucket)[key][1])
+            return vid
+
+        def _put(self, uri, bucket, key, src):
+            self.n += 1
+            vid = f"v{self.n}"
+            self.buckets.setdefault(bucket, {}).setdefault(key, []).append((vid, src.read_bytes()))
+            return vid
+
+        def _delete(self, uri, bucket, key):
+            self._head(uri, bucket, key)
+            self.n += 1
+            self.buckets[bucket][key].append((f"v{self.n}", None))
+
+        def _version_of(self, uri, bucket, key):
+            return self._head(uri, bucket, key)[1]
+
+        def _history(self, uri, bucket, prefix):
+            out = []
+            for k, vers in self.buckets.get(bucket, {}).items():
+                if k.startswith(prefix):
+                    for i, (vid, data) in enumerate(vers):
+                        out.append((k, vid, None if data is None else len(data), i == len(vers) - 1))
+            return out
+
+        def _head_version(self, uri, bucket, key, version):
+            for vid, data in self.buckets.get(bucket, {}).get(key, []):
+                if vid == version and data is not None:
+                    return len(data)
+            from provcat import NotFound
+
+            raise NotFound(f"{uri}: missing version")
+
+        def _get_version(self, uri, bucket, key, version, out):
+            for vid, data in self.buckets.get(bucket, {}).get(key, []):
+                if vid == version and data is not None:
+                    out.write(data)
+                    return
+            from provcat import NotFound
+
+            raise NotFound(f"{uri}: missing version")
+
+        def _create(self, uri, bucket, key, src):
+            from provcat.stores.objects import Exists
+
+            if key in self._current(bucket):
+                raise Exists(f"{uri}: exists")
+            self._put(uri, bucket, key, src)
+
+    InMemObjStore.buckets = {}
+    cat = Catalog(
+        {
+            "stores": {"obj": {"driver": "provevi_memobj"}},
+            "schemes": {
+                "run": {
+                    "parts": ["org", "domain", "env", "run_id"],
+                    "rest": "path",
+                    "target": "obj://runs/{org}/{domain}/{env}/{run_id}/{path}",
+                }
+            },
+        },
+        cache_root=tmp_path / "cache",
+    )
+
+    db_path = tmp_path / "evidence.db"
+    runs_root = tmp_path / "runs"
+    store = SqliteStore(db_path)
+    run_id = "run-20261207T000010Z-cafebabe"
+    run_dir = runs_root / run_id
+    out_dir = run_dir / "output"
+    out_dir.mkdir(parents=True)
+    resp_bytes = b"# Answer\nRevenue grew 14%.\n"
+    (out_dir / "response.txt").write_bytes(resp_bytes)
+    resp_sha = sha256_bytes(resp_bytes)
+
+    writer = store.open_run(run_id, run_dir / "evidence")
+    p_sha = writer.put_payload(b'{"prompt": "hi"}')
+    ev0 = EvidenceEvent(
+        run_id=run_id,
+        seq=0,
+        time="2026-12-07T00:00:10.000000Z",
+        type="run_created",
+        component="provrun",
+        actor="alice@example.com",
+        data={"org": "acme", "domain": "risk", "env": "dev", "agent": "analyst"},
+        payload=p_sha,
+    )
+    ev1 = EvidenceEvent(
+        run_id=run_id,
+        seq=1,
+        time="2026-12-07T00:00:11.000000Z",
+        type="output_artifact_created",
+        component="provrun",
+        actor="alice@example.com",
+        data={"sha256": resp_sha, "size": len(resp_bytes)},
+        refs=[f"run://acme/risk/dev/{run_id}/output/response.txt"],
+        prev=sha256_bytes(ev0.line().encode()),
+    )
+    ev2 = EvidenceEvent(
+        run_id=run_id,
+        seq=2,
+        time="2026-12-07T00:00:12.000000Z",
+        type="run_completed",
+        component="provrun",
+        actor="alice@example.com",
+        prev=sha256_bytes(ev1.line().encode()),
+    )
+    for ev in (ev0, ev1, ev2):
+        writer.append(ev.line())
+    writer.seal(
+        {
+            "run_id": run_id,
+            "events": 3,
+            "last": sha256_bytes(ev2.line().encode()),
+            "payloads": [p_sha],
+            "complete": True,
+        }
+    )
+
+    bundle_uri = f"run://acme/risk/dev/{run_id}"
+    fs = cat.fs(register=False)
+    fs.put(run_dir, bundle_uri, recursive=True)
+    pinned_bundle = fs.commit(bundle_uri, "seal run")
+    writer.record_bundle(bundle_uri, pinned_bundle)
+
+    # Delete local runs_root completely so verification MUST use catalog.fs()
+    shutil.rmtree(runs_root)
+    assert not run_dir.exists()
+
+    assert read_bundle_file(cat, pinned_bundle, "output/response.txt") == resp_bytes
+    assert read_bundle_file(cat, pinned_bundle, "output/missing.txt") is None
+    with pytest.raises(EvidenceError, match="must not be empty"):
+        read_bundle_file(cat, pinned_bundle, "")
+    with pytest.raises(EvidenceError, match="invalid relative"):
+        read_bundle_file(cat, pinned_bundle, "../secret")
+    with pytest.raises(EvidenceError, match="invalid bundle URI"):
+        read_bundle_file(cat, "not-a-uri", "output/response.txt")
+
+    # Verify using store's recorded pinned_bundle + catalog callable
+    res = verify_run(run_dir, catalog=lambda: cat, store=store, require_bundle=True)
+    assert res.ok, res.problems
+    assert res.pinned == pinned_bundle
+
+    # Mismatched bundle URI vs store.pinned_bundle is flagged
+    other_pinned = (
+        fs.commit(bundle_uri + "/sub", "other")
+        if False
+        else pinned_bundle[:-1] + ("0" if pinned_bundle[-1] != "0" else "1")
+    )
+    bad_fetch = verify_run(run_dir, catalog=cat, bundle=other_pinned, store=store, require_bundle=True)
+    assert not bad_fetch.ok
+
+    # Unpinned or invalid bundle URI is rejected cleanly without raising
+    unpinned_chk = verify_run(run_dir, catalog=cat, bundle=bundle_uri, require_bundle=True)
+    assert not unpinned_chk.ok and "not pinned" in unpinned_chk.problems[0]
+    bad_uri_chk = verify_run(run_dir, catalog=cat, bundle="not-a-uri", require_bundle=True)
+    assert not bad_uri_chk.ok and "not a catalog URI" in bad_uri_chk.problems[0]
+
+    # Store pinned_bundle mismatch when fetching another valid commit
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+    fs.put(tmp_path / "evidence.db", f"{bundle_uri}/extra.bin")
+    pinned2 = fs.commit(bundle_uri, "second commit")
+    # Update store to point to pinned2 while verifying pinned_bundle (valid evidence, different pin)
+    store.open_run  # ensure store stays valid
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE provevi_runs SET pinned_bundle = ? WHERE run_id = ?", (pinned2, run_id))
+    conn.commit()
+    conn.close()
+    mismatch_chk = verify_run(run_dir, catalog=cat, bundle=pinned_bundle, store=store, require_bundle=True)
+    assert not mismatch_chk.ok and any("differs from the verified bundle" in p for p in mismatch_chk.problems)

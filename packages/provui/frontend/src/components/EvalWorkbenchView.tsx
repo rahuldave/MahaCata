@@ -11,25 +11,33 @@ import {
   fetchEvalAssessments,
   fetchEvalLeaderboard,
   fetchEvalPairwise,
+  fetchEvalRuns,
   fetchExperiments,
+  lintEvalSweep,
   streamSse,
 } from "../api";
 import type {
   EvalAssessment,
   EvalAssessmentsResponse,
+  EvalFilters,
   EvalLeaderboardResponse,
   EvalPairwiseResponse,
+  EvalRunsResponse,
   ExperimentSummary,
   JobRecord,
+  LintResultResponse,
   LiveFeedItem,
 } from "../types";
-import { runPath } from "../urlState";
+import { evalWorkbenchPath, runPath } from "../urlState";
+import { RunDetailStepper } from "./RunDetailStepper";
 
-type EvalTab = "leaderboard" | "sweeps" | "assessments" | "pairwise";
+type EvalTab = "info" | "runs" | "jobs" | "judges" | "arena";
 
 interface EvalWorkbenchViewProps {
   initialTab: string;
   initialExperiment: string;
+  initialRunId: string | null;
+  initialFilters: EvalFilters;
   defaultOrg: string;
   defaultActor: string;
   mlflowConfigured: boolean;
@@ -39,11 +47,21 @@ interface EvalWorkbenchViewProps {
 }
 
 const VALID_TABS: readonly { id: EvalTab; label: string }[] = [
-  { id: "leaderboard", label: "Leaderboard & Cost" },
-  { id: "sweeps", label: "Sweeps & DAGs" },
-  { id: "assessments", label: "Assessments & Agreement" },
-  { id: "pairwise", label: "Pairwise Arena" },
+  { id: "info", label: "Info & Matrices" },
+  { id: "runs", label: "Runs & Stepper" },
+  { id: "jobs", label: "Sweeps & Jobs" },
+  { id: "judges", label: "Judges & Agreement" },
+  { id: "arena", label: "Pairwise Arena" },
 ];
+
+function normalizeTab(raw: string): EvalTab {
+  if (raw === "leaderboard" || raw === "info") return "info";
+  if (raw === "runs") return "runs";
+  if (raw === "sweeps" || raw === "jobs") return "jobs";
+  if (raw === "assessments" || raw === "judges") return "judges";
+  if (raw === "pairwise" || raw === "arena") return "arena";
+  return "info";
+}
 
 function defaultSweepYaml(org: string, experimentUri: string): string {
   const expLine = experimentUri ? `experiment: ${experimentUri}\n` : "";
@@ -120,22 +138,27 @@ function formatMs(val: number | null): string {
 export function EvalWorkbenchView({
   initialTab,
   initialExperiment,
+  initialRunId,
+  initialFilters,
   defaultOrg,
   mlflowConfigured,
   searchQuery,
   onNavigate,
   onAuthExpired,
 }: EvalWorkbenchViewProps) {
-  const safeInitialTab: EvalTab = VALID_TABS.some((t) => t.id === initialTab) ? (initialTab as EvalTab) : "leaderboard";
-  const [activeTab, setActiveTab] = useState<EvalTab>(safeInitialTab);
+  const [activeTab, setActiveTab] = useState<EvalTab>(() => normalizeTab(initialTab));
   const [experiments, setExperiments] = useState<ExperimentSummary[]>([]);
   const [selectedExp, setSelectedExp] = useState<string>(initialExperiment);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRunId);
+  const [filters, setFilters] = useState<EvalFilters>(initialFilters);
   const [groupBy, setGroupBy] = useState<"agent" | "model">("agent");
   const [eloGroupBy, setEloGroupBy] = useState<"agent" | "model" | "run">("agent");
 
   const [leaderboard, setLeaderboard] = useState<EvalLeaderboardResponse | null>(null);
+  const [runsData, setRunsData] = useState<EvalRunsResponse | null>(null);
   const [assessmentsData, setAssessmentsData] = useState<EvalAssessmentsResponse | null>(null);
   const [pairwiseData, setPairwiseData] = useState<EvalPairwiseResponse | null>(null);
+  const [lintResult, setLintResult] = useState<LintResultResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -147,6 +170,7 @@ export function EvalWorkbenchView({
   const [jobEvents, setJobEvents] = useState<LiveFeedItem[]>([]);
   const [jobRunning, setJobRunning] = useState(false);
   const sseAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
 
   // Inline human assessment state
   const [gradeRunId, setGradeRunId] = useState<string>("");
@@ -168,12 +192,20 @@ export function EvalWorkbenchView({
   const [voting, setVoting] = useState(false);
 
   useEffect(() => {
-    setActiveTab(VALID_TABS.some((t) => t.id === initialTab) ? (initialTab as EvalTab) : "leaderboard");
+    setActiveTab(normalizeTab(initialTab));
   }, [initialTab]);
 
   useEffect(() => {
     setSelectedExp(initialExperiment);
   }, [initialExperiment]);
+
+  useEffect(() => {
+    setSelectedRunId(initialRunId);
+  }, [initialRunId]);
+
+  useEffect(() => {
+    setFilters(initialFilters);
+  }, [initialFilters]);
 
   useEffect(() => {
     return () => {
@@ -207,35 +239,71 @@ export function EvalWorkbenchView({
   }, [handleApiError]);
 
   const loadTabData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     const exp = selectedExp || undefined;
     try {
-      if (activeTab === "leaderboard") {
-        const res = await fetchEvalLeaderboard({ experiment: exp, group_by: groupBy });
-        setLeaderboard(res);
-      } else if (activeTab === "assessments") {
+      if (activeTab === "info") {
+        const [lb, rn] = await Promise.all([
+          fetchEvalLeaderboard({ experiment: exp, group_by: groupBy }),
+          fetchEvalRuns({ experiment: exp }),
+        ]);
+        if (seq !== loadSeqRef.current) return;
+        setLeaderboard(lb);
+        setRunsData(rn);
+      } else if (activeTab === "runs") {
+        const rn = await fetchEvalRuns({ experiment: exp, ...filters });
+        if (seq !== loadSeqRef.current) return;
+        setRunsData(rn);
+      } else if (activeTab === "judges") {
         const res = await fetchEvalAssessments({ experiment: exp, include_runs: true });
+        if (seq !== loadSeqRef.current) return;
         setAssessmentsData(res);
         setGradeRunId((prev) =>
           res.runs.some((r) => r.run_id === prev) ? prev : (res.runs[0]?.run_id ?? ""),
         );
-      } else if (activeTab === "pairwise") {
+      } else if (activeTab === "arena") {
         const res = await fetchEvalPairwise({ experiment: exp, group_by: eloGroupBy });
+        if (seq !== loadSeqRef.current) return;
         setPairwiseData(res);
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       handleApiError(err);
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [activeTab, selectedExp, groupBy, eloGroupBy, handleApiError]);
+  }, [activeTab, selectedExp, filters, groupBy, eloGroupBy, handleApiError]);
 
   useEffect(() => {
-    if (activeTab !== "sweeps") {
+    if (activeTab !== "jobs") {
       void loadTabData();
     }
   }, [activeTab, loadTabData]);
+
+  // ArrowDown on the Runs list opens the first filtered run in the Run Detail Stepper.
+  useEffect(() => {
+    if (activeTab !== "runs" || selectedRunId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "ArrowDown" || e.metaKey || e.ctrlKey || e.altKey) return;
+      const t = e.target;
+      if (t instanceof HTMLElement) {
+        const tag = t.tagName.toLowerCase();
+        if (tag === "input" || tag === "textarea" || tag === "select" || t.isContentEditable) return;
+      }
+      const first = runsData?.runs[0];
+      if (first) {
+        e.preventDefault();
+        setSelectedRunId(first.run_id);
+        onNavigate(evalWorkbenchPath(selectedExp, "runs", filters, first.run_id));
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [activeTab, selectedRunId, runsData?.runs, selectedExp, filters, onNavigate]);
 
   const followJobStream = useCallback(
     (job: JobRecord, onFinished?: () => void) => {
@@ -282,11 +350,45 @@ export function EvalWorkbenchView({
 
   const switchTab = (tab: EvalTab) => {
     setActiveTab(tab);
+    setSelectedRunId(null);
     setNotice(null);
-    const params = new URLSearchParams();
-    params.set("tab", tab);
-    if (selectedExp) params.set("experiment", selectedExp);
-    onNavigate(`/evaluations?${params.toString()}`, { replace: true });
+    onNavigate(evalWorkbenchPath(selectedExp, tab, tab === "runs" ? filters : undefined, null));
+  };
+
+  const updateFilter = (key: keyof EvalFilters, value: string) => {
+    const next: EvalFilters = { ...filters };
+    if (value) {
+      next[key] = value;
+    } else {
+      delete next[key];
+    }
+    setFilters(next);
+    setSelectedRunId(null);
+    onNavigate(evalWorkbenchPath(selectedExp, "runs", next, null));
+  };
+
+  const openFilteredRuns = (nextFilters: EvalFilters) => {
+    setFilters(nextFilters);
+    setActiveTab("runs");
+    setSelectedRunId(null);
+    onNavigate(evalWorkbenchPath(selectedExp, "runs", nextFilters, null));
+  };
+
+  const openStepperRun = (runId: string) => {
+    setActiveTab("runs");
+    setSelectedRunId(runId);
+    onNavigate(evalWorkbenchPath(selectedExp, "runs", filters, runId));
+  };
+
+  const handleLintSweep = async () => {
+    setError(null);
+    setLintResult(null);
+    try {
+      const res = await lintEvalSweep({ sweep_yaml: sweepYaml });
+      setLintResult(res);
+    } catch (err) {
+      handleApiError(err);
+    }
   };
 
   const handleLaunchSweep = async () => {
@@ -462,10 +564,8 @@ export function EvalWorkbenchView({
               onChange={(e) => {
                 const nextExp = e.target.value;
                 setSelectedExp(nextExp);
-                const params = new URLSearchParams();
-                params.set("tab", activeTab);
-                if (nextExp) params.set("experiment", nextExp);
-                onNavigate(`/evaluations?${params.toString()}`, { replace: true });
+                setSelectedRunId(null);
+                onNavigate(evalWorkbenchPath(nextExp, activeTab, activeTab === "runs" ? filters : undefined, null));
               }}
               className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-white focus:border-indigo-500 focus:outline-none"
             >
@@ -578,8 +678,8 @@ export function EvalWorkbenchView({
         </div>
       )}
 
-      {/* TAB 1: Leaderboard & Cost */}
-      {activeTab === "leaderboard" && (
+      {/* TAB 1: Info, Leaderboard & Matrices */}
+      {activeTab === "info" && (
         <div className="space-y-6">
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-4">
@@ -700,11 +800,300 @@ export function EvalWorkbenchView({
               </tbody>
             </table>
           </div>
+
+          {/* Phase 5C-1: DAG Dependencies & Setup x Setup Pairwise Win Matrix (clickable pre-filtered links) */}
+          <div className="grid gap-4 lg:grid-cols-2">
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-2">
+              <h3 className="text-sm font-semibold text-white">Question &amp; Run DAG Dependencies</h3>
+              {(runsData?.dag_edges.length ?? 0) === 0 ? (
+                <p className="text-xs text-slate-500">No depends_on DAG edges recorded in this scope yet.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {(runsData?.dag_edges ?? []).slice(0, 16).map((edge, i) => (
+                    <button
+                      key={`${edge.from}-${edge.to}-${i}`}
+                      type="button"
+                      onClick={() => openStepperRun(edge.to)}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-indigo-300 hover:border-indigo-400"
+                    >
+                      {edge.from.slice(-12)} &rarr; {edge.to.slice(-12)}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-2">
+              <h3 className="text-sm font-semibold text-white">Pairwise Win Matrix (Click to Filter Runs)</h3>
+              {Object.keys(runsData?.win_matrix ?? {}).length === 0 ? (
+                <p className="text-xs text-slate-500">No pairwise votes recorded yet.</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="min-w-full text-left text-xs">
+                    <thead className="text-slate-400">
+                      <tr>
+                        <th className="px-2 py-1">Setup</th>
+                        {Object.keys(runsData?.win_matrix ?? {}).map((col) => (
+                          <th key={col} className="px-2 py-1 font-mono">
+                            {col}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800">
+                      {Object.keys(runsData?.win_matrix ?? {}).map((rowSetup) => (
+                        <tr key={rowSetup}>
+                          <td className="px-2 py-1.5 font-mono text-white">{rowSetup}</td>
+                          {Object.keys(runsData?.win_matrix ?? {}).map((colSetup) => {
+                            if (rowSetup === colSetup) {
+                              return (
+                                <td key={colSetup} className="px-2 py-1.5 text-slate-600">
+                                  —
+                                </td>
+                              );
+                            }
+                            const cell = runsData?.win_matrix[rowSetup]?.[colSetup];
+                            if (!cell) {
+                              return (
+                                <td key={colSetup} className="px-2 py-1.5 text-slate-600">
+                                  0-0
+                                </td>
+                              );
+                            }
+                            return (
+                              <td key={colSetup} className="px-2 py-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => openFilteredRuns({ setup: rowSetup, elo_status: "voted" })}
+                                  className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[11px] text-emerald-300 hover:border-indigo-400"
+                                >
+                                  {cell.wins}W-{cell.losses}L{cell.ties ? `-${cell.ties}T` : ""}
+                                </button>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Model x Setup Quick Filter Cards */}
+          {(leaderboard?.rows.length ?? 0) > 0 && (
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-2">
+              <h3 className="text-sm font-semibold text-white">Model &times; Setup Filter Matrix</h3>
+              <div className="flex flex-wrap gap-2">
+                {filteredRows.map((row, i) => {
+                  const setupShort = (row.agent_id ?? "").split("/").pop() ?? "";
+                  return (
+                    <button
+                      key={`${row.agent_id}-${row.model}-${i}`}
+                      type="button"
+                      onClick={() =>
+                        openFilteredRuns({
+                          ...(setupShort ? { setup: setupShort } : {}),
+                          ...(row.model ? { model: row.model } : {}),
+                        })
+                      }
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-left text-xs hover:border-indigo-400"
+                    >
+                      <span className="font-mono text-white">{setupShort || row.agent_id}</span>{" "}
+                      <span className="text-slate-400">&middot; {row.model}</span>{" "}
+                      <span className="font-semibold text-indigo-300">
+                        {row.composite_score !== null ? `${(row.composite_score * 100).toFixed(1)}%` : `${row.runs} runs`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
-      {/* TAB 2: Sweeps & DAGs */}
-      {activeTab === "sweeps" && (
+      {/* TAB 2: Multi-Axis Filterable Runs & Run Detail Stepper */}
+      {activeTab === "runs" &&
+        (selectedRunId ? (
+          <RunDetailStepper
+            runs={runsData?.runs ?? []}
+            currentRunId={selectedRunId}
+            experimentUri={selectedExp}
+            onSelectRun={openStepperRun}
+            onBackToList={() => {
+              setSelectedRunId(null);
+              onNavigate(evalWorkbenchPath(selectedExp, "runs", filters, null));
+            }}
+            onNavigate={onNavigate}
+            onRefresh={() => void loadTabData()}
+            onAuthExpired={onAuthExpired}
+          />
+        ) : (
+          <div className="space-y-4">
+            {/* Multi-axis URL-synced Filter Bar */}
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900 p-3 text-xs">
+              <select
+                aria-label="Filter by Question"
+                value={filters.question ?? ""}
+                onChange={(e) => updateFilter("question", e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+              >
+                <option value="">All Questions</option>
+                {(runsData?.facets.questions ?? []).map((q) => (
+                  <option key={q} value={q}>
+                    {q.slice(0, 48)}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by Setup"
+                value={filters.setup ?? ""}
+                onChange={(e) => updateFilter("setup", e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+              >
+                <option value="">All Setups</option>
+                {(runsData?.facets.setups ?? []).map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by Model"
+                value={filters.model ?? ""}
+                onChange={(e) => updateFilter("model", e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+              >
+                <option value="">All Models</option>
+                {(runsData?.facets.models ?? []).map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by Status"
+                value={filters.status ?? ""}
+                onChange={(e) => updateFilter("status", e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+              >
+                <option value="">All Statuses</option>
+                {(runsData?.facets.statuses ?? []).map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter by Disagreement"
+                value={filters.disagree ?? ""}
+                onChange={(e) => updateFilter("disagree", e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+              >
+                <option value="">Agreement: Any</option>
+                <option value="true">Human / Judge Disagree</option>
+                <option value="false">Agree Only</option>
+              </select>
+              <select
+                aria-label="Filter by Elo Status"
+                value={filters.elo_status ?? ""}
+                onChange={(e) => updateFilter("elo_status", e.target.value)}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+              >
+                <option value="">Elo: Any</option>
+                <option value="voted">Voted</option>
+                <option value="unvoted">Unvoted</option>
+              </select>
+              {Object.keys(filters).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => openFilteredRuns({})}
+                  className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-slate-300 hover:border-rose-500 hover:text-rose-200"
+                >
+                  Clear Filters
+                </button>
+              )}
+              <span className="ml-auto font-mono text-slate-400">
+                {runsData?.total ?? 0} runs (press &darr; to open stepper)
+              </span>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
+              <table className="min-w-full divide-y divide-slate-800 text-left text-xs">
+                <thead className="bg-slate-900/90 uppercase text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2.5">Run ID</th>
+                    <th className="px-3 py-2.5">Question</th>
+                    <th className="px-3 py-2.5">Setup / Model</th>
+                    <th className="px-3 py-2.5">Status</th>
+                    <th className="px-3 py-2.5">Composite</th>
+                    <th className="px-3 py-2.5">Cost / Latency</th>
+                    <th className="px-3 py-2.5">Flags</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {loading && (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-6 text-center text-slate-400">
+                        Loading filtered runs...
+                      </td>
+                    </tr>
+                  )}
+                  {!loading && (runsData?.runs.length ?? 0) === 0 && (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-6 text-center text-slate-500">
+                        No runs match the active filters.
+                      </td>
+                    </tr>
+                  )}
+                  {!loading &&
+                    (runsData?.runs ?? []).map((r) => (
+                      <tr
+                        key={r.run_id}
+                        onClick={() => openStepperRun(r.run_id)}
+                        className="cursor-pointer hover:bg-slate-800/60"
+                      >
+                        <td className="px-3 py-2.5 font-mono text-indigo-300">{r.run_id}</td>
+                        <td className="max-w-xs truncate px-3 py-2.5 text-slate-200">{r.question_key}</td>
+                        <td className="px-3 py-2.5 font-mono text-slate-300">
+                          {r.setup} <span className="text-slate-500">/ {r.model}</span>
+                        </td>
+                        <td className="px-3 py-2.5">{r.status}</td>
+                        <td className="px-3 py-2.5 font-semibold text-indigo-300">
+                          {r.composite_score !== null ? `${(r.composite_score * 100).toFixed(1)}%` : "—"}
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-slate-300">
+                          {formatUsd(r.cost_usd)} &middot; {formatMs(r.latency_ms)}
+                        </td>
+                        <td className="px-3 py-2.5 space-x-1">
+                          {r.disagree && (
+                            <span className="rounded bg-amber-950 px-1.5 py-0.5 text-[10px] text-amber-300">
+                              disagree
+                            </span>
+                          )}
+                          {r.elo_votes > 0 && (
+                            <span className="rounded bg-indigo-950 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                              {r.elo_votes} Elo
+                            </span>
+                          )}
+                          {r.bodies_redacted && (
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                              redacted
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ))}
+
+      {/* TAB 3: Sweeps & Jobs */}
+      {activeTab === "jobs" && (
         <div className="grid gap-6 lg:grid-cols-3">
           <div className="space-y-4 lg:col-span-2">
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
@@ -727,7 +1116,7 @@ export function EvalWorkbenchView({
                 rows={18}
                 className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
               />
-              <div className="mt-4 flex items-center gap-3">
+              <div className="mt-4 flex flex-wrap items-center gap-3">
                 <button
                   type="button"
                   disabled={jobRunning}
@@ -735,6 +1124,13 @@ export function EvalWorkbenchView({
                   className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
                 >
                   {jobRunning ? "Sweep running..." : "Launch Sweep"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleLintSweep()}
+                  className="rounded-lg border border-slate-600 px-3.5 py-2 text-sm font-medium text-slate-200 hover:border-indigo-400"
+                >
+                  Lint Sweep
                 </button>
                 {jobRunning && activeJob && (
                   <button
@@ -746,6 +1142,44 @@ export function EvalWorkbenchView({
                   </button>
                 )}
               </div>
+              {lintResult && (() => {
+                const lintErrors = lintResult.issues.filter((iss) => iss.severity === "error");
+                const lintWarnings = lintResult.issues.filter((iss) => iss.severity === "warning");
+                return (
+                  <div
+                    className={`mt-4 rounded-lg border p-3 text-xs ${
+                      lintResult.ok
+                        ? "border-emerald-700/60 bg-emerald-950/40 text-emerald-200"
+                        : "border-rose-700/60 bg-rose-950/40 text-rose-200"
+                    }`}
+                  >
+                    <p className="font-semibold">
+                      {lintResult.ok ? "Lint passed" : `Lint failed (${lintErrors.length} error(s))`}
+                      {lintWarnings.length > 0 ? ` · ${lintWarnings.length} warning(s)` : ""}
+                    </p>
+                    {lintErrors.length > 0 && (
+                      <ul className="mt-2 list-disc space-y-1 pl-4 text-rose-200">
+                        {lintErrors.map((iss, idx) => (
+                          <li key={`err-${idx}`}>
+                            {iss.path ? <span className="font-mono font-semibold">{iss.path}: </span> : null}
+                            {iss.message}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {lintWarnings.length > 0 && (
+                      <ul className="mt-2 list-disc space-y-1 pl-4 text-amber-200">
+                        {lintWarnings.map((iss, idx) => (
+                          <li key={`warn-${idx}`}>
+                            {iss.path ? <span className="font-mono font-semibold">{iss.path}: </span> : null}
+                            {iss.message}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
 
@@ -783,8 +1217,8 @@ export function EvalWorkbenchView({
         </div>
       )}
 
-      {/* TAB 3: Assessments & Agreement */}
-      {activeTab === "assessments" && (
+      {/* TAB 4: Judges & Agreement */}
+      {activeTab === "judges" && (
         <div className="space-y-6">
           {/* Cohen's kappa + confusion matrices */}
           {Object.keys(assessmentsData?.agreement ?? {}).length > 0 && (
@@ -1019,8 +1453,8 @@ export function EvalWorkbenchView({
         </div>
       )}
 
-      {/* TAB 4: Pairwise Arena */}
-      {activeTab === "pairwise" && (
+      {/* TAB 5: Pairwise Arena */}
+      {activeTab === "arena" && (
         <div className="space-y-6">
           {/* Blind A/B voting card */}
           <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
