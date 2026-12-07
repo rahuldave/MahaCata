@@ -32,13 +32,15 @@ Every domain noun in MahaCata gets a logical URI scheme. Each scheme avoids name
 | Noun | Logical URI pattern | Backing implementation (in YAML or `etcd`) | Purpose |
 |---|---|---|---|
 | Data | `dataset://org/domain/env/path...` (or bare `data://`) | Folder, Delta table, LanceDB, Parquet tree or future SQL/vector database | Abstract dataset or corpus whose physical target can change in YAML or `etcd` without changing the logical URI. |
-| Prompts and rubrics | `prompt://org/domain/env/kind/name` | UTF-8 Markdown or text, plus `includes/` | System prompts, user prompts, judge prompts and grading rubrics. |
+| Prompts and rubrics | `prompt://org/domain/env/kind/name` | UTF-8 Markdown or text, plus `includes/` | System prompts, user prompts, judge prompts and grading rubrics (project-scoped, experiment-scoped or shared). |
 | Reference answers | `answer://org/domain/env/project/question/doc` | UTF-8 Markdown or JSON | Gold answers used by human graders and reference-aware judges. |
 | Skills | `skill://org/domain/env/name/path...` | Folder (`SKILL.md` and helper files) | Reusable instructions and scripts staged for agentic setups. |
 | Models | `model://org/domain/env/provider/name` | YAML manifest (`model.yaml`) | Registered LLM endpoints, pinned snapshots, pricing and tenant rules. |
 | Agents | `agent://org/domain/env/name` | YAML manifest (`agent.yaml`) | Pinned agent definitions referencing `model://`, `prompt://` and `skill://`. |
+| Profiles | `profile://org/domain/env/name` | Inheritable YAML contract (`profile.yaml`) | Base or child governance and runtime contract binding identity, surfaces, authority, hooks, data rules, sandbox and evidence expectations. |
 | Experiments | `experiment://org/team/env/project/name` | Folder (`experiment.yaml`, `sweep.yaml`) | Benchmark configs, question DAGs, criteria, judges and scoring weights. |
-| Applications | `app://org/team/env/name` | Catalog `apps:` config record | Top-level application owning default, canary and evaluation experiments. |
+| Projects | `project://org/team/env/name` | Catalog `projects:` config record | Top-level workspace owning default, canary and evaluation experiments, scoped assets and user-facing apps. |
+| Apps | `app://org/team/env/project/app_name` | SQLite `provevi_apps` row linked to `project://` and `profile://` | User-facing, API-driven instantiation of a project that serves an entry UI or API surface under a resolved profile. |
 | Runs | `run://org/domain/env/run_id/path...` | Committed folder bundle | Sealed evidence (`evidence/`), pinned `inputs/` manifest and `output/` artifacts. |
 
 Data URIs stay implementation-neutral. Do not encode storage formats (such as Delta, LanceDB or SQL) into logical scheme names; put those implementation targets in YAML or `etcd` mappings instead. A logical dataset name can then move from a folder to a Delta table, LanceDB store or database without changing callers. Because `fsspec` reserves bare `data:`, workspaces that register data schemes with `fsspec` use `dataset://`, while bare `data://` continues to work through `Catalog` methods and `cat.fs(register=False)`.
@@ -95,6 +97,69 @@ limits:
   timeout_s: 120
 ```
 
+### Profile registration and inheritance (`profile://`)
+
+A `profile://` entry stores an inheritable YAML contract (`profile.yaml`) that governs how a project or user-facing app runs, which surfaces it may expose, which `provcat` hooks apply, and what broker, data, sandbox and evidence rules are required. Profiles replace the temporary local `hooks.yaml` proxy configuration ([the access notes](../docs/access-notes.md)) and supply default `org`, `domain` and `env` settings for runs.
+
+```yaml
+api_version: mahacata.profile/v0.1
+kind: ApplicationProfile
+metadata:
+  name: revenue-analyst-profile
+  display_name: Revenue Analyst Profile
+  lifecycle_status: draft  # base_profile | draft | approved | deprecated
+  owner:
+    business_owner: finance-team
+    technical_owner: platform-ml
+    security_owner: security-team
+    compliance_owner: compliance-team
+inheritance:
+  parent: profile://acme/platform/prod/enterprise-base?at=commit:<sha256>
+  override_policy: additive  # strict | additive | replace_allowed
+catalog:
+  visibility: catalog_visible  # catalog_visible | restricted | hidden
+  required_views: [executive, engineering, compliance, operations]
+surfaces:
+  allowed_surface_types: [react_app, reviewer_workbench, api, batch, hitl_console]
+  default_surface: react_app
+  external_facing_allowed: false
+users:
+  primary_user_groups: [finance-analysts]
+  allowed_identity_types: [employee, service_account, system_job]
+authority:
+  default_level: L1_DRAFT  # L0_RETRIEVE .. L5_AUTONOMOUS_HIGH_IMPACT
+  autonomous_actions_allowed: [retrieve, summarize, extract, draft]
+  approval_required_for: [source_system_writeback, external_communication]
+  prohibited_actions: [unsupervised_external_submission]
+access:
+  access_broker_required: true
+  allowed_access_modes: [mounted_snapshot, pinned_read, api]
+  hooks: [provrun.evidence, provrun.broker]
+  ambient_credentials_allowed: false
+data:
+  data_classification: confidential  # public | internal | confidential | restricted
+  provenance_required: true
+  logical_reference_required: true
+sandbox:
+  required_by_default: true
+  network_policy: deny_by_default
+evidence:
+  bundle_required: true
+```
+
+Inheritance rules for `profile://`:
+
+- **Base, child and resolved views.** A base profile defines organization defaults. A child profile declares `inheritance.parent` and overrides only the fields unique to its project or app. A resolver merges child over parent and emits a resolution report recording whether each field was `inherited`, `overridden`, `narrowed` or `loosened`.
+- **Narrowing versus loosening controls.** Narrowing a control (fewer surfaces, lower authority level, stricter network policy) passes automatically. Loosening a control (higher authority level, external-facing surface, disabling sandbox or bundle commits) raises a validation warning and requires explicit approval before production promotion.
+- **Entry UI binding.** User-facing apps bind to a pinned `profile://...?at=commit:<sha256>` URI so entry UIs, the broker and `provcat` hooks enforce one immutable contract.
+
+### Projects versus user-facing Apps (`project://` and `app://`)
+
+MahaCata separates a **project** from its user-facing **apps**:
+
+- **Project (`project://org/team/env/name`).** Stored under `projects:` in `provcat` configuration (YAML or `etcd`). A project owns baseline (`default_experiment`), canary (`canary_experiments`) and evaluation `experiments`, project-scoped `prompts`, `skills` and `answers`, agent classes, and zero or more user-facing apps. Researchers and operators drive project work directly through the CLIs (`provc`, `provr`, `prove`) or through `provui` worker jobs.
+- **App (`app://org/team/env/project/app_name`).** Stored in the `provevi_apps` SQLite table (Schema v6) with a foreign-key link to its owning `project_uri` and an optional pinned `profile_uri` / `profile_pin`. An app models a user-facing instantiation of a project (such as a web portal, reviewer workbench, entry UI or API service) with **inversion of control**. External requests arrive at a web server or entry UI, which calls MahaCata's HTTP API entrypoints under the app's resolved profile and shares the same executors exposed on the CLI.
+
 ### Run bundles as catalog objects (`run://`)
 
 Every sealed run lives at one committed logical prefix:
@@ -141,7 +206,7 @@ Project code, importers, UI readers and worker jobs should use `cat.fs()` (`Cata
 Every run, sweep cell and judge pass follows four pinning rules:
 
 1. **Pin before read.** Before `run_agent()` stages inputs or loads prompts, skills, agent specs, model specs or experiment specs, it calls `cat.pin()` on every logical URI. It resolves unpinned moving branches (`?at=branch:main` or bare URIs) to concrete `?at=commit:<sha256>` or `?at=version:<id>` URIs before execution starts.
-2. **Record every pin in immutable evidence.** The `run_created` event and `access` events record both the requested logical URI and the resolved pinned URI for every dependency (`app`, `experiment`, `agent`, `model`, `prompt`, `skill` and each `input`).
+2. **Record every pin in immutable evidence.** The `run_created` event and `access` events record both the requested logical URI and the resolved pinned URI for every dependency (`project`, `app`, `profile`, `experiment`, `agent`, `model`, `prompt`, `skill` and each `input`).
 3. **Commit every output bundle.** `run_agent()` seals `evidence/manifest.json` first, then uploads outputs, payloads and sealed evidence under `run://org/domain/env/<run_id>` through `cat.fs()`. It commits the folder and records the resulting pinned URI in `bundle.json` and `provevi_runs.pinned_bundle` (beside the unpinned `bundle_uri`), keeping `manifest.json` immutable after seal.
 4. **Fail closed in strict mode.** In `strict` compliance mode, any unversioned store, unpinned reference or missing bundle commit aborts the run before any model call happens. `verify_run(..., require_bundle=True)` checks that every recorded pin still resolves and matches its SHA-256 digest in `provcat`.
 

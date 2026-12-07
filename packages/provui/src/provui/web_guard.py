@@ -35,7 +35,9 @@ PUBLIC_WEB_PATHS: frozenset[str] = frozenset({"/login", "/healthz"})
 #: Every top-level SPA route prefix declared in ui-spec.md, verified at startup.
 DECLARED_SPA_PREFIXES: tuple[str, ...] = (
     "",
+    "projects",
     "apps",
+    "profiles",
     "experiments",
     "evaluations",
     "models",
@@ -107,6 +109,9 @@ def _run_resources(
         exp_id = row.get("experiment_id")
         if isinstance(exp_id, str) and exp_id.strip():
             _add(f"experiment://{exp_id.strip().lstrip('/')}")
+        proj_uri = row.get("project_uri")
+        if isinstance(proj_uri, str) and proj_uri.strip():
+            _add(_strip_selector(proj_uri.strip()))
         app_uri = row.get("app_uri")
         if isinstance(app_uri, str) and app_uri.strip():
             _add(_strip_selector(app_uri.strip()))
@@ -222,7 +227,31 @@ def resolve_web_route_requirements(
 
     head = segs[0]
 
+    if head == "projects":
+        if len(segs) >= 5:
+            proj_core = _encode_path(segs[1:5])
+            proj_uri = f"project://{proj_core}"
+            rest = segs[5:]
+            if rest:
+                proj_tab: str | None = rest[0].lower()
+                proj_subpath = _encode_path(rest[1:])
+            else:
+                proj_tab, proj_subpath = _split_tab_and_subpath(str(q.get("tab") or ""))
+            if proj_tab in _SCOPED_ASSET_TABS:
+                return [("catalog.read", proj_uri), _scoped_asset_check(proj_tab, proj_core, proj_subpath)]
+            if proj_tab == "apps" and proj_subpath:
+                return [("catalog.read", proj_uri), ("catalog.read", f"app://{proj_core}/{proj_subpath}")]
+            return [("catalog.read", proj_uri)]
+        if len(segs) >= 2:
+            return [("catalog.read", f"project://{_encode_path(segs[1:])}")]
+        return [("run.read", "*")]
+
     if head == "apps":
+        if len(segs) >= 6 and segs[5].lower() not in (_SCOPED_ASSET_TABS | {"overview", "runs"}):
+            return [
+                ("catalog.read", f"project://{_encode_path(segs[1:5])}"),
+                ("catalog.read", f"app://{_encode_path(segs[1:6])}"),
+            ]
         if len(segs) >= 5:
             app_core = _encode_path(segs[1:5])
             app_uri = f"app://{app_core}"
@@ -238,6 +267,11 @@ def resolve_web_route_requirements(
         if len(segs) >= 2:
             return [("catalog.read", f"app://{_encode_path(segs[1:])}")]
         return [("run.read", "*")]
+
+    if head == "profiles":
+        if len(segs) >= 2:
+            return [("catalog.read", f"profile://{_encode_path(segs[1:])}")]
+        return [("catalog.read", "*")]
 
     if head == "experiments":
         if len(segs) >= 2 and segs[1] == "compare":

@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { ApiError, fetchApps, fetchDashboard, fetchExperiments, fetchRuns, fetchSystemHealth } from "../api";
+import { ApiError, fetchDashboard, fetchExperiments, fetchProjects, fetchRuns, fetchSystemHealth } from "../api";
 import {
   ROLES,
   SECTIONS,
-  type AppsListResponse,
   type DashboardSummary,
   type ExperimentsListResponse,
+  type ProjectsListResponse,
   type Role,
   type RunsListResponse,
   type SessionResponse,
@@ -41,7 +41,7 @@ export function AppShell({
 }: AppShellProps) {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
-  const [appsSummary, setAppsSummary] = useState<AppsListResponse | null>(null);
+  const [projectsSummary, setProjectsSummary] = useState<ProjectsListResponse | null>(null);
   const [expsSummary, setExpsSummary] = useState<ExperimentsListResponse | null>(null);
   const [runsSummary, setRunsSummary] = useState<RunsListResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,12 +49,12 @@ export function AppShell({
   useEffect(() => {
     let active = true;
     setError(null);
-    Promise.all([fetchSystemHealth(), fetchDashboard(route.role), fetchApps(), fetchExperiments(), fetchRuns({ limit: 5 })])
-      .then(([h, d, a, e, r]) => {
+    Promise.all([fetchSystemHealth(), fetchDashboard(route.role), fetchProjects(), fetchExperiments(), fetchRuns({ limit: 5 })])
+      .then(([h, d, p, e, r]) => {
         if (!active) return;
         setHealth(h);
         setDashboard(d);
-        setAppsSummary(a);
+        setProjectsSummary(p);
         setExpsSummary(e);
         setRunsSummary(r);
       })
@@ -97,7 +97,7 @@ export function AppShell({
             type="search"
             value={route.q}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="Filter apps, experiments, data or runs..."
+            placeholder="Filter projects, experiments, catalog URIs or runs..."
             className="w-60 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
           />
 
@@ -202,12 +202,12 @@ export function AppShell({
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                 <button
                   type="button"
-                  onClick={() => onNavigate("/apps")}
+                  onClick={() => onNavigate("/projects")}
                   className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
                 >
-                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Apps</p>
-                  <p className="mt-2 text-2xl font-semibold text-white">{appsSummary?.apps.length ?? 0}</p>
-                  <p className="mt-1 text-xs text-indigo-400">Inspect baselines &amp; canaries &rarr;</p>
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Projects</p>
+                  <p className="mt-2 text-2xl font-semibold text-white">{projectsSummary?.projects.length ?? 0}</p>
+                  <p className="mt-1 text-xs text-indigo-400">Inspect baselines, canaries &amp; apps &rarr;</p>
                 </button>
 
                 <button
@@ -255,7 +255,7 @@ export function AppShell({
             </section>
           )}
 
-          {route.section === "apps" && (
+          {route.section === "projects" && (
             <AppsView
               appUri={route.appUri}
               initialAppTab={route.appTab}
@@ -304,6 +304,7 @@ export function AppShell({
             <DataView
               dataUri={route.dataUri}
               initialSubTab={route.dataTab}
+              schemeFilter={route.dataScheme}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}

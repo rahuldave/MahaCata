@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from provcat import Catalog
-from provevi import EvidenceStore, ProveviError, SqliteStore, open_store, read_app, read_bundle_file
+from provevi import EvidenceStore, ProveviError, SqliteStore, open_store, read_bundle_file, read_project
 from provevi.sqlite import spec_sha256
 
 from .access import RunScope, StubBroker
@@ -35,9 +35,12 @@ from .runner import RunOutcome, _lineage, _own_experiment, _RUN_ID, input_name, 
 from .spec import AgentSpec, InputSpec, RunFile
 
 __all__ = [
+    "AgenticJudge",
     "CodeJudge",
     "DagRunExecutor",
+    "EloJudge",
     "JudgeExecutor",
+    "ReferenceJudge",
     "RubricJudge",
     "RunExecutor",
     "SingleRunExecutor",
@@ -165,7 +168,8 @@ class DagRunExecutor(RunExecutor):
         mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
         bundle_scheme: str | None = None,  # Optional bundle scheme override
         policy: Any = None,  # Optional operator TelemetryPolicy or file path
-        app: str | None = None,  # Optional app:// URI override
+        app: str | None = None,  # Optional legacy app:// URI override
+        project: str | None = None,  # Optional project:// URI override
         skip_existing: bool | None = None,  # Override spec.skip_existing when not None
         on_cell: Callable[[Any], None] | None = None,  # Optional callback after each cell
     ) -> None:
@@ -177,6 +181,7 @@ class DagRunExecutor(RunExecutor):
         self.bundle_scheme = bundle_scheme
         self.policy = policy
         self.app = app
+        self.project = project
         self.skip_existing = skip_existing
         self.on_cell = on_cell
 
@@ -203,19 +208,19 @@ class DagRunExecutor(RunExecutor):
         eff_mode = self.mode
         resolved_mode = evidence_mode(spec.settings.env, eff_mode)
         eff_bundle = self.bundle_scheme if self.bundle_scheme is not None else spec.settings.bundle_scheme
-        eff_app = self.app if self.app is not None else spec.app
-        app_record = None
-        if eff_app is not None:
+        eff_project = self.project or getattr(spec, "project", None) or self.app or spec.app
+        project_record = None
+        if eff_project is not None:
             try:
-                app_record = read_app(eff_catalog, eff_app)
+                project_record = read_project(eff_catalog, eff_project)
             except Exception:
-                app_record = None
+                project_record = None
         eff_exp = spec.experiment
-        if eff_exp is None and app_record is not None:
-            eff_exp = app_record.app.default_experiment
+        if eff_exp is None and project_record is not None:
+            eff_exp = project_record.project.default_experiment
         eff_skip = spec.skip_existing if self.skip_existing is None else self.skip_existing
 
-        # Open one parent coordinator run (run_kind="dag") for the sweep, pinning experiment/app lineage.
+        # Open one parent coordinator run (run_kind="dag") for the sweep, pinning experiment/project lineage.
         dag_run_id = new_run_id()
         dag_broker = StubBroker(_own_experiment(eff_exp), physical_schemes=eff_catalog.stores.keys())
         dag_scope = RunScope(
@@ -233,7 +238,7 @@ class DagRunExecutor(RunExecutor):
             eff_root,
             dag_broker,
             dag_scope,
-            app_record=app_record,
+            project_record=project_record,
         )
         dag_data: dict[str, Any] = {
             "agent": "dag-coordinator",
@@ -360,7 +365,8 @@ class DagRunExecutor(RunExecutor):
                             agent_id=agent_id,
                             spec_hash=spec_sha256(agent_spec.to_dict()),
                             experiment=eff_exp,
-                            app=eff_app,
+                            app=eff_project if eff_project and eff_project.startswith("app://") else None,
+                            project=eff_project if eff_project and eff_project.startswith("project://") else None,
                             mode=resolved_mode,
                             bundle_scheme=eff_bundle,
                             parent_run=None,
@@ -419,7 +425,8 @@ class DagRunExecutor(RunExecutor):
                         policy=self.policy,
                         telemetry=spec.telemetry,
                         experiment=spec.experiment,
-                        app=eff_app,
+                        app=eff_project if eff_project and eff_project.startswith("app://") else None,
+                        project=eff_project if eff_project and eff_project.startswith("project://") else None,
                         allow=allow_list,
                         parent_run=dag_run_id,
                         run_id=child_run_id,
@@ -647,3 +654,396 @@ class RubricJudge(JudgeExecutor):
             if self.on_assessment is not None:
                 self.on_assessment(asmt)
         return recorded
+
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _token_f1(candidate: str, reference: str) -> tuple[float, int, int, int]:
+    """Compute token-level F1 overlap between candidate and reference text."""
+    cand = _TOKEN_RE.findall(candidate.lower())
+    ref = _TOKEN_RE.findall(reference.lower())
+    if not cand and not ref:
+        return 1.0, 0, 0, 0
+    if not cand or not ref:
+        return 0.0, 0, len(ref), len(cand)
+    ref_counts: dict[str, int] = {}
+    for tok in ref:
+        ref_counts[tok] = ref_counts.get(tok, 0) + 1
+    overlap = 0
+    for tok in cand:
+        left = ref_counts.get(tok, 0)
+        if left > 0:
+            overlap += 1
+            ref_counts[tok] = left - 1
+    if overlap == 0:
+        return 0.0, 0, len(ref), len(cand)
+    prec = overlap / len(cand)
+    rec = overlap / len(ref)
+    return (2.0 * prec * rec) / (prec + rec), overlap, len(ref), len(cand)
+
+
+def _parse_pairwise_vote(text: str) -> tuple[str, str | None]:
+    """Parse an automated pairwise judge reply into (winner, rationale)."""
+    stripped = text.strip()
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            raw_winner = str(parsed.get("winner", "")).strip().lower()
+            if raw_winner in ("a", "b", "tie"):
+                rat = parsed.get("rationale")
+                return raw_winner, str(rat) if rat is not None else None
+    except ValueError:
+        pass
+    low = stripped.lower()
+    if low in ("a", "b", "tie"):
+        return low, None
+    raise ProveviError(f"pairwise judge returned invalid winner {stripped!r}; expected JSON with winner a, b, or tie")
+
+
+class ReferenceJudge(JudgeExecutor):
+    """Reference-answer judge comparing each run against a catalog ``answer://`` file or inline text."""
+
+    def __init__(
+        self,
+        store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+        *,
+        reference_uri: str | None = None,  # Catalog URI (e.g. answer://...) holding the gold answer
+        reference_text: str | None = None,  # Inline reference answer text (mutually exclusive with reference_uri)
+        judge_spec: AgentSpec | None = None,  # Optional LLM judge AgentSpec; None uses deterministic token F1
+        org: str | None = None,  # Optional organization override for LLM judge runs
+        domain: str | None = None,  # Optional domain override for LLM judge runs
+        env: str | None = None,  # Optional environment override for LLM judge runs
+        **kwargs: Any,  # Forwarded to JudgeExecutor.__init__
+    ) -> None:
+        super().__init__(store, **kwargs)
+        if (reference_uri is None) == (reference_text is None):
+            raise ProveviError("ReferenceJudge requires exactly one of reference_uri or reference_text")
+        self.reference_uri = reference_uri
+        self.reference_text = reference_text
+        self.judge_spec = judge_spec
+        self.org = org
+        self.domain = domain
+        self.env = env
+
+    def _load_reference(self, eff_catalog: Catalog | None) -> tuple[str, str | None]:
+        """Load the reference text and optional pinned URI from the catalog or inline text."""
+        if self.reference_text is not None:
+            return self.reference_text, None
+        assert self.reference_uri is not None
+        cat = eff_catalog if eff_catalog is not None else Catalog.open()
+        fs = cat.fs(register=False)
+        pinned = fs.pin(self.reference_uri)
+        with fs.open(pinned, "rb") as fh:
+            text = fh.read(self.max_response_bytes).decode("utf-8", errors="replace")
+        return text, pinned
+
+    async def execute(self) -> list[dict[str, Any]]:  # Recorded reference-graded assessment rows
+        """Score every candidate run against the pinned reference answer."""
+        from .sweep import _safe_response_path
+
+        eff_catalog = (
+            self.catalog
+            if self.catalog is not None
+            else (Catalog.open() if (self.reference_uri is not None or self.judge_spec is not None) else None)
+        )
+        ref_text, ref_pin = self._load_reference(eff_catalog)
+        eff_root = Path(self.runs_root) if self.runs_root is not None else default_runs_root()
+        recorded: list[dict[str, Any]] = []
+        for rid in self.run_ids:
+            row, response_text = self._load_candidate(rid, eff_catalog)
+            meta: dict[str, Any] = {
+                "judge_mode": "reference",
+                "scale_min": self.scale_min,
+                "scale_max": self.scale_max,
+            }
+            if self.rubric:
+                meta["rubric"] = self.rubric
+            if self.reference_uri is not None:
+                meta["reference_uri"] = self.reference_uri
+            if ref_pin is not None:
+                meta["reference_pin"] = ref_pin
+            if self.judge_spec is None:
+                f1, overlap, ref_n, cand_n = _token_f1(response_text, ref_text)
+                scaled = round(self.scale_min + f1 * (self.scale_max - self.scale_min), 4)
+                rationale = f"token_f1={f1:.3f} (overlap={overlap}/{ref_n} ref, {cand_n} cand)"
+                asmt = self.store.record_assessment(
+                    target_kind="run",
+                    target_id=rid,
+                    name=self.metric_name,
+                    value=scaled,
+                    rationale=rationale,
+                    source="code",
+                    created_by=self.actor,
+                    metadata=meta,
+                )
+            else:
+                assert eff_catalog is not None
+                prompt_text = (
+                    f"{self.judge_spec.prompt}\n\n"
+                    f"Rubric: {self.rubric}\n\n"
+                    f"Reference answer:\n{ref_text}\n\n"
+                    f"Candidate run {rid} output:\n{response_text}\n\n"
+                    'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
+                )
+                per_run_spec = AgentSpec(
+                    name=self.judge_spec.name,
+                    backend=self.judge_spec.backend,
+                    model=self.judge_spec.model,
+                    prompt=prompt_text,
+                    instructions=self.judge_spec.instructions,
+                    inputs=list(self.judge_spec.inputs),
+                    tools=list(self.judge_spec.tools),
+                    settings=dict(self.judge_spec.settings),
+                    limits=dict(self.judge_spec.limits),
+                    stream=False,
+                    output_schema=self.judge_spec.output_schema,
+                )
+                outcome = await SingleRunExecutor(
+                    per_run_spec,
+                    catalog=eff_catalog,
+                    runs_root=eff_root,
+                    org=self.org or row.get("org") or "default",
+                    domain=self.domain or row.get("domain") or "eval",
+                    env=self.env or row.get("env") or "dev",
+                    actor=self.actor,
+                    store=self.store,
+                    parent_run=rid,
+                ).execute()
+                if outcome.status != "completed":
+                    raise ProveviError(f"reference judge run {outcome.run_id} for {rid} failed: {outcome.error}")
+                judge_resp = _safe_response_path(outcome.folder)
+                raw_judge_text = (
+                    judge_resp.read_text(encoding="utf-8", errors="replace") if judge_resp is not None else ""
+                )
+                score_val, rationale = _parse_judge_score(raw_judge_text)
+                meta["judge_run_id"] = outcome.run_id
+                asmt = self.store.record_assessment(
+                    target_kind="run",
+                    target_id=rid,
+                    name=self.metric_name,
+                    value=score_val,
+                    rationale=rationale,
+                    source="judge",
+                    created_by=self.judge_spec.model,
+                    metadata=meta,
+                )
+            recorded.append(asmt)
+            if self.on_assessment is not None:
+                self.on_assessment(asmt)
+        return recorded
+
+
+class AgenticJudge(JudgeExecutor):
+    """Multi-step tool-using judge running ``SingleRunExecutor`` with staged evidence inputs."""
+
+    def __init__(
+        self,
+        store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+        *,
+        judge_spec: AgentSpec,  # Tool-capable AgentSpec template used for each judge run
+        stage_candidate_bundle: bool = True,  # Stage each candidate's pinned_bundle under /input/candidate when present
+        org: str | None = None,  # Optional organization override for judge runs
+        domain: str | None = None,  # Optional domain override for judge runs
+        env: str | None = None,  # Optional environment override for judge runs
+        **kwargs: Any,  # Forwarded to JudgeExecutor.__init__
+    ) -> None:
+        super().__init__(store, **kwargs)
+        self.judge_spec = judge_spec
+        self.stage_candidate_bundle = stage_candidate_bundle
+        self.org = org
+        self.domain = domain
+        self.env = env
+
+    async def execute(self) -> list[dict[str, Any]]:  # Recorded agentic-judge assessment rows
+        """Run a tool-using judge agent per candidate run and record tool-call metadata."""
+        from .sweep import _safe_response_path
+
+        eff_catalog = self.catalog if self.catalog is not None else Catalog.open()
+        eff_root = Path(self.runs_root) if self.runs_root is not None else default_runs_root()
+        recorded: list[dict[str, Any]] = []
+        for rid in self.run_ids:
+            row, response_text = self._load_candidate(rid, eff_catalog)
+            staged_inputs = list(self.judge_spec.inputs)
+            pinned_bundle = row.get("pinned_bundle")
+            if self.stage_candidate_bundle and isinstance(pinned_bundle, str) and pinned_bundle:
+                staged_inputs.append(InputSpec(uri=pinned_bundle, name="candidate"))
+            prompt_text = (
+                f"{self.judge_spec.prompt}\n\n"
+                f"Rubric: {self.rubric}\n\n"
+                f"Inspect any staged files under /input and evaluate candidate run {rid}.\n"
+                f"Candidate output:\n{response_text}\n\n"
+                'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
+            )
+            per_run_spec = AgentSpec(
+                name=self.judge_spec.name,
+                backend=self.judge_spec.backend,
+                model=self.judge_spec.model,
+                prompt=prompt_text,
+                instructions=self.judge_spec.instructions,
+                inputs=staged_inputs,
+                tools=list(self.judge_spec.tools),
+                settings=dict(self.judge_spec.settings),
+                limits=dict(self.judge_spec.limits),
+                stream=False,
+                output_schema=self.judge_spec.output_schema,
+            )
+            outcome = await SingleRunExecutor(
+                per_run_spec,
+                catalog=eff_catalog,
+                runs_root=eff_root,
+                org=self.org or row.get("org") or "default",
+                domain=self.domain or row.get("domain") or "eval",
+                env=self.env or row.get("env") or "dev",
+                actor=self.actor,
+                store=self.store,
+                parent_run=rid,
+            ).execute()
+            if outcome.status != "completed":
+                raise ProveviError(f"agentic judge run {outcome.run_id} for {rid} failed: {outcome.error}")
+            tool_calls = 0
+            for line in self.store.read_run(outcome.run_id).lines():
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if ev.get("type") == "tool_called":
+                    tool_calls += 1
+            judge_resp = _safe_response_path(outcome.folder)
+            raw_judge_text = judge_resp.read_text(encoding="utf-8", errors="replace") if judge_resp is not None else ""
+            score_val, rationale = _parse_judge_score(raw_judge_text)
+            asmt = self.store.record_assessment(
+                target_kind="run",
+                target_id=rid,
+                name=self.metric_name,
+                value=score_val,
+                rationale=rationale,
+                source="judge",
+                created_by=self.judge_spec.model,
+                metadata={
+                    "judge_mode": "agentic",
+                    "judge_run_id": outcome.run_id,
+                    "tool_calls": tool_calls,
+                    "tools": list(self.judge_spec.tools),
+                    "rubric": self.rubric,
+                    "scale_min": self.scale_min,
+                    "scale_max": self.scale_max,
+                },
+            )
+            recorded.append(asmt)
+            if self.on_assessment is not None:
+                self.on_assessment(asmt)
+        return recorded
+
+
+_PairwiseComparator = Callable[[str, str, dict[str, Any], dict[str, Any]], tuple[str, str | None]]
+
+
+class EloJudge(JudgeExecutor):
+    """Automated pairwise judge recording ``provevi_pairwise`` votes and returning Elo ratings."""
+
+    def __init__(
+        self,
+        store: SqliteStore,  # Writable SQLite evidence store receiving pairwise votes
+        *,
+        comparator: _PairwiseComparator | None = None,  # Optional deterministic pairwise comparator
+        judge_spec: AgentSpec | None = None,  # Optional LLM pairwise judge AgentSpec
+        pairs: list[tuple[str, str]] | None = None,  # Optional candidate pairs; None uses all pairs
+        org: str | None = None,  # Optional organization override for LLM judge runs
+        domain: str | None = None,  # Optional domain override for LLM judge runs
+        env: str | None = None,  # Optional environment override for LLM judge runs
+        **kwargs: Any,  # Forwarded to JudgeExecutor.__init__
+    ) -> None:
+        super().__init__(store, **kwargs)
+        if (comparator is None) == (judge_spec is None):
+            raise ProveviError("EloJudge requires exactly one of comparator or judge_spec")
+        self.comparator = comparator
+        self.judge_spec = judge_spec
+        self.pairs = tuple(pairs) if pairs is not None else None
+        self.org = org
+        self.domain = domain
+        self.env = env
+
+    async def execute(self) -> dict[str, Any]:  # {"votes": [...], "ratings": [...]}
+        """Compare candidate pairs, record pairwise votes, and return updated Elo ratings."""
+        from .sweep import _safe_response_path
+
+        eff_pairs: list[tuple[str, str]] = (
+            list(self.pairs)
+            if self.pairs is not None
+            else [
+                (self.run_ids[i], self.run_ids[j])
+                for i in range(len(self.run_ids))
+                for j in range(i + 1, len(self.run_ids))
+            ]
+        )
+        if not eff_pairs:
+            raise ProveviError("EloJudge requires at least two runs or one pair")
+        eff_catalog = (
+            self.catalog if self.catalog is not None else (Catalog.open() if self.judge_spec is not None else None)
+        )
+        eff_root = Path(self.runs_root) if self.runs_root is not None else default_runs_root()
+        votes: list[dict[str, Any]] = []
+        for rid_a, rid_b in eff_pairs:
+            row_a, text_a = self._load_candidate(rid_a, eff_catalog)
+            row_b, text_b = self._load_candidate(rid_b, eff_catalog)
+            if self.comparator is not None:
+                winner, rationale = self.comparator(text_a, text_b, row_a, row_b)
+                rater = self.actor
+            else:
+                assert self.judge_spec is not None and eff_catalog is not None
+                prompt_text = (
+                    f"{self.judge_spec.prompt}\n\n"
+                    f"Criterion ({self.metric_name}): {self.rubric}\n\n"
+                    f"Response A:\n{text_a}\n\n"
+                    f"Response B:\n{text_b}\n\n"
+                    'Respond as JSON: {"winner": "a" | "b" | "tie", "rationale": "<short reason>"}'
+                )
+                per_pair_spec = AgentSpec(
+                    name=self.judge_spec.name,
+                    backend=self.judge_spec.backend,
+                    model=self.judge_spec.model,
+                    prompt=prompt_text,
+                    instructions=self.judge_spec.instructions,
+                    inputs=list(self.judge_spec.inputs),
+                    tools=list(self.judge_spec.tools),
+                    settings=dict(self.judge_spec.settings),
+                    limits=dict(self.judge_spec.limits),
+                    stream=False,
+                    output_schema=self.judge_spec.output_schema,
+                )
+                outcome = await SingleRunExecutor(
+                    per_pair_spec,
+                    catalog=eff_catalog,
+                    runs_root=eff_root,
+                    org=self.org or row_a.get("org") or "default",
+                    domain=self.domain or row_a.get("domain") or "eval",
+                    env=self.env or row_a.get("env") or "dev",
+                    actor=self.actor,
+                    store=self.store,
+                    parent_run=rid_a,
+                ).execute()
+                if outcome.status != "completed":
+                    raise ProveviError(
+                        f"pairwise judge run {outcome.run_id} for ({rid_a}, {rid_b}) failed: {outcome.error}"
+                    )
+                judge_resp = _safe_response_path(outcome.folder)
+                raw_judge_text = (
+                    judge_resp.read_text(encoding="utf-8", errors="replace") if judge_resp is not None else ""
+                )
+                winner, rationale = _parse_pairwise_vote(raw_judge_text)
+                rater = self.judge_spec.model
+            vote = self.store.record_pairwise(
+                question_key=self.metric_name,
+                run_a=rid_a,
+                run_b=rid_b,
+                winner=winner,
+                experiment=row_a.get("experiment_id"),
+                rationale=rationale,
+                created_by=rater,
+            )
+            votes.append(vote)
+            if self.on_assessment is not None:
+                self.on_assessment(vote)
+        first_exp = votes[0].get("experiment_id") if votes else None
+        return {"votes": votes, "ratings": self.store.elo_ratings(experiment=first_exp)}

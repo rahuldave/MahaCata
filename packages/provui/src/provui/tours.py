@@ -6,8 +6,18 @@ import re
 from dataclasses import dataclass
 
 from provevi.apps import AppManifest
+from provevi.projects import ProjectManifest
 
-__all__ = ["TOURS", "TourEntry", "get_tour", "list_tours", "tour_app_uri", "tour_to_app_manifest"]
+__all__ = [
+    "TOURS",
+    "TourEntry",
+    "get_tour",
+    "list_tours",
+    "tour_app_uri",
+    "tour_project_uri",
+    "tour_to_app_manifest",
+    "tour_to_project_manifest",
+]
 
 _APP_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 
@@ -32,6 +42,7 @@ class TourEntry:
             "title": self.title,
             "kind": self.kind,
             "app_kind": self.app_kind,
+            "default_project_uri": tour_project_uri(self),
             "default_app_uri": tour_app_uri(self),
             "package": self.package,
             "script": self.script,
@@ -141,6 +152,35 @@ def tour_app_uri(
         if not isinstance(value, str) or not _APP_SEGMENT_RE.fullmatch(value):
             raise ValueError(f"invalid {label} segment {value!r}; expected lowercase letters, digits, '-' or '_'")
     return f"app://{org}/{team}/{env}/{entry.id}"
+
+
+def tour_project_uri(
+    entry: TourEntry,  # Allowlisted tutorial or tour entry
+    *,
+    org: str = "mahacata",  # Catalog org segment
+    team: str = "tours",  # Catalog team segment
+    env: str = "dev",  # Catalog environment segment
+) -> str:  # Logical project:// URI for this tutorial or tour
+    """Build the logical ``project://`` URI for a MahaCata tutorial or tour."""
+    for label, value in (("org", org), ("team", team), ("env", env)):
+        if not isinstance(value, str) or not _APP_SEGMENT_RE.fullmatch(value):
+            raise ValueError(f"invalid {label} segment {value!r}; expected lowercase letters, digits, '-' or '_'")
+    return f"project://{org}/{team}/{env}/{entry.id}"
+
+
+def tour_to_project_manifest(
+    entry: TourEntry,  # Allowlisted tutorial or tour entry
+    *,
+    owner: str = "mahacata",  # Owning team or actor email written to the project record
+) -> ProjectManifest:  # Validated ProjectManifest describing this tutorial or tour
+    """Build the ``ProjectManifest`` for a MahaCata tutorial or tour."""
+    return ProjectManifest(
+        kind=entry.app_kind,
+        description=f"{entry.title}: {entry.summary}",
+        owner=owner,
+        entrypoint=entry.script,
+        supports_online=entry.supports_online,
+    )
 
 
 def tour_to_app_manifest(

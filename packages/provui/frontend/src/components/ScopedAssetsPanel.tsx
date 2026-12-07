@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, catCatalogUri, fetchCatalogItems, listCatalogUri } from "../api";
+import { ApiError, catCatalogUri, fetchCatalogItems, fetchScopedAsset, listCatalogUri, saveScopedAsset } from "../api";
 import type { CatalogCatResponse } from "../types";
 import { canonicalSegments, dataUriToPath, encodeSubpath, encodeUriSegment } from "../urlState";
 
@@ -15,7 +15,7 @@ interface AssetRow {
 
 interface ScopedAssetsPanelProps {
   assetKind: ScopedAssetKind;
-  scopeKind: "app" | "experiment";
+  scopeKind: "project" | "app" | "experiment";
   scopeUri: string;
   subpath: string;
   searchQuery: string;
@@ -56,6 +56,15 @@ export function ScopedAssetsPanel({
   const [previewUri, setPreviewUri] = useState<string | null>(null);
   const [previewData, setPreviewData] = useState<CatalogCatResponse | null>(null);
   const [loadingPreview, setLoadingPreview] = useState(false);
+
+  // Commit-on-save editor state
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorUri, setEditorUri] = useState("");
+  const [editorContent, setEditorContent] = useState("");
+  const [editorMessage, setEditorMessage] = useState("");
+  const [editorPreviewMode, setEditorPreviewMode] = useState(false);
+  const [savingAsset, setSavingAsset] = useState(false);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
 
   const loadSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
@@ -204,6 +213,52 @@ export function ScopedAssetsPanel({
     }
   }
 
+  async function handleOpenEditor(uri?: string) {
+    setError(null);
+    setSaveNotice(null);
+    setEditorPreviewMode(false);
+    if (!uri) {
+      const defaultFile = assetKind === "prompts" ? "system.md" : assetKind === "skills" ? "SKILL.md" : "reference.txt";
+      const base = (scopedTargetUri || canonicalPrefix).replace(/\/+$/, "");
+      setEditorUri(`${base}/${defaultFile}`);
+      setEditorContent("");
+      setEditorMessage(`add ${assetKind.slice(0, -1)}`);
+      setEditorOpen(true);
+      return;
+    }
+    try {
+      const res = await fetchScopedAsset(uri);
+      setEditorUri(res.uri);
+      setEditorContent(res.content);
+      setEditorMessage(`update ${uri.split("/").pop() ?? "asset"}`);
+      setEditorOpen(true);
+    } catch (err) {
+      handleApiError(err);
+    }
+  }
+
+  async function handleCommitSave(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editorUri.trim()) return;
+    setSavingAsset(true);
+    setError(null);
+    setSaveNotice(null);
+    try {
+      const saved = await saveScopedAsset({
+        uri: editorUri.trim(),
+        content: editorContent,
+        message: editorMessage.trim() || `update ${assetKind.slice(0, -1)}`,
+      });
+      setSaveNotice(`Committed ${saved.uri} -> ${saved.pinned} (${saved.size} bytes).`);
+      setEditorOpen(false);
+      void loadAssets();
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setSavingAsset(false);
+    }
+  }
+
   const { scopedItems, sharedItems } = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const prefixSegs = scopeCore ? decodedSegmentsOf(canonicalPrefix) : [];
@@ -286,13 +341,22 @@ export function ScopedAssetsPanel({
                 <td className="px-2 py-2">
                   <div className="flex flex-wrap gap-1.5">
                     {item.kind === "file" && (
-                      <button
-                        type="button"
-                        onClick={() => void handlePreview(item.uri)}
-                        className="rounded border border-indigo-700 px-2 py-0.5 text-[11px] text-indigo-300 hover:bg-indigo-950"
-                      >
-                        Preview
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handlePreview(item.uri)}
+                          className="rounded border border-indigo-700 px-2 py-0.5 text-[11px] text-indigo-300 hover:bg-indigo-950"
+                        >
+                          Preview
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenEditor(item.uri)}
+                          className="rounded border border-emerald-700 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-950"
+                        >
+                          Edit
+                        </button>
+                      </>
                     )}
                     <button
                       type="button"
@@ -317,7 +381,7 @@ export function ScopedAssetsPanel({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="text-sm font-semibold text-white">
-              {scopeKind === "app" ? "App-Scoped" : "Experiment-Scoped"} {titleCase(assetKind)}
+              {scopeKind === "experiment" ? "Experiment-Scoped" : "Project-Scoped"} {titleCase(assetKind)}
             </h2>
             <p className="mt-1 font-mono text-xs text-slate-400">
               Canonical prefix: <span className="text-indigo-300">{scopedTargetUri || canonicalPrefix}</span>
@@ -342,6 +406,15 @@ export function ScopedAssetsPanel({
                 ))}
               </div>
             )}
+            {scopeCore && (
+              <button
+                type="button"
+                onClick={() => void handleOpenEditor()}
+                className="rounded-lg bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+              >
+                + New {titleCase(assetKind).slice(0, -1)}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => void loadAssets()}
@@ -351,6 +424,74 @@ export function ScopedAssetsPanel({
             </button>
           </div>
         </div>
+
+        {saveNotice && (
+          <div className="mt-3 rounded-lg border border-emerald-800 bg-emerald-950/60 px-3 py-2 text-xs text-emerald-200">
+            {saveNotice}
+          </div>
+        )}
+
+        {editorOpen && (
+          <form
+            onSubmit={(e) => void handleCommitSave(e)}
+            className="mt-4 space-y-3 rounded-lg border border-indigo-800/70 bg-slate-950 p-4 text-xs"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-white">Commit-on-Save Editor</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditorPreviewMode((v) => !v)}
+                  className="rounded border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
+                >
+                  {editorPreviewMode ? "Edit Source" : "Preview"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditorOpen(false)}
+                  className="rounded border border-slate-700 px-2 py-0.5 text-[11px] text-slate-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+            <input
+              required
+              value={editorUri}
+              onChange={(e) => setEditorUri(e.target.value)}
+              placeholder={`${scheme}://org/team/env/.../file.md`}
+              className="w-full rounded border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-white"
+            />
+            {editorPreviewMode ? (
+              <pre className="max-h-72 overflow-auto whitespace-pre-wrap rounded border border-slate-800 bg-slate-900 p-3 font-sans text-xs text-slate-200">
+                {editorContent || "(empty)"}
+              </pre>
+            ) : (
+              <textarea
+                rows={10}
+                value={editorContent}
+                onChange={(e) => setEditorContent(e.target.value)}
+                placeholder="Write prompt, skill, or reference answer text..."
+                className="w-full rounded border border-slate-700 bg-slate-900 p-3 font-mono text-xs text-slate-100"
+              />
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={editorMessage}
+                onChange={(e) => setEditorMessage(e.target.value)}
+                placeholder="Commit message"
+                className="min-w-52 flex-1 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-white"
+              />
+              <button
+                type="submit"
+                disabled={savingAsset}
+                className="rounded-lg bg-emerald-600 px-4 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+              >
+                {savingAsset ? "Committing..." : "Commit Save"}
+              </button>
+            </div>
+          </form>
+        )}
 
         {error && (
           <div role="alert" className="mt-3 rounded-lg border border-rose-800 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">

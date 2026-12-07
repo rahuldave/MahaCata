@@ -178,8 +178,9 @@ type: revenue-qa
 | `description` | What the experiment asks. It must not be empty. |
 | `inputs` | The URIs that every run of the experiment reads, such as an eval set or a dataset. |
 | `metrics` | The names of the scores or metrics that each run reports. |
-| `app` | Optional `app://...` URI of the application this experiment serves. Omit for standalone experiments. |
-| `type` | Optional freeform string used as a compatibility tag. Two experiments with the same `app` or the same `type` have comparable runs (`experiments_compatible(a, b)`). |
+| `project` | Optional `project://...` URI of the project this experiment serves. Omit for standalone experiments. |
+| `app` | Legacy alias for `project` accepting `app://...` URIs. |
+| `type` | Optional freeform string used as a compatibility tag. Two experiments with the same `project` or the same `type` have comparable runs (`experiments_compatible(a, b)`). |
 
 A file with another key is refused, and so is a single text where a list belongs. Writing `experiment.yaml` omits unset `app` and `type` fields, so manifests without them keep the same bytes and SHA-256.
 
@@ -231,6 +232,14 @@ apps:
 A record with another key is refused, and so is a single text where a list belongs.
 
 `list_apps(source)` and `read_app(source, uri)` read validated `AppRecord` objects (holding the URI, canonical SHA-256, tenant scope and `AppManifest`) from a `Catalog`, a `ConfigSource` (`YamlConfig` or `EtcdConfig`) or a config dict. `write_app(source, uri, app, tenant=None)` and `delete_app(source, uri, tenant=None)` update the `apps` section through `ConfigSource.save()`.
+
+## Projects, user-facing apps and profiles
+
+New work registers top-level workspaces under provcat's `projects` configuration section with URIs such as `project://acme/risk/prod/revenue-assistant`. `provevi.projects` provides `ProjectManifest`, `ProjectRecord`, `list_projects`, `read_project`, `write_project` and `delete_project`, and reads legacy `apps` entries for backward compatibility.
+
+In SQLite Schema v6, `provevi_runs`, `provevi_experiments` and `provevi_experiment_versions` store `project_uri` and `project_sha256`. A separate `provevi_apps` table stores user-facing API-driven app instantiations linked 1-to-many under `project_uri`, with `profile_uri`, `profile_pin`, `surfaces`, `entrypoints` and `status`. `SqliteStore` provides `upsert_app`, `apps`, `app`, `delete_app` and `runs_of_project`.
+
+Governance and runtime profiles live in the catalog under `profile://org/domain/env/name` as inheritable YAML files. `provevi.profiles` provides `resolve_profile`, `read_profile` and `write_profile`, merging parent and child layers, tracking field origins and reporting control-loosening warnings.
 
 ## Check a telemetry policy
 

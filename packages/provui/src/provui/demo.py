@@ -15,10 +15,13 @@ from provcat import Catalog, YamlConfig
 from provevi import (
     AppManifest,
     Experiment,
+    ProjectManifest,
     SqliteStore,
     verify_run,
     write_app,
     write_experiment,
+    write_profile,
+    write_project,
 )
 from provrun import AgentSpec, InputSpec, SweepSpec, run_agent, run_judge_pass_sync, run_sweep_sync
 
@@ -99,7 +102,8 @@ def seed_demo(
         data_bucket = f"{org}-demo-data"
         exp_bucket = f"{org}-demo-exps"
         run_bucket = f"{org}-demo-runs"
-        for bucket in (data_bucket, exp_bucket, run_bucket):
+        profile_bucket = f"{org}-demo-profiles"
+        for bucket in (data_bucket, exp_bucket, run_bucket, profile_bucket):
             _ensure_versioned_bucket(s3, bucket)
 
         cache_root = root / "cache"
@@ -139,6 +143,13 @@ def seed_demo(
                     "parts": ["org", "domain", "env"],
                     "rest": "path",
                     "target": f"s3-demo://{run_bucket}/{{ref}}/{{domain}}/{{env}}/{{path}}",
+                    "ref": "main",
+                    "tenant": "org",
+                },
+                "profile": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": f"s3-demo://{profile_bucket}/{{ref}}/{{domain}}/{{env}}/{{path}}",
                     "ref": "main",
                     "tenant": "org",
                 },
@@ -210,7 +221,60 @@ def seed_demo(
         )
         cat.commit(evals_folder, "Seed revenue eval benchmark")
 
-        # 2. Register config-backed apps (primary production app + all built-in tours/tutorials).
+        # 1b. Commit sample base and child governance profiles (profile://).
+        base_profile_uri = f"profile://{org}/platform/{env}/enterprise-base"
+        child_profile_uri = f"profile://{org}/risk/{env}/revenue-portal"
+        base_profile_pin, _ = write_profile(
+            cat,
+            base_profile_uri,
+            {
+                "api_version": "mahacata.profile/v0.1",
+                "kind": "ApplicationProfile",
+                "metadata": {"name": "enterprise-base", "lifecycle_status": "base_profile"},
+                "inheritance": {"parent": None, "override_policy": "additive"},
+                "surfaces": {"allowed_surface_types": ["react_app", "api"], "external_facing_allowed": False},
+                "authority": {"default_level": "L1_DRAFT"},
+                "access": {"access_broker_required": True, "ambient_credentials_allowed": False},
+                "sandbox": {"required_by_default": True},
+                "evidence": {"bundle_required": True},
+            },
+            message="Seed enterprise base profile",
+        )
+        write_profile(
+            cat,
+            child_profile_uri,
+            {
+                "api_version": "mahacata.profile/v0.1",
+                "kind": "ApplicationProfile",
+                "metadata": {"name": "revenue-portal", "lifecycle_status": "draft"},
+                "inheritance": {"parent": base_profile_pin},
+                "authority": {"default_level": "L1_DRAFT"},
+                "telemetry": {"level": "usage"},
+            },
+            message="Seed revenue portal child profile",
+        )
+        profiles_created = [base_profile_uri, child_profile_uri]
+
+        # 2. Register config-backed projects and legacy apps (primary project + revenue-assistant + built-in tours).
+        credit_project_uri = f"project://{org}/risk/{env}/credit-qa"
+        credit_exp_uri = f"experiment://{org}/risk/{env}/credit-qa/baseline"
+        projects_registered: list[str] = []
+        write_project(
+            cat,
+            credit_project_uri,
+            ProjectManifest(
+                kind="agent",
+                description="Credit Q&A project workspace over quarterly filings.",
+                owner="risk-ml@example.com",
+                default_experiment=credit_exp_uri,
+                experiments=(credit_exp_uri,),
+                agents=(f"{org}/risk/{env}/revenue-agent",),
+                entrypoint="packages/provrun/examples/file-run.yaml",
+                supports_online=False,
+            ),
+        )
+        projects_registered.append(credit_project_uri)
+
         rev_app_uri = f"app://{org}/risk/{env}/revenue-assistant"
         base_exp_uri = f"experiment://{org}/risk/{env}/revenue/baseline"
         canary_exp_uri = f"experiment://{org}/risk/{env}/revenue/canary-v2"
@@ -260,8 +324,23 @@ def seed_demo(
             )
             apps_registered.append(t_uri)
 
-        # 3. Commit real experiment.yaml manifests (baseline, canary, standalone same-type, tutorial/tour).
+        # 3. Commit real experiment.yaml manifests (project, baseline, canary, standalone, tutorial/tour).
         experiments_created: list[str] = []
+        write_experiment(
+            cat,
+            credit_exp_uri,
+            Experiment(
+                kind="agent-eval",
+                description="Project-scoped baseline credit Q&A experiment.",
+                inputs=(report_uri,),
+                metrics=("accuracy", "citation_match"),
+                project=credit_project_uri,
+                type="revenue-qa",
+            ),
+            "Project baseline credit experiment v1",
+        )
+        experiments_created.append(credit_exp_uri)
+
         write_experiment(
             cat,
             base_exp_uri,
@@ -669,6 +748,8 @@ def seed_demo(
             "runs_root": str(runs_root),
             "cache_root": str(cache_root),
             "apps": apps_registered,
+            "projects": projects_registered,
+            "profiles": profiles_created,
             "experiments": experiments_created,
             "runs": run_ids,
             "verified_count": len(run_ids),

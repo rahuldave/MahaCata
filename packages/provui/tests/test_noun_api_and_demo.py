@@ -62,7 +62,9 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
         summary = seed_demo(demo_dir, s3_endpoint=endpoint, org="acme", env="dev")
         assert summary["verified_count"] == 7
         assert len(summary["apps"]) == 8
-        assert len(summary["experiments"]) == 6
+        assert len(summary["projects"]) == 1
+        assert len(summary["profiles"]) == 2
+        assert len(summary["experiments"]) == 7
 
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "demo")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "demo")

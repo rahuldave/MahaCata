@@ -468,11 +468,23 @@ def main(
         help="only the runs that named this experiment, such as "
         "experiment://acme/risk/dev/credit/q, or one pinned version",
     )
-    r.add_argument("--app", metavar="URI", help="only the runs of this application, such as app://acme/risk/prod/bot")
+    r.add_argument(
+        "--project",
+        "--app",
+        dest="app",
+        metavar="URI",
+        help="only the runs of this project or application, such as project://acme/risk/prod/bot",
+    )
     r.add_argument("--agent", metavar="NAME", help="only the runs of this agent class, such as acme/demo/dev/q")
     r.set_defaults(fn=cmd_runs)
     exps = sub.add_parser("experiments", help="list the experiments that runs named")
-    exps.add_argument("--app", metavar="URI", help="only experiments belonging to this application URI")
+    exps.add_argument(
+        "--project",
+        "--app",
+        dest="app",
+        metavar="URI",
+        help="only experiments belonging to this project URI",
+    )
     exps.add_argument("--type", metavar="TAG", help="only experiments with this compatibility type tag")
     exps.set_defaults(fn=cmd_experiments)
     x = sub.add_parser("experiment", help="show an experiment's versions and their runs")
@@ -575,7 +587,7 @@ def main(
     sm.add_argument("--org", help="filter by organization")
     sm.add_argument("--domain", help="filter by domain")
     sm.add_argument("--env", help="filter by environment")
-    sm.add_argument("--app", metavar="URI", help="filter by application URI")
+    sm.add_argument("--project", "--app", dest="app", metavar="URI", help="filter by project or application URI")
     sm.add_argument("--experiment", metavar="URI", help="filter by experiment URI")
     sm.add_argument("--actor", help="filter by actor")
     sm.add_argument("--json", action="store_true", help="print JSON output")

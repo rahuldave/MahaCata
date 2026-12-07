@@ -1,12 +1,12 @@
 export type Role = "researcher" | "user" | "systems" | "compliance" | "executive";
 
-export type SectionId = "dashboard" | "apps" | "experiments" | "evaluations" | "data" | "audit" | "systems";
+export type SectionId = "dashboard" | "projects" | "experiments" | "evaluations" | "data" | "audit" | "systems";
 
 export const ROLES: readonly Role[] = ["researcher", "user", "systems", "compliance", "executive"];
 
 export const SECTIONS: readonly { id: SectionId; label: string; path: string }[] = [
   { id: "dashboard", label: "Dashboard", path: "/" },
-  { id: "apps", label: "Apps", path: "/apps" },
+  { id: "projects", label: "Projects", path: "/projects" },
   { id: "experiments", label: "Experiments", path: "/experiments" },
   { id: "evaluations", label: "Evaluations", path: "/evaluations" },
   { id: "data", label: "Data", path: "/data" },
@@ -275,6 +275,57 @@ export interface AppRecord {
   app: AppManifest;
 }
 
+export interface ProjectRecord {
+  uri: string;
+  sha256: string;
+  tenant?: string | null;
+  project: AppManifest;
+}
+
+export interface ProjectsListResponse {
+  configured: boolean;
+  writable?: boolean;
+  projects: ProjectRecord[];
+  errors?: { uri: string; error: string }[];
+  grant_id: string;
+}
+
+export interface ProjectShowResponse {
+  project: ProjectRecord;
+  commits: CatalogCommit[];
+  grant_id: string;
+}
+
+export interface ProjectAppRecord {
+  app_uri: string;
+  project_uri: string;
+  name: string;
+  description: string;
+  owner: string;
+  profile_uri: string | null;
+  profile_pin: string | null;
+  surfaces: string[];
+  entrypoints: string[];
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProjectAppsListResponse {
+  configured: boolean;
+  apps: ProjectAppRecord[];
+  grant_id: string;
+}
+
+export interface RegisterTourProjectsResponse {
+  registered: ProjectRecord[];
+  count: number;
+  org: string;
+  team: string;
+  env: string;
+  grant_id: string;
+}
+
 export interface AppsListResponse {
   configured: boolean;
   writable?: boolean;
@@ -306,8 +357,11 @@ export interface RunSummary {
   domain: string | null;
   env: string | null;
   mode: string | null;
+  project_uri?: string | null;
+  project_sha256?: string | null;
   app_uri: string | null;
   app_sha256: string | null;
+  profile_pin?: string | null;
   agent_id: string | null;
   spec_sha256: string | null;
   experiment_id: string | null;
@@ -518,6 +572,7 @@ export interface CreateRunPayload {
   yaml?: string;
   run?: Record<string, unknown>;
   agent?: Record<string, unknown>;
+  project?: string | null;
   app?: string | null;
   experiment?: string | null;
   telemetry?: Record<string, unknown> | null;
@@ -932,6 +987,7 @@ export interface EvalFilters {
   verdict?: string;
   disagree?: string;
   elo_status?: string;
+  saved_filter?: string;
 }
 
 export interface EvalRunInputItem {
@@ -1072,5 +1128,69 @@ export interface LintIssue {
 export interface LintResultResponse {
   ok: boolean;
   issues: LintIssue[];
+  grant_id: string;
+}
+
+export interface EvalConfigResponse {
+  experiment: string;
+  pinned: string | null;
+  writable: boolean;
+  supports_commit: boolean;
+  experiment_yaml: string;
+  experiment_doc: Record<string, unknown> | null;
+  sweep_yaml: string;
+  sweep_doc: Record<string, unknown> | null;
+  grant_id: string;
+}
+
+export interface ScopedAssetReadResponse {
+  uri: string;
+  pinned: string;
+  content: string;
+  size: number;
+  sha256: string;
+  writable: boolean;
+  supports_commit: boolean;
+  grant_id: string;
+}
+
+export interface ScopedAssetSaveResponse {
+  uri: string;
+  pinned: string;
+  size: number;
+  sha256: string;
+  grant_id: string;
+}
+
+export interface SavedFilterRecord {
+  name: string;
+  uri: string;
+  description: string;
+  filters: EvalFilters;
+  created_by?: string | null;
+}
+
+export interface SavedFiltersResponse {
+  experiment: string;
+  writable: boolean;
+  saved_filters: SavedFilterRecord[];
+  grant_id: string;
+}
+
+export interface JudgeProgressionRow {
+  experiment_pin: string;
+  metric_name: string;
+  judge: string;
+  judge_mode: string;
+  count: number;
+  mean_score: number | null;
+  pass_rate: number | null;
+  kappa: number | null;
+  agreement_pairs: number;
+  latest_at: string | null;
+}
+
+export interface JudgeProgressionResponse {
+  progression: JudgeProgressionRow[];
   grant_id: string;
 }

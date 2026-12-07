@@ -46,25 +46,25 @@ KINDS = ("agent-eval", "ml")
 #: The name of the experiment's file in its folder.
 FILE = "experiment.yaml"
 
-_KEYS = ("kind", "description", "inputs", "metrics", "app", "type")
+_KEYS = ("kind", "description", "inputs", "metrics", "project", "app", "type")
 
 
-def _check_optional_app(value: Any) -> str | None:
-    """Validate an optional app:// URI declared in experiment.yaml."""
+def _check_optional_project(value: Any, *, label: str = "app") -> str | None:
+    """Validate an optional project:// or legacy app:// URI declared in experiment.yaml."""
     if value is None:
         return None
     from provcat import UriError, parse
 
-    if not isinstance(value, str) or not value.startswith("app://"):
-        raise ProveviError(f"an experiment's app must be an app:// URI, not {value!r}")
+    if not isinstance(value, str) or not (value.startswith("project://") or value.startswith("app://")):
+        raise ProveviError(f"an experiment's {label} must be a project:// or app:// URI, not {value!r}")
     try:
         parsed = parse(value)
     except UriError as exc:
-        raise ProveviError(f"an experiment's app is not a valid URI: {exc}") from exc
+        raise ProveviError(f"an experiment's {label} is not a valid URI: {exc}") from exc
     if parsed.selector is not None:
-        raise ProveviError(f"an experiment's app must not carry a ?at= selector: {value!r}")
+        raise ProveviError(f"an experiment's {label} must not carry a ?at= selector: {value!r}")
     if not parsed.authority or not parsed.segments:
-        raise ProveviError(f"an experiment's app must include an org and name: {value!r}")
+        raise ProveviError(f"an experiment's {label} must include an org and name: {value!r}")
     return str(parsed)
 
 
@@ -88,8 +88,9 @@ class Experiment:
     description: str  # The question the experiment asks; not empty
     inputs: tuple[str, ...] = field(default=())  # The logical URIs that each run reads, such as an eval set
     metrics: tuple[str, ...] = field(default=())  # The names of the metrics each run reports, such as `accuracy`
-    app: str | None = None  # Optional app:// URI when this experiment serves an application
+    app: str | None = None  # Deprecated alias for project (project:// or legacy app:// URI)
     type: str | None = None  # Optional freeform compatibility tag for comparing runs across experiments
+    project: str | None = None  # Optional project:// URI owning this experiment
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -101,10 +102,14 @@ class Experiment:
                 raise ProveviError(f"an experiment's {name} must be a list of texts")
         object.__setattr__(self, "inputs", tuple(self.inputs))
         object.__setattr__(self, "metrics", tuple(self.metrics))
-        object.__setattr__(self, "app", _check_optional_app(self.app))
+        raw_proj = self.project if self.project is not None else self.app
+        label = "project" if self.project is not None else "app"
+        canon = _check_optional_project(raw_proj, label=label)
+        object.__setattr__(self, "project", canon)
+        object.__setattr__(self, "app", canon)
         object.__setattr__(self, "type", _check_optional_type(self.type))
 
-    def to_dict(self) -> dict[str, Any]:  # Mapping matching experiment.yaml; unset app and type are omitted
+    def to_dict(self) -> dict[str, Any]:  # Mapping matching experiment.yaml; unset project and type are omitted
         """The experiment as the mapping its file holds."""
         out: dict[str, Any] = {
             "kind": self.kind,
@@ -112,8 +117,11 @@ class Experiment:
             "inputs": list(self.inputs),
             "metrics": list(self.metrics),
         }
-        if self.app is not None:
-            out["app"] = self.app
+        if self.project is not None:
+            if self.project.startswith("project://"):
+                out["project"] = self.project
+            else:
+                out["app"] = self.project
         if self.type is not None:
             out["type"] = self.type
         return out
@@ -151,6 +159,7 @@ class Experiment:
                 tuple(data.get("metrics") or ()),
                 app=data.get("app"),
                 type=data.get("type"),
+                project=data.get("project"),
             )
         except ProveviError as e:
             raise ProveviError(f"{where}: {e}") from None
@@ -169,18 +178,18 @@ class PinnedExperiment:
 
 
 def _compat_fields(item: Experiment | PinnedExperiment | dict[str, Any]) -> tuple[str | None, str | None, str | None]:
-    """Extract (uri, app, type) from an Experiment, PinnedExperiment or query dict."""
+    """Extract (uri, project_or_app, type) from an Experiment, PinnedExperiment or query dict."""
     if isinstance(item, PinnedExperiment):
-        return item.uri, item.experiment.app, item.experiment.type
+        return item.uri, item.experiment.project, item.experiment.type
     if isinstance(item, Experiment):
-        return None, item.app, item.type
+        return None, item.project, item.type
     if isinstance(item, dict):
         uri = item.get("uri") if isinstance(item.get("uri"), str) and item.get("uri") else None
-        app = item.get("app") or item.get("app_uri")
+        proj = item.get("project") or item.get("project_uri") or item.get("app") or item.get("app_uri")
         exp_type = item.get("type") or item.get("exp_type")
         return (
             uri,
-            app if isinstance(app, str) and app else None,
+            proj if isinstance(proj, str) and proj else None,
             exp_type if isinstance(exp_type, str) and exp_type else None,
         )
     raise ProveviError(f"cannot check compatibility of {type(item).__name__}")
@@ -253,12 +262,13 @@ def read_experiment(
 def experiment_problems(catalog, created_data: dict) -> list[str]:
     """What is wrong with the experiment that a run's run_created data names:
     a pin that cannot be read, a file whose hash differs from the one the
-    run recorded, or experiment_app/experiment_type that differs from the
-    pinned experiment.yaml. An empty list for a run that names no experiment."""
+    run recorded, or experiment_project/experiment_app/experiment_type that
+    differs from the pinned experiment.yaml. An empty list for a run that
+    names no experiment."""
     uri, pin, digest = (created_data.get(k) for k in ("experiment", "experiment_pin", "experiment_sha256"))
     if uri is None and pin is None and digest is None:
-        if any(created_data.get(k) is not None for k in ("experiment_app", "experiment_type")):
-            return ["the run records experiment_app or experiment_type without an experiment"]
+        if any(created_data.get(k) is not None for k in ("experiment_project", "experiment_app", "experiment_type")):
+            return ["the run records experiment_project, experiment_app or experiment_type without an experiment"]
         return []
     if not all(isinstance(x, str) and x for x in (uri, pin, digest)):
         return ["the run names an experiment without its URI, its pin and its hash"]
@@ -280,15 +290,31 @@ def experiment_problems(catalog, created_data: dict) -> list[str]:
     except ProveviError as e:
         return [str(e)]
     problems: list[str] = []
+    expected_owner = parsed.project or parsed.app
+    recorded_project = created_data.get("experiment_project")
     recorded_app = created_data.get("experiment_app")
+    if expected_owner is None:
+        if recorded_project is not None:
+            problems.append(f"the run's experiment_project is {recorded_project!r}, and {pin} says None")
+        if recorded_app is not None:
+            problems.append(f"the run's experiment_app is {recorded_app!r}, and {pin} says None")
+    elif expected_owner.startswith("project://"):
+        if recorded_project != expected_owner:
+            problems.append(f"the run's experiment_project is {recorded_project!r}, and {pin} says {expected_owner!r}")
+        if recorded_app is not None and recorded_app != expected_owner:
+            problems.append(f"the run's experiment_app is {recorded_app!r}, and {pin} says {expected_owner!r}")
+    else:
+        if recorded_app != expected_owner:
+            problems.append(f"the run's experiment_app is {recorded_app!r}, and {pin} says {expected_owner!r}")
+        if recorded_project is not None and recorded_project != expected_owner:
+            problems.append(f"the run's experiment_project is {recorded_project!r}, and {pin} says {expected_owner!r}")
     recorded_type = created_data.get("experiment_type")
-    if recorded_app != parsed.app:
-        problems.append(f"the run's experiment_app is {recorded_app!r}, and {pin} says {parsed.app!r}")
     if recorded_type != parsed.type:
         problems.append(f"the run's experiment_type is {recorded_type!r}, and {pin} says {parsed.type!r}")
-    run_app = created_data.get("app")
-    if isinstance(run_app, str) and run_app and parsed.app is not None:
-        canon_run_app = run_app.split("?", 1)[0].rstrip("/")
-        if canon_run_app != parsed.app:
-            problems.append(f"the run's app is {canon_run_app!r}, and {pin} belongs to {parsed.app!r}")
+    run_owner = created_data.get("project") or created_data.get("app")
+    if isinstance(run_owner, str) and run_owner and expected_owner is not None:
+        canon_run_owner = run_owner.split("?", 1)[0].rstrip("/")
+        if canon_run_owner != expected_owner:
+            noun = "project" if created_data.get("project") else "app"
+            problems.append(f"the run's {noun} is {canon_run_owner!r}, and {pin} belongs to {expected_owner!r}")
     return problems

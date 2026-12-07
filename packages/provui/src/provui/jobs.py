@@ -624,6 +624,7 @@ class JobSupervisor:
         actor: str,  # Authenticated principal actor recorded on the job
         sweep_dict: Mapping[str, Any],  # Validated SweepSpec mapping serialized for the worker
         app_uri: str | None = None,  # Optional cataloged app:// URI
+        project_uri: str | None = None,  # Optional cataloged project:// URI
         experiment_uri: str | None = None,  # Optional experiment:// URI
         mode: str | None = None,  # Optional evidence mode override
         bundle_scheme: str | None = None,  # Optional bundle scheme override
@@ -647,7 +648,7 @@ class JobSupervisor:
             rec = self.store.create_job(
                 "sweep",
                 actor=actor,
-                app_uri=app_uri,
+                app_uri=project_uri or app_uri,
                 experiment_uri=experiment_uri,
                 command="provui.worker sweep",
                 params=summary_params,
@@ -656,6 +657,7 @@ class JobSupervisor:
             spec_payload = {
                 "sweep": dict(sweep_dict),
                 "app_uri": app_uri,
+                "project_uri": project_uri,
                 "mode": mode,
                 "bundle_scheme": bundle_scheme,
                 "skip_existing": skip_existing,
@@ -674,13 +676,17 @@ class JobSupervisor:
         run_ids: Iterable[str],  # Target completed run IDs to evaluate
         metric_name: str,  # Assessment metric name
         rubric: str = "",  # Grading rubric text
-        mode: str = "contains",  # Evaluator mode: contains, regex or llm
+        mode: str = "contains",  # Evaluator mode: contains, regex, llm, reference, agentic, or elo
         contains: str | None = None,  # Substring needle when mode == "contains"
         regex: str | None = None,  # Regular expression when mode == "regex"
-        model: str | None = None,  # Judge model identifier when mode == "llm"
-        backend: str = "litellm",  # Judge backend when mode == "llm"
+        model: str | None = None,  # Judge model identifier for llm/agentic or optional reference/elo
+        backend: str = "litellm",  # Judge backend when an LLM model is used
         instructions: str | None = None,  # Optional system instructions for LLM judge
         mock_response: str | None = None,  # Optional mock response for offline LLM judge testing
+        reference_uri: str | None = None,  # Optional catalog answer:// URI when mode == "reference"
+        reference_text: str | None = None,  # Optional inline gold text when mode == "reference"
+        tools: Iterable[str] | None = None,  # Optional tool names when mode == "agentic"
+        stage_candidate_bundle: bool = True,  # Stage candidate pinned_bundle for agentic judges
         scale_min: float = 0.0,  # Lower bound of numeric score scale
         scale_max: float = 1.0,  # Upper bound of numeric score scale
         experiment_uri: str | None = None,  # Optional experiment URI context
@@ -692,8 +698,10 @@ class JobSupervisor:
         targets = [str(r) for r in run_ids]
         if not targets:
             raise ProvuiError("judge jobs require at least one target run_id")
-        if mode not in {"contains", "regex", "llm"}:
-            raise ProvuiError(f"unsupported judge mode {mode!r}; expected contains, regex or llm")
+        if mode not in {"contains", "regex", "llm", "reference", "agentic", "elo"}:
+            raise ProvuiError(
+                f"unsupported judge mode {mode!r}; expected contains, regex, llm, reference, agentic or elo"
+            )
         summary_params = {
             "metric_name": metric_name,
             "mode": mode,
@@ -720,6 +728,10 @@ class JobSupervisor:
                 "backend": backend,
                 "instructions": instructions,
                 "mock_response": mock_response,
+                "reference_uri": reference_uri,
+                "reference_text": reference_text,
+                "tools": list(tools) if tools is not None else [],
+                "stage_candidate_bundle": bool(stage_candidate_bundle),
                 "actor": actor,
                 "scale_min": scale_min,
                 "scale_max": scale_max,

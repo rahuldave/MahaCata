@@ -263,7 +263,8 @@ A run file has two required sections, and three optional ones:
 - **`agent`** is an agent spec.
 - **`telemetry`**, which is optional, narrows the operator's telemetry policy for this run. "Control of library telemetry" below describes it.
 - **`experiment`**, which is optional, is the URI of the experiment that the run belongs to, such as `experiment://acme/risk/dev/credit/revenue`. "Name the experiment" below describes it.
-- **`app`**, which is optional, is the URI of the cataloged application that the run belongs to, such as `app://acme/risk/prod/revenue-assistant`. When a run names `app` with no `experiment` and the catalog's `apps` entry sets `default_experiment`, provrun attaches that experiment.
+- **`project`**, which is optional, is the URI of the cataloged project that the run belongs to, such as `project://acme/risk/prod/revenue-assistant`. When a run names `project` with no `experiment` and the project sets `default_experiment`, provrun attaches that experiment.
+- **`app`**, which is optional, names either a user-facing `app://` instantiation (when `project` is also set) or a legacy cataloged `app://` project.
 
 | Key of the agent spec | Meaning |
 |---|---|
@@ -286,7 +287,7 @@ Every `provrun` execution flows through a `RunExecutor` subclass in `provrun.exe
 
 - `SingleRunExecutor` executes one agent run and records `run_kind="agent"`.
 - `DagRunExecutor` opens one coordinator run (`run_kind="dag"`) and executes each child node with a dot-free child run ID `<parent>.<setup_slug>.<node_slug>` and explicit `depends_on_runs` edges.
-- `JudgeExecutor` (`CodeJudge` and `RubricJudge`) scores target runs and writes structured assessments to `provevi`.
+- `JudgeExecutor` (`CodeJudge`, `RubricJudge`, `ReferenceJudge`, `AgenticJudge` and `EloJudge`) scores target runs or pairwise matches and writes structured assessments or Elo votes to `provevi`.
 
 `ModelResolver` in `provrun.models` resolves `model://`, `agent://`, `prompt://` and `skill://` URIs from the catalog, applies offline pricing overrides and stages read-only `/skills` assets. `lint_sweep_spec()` validates a sweep YAML spec before execution without calling any model.
 

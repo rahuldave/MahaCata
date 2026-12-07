@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 from pathlib import Path
 from typing import Any
 
+import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
@@ -15,8 +17,7 @@ from urllib.parse import unquote
 
 from provcat import ConfigError as ProvcatConfigError
 from provcat import NotFound, StoreError, UriError, parse
-from provevi import LEVELS, ProveviError, SqliteStore, read_bundle_file
-from provevi.apps import read_app
+from provevi import LEVELS, Experiment, ProveviError, SqliteStore, read_bundle_file, read_project
 from provevi.evals import cohens_kappa, compute_elo, numeric_score, parse_assessment_value, percentile
 from provevi.sqlite import connect as sqlite_connect
 from provrun import ProvrunError, SweepSpec, lint_sweep_spec
@@ -24,7 +25,15 @@ from provrun.access import Grant
 from provrun.spec import load_yaml
 
 from .broker import ActionRequest, PermissionBroker
-from .catalog_api import _canonical_uri_str, _domain_errors, _open_catalog
+from .catalog_api import (
+    _assert_safe_store,
+    _canonical_uri_str,
+    _domain_errors,
+    _is_read_only_store,
+    _open_catalog,
+    _read_json_body,
+    _store_capabilities,
+)
 from .errors import AccessForbiddenError, ProvuiError
 from .evidence_api import _LEVEL_ORDER, _redact_mlflow_tracking_uri
 from .guard import api_router, current_grant, current_principal, from_path, require
@@ -45,9 +54,12 @@ from .worker import (
 __all__ = ["eval_api_router"]
 
 _MAX_SNIPPET_BYTES = 32 * 1024
+_MAX_ASSET_WRITE_BYTES = 512 * 1024
 _MAX_SWEEP_CELLS = 200
 _ASMT_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}\Z")
+_FILTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _BAD_URI_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
+_SCOPED_ASSET_SCHEMES = frozenset({"prompt", "skill", "answer"})
 
 
 class CreateAssessmentPayload(BaseModel):
@@ -98,8 +110,47 @@ class EnqueueJudgePayload(BaseModel):
     backend: str = "litellm"
     instructions: str | None = None
     mock_response: str | None = None
+    reference_uri: str | None = None
+    reference_text: str | None = None
+    tools: list[str] = Field(default_factory=list)
+    stage_candidate_bundle: bool = True
     scale_min: float = 0.0
     scale_max: float = 1.0
+
+
+class SaveEvalConfigPayload(BaseModel):
+    """Request body for PUT /api/v1/evals/config."""
+
+    experiment: str
+    experiment_yaml: str | None = None
+    sweep_yaml: str | None = None
+    message: str = "update experiment config"
+
+
+class SaveScopedAssetPayload(BaseModel):
+    """Request body for PUT /api/v1/evals/assets."""
+
+    uri: str
+    content: str
+    message: str = "update asset"
+
+
+class SaveAnswerFromRunPayload(BaseModel):
+    """Request body for POST /api/v1/evals/answers/from-run."""
+
+    run_id: str
+    uri: str
+    message: str = "save reference answer from run"
+
+
+class SaveFilterPayload(BaseModel):
+    """Request body for POST /api/v1/evals/saved-filters."""
+
+    experiment: str
+    name: str
+    filters: dict[str, Any]
+    description: str = ""
+    message: str = "save filter preset"
 
 
 class EnqueueMlflowBatchPayload(BaseModel):
@@ -116,6 +167,135 @@ class LintSweepPayload(BaseModel):
     sweep: dict[str, Any] | None = None
     sweep_yaml: str | None = None
     check_catalog: bool = True
+
+
+def _eval_exp_query_resource(request: Request) -> str:
+    """Extract canonical experiment:// URI from query string for @require checks."""
+    raw = request.query_params.get("experiment")
+    if not raw or not raw.strip():
+        return "*"
+    base = raw.strip().split("?", 1)[0].split("#", 1)[0].removeprefix("experiment://").strip("/")
+    return _canonical_uri_str(f"experiment://{base}") if base else "*"
+
+
+async def _eval_exp_body_resource(request: Request) -> str:
+    """Extract canonical experiment:// URI from a JSON body for @require checks."""
+    body = await _read_json_body(request)
+    raw = body.get("experiment")
+    if isinstance(raw, str) and raw.strip():
+        base = raw.strip().split("?", 1)[0].split("#", 1)[0].removeprefix("experiment://").strip("/")
+        if base:
+            return _canonical_uri_str(f"experiment://{base}")
+    return "*"
+
+
+def _eval_uri_query_resource(request: Request) -> str:
+    """Extract canonical asset URI from query string for @require checks."""
+    raw = request.query_params.get("uri")
+    if raw and raw.strip():
+        return _canon_no_sel(raw.strip())
+    return "*"
+
+
+async def _eval_uri_body_resource(request: Request) -> str:
+    """Extract canonical asset URI from a JSON body for @require checks."""
+    body = await _read_json_body(request)
+    raw = body.get("uri")
+    if isinstance(raw, str) and raw.strip():
+        return _canon_no_sel(raw.strip())
+    return "*"
+
+
+def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
+    """Collect every catalog URI referenced inside a sweep specification mapping."""
+    referenced: list[str] = []
+    for top_key in ("experiment", "project", "app"):
+        val = source.get(top_key)
+        if isinstance(val, str) and "://" in val:
+            referenced.append(val)
+    top_models = source.get("models")
+    if isinstance(top_models, str) and "://" in top_models:
+        referenced.append(top_models)
+    elif isinstance(top_models, (list, tuple)):
+        for m_item in top_models:
+            if isinstance(m_item, str) and "://" in m_item:
+                referenced.append(m_item)
+    raw_setups = source.get("setups")
+    if isinstance(raw_setups, (list, tuple)):
+        for setup_item in raw_setups:
+            if not isinstance(setup_item, dict):
+                continue
+            for k in ("model", "instructions"):
+                v = setup_item.get(k)
+                if isinstance(v, str) and "://" in v:
+                    referenced.append(v)
+            setup_models = setup_item.get("models")
+            if isinstance(setup_models, (list, tuple)):
+                for m_item in setup_models:
+                    if isinstance(m_item, str) and "://" in m_item:
+                        referenced.append(m_item)
+            setup_skills = setup_item.get("skills")
+            if isinstance(setup_skills, (list, tuple)):
+                for sk in setup_skills:
+                    if isinstance(sk, str) and "://" in sk:
+                        referenced.append(sk)
+    raw_questions = source.get("questions")
+    if isinstance(raw_questions, (list, tuple)):
+        for q_item in raw_questions:
+            if not isinstance(q_item, dict):
+                continue
+            for k in ("prompt", "instructions"):
+                v = q_item.get(k)
+                if isinstance(v, str) and "://" in v:
+                    referenced.append(v)
+            q_inputs = q_item.get("inputs")
+            if isinstance(q_inputs, (list, tuple)):
+                for inp in q_inputs:
+                    if isinstance(inp, str) and "://" in inp:
+                        referenced.append(inp)
+                    elif isinstance(inp, dict) and isinstance(inp.get("uri"), str) and "://" in inp["uri"]:
+                        referenced.append(inp["uri"])
+    return referenced
+
+
+def _authorize_and_lint_sweep(
+    request: Request,
+    principal: Principal,
+    cat: Any,
+    source: str | dict[str, Any],
+) -> Any:
+    """Block unrooted file stores, check broker + confinement on all sweep URIs, then lint."""
+    if cat is not None:
+        for name, st in list(cat.stores.items()):
+            if _is_unrooted_file(st):
+                cat.stores[name] = _BlockedFileStore(name, {})
+        parsed_doc: Any = source
+        if isinstance(source, str):
+            try:
+                parsed_doc = load_yaml(source)
+            except Exception:
+                parsed_doc = None
+        if isinstance(parsed_doc, dict):
+            broker: PermissionBroker = request.app.state.broker
+            for raw_uri in _extract_sweep_referenced_uris(parsed_doc):
+                try:
+                    _assert_uri_confined(cat, raw_uri)
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                canon_uri = _canon_no_sel(raw_uri)
+                d_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.read", resource=canon_uri)
+                )
+                if d_grant.decision != "grant":
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "message": d_grant.reason or "access denied",
+                            "grant_id": d_grant.id,
+                            "policy": d_grant.policy,
+                        },
+                    )
+    return lint_sweep_spec(source, catalog=cat)
 
 
 def _clean_opt(raw: str | None) -> str | None:
@@ -268,6 +448,8 @@ def _collect_target_resources(
             org, domain, env = row.get("org"), row.get("domain"), row.get("env")
             if org and domain and env:
                 _add(f"run://{org}/{domain}/{env}/{rid}")
+            if isinstance(row.get("project_uri"), str) and row["project_uri"].strip():
+                _add(_canon_no_sel(row["project_uri"]))
             if isinstance(row.get("app_uri"), str) and row["app_uri"].strip():
                 _add(_normalize_app_uri(row["app_uri"]))
     for exp_uri in _run_experiment_uris(store, all_rids):
@@ -1452,19 +1634,22 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if _is_unrooted_file(st):
                 cat.stores[name] = _BlockedFileStore(name, {})
         inherited_exp: str | None = None
-        if spec.app:
+        for owner_uri in (spec.project, spec.app):
+            if not owner_uri:
+                continue
             try:
-                _assert_uri_confined(cat, spec.app)
+                _assert_uri_confined(cat, owner_uri)
             except ProvuiError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            canon_app = _canon_no_sel(spec.app)
-            _broker_check(request, principal, action="catalog.read", resource=canon_app)
-            _broker_check(request, principal, action="run.create", resource=canon_app)
-            if spec.experiment is None:
-                try:
-                    inherited_exp = read_app(cat, spec.app).app.default_experiment
-                except (ProveviError, UriError, ProvcatConfigError, StoreError, NotFound):
-                    inherited_exp = None
+            canon_owner = _canon_no_sel(owner_uri)
+            _broker_check(request, principal, action="catalog.read", resource=canon_owner)
+            _broker_check(request, principal, action="run.create", resource=canon_owner)
+        primary_owner = spec.project or spec.app
+        if primary_owner and spec.experiment is None:
+            try:
+                inherited_exp = read_project(cat, primary_owner).project.default_experiment
+            except (ProveviError, UriError, ProvcatConfigError, StoreError, NotFound):
+                inherited_exp = None
         try:
             _assert_sweep_confined(
                 cat,
@@ -1476,6 +1661,8 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         eff_exp_canon, _ = _clean_exp_query(spec.experiment or inherited_exp)
+        if eff_exp_canon:
+            _broker_check(request, principal, action="catalog.read", resource=eff_exp_canon)
         _authorize_eval_target(
             request,
             principal,
@@ -1511,6 +1698,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 actor=principal.actor,
                 sweep_dict=sweep_doc,
                 app_uri=spec.app,
+                project_uri=spec.project,
                 experiment_uri=eff_exp_canon,
                 mode=payload.mode,
                 bundle_scheme=payload.bundle_scheme,
@@ -1539,8 +1727,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             )
         if not math.isfinite(payload.scale_min) or not math.isfinite(payload.scale_max):
             raise HTTPException(status_code=400, detail="scale_min and scale_max must be finite numbers")
-        if payload.mode not in {"contains", "regex", "llm"}:
-            raise HTTPException(status_code=400, detail="mode must be 'contains', 'regex' or 'llm'")
+        if payload.mode not in {"contains", "regex", "llm", "reference", "agentic", "elo"}:
+            raise HTTPException(
+                status_code=400, detail="mode must be 'contains', 'regex', 'llm', 'reference', 'agentic' or 'elo'"
+            )
         if payload.mode == "contains" and not (payload.contains or "").strip():
             raise HTTPException(status_code=400, detail="contains mode requires a non-empty contains string")
         if payload.mode == "regex":
@@ -1548,11 +1738,28 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _validate_safe_regex(payload.regex or "")
             except ProvuiError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-        clean_model = payload.model.strip() if isinstance(payload.model, str) else None
-        clean_instructions = payload.instructions.strip() if isinstance(payload.instructions, str) else None
-        if payload.mode == "llm":
-            if not clean_model:
-                raise HTTPException(status_code=400, detail="llm mode requires a model identifier")
+        clean_model = payload.model.strip() if isinstance(payload.model, str) and payload.model.strip() else None
+        clean_instructions = (
+            payload.instructions.strip()
+            if isinstance(payload.instructions, str) and payload.instructions.strip()
+            else None
+        )
+        clean_ref_uri = (
+            payload.reference_uri.strip()
+            if isinstance(payload.reference_uri, str) and payload.reference_uri.strip()
+            else None
+        )
+        clean_ref_text = payload.reference_text if isinstance(payload.reference_text, str) else None
+        if payload.mode == "reference" and (clean_ref_uri is None) == (clean_ref_text is None):
+            raise HTTPException(
+                status_code=400, detail="reference mode requires exactly one of reference_uri or reference_text"
+            )
+        uses_llm = payload.mode in {"llm", "agentic"} or (
+            payload.mode in {"reference", "elo"} and clean_model is not None
+        )
+        if payload.mode in {"llm", "agentic"} and not clean_model:
+            raise HTTPException(status_code=400, detail=f"{payload.mode} mode requires a model identifier")
+        if uses_llm:
             if payload.backend not in _ALLOWED_JUDGE_BACKENDS:
                 raise HTTPException(
                     status_code=400,
@@ -1560,20 +1767,23 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 )
             if payload.mock_response is not None and payload.backend != "litellm":
                 raise HTTPException(status_code=400, detail="mock_response is only supported for the litellm backend")
-            judge_assets = [u for u in (clean_model, clean_instructions) if isinstance(u, str) and "://" in u]
-            if judge_assets:
-                with _domain_errors():
-                    j_cat, _ = _open_catalog(request, principal)
-                for name, st in list(j_cat.stores.items()):
-                    if _is_unrooted_file(st):
-                        j_cat.stores[name] = _BlockedFileStore(name, {})
-                for j_uri in judge_assets:
-                    try:
-                        _assert_uri_confined(j_cat, j_uri)
-                    except ProvuiError as exc:
-                        raise HTTPException(status_code=400, detail=str(exc)) from exc
-                    canon_j = _canon_no_sel(j_uri)
-                    _broker_check(request, principal, action="catalog.read", resource=canon_j)
+        judge_assets = [
+            u for u in (clean_model, clean_instructions, clean_ref_uri) if isinstance(u, str) and "://" in u
+        ]
+        if judge_assets:
+            with _domain_errors():
+                j_cat, _ = _open_catalog(request, principal)
+            for name, st in list(j_cat.stores.items()):
+                if _is_unrooted_file(st):
+                    j_cat.stores[name] = _BlockedFileStore(name, {})
+            for j_uri in judge_assets:
+                try:
+                    _assert_uri_confined(j_cat, j_uri)
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                canon_j = _canon_no_sel(j_uri)
+                _broker_check(request, principal, action="catalog.read", resource=canon_j)
+                if uses_llm and j_uri != clean_ref_uri:
                     _broker_check(request, principal, action="run.create", resource=canon_j)
 
         explicit_exp, query_exp = _clean_exp_query(payload.experiment)
@@ -1581,7 +1791,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         if explicit_exp:
             _authorize_eval_target(request, principal, action="eval.write", store=store, experiment=explicit_exp)
             _authorize_eval_target(request, principal, action="evidence.bodies", store=store, experiment=explicit_exp)
-            if payload.mode == "llm":
+            if uses_llm:
                 _authorize_eval_target(request, principal, action="run.create", store=store, experiment=explicit_exp)
         if payload.run_ids:
             pre_ids = [_validate_run_id(r) for r in payload.run_ids]
@@ -1591,18 +1801,20 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             _authorize_eval_target(
                 request, principal, action="evidence.bodies", store=store, run_ids=pre_ids, experiment=explicit_exp
             )
-            if payload.mode == "llm":
+            if uses_llm:
                 _authorize_eval_target(
                     request, principal, action="run.create", store=store, run_ids=pre_ids, experiment=explicit_exp
                 )
         target_ids = _resolve_target_run_ids(store, payload.run_ids, query_exp)
+        if payload.mode == "elo" and len(target_ids) < 2:
+            raise HTTPException(status_code=400, detail="elo mode requires at least two completed runs")
         _authorize_eval_target(
             request, principal, action="eval.write", store=store, run_ids=target_ids, experiment=explicit_exp
         )
         _authorize_eval_target(
             request, principal, action="evidence.bodies", store=store, run_ids=target_ids, experiment=explicit_exp
         )
-        if payload.mode == "llm":
+        if uses_llm:
             _authorize_eval_target(
                 request, principal, action="run.create", store=store, run_ids=target_ids, experiment=explicit_exp
             )
@@ -1619,6 +1831,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 backend=payload.backend,
                 instructions=clean_instructions,
                 mock_response=payload.mock_response,
+                reference_uri=clean_ref_uri,
+                reference_text=clean_ref_text,
+                tools=payload.tools,
+                stage_candidate_bundle=payload.stage_candidate_bundle,
                 scale_min=payload.scale_min,
                 scale_max=payload.scale_max,
                 experiment_uri=explicit_exp,
@@ -2152,70 +2368,500 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 run_copy.setdefault("actor", principal.actor)
                 doc_copy["run"] = run_copy
             source = doc_copy
-        if cat is not None and isinstance(source, dict):
-            broker: PermissionBroker = request.app.state.broker
-            referenced_uris: list[str] = []
-            for top_key in ("experiment", "app"):
-                val = source.get(top_key)
-                if isinstance(val, str) and "://" in val:
-                    referenced_uris.append(val)
-            top_models = source.get("models")
-            if isinstance(top_models, str) and "://" in top_models:
-                referenced_uris.append(top_models)
-            elif isinstance(top_models, (list, tuple)):
-                for m_item in top_models:
-                    if isinstance(m_item, str) and "://" in m_item:
-                        referenced_uris.append(m_item)
-            raw_setups = source.get("setups")
-            if isinstance(raw_setups, (list, tuple)):
-                for setup_item in raw_setups:
-                    if not isinstance(setup_item, dict):
-                        continue
-                    for k in ("model", "instructions"):
-                        v = setup_item.get(k)
-                        if isinstance(v, str) and "://" in v:
-                            referenced_uris.append(v)
-                    setup_models = setup_item.get("models")
-                    if isinstance(setup_models, (list, tuple)):
-                        for m_item in setup_models:
-                            if isinstance(m_item, str) and "://" in m_item:
-                                referenced_uris.append(m_item)
-                    setup_skills = setup_item.get("skills")
-                    if isinstance(setup_skills, (list, tuple)):
-                        for sk in setup_skills:
-                            if isinstance(sk, str) and "://" in sk:
-                                referenced_uris.append(sk)
-            raw_questions = source.get("questions")
-            if isinstance(raw_questions, (list, tuple)):
-                for q_item in raw_questions:
-                    if not isinstance(q_item, dict):
-                        continue
-                    for k in ("prompt", "instructions"):
-                        v = q_item.get(k)
-                        if isinstance(v, str) and "://" in v:
-                            referenced_uris.append(v)
-                    q_inputs = q_item.get("inputs")
-                    if isinstance(q_inputs, (list, tuple)):
-                        for inp in q_inputs:
-                            if isinstance(inp, str) and "://" in inp:
-                                referenced_uris.append(inp)
-                            elif isinstance(inp, dict) and isinstance(inp.get("uri"), str) and "://" in inp["uri"]:
-                                referenced_uris.append(inp["uri"])
-            for raw_uri in referenced_uris:
-                canon_uri = _canon_no_sel(raw_uri)
-                d_grant = broker.decide_action(
-                    ActionRequest(principal=principal, action="catalog.read", resource=canon_uri)
-                )
-                if d_grant.decision != "grant":
-                    raise HTTPException(
-                        status_code=403,
-                        detail={
-                            "message": d_grant.reason or "access denied",
-                            "grant_id": d_grant.id,
-                            "policy": d_grant.policy,
-                        },
-                    )
-        result = lint_sweep_spec(source, catalog=cat)
+        result = _authorize_and_lint_sweep(request, principal, cat, source)
         return {**result.to_dict(), "grant_id": grant.id}
+
+    def _validate_scoped_asset_uri(raw_uri: str, *, allowed_schemes: frozenset[str] = _SCOPED_ASSET_SCHEMES) -> str:
+        """Validate and canonicalize a prompt://, skill://, or answer:// file URI (no selector, no '..')."""
+        clean = raw_uri.strip()
+        if not clean or _BAD_URI_CHARS_RE.search(clean):
+            raise HTTPException(status_code=400, detail="invalid asset URI")
+        try:
+            parsed = parse(clean)
+        except UriError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if parsed.scheme not in allowed_schemes:
+            raise HTTPException(
+                status_code=400,
+                detail=f"asset URI scheme must be one of {', '.join(sorted(allowed_schemes))}",
+            )
+        if parsed.selector is not None:
+            raise HTTPException(status_code=400, detail="writable asset URI must not carry a ?at= selector")
+        if not parsed.authority or not parsed.segments or any(s in ("", ".", "..") for s in parsed.segments):
+            raise HTTPException(status_code=400, detail="asset URI must specify a valid org and file path")
+        return str(parsed)
+
+    def _commit_if_supported(cat: Any, folder_uri: str, message: str, *, fallback_uri: str) -> str:
+        """Commit folder_uri if its backing store supports commits; else return pinned fallback_uri."""
+        _, store = _assert_safe_store(cat, folder_uri)
+        caps = _store_capabilities(store)
+        if caps["supports_commits"]:
+            return str(cat.commit(folder_uri, message))
+        try:
+            return str(cat.pin(fallback_uri))
+        except Exception:
+            return fallback_uri
+
+    def _open_confined_catalog(
+        request: Request,
+        principal: Principal,
+        *,
+        tenant: str | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Open catalog and replace any unrooted file:// store with _BlockedFileStore."""
+        cat, loaded_view = _open_catalog(request, principal, tenant=tenant)
+        for st_name, st_obj in list(cat.stores.items()):
+            if _is_unrooted_file(st_obj):
+                cat.stores[st_name] = _BlockedFileStore(st_name, {})
+        return cat, loaded_view
+
+    @router.get("/config")
+    @require("catalog.read", resource=_eval_exp_query_resource)
+    async def get_eval_config(
+        request: Request,
+        experiment: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Read experiment.yaml and optional sweep.yaml for one experiment URI."""
+        exp_canon, exp_lookup = _clean_exp_query(experiment)
+        assert exp_canon is not None and exp_lookup is not None
+        _broker_check(request, principal, action="catalog.read", resource=exp_canon)
+        _, sep, qs = exp_lookup.partition("?")
+        sel_suffix = f"?{qs}" if sep and qs else ""
+        with _domain_errors():
+            cat, _ = _open_confined_catalog(request, principal)
+            _, store = _assert_safe_store(cat, exp_canon)
+            exp_file_uri = f"{exp_canon}/experiment.yaml{sel_suffix}"
+            sweep_file_uri = f"{exp_canon}/sweep.yaml{sel_suffix}"
+            _assert_safe_store(cat, exp_file_uri)
+            _assert_safe_store(cat, sweep_file_uri)
+            exp_yaml = ""
+            exp_parsed: dict[str, Any] | None = None
+            pinned: str | None = None
+            try:
+                raw_exp = cat.read(exp_file_uri)
+                exp_yaml = raw_exp.decode("utf-8", errors="replace")
+                loaded = load_yaml(exp_yaml)
+                exp_parsed = loaded if isinstance(loaded, dict) else None
+                pinned = str(cat.pin(exp_file_uri))
+            except (NotFound, StoreError):
+                exp_yaml = ""
+            sweep_yaml = ""
+            sweep_parsed: dict[str, Any] | None = None
+            try:
+                raw_sw = cat.read(sweep_file_uri)
+                sweep_yaml = raw_sw.decode("utf-8", errors="replace")
+                loaded_sw = load_yaml(sweep_yaml)
+                sweep_parsed = loaded_sw if isinstance(loaded_sw, dict) else None
+            except (NotFound, StoreError):
+                sweep_yaml = ""
+        return {
+            "experiment": exp_canon,
+            "pinned": pinned,
+            "writable": not _is_read_only_store(store),
+            "supports_commit": _store_capabilities(store)["supports_commits"],
+            "experiment_yaml": exp_yaml,
+            "experiment_doc": exp_parsed,
+            "sweep_yaml": sweep_yaml,
+            "sweep_doc": sweep_parsed,
+            "grant_id": grant.id,
+        }
+
+    @router.put("/config")
+    @require("catalog.write", resource=_eval_exp_body_resource)
+    async def save_eval_config(
+        payload: SaveEvalConfigPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Validate all config files before writing, then commit experiment.yaml and/or sweep.yaml."""
+        exp_canon = _normalize_exp_uri(payload.experiment)
+        _broker_check(request, principal, action="catalog.write", resource=exp_canon)
+        if payload.experiment_yaml is None and payload.sweep_yaml is None:
+            raise HTTPException(status_code=400, detail="provide experiment_yaml and/or sweep_yaml")
+        with _domain_errors():
+            cat, _ = _open_confined_catalog(request, principal)
+            _, store = _assert_safe_store(cat, exp_canon)
+            if _is_read_only_store(store):
+                raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
+            if payload.experiment_yaml is not None:
+                _, exp_store = _assert_safe_store(cat, f"{exp_canon}/experiment.yaml")
+                if _is_read_only_store(exp_store):
+                    raise HTTPException(
+                        status_code=400, detail=f"store {exp_store.name} ({exp_store.driver}) is read-only"
+                    )
+            if payload.sweep_yaml is not None:
+                _, sw_store = _assert_safe_store(cat, f"{exp_canon}/sweep.yaml")
+                if _is_read_only_store(sw_store):
+                    raise HTTPException(
+                        status_code=400, detail=f"store {sw_store.name} ({sw_store.driver}) is read-only"
+                    )
+            # Validate BOTH experiment_yaml and sweep_yaml completely before writing either file.
+            exp_bytes: bytes | None = None
+            sw_bytes: bytes | None = None
+            lint_out: dict[str, Any] | None = None
+            if payload.experiment_yaml is not None:
+                exp_bytes = payload.experiment_yaml.encode("utf-8")
+                if len(exp_bytes) > _MAX_ASSET_WRITE_BYTES:
+                    raise HTTPException(status_code=413, detail="experiment_yaml exceeds 512 KiB limit")
+                try:
+                    load_yaml(payload.experiment_yaml)
+                    Experiment.from_bytes(exp_bytes, where=f"{exp_canon}/experiment.yaml")
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"invalid experiment.yaml: {exc}") from None
+            if payload.sweep_yaml is not None:
+                sw_bytes = payload.sweep_yaml.encode("utf-8")
+                if len(sw_bytes) > _MAX_ASSET_WRITE_BYTES:
+                    raise HTTPException(status_code=413, detail="sweep_yaml exceeds 512 KiB limit")
+                lint_res = _authorize_and_lint_sweep(request, principal, cat, payload.sweep_yaml)
+                lint_out = lint_res.to_dict()
+                if not lint_res.ok:
+                    raise HTTPException(
+                        status_code=400,
+                        detail={"message": "sweep.yaml failed lint checks", "issues": lint_out["issues"]},
+                    )
+            if exp_bytes is not None:
+                cat.put(f"{exp_canon}/experiment.yaml", exp_bytes)
+            if sw_bytes is not None:
+                cat.put(f"{exp_canon}/sweep.yaml", sw_bytes)
+            fallback = f"{exp_canon}/experiment.yaml" if exp_bytes is not None else f"{exp_canon}/sweep.yaml"
+            pinned = _commit_if_supported(
+                cat, exp_canon, payload.message or "update experiment config", fallback_uri=fallback
+            )
+        return {
+            "experiment": exp_canon,
+            "pinned": pinned,
+            "lint": lint_out,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/assets")
+    @require("catalog.read", resource=_eval_uri_query_resource)
+    async def read_scoped_asset(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Read one scoped prompt://, skill://, or answer:// text file for editing."""
+        clean = uri.strip()
+        if not clean or _BAD_URI_CHARS_RE.search(clean):
+            raise HTTPException(status_code=400, detail="invalid asset URI")
+        try:
+            parsed = parse(clean)
+        except UriError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        if parsed.scheme not in _SCOPED_ASSET_SCHEMES:
+            raise HTTPException(status_code=400, detail="asset URI must use prompt://, skill:// or answer://")
+        canon = str(parsed.with_selector(None))
+        _broker_check(request, principal, action="catalog.read", resource=canon)
+        with _domain_errors():
+            cat, _ = _open_confined_catalog(request, principal)
+            _, store = _assert_safe_store(cat, clean)
+            raw = cat.read(clean)
+            if len(raw) > _MAX_ASSET_WRITE_BYTES:
+                raise HTTPException(status_code=413, detail="asset exceeds 512 KiB web editor limit")
+            pinned = str(cat.pin(clean))
+        return {
+            "uri": canon,
+            "pinned": pinned,
+            "content": raw.decode("utf-8", errors="replace"),
+            "size": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "writable": not _is_read_only_store(store),
+            "supports_commit": _store_capabilities(store)["supports_commits"],
+            "grant_id": grant.id,
+        }
+
+    @router.put("/assets")
+    @require("catalog.write", resource=_eval_uri_body_resource)
+    async def write_scoped_asset(
+        payload: SaveScopedAssetPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Commit-on-save a scoped prompt://, skill://, or answer:// file to the catalog."""
+        canon = _validate_scoped_asset_uri(payload.uri)
+        _broker_check(request, principal, action="catalog.write", resource=canon)
+        raw = payload.content.encode("utf-8")
+        if len(raw) > _MAX_ASSET_WRITE_BYTES:
+            raise HTTPException(status_code=413, detail="asset content exceeds 512 KiB limit")
+        parsed = parse(canon)
+        parent_uri = (
+            f"{parsed.scheme}://{parsed.authority}/{'/'.join(parsed.segments[:-1])}"
+            if len(parsed.segments) > 1
+            else canon
+        )
+        with _domain_errors():
+            cat, _ = _open_confined_catalog(request, principal)
+            _, store = _assert_safe_store(cat, canon)
+            if _is_read_only_store(store):
+                raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
+            cat.put(canon, raw)
+            pinned = _commit_if_supported(cat, parent_uri, payload.message or "update asset", fallback_uri=canon)
+        return {
+            "uri": canon,
+            "pinned": pinned,
+            "size": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "grant_id": grant.id,
+        }
+
+    @router.post("/answers/from-run")
+    @require("catalog.write", resource=_eval_uri_body_resource)
+    async def save_answer_from_run(
+        payload: SaveAnswerFromRunPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Promote one run's output/response.txt into a cataloged answer:// reference file."""
+        rid = _validate_run_id(payload.run_id)
+        canon = _validate_scoped_asset_uri(payload.uri, allowed_schemes=frozenset({"answer"}))
+        store = _require_evidence(request)
+        _authorize_eval_target(request, principal, action="evidence.bodies", store=store, run_ids=[rid])
+        _broker_check(request, principal, action="catalog.write", resource=canon)
+        sup: JobSupervisor | None = request.app.state.job_supervisor
+        runs_root = sup.runs_root if sup is not None else None
+        with _domain_errors():
+            cat, _ = _open_confined_catalog(request, principal)
+            _, cstore = _assert_safe_store(cat, canon)
+            if _is_read_only_store(cstore):
+                raise HTTPException(status_code=400, detail=f"store {cstore.name} ({cstore.driver}) is read-only")
+            row = store.run(rid)
+            if row and isinstance(row.get("pinned_bundle"), str) and row["pinned_bundle"]:
+                _assert_safe_store(cat, row["pinned_bundle"])
+            output_text, _ = _read_run_output_and_prompt(store, runs_root, rid, catalog=cat)
+            if output_text is None:
+                raise HTTPException(status_code=404, detail=f"run {rid!r} has no readable output/response.txt")
+            raw = output_text.encode("utf-8")
+            cat.put(canon, raw)
+            parsed = parse(canon)
+            parent_uri = (
+                f"{parsed.scheme}://{parsed.authority}/{'/'.join(parsed.segments[:-1])}"
+                if len(parsed.segments) > 1
+                else canon
+            )
+            pinned = _commit_if_supported(
+                cat, parent_uri, payload.message or f"save reference answer from {rid}", fallback_uri=canon
+            )
+        return {
+            "run_id": rid,
+            "uri": canon,
+            "pinned": pinned,
+            "size": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "grant_id": grant.id,
+        }
+
+    @router.get("/saved-filters")
+    @require("catalog.read", resource=_eval_exp_query_resource)
+    async def list_saved_filters(
+        request: Request,
+        experiment: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List catalog-backed saved filter YAML presets under experiment://.../saved_filters/."""
+        exp_canon = _normalize_exp_uri(experiment)
+        _broker_check(request, principal, action="catalog.read", resource=exp_canon)
+        folder = f"{exp_canon}/saved_filters"
+        items: list[dict[str, Any]] = []
+        with _domain_errors():
+            cat, _ = _open_confined_catalog(request, principal)
+            _, store = _assert_safe_store(cat, folder)
+            try:
+                entries = cat.list(folder)
+            except (NotFound, StoreError):
+                entries = []
+            for entry in entries:
+                if entry.kind != "file" or not entry.uri.segments:
+                    continue
+                fname = entry.uri.segments[-1]
+                if not fname.endswith(".yaml"):
+                    continue
+                stem = fname[:-5]
+                if not _FILTER_NAME_RE.fullmatch(stem):
+                    continue
+                f_uri = f"{folder}/{fname}"
+                try:
+                    _assert_safe_store(cat, f_uri)
+                    doc = load_yaml(cat.read(f_uri).decode("utf-8", errors="replace"))
+                except Exception:
+                    continue
+                if isinstance(doc, dict):
+                    items.append(
+                        {
+                            "name": stem,
+                            "uri": f_uri,
+                            "description": str(doc.get("description") or ""),
+                            "filters": doc.get("filters") if isinstance(doc.get("filters"), dict) else {},
+                            "created_by": doc.get("created_by"),
+                        }
+                    )
+        items.sort(key=lambda x: x["name"])
+        return {
+            "experiment": exp_canon,
+            "writable": not _is_read_only_store(store),
+            "saved_filters": items,
+            "grant_id": grant.id,
+        }
+
+    @router.post("/saved-filters")
+    @require("catalog.write", resource=_eval_exp_body_resource)
+    async def save_filter_preset(
+        payload: SaveFilterPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Write and commit one saved filter YAML preset under experiment://.../saved_filters/<name>.yaml."""
+        exp_canon = _normalize_exp_uri(payload.experiment)
+        name = payload.name.strip()
+        if not _FILTER_NAME_RE.fullmatch(name):
+            raise HTTPException(status_code=400, detail="saved filter name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+        _broker_check(request, principal, action="catalog.write", resource=exp_canon)
+        folder = f"{exp_canon}/saved_filters"
+        f_uri = f"{folder}/{name}.yaml"
+        doc = {
+            "name": name,
+            "description": payload.description.strip(),
+            "created_by": principal.actor,
+            "filters": dict(payload.filters),
+        }
+        raw = yaml.safe_dump(doc, sort_keys=True).encode("utf-8")
+        with _domain_errors():
+            cat, _ = _open_confined_catalog(request, principal)
+            _, store = _assert_safe_store(cat, f_uri)
+            if _is_read_only_store(store):
+                raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
+            cat.put(f_uri, raw)
+            pinned = _commit_if_supported(cat, exp_canon, payload.message or f"save filter {name}", fallback_uri=f_uri)
+        return {
+            "saved_filter": {**doc, "uri": f_uri},
+            "pinned": pinned,
+            "grant_id": grant.id,
+        }
+
+    @router.delete("/saved-filters/{name}")
+    @require("catalog.delete", resource=_eval_exp_query_resource)
+    async def delete_filter_preset(
+        name: str,
+        request: Request,
+        experiment: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Delete one saved filter preset from experiment://.../saved_filters/<name>.yaml."""
+        exp_canon = _normalize_exp_uri(experiment)
+        clean_name = name.strip()
+        if not _FILTER_NAME_RE.fullmatch(clean_name):
+            raise HTTPException(status_code=400, detail="invalid saved filter name")
+        _broker_check(request, principal, action="catalog.delete", resource=exp_canon)
+        f_uri = f"{exp_canon}/saved_filters/{clean_name}.yaml"
+        with _domain_errors():
+            cat, _ = _open_confined_catalog(request, principal)
+            _, store = _assert_safe_store(cat, f_uri)
+            if _is_read_only_store(store):
+                raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
+            cat.delete(f_uri)
+            pinned = _commit_if_supported(cat, exp_canon, f"delete saved filter {clean_name}", fallback_uri=exp_canon)
+        return {"deleted": clean_name, "uri": f_uri, "pinned": pinned, "grant_id": grant.id}
+
+    @router.get("/judges/progression")
+    @require("evidence.read", resource=_eval_exp_query_resource)
+    async def judge_version_progression(
+        request: Request,
+        experiment: str | None = Query(default=None),
+        metric_name: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Aggregate judge scores and human-vs-judge agreement across experiment commit pins."""
+        store = _require_evidence(request)
+        exp_canon, exp_lookup = _clean_exp_query(experiment)
+        _authorize_eval_target(request, principal, action="evidence.read", store=store, experiment=exp_canon)
+        clean_metric = _clean_opt(metric_name)
+
+        cand_ids = store.runs_of_experiment(exp_lookup) if exp_lookup else store.list_runs()
+        run_pin_map: dict[str, str] = {}
+        allowed_ids: set[str] = set()
+        for rid in cand_ids:
+            row = store.run(rid)
+            if row is None or row.get("run_kind") == "dag":
+                continue
+            if not _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[rid]):
+                continue
+            allowed_ids.add(rid)
+            run_pin_map[rid] = str(row.get("experiment_pin") or row.get("experiment_id") or "unpinned")
+
+        human_labels: dict[tuple[str, str], str] = {}
+        buckets: dict[tuple[str, str, str], dict[str, Any]] = {}
+        all_asmts = store.assessments(target_kind="run", experiment=exp_canon, name=clean_metric)
+        for a in all_asmts:
+            rid = str(a["target_id"])
+            if rid not in allowed_ids:
+                continue
+            m_name = str(a["name"])
+            val = a["value"]
+            if a["source"] == "human" and val is not None:
+                human_labels[(rid, m_name)] = str(val).strip().lower()
+
+        for a in all_asmts:
+            rid = str(a["target_id"])
+            if rid not in allowed_ids or a["source"] not in ("judge", "code"):
+                continue
+            m_name = str(a["name"])
+            pin = run_pin_map.get(rid, "unpinned")
+            judge_id = str(a.get("created_by") or a["source"])
+            meta = a.get("metadata") or {}
+            s_min = float(meta.get("scale_min", 0.0)) if isinstance(meta.get("scale_min"), (int, float)) else 0.0
+            s_max = float(meta.get("scale_max", 1.0)) if isinstance(meta.get("scale_max"), (int, float)) else 1.0
+            ns = numeric_score(a["value"], scale_min=s_min, scale_max=s_max)
+            b = buckets.setdefault(
+                (pin, m_name, judge_id),
+                {
+                    "experiment_pin": pin,
+                    "metric_name": m_name,
+                    "judge": judge_id,
+                    "judge_mode": str(meta.get("judge_mode") or a["source"]),
+                    "count": 0,
+                    "_scores": [],
+                    "_pairs": [],
+                    "latest_at": a.get("created_at"),
+                },
+            )
+            b["count"] += 1
+            if a.get("created_at") and (b["latest_at"] is None or str(a["created_at"]) > str(b["latest_at"])):
+                b["latest_at"] = a["created_at"]
+            if ns is not None:
+                b["_scores"].append(ns)
+            if (rid, m_name) in human_labels and a["value"] is not None:
+                b["_pairs"].append((human_labels[(rid, m_name)], str(a["value"]).strip().lower()))
+
+        rows_out: list[dict[str, Any]] = []
+        for b in buckets.values():
+            scores = b["_scores"]
+            pairs = b["_pairs"]
+            kappa_info = cohens_kappa(pairs) if pairs else None
+            rows_out.append(
+                {
+                    "experiment_pin": b["experiment_pin"],
+                    "metric_name": b["metric_name"],
+                    "judge": b["judge"],
+                    "judge_mode": b["judge_mode"],
+                    "count": b["count"],
+                    "mean_score": round(sum(scores) / len(scores), 4) if scores else None,
+                    "pass_rate": round(sum(1 for s in scores if s >= 0.5) / len(scores), 4) if scores else None,
+                    "kappa": kappa_info.get("kappa") if isinstance(kappa_info, dict) else None,
+                    "agreement_pairs": len(pairs),
+                    "latest_at": b["latest_at"],
+                }
+            )
+        rows_out.sort(key=lambda x: (x["metric_name"], x["judge"], str(x["latest_at"] or "")))
+        return {"progression": rows_out, "grant_id": grant.id}
 
     return router

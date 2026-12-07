@@ -43,6 +43,8 @@ def cmd_run(args) -> int:
     extra: dict[str, str] = {}
     if args.app:
         extra["app"] = args.app
+    if args.project:
+        extra["project"] = args.project
     outcome = run_file_sync(
         rf,
         catalog=catalog,
@@ -77,6 +79,7 @@ def cmd_sweep(args) -> int:
         store=store,
         policy=args.policy,
         app=args.app,
+        project=args.project,
         skip_existing=False if args.no_skip_existing else None,
     )
     print(json.dumps(result.to_dict(), indent=2))
@@ -193,6 +196,10 @@ def main(
         "PROVRUN_TELEMETRY_POLICY names, else a policy that approves nothing",
     )
     r.add_argument(
+        "--project",
+        help="the cataloged project URI (project://org/team/env/name) this run belongs to",
+    )
+    r.add_argument(
         "--app",
         help="the cataloged application URI (app://org/team/env/name) this run belongs to",
     )
@@ -209,6 +216,7 @@ def main(
     sw.add_argument("--mode", choices=["strict", "lenient"], help="the evidence mode")
     sw.add_argument("--bundle-scheme", help="the provcat scheme that holds run bundles, for example run")
     sw.add_argument("--policy", help="the operator's telemetry policy file")
+    sw.add_argument("--project", help="the cataloged project URI (project://org/team/env/name) this sweep belongs to")
     sw.add_argument("--app", help="the cataloged application URI this sweep belongs to")
     sw.add_argument(
         "--no-skip-existing",
