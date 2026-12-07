@@ -2,6 +2,7 @@
 
 - `provr run RUNFILE`: run the agent in a run file and print the run ID.
 - `provr sweep SWEEPFILE`: run a setups x questions DAG sweep.
+- `provr judge RUN [RUN ...]`: score completed runs and record assessments.
 - `provr show RUN`: print the events of a run.
 - `provr verify RUN`: check the hash chain, the payloads and the outputs.
 
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -81,6 +83,80 @@ def cmd_sweep(args) -> int:
     return 0 if result.failed == 0 and result.skipped_dependency == 0 else 1
 
 
+def cmd_judge(args) -> int:
+    """Execute the provr judge subcommand and print recorded assessments as JSON."""
+    from provcat import Catalog
+    from provevi import ProveviError, SqliteStore
+
+    from .spec import AgentSpec
+    from .sweep import run_judge_pass_sync
+
+    if not args.store:
+        raise ProveviError("provr judge requires --store sqlite:///path to record assessments")
+    store = provevi.open_store(args.store, create=True)
+    if not isinstance(store, SqliteStore):
+        raise ProveviError("provr judge requires a SQLite store (--store sqlite:///path)")
+
+    target_runs: list[str] = list(args.run_ids or [])
+    if args.experiment:
+        for rid in store.runs_of_experiment(args.experiment):
+            row = store.run(rid)
+            if row is not None and row.get("status") == "completed" and rid not in target_runs:
+                target_runs.append(rid)
+    if not target_runs:
+        raise ProveviError("provr judge needs at least one run ID or --experiment with completed runs")
+
+    evaluator = None
+    judge_spec = None
+    catalog = None
+    if args.contains is not None:
+        needle = args.contains
+
+        def evaluator(text: str, _row: dict) -> tuple[float, str]:
+            """Return 1.0 when needle appears case-insensitively in text."""
+            hit = needle.lower() in text.lower()
+            return (1.0 if hit else 0.0), (f"matched {needle!r}" if hit else f"missing {needle!r}")
+    elif args.regex is not None:
+        try:
+            pattern = re.compile(args.regex)
+        except re.error as exc:
+            raise ProveviError(f"invalid --regex pattern: {exc}") from exc
+
+        def evaluator(text: str, _row: dict) -> tuple[float, str]:
+            """Return 1.0 when the compiled regular expression matches text."""
+            hit = pattern.search(text) is not None
+            return (1.0 if hit else 0.0), (f"matched /{args.regex}/" if hit else f"no match for /{args.regex}/")
+    else:
+        settings: dict[str, object] = {}
+        if args.mock_response is not None:
+            settings["mock_response"] = args.mock_response
+        judge_spec = AgentSpec(
+            name=f"judge-{args.metric}",
+            backend=args.backend,
+            model=args.model,
+            prompt="Grade the candidate run output strictly according to the rubric.",
+            instructions=args.instructions or "Return concise JSON with keys score and rationale.",
+            settings=settings,
+        )
+        catalog = Catalog.open(args.config, tenant=args.tenant)
+
+    recorded = run_judge_pass_sync(
+        store,
+        run_ids=target_runs,
+        metric_name=args.metric,
+        rubric=args.rubric,
+        evaluator=evaluator,
+        judge_spec=judge_spec,
+        catalog=catalog,
+        runs_root=args.runs,
+        actor=args.actor,
+        scale_min=args.scale_min,
+        scale_max=args.scale_max,
+    )
+    print(json.dumps({"metric": args.metric, "count": len(recorded), "assessments": recorded}, indent=2))
+    return 0
+
+
 def cmd_show(args) -> int:
     """Execute the provr show subcommand by delegating to provevi."""
     return provevi.cli.cmd_show(args)
@@ -140,6 +216,24 @@ def main(
         help="execute every cell even when a matching completed run exists in the store",
     )
     sw.set_defaults(fn=cmd_sweep)
+    jd = sub.add_parser("judge", help="score completed runs with a deterministic rule or LLM judge")
+    jd.add_argument("run_ids", nargs="*", metavar="RUN", help="target run IDs to evaluate")
+    jd.add_argument("--experiment", metavar="URI", help="evaluate all completed runs of this experiment URI")
+    jd.add_argument("--metric", required=True, help="assessment metric name, such as accuracy or grounded")
+    jd.add_argument("--rubric", default="", help="grading rubric text recorded in assessment metadata")
+    mode_grp = jd.add_mutually_exclusive_group(required=True)
+    mode_grp.add_argument("--contains", help="deterministic case-insensitive substring check")
+    mode_grp.add_argument("--regex", help="deterministic regular-expression check")
+    mode_grp.add_argument("--model", help="LLM judge model identifier, such as openai/gpt-4o-mini")
+    jd.add_argument("--backend", default="litellm", help="agent backend for --model judges (default litellm)")
+    jd.add_argument("--instructions", help="optional system instructions for --model judges")
+    jd.add_argument("--mock-response", help="optional mock response for offline --model judge testing")
+    jd.add_argument("--config", help="the provcat configuration for --model judges")
+    jd.add_argument("--tenant", help="the provcat tenant for --model judges")
+    jd.add_argument("--actor", default="judge@local", help="actor recorded on judge runs and assessments")
+    jd.add_argument("--scale-min", type=float, default=0.0, help="lower bound of numeric score scale (default 0.0)")
+    jd.add_argument("--scale-max", type=float, default=1.0, help="upper bound of numeric score scale (default 1.0)")
+    jd.set_defaults(fn=cmd_judge)
     s = sub.add_parser("show", help="print the events of a run")
     s.add_argument("run")
     s.set_defaults(fn=cmd_show)

@@ -91,12 +91,22 @@ def _build_mlflow_policy(tracking_uri: str, level: str) -> TelemetryPolicy:
 
 
 def _redact_mlflow_tracking_uri(uri: str) -> str:
-    """Redact local SQLite directory paths from an MLflow tracking URI before returning it to clients."""
-    parts = urlsplit(uri)
+    """Redact local SQLite paths and embedded database credentials from an MLflow tracking URI."""
+    try:
+        safe = normal_endpoint(uri)
+    except ProveviError:
+        parts = urlsplit(uri)
+        if parts.scheme == "sqlite":
+            name = Path(parts.path).name or "mlflow.db"
+            return f"sqlite:///{name}"
+        host = parts.hostname or ""
+        port = f":{parts.port}" if parts.port else ""
+        return f"{parts.scheme}://{host}{port}{parts.path}" if parts.scheme else "<redacted>"
+    parts = urlsplit(safe)
     if parts.scheme == "sqlite":
         name = Path(parts.path).name or "mlflow.db"
         return f"sqlite:///{name}"
-    return uri
+    return safe
 
 
 def _sanitize_mlflow_error(

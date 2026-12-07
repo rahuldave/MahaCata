@@ -15,6 +15,7 @@ import { buildBreadcrumbs, type RouteState } from "../urlState";
 import { AppsView } from "./AppsView";
 import { Breadcrumbs } from "./Breadcrumbs";
 import { DataView } from "./DataView";
+import { EvalWorkbenchView } from "./EvalWorkbenchView";
 import { ExperimentsView } from "./ExperimentsView";
 import { RunsView } from "./RunsView";
 import { SystemsView } from "./SystemsView";
@@ -231,6 +232,16 @@ export function AppShell({
 
                 <button
                   type="button"
+                  onClick={() => onNavigate("/evaluations")}
+                  className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
+                >
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Evaluations</p>
+                  <p className="mt-2 text-sm font-semibold text-indigo-300">Leaderboard, Sweeps &amp; Arena</p>
+                  <p className="mt-1 text-xs text-indigo-400">Scores, cost, &kappa; &amp; Elo &rarr;</p>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => onNavigate("/data")}
                   className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
                 >
@@ -264,6 +275,19 @@ export function AppShell({
               appFilter={route.expAppFilter}
               defaultOrg={session.principal.org}
               defaultActor={session.principal.actor}
+              searchQuery={route.q}
+              onNavigate={onNavigate}
+              onAuthExpired={onAuthExpired}
+            />
+          )}
+
+          {route.section === "evaluations" && (
+            <EvalWorkbenchView
+              initialTab={route.evalTab}
+              initialExperiment={route.evalExperiment}
+              defaultOrg={session.principal.org}
+              defaultActor={session.principal.actor}
+              mlflowConfigured={Boolean(health?.mlflow_configured)}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}

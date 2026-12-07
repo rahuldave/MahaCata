@@ -34,6 +34,7 @@ __all__ = [
     "SweepSetup",
     "SweepSpec",
     "run_judge_pass",
+    "run_judge_pass_sync",
     "run_sweep",
     "run_sweep_sync",
     "topological_questions",
@@ -765,6 +766,8 @@ async def run_judge_pass(
     actor: str = "judge@local",  # Actor recorded on judge runs and assessments
     scale_min: float = 0.0,  # Lower bound of numeric score scale
     scale_max: float = 1.0,  # Upper bound of numeric score scale
+    max_response_bytes: int = 256 * 1024,  # Maximum bytes read from each run's output/response.txt
+    on_assessment: Callable[[dict[str, Any]], None] | None = None,  # Optional progress callback per recorded assessment
 ) -> list[dict[str, Any]]:  # Recorded provevi assessment rows
     """Score a batch of runs with a deterministic evaluator or an LLM judge run and write assessments."""
     if (evaluator is None) == (judge_spec is None):
@@ -784,7 +787,8 @@ async def run_judge_pass(
         resp_file = _safe_response_path(rfolder)
         if resp_file is None:
             raise ProveviError(f"run {rid!r} has no readable output/response.txt")
-        response_text = resp_file.read_text(encoding="utf-8", errors="replace")
+        with resp_file.open("rb") as fh:
+            response_text = fh.read(max_response_bytes).decode("utf-8", errors="replace")
 
         if evaluator is not None:
             score_val, rationale = evaluator(response_text, row)
@@ -802,6 +806,8 @@ async def run_judge_pass(
                 metadata=meta,
             )
             recorded.append(asmt)
+            if on_assessment is not None:
+                on_assessment(asmt)
             continue
 
         assert judge_spec is not None
@@ -856,4 +862,14 @@ async def run_judge_pass(
             },
         )
         recorded.append(asmt)
+        if on_assessment is not None:
+            on_assessment(asmt)
     return recorded
+
+
+def run_judge_pass_sync(
+    store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+    **kwargs: Any,  # Forwarded to run_judge_pass()
+) -> list[dict[str, Any]]:  # Recorded provevi assessment rows
+    """Synchronous wrapper around ``run_judge_pass()`` for CLI and scripting use."""
+    return asyncio.run(run_judge_pass(store, **kwargs))

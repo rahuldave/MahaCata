@@ -519,7 +519,7 @@ A run that provrun cancelled ends with `run_failed`, whose error is `CancelledEr
 
 ## The command `prove`
 
-`prove` reads and checks. provrun writes the runs. The one command that writes, `prove mlflow`, writes only the copy in MLflow.
+`prove` reads and checks immutable runs written by provrun. Commands that write record companion evaluation rows (`prove assess`, `prove pairwise`) or copy a sealed run into MLflow (`prove mlflow`), leaving run evidence untouched.
 
 | Command | What it does |
 |---|---|
@@ -539,6 +539,13 @@ A run that provrun cancelled ends with `run_failed`, whose error is `CancelledEr
 | `prove verify RUN` | Checks the evidence, the outputs, the committed bundle, and the experiment that the run names, at its pin. It takes `--config`, `--tenant`, `--bundle` and `--require-bundle`, as `provr verify` does. |
 | `prove mlflow RUN` | Copies a sealed run into MLflow, at the place that `MLFLOW_TRACKING_URI` names and the policy approves. It takes `--policy FILE`. |
 | `prove ui` | Opens MLflow's viewer on the `sqlite` store's own file, on 127.0.0.1. It takes `--port`. |
+| `prove assess add TARGET_ID --name METRIC --value VALUE` | Records an assessment on a run or span in SQLite (`--target-kind`, `--rationale`, `--source`, `--created-by`, `--scale-min`, `--scale-max`, `--rubric`, `--json`). |
+| `prove assess list` | Lists assessments from SQLite (`--run`, `--target-kind`, `--target-id`, `--name`, `--source`, `--experiment`, `--json`). |
+| `prove assess delete ID` | Deletes one assessment by ID from SQLite (`--json`). |
+| `prove pairwise add RUN_A RUN_B --winner OUTCOME --question KEY` | Records a blind pairwise vote (`a`, `b`, `tie` or `both_bad`) in SQLite (`--experiment`, `--rationale`, `--created-by`, `--json`). |
+| `prove pairwise list` | Lists pairwise votes from SQLite (`--experiment`, `--question`, `--run`, `--json`). |
+| `prove elo` | Computes chronological Elo ratings from pairwise votes (`--experiment`, `--group-by agent\|model\|run`, `--json`). |
+| `prove summary` | Summarizes run counts, tokens, USD cost, cache savings, latency percentiles and Cohen's kappa (`--org`, `--domain`, `--env`, `--app`, `--experiment`, `--actor`, `--json`). |
 
 `--store URI` chooses the store, before the command, as in `prove --store sqlite:///evidence.db runs`. The default is the file store under the runs root. The file store has no index of runs, so `--reading`, `--experiment`, `--app`, `--agent`, `experiments`, `experiment`, `agents`, `agent` and `access` need a `sqlite` store.
 

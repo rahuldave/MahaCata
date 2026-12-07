@@ -68,6 +68,7 @@ To call another model, change `model` in the run file, and set the key of its pr
 |---|---|
 | `provr run RUNFILE` | Runs the agent in a run file, and prints the summary as JSON, with the run ID, the status and the run folder. |
 | `provr sweep SWEEPFILE` | Runs a cartesian setups, models and `depends_on` question DAG sweep, reusing matching completed runs in SQLite by default. |
+| `provr judge RUN [RUN ...]` | Scores completed runs with a deterministic check (`--contains`, `--regex`) or an LLM judge (`--model`) and writes assessments to SQLite. |
 | `provr show RUN` | Prints the events of a run, one line for each, as `prove show` does. |
 | `provr verify RUN` | Checks the evidence, the outputs, the committed bundle and the experiment of a run. It calls the same code as `prove verify`. |
 
@@ -91,6 +92,8 @@ These options go before the command name:
 | `--parent-run RUN_ID` | The run that started this one. It must be in the same evidence store, and `run_created` records it. |
 
 `provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--app` and `--no-skip-existing` after the sweep file. It prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
+
+`provr judge` requires `--store sqlite:///path`, `--metric NAME`, at least one target `RUN` (or `--experiment URI`) and one evaluator flag (`--contains SUBSTRING`, `--regex PATTERN` or `--model MODEL`). It accepts `--rubric`, `--actor`, `--scale-min`, `--scale-max` and (for `--model`) `--backend`, `--instructions`, `--mock-response`, `--config` and `--tenant`. It writes assessments to `provevi_assessments` and prints JSON with `metric`, `count` and `assessments`.
 
 `provr verify` takes `--config`, `--tenant`, `--bundle URI` and `--require-bundle` after the run, as `prove verify` does. [provevi's page](provevi.md#the-command-prove) says what each one does.
 

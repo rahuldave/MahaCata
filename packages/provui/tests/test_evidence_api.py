@@ -395,7 +395,7 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                 # 1. Health reports phase=4 and mlflow_configured=True.
                 health = (await client.get("/api/v1/system/health", headers=headers)).json()
-                assert health["phase"] == 4 and health["mlflow_configured"] is True
+                assert health["phase"] == 5 and health["mlflow_configured"] is True
 
                 # 2. Tour explicit app_uri & non-hardcoded fallback branches.
                 t_explicit = await client.post(

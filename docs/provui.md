@@ -4,11 +4,11 @@ title: provui
 
 `provui` is the unified web server and browser interface for MahaCata. It sits in its own workspace package (`packages/provui`) so web and authentication dependencies stay out of `provcat`, `provrun` and `provevi`.
 
-Phase 1 covers the FastAPI server, the React and TypeScript frontend, authentication, the permission broker, the `@require(...)` route guard and the `provu` CLI. Phase 2 adds the noun-first UI (`/apps`, `/experiments`, `/experiments/compare`, `/data`, `/runs/{run_id}`, `/audit` and `/systems`) with breadcrumbs, the config-backed `apps:` registry, experiment and run inspection, the live Permissions panel, reverse lineage and `provu seed-demo`. Phase 3 adds the persistent SQLite job queue, out-of-process worker subprocesses for runs and allowlisted tours, live SSE streams, guided and YAML run launchers, pinned re-runs, experiment authoring and version diffs, and the agents registry. Phase 4 adds the seven-tab Run Evidence workspace with external bundle verification, SHA-256 payload inspection, span waterfalls, output artifact previews, telemetry governance, MLflow export and policy-filtered replay.
+Phase 1 covers the FastAPI server, the React and TypeScript frontend, authentication, the permission broker, the `@require(...)` route guard and the `provu` CLI. Phase 2 adds the noun-first UI (`/apps`, `/experiments`, `/experiments/compare`, `/data`, `/runs/{run_id}`, `/audit` and `/systems`) with breadcrumbs, the config-backed `apps:` registry, experiment and run inspection, the live Permissions panel, reverse lineage and `provu seed-demo`. Phase 3 adds the persistent SQLite job queue, out-of-process worker subprocesses for runs and allowlisted tours, live SSE streams, guided and YAML run launchers, pinned re-runs, experiment authoring and version diffs, and the agents registry. Phase 4 adds the seven-tab Run Evidence workspace with external bundle verification, SHA-256 payload inspection, span waterfalls, output artifact previews, telemetry governance, MLflow export and policy-filtered replay. Phase 5 adds the four-tab Evaluation Workbench (`/evaluations`) with leaderboards, offline cost and cache savings, out-of-process `sweep`, `judge` and `mlflow_copy` workers, inline human grading, Cohen's kappa agreement, blind pairwise A/B voting, Elo rankings and `provu seed-demo --profile workbench`.
 
 ## Architecture
 
-The Python server exposes versioned JSON endpoints under `/api/v1`, authentication routes under `/auth` and a History API fallback for bookmarkable frontend paths. The frontend in `packages/provui/frontend` uses React, TypeScript, Vite and Tailwind with path-based routes (`/`, `/apps/...`, `/experiments/...`, `/experiments/compare`, `/data/...`, `/runs/{run_id}`, `/audit`, `/systems`) and clickable breadcrumbs on every page. Tutorials and tours are registered as cataloged apps whose experiments have `type: tutorial` or `type: tour`, so tutorial views load directly from the evidence database. Data pages show datasets, folders, previews and lineage. Physical store URIs, `files://` paths and resolution traces appear in an **Implementation** tab and under `/systems`.
+The Python server exposes versioned JSON endpoints under `/api/v1`, authentication routes under `/auth` and a History API fallback for bookmarkable frontend paths. The frontend in `packages/provui/frontend` uses React, TypeScript, Vite and Tailwind with path-based routes (`/`, `/apps/...`, `/experiments/...`, `/experiments/compare`, `/evaluations`, `/data/...`, `/runs/{run_id}`, `/audit`, `/systems`) and clickable breadcrumbs on every page. Tutorials and tours are registered as cataloged apps whose experiments have `type: tutorial` or `type: tour`, so tutorial views load directly from the evidence database. Data pages show datasets, folders, previews and lineage. Physical store URIs, `files://` paths and resolution traces appear in an **Implementation** tab and under `/systems`.
 
 - **`AuthProvider` and `PasswordFileAuthProvider`** verify credentials and turn an HTTP request into a `Principal`. Stored passwords use `scrypt` with a random per-user salt, and the server rejects plaintext passwords at startup.
 - **`PermissionBroker` and `AllowAllBroker`** evaluate every protected API action and return a `provrun.access.Grant`. `AllowAllBroker` grants all authenticated actions, writes a structured entry to the audit log and delegates run-time URI grants to `provrun.access.StubBroker`.
@@ -21,11 +21,11 @@ Every `Principal` has one or more roles from `ROLES`.
 
 | Role | Default focus |
 |---|---|
-| `researcher` | Experiments, version diffs, active runs, pinned inputs and token metrics. |
+| `researcher` | Experiments, sweeps, evaluations, active runs, pinned inputs and cost metrics. |
 | `user` | Ready-to-run agents, simple run launcher, recent answers and cited inputs. |
 | `systems` | Configured stores, cache stats, active jobs, telemetry routes and library versions. |
-| `compliance` | Verification health, tamper alerts, access grants and denials, and reverse lineage. |
-| `executive` | Cross-project run counts, completion and verification rates, and usage rollups. |
+| `compliance` | Verification health, assessments, tamper alerts, access grants and reverse lineage. |
+| `executive` | Cross-project run counts, composite scores, cost rollups and verification rates. |
 
 ## Manage users with `provu`
 
@@ -83,7 +83,7 @@ uv run provu serve --port 8000 \
   --evidence-db /tmp/provui-demo/evidence.db
 ```
 
-The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type, `tutorial` and `tour` experiments, executes real runs, writes them to `evidence.db` and checks every run with `verify_run()`.
+The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type, `tutorial` and `tour` experiments, executes real runs, writes them to `evidence.db` and checks every run with `verify_run()`. Pass `--profile workbench` to also seed multi-backend catalog stores (versioned S3, rooted `file`, `lakefs`, read-only `github` and `hf`), a two-step `depends_on` DAG sweep across three models, human and judge assessments with non-trivial Cohen's kappa and blind pairwise votes.
 
 ## Configuration variables
 
@@ -141,3 +141,7 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 - `POST /api/v1/evidence/runs/{run_id}/verify` (`evidence.verify`) runs `verify_run()` with optional external `bundle` URI and `require_bundle` zero-trust checks.
 - `POST /api/v1/evidence/runs/{run_id}/mlflow` (`evidence.export`) copies a verified run to the server-configured MLflow destination through `provevi.mlflow_copy.copy_run()`.
 - `GET /api/v1/evidence/runs/{run_id}/replay` (`evidence.read`, plus `evidence.bodies` for `bodies`) returns verified replay items from `provevi.live.replay()` at `names`, `usage` or `bodies`.
+- `GET /api/v1/evals/summary` (`run.read`) and `GET /api/v1/evals/leaderboard` (`run.read`) return filtered cost, cache savings, latency percentiles, composite scores, Elo rankings and Cohen's kappa agreement.
+- `GET /api/v1/evals/assessments` (`evidence.read`, plus `evidence.bodies` for run snippets), `POST /api/v1/evals/assessments` (`eval.write`) and `DELETE /api/v1/evals/assessments/{assessment_id}` (`eval.write`) list, record and remove human or automated assessments.
+- `GET /api/v1/evals/pairwise` (`evidence.read`, plus `evidence.bodies` for blind candidate outputs), `POST /api/v1/evals/pairwise` (`eval.write`) and `GET /api/v1/evals/elo` (`evidence.read`) serve unvoted blind A/B pairs, record votes and rank Elo ratings.
+- `POST /api/v1/evals/sweeps` (`run.create`), `POST /api/v1/evals/judges` (`eval.write`, `evidence.bodies`, plus `run.create` for LLM judges) and `POST /api/v1/evals/mlflow-batch` (`evidence.export`, plus `evidence.bodies` for `bodies`) enqueue out-of-process `sweep`, `judge` and `mlflow_copy` worker jobs with SSE progress.

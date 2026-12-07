@@ -44,7 +44,8 @@ uv run provu seed-demo \
   --dir "$WORK_DIR/demo" \
   --s3-endpoint "http://127.0.0.1:${S3_PORT}" \
   --org acme \
-  --env dev
+  --env dev \
+  --profile workbench
 
 echo "==> Creating test user via provu user add"
 uv run provu user add \
@@ -77,7 +78,7 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 
-echo "==> Exercising all Phase 1-4 API paths and real repo tour over HTTP"
+echo "==> Exercising all Phase 1-5 API paths and real repo tour over HTTP"
 uv run python - "$UI_PORT" <<'PY'
 import json, sys, time, httpx
 
@@ -92,7 +93,7 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
     me = c.get("/auth/me", headers=hdrs)
     assert me.status_code == 200 and me.json()["principal"]["org"] == "acme"
     health = c.get("/api/v1/system/health", headers=hdrs).json()
-    assert health["phase"] == 4 and health["jobs_configured"] is True
+    assert health["phase"] == 5 and health["jobs_configured"] is True
 
     # 2. Catalog, Apps, Experiments & Diff
     assert c.get("/api/v1/catalog/config", headers=hdrs).status_code == 200
@@ -162,7 +163,41 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
         rep = c.get(f"/api/v1/evidence/runs/{rid}/replay?level={lvl}", headers=hdrs)
         assert rep.status_code == 200 and rep.json()["total"] >= 1
 
-    # 5. Real repository walkthrough tour execution
+    # 5. Phase 5 Evaluation Workbench: summary, leaderboard, assessments, pairwise arena, Elo, sweep & judge jobs
+    wb_exp = "experiment://acme/eval/dev/filing/dag-benchmark"
+    lb = c.get("/api/v1/evals/leaderboard", params={"experiment": wb_exp}, headers=hdrs)
+    assert lb.status_code == 200 and len(lb.json()["rows"]) >= 3, lb.text
+    pw = c.get("/api/v1/evals/pairwise", params={"experiment": wb_exp}, headers=hdrs)
+    assert pw.status_code == 200 and pw.json()["next_pair"] is not None, pw.text
+    pair = pw.json()["next_pair"]
+    vote = c.post(
+        "/api/v1/evals/pairwise",
+        json={
+            "run_a": pair["candidate_a"]["run_id"],
+            "run_b": pair["candidate_b"]["run_id"],
+            "winner": "a",
+            "experiment": pair["experiment"],
+            "question_key": pair["question_key"],
+            "rationale": "Smoke blind vote",
+        },
+        headers=hdrs,
+    )
+    assert vote.status_code == 201 and len(vote.json()["elo"]) >= 2, vote.text
+    jd = c.post(
+        "/api/v1/evals/judges",
+        json={"run_ids": [rid], "metric_name": "smoke_contains", "mode": "contains", "contains": "Smoke"},
+        headers=hdrs,
+    )
+    assert jd.status_code == 202, jd.text
+    jd_id = jd.json()["job"]["job_id"]
+    for _ in range(80):
+        jj = c.get(f"/api/v1/jobs/{jd_id}", headers=hdrs).json()["job"]
+        if jj["status"] in {"completed", "failed", "error", "cancelled"}:
+            break
+        time.sleep(0.25)
+    assert jj["status"] == "completed", jj
+
+    # 6. Real repository walkthrough tour execution
     tr = c.post("/api/v1/tours/provcat-tutorial/run", json={"online": False}, headers=hdrs)
     assert tr.status_code == 202 and tr.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
     tjid = tr.json()["job_id"]
@@ -172,5 +207,5 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
             break
         time.sleep(0.5)
     assert tj["status"] == "completed" and tj["exit_code"] == 0, tj
-    print("ALL PHASE 1-4 SYSTEM SMOKE CHECKS PASSED!")
+    print("ALL PHASE 1-5 SYSTEM SMOKE CHECKS PASSED!")
 PY

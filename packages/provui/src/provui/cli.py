@@ -133,6 +133,12 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
     )
     seed_cmd.add_argument("--org", default="acme", help="Organization segment used in demo URIs (default: acme).")
     seed_cmd.add_argument("--env", default="dev", help="Environment segment used in demo URIs (default: dev).")
+    seed_cmd.add_argument(
+        "--profile",
+        choices=["default", "workbench"],
+        default="default",
+        help="Seed profile: default (Phase 3/4 demo) or workbench (Phase 5 multi-backend eval workbench).",
+    )
     return parser
 
 
@@ -218,6 +224,7 @@ def main(
                 s3_endpoint=args.s3_endpoint,
                 org=args.org,
                 env=args.env,
+                profile=args.profile,
             )
             print(
                 f"seeded {len(summary['apps'])} apps, {len(summary['experiments'])} experiments and "

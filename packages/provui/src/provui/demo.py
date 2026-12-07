@@ -20,7 +20,7 @@ from provevi import (
     write_app,
     write_experiment,
 )
-from provrun import AgentSpec, InputSpec, run_agent
+from provrun import AgentSpec, InputSpec, SweepSpec, run_agent, run_judge_pass_sync, run_sweep_sync
 
 from .errors import ProvuiError
 from .tours import list_tours, tour_app_uri, tour_to_app_manifest
@@ -60,17 +60,21 @@ def seed_demo(
     s3_endpoint: str,  # Versioned S3 endpoint URL (for example http://127.0.0.1:5055 for moto_server)
     org: str = "acme",  # Organization segment used in demo URIs
     env: str = "dev",  # Environment segment used in demo URIs
+    profile: str = "default",  # Seed profile: "default" or "workbench"
     environ: Mapping[str, str] | None = None,  # Optional env override for AWS credentials
 ) -> dict[str, Any]:  # Summary with catalog path, evidence DB path, apps, experiments and verified runs
     """Bootstrap a complete MahaCata demo workspace from scratch with real verified runs.
 
     Creates versioned S3 buckets at ``s3_endpoint`` and writes a clean ``provcat.yaml``
-    with data, experiment and run schemes plus config-backed ``apps``. It then commits
-    datasets and ``experiment.yaml`` manifests, runs ``provrun`` into SQLite and verifies
-    every run.
+    with data, experiment and run schemes plus config-backed ``apps``. When
+    ``profile="workbench"``, it also adds multi-backend stores (rooted file, lakeFS,
+    read-only GitHub and Hugging Face entries), a depends_on DAG sweep, human and
+    judge assessments and blind pairwise A/B votes.
     """
     if not s3_endpoint.strip():
         raise ProvuiError("s3_endpoint is required to seed a versioned demo workspace")
+    if profile not in {"default", "workbench"}:
+        raise ProvuiError(f"unsupported seed profile {profile!r}; expected 'default' or 'workbench'")
     root = Path(target_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
 
@@ -151,6 +155,41 @@ def seed_demo(
             },
             "cache": {"root": str(cache_root)},
         }
+        if profile == "workbench":
+            rubrics_dir = root / "rubrics"
+            rubrics_dir.mkdir(parents=True, exist_ok=True)
+            (rubrics_dir / "accuracy.md").write_text(
+                "# Accuracy Rubric\n\nScore 1.0 when both Q4 revenue ($45M) and operating margin (19%) are cited.\n",
+                encoding="utf-8",
+            )
+            (rubrics_dir / "grounded.md").write_text(
+                "# Groundedness Rubric\n\nScore true when every numeric claim matches the staged source filing.\n",
+                encoding="utf-8",
+            )
+            base_cfg["stores"].update(
+                {
+                    "local-rubrics": {"driver": "file", "root": str(rubrics_dir)},
+                    "lakefs-demo": {"driver": "lakefs", "endpoint_url": "http://127.0.0.1:8001"},
+                    "github-public": {"driver": "github"},
+                    "hf-public": {"driver": "hf"},
+                }
+            )
+            base_cfg["schemes"]["rubric"] = {
+                "parts": ["org", "domain", "env"],
+                "rest": "path",
+                "target": "local-rubrics:///{path}",
+            }
+            base_cfg["entries"].update(
+                {
+                    f"rubric://{org}/eval/{env}/accuracy.md": {"target": "local-rubrics:///accuracy.md"},
+                    f"rubric://{org}/eval/{env}/grounded.md": {"target": "local-rubrics:///grounded.md"},
+                    f"data://{org}/lake/{env}": {"target": f"lakefs-demo://{org}-lake/main/evals"},
+                    "data://public/github/dev/docs": {"target": "github-public://rahuldave/MahaCata/main/docs"},
+                    "data://public/hf/dev/benchmarks": {
+                        "target": "hf-public://datasets/mahacata-synthetic/eval-sample"
+                    },
+                }
+            )
         cfg_path.write_text(yaml.safe_dump(base_cfg, sort_keys=False), encoding="utf-8")
         source = YamlConfig(cfg_path, writable=True)
         cat = Catalog.open(source, cache_root=cache_root)
@@ -385,7 +424,246 @@ def seed_demo(
                 raise ProvuiError(f"seeded run {outcome.run_id} failed verification: {chk.problems}")
             run_ids.append(outcome.run_id)
 
+        assessments_created = 0
+        pairwise_created = 0
+        if profile == "workbench":
+            wb_app_uri = f"app://{org}/eval/{env}/filing-workbench"
+            wb_exp_uri = f"experiment://{org}/eval/{env}/filing/dag-benchmark"
+            alt_org = "beacon" if org == "acme" else f"{org}-labs"
+            alt_exp_uri = f"experiment://{alt_org}/eval/{env}/filing/cross-org-check"
+            rubric_uri = f"rubric://{org}/eval/{env}/accuracy.md"
+
+            write_app(
+                cat,
+                wb_app_uri,
+                AppManifest(
+                    kind="agent",
+                    description="Multi-model filing extraction and verification benchmark workbench.",
+                    owner="alice@acme.example",
+                    default_experiment=wb_exp_uri,
+                    canary_experiments=(),
+                    experiments=(wb_exp_uri,),
+                    agents=(
+                        f"{org}/eval/{env}/extractor-mini",
+                        f"{org}/eval/{env}/extractor-sonnet",
+                        f"{org}/eval/{env}/extractor-gpt4o",
+                    ),
+                    entrypoint="packages/provrun/examples/file-run.yaml",
+                    supports_online=False,
+                ),
+            )
+            apps_registered.append(wb_app_uri)
+
+            write_experiment(
+                cat,
+                wb_exp_uri,
+                Experiment(
+                    kind="agent-eval",
+                    description="Two-step depends_on DAG sweep comparing three models on Q4 filing extraction.",
+                    inputs=(report_uri, rubric_uri),
+                    metrics=("accuracy", "grounded", "contains_45m"),
+                    app=wb_app_uri,
+                    type="filing-dag",
+                ),
+                "Seed Phase 5 workbench DAG benchmark",
+            )
+            experiments_created.append(wb_exp_uri)
+
+            alt_report_uri = f"data://{alt_org}/demo/{env}/reports/revenue-q4.txt"
+            alt_reports_folder = f"data://{alt_org}/demo/{env}/reports"
+            cat.put(
+                alt_report_uri,
+                b"Beacon Q4 2025 restated revenue was 45 million.\nOperating margin was 19%.\n",
+            )
+            cat.commit(alt_reports_folder, "Seed secondary org Q4 report")
+
+            write_experiment(
+                cat,
+                alt_exp_uri,
+                Experiment(
+                    kind="agent-eval",
+                    description="Secondary synthetic org experiment for cross-org executive rollups.",
+                    inputs=(alt_report_uri,),
+                    metrics=("accuracy",),
+                    app=None,
+                    type="filing-dag",
+                ),
+                "Seed secondary org benchmark",
+            )
+            experiments_created.append(alt_exp_uri)
+
+            # Execute a real 3-setup x 2-question depends_on DAG sweep via run_sweep_sync().
+            sweep_spec = SweepSpec.from_dict(
+                {
+                    "run": {
+                        "org": org,
+                        "domain": "eval",
+                        "env": env,
+                        "actor": "alice@acme.example",
+                        "bundle_scheme": "run",
+                    },
+                    "app": wb_app_uri,
+                    "experiment": wb_exp_uri,
+                    "setups": [
+                        {
+                            "name": "extractor-mini",
+                            "backend": "litellm",
+                            "model": "openai/gpt-4o-mini",
+                            "instructions": "Extract revenue and operating margin concisely.",
+                        },
+                        {
+                            "name": "extractor-sonnet",
+                            "backend": "litellm",
+                            "model": "anthropic/claude-sonnet-4",
+                            "instructions": "Extract revenue and margin with explicit restatement citation.",
+                        },
+                        {
+                            "name": "extractor-gpt4o",
+                            "backend": "litellm",
+                            "model": "openai/gpt-4o",
+                            "instructions": "Extract structured revenue figures and verify against source.",
+                        },
+                    ],
+                    "questions": [
+                        {
+                            "id": "extract-metrics",
+                            "prompt": "Extract restated Q4 2025 revenue and operating margin from the filing.",
+                            "inputs": [report_uri, rubric_uri],
+                            "mock_response": "Restated Q4 2025 revenue was $45M with a 19% operating margin.",
+                        },
+                        {
+                            "id": "verify-summary",
+                            "prompt": "Verify the extracted Q4 figures and produce a two-line audit summary.",
+                            "depends_on": ["extract-metrics"],
+                            "mock_response": "Verified against filing: Q4 revenue is $45M and operating margin is 19%.",
+                        },
+                    ],
+                }
+            )
+            sweep_res = run_sweep_sync(sweep_spec, catalog=cat, runs_root=runs_root, store=store)
+            sweep_rids: list[str] = []
+            for cell in sweep_res.cells:
+                if cell.status != "completed" or cell.run_id is None:  # pragma: no cover - defensive mock guard
+                    raise ProvuiError(f"workbench sweep cell {cell.setup}/{cell.question} failed: {cell.error}")
+                sweep_rids.append(cell.run_id)
+                run_ids.append(cell.run_id)
+
+            # Add one secondary-researcher / secondary-org run so multi-org & multi-actor filters shine.
+            alt_outcome = asyncio.run(
+                run_agent(
+                    AgentSpec(
+                        name="beacon-auditor",
+                        backend="litellm",
+                        model="openai/gpt-4o-mini",
+                        instructions="Audit filing figures concisely.",
+                        prompt="Confirm Q4 revenue and operating margin.",
+                        inputs=(InputSpec(alt_report_uri),),
+                        settings={"mock_response": "Confirmed Q4 revenue $45M and 19% margin."},
+                    ),
+                    catalog=cat,
+                    runs_root=runs_root,
+                    org=alt_org,
+                    domain="eval",
+                    env=env,
+                    actor="carol@beacon.example",
+                    store=store,
+                    experiment=alt_exp_uri,
+                    bundle_scheme="run",
+                )
+            )
+            if alt_outcome.status != "completed":  # pragma: no cover - defensive mock guard
+                raise ProvuiError(f"workbench secondary org run failed: {alt_outcome.error}")
+            run_ids.append(alt_outcome.run_id)
+
+            # Record deterministic rule assessments via run_judge_pass_sync (source="code").
+            code_asmts = run_judge_pass_sync(
+                store,
+                run_ids=sweep_rids,
+                metric_name="contains_45m",
+                rubric="Check whether restated $45M figure appears in response.",
+                evaluator=lambda txt, _r: (1.0 if "45m" in txt.lower() else 0.0, "checked $45M citation"),
+                runs_root=runs_root,
+                actor="rule-checker@acme.example",
+            )
+            assessments_created += len(code_asmts)
+
+            # Record human + judge accuracy and grounded assessments with partial disagreement (non-trivial kappa).
+            human_scores = [0.8, 0.9, 1.0, 1.0, 0.9, 0.8]
+            judge_scores = [0.8, 0.7, 1.0, 1.0, 0.9, 0.6]
+            human_grounded = [True, True, True, True, False, True]
+            judge_grounded = [True, False, True, True, False, True]
+            for idx, rid in enumerate(sweep_rids):
+                store.record_assessment(
+                    target_kind="run",
+                    target_id=rid,
+                    name="accuracy",
+                    value=human_scores[idx],
+                    rationale="Human review of extracted figures and citations.",
+                    source="human",
+                    created_by="bob@acme.example",
+                    metadata={"scale_min": 0.0, "scale_max": 1.0, "rubric": rubric_uri},
+                )
+                store.record_assessment(
+                    target_kind="run",
+                    target_id=rid,
+                    name="accuracy",
+                    value=judge_scores[idx],
+                    rationale="Automated judge grading against accuracy rubric.",
+                    source="judge",
+                    created_by="openai/gpt-4o",
+                    metadata={"scale_min": 0.0, "scale_max": 1.0, "rubric": rubric_uri},
+                )
+                store.record_assessment(
+                    target_kind="run",
+                    target_id=rid,
+                    name="grounded",
+                    value=human_grounded[idx],
+                    rationale="Checked claim alignment with source filing.",
+                    source="human",
+                    created_by="bob@acme.example",
+                )
+                store.record_assessment(
+                    target_kind="run",
+                    target_id=rid,
+                    name="grounded",
+                    value=judge_grounded[idx],
+                    rationale="Automated groundedness check.",
+                    source="judge",
+                    created_by="openai/gpt-4o",
+                )
+                assessments_created += 4
+
+            # Record blind pairwise votes across setups while leaving pairs open for live Arena voting!
+            extract_cells = [c for c in sweep_res.cells if c.question == "extract-metrics" and c.run_id]
+            verify_cells = [c for c in sweep_res.cells if c.question == "verify-summary" and c.run_id]
+            if len(extract_cells) >= 3 and len(verify_cells) >= 3:
+                pairs = [
+                    (extract_cells[0].run_id, extract_cells[1].run_id, "b", "extract-metrics", "Stronger citation."),
+                    (extract_cells[1].run_id, extract_cells[2].run_id, "a", "extract-metrics", "Cleaner summary."),
+                    (verify_cells[0].run_id, verify_cells[2].run_id, "b", "verify-summary", "More complete audit."),
+                    (verify_cells[1].run_id, verify_cells[2].run_id, "tie", "verify-summary", "Equally accurate."),
+                ]
+                for ra, rb, winner, qk, rat in pairs:
+                    assert ra is not None and rb is not None
+                    store.record_pairwise(
+                        run_a=ra,
+                        run_b=rb,
+                        winner=winner,
+                        experiment=wb_exp_uri,
+                        question_key=qk,
+                        rationale=rat,
+                        created_by="bob@acme.example",
+                    )
+                    pairwise_created += 1
+
+            # Verify every workbench run AFTER assessments and pairwise votes are written!
+            for rid in [*sweep_rids, alt_outcome.run_id]:
+                chk = verify_run(runs_root / rid, catalog=cat, store=store, require_bundle=True)
+                if not chk.ok:  # pragma: no cover - defensive verification guard
+                    raise ProvuiError(f"workbench run {rid} failed verification: {chk.problems}")
+
         return {
+            "profile": profile,
             "catalog": str(cfg_path),
             "evidence_db": str(db_path),
             "runs_root": str(runs_root),
@@ -394,6 +672,8 @@ def seed_demo(
             "experiments": experiments_created,
             "runs": run_ids,
             "verified_count": len(run_ids),
+            "assessments_count": assessments_created,
+            "pairwise_count": pairwise_created,
         }
     finally:
         for k, old in prev_aws.items():

@@ -1,6 +1,6 @@
 export type Role = "researcher" | "user" | "systems" | "compliance" | "executive";
 
-export type SectionId = "dashboard" | "apps" | "experiments" | "data" | "audit" | "systems";
+export type SectionId = "dashboard" | "apps" | "experiments" | "evaluations" | "data" | "audit" | "systems";
 
 export const ROLES: readonly Role[] = ["researcher", "user", "systems", "compliance", "executive"];
 
@@ -8,6 +8,7 @@ export const SECTIONS: readonly { id: SectionId; label: string; path: string }[]
   { id: "dashboard", label: "Dashboard", path: "/" },
   { id: "apps", label: "Apps", path: "/apps" },
   { id: "experiments", label: "Experiments", path: "/experiments" },
+  { id: "evaluations", label: "Evaluations", path: "/evaluations" },
   { id: "data", label: "Data", path: "/data" },
   { id: "audit", label: "Audit & Runs", path: "/audit" },
   { id: "systems", label: "Systems", path: "/systems" },
@@ -40,6 +41,8 @@ export interface SystemHealth {
   catalog_location?: string;
   catalog_writable?: boolean;
   evidence_configured?: boolean;
+  jobs_configured?: boolean;
+  mlflow_configured?: boolean;
   principal: Principal;
   grant: {
     id: string;
@@ -635,6 +638,12 @@ export interface LiveFeedItem {
   component?: string;
   data?: Record<string, unknown>;
   exit_code?: number;
+  setup?: string;
+  question?: string;
+  skipped?: boolean;
+  ok?: boolean;
+  error?: string;
+  assessment?: EvalAssessment;
 }
 
 export interface EvidenceEventDetail {
@@ -778,5 +787,137 @@ export interface EvidenceReplayResponse {
   items: LiveFeedItem[];
   total: number;
   truncated: boolean;
+  grant_id: string;
+}
+
+export interface EvalAgreementStat {
+  n: number;
+  observed_agreement: number | null;
+  expected_agreement: number | null;
+  kappa: number | null;
+  labels: string[];
+  confusion_matrix: Record<string, Record<string, number>>;
+}
+
+export interface EvalLeaderboardRow {
+  agent_id: string | null;
+  model: string | null;
+  experiment_id: string | null;
+  runs: number;
+  completed: number;
+  failed: number;
+  composite_score: number | null;
+  mean_scores: Record<string, number>;
+  elo_rating: number | null;
+  elo_matches: number;
+  cost_usd: number;
+  saved_cache_cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  reasoning_tokens: number;
+  latency_p50_ms: number | null;
+  latency_p95_ms: number | null;
+  sample_run_ids: string[];
+}
+
+export interface EvalLeaderboardResponse {
+  rows: EvalLeaderboardRow[];
+  metrics: string[];
+  agreement: Record<string, EvalAgreementStat>;
+  totals: {
+    total_runs: number;
+    status_counts: Record<string, number>;
+    tokens: {
+      input_tokens: number;
+      output_tokens: number;
+      cached_tokens: number;
+      reasoning_tokens: number;
+    };
+    cost: {
+      total_cost_usd: number;
+      saved_cache_cost_usd: number;
+    };
+    latency_ms: {
+      count: number;
+      p50: number | null;
+      p95: number | null;
+    };
+  };
+  group_by: "agent" | "model";
+  grant_id: string;
+}
+
+export interface EvalAssessment {
+  id: string;
+  target_kind: string;
+  target_id: string;
+  name: string;
+  value: unknown;
+  rationale: string | null;
+  source: string;
+  created_by: string | null;
+  created_at: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface EvalRunSnippet {
+  run_id: string;
+  agent_id: string | null;
+  model: string | null;
+  experiment_id: string | null;
+  status: string | null;
+  actor: string | null;
+  prompt: string | null;
+  output: string | null;
+}
+
+export interface EvalAssessmentsResponse {
+  assessments: EvalAssessment[];
+  runs: EvalRunSnippet[];
+  agreement: Record<string, EvalAgreementStat>;
+  grant_id: string;
+}
+
+export interface EvalPairwiseVote {
+  id: string;
+  experiment_id: string | null;
+  question_key: string | null;
+  run_a: string;
+  run_b: string;
+  winner: "a" | "b" | "tie" | "both_bad";
+  rationale: string | null;
+  created_by: string | null;
+  created_at: string;
+}
+
+export interface EvalBlindCandidate {
+  label: string;
+  run_id: string;
+  output: string;
+}
+
+export interface EvalBlindPair {
+  experiment: string | null;
+  question_key: string | null;
+  prompt: string | null;
+  candidate_a: EvalBlindCandidate;
+  candidate_b: EvalBlindCandidate;
+}
+
+export interface EvalEloRow {
+  player: string;
+  rating: number;
+  matches: number;
+  wins: number;
+  losses: number;
+  ties: number;
+  both_bad: number;
+}
+
+export interface EvalPairwiseResponse {
+  votes: EvalPairwiseVote[];
+  elo: EvalEloRow[];
+  next_pair: EvalBlindPair | null;
   grant_id: string;
 }

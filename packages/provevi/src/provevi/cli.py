@@ -1,9 +1,8 @@
-"""prove: list, show, query and verify the evidence of runs, and check a telemetry policy.
+"""prove: list, show, query, evaluate and verify the evidence of runs.
 
-prove reads and checks. Runs are written by provrun, through a provevi
-store. The one command that writes, prove mlflow, writes only the copy of a
-run in MLflow. Each command calls a library function and prints what it
-returns.
+prove reads and checks immutable runs written by provrun. Commands that write
+record companion evaluation rows (`prove assess`, `prove pairwise`) or copy a
+sealed run to MLflow (`prove mlflow`), leaving run evidence untouched.
 """
 
 from __future__ import annotations
@@ -44,6 +43,16 @@ def _sqlite(store: EvidenceStore, what: str):
     """Require a SQLite store for queries that the file store cannot answer."""
     if isinstance(store, FileStore):
         raise ProveviError(f"the file store cannot answer {what}; give --store sqlite:///path")
+    return store
+
+
+def _writable_sqlite(args, what: str):
+    """Open the configured SQLite store in writable mode for evaluation mutations."""
+    if not getattr(args, "store", None):
+        raise ProveviError(f"recording {what} requires --store sqlite:///path")
+    store = open_store(args.store, args.runs, create=True)
+    if isinstance(store, FileStore):
+        raise ProveviError(f"the file store cannot store {what}; give --store sqlite:///path")
     return store
 
 
@@ -250,6 +259,148 @@ def cmd_ui(args) -> int:
     return subprocess.call(command, env=env)
 
 
+def cmd_assess_add(args) -> int:
+    """Record one assessment on a run or span in the SQLite evidence store."""
+    from .evals import parse_assessment_value
+
+    store = _writable_sqlite(args, "assessments")
+    metadata: dict[str, object] = {}
+    if args.scale_min is not None:
+        metadata["scale_min"] = args.scale_min
+    if args.scale_max is not None:
+        metadata["scale_max"] = args.scale_max
+    if args.rubric:
+        metadata["rubric"] = args.rubric
+    row = store.record_assessment(
+        target_kind=args.target_kind,
+        target_id=args.target_id,
+        name=args.name,
+        value=parse_assessment_value(args.value),
+        rationale=args.rationale,
+        source=args.source,
+        created_by=args.created_by,
+        metadata=metadata or None,
+    )
+    if args.json:
+        print(json.dumps(row, indent=2))
+    else:
+        print(f"{row['id']}  {row['target_kind']}:{row['target_id']}  {row['name']}={row['value']}  [{row['source']}]")
+    return 0
+
+
+def cmd_assess_list(args) -> int:
+    """List recorded assessments from the SQLite evidence store."""
+    store = _sqlite(store_of(args), "assessments")
+    rows = store.assessments(
+        run_id=args.run,
+        target_kind=args.target_kind,
+        target_id=args.target_id,
+        name=args.name,
+        source=args.source,
+        experiment=args.experiment,
+    )
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for r in rows:
+        who = r.get("created_by") or "-"
+        print(f"{r['id']}  {r['target_kind']}:{r['target_id']}  {r['name']}={r['value']}  [{r['source']} by {who}]")
+    return 0
+
+
+def cmd_assess_delete(args) -> int:
+    """Delete one assessment by ID from the SQLite evidence store."""
+    store = _writable_sqlite(args, "assessments")
+    deleted = store.delete_assessment(args.id)
+    if not deleted:
+        raise ProveviError(f"no assessment {args.id!r} in the store")
+    if args.json:
+        print(json.dumps({"deleted": True, "id": args.id}, indent=2))
+    else:
+        print(f"deleted {args.id}")
+    return 0
+
+
+def cmd_pairwise_add(args) -> int:
+    """Record one blind pairwise A/B vote between two runs."""
+    store = _writable_sqlite(args, "pairwise votes")
+    row = store.record_pairwise(
+        run_a=args.run_a,
+        run_b=args.run_b,
+        winner=args.winner,
+        experiment=args.experiment,
+        question_key=args.question,
+        rationale=args.rationale,
+        created_by=args.created_by,
+    )
+    if args.json:
+        print(json.dumps(row, indent=2))
+    else:
+        print(f"{row['id']}  {row['run_a']} vs {row['run_b']}  winner={row['winner']}")
+    return 0
+
+
+def cmd_pairwise_list(args) -> int:
+    """List recorded pairwise A/B votes from the SQLite evidence store."""
+    store = _sqlite(store_of(args), "pairwise votes")
+    rows = store.pairwise_votes(experiment=args.experiment, question_key=args.question, run_id=args.run)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for r in rows:
+        q = f"  q={r['question_key']}" if r.get("question_key") else ""
+        print(f"{r['id']}  {r['run_a']} vs {r['run_b']}  winner={r['winner']}{q}")
+    return 0
+
+
+def cmd_elo(args) -> int:
+    """Compute and print chronological Elo ratings from pairwise votes."""
+    store = _sqlite(store_of(args), "Elo ratings")
+    rows = store.elo_ratings(experiment=args.experiment, group_by=args.group_by)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    for idx, r in enumerate(rows, start=1):
+        print(
+            f"{idx:2}. {r['player']:36}  rating={r['rating']:7.1f}  "
+            f"matches={r['matches']} ({r['wins']}W/{r['losses']}L/{r['ties']}T/{r['both_bad']}BB)"
+        )
+    return 0
+
+
+def cmd_summary(args) -> int:
+    """Compute and print aggregated run cost, token, latency and agreement summary."""
+    store = _sqlite(store_of(args), "run summaries")
+    summ = store.summary(
+        org=args.org,
+        domain=args.domain,
+        env=args.env,
+        app=args.app,
+        experiment=args.experiment,
+        actor=args.actor,
+    )
+    if args.json:
+        print(json.dumps(summ, indent=2))
+        return 0
+    tok = summ["tokens"]
+    cost = summ["cost"]
+    lat = summ["latency_ms"]
+    print(f"runs: {summ['total_runs']}  statuses: {summ['status_counts']}")
+    print(
+        f"tokens: in={tok['input_tokens']} out={tok['output_tokens']} "
+        f"cached={tok['cached_tokens']} reasoning={tok['reasoning_tokens']}"
+    )
+    print(f"cost: ${cost['total_cost_usd']:.6f}  cache_saved=${cost['saved_cache_cost_usd']:.6f}")
+    print(f"latency_ms: count={lat['count']} p50={lat['p50']} p95={lat['p95']}")
+    for g in summ["by_group"]:
+        print(
+            f"  group {g['agent_id']} ({g['model']}): runs={g['runs']} cost=${g['cost_usd']:.6f} scores={g['scores']}"
+        )
+    for metric, agr in sorted(summ["agreement"].items()):
+        print(f"  agreement {metric}: kappa={agr['kappa']} (n={agr['n']})")
+    return 0
+
+
 def verify_command(
     args: argparse.Namespace,  # The parsed arguments that `add_verify_arguments` adds, with `runs` and `store`
     prog: str,  # The program's name, which starts each problem printed to stderr
@@ -369,6 +520,66 @@ def main(
     v = sub.add_parser("verify", help="check the evidence, the outputs and the committed bundle of a run")
     add_verify_arguments(v)
     v.set_defaults(fn=lambda a: verify_command(a, "prove"))
+    asmt = sub.add_parser("assess", help="record, list or delete assessments on runs and spans")
+    asmt_sub = asmt.add_subparsers(dest="what", required=True)
+    asmt_add = asmt_sub.add_parser("add", help="record one assessment in the SQLite store")
+    asmt_add.add_argument("target_id", help="run ID or span ID being assessed")
+    asmt_add.add_argument("--name", required=True, help="metric or rubric name, such as accuracy")
+    asmt_add.add_argument("--value", required=True, help="score, boolean or label value")
+    asmt_add.add_argument("--target-kind", choices=["run", "span"], default="run", help="target kind (default run)")
+    asmt_add.add_argument("--rationale", help="optional rationale for this score")
+    asmt_add.add_argument("--source", choices=["human", "judge", "code", "imported"], default="human")
+    asmt_add.add_argument("--created-by", help="reviewer or evaluator identity")
+    asmt_add.add_argument("--scale-min", type=float, help="optional numeric scale minimum")
+    asmt_add.add_argument("--scale-max", type=float, help="optional numeric scale maximum")
+    asmt_add.add_argument("--rubric", help="optional rubric description stored in assessment metadata")
+    asmt_add.add_argument("--json", action="store_true", help="print JSON output")
+    asmt_add.set_defaults(fn=cmd_assess_add)
+    asmt_list = asmt_sub.add_parser("list", help="list recorded assessments")
+    asmt_list.add_argument("--run", help="filter by run ID (includes its spans)")
+    asmt_list.add_argument("--target-kind", choices=["run", "span"], help="filter by target kind")
+    asmt_list.add_argument("--target-id", help="filter by exact target ID")
+    asmt_list.add_argument("--name", help="filter by metric name")
+    asmt_list.add_argument("--source", choices=["human", "judge", "code", "imported"], help="filter by source")
+    asmt_list.add_argument("--experiment", metavar="URI", help="filter by experiment URI")
+    asmt_list.add_argument("--json", action="store_true", help="print JSON output")
+    asmt_list.set_defaults(fn=cmd_assess_list)
+    asmt_del = asmt_sub.add_parser("delete", help="delete one assessment by ID")
+    asmt_del.add_argument("id", help="assessment ID to remove")
+    asmt_del.add_argument("--json", action="store_true", help="print JSON output")
+    asmt_del.set_defaults(fn=cmd_assess_delete)
+    pw = sub.add_parser("pairwise", help="record or list blind pairwise A/B votes")
+    pw_sub = pw.add_subparsers(dest="what", required=True)
+    pw_add = pw_sub.add_parser("add", help="record one pairwise vote between two runs")
+    pw_add.add_argument("run_a", help="first candidate run ID")
+    pw_add.add_argument("run_b", help="second candidate run ID")
+    pw_add.add_argument("--winner", required=True, choices=["a", "b", "tie", "both_bad"], help="vote outcome")
+    pw_add.add_argument("--experiment", metavar="URI", help="optional experiment URI")
+    pw_add.add_argument("--question", required=True, help="question key shared by both candidate runs")
+    pw_add.add_argument("--rationale", help="optional vote rationale")
+    pw_add.add_argument("--created-by", help="voter identity")
+    pw_add.add_argument("--json", action="store_true", help="print JSON output")
+    pw_add.set_defaults(fn=cmd_pairwise_add)
+    pw_list = pw_sub.add_parser("list", help="list pairwise votes")
+    pw_list.add_argument("--experiment", metavar="URI", help="filter by experiment URI")
+    pw_list.add_argument("--question", help="filter by question key")
+    pw_list.add_argument("--run", help="filter to votes involving this run ID")
+    pw_list.add_argument("--json", action="store_true", help="print JSON output")
+    pw_list.set_defaults(fn=cmd_pairwise_list)
+    el = sub.add_parser("elo", help="rank agents, models or runs by Elo rating from pairwise votes")
+    el.add_argument("--experiment", metavar="URI", help="filter votes by experiment URI")
+    el.add_argument("--group-by", choices=["agent", "model", "run"], default="agent", help="rating grouping")
+    el.add_argument("--json", action="store_true", help="print JSON output")
+    el.set_defaults(fn=cmd_elo)
+    sm = sub.add_parser("summary", help="summarize run counts, tokens, USD cost, latency and agreement")
+    sm.add_argument("--org", help="filter by organization")
+    sm.add_argument("--domain", help="filter by domain")
+    sm.add_argument("--env", help="filter by environment")
+    sm.add_argument("--app", metavar="URI", help="filter by application URI")
+    sm.add_argument("--experiment", metavar="URI", help="filter by experiment URI")
+    sm.add_argument("--actor", help="filter by actor")
+    sm.add_argument("--json", action="store_true", help="print JSON output")
+    sm.set_defaults(fn=cmd_summary)
     args = ap.parse_args(argv)
     from provcat import ProvcatError
 

@@ -572,7 +572,7 @@ def _metrics(events: list[EvidenceEvent], start: str) -> list:
                     seen_extra.add(k)
             for k in ("cost_usd", "saved_cache_cost_usd"):
                 v = e.data.get(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                     extra_float[k] += float(v)
                     seen_extra.add(k)
         elif e.type == "tool_called":
