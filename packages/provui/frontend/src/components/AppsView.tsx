@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   deleteApp,
@@ -10,12 +10,16 @@ import {
   upsertApp,
 } from "../api";
 import type { AppRunsResponse, AppShowResponse, AppsListResponse } from "../types";
-import { appUriToPath, compareExpsPath, expUriToPath, runPath } from "../urlState";
+import { appUriToPath, appsListPath, compareExpsPath, evalWorkbenchPath, expUriToPath, runPath } from "../urlState";
 import { LiveFeedPanel } from "./LiveFeedPanel";
 import { RunLauncher } from "./RunLauncher";
+import { ScopedAssetsPanel } from "./ScopedAssetsPanel";
 
 interface AppsViewProps {
   appUri: string | null;
+  initialAppTab?: string;
+  appAssetSubpath?: string;
+  initialKindFilter?: string;
   defaultOrg: string;
   defaultActor: string;
   searchQuery: string;
@@ -24,18 +28,48 @@ interface AppsViewProps {
 }
 
 const APP_KINDS = ["all", "agent", "eval", "workflow", "service"] as const;
+type AppDetailTab = "overview" | "prompts" | "skills" | "answers";
+const APP_DETAIL_TABS: readonly { id: AppDetailTab; label: string }[] = [
+  { id: "overview", label: "Overview" },
+  { id: "prompts", label: "Prompts" },
+  { id: "skills", label: "Skills" },
+  { id: "answers", label: "Answers" },
+];
+
+function normalizeAppKind(raw?: string): (typeof APP_KINDS)[number] {
+  if (raw === "agent" || raw === "eval" || raw === "workflow" || raw === "service") return raw;
+  return "all";
+}
+
+function normalizeAppTab(raw?: string): AppDetailTab {
+  if (raw === "prompts" || raw === "skills" || raw === "answers") return raw;
+  return "overview";
+}
 
 function shortName(uri: string): string {
   const segs = uri.split("?", 1)[0].split("/").filter(Boolean);
   return segs[segs.length - 1] || uri;
 }
 
-export function AppsView({ appUri, defaultOrg, defaultActor, searchQuery, onNavigate, onAuthExpired }: AppsViewProps) {
+export function AppsView({
+  appUri,
+  initialAppTab = "overview",
+  appAssetSubpath = "",
+  initialKindFilter = "",
+  defaultOrg,
+  defaultActor,
+  searchQuery,
+  onNavigate,
+  onAuthExpired,
+}: AppsViewProps) {
   const [listData, setListData] = useState<AppsListResponse | null>(null);
-  const [kindFilter, setKindFilter] = useState<(typeof APP_KINDS)[number]>("all");
+  const [kindFilter, setKindFilter] = useState<(typeof APP_KINDS)[number]>(() => normalizeAppKind(initialKindFilter));
+  const [appTab, setAppTab] = useState<AppDetailTab>(() => normalizeAppTab(initialAppTab));
   const [detail, setDetail] = useState<AppShowResponse | null>(null);
   const [runsData, setRunsData] = useState<AppRunsResponse | null>(null);
+  const [runsError, setRunsError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const detailSeqRef = useRef(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showEditForm, setShowEditForm] = useState(false);
@@ -77,28 +111,53 @@ export function AppsView({ appUri, defaultOrg, defaultActor, searchQuery, onNavi
 
   const loadDetail = useCallback(
     (uri: string) => {
+      const seq = ++detailSeqRef.current;
       setError(null);
+      setRunsError(null);
       setNotice(null);
       setShowEditForm(false);
-      Promise.all([showApp(uri), fetchAppRuns(uri)])
-        .then(([appRes, runsRes]) => {
-          setDetail(appRes);
-          setRunsData(runsRes);
-          setUriForm(appRes.app.uri);
-          setKindForm(appRes.app.app.kind);
-          setDescForm(appRes.app.app.description);
-          setOwnerForm(appRes.app.app.owner);
-          setDefaultExpForm(appRes.app.app.default_experiment || "");
-          setCanaryExpsForm((appRes.app.app.canary_experiments ?? []).join("\n"));
-          setExpsForm(appRes.app.app.experiments.join("\n"));
-          setAgentsForm(appRes.app.app.agents.join("\n"));
-          setEntrypointForm(appRes.app.app.entrypoint || "");
-          setSupportsOnlineForm(Boolean(appRes.app.app.supports_online));
-        })
-        .catch(handleApiError);
+      Promise.allSettled([showApp(uri), fetchAppRuns(uri)]).then(([appRes, runsRes]) => {
+        if (detailSeqRef.current !== seq) return;
+        if (appRes.status === "fulfilled") {
+          const appVal = appRes.value;
+          setDetail(appVal);
+          setUriForm(appVal.app.uri);
+          setKindForm(appVal.app.app.kind);
+          setDescForm(appVal.app.app.description);
+          setOwnerForm(appVal.app.app.owner);
+          setDefaultExpForm(appVal.app.app.default_experiment || "");
+          setCanaryExpsForm((appVal.app.app.canary_experiments ?? []).join("\n"));
+          setExpsForm(appVal.app.app.experiments.join("\n"));
+          setAgentsForm(appVal.app.app.agents.join("\n"));
+          setEntrypointForm(appVal.app.app.entrypoint || "");
+          setSupportsOnlineForm(Boolean(appVal.app.app.supports_online));
+        } else {
+          setDetail(null);
+          handleApiError(appRes.reason);
+        }
+        if (runsRes.status === "fulfilled") {
+          setRunsData(runsRes.value);
+        } else {
+          setRunsData(null);
+          const reason = runsRes.reason;
+          if (reason instanceof ApiError && reason.status === 401) {
+            onAuthExpired();
+            return;
+          }
+          setRunsError(reason instanceof Error ? reason.message : "Unable to load runs for this application.");
+        }
+      });
     },
-    [handleApiError],
+    [handleApiError, onAuthExpired],
   );
+
+  useEffect(() => {
+    setKindFilter(normalizeAppKind(initialKindFilter));
+  }, [initialKindFilter]);
+
+  useEffect(() => {
+    setAppTab(normalizeAppTab(initialAppTab));
+  }, [initialAppTab]);
 
   useEffect(() => {
     setTourJobId(null);
@@ -408,7 +467,45 @@ export function AppsView({ appUri, defaultOrg, defaultActor, searchQuery, onNavi
 
             {showEditForm && renderForm(true)}
 
+            {/* App-scoped section tabs: Overview | Prompts | Skills | Answers */}
+            <div role="tablist" className="flex flex-wrap gap-2 border-b border-slate-800 pb-3 text-xs">
+              {APP_DETAIL_TABS.map((t) => (
+                <button
+                  key={t.id}
+                  role="tab"
+                  aria-selected={appTab === t.id}
+                  type="button"
+                  onClick={() => {
+                    setAppTab(t.id);
+                    onNavigate(appUriToPath(detail.app.uri, t.id));
+                  }}
+                  className={`rounded-lg px-3.5 py-1.5 font-medium transition ${
+                    appTab === t.id
+                      ? "bg-indigo-600 text-white"
+                      : "border border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500"
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            {(appTab === "prompts" || appTab === "skills" || appTab === "answers") && (
+              <ScopedAssetsPanel
+                assetKind={appTab}
+                scopeKind="app"
+                scopeUri={detail.app.uri}
+                subpath={appAssetSubpath}
+                searchQuery={searchQuery}
+                onSelectSubpath={(nextSub) => onNavigate(appUriToPath(detail.app.uri, appTab, nextSub))}
+                onNavigate={onNavigate}
+                onAuthExpired={onAuthExpired}
+              />
+            )}
+
             {/* Deployments & Experiments */}
+            {appTab === "overview" && (
+              <>
             <div className="grid gap-4 lg:grid-cols-2">
               <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
                 <h2 className="text-sm font-semibold text-white">Production &amp; Canary Deployments</h2>
@@ -486,6 +583,13 @@ export function AppsView({ appUri, defaultOrg, defaultActor, searchQuery, onNavi
                                 <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">{exp.type}</span>
                               )}
                               <span>{exp.runs} run{exp.runs === 1 ? "" : "s"}</span>
+                              <button
+                                type="button"
+                                onClick={() => onNavigate(evalWorkbenchPath(exp.uri, "info"))}
+                                className="rounded border border-indigo-800 bg-indigo-950/60 px-2 py-0.5 text-indigo-300 hover:bg-indigo-900"
+                              >
+                                Workbench
+                              </button>
                             </div>
                           </li>
                         ))}
@@ -530,7 +634,11 @@ export function AppsView({ appUri, defaultOrg, defaultActor, searchQuery, onNavi
                   </button>
                 )}
               </div>
-              {(runsData?.runs.length ?? 0) === 0 ? (
+              {runsError ? (
+                <p className="mt-3 rounded-lg border border-amber-800/70 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                  Runs unavailable: {runsError}
+                </p>
+              ) : (runsData?.runs.length ?? 0) === 0 ? (
                 <p className="mt-3 text-xs text-slate-500">No runs recorded for this application yet.</p>
               ) : (
                 <div className="mt-3 overflow-x-auto">
@@ -589,6 +697,8 @@ export function AppsView({ appUri, defaultOrg, defaultActor, searchQuery, onNavi
                 </div>
               )}
             </section>
+              </>
+            )}
           </>
         )}
       </div>
@@ -666,7 +776,10 @@ export function AppsView({ appUri, defaultOrg, defaultActor, searchQuery, onNavi
           <button
             key={k}
             type="button"
-            onClick={() => setKindFilter(k)}
+            onClick={() => {
+              setKindFilter(k);
+              onNavigate(appsListPath(k));
+            }}
             className={`rounded-lg px-3 py-1 text-xs font-medium capitalize transition ${
               kindFilter === k
                 ? "bg-indigo-600 text-white"

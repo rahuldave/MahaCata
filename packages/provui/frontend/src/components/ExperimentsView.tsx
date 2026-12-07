@@ -13,7 +13,7 @@ import type {
   ExperimentDiffResponse,
   ExperimentsListResponse,
 } from "../types";
-import { appUriToPath, compareExpsPath, dataUriToPath, expUriToPath, runPath } from "../urlState";
+import { appUriToPath, compareExpsPath, dataUriToPath, evalWorkbenchPath, expUriToPath, runPath } from "../urlState";
 import { RunLauncher } from "./RunLauncher";
 
 interface ExperimentsViewProps {
@@ -434,6 +434,23 @@ export function ExperimentsView({
                   <p className="mt-2 font-mono text-xs text-slate-400">{exp.uri}</p>
                 </div>
                 <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(evalWorkbenchPath(exp.uri, "info"))}
+                    className="rounded-lg border border-indigo-700 bg-indigo-950/60 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-900"
+                  >
+                    Open Workbench
+                  </button>
+                  {(["prompts", "skills", "answers"] as const).map((assetTab) => (
+                    <button
+                      key={assetTab}
+                      type="button"
+                      onClick={() => onNavigate(evalWorkbenchPath(exp.uri, assetTab))}
+                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs font-medium capitalize text-slate-200 hover:border-indigo-500"
+                    >
+                      {assetTab}
+                    </button>
+                  ))}
                   <button
                     type="button"
                     onClick={() => setShowLauncher((v) => !v)}

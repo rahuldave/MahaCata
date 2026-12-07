@@ -7,13 +7,23 @@ export interface RouteState {
   role: Role;
   q: string;
   appUri: string | null;
+  appTab: string;
+  appAssetSubpath: string;
+  appsKindFilter: string;
   experimentUri: string | null;
   compareUris: string[];
   expTypeFilter: string;
   expAppFilter: string;
   dataUri: string | null;
+  dataTab: string;
   runId: string | null;
+  runTab: string;
+  auditTab: string;
+  auditStatus: string;
+  auditAgent: string;
+  systemsTab: string;
   evalTab: string;
+  evalAssetSubpath: string;
   evalExperiment: string;
   evalRunId: string | null;
   evalFilters: EvalFilters;
@@ -25,6 +35,12 @@ export interface BreadcrumbItem {
 }
 
 const VALID_ROLES = new Set<string>(ROLES);
+const VALID_APP_TABS = new Set(["overview", "prompts", "skills", "answers"]);
+const VALID_DATA_TABS = new Set(["overview", "lineage", "permissions", "implementation"]);
+const VALID_RUN_TABS = new Set(["overview", "events", "spans", "access", "io", "telemetry", "replay"]);
+const VALID_AUDIT_TABS = new Set(["runs", "jobs", "agents"]);
+const VALID_SYSTEMS_TABS = new Set(["all", "stores", "schemes", "entries", "stages", "files", "policies"]);
+const VALID_APP_KINDS = new Set(["agent", "eval", "workflow", "service"]);
 
 export function safeDecode(seg: string): string {
   try {
@@ -34,14 +50,67 @@ export function safeDecode(seg: string): string {
   }
 }
 
-function canonicalSegment(seg: string): string {
-  return encodeURIComponent(safeDecode(seg));
+export function encodeUriSegment(seg: string): string {
+  // Match provcat.uri._SAFE = "-._~!$&'()*+,;=:@"
+  return encodeURIComponent(seg).replace(/%(21|24|26|27|28|29|2A|2B|2C|3B|3D|3A|40)/gi, (m) =>
+    String.fromCharCode(parseInt(m.slice(1), 16)),
+  );
 }
 
-export function appUriToPath(uri: string): string {
+function canonicalSegment(seg: string): string {
+  return encodeUriSegment(safeDecode(seg));
+}
+
+export function canonicalSegments(path: string): string[] {
+  // Mirror provui.web_guard._canonical_segments so client and server resolve '.', '..' and '%2f' identically.
+  const stack: string[] = [];
+  for (const rawSeg of path.split("/")) {
+    if (!rawSeg) continue;
+    const decoded = safeDecode(rawSeg);
+    for (const part of decoded.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (stack.length > 0) stack.pop();
+      } else {
+        stack.push(part);
+      }
+    }
+  }
+  return stack;
+}
+
+export function encodeSubpath(subpath?: string): string {
+  if (!subpath) return "";
+  const segs = subpath
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map(encodeUriSegment);
+  return segs.length > 0 ? `/${segs.join("/")}` : "";
+}
+
+export function normalizeRunTab(raw: string): string {
+  const norm = raw.trim().toLowerCase();
+  if (norm === "verify") return "overview";
+  if (norm === "payloads") return "events";
+  return VALID_RUN_TABS.has(norm) ? norm : "overview";
+}
+
+export function appsListPath(kind?: string): string {
+  const clean = (kind ?? "").trim().toLowerCase();
+  if (clean && clean !== "all" && VALID_APP_KINDS.has(clean)) {
+    return `/apps?kind=${encodeURIComponent(clean)}`;
+  }
+  return "/apps";
+}
+
+export function appUriToPath(uri: string, tab?: string, subpath?: string): string {
   const clean = uri.split("?", 1)[0].replace(/^app:\/\//, "").replace(/^\/+|\/+$/g, "");
   if (!clean) return "/apps";
-  return `/apps/${clean.split("/").map(canonicalSegment).join("/")}`;
+  const base = `/apps/${clean.split("/").map(canonicalSegment).join("/")}`;
+  const normTab = (tab ?? "").trim().toLowerCase();
+  if (!normTab || normTab === "overview") return base;
+  return `${base}/${encodeURIComponent(normTab)}${encodeSubpath(subpath)}`;
 }
 
 export function expUriToPath(uri: string): string {
@@ -50,7 +119,7 @@ export function expUriToPath(uri: string): string {
   return `/experiments/${clean.split("/").map(canonicalSegment).join("/")}`;
 }
 
-export function dataUriToPath(uri: string): string {
+export function dataUriToPath(uri: string, tab?: string): string {
   const idx = uri.indexOf("?at=");
   const base = idx >= 0 ? uri.slice(0, idx) : uri;
   const at = idx >= 0 ? uri.slice(idx + 4) : "";
@@ -69,6 +138,10 @@ export function dataUriToPath(uri: string): string {
   const qsParams = new URLSearchParams();
   if (isRooted) qsParams.set("root", "1");
   if (at) qsParams.set("at", at);
+  const normTab = (tab ?? "").trim().toLowerCase();
+  if (normTab && normTab !== "overview" && VALID_DATA_TABS.has(normTab)) {
+    qsParams.set("tab", normTab);
+  }
   const qs = qsParams.toString();
   return `/data/${encodeURIComponent(scheme)}${encodedRest}${qs ? `?${qs}` : ""}`;
 }
@@ -82,8 +155,33 @@ export function compareExpsPath(uris: string[]): string {
   return `/experiments/compare?${params.toString()}`;
 }
 
-export function runPath(runId: string): string {
-  return `/runs/${encodeURIComponent(runId)}`;
+export function runPath(runId: string, tab?: string): string {
+  const base = `/runs/${encodeURIComponent(runId)}`;
+  const norm = tab ? normalizeRunTab(tab) : "overview";
+  return norm === "overview" ? base : `${base}/${encodeURIComponent(norm)}`;
+}
+
+export function auditPath(tab?: string, opts?: { status?: string; agent?: string }): string {
+  const norm = (tab ?? "runs").trim().toLowerCase();
+  const safeTab = VALID_AUDIT_TABS.has(norm) ? norm : "runs";
+  const base = safeTab === "runs" ? "/audit" : `/audit/${encodeURIComponent(safeTab)}`;
+  const params = new URLSearchParams();
+  if (safeTab === "runs" && opts?.status) {
+    params.set("status", opts.status);
+  }
+  if (safeTab === "agents" && opts?.agent) {
+    params.set("agent", opts.agent);
+  }
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+export function systemsPath(tab?: string): string {
+  const norm = (tab ?? "all").trim().toLowerCase();
+  if (!norm || norm === "all" || !VALID_SYSTEMS_TABS.has(norm)) {
+    return "/systems";
+  }
+  return `/systems/${encodeURIComponent(norm)}`;
 }
 
 const EVAL_FILTER_KEYS: readonly (keyof EvalFilters)[] = [
@@ -103,6 +201,7 @@ export function evalWorkbenchPath(
   tab: string,
   filters?: EvalFilters,
   runId?: string | null,
+  subpath?: string,
 ): string {
   const params = new URLSearchParams();
   if (filters) {
@@ -112,13 +211,19 @@ export function evalWorkbenchPath(
     }
   }
   const cleanExp = experimentUri.split("?", 1)[0].replace(/^experiment:\/\//, "").replace(/^\/+|\/+$/g, "");
+  const cleanTab = (tab || "info").trim().toLowerCase();
   if (cleanExp) {
     const expSegs = cleanExp.split("/").map(canonicalSegment).join("/");
-    const suffix = runId ? `runs/${encodeURIComponent(runId)}` : tab || "info";
+    const suffix = runId
+      ? `runs/${encodeURIComponent(runId)}`
+      : `${encodeURIComponent(cleanTab)}${encodeSubpath(subpath)}`;
     const qs = params.toString();
     return `/evaluations/${expSegs}/${suffix}${qs ? `?${qs}` : ""}`;
   }
-  if (tab && tab !== "info") params.set("tab", tab);
+  if (cleanTab && cleanTab !== "info") {
+    const fullTab = subpath ? `${cleanTab}/${subpath.replace(/^\/+|\/+$/g, "")}` : cleanTab;
+    params.set("tab", fullTab);
+  }
   if (runId) params.set("run", runId);
   const qs = params.toString();
   return qs ? `/evaluations?${qs}` : "/evaluations";
@@ -130,17 +235,28 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
   const role: Role = VALID_ROLES.has(rawRole) ? (rawRole as Role) : defaultRole;
   const q = params.get("q") ?? "";
 
-  const normalizedPath = pathname.replace(/\/+$/, "") || "/";
-  const rawParts = normalizedPath === "/" ? [] : normalizedPath.slice(1).split("/");
-  const head = safeDecode(rawParts[0] ?? "");
+  const parts = canonicalSegments(pathname);
+  const normalizedPath = parts.length > 0 ? `/${parts.map(encodeUriSegment).join("/")}` : "/";
+  const head = parts[0] ?? "";
 
   let section: SectionId = "dashboard";
   let appUri: string | null = null;
+  let appTab = "overview";
+  let appAssetSubpath = "";
+  const rawAppsKind = (params.get("kind") ?? "").trim().toLowerCase();
+  const appsKindFilter = VALID_APP_KINDS.has(rawAppsKind) ? rawAppsKind : "";
   let experimentUri: string | null = null;
   let compareUris: string[] = [];
   let dataUri: string | null = null;
+  let dataTab = "overview";
   let runId: string | null = null;
-  let evalTab = params.get("tab") ?? "info";
+  let runTab = "overview";
+  let auditTab = "runs";
+  let auditStatus = "";
+  let auditAgent = "";
+  let systemsTab = "all";
+  let evalTab = "info";
+  let evalAssetSubpath = "";
   let evalExperiment = params.get("experiment") ?? "";
   let evalRunId: string | null = params.get("run");
   const evalFilters: EvalFilters = {};
@@ -151,54 +267,96 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
 
   if (head === "apps") {
     section = "apps";
-    if (rawParts.length > 1) {
-      appUri = `app://${rawParts.slice(1).map(canonicalSegment).join("/")}`;
+    if (parts.length >= 5) {
+      appUri = `app://${parts.slice(1, 5).map(encodeUriSegment).join("/")}`;
+      const rest = parts.slice(5);
+      const tabFromQuery = canonicalSegments(params.get("tab") ?? "");
+      const rawTab = (rest[0] ?? tabFromQuery[0] ?? "overview").toLowerCase();
+      appTab = VALID_APP_TABS.has(rawTab) ? rawTab : "overview";
+      appAssetSubpath = rest.length > 0 ? rest.slice(1).join("/") : tabFromQuery.slice(1).join("/");
+    } else if (parts.length > 1) {
+      appUri = `app://${parts.slice(1).map(encodeUriSegment).join("/")}`;
     }
   } else if (head === "experiments") {
     section = "experiments";
-    if (safeDecode(rawParts[1] ?? "") === "compare") {
+    if ((parts[1] ?? "") === "compare") {
       compareUris = params.getAll("uris").filter(Boolean);
-    } else if (rawParts.length > 1) {
-      experimentUri = `experiment://${rawParts.slice(1).map(canonicalSegment).join("/")}`;
+    } else if (parts.length >= 6) {
+      experimentUri = `experiment://${parts.slice(1, 6).map(encodeUriSegment).join("/")}`;
+    } else if (parts.length > 1) {
+      experimentUri = `experiment://${parts.slice(1).map(encodeUriSegment).join("/")}`;
     }
   } else if (head === "evaluations") {
     section = "evaluations";
-    if (rawParts.length >= 6) {
-      evalExperiment = `experiment://${rawParts.slice(1, 6).map(canonicalSegment).join("/")}`;
-      const rest = rawParts.slice(6).map(safeDecode);
+    if (parts.length >= 6) {
+      evalExperiment = `experiment://${parts.slice(1, 6).map(encodeUriSegment).join("/")}`;
+      const rest = parts.slice(6);
       if (rest[0] === "runs" && rest[1]) {
         evalTab = "runs";
         evalRunId = rest[1];
       } else if (rest.length > 0) {
-        evalTab = rest.join("/");
+        evalTab = rest[0].toLowerCase();
+        evalAssetSubpath = rest.slice(1).join("/");
+        if (evalTab !== "runs") {
+          evalRunId = null;
+        }
       } else {
-        evalTab = "info";
+        const qTabParts = canonicalSegments(params.get("tab") ?? "");
+        evalTab = (qTabParts[0] ?? (evalRunId ? "runs" : "info")).toLowerCase();
+        evalAssetSubpath = qTabParts.slice(1).join("/");
+        if (evalTab !== "runs") {
+          evalRunId = null;
+        }
+      }
+    } else if (parts.length >= 2) {
+      evalTab = parts[1].toLowerCase();
+      evalAssetSubpath = parts.slice(2).join("/");
+      if (evalTab !== "runs") {
+        evalRunId = null;
+      }
+    } else {
+      const qTabParts = canonicalSegments(params.get("tab") ?? "");
+      evalTab = (qTabParts[0] ?? (evalRunId ? "runs" : "info")).toLowerCase();
+      evalAssetSubpath = qTabParts.slice(1).join("/");
+      if (evalTab !== "runs") {
+        evalRunId = null;
       }
     }
   } else if (head === "models" || head === "agents" || head === "prompts" || head === "skills" || head === "answers") {
     section = "data";
     const scheme = head.slice(0, -1);
-    if (rawParts.length > 1) {
-      const rest = rawParts.slice(1).map(canonicalSegment).join("/");
+    const rawDataTab = (params.get("tab") ?? "overview").toLowerCase();
+    dataTab = VALID_DATA_TABS.has(rawDataTab) ? rawDataTab : "overview";
+    if (parts.length > 1) {
+      const rest = parts.slice(1).map(encodeUriSegment).join("/");
       const at = params.get("at");
       dataUri = `${scheme}://${rest}${at ? `?at=${at}` : ""}`;
     }
   } else if (head === "data") {
     section = "data";
-    if (rawParts.length > 1) {
-      const scheme = safeDecode(rawParts[1]);
-      const rest = rawParts.slice(2).map(canonicalSegment).join("/");
+    const rawDataTab = (params.get("tab") ?? "overview").toLowerCase();
+    dataTab = VALID_DATA_TABS.has(rawDataTab) ? rawDataTab : "overview";
+    if (parts.length > 1) {
+      const scheme = parts[1];
+      const rest = parts.slice(2).map(encodeUriSegment).join("/");
       const isRooted = params.get("root") === "1";
       const at = params.get("at");
       dataUri = `${scheme}://${isRooted ? "/" : ""}${rest}${at ? `?at=${at}` : ""}`;
     }
-  } else if (head === "runs" && rawParts.length > 1) {
+  } else if (head === "runs" && parts.length > 1) {
     section = "audit";
-    runId = safeDecode(rawParts[1]);
-  } else if (head === "audit") {
+    runId = parts[1];
+    runTab = normalizeRunTab(parts[2] ?? params.get("tab") ?? "overview");
+  } else if (head === "audit" || head === "runs") {
     section = "audit";
+    const rawAuditTab = (parts[1] ?? params.get("tab") ?? "runs").toLowerCase();
+    auditTab = VALID_AUDIT_TABS.has(rawAuditTab) ? rawAuditTab : "runs";
+    auditStatus = params.get("status") ?? "";
+    auditAgent = params.get("agent") ?? "";
   } else if (head === "systems") {
     section = "systems";
+    const rawSysTab = (parts[1] ?? params.get("tab") ?? "all").toLowerCase();
+    systemsTab = VALID_SYSTEMS_TABS.has(rawSysTab) ? rawSysTab : "all";
   } else {
     section = "dashboard";
   }
@@ -210,13 +368,23 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     role,
     q,
     appUri,
+    appTab,
+    appAssetSubpath,
+    appsKindFilter,
     experimentUri,
     compareUris,
     expTypeFilter: params.get("type") ?? "",
     expAppFilter: params.get("app") ?? "",
     dataUri,
+    dataTab,
     runId,
+    runTab,
+    auditTab,
+    auditStatus,
+    auditAgent,
+    systemsTab,
     evalTab,
+    evalAssetSubpath,
     evalExperiment,
     evalRunId,
     evalFilters,
@@ -242,7 +410,12 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
 
   if (route.section === "apps") {
     if (!route.appUri) {
-      crumbs.push({ label: "Apps" });
+      if (route.appsKindFilter) {
+        crumbs.push({ label: "Apps", path: "/apps" });
+        crumbs.push({ label: `kind: ${route.appsKindFilter}` });
+      } else {
+        crumbs.push({ label: "Apps" });
+      }
       return crumbs;
     }
     crumbs.push({ label: "Apps", path: "/apps" });
@@ -250,7 +423,17 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
     const name = segs[segs.length - 1] || route.appUri;
     const scope = segs.slice(0, -1).join(" / ");
     if (scope) crumbs.push({ label: scope });
-    crumbs.push({ label: name });
+    if (route.appTab !== "overview") {
+      crumbs.push({ label: name, path: appUriToPath(route.appUri) });
+      if (route.appAssetSubpath) {
+        crumbs.push({ label: route.appTab, path: appUriToPath(route.appUri, route.appTab) });
+        crumbs.push({ label: route.appAssetSubpath });
+      } else {
+        crumbs.push({ label: route.appTab });
+      }
+    } else {
+      crumbs.push({ label: name });
+    }
     return crumbs;
   }
 
@@ -278,7 +461,12 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
 
   if (route.section === "evaluations") {
     if (!route.evalExperiment) {
-      crumbs.push({ label: "Evaluations" });
+      if (route.evalTab !== "info") {
+        crumbs.push({ label: "Evaluations", path: "/evaluations" });
+        crumbs.push({ label: route.evalTab });
+      } else {
+        crumbs.push({ label: "Evaluations" });
+      }
       return crumbs;
     }
     crumbs.push({ label: "Evaluations", path: "/evaluations" });
@@ -286,6 +474,14 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
     if (route.evalRunId) {
       crumbs.push({ label: expName, path: evalWorkbenchPath(route.evalExperiment, "runs", route.evalFilters) });
       crumbs.push({ label: route.evalRunId });
+    } else if (route.evalTab !== "info") {
+      crumbs.push({ label: expName, path: evalWorkbenchPath(route.evalExperiment, "info") });
+      if (route.evalAssetSubpath) {
+        crumbs.push({ label: route.evalTab, path: evalWorkbenchPath(route.evalExperiment, route.evalTab) });
+        crumbs.push({ label: route.evalAssetSubpath });
+      } else {
+        crumbs.push({ label: route.evalTab });
+      }
     } else {
       crumbs.push({ label: expName });
     }
@@ -309,15 +505,34 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
       const isLast = idx === segs.length - 1;
       const label = safeDecode(seg);
       const prefixUri = `${prefixHead}${segs.slice(0, idx + 1).join("/")}`;
-      crumbs.push(isLast ? { label } : { label, path: dataUriToPath(prefixUri) });
+      const keepLink = !isLast || route.dataTab !== "overview";
+      crumbs.push(keepLink ? { label, path: dataUriToPath(prefixUri) } : { label });
     });
+    if (route.dataTab !== "overview") {
+      crumbs.push({ label: route.dataTab });
+    }
     return crumbs;
   }
 
   if (route.section === "audit") {
     if (route.runId) {
       crumbs.push({ label: "Audit & Runs", path: "/audit" });
-      crumbs.push({ label: route.runId });
+      if (route.runTab !== "overview") {
+        crumbs.push({ label: route.runId, path: runPath(route.runId) });
+        crumbs.push({ label: route.runTab });
+      } else {
+        crumbs.push({ label: route.runId });
+      }
+      return crumbs;
+    }
+    if (route.auditTab !== "runs") {
+      crumbs.push({ label: "Audit & Runs", path: "/audit" });
+      if (route.auditTab === "agents" && route.auditAgent) {
+        crumbs.push({ label: "agents", path: auditPath("agents") });
+        crumbs.push({ label: route.auditAgent });
+      } else {
+        crumbs.push({ label: route.auditTab });
+      }
       return crumbs;
     }
     crumbs.push({ label: "Audit & Runs" });
@@ -325,6 +540,11 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
   }
 
   if (route.section === "systems") {
+    if (route.systemsTab !== "all") {
+      crumbs.push({ label: "Systems", path: "/systems" });
+      crumbs.push({ label: route.systemsTab });
+      return crumbs;
+    }
     crumbs.push({ label: "Systems" });
     return crumbs;
   }

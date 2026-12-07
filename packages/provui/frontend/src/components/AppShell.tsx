@@ -258,6 +258,9 @@ export function AppShell({
           {route.section === "apps" && (
             <AppsView
               appUri={route.appUri}
+              initialAppTab={route.appTab}
+              appAssetSubpath={route.appAssetSubpath}
+              initialKindFilter={route.appsKindFilter}
               defaultOrg={session.principal.org}
               defaultActor={session.principal.actor}
               searchQuery={route.q}
@@ -284,6 +287,7 @@ export function AppShell({
           {route.section === "evaluations" && (
             <EvalWorkbenchView
               initialTab={route.evalTab}
+              initialAssetSubpath={route.evalAssetSubpath}
               initialExperiment={route.evalExperiment}
               initialRunId={route.evalRunId}
               initialFilters={route.evalFilters}
@@ -299,6 +303,7 @@ export function AppShell({
           {route.section === "data" && (
             <DataView
               dataUri={route.dataUri}
+              initialSubTab={route.dataTab}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}
@@ -308,6 +313,10 @@ export function AppShell({
           {route.section === "audit" && (
             <RunsView
               runId={route.runId}
+              runTab={route.runTab}
+              initialAuditTab={route.auditTab}
+              initialStatusFilter={route.auditStatus}
+              initialAgentName={route.auditAgent}
               defaultOrg={session.principal.org}
               defaultActor={session.principal.actor}
               searchQuery={route.q}
@@ -317,7 +326,12 @@ export function AppShell({
           )}
 
           {route.section === "systems" && (
-            <SystemsView searchQuery={route.q} onNavigate={onNavigate} onAuthExpired={onAuthExpired} />
+            <SystemsView
+              initialTab={route.systemsTab}
+              searchQuery={route.q}
+              onNavigate={onNavigate}
+              onAuthExpired={onAuthExpired}
+            />
           )}
         </main>
       </div>

@@ -24,6 +24,7 @@ import { ElementInspector } from "./ElementInspector";
 
 interface DataViewProps {
   dataUri: string | null;
+  initialSubTab?: string;
   searchQuery: string;
   onNavigate: (path: string, opts?: { replace?: boolean }) => void;
   onAuthExpired: () => void;
@@ -31,6 +32,11 @@ interface DataViewProps {
 
 type DataSubTab = "overview" | "lineage" | "permissions" | "implementation";
 const SELECTOR_KINDS = ["", "branch", "commit", "version", "stage", "ts"] as const;
+
+function normalizeDataSubTab(raw?: string): DataSubTab {
+  if (raw === "lineage" || raw === "permissions" || raw === "implementation") return raw;
+  return "overview";
+}
 
 function joinUri(currentUri: string, childName: string): string {
   const idx = currentUri.indexOf("?at=");
@@ -80,10 +86,10 @@ function shortName(uri: string): string {
   return segs[segs.length - 1] || uri;
 }
 
-export function DataView({ dataUri, searchQuery, onNavigate, onAuthExpired }: DataViewProps) {
+export function DataView({ dataUri, initialSubTab = "overview", searchQuery, onNavigate, onAuthExpired }: DataViewProps) {
   const [itemsData, setItemsData] = useState<CatalogItemsResponse | null>(null);
   const [itemsLoading, setItemsLoading] = useState(false);
-  const [subTab, setSubTab] = useState<DataSubTab>("overview");
+  const [subTab, setSubTab] = useState<DataSubTab>(() => normalizeDataSubTab(initialSubTab));
   const [resolved, setResolved] = useState<CatalogResolveResponse | null>(null);
   const [listing, setListing] = useState<CatalogLsResponse | null>(null);
   const [statInfo, setStatInfo] = useState<CatalogStatResponse | null>(null);
@@ -155,6 +161,10 @@ export function DataView({ dataUri, searchQuery, onNavigate, onAuthExpired }: Da
     },
     [handleApiError],
   );
+
+  useEffect(() => {
+    setSubTab(normalizeDataSubTab(initialSubTab));
+  }, [initialSubTab]);
 
   useEffect(() => {
     setPutPath("");
@@ -247,7 +257,7 @@ export function DataView({ dataUri, searchQuery, onNavigate, onAuthExpired }: Da
     if (!dataUri) return;
     const base = dataUri.split("?at=", 1)[0];
     const next = selKind && selVal.trim() ? `${base}?at=${selKind}:${selVal.trim()}` : base;
-    onNavigate(dataUriToPath(next));
+    onNavigate(dataUriToPath(next, subTab));
   }
 
   // Hide raw files:// scheme items from the default domain Data index (accessible in Systems).
@@ -373,7 +383,10 @@ export function DataView({ dataUri, searchQuery, onNavigate, onAuthExpired }: Da
               <button
                 key={id}
                 type="button"
-                onClick={() => setSubTab(id)}
+                onClick={() => {
+                  setSubTab(id);
+                  onNavigate(dataUriToPath(dataUri, id));
+                }}
                 className={`rounded-lg px-3.5 py-1.5 text-xs font-medium transition ${
                   subTab === id
                     ? "bg-indigo-600 text-white"

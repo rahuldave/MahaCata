@@ -17,7 +17,12 @@ from provrun.access import Grant
 from provui.app import create_app
 from provui.auth import PasswordFileAuthProvider, add_user
 from provui.broker import ActionRequest, AllowAllBroker
-from provui.web_guard import resolve_web_route_requirements, verify_web_route_coverage
+from provui.web_guard import (
+    guard_web_request,
+    request_canonical_segments,
+    resolve_web_route_requirements,
+    verify_web_route_coverage,
+)
 
 SECRET = "phase5c1-test-session-secret-0123456789"
 
@@ -1168,3 +1173,193 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             assert rc_w == 1
     finally:
         server.stop()
+
+
+@pytest.mark.anyio
+async def test_scoped_asset_and_deep_link_web_guard(tmp_path: Path) -> None:
+    """Verify app- and experiment-scoped prompts/skills/answers and rooted /data deep links."""
+    # App-scoped prompts, skills, answers (path + subpath + query param)
+    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/prompts") == [
+        ("catalog.read", "app://acme/risk/prod/rev"),
+        ("catalog.read", "prompt://acme/risk/prod/rev"),
+    ]
+    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/prompts/system") == [
+        ("catalog.read", "app://acme/risk/prod/rev"),
+        ("catalog.read", "prompt://acme/risk/prod/rev/system"),
+    ]
+    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/skills/verify") == [
+        ("catalog.read", "app://acme/risk/prod/rev"),
+        ("catalog.read", "skill://acme/risk/prod/rev/verify"),
+    ]
+    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/answers") == [
+        ("catalog.read", "app://acme/risk/prod/rev"),
+        ("catalog.read", "answer://acme/risk/prod/rev"),
+    ]
+    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev", {"tab": "prompts/user"}) == [
+        ("catalog.read", "app://acme/risk/prod/rev"),
+        ("catalog.read", "prompt://acme/risk/prod/rev/user"),
+    ]
+
+    # Experiment-scoped prompts, skills, answers under /evaluations and /experiments
+    assert resolve_web_route_requirements("/evaluations/acme/risk/dev/credit/qa/prompts") == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "prompt://acme/risk/dev/credit/qa"),
+    ]
+    assert resolve_web_route_requirements("/evaluations/acme/risk/dev/credit/qa/prompts/system") == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "prompt://acme/risk/dev/credit/qa/system"),
+    ]
+    assert resolve_web_route_requirements("/evaluations/acme/risk/dev/credit/qa/skills/verify") == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "skill://acme/risk/dev/credit/qa/verify"),
+    ]
+    assert resolve_web_route_requirements("/evaluations/acme/risk/dev/credit/qa/answers/q1") == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "answer://acme/risk/dev/credit/qa/q1"),
+    ]
+    # Query ?run= must not override a scoped /prompts or ?tab=prompts check (MF-3)
+    assert resolve_web_route_requirements("/evaluations/acme/risk/dev/credit/qa/prompts", {"run": "run-1"}) == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "prompt://acme/risk/dev/credit/qa"),
+    ]
+    assert resolve_web_route_requirements(
+        "/evaluations/acme/risk/dev/credit/qa", {"tab": "prompts", "run": "run-1"}
+    ) == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "prompt://acme/risk/dev/credit/qa"),
+    ]
+    assert resolve_web_route_requirements(
+        "/evaluations",
+        {"experiment": "experiment://acme/risk/dev/credit/qa", "tab": "prompts", "run": "run-1"},
+    ) == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "prompt://acme/risk/dev/credit/qa"),
+    ]
+    assert resolve_web_route_requirements("/evaluations/prompts", {"run": "run-1"}) == [("catalog.read", "*")]
+
+    # Percent-encoding, encoded %3F/%23, and partial URIs (MF-5)
+    assert resolve_web_route_requirements("/data/dataset/acme/eval/dev/my%20file.txt") == [
+        ("catalog.read", "dataset://acme/eval/dev/my%20file.txt")
+    ]
+    assert resolve_web_route_requirements("/data/dataset/acme/eval/dev/pub%3F/secret.txt") == [
+        ("catalog.read", "dataset://acme/eval/dev/pub%3F/secret.txt")
+    ]
+    assert resolve_web_route_requirements("/data/files", {"root": "1"}) == [("catalog.read", "files:///")]
+    assert resolve_web_route_requirements("/apps/acme/risk/prod") == [("catalog.read", "app://acme/risk/prod")]
+    assert resolve_web_route_requirements("/experiments/acme/risk/dev/proj") == [
+        ("run.read", "experiment://acme/risk/dev/proj")
+    ]
+    assert resolve_web_route_requirements("/prompts/acme/eval/dev") == [("catalog.read", "prompt://acme/eval/dev")]
+    # Query-param form & unscoped form
+    assert resolve_web_route_requirements(
+        "/evaluations",
+        {"experiment": "experiment://acme/risk/dev/credit/qa", "tab": "prompts/system"},
+    ) == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "prompt://acme/risk/dev/credit/qa/system"),
+    ]
+    assert resolve_web_route_requirements("/evaluations/prompts") == [("catalog.read", "*")]
+    assert resolve_web_route_requirements("/evaluations/acme/risk/dev/credit/qa", {"tab": "skills"}) == [
+        ("catalog.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "skill://acme/risk/dev/credit/qa"),
+    ]
+    assert resolve_web_route_requirements("/experiments/acme/risk/dev/credit/qa/prompts/system") == [
+        ("run.read", "experiment://acme/risk/dev/credit/qa"),
+        ("catalog.read", "prompt://acme/risk/dev/credit/qa/system"),
+    ]
+
+    # Rooted /data/{scheme}/{tail}?root=1 produces triple slash (FU-R4-3)
+    assert resolve_web_route_requirements("/data/files/srv/demo/a.txt", {"root": "1"}) == [
+        ("catalog.read", "files:///srv/demo/a.txt")
+    ]
+    assert resolve_web_route_requirements("/data/dataset/acme/eval/dev/a.txt", {"tab": "implementation"}) == [
+        ("catalog.read", "dataset://acme/eval/dev/a.txt")
+    ]
+
+    # Deep-linked sub-tabs across /runs, /audit and /systems
+    for rtab in ("overview", "events", "spans", "access", "io", "telemetry", "replay"):
+        assert ("evidence.read", "run://run-1") in resolve_web_route_requirements(f"/runs/run-1/{rtab}")
+    for atab in ("runs", "jobs", "agents"):
+        assert resolve_web_route_requirements(f"/audit/{atab}") == [("evidence.read", "*")]
+    for stab in ("stores", "schemes", "entries", "stages", "files", "policies"):
+        assert resolve_web_route_requirements(f"/systems/{stab}") == [("admin.config", "*")]
+
+    # End-to-end HTTP guard check: denying scoped prompt:// blocks /prompts while keeping overview 200
+    users = tmp_path / "users.yaml"
+    add_user(
+        users,
+        user_id="alice",
+        actor="alice@example.com",
+        display_name="Alice",
+        org="acme",
+        roles=["researcher"],
+        password="secret",
+    )
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html><body>MahaCata SPA</body></html>", encoding="utf-8")
+
+    broker = SelectiveDenyBroker(
+        denied=[
+            ("catalog.read", "prompt://acme/risk/prod/rev"),
+            ("catalog.read", "skill://acme/risk/dev/credit/qa"),
+            ("catalog.read", "files:///srv/secret"),
+            ("catalog.read", "dataset://acme/eval/dev/pub%3F/secret.txt"),
+            ("catalog.read", "dataset://acme/eval/dev/100%253F.txt"),
+            ("admin.config", "*"),
+        ]
+    )
+    app = create_app(
+        auth_provider=PasswordFileAuthProvider(users, SECRET),
+        broker=broker,
+        frontend_dist=dist,
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post("/auth/login", json={"username": "alice", "password": "secret"})).status_code == 200
+        # App overview permitted, app-scoped prompts denied
+        assert (await client.get("/apps/acme/risk/prod/rev", headers={"Accept": "text/html"})).status_code == 200
+        assert (
+            await client.get("/apps/acme/risk/prod/rev/prompts", headers={"Accept": "text/html"})
+        ).status_code == 403
+        assert (
+            await client.get("/apps/acme/risk/prod/rev/prompts/system", headers={"Accept": "text/html"})
+        ).status_code == 403
+        assert (await client.get("/apps/acme/risk/prod/rev/skills", headers={"Accept": "text/html"})).status_code == 200
+        # Experiment overview permitted, experiment-scoped skills denied
+        assert (
+            await client.get("/evaluations/acme/risk/dev/credit/qa/info", headers={"Accept": "text/html"})
+        ).status_code == 200
+        assert (
+            await client.get("/evaluations/acme/risk/dev/credit/qa/skills", headers={"Accept": "text/html"})
+        ).status_code == 403
+        # Rooted files:///srv/secret and %3F-containing URI denied (no truncation in guard_web_request)
+        assert (
+            await client.get("/data/files/srv/secret/key.txt?root=1", headers={"Accept": "text/html"})
+        ).status_code == 403
+        assert (
+            await client.get("/data/dataset/acme/eval/dev/pub%3F/secret.txt", headers={"Accept": "text/html"})
+        ).status_code == 403
+        # Double percent-encoded dot segments and %253F must NOT double-decode (R2-MF-1)
+        assert (
+            await client.get("/apps/acme/risk/prod/rev/prompts/%252e%252e/skills", headers={"Accept": "text/html"})
+        ).status_code == 403
+        assert (await client.get("/systems/%252e%252e/apps", headers={"Accept": "text/html"})).status_code == 403
+        assert (
+            await client.get("/data/dataset/acme/eval/dev/100%253F.txt", headers={"Accept": "text/html"})
+        ).status_code == 403
+        # Single- and double-encoded NUL bytes must not 500-crash spa_fallback or guard_web_request
+        assert (await client.get("/apps/%00", headers={"Accept": "text/html"})).status_code == 404
+        assert (await client.get("/apps/%2500", headers={"Accept": "text/html"})).status_code == 200
+
+    # Unit coverage for request_canonical_segments (root_path, synthetic scope without raw_path, NUL guard)
+    from starlette.requests import Request
+
+    req_root = Request(
+        {"type": "http", "path": "/apps", "raw_path": b"/ui/apps/acme", "root_path": "/ui", "headers": []}
+    )
+    assert request_canonical_segments(req_root) == ["apps", "acme"]
+    req_no_raw = Request({"type": "http", "path": "/systems/../apps", "headers": []})
+    assert request_canonical_segments(req_no_raw) == ["apps"]
+    req_nul = Request({"type": "http", "path": "/apps/\x00", "raw_path": b"/apps/%00", "headers": []})
+    nul_resp = await guard_web_request(req_nul)
+    assert nul_resp is not None and nul_resp.status_code == 404

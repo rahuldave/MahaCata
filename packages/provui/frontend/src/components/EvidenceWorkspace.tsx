@@ -18,7 +18,7 @@ import type {
   EvidenceVerifyResponse,
   EvidenceWorkspaceResponse,
 } from "../types";
-import { appUriToPath, dataUriToPath, expUriToPath, runPath } from "../urlState";
+import { appUriToPath, dataUriToPath, expUriToPath, normalizeRunTab, runPath } from "../urlState";
 import { LiveFeedPanel } from "./LiveFeedPanel";
 import { RunLauncher, type RunLauncherInitial } from "./RunLauncher";
 
@@ -50,6 +50,7 @@ function shortName(uri: string): string {
 
 interface EvidenceWorkspaceProps {
   runId: string;
+  initialTab?: string;
   defaultOrg: string;
   defaultActor: string;
   onNavigate: (path: string) => void;
@@ -58,12 +59,13 @@ interface EvidenceWorkspaceProps {
 
 export function EvidenceWorkspace({
   runId,
+  initialTab = "overview",
   defaultOrg,
   defaultActor,
   onNavigate,
   onAuthExpired,
 }: EvidenceWorkspaceProps) {
-  const [tab, setTab] = useState<EvidenceTab>("overview");
+  const [tab, setTab] = useState<EvidenceTab>(() => normalizeRunTab(initialTab) as EvidenceTab);
   const [data, setData] = useState<EvidenceWorkspaceResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showRunStream, setShowRunStream] = useState(false);
@@ -97,6 +99,8 @@ export function EvidenceWorkspace({
 
   const activeRunIdRef = useRef(runId);
   activeRunIdRef.current = runId;
+  const replaySeqRef = useRef(0);
+  const replayAttemptedRef = useRef<string | null>(null);
 
   const handleApiError = useCallback(
     (err: unknown) => {
@@ -110,9 +114,12 @@ export function EvidenceWorkspace({
   );
 
   useEffect(() => {
+    setTab(normalizeRunTab(initialTab) as EvidenceTab);
+  }, [initialTab]);
+
+  useEffect(() => {
     let cancelled = false;
     setError(null);
-    setTab("overview");
     setData(null);
     setVerifyRes(null);
     setVerifying(false);
@@ -124,8 +131,11 @@ export function EvidenceWorkspace({
     setOutputPreview(null);
     setMlflowRes(null);
     setCopyingMlflow(false);
+    setReplayLevel("usage");
     setReplayRes(null);
     setLoadingReplay(false);
+    replaySeqRef.current += 1;
+    replayAttemptedRef.current = null;
     setShowRunStream(false);
     setShowLauncher(false);
     setLauncherInitial(null);
@@ -255,25 +265,44 @@ export function EvidenceWorkspace({
     }
   }
 
-  async function handleLoadReplay(level: VisibilityLevel) {
-    const reqRunId = runId;
-    setReplayLevel(level);
-    setLoadingReplay(true);
-    setError(null);
-    try {
-      const res = await fetchEvidenceReplay(reqRunId, level);
-      if (activeRunIdRef.current !== reqRunId) return;
-      setReplayRes(res);
-    } catch (err) {
-      if (activeRunIdRef.current !== reqRunId) return;
-      setReplayRes(null);
-      handleApiError(err);
-    } finally {
-      if (activeRunIdRef.current === reqRunId) {
-        setLoadingReplay(false);
+  const handleLoadReplay = useCallback(
+    async (level: VisibilityLevel) => {
+      const reqRunId = runId;
+      const seq = ++replaySeqRef.current;
+      replayAttemptedRef.current = `${reqRunId}::${level}`;
+      setReplayLevel(level);
+      setLoadingReplay(true);
+      setError(null);
+      try {
+        const res = await fetchEvidenceReplay(reqRunId, level);
+        if (activeRunIdRef.current !== reqRunId || replaySeqRef.current !== seq) return;
+        setReplayRes(res);
+      } catch (err) {
+        if (activeRunIdRef.current !== reqRunId || replaySeqRef.current !== seq) return;
+        setReplayRes(null);
+        handleApiError(err);
+      } finally {
+        if (activeRunIdRef.current === reqRunId && replaySeqRef.current === seq) {
+          setLoadingReplay(false);
+        }
       }
+    },
+    [runId, handleApiError],
+  );
+
+  useEffect(() => {
+    const attemptKey = `${runId}::${replayLevel}`;
+    if (
+      tab === "replay" &&
+      data &&
+      data.run.run_id === runId &&
+      !replayRes &&
+      !loadingReplay &&
+      replayAttemptedRef.current !== attemptKey
+    ) {
+      void handleLoadReplay(replayLevel);
     }
-  }
+  }, [tab, data, runId, replayRes, loadingReplay, replayLevel, handleLoadReplay]);
 
   const run = data?.run;
   const allowedMlflowLevels = data ? allowedMlflowLevelsFor(data.mlflow_level, data.has_bodies_access) : [];
@@ -387,9 +416,7 @@ export function EvidenceWorkspace({
                 type="button"
                 onClick={() => {
                   setTab(t.id);
-                  if (t.id === "replay" && !replayRes && !loadingReplay) {
-                    void handleLoadReplay(replayLevel);
-                  }
+                  onNavigate(runPath(runId, t.id));
                 }}
                 className={`rounded-lg px-3 py-1.5 font-medium transition ${
                   tab === t.id
