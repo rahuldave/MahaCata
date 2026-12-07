@@ -55,8 +55,8 @@ from .errors import ConfigError
 
 __all__ = ["View", "ConfigSource", "EmptyConfig", "YamlConfig", "EtcdConfig", "open_config"]
 
-SECTIONS = ("stores", "schemes", "stages", "entries", "apps", "cache", "tenants", "admin")
-TENANT_SECTIONS = ("stores", "stages", "entries", "apps", "cache")
+SECTIONS = ("stores", "schemes", "stages", "entries", "projects", "apps", "cache", "tenants", "admin")
+TENANT_SECTIONS = ("stores", "stages", "entries", "projects", "apps", "cache")
 DEFAULT_FILE = "provcat.yaml"
 TENANT_NAME = re.compile(r"[a-z0-9]{1,20}")  # as the org in the example schemes
 
@@ -72,34 +72,52 @@ def _has_interpolation(obj: object) -> bool:
     return False
 
 
-def _check_apps(apps: dict, where: str, tenant: str | None = None) -> None:
-    """Validate an apps configuration section's URI keys, mapping values and optional tenant ownership."""
+def _check_named_uris(
+    items: dict,
+    where: str,
+    *,
+    scheme: str,
+    label: str,
+    tenant: str | None = None,
+) -> None:
+    """Validate a projects or legacy apps configuration section's URI keys, mappings and tenant ownership."""
     from .errors import UriError
     from .uri import parse
 
+    prefix = f"{scheme}://"
     seen: set[str] = set()
-    for key, value in apps.items():
-        if not isinstance(key, str) or not key.startswith("app://"):
-            raise ConfigError(f"{where}: app key {key!r} must start with app://")
+    for key, value in items.items():
+        if not isinstance(key, str) or not key.startswith(prefix):
+            raise ConfigError(f"{where}: {label} key {key!r} must start with {prefix}")
         try:
             u = parse(key)
         except UriError as e:
-            raise ConfigError(f"{where}: invalid app URI {key!r}: {e}") from e
+            raise ConfigError(f"{where}: invalid {label} URI {key!r}: {e}") from e
         if u.selector is not None:
-            raise ConfigError(f"{where}: app URI {key!r} must not carry a ?at= selector")
+            raise ConfigError(f"{where}: {label} URI {key!r} must not carry a ?at= selector")
         if not u.authority or not u.segments:
-            raise ConfigError(f"{where}: app URI {key!r} must include an org and name")
+            raise ConfigError(f"{where}: {label} URI {key!r} must include an org and name")
         canon = str(u)
         if canon in seen:
-            raise ConfigError(f"{where}: duplicate app URI {canon!r}")
+            raise ConfigError(f"{where}: duplicate {label} URI {canon!r}")
         seen.add(canon)
         if not isinstance(value, dict):
-            raise ConfigError(f"{where}: app {key!r} must be a mapping")
+            raise ConfigError(f"{where}: {label} {key!r} must be a mapping")
         if tenant is not None:
             if u.authority != tenant:
-                raise ConfigError(f"{where}: the app {key!r} is not a URI of {tenant}")
+                raise ConfigError(f"{where}: the {label} {key!r} is not a URI of {tenant}")
             if _has_interpolation(value):
-                raise ConfigError(f"{where}: the app {key!r} must not contain ${{...}} values")
+                raise ConfigError(f"{where}: the {label} {key!r} must not contain ${{...}} values")
+
+
+def _check_apps(apps: dict, where: str, tenant: str | None = None) -> None:
+    """Validate a legacy apps configuration section."""
+    _check_named_uris(apps, where, scheme="app", label="app", tenant=tenant)
+
+
+def _check_projects(projects: dict, where: str, tenant: str | None = None) -> None:
+    """Validate a projects configuration section."""
+    _check_named_uris(projects, where, scheme="project", label="project", tenant=tenant)
 
 
 def check(cfg: object, where: str) -> dict:
@@ -113,6 +131,8 @@ def check(cfg: object, where: str) -> dict:
             raise ConfigError(f"{where}: unknown section {key!r}; known: {', '.join(SECTIONS)}")
         if not isinstance(value, dict):
             raise ConfigError(f"{where}: section {key!r} must be a mapping")
+    if "projects" in cfg:
+        _check_projects(cfg["projects"], f"{where}: projects")
     if "apps" in cfg:
         _check_apps(cfg["apps"], f"{where}: apps")
     parts = [(f"tenants.{n}", p) for n, p in cfg.get("tenants", {}).items()]
@@ -131,6 +151,8 @@ def check(cfg: object, where: str) -> dict:
                 )
             if not isinstance(value, dict):
                 raise ConfigError(f"{where}: {label}.{key} must be a mapping")
+        if "projects" in part:
+            _check_projects(part["projects"], f"{where}: {label}.projects")
         if "apps" in part:
             _check_apps(part["apps"], f"{where}: {label}.apps")
     return cfg
@@ -190,6 +212,8 @@ def _check_part(cfg: dict, name: str, part: dict, where: str) -> None:
                 f"{where}: tenants.{name}: the entry {key!r} must go to a bucket or "
                 f"repository named {name} or {name}-..., not {place!r}"
             )
+    if "projects" in part:
+        _check_projects(part["projects"], f"{where}: tenants.{name}", tenant=name)
     if "apps" in part:
         _check_apps(part["apps"], f"{where}: tenants.{name}", tenant=name)
 
@@ -207,9 +231,9 @@ class View(dict):
 
 
 def _name(section: str, key: str) -> str:
-    """The form in which two names are the same: a stage, entry or app key as the resolver
+    """The form in which two names are the same: a stage, entry, project or app key as the resolver
     reads it, so a trailing "/" or a percent-encoding is not a new name."""
-    if section not in ("stages", "entries", "apps"):
+    if section not in ("stages", "entries", "projects", "apps"):
         return key
     from .errors import UriError
     from .uri import parse
@@ -237,7 +261,7 @@ def view(cfg: dict, tenant: str | None = None, where: str = "config") -> View:
     for label, part in parts:
         if label != "admin":
             _check_part(cfg, label.split(".", 1)[1], part, where)
-        for section in ("stores", "stages", "entries", "apps"):
+        for section in ("stores", "stages", "entries", "projects", "apps"):
             mine = out.setdefault(section, {})
             names = {_name(section, k) for k in mine}
             for key, value in part.get(section, {}).items():

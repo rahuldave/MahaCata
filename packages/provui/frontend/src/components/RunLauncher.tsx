@@ -8,6 +8,7 @@ export interface RunLauncherInitial {
   domain?: string;
   env?: string;
   bundleScheme?: string;
+  project?: string;
   app?: string;
   experiment?: string;
   parentRun?: string;
@@ -45,7 +46,7 @@ export function RunLauncher({
   const [org, setOrg] = useState(initial?.org ?? defaultOrg);
   const [domain, setDomain] = useState(initial?.domain ?? "");
   const [env, setEnv] = useState(initial?.env ?? "dev");
-  const [appUri, setAppUri] = useState(initial?.app ?? "");
+  const [ownerUri, setOwnerUri] = useState(initial?.project ?? initial?.app ?? "");
   const [expUri, setExpUri] = useState(initial?.experiment ?? "");
   const [parentRun, setParentRun] = useState(initial?.parentRun ?? "");
   const [agentName, setAgentName] = useState(initial?.agentName ?? "");
@@ -90,6 +91,9 @@ export function RunLauncher({
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean);
+    const trimmedOwner = ownerUri.trim();
+    const projectVal = trimmedOwner.startsWith("project://") ? trimmedOwner : null;
+    const appVal = trimmedOwner.startsWith("app://") ? trimmedOwner : null;
     return {
       run: {
         org: org.trim(),
@@ -108,7 +112,8 @@ export function RunLauncher({
         tools: parsedTools,
         stream: streamReply,
       },
-      app: appUri.trim() || null,
+      project: projectVal,
+      app: appVal ?? (trimmedOwner && !projectVal ? trimmedOwner : null),
       experiment: expUri.trim() || null,
       parent_run: parentRun.trim() || null,
       dry_run: dryRun,
@@ -206,9 +211,9 @@ export function RunLauncher({
           </div>
           <div className="grid gap-2 md:grid-cols-2">
             <input
-              value={appUri}
-              onChange={(e) => setAppUri(e.target.value)}
-              placeholder="Optional app:// URI"
+              value={ownerUri}
+              onChange={(e) => setOwnerUri(e.target.value)}
+              placeholder="Optional project:// or app:// URI"
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
             />
             <input

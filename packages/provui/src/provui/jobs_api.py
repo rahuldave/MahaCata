@@ -21,14 +21,13 @@ from provevi import (
     Experiment,
     ProveviError,
     SqliteStore,
-    list_apps,
-    read_app,
+    list_projects,
     read_experiment,
     replay,
     shown_at,
     write_experiment,
 )
-from provevi.apps import _canonical_app_uri
+from provevi.projects import _canonical_project_uri
 from provevi.telemetry import TelemetryPolicy
 from provrun import RunFile, RunFileError
 from provrun.access import Grant
@@ -59,6 +58,7 @@ class CreateRunPayload(BaseModel):
     yaml_text: str | None = Field(default=None, alias="yaml")
     run: dict[str, Any] | None = None
     agent: dict[str, Any] | None = None
+    project: str | None = None
     app: str | None = None
     experiment: str | None = None
     telemetry: dict[str, Any] | None = None
@@ -78,6 +78,7 @@ class CreateExperimentPayload(BaseModel):
     description: str = Field(..., min_length=1)
     inputs: list[str] = Field(default_factory=list)
     metrics: list[str] = Field(default_factory=list)
+    project: str | None = None
     app: str | None = None
     type: str | None = None
     message: str = "commit experiment from provui"
@@ -87,6 +88,7 @@ class RunTourPayload(BaseModel):
     """Optional request body for POST /api/v1/tours/{tour_id}/run."""
 
     online: bool = False
+    project_uri: str | None = None
     app_uri: str | None = None
 
 
@@ -133,13 +135,15 @@ def _require_supervisor(request: Request) -> JobSupervisor:
 
 
 async def _create_run_resource(request: Request) -> str:
-    """Extract canonical app or experiment resource from YAML or guided JSON POST /api/v1/runs."""
+    """Extract canonical project, app or experiment resource from YAML or guided JSON POST /api/v1/runs."""
     body = await _read_json_body(request)
     yaml_text = body.get("yaml")
     if yaml_text is not None:
         if isinstance(yaml_text, str) and yaml_text.strip():
             try:
                 rf = RunFile.from_yaml(yaml_text, where="run request")
+                if rf.project:
+                    return _canonical_uri_str(rf.project)
                 if rf.app:
                     return _canonical_uri_str(rf.app)
                 if rf.experiment:
@@ -147,7 +151,7 @@ async def _create_run_resource(request: Request) -> str:
             except RunFileError:
                 pass
         return "*"
-    for key in ("app", "experiment"):
+    for key in ("project", "app", "experiment"):
         val = body.get(key)
         if isinstance(val, str) and val.strip():
             return _canonical_uri_str(val.strip())
@@ -312,6 +316,8 @@ def _run_file_to_dict(rf: RunFile) -> dict[str, Any]:
         out["telemetry"] = dict(rf.telemetry)
     if rf.experiment is not None:
         out["experiment"] = rf.experiment
+    if rf.project is not None:
+        out["project"] = rf.project
     if rf.app is not None:
         out["app"] = rf.app
     return out
@@ -327,6 +333,8 @@ def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal
             if not payload.run or not payload.agent:
                 raise HTTPException(status_code=400, detail="provide either 'yaml' or both 'run' and 'agent' sections")
             doc = {"run": dict(payload.run), "agent": dict(payload.agent)}
+            if payload.project is not None:
+                doc["project"] = payload.project
             if payload.app is not None:
                 doc["app"] = payload.app
             if payload.experiment is not None:
@@ -342,7 +350,7 @@ def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal
 
 def _diff_experiments(left: dict[str, Any], right: dict[str, Any]) -> list[dict[str, Any]]:
     """Compute structured field-by-field differences between two experiment dicts."""
-    keys = ("kind", "description", "app", "type", "inputs", "metrics")
+    keys = ("kind", "description", "project", "app", "type", "inputs", "metrics")
     changes: list[dict[str, Any]] = []
     for key in keys:
         lv = left.get(key)
@@ -504,24 +512,31 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     cat.stores[name] = _BlockedFileStore(name, {})
 
             inherited_exp: str | None = None
-            if rf.app:
+            for owner_uri in (rf.project, rf.app):
+                if not owner_uri:
+                    continue
                 try:
-                    _assert_uri_confined(cat, rf.app)
+                    _assert_uri_confined(cat, owner_uri)
                 except ProvuiError as exc:
                     raise HTTPException(status_code=403, detail=str(exc)) from None
-                canon_app = _canonical_uri_str(rf.app).split("?", 1)[0].rstrip("/") or _canonical_uri_str(rf.app)
-                for app_action in ("catalog.read", "run.create"):
-                    app_grant = broker.decide_action(
-                        ActionRequest(principal=principal, action=app_action, resource=canon_app)
+                canon_owner = _canonical_uri_str(owner_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(
+                    owner_uri
+                )
+                for owner_action in ("catalog.read", "run.create"):
+                    owner_grant = broker.decide_action(
+                        ActionRequest(principal=principal, action=owner_action, resource=canon_owner)
                     )
-                    if not app_grant.granted:
-                        raise AccessForbiddenError(app_grant)
-                if rf.experiment is None:
-                    try:
-                        app_rec = read_app(cat, rf.app)
-                        inherited_exp = app_rec.app.default_experiment
-                    except (ProveviError, UriError, ConfigError, StoreError, NotFound):
-                        inherited_exp = None
+                    if not owner_grant.granted:
+                        raise AccessForbiddenError(owner_grant)
+            primary_owner = rf.project or rf.app
+            if primary_owner and rf.experiment is None:
+                from provevi import read_project
+
+                try:
+                    proj_rec = read_project(cat, primary_owner)
+                    inherited_exp = proj_rec.project.default_experiment
+                except (ProveviError, UriError, ConfigError, StoreError, NotFound):
+                    inherited_exp = None
 
             uri_checks: list[str] = [inp.uri for inp in rf.agent.inputs]
             uri_checks.extend(rf.settings.allow)
@@ -534,7 +549,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             except ProvuiError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from None
 
-        # Evaluate broker grants for every declared input, allow, asset, app and experiment URI.
+        # Evaluate broker grants for every declared input, allow, asset, project, app and experiment URI.
         checked_resources = list(uri_checks)
         asset_uris: list[str] = []
         for field_val in (rf.agent.model, rf.agent.prompt, rf.agent.instructions):
@@ -542,8 +557,12 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 asset_uris.append(field_val)
         asset_uris.extend(rf.agent.skills)
         checked_resources.extend(asset_uris)
+        if rf.project:
+            checked_resources.append(rf.project)
         if rf.app:
             checked_resources.append(rf.app)
+        if inherited_exp:
+            asset_uris.append(inherited_exp)
         preflight_grants: list[dict[str, Any]] = []
         for res_uri in checked_resources:
             canon_res = _canonical_uri_str(res_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(res_uri)
@@ -741,7 +760,12 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             if isinstance(bundle_uri, str) and "://" in bundle_uri:
                 run_section["bundle_scheme"] = bundle_uri.split("://", 1)[0]
             run_file_doc: dict[str, Any] = {"run": run_section, "agent": agent_section}
-            if row.get("app_uri"):
+            proj_uri = row.get("project_uri")
+            if isinstance(proj_uri, str) and proj_uri.startswith("project://"):
+                run_file_doc["project"] = proj_uri
+            elif isinstance(proj_uri, str) and proj_uri.startswith("app://"):
+                run_file_doc["app"] = proj_uri
+            elif isinstance(row.get("app_uri"), str) and row["app_uri"].startswith("app://"):
                 run_file_doc["app"] = row["app_uri"]
             if row.get("experiment_pin"):
                 run_file_doc["experiment"] = row["experiment_pin"]
@@ -766,13 +790,18 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
     ) -> dict[str, Any]:
         """Create or update an experiment.yaml version in provcat and return its commit pin."""
         canon_uri = _normalize_exp_uri(payload.uri)
+        clean_proj = (payload.project or "").strip() or None
+        clean_app = (payload.app or "").strip() or None
+        if clean_proj and clean_app and clean_proj != clean_app:
+            raise HTTPException(status_code=400, detail="provide either project or app, not conflicting values")
         with _domain_errors():
             exp = Experiment(
                 kind=payload.kind,
                 description=payload.description,
                 inputs=tuple(payload.inputs),
                 metrics=tuple(payload.metrics),
-                app=payload.app or None,
+                project=clean_proj,
+                app=clean_app,
                 type=payload.type or None,
             )
             cat, _ = _open_catalog(request, principal)
@@ -890,18 +919,22 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         sup = _require_supervisor(request)
         body = payload or RunTourPayload()
         resolved_app_uri: str | None = None
-        if body.app_uri:
+        raw_owner = (body.project_uri or "").strip() or (body.app_uri or "").strip() or None
+        if body.project_uri and body.app_uri and body.project_uri.strip() != body.app_uri.strip():
+            raise HTTPException(status_code=400, detail="provide either project_uri or app_uri, not conflicting values")
+        if raw_owner:
             with _domain_errors():
-                resolved_app_uri = _canonical_app_uri(body.app_uri)
+                resolved_app_uri = _canonical_project_uri(raw_owner, allow_legacy_app=True)
         else:
             entry = get_tour(tour_id)
             if entry is not None:
                 try:
                     cat, _ = _open_catalog(request, principal)
-                    matches = [a.uri for a in list_apps(cat) if a.app.entrypoint == entry.script]
+                    matches = [p.uri for p in list_projects(cat) if p.project.entrypoint == entry.script]
                     if matches:
-                        org_prefix = f"app://{_default_tour_org(principal)}/"
-                        resolved_app_uri = next((u for u in matches if u.startswith(org_prefix)), matches[0])
+                        org = _default_tour_org(principal)
+                        prefixes = (f"project://{org}/", f"app://{org}/")
+                        resolved_app_uri = next((u for u in matches if u.startswith(prefixes)), matches[0])
                 except (ProveviError, UriError, ConfigError, StoreError, NotFound):
                     resolved_app_uri = None
             if resolved_app_uri is None:

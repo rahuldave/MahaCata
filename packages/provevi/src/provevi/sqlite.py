@@ -64,7 +64,7 @@ from .store import EvidenceStore, FileRunWriter, RunRecord, RunWriter
 __all__ = ["SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
 
 #: The schema version that this provevi writes.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _V1 = """
 CREATE TABLE provevi_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -214,22 +214,22 @@ def _v3_apps_and_types(conn: sqlite3.Connection) -> None:
             continue
         want = derive(event, None, False)
         run = want["run"]
-        if run["app_uri"] is not None or run["app_sha256"] is not None:
+        if run["project_uri"] is not None or run["project_sha256"] is not None:
             conn.execute(
                 "UPDATE provevi_runs SET app_uri = ?, app_sha256 = ? WHERE run_id = ?",
-                (run["app_uri"], run["app_sha256"], run_id),
+                (run["project_uri"], run["project_sha256"], run_id),
             )
         if want["experiment"] is not None:
             e = want["experiment"]
             conn.execute(
                 "UPDATE provevi_experiments SET app_uri = ?, exp_type = ? WHERE id = ?",
-                (e["app_uri"], e["exp_type"], e["id"]),
+                (e["project_uri"], e["exp_type"], e["id"]),
             )
         if want["experiment_version"] is not None:
             v = want["experiment_version"]
             conn.execute(
                 "UPDATE provevi_experiment_versions SET app_uri = ?, exp_type = ? WHERE experiment_id = ? AND pin = ?",
-                (v["app_uri"], v["exp_type"], v["experiment_id"], v["pin"]),
+                (v["project_uri"], v["exp_type"], v["experiment_id"], v["pin"]),
             )
 
 
@@ -278,6 +278,36 @@ def _v5_run_kind_and_deps(conn: sqlite3.Connection) -> None:
             )
 
 
+_V6 = """
+ALTER TABLE provevi_runs RENAME COLUMN app_uri TO project_uri;
+ALTER TABLE provevi_runs RENAME COLUMN app_sha256 TO project_sha256;
+ALTER TABLE provevi_experiments RENAME COLUMN app_uri TO project_uri;
+ALTER TABLE provevi_experiment_versions RENAME COLUMN app_uri TO project_uri;
+DROP INDEX IF EXISTS provevi_runs_app;
+DROP INDEX IF EXISTS provevi_experiments_app;
+CREATE INDEX provevi_runs_project ON provevi_runs (project_uri);
+CREATE INDEX provevi_experiments_project ON provevi_experiments (project_uri);
+ALTER TABLE provevi_runs ADD COLUMN app_uri TEXT;
+ALTER TABLE provevi_runs ADD COLUMN profile_pin TEXT;
+CREATE INDEX provevi_runs_app ON provevi_runs (app_uri);
+CREATE TABLE provevi_apps (
+    app_uri TEXT PRIMARY KEY,
+    project_uri TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    profile_uri TEXT,
+    profile_pin TEXT,
+    surfaces_json TEXT NOT NULL DEFAULT '[]',
+    entrypoints_json TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'draft',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX provevi_apps_project ON provevi_apps (project_uri)
+"""
+
+
 #: The steps that bring a schema to each version, from the one before it.
 #: Each is a list of statements, so a later step may hold a trigger. A step
 #: may also hold a function of the connection, which moves data and changes
@@ -288,6 +318,7 @@ MIGRATIONS = {
     3: [st.strip() for st in _V3.split(";") if st.strip()] + [_v3_apps_and_types],
     4: [st.strip() for st in _V4.split(";") if st.strip()],
     5: [st.strip() for st in _V5.split(";") if st.strip()] + [_v5_run_kind_and_deps],
+    6: [st.strip() for st in _V6.split(";") if st.strip()],
 }
 
 #: The settings of a run kept in provevi_run_params, taken from run_created.
@@ -445,13 +476,27 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
         if exp_uri is not None and exp_uri.startswith("experiment://")
         else None
     )
-    raw_app = _text(d.get("app"))
-    app_uri = raw_app.split("?", 1)[0].rstrip("/") if raw_app is not None and raw_app.startswith("app://") else None
-    app_sha = _text(d.get("app_sha256")) if app_uri is not None else None
-    raw_exp_app = _text(d.get("experiment_app"))
-    exp_app = (
-        raw_exp_app.split("?", 1)[0].rstrip("/")
-        if raw_exp_app is not None and raw_exp_app.startswith("app://")
+    raw_proj = _text(d.get("project")) or _text(d.get("app"))
+    project_uri = (
+        raw_proj.split("?", 1)[0].rstrip("/")
+        if raw_proj is not None and (raw_proj.startswith("project://") or raw_proj.startswith("app://"))
+        else None
+    )
+    project_sha = (_text(d.get("project_sha256")) or _text(d.get("app_sha256"))) if project_uri is not None else None
+    raw_app_inst = _text(d.get("app_instance")) or (
+        _text(d.get("app")) if _text(d.get("project")) is not None else None
+    )
+    app_uri = (
+        raw_app_inst.split("?", 1)[0].rstrip("/")
+        if raw_app_inst is not None and raw_app_inst.startswith("app://")
+        else None
+    )
+    raw_prof_pin = _text(d.get("profile_pin"))
+    profile_pin = raw_prof_pin if raw_prof_pin is not None and raw_prof_pin.startswith("profile://") else None
+    raw_exp_proj = _text(d.get("experiment_project")) or _text(d.get("experiment_app"))
+    exp_proj = (
+        raw_exp_proj.split("?", 1)[0].rstrip("/")
+        if raw_exp_proj is not None and (raw_exp_proj.startswith("project://") or raw_exp_proj.startswith("app://"))
         else None
     )
     exp_type = _text(d.get("experiment_type"))
@@ -472,8 +517,10 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
         "run": {
             "agent_id": agent_id,
             "spec_sha256": version,
+            "project_uri": project_uri,
+            "project_sha256": project_sha,
             "app_uri": app_uri,
-            "app_sha256": app_sha,
+            "profile_pin": profile_pin,
             "experiment_id": experiment,
             "experiment_pin": exp_pin,
             "experiment_sha256": exp_sha,
@@ -495,14 +542,14 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
         else {"id": agent_id, "org": org, "domain": domain, "env": env, "name": agent},
         "experiment": None
         if experiment is None
-        else {"id": experiment, "uri": f"experiment://{experiment}", "app_uri": exp_app, "exp_type": exp_type},
+        else {"id": experiment, "uri": f"experiment://{experiment}", "project_uri": exp_proj, "exp_type": exp_type},
         "experiment_version": None
         if experiment is None or exp_pin is None or exp_sha is None
         else {
             "experiment_id": experiment,
             "pin": exp_pin,
             "sha256": exp_sha,
-            "app_uri": exp_app,
+            "project_uri": exp_proj,
             "exp_type": exp_type,
         },
         "spec": spec,
@@ -535,9 +582,9 @@ def _agent_rows(want: dict, run_id: str, event: EvidenceEvent) -> list[tuple[str
         e = want["experiment"]
         out.append(
             (
-                "INSERT INTO provevi_experiments (id, uri, first_run, created_at, app_uri, exp_type) "
+                "INSERT INTO provevi_experiments (id, uri, first_run, created_at, project_uri, exp_type) "
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET "
-                "app_uri = excluded.app_uri, exp_type = excluded.exp_type "
+                "project_uri = excluded.project_uri, exp_type = excluded.exp_type "
                 "WHERE NOT EXISTS ("
                 "SELECT 1 FROM provevi_events ev JOIN provevi_runs r ON r.run_id = ev.run_id "
                 "WHERE r.experiment_id = excluded.id AND ev.type = 'run_created' "
@@ -548,7 +595,7 @@ def _agent_rows(want: dict, run_id: str, event: EvidenceEvent) -> list[tuple[str
                     e["uri"],
                     run_id,
                     event.time,
-                    e["app_uri"],
+                    e["project_uri"],
                     e["exp_type"],
                     event.time,
                     event.time,
@@ -561,9 +608,9 @@ def _agent_rows(want: dict, run_id: str, event: EvidenceEvent) -> list[tuple[str
             out.append(
                 (
                     "INSERT OR IGNORE INTO provevi_experiment_versions "
-                    "(experiment_id, pin, sha256, first_run, created_at, app_uri, exp_type) "
+                    "(experiment_id, pin, sha256, first_run, created_at, project_uri, exp_type) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (v["experiment_id"], v["pin"], v["sha256"], run_id, event.time, v["app_uri"], v["exp_type"]),
+                    (v["experiment_id"], v["pin"], v["sha256"], run_id, event.time, v["project_uri"], v["exp_type"]),
                 )
             )
     return out
@@ -702,20 +749,213 @@ class SqliteStore(EvidenceStore):
             rows = self._query("SELECT run_id FROM provevi_runs WHERE experiment_id = ? ORDER BY run_id", (name,))
         return [r[0] for r in rows]
 
-    def runs_of_app(
+    def runs_of_project(
         self,
-        app: str,  # An application URI, such as app://acme/risk/prod/revenue-assistant
+        project: str,  # A project URI, such as project://acme/risk/prod/revenue-assistant
     ) -> list[str]:  # The run IDs, sorted
-        """List runs belonging to an application, either directly or through their pinned experiment version."""
-        canon = app.split("?", 1)[0].rstrip("/")
+        """List runs belonging to a project, either directly or through their pinned experiment version."""
+        canon = project.split("?", 1)[0].rstrip("/")
         rows = self._query(
             "SELECT DISTINCT r.run_id FROM provevi_runs r "
             "LEFT JOIN provevi_experiment_versions v ON v.experiment_id = r.experiment_id AND v.pin = r.experiment_pin "
-            "WHERE r.app_uri = ? OR v.app_uri = ? "
+            "WHERE r.project_uri = ? OR v.project_uri = ? "
             "ORDER BY r.run_id",
             (canon, canon),
         )
         return [r[0] for r in rows]
+
+    def runs_of_app(
+        self,
+        app: str,  # A user-facing app:// URI or legacy project app:// URI
+    ) -> list[str]:  # The run IDs, sorted
+        """List runs belonging to a user-facing app or legacy app:// project URI."""
+        canon = app.split("?", 1)[0].rstrip("/")
+        rows = self._query(
+            "SELECT DISTINCT r.run_id FROM provevi_runs r "
+            "LEFT JOIN provevi_experiment_versions v ON v.experiment_id = r.experiment_id AND v.pin = r.experiment_pin "
+            "WHERE r.app_uri = ? OR r.project_uri = ? OR v.project_uri = ? "
+            "ORDER BY r.run_id",
+            (canon, canon, canon),
+        )
+        return [r[0] for r in rows]
+
+    def upsert_app(
+        self,
+        app_uri: str,  # Canonical app://org/team/env/project/app_name URI
+        project_uri: str,  # Owning project:// URI
+        *,
+        name: str,  # Display name of the user-facing app
+        description: str = "",  # Short description of what the app serves
+        owner: str = "",  # Owning team or email
+        profile_uri: str | None = None,  # Optional logical profile:// URI
+        profile_pin: str | None = None,  # Optional pinned profile://...?at=commit:... URI
+        surfaces: list[str] | tuple[str, ...] = (),  # Allowed entry UI surfaces (e.g. react_app, api)
+        entrypoints: list[str] | tuple[str, ...] = (),  # API or CLI entrypoints invoked by this app
+        status: str = "draft",  # Lifecycle status: draft, active, paused, retired
+    ) -> dict[str, Any]:  # Stored app row dictionary
+        """Insert or update one user-facing app linked to a project in ``provevi_apps``."""
+        from provcat import UriError
+        from provcat import parse as parse_uri
+
+        if not isinstance(app_uri, str) or not app_uri.startswith("app://"):
+            raise ProveviError(f"app_uri must start with app://, got {app_uri!r}")
+        try:
+            parsed_app = parse_uri(app_uri)
+        except UriError as exc:
+            raise ProveviError(f"app_uri is not a valid URI: {exc}") from exc
+        if parsed_app.selector is not None or "?" in app_uri:
+            raise ProveviError(f"app_uri must not carry a ?at= selector: {app_uri!r}")
+        if not parsed_app.authority or not parsed_app.segments:
+            raise ProveviError(f"app_uri must include an org and name: {app_uri!r}")
+        canon_app = str(parsed_app).rstrip("/")
+
+        if not isinstance(project_uri, str) or not (
+            project_uri.startswith("project://") or project_uri.startswith("app://")
+        ):
+            raise ProveviError(f"project_uri must start with project://, got {project_uri!r}")
+        try:
+            parsed_proj = parse_uri(project_uri)
+        except UriError as exc:
+            raise ProveviError(f"project_uri is not a valid URI: {exc}") from exc
+        if parsed_proj.selector is not None or "?" in project_uri:
+            raise ProveviError(f"project_uri must not carry a ?at= selector: {project_uri!r}")
+        if not parsed_proj.authority or not parsed_proj.segments:
+            raise ProveviError(f"project_uri must include an org and name: {project_uri!r}")
+        canon_proj = str(parsed_proj).rstrip("/")
+
+        if not isinstance(name, str) or not name.strip():
+            raise ProveviError("app name must be non-empty text")
+
+        clean_prof_uri: str | None = None
+        if profile_uri is not None and profile_uri.strip():
+            if not isinstance(profile_uri, str) or not profile_uri.startswith("profile://"):
+                raise ProveviError(f"profile_uri must start with profile://, got {profile_uri!r}")
+            try:
+                parsed_prof = parse_uri(profile_uri)
+            except UriError as exc:
+                raise ProveviError(f"profile_uri is not a valid URI: {exc}") from exc
+            if parsed_prof.selector is not None or "?" in profile_uri:
+                raise ProveviError(f"profile_uri must not carry a ?at= selector: {profile_uri!r}")
+            if not parsed_prof.authority or not parsed_prof.segments:
+                raise ProveviError(f"profile_uri must include an org and name: {profile_uri!r}")
+            clean_prof_uri = str(parsed_prof).rstrip("/")
+
+        clean_prof_pin: str | None = None
+        if profile_pin is not None and profile_pin.strip():
+            if not isinstance(profile_pin, str) or not profile_pin.startswith("profile://"):
+                raise ProveviError(f"profile_pin must start with profile://, got {profile_pin!r}")
+            try:
+                parsed_pin = parse_uri(profile_pin)
+            except UriError as exc:
+                raise ProveviError(f"profile_pin is not a valid URI: {exc}") from exc
+            if not parsed_pin.authority or not parsed_pin.segments:
+                raise ProveviError(f"profile_pin must include an org and name: {profile_pin!r}")
+            pin_base = str(parsed_pin.with_selector(None)).rstrip("/")
+            if clean_prof_uri is not None and pin_base != clean_prof_uri:
+                raise ProveviError(f"profile_pin {profile_pin!r} does not match profile_uri {clean_prof_uri!r}")
+            clean_prof_pin = str(parsed_pin)
+
+        ts = now()
+        surfaces_json = canonical(list(surfaces))
+        entrypoints_json = canonical(list(entrypoints))
+        self._execute_write(
+            [
+                (
+                    "INSERT INTO provevi_apps "
+                    "(app_uri, project_uri, name, description, owner, profile_uri, profile_pin, "
+                    "surfaces_json, entrypoints_json, status, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT (app_uri) DO UPDATE SET "
+                    "project_uri = excluded.project_uri, name = excluded.name, description = excluded.description, "
+                    "owner = excluded.owner, profile_uri = excluded.profile_uri, profile_pin = excluded.profile_pin, "
+                    "surfaces_json = excluded.surfaces_json, entrypoints_json = excluded.entrypoints_json, "
+                    "status = excluded.status, updated_at = excluded.updated_at",
+                    (
+                        canon_app,
+                        canon_proj,
+                        name.strip(),
+                        description,
+                        owner,
+                        clean_prof_uri,
+                        clean_prof_pin,
+                        surfaces_json,
+                        entrypoints_json,
+                        status,
+                        ts,
+                        ts,
+                    ),
+                )
+            ]
+        )
+        rec = self.app(canon_app)
+        assert rec is not None
+        return rec
+
+    def _app_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
+        """Convert one provevi_apps row to a JSON-friendly dictionary."""
+        return {
+            "app_uri": row["app_uri"],
+            "project_uri": row["project_uri"],
+            "name": row["name"],
+            "description": row["description"],
+            "owner": row["owner"],
+            "profile_uri": row["profile_uri"],
+            "profile_pin": row["profile_pin"],
+            "surfaces": json.loads(row["surfaces_json"] or "[]"),
+            "entrypoints": json.loads(row["entrypoints_json"] or "[]"),
+            "status": row["status"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
+    def apps(
+        self,
+        *,
+        project_uri: str | None = None,  # Optional owning project:// URI filter
+        status: str | None = None,  # Optional lifecycle status filter
+    ) -> list[dict[str, Any]]:  # Matching user-facing app records, ordered by app_uri
+        """List user-facing apps stored in ``provevi_apps``."""
+        clauses: list[str] = []
+        args: list[Any] = []
+        if project_uri is not None:
+            clauses.append("project_uri = ?")
+            args.append(project_uri.split("?", 1)[0].rstrip("/"))
+        if status is not None:
+            clauses.append("status = ?")
+            args.append(status)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        rows = self._query(f"SELECT * FROM provevi_apps {where}ORDER BY app_uri", tuple(args))
+        return [self._app_row_to_dict(r) for r in rows]
+
+    def app(
+        self,
+        app_uri: str,  # Canonical app:// URI
+    ) -> dict[str, Any] | None:  # App record dict or None when absent
+        """Return one user-facing app record from ``provevi_apps``."""
+        if not isinstance(app_uri, str) or "?" in app_uri:
+            return None
+        canon = app_uri.rstrip("/")
+        rows = self._query("SELECT * FROM provevi_apps WHERE app_uri = ?", (canon,))
+        return self._app_row_to_dict(rows[0]) if rows else None
+
+    def delete_app(
+        self,
+        app_uri: str,  # Canonical app:// URI to delete
+    ) -> bool:  # True when a row was removed
+        """Delete one user-facing app record from ``provevi_apps``."""
+        from provcat import UriError
+        from provcat import parse as parse_uri
+
+        if not isinstance(app_uri, str) or not app_uri.startswith("app://"):
+            raise ProveviError(f"app_uri must start with app://, got {app_uri!r}")
+        try:
+            parsed = parse_uri(app_uri)
+        except UriError as exc:
+            raise ProveviError(f"app_uri is not a valid URI: {exc}") from exc
+        if parsed.selector is not None or "?" in app_uri:
+            raise ProveviError(f"app_uri must not carry a ?at= selector: {app_uri!r}")
+        canon = str(parsed).rstrip("/")
+        return self._execute_write([("DELETE FROM provevi_apps WHERE app_uri = ?", (canon,))]) > 0
 
     def runs_of_experiments(
         self,
@@ -724,7 +964,7 @@ class SqliteStore(EvidenceStore):
         """List runs across a set of compatible experiments, ordered chronologically.
 
         Raises ProveviError if any two found experiments are not compatible under
-        `experiments_compatible()` (no shared `app` and no shared `type`)."""
+        `experiments_compatible()` (no shared `project` and no shared `type`)."""
         from .experiments import experiments_compatible
 
         names = sorted({e.split("?", 1)[0].removeprefix("experiment://").rstrip("/") for e in experiments if e})
@@ -733,10 +973,10 @@ class SqliteStore(EvidenceStore):
         marks = ", ".join("?" for _ in names)
         if len(names) > 1:
             exp_rows = self._query(
-                f"SELECT id, uri, app_uri, exp_type FROM provevi_experiments WHERE id IN ({marks}) ORDER BY id",
+                f"SELECT id, uri, project_uri, exp_type FROM provevi_experiments WHERE id IN ({marks}) ORDER BY id",
                 tuple(names),
             )
-            found = [{"uri": r["uri"], "app": r["app_uri"], "type": r["exp_type"]} for r in exp_rows]
+            found = [{"uri": r["uri"], "project": r["project_uri"], "type": r["exp_type"]} for r in exp_rows]
             for i, left in enumerate(found):
                 for right in found[i + 1 :]:
                     if not experiments_compatible(left, right):
@@ -767,21 +1007,24 @@ class SqliteStore(EvidenceStore):
     def experiments(
         self,
         *,
-        app: str | None = None,  # Optional app:// URI filter
+        project: str | None = None,  # Optional project:// URI filter
+        app: str | None = None,  # Deprecated alias for project filter
         exp_type: str | None = None,  # Optional compatibility type tag filter
-    ) -> list[dict]:  # `id`, `uri`, `app`, `type`, `first_run`, `created_at`, `versions` and `runs` of each, by ID
-        """List the experiments that runs named, optionally filtered by app or compatibility type."""
+    ) -> list[dict]:  # `id`, `uri`, `project`, `app`, `type`, `first_run`, `created_at`, `versions` and `runs`
+        """List the experiments that runs named, optionally filtered by project or compatibility type."""
         clauses: list[str] = []
         args: list[Any] = []
-        if app is not None:
-            clauses.append("e.app_uri = ?")
-            args.append(app.split("?", 1)[0].rstrip("/"))
+        proj_filter = project if project is not None else app
+        if proj_filter is not None:
+            clauses.append("e.project_uri = ?")
+            args.append(proj_filter.split("?", 1)[0].rstrip("/"))
         if exp_type is not None:
             clauses.append("e.exp_type = ?")
             args.append(exp_type)
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         rows = self._query(
-            "SELECT e.id, e.uri, e.app_uri AS app, e.exp_type AS type, e.first_run, e.created_at, "
+            "SELECT e.id, e.uri, e.project_uri AS project, e.project_uri AS app, e.exp_type AS type, "
+            "e.first_run, e.created_at, "
             "(SELECT count(*) FROM provevi_experiment_versions v WHERE v.experiment_id = e.id) AS versions, "
             "(SELECT count(*) FROM provevi_runs r WHERE r.experiment_id = e.id) AS runs "
             f"FROM provevi_experiments e {where}ORDER BY e.id",
@@ -792,27 +1035,28 @@ class SqliteStore(EvidenceStore):
     def comparable_experiments(
         self,
         experiment: str,  # An experiment's URI or name
-    ) -> list[dict]:  # Other experiments sharing the same app or compatibility type, by ID
+    ) -> list[dict]:  # Other experiments sharing the same project or compatibility type, by ID
         """Return other experiments in the store whose runs are comparable with ``experiment``.
 
-        Two experiments are comparable when they share the same non-empty ``app`` or the same ``type``."""
+        Two experiments are comparable when they share the same non-empty ``project`` or the same ``type``."""
         name = experiment.split("?", 1)[0].removeprefix("experiment://")
-        base = self._query("SELECT id, app_uri, exp_type FROM provevi_experiments WHERE id = ?", (name,))
+        base = self._query("SELECT id, project_uri, exp_type FROM provevi_experiments WHERE id = ?", (name,))
         if not base:
             return []
-        app_uri, exp_type = base[0]["app_uri"], base[0]["exp_type"]
+        project_uri, exp_type = base[0]["project_uri"], base[0]["exp_type"]
         matchers: list[str] = []
         args: list[Any] = [name]
-        if app_uri:
-            matchers.append("e.app_uri = ?")
-            args.append(app_uri)
+        if project_uri:
+            matchers.append("e.project_uri = ?")
+            args.append(project_uri)
         if exp_type:
             matchers.append("e.exp_type = ?")
             args.append(exp_type)
         if not matchers:
             return []
         rows = self._query(
-            "SELECT e.id, e.uri, e.app_uri AS app, e.exp_type AS type, e.first_run, e.created_at, "
+            "SELECT e.id, e.uri, e.project_uri AS project, e.project_uri AS app, e.exp_type AS type, "
+            "e.first_run, e.created_at, "
             "(SELECT count(*) FROM provevi_experiment_versions v WHERE v.experiment_id = e.id) AS versions, "
             "(SELECT count(*) FROM provevi_runs r WHERE r.experiment_id = e.id) AS runs "
             f"FROM provevi_experiments e WHERE e.id != ? AND ({' OR '.join(matchers)}) ORDER BY e.id",
@@ -826,11 +1070,11 @@ class SqliteStore(EvidenceStore):
     ) -> dict | None:  # Experiment dict with `versions` and their `runs`, or `None` if absent
         """Describe an experiment, with each version that runs reported, oldest first, and its runs.
 
-        Returns id, uri, app, type, first_run, created_at and versions (each with pin, sha256, app, type,
-        first_run, created_at and runs), or None when no run named it."""
+        Returns id, uri, project, app, type, first_run, created_at and versions (each with pin, sha256,
+        project, app, type, first_run, created_at and runs), or None when no run named it."""
         name = experiment.split("?", 1)[0].removeprefix("experiment://")
         rows = self._query(
-            "SELECT id, uri, app_uri AS app, exp_type AS type, first_run, created_at "
+            "SELECT id, uri, project_uri AS project, project_uri AS app, exp_type AS type, first_run, created_at "
             "FROM provevi_experiments WHERE id = ?",
             (name,),
         )
@@ -838,7 +1082,7 @@ class SqliteStore(EvidenceStore):
             return None
         versions = []
         for v in self._query(
-            "SELECT pin, sha256, app_uri AS app, exp_type AS type, first_run, created_at "
+            "SELECT pin, sha256, project_uri AS project, project_uri AS app, exp_type AS type, first_run, created_at "
             "FROM provevi_experiment_versions WHERE experiment_id = ? ORDER BY created_at, first_run, pin",
             (name,),
         ):
@@ -905,10 +1149,10 @@ class SqliteStore(EvidenceStore):
     ) -> dict | None:  # The columns of the run's row and `params`; `None` when there is no such run
         """The run's row, and its settings as ``params``."""
         rows = self._query(
-            "SELECT run_id, agent_id, spec_sha256, app_uri, app_sha256, experiment_id, experiment_pin, "
-            "experiment_sha256, org, domain, env, actor, status, started_at, ended_at, parent_run, "
-            "run_kind, depends_on_runs, mode, folder, last_hash, manifest_sha256, sealed_at, "
-            "bundle_uri, pinned_bundle "
+            "SELECT run_id, agent_id, spec_sha256, project_uri, project_sha256, app_uri, profile_pin, "
+            "experiment_id, experiment_pin, experiment_sha256, org, domain, env, actor, status, started_at, "
+            "ended_at, parent_run, run_kind, depends_on_runs, mode, folder, last_hash, manifest_sha256, "
+            "sealed_at, bundle_uri, pinned_bundle "
             "FROM provevi_runs WHERE run_id = ?",
             (run_id,),
         )
@@ -916,6 +1160,10 @@ class SqliteStore(EvidenceStore):
             return None
         params = self._query("SELECT key, value FROM provevi_run_params WHERE run_id = ? ORDER BY key", (run_id,))
         row = dict(rows[0])
+        is_legacy_app = isinstance(row.get("project_uri"), str) and row["project_uri"].startswith("app://")
+        if row.get("app_uri") is None and is_legacy_app:
+            row["app_uri"] = row["project_uri"]
+        row["app_sha256"] = row["project_sha256"] if is_legacy_app else None
         raw_deps = row.get("depends_on_runs")
         row["depends_on_runs"] = json.loads(raw_deps) if isinstance(raw_deps, str) and raw_deps else []
         return {**row, "params": {k: json.loads(v) for k, v in params}}
@@ -1277,7 +1525,8 @@ class SqliteStore(EvidenceStore):
         org: str | None = None,  # Optional org filter
         domain: str | None = None,  # Optional domain filter
         env: str | None = None,  # Optional environment filter
-        app: str | None = None,  # Optional app:// URI filter
+        project: str | None = None,  # Optional project:// URI filter
+        app: str | None = None,  # Optional user-facing app:// or legacy project URI filter
         experiment: str | None = None,  # Optional experiment URI or ID filter
         actor: str | None = None,  # Optional actor filter
     ) -> dict[str, Any]:  # Aggregated run counts, tokens, USD cost, latency percentiles, scores and agreement
@@ -1288,17 +1537,21 @@ class SqliteStore(EvidenceStore):
             if val is not None:
                 clauses.append(f"{col} = ?")
                 args.append(val)
+        if project is not None:
+            canon_proj = project.split("?", 1)[0].rstrip("/")
+            clauses.append("(r.project_uri = ? OR v.project_uri = ?)")
+            args.extend([canon_proj, canon_proj])
         if app is not None:
             canon_app = app.split("?", 1)[0].rstrip("/")
-            clauses.append("(r.app_uri = ? OR v.app_uri = ?)")
-            args.extend([canon_app, canon_app])
+            clauses.append("(r.app_uri = ? OR r.project_uri = ? OR v.project_uri = ?)")
+            args.extend([canon_app, canon_app, canon_app])
         if experiment is not None:
             exp_id = experiment.split("?", 1)[0].removeprefix("experiment://").rstrip("/")
             clauses.append("r.experiment_id = ?")
             args.append(exp_id)
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         run_rows = self._query(
-            "SELECT DISTINCT r.run_id, r.agent_id, r.experiment_id, r.app_uri, r.org, r.domain, r.env, "
+            "SELECT DISTINCT r.run_id, r.agent_id, r.experiment_id, r.project_uri, r.app_uri, r.org, r.domain, r.env, "
             "r.actor, r.status, r.started_at, r.ended_at "
             "FROM provevi_runs r "
             "LEFT JOIN provevi_experiment_versions v ON v.experiment_id = r.experiment_id AND v.pin = r.experiment_pin "
@@ -1682,15 +1935,17 @@ class SqliteRunWriter(RunWriter):
         out = _agent_rows(want, self.run_id, event)
         out.append(
             (
-                "UPDATE provevi_runs SET agent_id = ?, spec_sha256 = ?, app_uri = ?, app_sha256 = ?, "
-                "experiment_id = ?, experiment_pin = ?, experiment_sha256 = ?, org = ?, domain = ?, env = ?, "
-                "actor = ?, mode = ?, parent_run = ?, run_kind = ?, depends_on_runs = ?, started_at = ? "
-                "WHERE run_id = ?",
+                "UPDATE provevi_runs SET agent_id = ?, spec_sha256 = ?, project_uri = ?, project_sha256 = ?, "
+                "app_uri = ?, profile_pin = ?, experiment_id = ?, experiment_pin = ?, experiment_sha256 = ?, "
+                "org = ?, domain = ?, env = ?, actor = ?, mode = ?, parent_run = ?, run_kind = ?, "
+                "depends_on_runs = ?, started_at = ? WHERE run_id = ?",
                 (
                     run["agent_id"],
                     run["spec_sha256"],
+                    run["project_uri"],
+                    run["project_sha256"],
                     run["app_uri"],
-                    run["app_sha256"],
+                    run["profile_pin"],
                     run["experiment_id"],
                     run["experiment_pin"],
                     run["experiment_sha256"],
@@ -1973,7 +2228,7 @@ class SqliteRecord(RunRecord):
                     )
         if want["experiment"] is not None:
             exp_id = want["experiment"]["id"]
-            got = self._q("SELECT id, uri, app_uri, exp_type FROM provevi_experiments WHERE id = ?", (exp_id,))
+            got = self._q("SELECT id, uri, project_uri, exp_type FROM provevi_experiments WHERE id = ?", (exp_id,))
             latest_rows = self._q(
                 "SELECT e.line FROM provevi_events e "
                 "JOIN provevi_runs r ON r.run_id = e.run_id "
@@ -1995,7 +2250,7 @@ class SqliteRecord(RunRecord):
         if want["experiment_version"] is not None:
             v = want["experiment_version"]
             got = self._q(
-                "SELECT experiment_id, pin, sha256, app_uri, exp_type FROM provevi_experiment_versions "
+                "SELECT experiment_id, pin, sha256, project_uri, exp_type FROM provevi_experiment_versions "
                 "WHERE experiment_id = ? AND pin = ?",
                 (v["experiment_id"], v["pin"]),
             )

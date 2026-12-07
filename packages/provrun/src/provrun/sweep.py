@@ -270,10 +270,11 @@ class SweepSpec:
     settings: RunSettings  # Common run settings (org, domain, env, actor, mode, bundle_scheme, store)
     setups: tuple[SweepSetup, ...]  # Expanded agent setups to evaluate
     questions: tuple[SweepQuestion, ...]  # Question DAG nodes
-    app: str | None = None  # Optional cataloged app:// URI
+    app: str | None = None  # Optional legacy app:// URI
     experiment: str | None = None  # Optional experiment:// URI
     telemetry: dict[str, Any] | None = None  # Optional telemetry narrowing section
     skip_existing: bool = True  # Reuse matching completed runs from SqliteStore when True
+    project: str | None = None  # Optional cataloged project:// URI
 
     @classmethod
     def from_dict(
@@ -285,7 +286,7 @@ class SweepSpec:
         """Validate a parsed sweep document and expand setups x models x question DAG."""
         if not isinstance(doc, dict):
             raise RunFileError(f"{where}: a sweep file must be a mapping")
-        allowed = {"run", "setups", "models", "questions", "app", "experiment", "telemetry", "skip_existing"}
+        allowed = {"run", "setups", "models", "questions", "app", "project", "experiment", "telemetry", "skip_existing"}
         unknown = set(doc) - allowed
         if unknown:
             raise RunFileError(f"{where}: unknown sections {sorted(unknown)}")
@@ -309,6 +310,11 @@ class SweepSpec:
             if not isinstance(app, str) or not app.startswith("app://"):
                 raise RunFileError(f"{where}: app must be an app:// URI")
             check_uri(app, f"{where}: app")
+        project = doc.get("project")
+        if project is not None:
+            if not isinstance(project, str) or not project.startswith("project://"):
+                raise RunFileError(f"{where}: project must be a project:// URI")
+            check_uri(project, f"{where}: project")
         tel = doc.get("telemetry")
         if tel is not None and not isinstance(tel, dict):
             raise RunFileError(f"{where}: telemetry must be a mapping")
@@ -323,6 +329,7 @@ class SweepSpec:
             experiment=exp,
             telemetry=tel,
             skip_existing=skip_existing,
+            project=project,
         )
 
     @classmethod
@@ -400,6 +407,13 @@ def lint_sweep_spec(
                 catalog.resolve(spec.experiment)
             except ProvcatError as exc:
                 issues.append(LintIssue("error", "experiment", f"cannot resolve {spec.experiment}: {exc}"))
+        if spec.project:
+            from provevi import read_project
+
+            try:
+                read_project(catalog, spec.project)
+            except Exception as exc:
+                issues.append(LintIssue("error", "project", f"cannot resolve {spec.project}: {exc}"))
         for idx, setup in enumerate(spec.setups):
             if setup.model.startswith("model://"):
                 try:
@@ -500,6 +514,7 @@ def _find_existing_cell_run(
     catalog: Catalog | None = None,
     env: str | None = None,
     agent_spec: AgentSpec | None = None,
+    project: str | None = None,
 ) -> dict[str, Any] | None:
     """Find an already-completed sealed matching run in store for provenance-native gap-fill."""
 
@@ -520,7 +535,8 @@ def _find_existing_cell_run(
             exp_sha256 = pinned_exp.sha256
         except Exception:
             return None
-    canon_app = app.split("?", 1)[0].rstrip("/") if isinstance(app, str) and app else None
+    raw_owner = project if project is not None else app
+    canon_project = raw_owner.split("?", 1)[0].rstrip("/") if isinstance(raw_owner, str) and raw_owner else None
 
     # Resolve current pins AND content digests for inputs, model://, prompt://, and instructions prompt://
     # so moving or unversioned file:// catalog assets never reuse a stale run from an older revision.
@@ -578,7 +594,7 @@ def _find_existing_cell_run(
             continue
         if exp_sha256 is not None and row.get("experiment_sha256") != exp_sha256:
             continue
-        if row.get("app_uri") != canon_app:
+        if row.get("project_uri") != canon_project:
             continue
         if row.get("mode") != mode:
             continue
@@ -705,7 +721,8 @@ async def run_sweep(
     mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
     bundle_scheme: str | None = None,  # Optional bundle scheme override
     policy: Any = None,  # Optional operator TelemetryPolicy or file path
-    app: str | None = None,  # Optional app:// URI override
+    app: str | None = None,  # Optional legacy app:// URI override
+    project: str | None = None,  # Optional cataloged project:// URI override
     skip_existing: bool | None = None,  # Override spec.skip_existing when not None
     on_cell: Callable[[SweepCellResult], None] | None = None,  # Optional callback after each cell
 ) -> SweepResult:  # Aggregated sweep outcome
@@ -721,6 +738,7 @@ async def run_sweep(
         bundle_scheme=bundle_scheme,
         policy=policy,
         app=app,
+        project=project,
         skip_existing=skip_existing,
         on_cell=on_cell,
     ).execute()

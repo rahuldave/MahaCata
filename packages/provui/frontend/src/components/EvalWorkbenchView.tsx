@@ -5,34 +5,44 @@ import {
   createEvalAssessment,
   createEvalPairwise,
   deleteEvalAssessment,
+  deleteFilterPreset,
   enqueueEvalJudge,
   enqueueEvalMlflowBatch,
   enqueueEvalSweep,
   fetchEvalAssessments,
+  fetchEvalConfig,
   fetchEvalLeaderboard,
   fetchEvalPairwise,
   fetchEvalRuns,
   fetchExperiments,
+  fetchJudgeProgression,
+  fetchSavedFilters,
   lintEvalSweep,
+  saveEvalConfig,
+  saveFilterPreset,
   streamSse,
 } from "../api";
 import type {
   EvalAssessment,
   EvalAssessmentsResponse,
+  EvalConfigResponse,
   EvalFilters,
   EvalLeaderboardResponse,
   EvalPairwiseResponse,
   EvalRunsResponse,
   ExperimentSummary,
   JobRecord,
+  JudgeProgressionRow,
   LintResultResponse,
   LiveFeedItem,
+  SavedFilterRecord,
 } from "../types";
 import { appUriToPath, evalWorkbenchPath, runPath } from "../urlState";
 import { RunDetailStepper } from "./RunDetailStepper";
 import { ScopedAssetsPanel } from "./ScopedAssetsPanel";
 
-type EvalTab = "info" | "runs" | "jobs" | "judges" | "arena" | "prompts" | "skills" | "answers";
+type EvalTab = "info" | "config" | "runs" | "jobs" | "judges" | "arena" | "prompts" | "skills" | "answers";
+type JudgeMode = "contains" | "regex" | "llm" | "reference" | "agentic" | "elo";
 
 interface EvalWorkbenchViewProps {
   initialTab: string;
@@ -50,6 +60,7 @@ interface EvalWorkbenchViewProps {
 
 const VALID_TABS: readonly { id: EvalTab; label: string }[] = [
   { id: "info", label: "Info & Matrices" },
+  { id: "config", label: "Config" },
   { id: "runs", label: "Runs & Stepper" },
   { id: "jobs", label: "Sweeps & Jobs" },
   { id: "judges", label: "Judges & Agreement" },
@@ -61,6 +72,7 @@ const VALID_TABS: readonly { id: EvalTab; label: string }[] = [
 
 function normalizeTab(raw: string): EvalTab {
   if (raw === "leaderboard" || raw === "info") return "info";
+  if (raw === "config") return "config";
   if (raw === "runs") return "runs";
   if (raw === "sweeps" || raw === "jobs") return "jobs";
   if (raw === "assessments" || raw === "judges") return "judges";
@@ -190,11 +202,33 @@ export function EvalWorkbenchView({
 
   // Judge launcher state
   const [judgeMetric, setJudgeMetric] = useState<string>("contains_45m");
-  const [judgeMode, setJudgeMode] = useState<"contains" | "regex" | "llm">("contains");
+  const [judgeMode, setJudgeMode] = useState<JudgeMode>("contains");
   const [judgeContains, setJudgeContains] = useState<string>("45M");
   const [judgeRegex, setJudgeRegex] = useState<string>("\\$45M|45 million");
   const [judgeModel, setJudgeModel] = useState<string>("openai/gpt-4o-mini");
+  const [judgeRefUri, setJudgeRefUri] = useState<string>("");
+  const [judgeRefText, setJudgeRefText] = useState<string>("");
+  const [judgeTools, setJudgeTools] = useState<string>("");
   const [judgeRubric, setJudgeRubric] = useState<string>("Verify restated Q4 revenue figure appears accurately.");
+  const [progressionRows, setProgressionRows] = useState<JudgeProgressionRow[]>([]);
+
+  // Config editor state (Phase 5C-2)
+  const [configData, setConfigData] = useState<EvalConfigResponse | null>(null);
+  const [configMode, setConfigMode] = useState<"structured" | "yaml">("structured");
+  const [cfgExpYaml, setCfgExpYaml] = useState<string>("");
+  const [cfgSweepYaml, setCfgSweepYaml] = useState<string>("");
+  const [cfgMessage, setCfgMessage] = useState<string>("update experiment config");
+  const [cfgKind, setCfgKind] = useState<string>("agent-eval");
+  const [cfgDesc, setCfgDesc] = useState<string>("");
+  const [cfgType, setCfgType] = useState<string>("");
+  const [cfgMetrics, setCfgMetrics] = useState<string>("");
+  const [cfgInputs, setCfgInputs] = useState<string>("");
+  const [savingConfig, setSavingConfig] = useState<boolean>(false);
+
+  // Saved filters state (Phase 5C-2)
+  const [savedFilters, setSavedFilters] = useState<SavedFilterRecord[]>([]);
+  const [newFilterName, setNewFilterName] = useState<string>("");
+  const [savingFilter, setSavingFilter] = useState<boolean>(false);
 
   // Pairwise rationale state
   const [pairRationale, setPairRationale] = useState<string>("");
@@ -261,14 +295,48 @@ export function EvalWorkbenchView({
         if (seq !== loadSeqRef.current) return;
         setLeaderboard(lb);
         setRunsData(rn);
+      } else if (activeTab === "config") {
+        if (!exp) {
+          setConfigData(null);
+          return;
+        }
+        const cfg = await fetchEvalConfig(exp);
+        if (seq !== loadSeqRef.current) return;
+        setConfigData(cfg);
+        setCfgExpYaml(cfg.experiment_yaml);
+        setCfgSweepYaml(cfg.sweep_yaml);
+        const doc = cfg.experiment_doc ?? {};
+        setCfgKind(typeof doc.kind === "string" ? doc.kind : "agent-eval");
+        setCfgDesc(typeof doc.description === "string" ? doc.description : "");
+        setCfgType(typeof doc.type === "string" ? doc.type : "");
+        setCfgMetrics(Array.isArray(doc.metrics) ? doc.metrics.map(String).join(", ") : "");
+        setCfgInputs(Array.isArray(doc.inputs) ? doc.inputs.map(String).join("\n") : "");
       } else if (activeTab === "runs") {
-        const rn = await fetchEvalRuns({ experiment: exp, ...filters });
+        let effectiveFilters: EvalFilters = filters;
+        let loadedSaved: SavedFilterRecord[] = [];
+        if (exp) {
+          const sf = await fetchSavedFilters(exp).catch(() => null);
+          if (seq !== loadSeqRef.current) return;
+          loadedSaved = sf?.saved_filters ?? [];
+          if (filters.saved_filter) {
+            const preset = loadedSaved.find((f) => f.name === filters.saved_filter);
+            if (preset) {
+              effectiveFilters = { ...preset.filters, ...filters };
+            }
+          }
+        }
+        const rn = await fetchEvalRuns({ experiment: exp, ...effectiveFilters });
         if (seq !== loadSeqRef.current) return;
         setRunsData(rn);
+        setSavedFilters(loadedSaved);
       } else if (activeTab === "judges") {
-        const res = await fetchEvalAssessments({ experiment: exp, include_runs: true });
+        const [res, prog] = await Promise.all([
+          fetchEvalAssessments({ experiment: exp, include_runs: true }),
+          fetchJudgeProgression(exp).catch(() => ({ progression: [] as JudgeProgressionRow[], grant_id: "" })),
+        ]);
         if (seq !== loadSeqRef.current) return;
         setAssessmentsData(res);
+        setProgressionRows(prog.progression);
         setGradeRunId((prev) =>
           res.runs.some((r) => r.run_id === prev) ? prev : (res.runs[0]?.run_id ?? ""),
         );
@@ -461,10 +529,105 @@ export function EvalWorkbenchView({
     }
   };
 
+  const handleSaveEvalConfig = async () => {
+    if (!selectedExp) return;
+    setSavingConfig(true);
+    setError(null);
+    setNotice(null);
+    setLintResult(null);
+    try {
+      let expYamlToSave = cfgExpYaml;
+      if (configMode === "structured") {
+        const metricsList = cfgMetrics
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const inputsList = cfgInputs
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const existingDoc = configData?.experiment_doc ?? {};
+        const projLine =
+          typeof existingDoc.project === "string"
+            ? `project: ${JSON.stringify(existingDoc.project)}\n`
+            : typeof existingDoc.app === "string"
+              ? `app: ${JSON.stringify(existingDoc.app)}\n`
+              : "";
+        const typeLine = cfgType.trim() ? `type: ${JSON.stringify(cfgType.trim())}\n` : "";
+        expYamlToSave =
+          `kind: ${JSON.stringify(cfgKind.trim() || "agent-eval")}\n` +
+          `description: ${JSON.stringify(cfgDesc.trim())}\n` +
+          `inputs:\n${inputsList.length ? inputsList.map((i) => `  - ${JSON.stringify(i)}`).join("\n") : "  []"}\n` +
+          `metrics:\n${metricsList.length ? metricsList.map((m) => `  - ${JSON.stringify(m)}`).join("\n") : "  []"}\n` +
+          projLine +
+          typeLine;
+        setCfgExpYaml(expYamlToSave);
+      }
+      const res = await saveEvalConfig({
+        experiment: selectedExp,
+        experiment_yaml: expYamlToSave.trim() ? expYamlToSave : undefined,
+        sweep_yaml: cfgSweepYaml.trim() ? cfgSweepYaml : undefined,
+        message: cfgMessage.trim() || "update experiment config",
+      });
+      if (res.lint) setLintResult(res.lint);
+      setNotice(`Committed config -> ${res.pinned}`);
+      await loadTabData();
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setSavingConfig(false);
+    }
+  };
+
+  const handleSaveFilterPreset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedExp || !newFilterName.trim()) return;
+    setSavingFilter(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const cleanFilters: EvalFilters = { ...filters };
+      delete cleanFilters.saved_filter;
+      const res = await saveFilterPreset({
+        experiment: selectedExp,
+        name: newFilterName.trim(),
+        filters: cleanFilters,
+      });
+      setNewFilterName("");
+      setNotice(`Saved filter preset "${res.saved_filter.name}" (${res.pinned}).`);
+      const next = { ...cleanFilters, saved_filter: res.saved_filter.name };
+      openFilteredRuns(next);
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setSavingFilter(false);
+    }
+  };
+
+  const handleDeleteFilterPreset = async (name: string) => {
+    if (!selectedExp) return;
+    setError(null);
+    try {
+      await deleteFilterPreset(selectedExp, name);
+      setNotice(`Deleted saved filter "${name}".`);
+      setSavedFilters((prev) => prev.filter((f) => f.name !== name));
+    } catch (err) {
+      handleApiError(err);
+    }
+  };
+
   const handleLaunchJudge = async () => {
     setError(null);
     setNotice(null);
     const runIds = selectedExp ? undefined : (assessmentsData?.runs ?? []).slice(0, 10).map((r) => r.run_id);
+    const toolsList = judgeTools
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const usesModel =
+      judgeMode === "llm" ||
+      judgeMode === "agentic" ||
+      ((judgeMode === "reference" || judgeMode === "elo") && judgeModel.trim().length > 0);
     try {
       const res = await enqueueEvalJudge({
         experiment: selectedExp || undefined,
@@ -474,7 +637,11 @@ export function EvalWorkbenchView({
         mode: judgeMode,
         contains: judgeMode === "contains" ? judgeContains : undefined,
         regex: judgeMode === "regex" ? judgeRegex : undefined,
-        model: judgeMode === "llm" ? judgeModel : undefined,
+        model: usesModel ? judgeModel.trim() : undefined,
+        reference_uri: judgeMode === "reference" && judgeRefUri.trim() ? judgeRefUri.trim() : undefined,
+        reference_text:
+          judgeMode === "reference" && !judgeRefUri.trim() && judgeRefText.trim() ? judgeRefText.trim() : undefined,
+        tools: judgeMode === "agentic" ? toolsList : undefined,
       });
       setNotice(`Enqueued judge job ${res.job.job_id}`);
       followJobStream(res.job, () => void loadTabData());
@@ -923,6 +1090,170 @@ export function EvalWorkbenchView({
         </div>
       )}
 
+      {/* TAB 1B: Experiment Config & Sweep YAML Dual-Mode Editor */}
+      {activeTab === "config" && (
+        <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+          {!selectedExp ? (
+            <p className="text-slate-400">Select an experiment above to inspect or edit its configuration.</p>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-semibold text-white">Experiment Config &amp; Sweep Editor</h2>
+                  <p className="mt-0.5 font-mono text-[11px] text-slate-400">
+                    {configData?.pinned || selectedExp}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfigMode("structured")}
+                    className={`rounded-lg px-2.5 py-1 font-medium ${
+                      configMode === "structured"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-700 text-slate-300"
+                    }`}
+                  >
+                    Structured
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfigMode("yaml")}
+                    className={`rounded-lg px-2.5 py-1 font-medium ${
+                      configMode === "yaml" ? "bg-indigo-600 text-white" : "border border-slate-700 text-slate-300"
+                    }`}
+                  >
+                    Raw YAML
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void loadTabData()}
+                    className="rounded-lg border border-slate-700 px-2.5 py-1 text-slate-300 hover:border-slate-500"
+                  >
+                    Reload
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!cfgSweepYaml.trim()) return;
+                      void lintEvalSweep({ sweep_yaml: cfgSweepYaml })
+                        .then(setLintResult)
+                        .catch(handleApiError);
+                    }}
+                    className="rounded-lg border border-indigo-700 px-2.5 py-1 text-indigo-200 hover:bg-indigo-950"
+                  >
+                    Lint Sweep
+                  </button>
+                </div>
+              </div>
+
+              {lintResult && (
+                <div
+                  className={`rounded-lg border px-3 py-2 ${
+                    lintResult.ok
+                      ? "border-emerald-800 bg-emerald-950/50 text-emerald-200"
+                      : "border-rose-800 bg-rose-950/50 text-rose-200"
+                  }`}
+                >
+                  {lintResult.ok ? "Lint passed." : `Lint found ${lintResult.issues.length} issue(s):`}
+                  {lintResult.issues.map((iss, i) => (
+                    <div key={i} className="mt-1 font-mono text-[11px]">
+                      [{iss.severity}] {iss.path}: {iss.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {configMode === "structured" ? (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="space-y-1">
+                    <span className="text-slate-400">Kind</span>
+                    <input
+                      value={cfgKind}
+                      onChange={(e) => setCfgKind(e.target.value)}
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">Compatibility Type</span>
+                    <input
+                      value={cfgType}
+                      onChange={(e) => setCfgType(e.target.value)}
+                      placeholder="e.g. qa, extraction"
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+                    />
+                  </label>
+                  <label className="space-y-1 sm:col-span-2">
+                    <span className="text-slate-400">Description</span>
+                    <input
+                      value={cfgDesc}
+                      onChange={(e) => setCfgDesc(e.target.value)}
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">Metrics (comma-separated)</span>
+                    <input
+                      value={cfgMetrics}
+                      onChange={(e) => setCfgMetrics(e.target.value)}
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-slate-400">Input URIs (one per line)</span>
+                    <textarea
+                      rows={3}
+                      value={cfgInputs}
+                      onChange={(e) => setCfgInputs(e.target.value)}
+                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+                    />
+                  </label>
+                </div>
+              ) : (
+                <div className="grid gap-4 lg:grid-cols-2">
+                  <label className="space-y-1">
+                    <span className="font-mono text-slate-400">experiment.yaml</span>
+                    <textarea
+                      rows={12}
+                      value={cfgExpYaml}
+                      onChange={(e) => setCfgExpYaml(e.target.value)}
+                      className="w-full rounded border border-slate-700 bg-slate-950 p-3 font-mono text-slate-100"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-mono text-slate-400">sweep.yaml (optional)</span>
+                    <textarea
+                      rows={12}
+                      value={cfgSweepYaml}
+                      onChange={(e) => setCfgSweepYaml(e.target.value)}
+                      placeholder="Optional sweep specification YAML..."
+                      className="w-full rounded border border-slate-700 bg-slate-950 p-3 font-mono text-slate-100"
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
+                <input
+                  value={cfgMessage}
+                  onChange={(e) => setCfgMessage(e.target.value)}
+                  placeholder="Commit message"
+                  className="min-w-56 flex-1 rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                />
+                <button
+                  type="button"
+                  disabled={savingConfig || !configData?.writable}
+                  onClick={() => void handleSaveEvalConfig()}
+                  className="rounded-lg bg-emerald-600 px-4 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {savingConfig ? "Committing..." : "Commit Config"}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
       {/* TAB 2: Multi-Axis Filterable Runs & Run Detail Stepper */}
       {activeTab === "runs" &&
         (selectedRunId ? (
@@ -1028,6 +1359,55 @@ export function EvalWorkbenchView({
                 {runsData?.total ?? 0} runs (press &darr; to open stepper)
               </span>
             </div>
+
+            {/* Catalog-backed Saved Filters bar */}
+            {selectedExp && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/70 px-3 py-2 text-xs">
+                <span className="font-medium text-slate-400">Saved Filters:</span>
+                {savedFilters.length === 0 && <span className="text-slate-500">None yet</span>}
+                {savedFilters.map((sf) => (
+                  <span
+                    key={sf.name}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 ${
+                      filters.saved_filter === sf.name
+                        ? "border-indigo-500 bg-indigo-950/70 text-indigo-200"
+                        : "border-slate-700 bg-slate-950 text-slate-300"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => openFilteredRuns({ ...sf.filters, saved_filter: sf.name })}
+                      className="font-mono hover:text-white"
+                    >
+                      {sf.name}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete saved filter ${sf.name}`}
+                      onClick={() => void handleDeleteFilterPreset(sf.name)}
+                      className="ml-0.5 text-slate-500 hover:text-rose-400"
+                    >
+                      &times;
+                    </button>
+                  </span>
+                ))}
+                <form onSubmit={(e) => void handleSaveFilterPreset(e)} className="ml-auto flex items-center gap-1.5">
+                  <input
+                    value={newFilterName}
+                    onChange={(e) => setNewFilterName(e.target.value)}
+                    placeholder="Preset name..."
+                    className="w-32 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-white"
+                  />
+                  <button
+                    type="submit"
+                    disabled={savingFilter || !newFilterName.trim()}
+                    className="rounded border border-indigo-700 bg-indigo-950/60 px-2.5 py-1 text-indigo-200 hover:bg-indigo-900 disabled:opacity-50"
+                  >
+                    Save Filter
+                  </button>
+                </form>
+              </div>
+            )}
 
             <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
               <table className="min-w-full divide-y divide-slate-800 text-left text-xs">
@@ -1344,12 +1724,15 @@ export function EvalWorkbenchView({
                 <select
                   aria-label="Judge Mode"
                   value={judgeMode}
-                  onChange={(e) => setJudgeMode(e.target.value as "contains" | "regex" | "llm")}
+                  onChange={(e) => setJudgeMode(e.target.value as JudgeMode)}
                   className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
                 >
                   <option value="contains">Deterministic contains</option>
                   <option value="regex">Deterministic regex</option>
-                  <option value="llm">LLM-as-judge</option>
+                  <option value="llm">LLM Rubric Judge</option>
+                  <option value="reference">Reference Answer Judge</option>
+                  <option value="agentic">Agentic Tool Judge</option>
+                  <option value="elo">Automated Elo Pairwise</option>
                 </select>
                 {judgeMode === "contains" && (
                   <input
@@ -1369,16 +1752,47 @@ export function EvalWorkbenchView({
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
                   />
                 )}
-                {judgeMode === "llm" && (
+                {(judgeMode === "llm" || judgeMode === "agentic" || judgeMode === "elo" || judgeMode === "reference") && (
                   <input
                     type="text"
                     value={judgeModel}
                     onChange={(e) => setJudgeModel(e.target.value)}
-                    placeholder="openai/gpt-4o-mini"
+                    placeholder={
+                      judgeMode === "reference" || judgeMode === "elo"
+                        ? "optional model (blank = deterministic)"
+                        : "openai/gpt-4o-mini"
+                    }
                     className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
                   />
                 )}
               </div>
+              {judgeMode === "reference" && (
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={judgeRefUri}
+                    onChange={(e) => setJudgeRefUri(e.target.value)}
+                    placeholder="Catalog answer:// URI (or leave blank for inline text)"
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
+                  />
+                  <input
+                    type="text"
+                    value={judgeRefText}
+                    onChange={(e) => setJudgeRefText(e.target.value)}
+                    placeholder="Inline reference answer text"
+                    className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                  />
+                </div>
+              )}
+              {judgeMode === "agentic" && (
+                <input
+                  type="text"
+                  value={judgeTools}
+                  onChange={(e) => setJudgeTools(e.target.value)}
+                  placeholder="Optional tools (comma-separated, e.g. grep_file)"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
+                />
+              )}
               <input
                 type="text"
                 value={judgeRubric}
@@ -1396,6 +1810,51 @@ export function EvalWorkbenchView({
               </button>
             </div>
           </div>
+
+          {/* Judge Version Progression Table */}
+          {progressionRows.length > 0 && (
+            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+              <h3 className="text-sm font-semibold text-white">Judge Version Progression</h3>
+              <div className="mt-3 overflow-x-auto">
+                <table className="w-full text-left">
+                  <thead className="border-b border-slate-800 text-slate-400">
+                    <tr>
+                      <th className="py-2 pr-3">Metric</th>
+                      <th className="px-2 py-2">Judge / Mode</th>
+                      <th className="px-2 py-2">Experiment Pin</th>
+                      <th className="px-2 py-2">Count</th>
+                      <th className="px-2 py-2">Mean</th>
+                      <th className="px-2 py-2">Pass Rate</th>
+                      <th className="px-2 py-2">Human &kappa;</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {progressionRows.map((row, idx) => (
+                      <tr key={`${row.metric_name}-${row.judge}-${row.experiment_pin}-${idx}`}>
+                        <td className="py-2 pr-3 font-semibold text-indigo-300">{row.metric_name}</td>
+                        <td className="px-2 py-2 font-mono text-slate-200">
+                          {row.judge} <span className="text-slate-500">({row.judge_mode})</span>
+                        </td>
+                        <td className="max-w-xs truncate px-2 py-2 font-mono text-[11px] text-slate-400">
+                          {row.experiment_pin}
+                        </td>
+                        <td className="px-2 py-2 text-slate-300">{row.count}</td>
+                        <td className="px-2 py-2 font-mono text-white">
+                          {row.mean_score !== null ? `${(row.mean_score * 100).toFixed(1)}%` : "—"}
+                        </td>
+                        <td className="px-2 py-2 font-mono text-emerald-300">
+                          {row.pass_rate !== null ? `${(row.pass_rate * 100).toFixed(1)}%` : "—"}
+                        </td>
+                        <td className="px-2 py-2 font-mono text-amber-300">
+                          {row.kappa !== null ? `${row.kappa.toFixed(3)} (n=${row.agreement_pairs})` : "—"}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
 
           {/* Score Grid */}
           <div className="space-y-3">

@@ -570,8 +570,8 @@ def verify_experiment(
 
     created = read_events(Path(run_folder) / "evidence")[0].data
     if not any(k in created for k in ("experiment", "experiment_pin", "experiment_sha256")):
-        if any(created.get(k) is not None for k in ("experiment_app", "experiment_type")):
-            return ["the run records experiment_app or experiment_type without an experiment"]
+        if any(created.get(k) is not None for k in ("experiment_project", "experiment_app", "experiment_type")):
+            return ["the run records experiment_project, experiment_app or experiment_type without an experiment"]
         return []
     if catalog is None:
         return [f"no catalog was given to read the experiment {created.get('experiment_pin')}"]

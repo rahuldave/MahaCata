@@ -37,12 +37,19 @@ from provcat.stores import DEFAULT_STORES, Store, make_store
 from provcat.uri import _SAFE, _SCHEME, parse, parse_selector
 from provevi import (
     AppManifest,
+    ProjectManifest,
     ProveviError,
     SqliteStore,
     delete_app,
+    delete_project,
     list_apps as list_config_apps,
+    list_projects as list_config_projects,
     read_app,
+    read_profile,
+    read_project,
     write_app,
+    write_profile,
+    write_project,
 )
 from provrun.access import Grant
 
@@ -50,7 +57,14 @@ from .broker import ActionRequest, PermissionBroker
 from .errors import AccessForbiddenError
 from .guard import api_router, current_grant, current_principal, require
 from .identity import ROLES, Principal
-from .tours import get_tour, list_tours, tour_app_uri, tour_to_app_manifest
+from .tours import (
+    get_tour,
+    list_tours,
+    tour_app_uri,
+    tour_project_uri,
+    tour_to_app_manifest,
+    tour_to_project_manifest,
+)
 
 __all__ = ["catalog_api_router", "sanitize_store_options"]
 
@@ -537,13 +551,121 @@ class AppWritePayload(BaseModel):
 
 
 class RegisterTourAppsPayload(BaseModel):
-    """Request body for POST /api/v1/apps/tours."""
+    """Request body for POST /api/v1/apps/tours and POST /api/v1/projects/tours."""
 
     org: str | None = None
     team: str = "tours"
     env: str = "dev"
     tour_ids: list[str] | None = None
     tenant: str | None = None
+
+
+class ProjectAppWritePayload(BaseModel):
+    """Request body for POST /api/v1/projects/apps (user-facing app record in provevi_apps)."""
+
+    app_uri: str
+    project_uri: str
+    name: str
+    description: str = ""
+    owner: str = ""
+    profile_uri: str | None = None
+    profile_pin: str | None = None
+    surfaces: list[str] = Field(default_factory=list)
+    entrypoints: list[str] = Field(default_factory=list)
+    status: str = "draft"
+
+
+class ProfileWritePayload(BaseModel):
+    """Request body for POST /api/v1/profiles."""
+
+    uri: str
+    spec: dict[str, Any]
+    message: str = "update profile"
+
+
+async def _project_query_resource(request: Request) -> str:
+    """Extract canonical project_uri query parameter or org-scoped app:// prefix for @require."""
+    raw = request.query_params.get("project_uri")
+    if raw and raw.strip():
+        return _canonical_uri_str(raw.strip())
+    principal: Principal | None = getattr(request.state, "principal", None)
+    if principal is not None and isinstance(principal.org, str) and _APP_SEGMENT_RE.fullmatch(principal.org):
+        return f"app://{principal.org}/*"
+    return "app://*"
+
+
+async def _projects_list_resource(request: Request) -> str:
+    """Extract prefix or org-scoped project:// resource for GET /api/v1/projects."""
+    raw_prefix = request.query_params.get("prefix")
+    if raw_prefix and raw_prefix.strip():
+        return _canonical_uri_str(raw_prefix.strip())
+    raw_tenant = request.query_params.get("tenant")
+    if raw_tenant and _APP_SEGMENT_RE.fullmatch(raw_tenant.strip()):
+        return f"project://{raw_tenant.strip()}/*"
+    principal: Principal | None = getattr(request.state, "principal", None)
+    if principal is not None and isinstance(principal.org, str) and _APP_SEGMENT_RE.fullmatch(principal.org):
+        return f"project://{principal.org}/*"
+    return "project://*"
+
+
+async def _profiles_list_resource(request: Request) -> str:
+    """Extract tenant or org-scoped profile:// resource for GET /api/v1/profiles."""
+    raw_tenant = request.query_params.get("tenant")
+    if raw_tenant and _APP_SEGMENT_RE.fullmatch(raw_tenant.strip()):
+        return f"profile://{raw_tenant.strip()}/*"
+    principal: Principal | None = getattr(request.state, "principal", None)
+    if principal is not None and isinstance(principal.org, str) and _APP_SEGMENT_RE.fullmatch(principal.org):
+        return f"profile://{principal.org}/*"
+    return "profile://*"
+
+
+def _strict_selectorless_uri(raw: str, *, schemes: tuple[str, ...], label: str) -> str:
+    """Parse and validate a selectorless logical URI, raising HTTP 400 on invalid input."""
+    cleaned = raw.strip()
+    if "?" in cleaned or "#" in cleaned:
+        raise HTTPException(status_code=400, detail=f"{label} must not carry a ?at= selector or fragment")
+    try:
+        parsed = parse(cleaned)
+    except UriError as exc:
+        raise HTTPException(status_code=400, detail=f"{label} is not a valid URI: {exc}") from None
+    if parsed.scheme not in schemes:
+        expected = " or ".join(f"{s}://" for s in schemes)
+        raise HTTPException(status_code=400, detail=f"{label} must start with {expected}")
+    if parsed.selector is not None:
+        raise HTTPException(status_code=400, detail=f"{label} must not carry a ?at= selector")
+    if not parsed.authority or not parsed.segments:
+        raise HTTPException(status_code=400, detail=f"{label} must include an org and name")
+    return str(parsed).rstrip("/")
+
+
+async def _project_app_body_resource(request: Request) -> str:
+    """Extract selectorless canonical app_uri from a JSON body for @require checks."""
+    body = await _read_json_body(request)
+    raw = body.get("app_uri")
+    if isinstance(raw, str) and raw.strip():
+        cleaned = raw.strip().split("?", 1)[0].split("#", 1)[0]
+        return _canonical_uri_str(cleaned)
+    return "app://*"
+
+
+async def _register_project_tours_resource(request: Request) -> str:
+    """Extract the target project:// scope from a POST /projects/tours JSON body."""
+    body = await _read_json_body(request)
+    principal: Principal | None = getattr(request.state, "principal", None)
+    org = body.get("org") if isinstance(body.get("org"), str) and body["org"] else _default_tour_org(principal)
+    team = body.get("team") if isinstance(body.get("team"), str) and body["team"] else "tours"
+    env = body.get("env") if isinstance(body.get("env"), str) and body["env"] else "dev"
+    if not all(_APP_SEGMENT_RE.fullmatch(seg) for seg in (org, team, env)):
+        return "project://*"
+    tour_ids = body.get("tour_ids")
+    if (
+        isinstance(tour_ids, list)
+        and len(tour_ids) == 1
+        and isinstance(tour_ids[0], str)
+        and _APP_SEGMENT_RE.fullmatch(tour_ids[0])
+    ):
+        return f"project://{org}/{team}/{env}/{tour_ids[0]}"
+    return f"project://{org}/{team}/{env}/*"
 
 
 def _scheme_static_root(spec: Mapping[str, Any]) -> str | None:
@@ -611,7 +733,7 @@ def _discover_catalog_items(
         try:
             parsed = parse(uri_str)
             canon_uri = str(parsed.without_selector())
-            if parsed.scheme == "app" or (not scheme_filter and parsed.scheme in ("experiment", "run")):
+            if parsed.scheme in ("app", "project") or (not scheme_filter and parsed.scheme in ("experiment", "run")):
                 return None
             if scheme_filter and parsed.scheme != scheme_filter:
                 return None
@@ -675,10 +797,10 @@ def _discover_catalog_items(
         if item is not None and item["kind"] == "folder":
             _expand_folder(item["uri"], item["scheme"], "entry")
 
-    # 2. Logical schemes with a static physical root (excluding app config)
+    # 2. Logical schemes with a static physical root (excluding app/project config)
     for scheme_name, spec in sorted((loaded_view.get("schemes") or {}).items()):
         if (
-            scheme_name == "app"
+            scheme_name in ("app", "project")
             or (not scheme_filter and scheme_name in ("experiment", "run"))
             or (scheme_filter and scheme_name != scheme_filter)
         ):
@@ -847,7 +969,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             "backend": backend,
             "location": display_location,
             "writable": _is_writable_source(source),
-            "schemes": sorted(k for k in (loaded_view.get("schemes") or {}) if k != "app"),
+            "schemes": sorted(k for k in (loaded_view.get("schemes") or {}) if k not in ("app", "project")),
             "items": items,
             "roots": roots,
             "truncated": truncated,
@@ -1487,6 +1609,412 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             "env": body.env,
             "grant_id": grant.id,
         }
+
+    @router.get("/projects")
+    @require("catalog.read", resource=_projects_list_resource)
+    async def list_projects_route(
+        request: Request,
+        prefix: str | None = Query(default=None),
+        tenant: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List cataloged projects (including legacy apps) filtered by PermissionBroker."""
+        source: ConfigSource = request.app.state.catalog_source
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors():
+            records = list_config_projects(source, tenant=tenant, prefix=prefix)
+        allowed = [
+            rec.as_dict()
+            for rec in records
+            if broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=rec.uri)).granted
+        ]
+        return {
+            "configured": True,
+            "writable": _is_writable_source(source),
+            "projects": allowed,
+            "errors": [],
+            "grant_id": grant.id,
+        }
+
+    @router.get("/projects/show")
+    @require("catalog.read", resource=_query_uri_resource)
+    async def show_project_route(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        tenant: str | None = Query(default=None),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one cataloged project (or legacy app) from provcat configuration."""
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors():
+            try:
+                rec = read_project(source, uri, tenant=tenant)
+            except ProveviError as exc:
+                if "no project " in str(exc):
+                    raise HTTPException(status_code=404, detail=str(exc)) from None
+                raise
+        return {"project": rec.as_dict(), "commits": [], "grant_id": grant.id}
+
+    @router.post("/projects")
+    @require("catalog.write", resource=_body_uri_resource)
+    async def upsert_project_route(
+        payload: AppWritePayload,
+        request: Request,
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Write or update one project record in provcat configuration (YAML or etcd)."""
+        source: ConfigSource = request.app.state.catalog_source
+        if not _is_writable_source(source):
+            _, label = _source_display(source)
+            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
+        _reject_interpolations(payload.model_dump(), "project")
+        with request.app.state.config_lock, _domain_errors():
+            manifest = ProjectManifest(
+                kind=payload.kind,
+                description=payload.description,
+                owner=payload.owner,
+                default_experiment=payload.default_experiment or None,
+                canary_experiments=tuple(payload.canary_experiments),
+                experiments=tuple(payload.experiments),
+                agents=tuple(payload.agents),
+                entrypoint=payload.entrypoint,
+                supports_online=payload.supports_online,
+            )
+            written = write_project(source, payload.uri, manifest, tenant=payload.tenant)
+        return {"project": written.as_dict(), "grant_id": grant.id}
+
+    @router.delete("/projects")
+    @require("catalog.delete", resource=_query_uri_resource)
+    async def remove_project_route(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        tenant: str | None = Query(default=None),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Delete one project record (or legacy app) from provcat configuration."""
+        source: ConfigSource = request.app.state.catalog_source
+        if not _is_writable_source(source):
+            _, label = _source_display(source)
+            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
+        with request.app.state.config_lock, _domain_errors():
+            try:
+                deleted = delete_project(source, uri, tenant=tenant)
+            except ProveviError as exc:
+                if "no project " in str(exc):
+                    raise HTTPException(status_code=404, detail=str(exc)) from None
+                raise
+        return {"deleted": deleted, "grant_id": grant.id}
+
+    @router.post("/projects/tours")
+    @require("catalog.write", resource=_register_project_tours_resource)
+    async def register_tour_projects(
+        request: Request,
+        payload: RegisterTourAppsPayload | None = None,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Register allowlisted MahaCata tutorials and tours in provcat's projects configuration."""
+        source: ConfigSource = request.app.state.catalog_source
+        if not _is_writable_source(source):
+            _, label = _source_display(source)
+            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
+        body = payload or RegisterTourAppsPayload()
+        _reject_interpolations(body.model_dump(), "tours")
+        org = body.org if body.org is not None else _default_tour_org(principal)
+        if body.tour_ids is None:
+            selected = list_tours()
+        else:
+            if not body.tour_ids:
+                raise HTTPException(status_code=400, detail="tour_ids must contain at least one tour identifier")
+            seen_ids: set[str] = set()
+            selected = []
+            for tid in body.tour_ids:
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                entry = get_tour(tid)
+                if entry is None:
+                    raise HTTPException(status_code=404, detail=f"unknown tour: {tid}")
+                selected.append(entry)
+
+        broker: PermissionBroker = request.app.state.broker
+        planned: list[tuple[str, ProjectManifest]] = []
+        with _domain_errors():
+            for entry in selected:
+                try:
+                    uri = tour_project_uri(entry, org=org, team=body.team, env=body.env)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                item_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.write", resource=uri)
+                )
+                if not item_grant.granted:
+                    raise AccessForbiddenError(item_grant)
+                manifest = tour_to_project_manifest(entry, owner=principal.actor or "mahacata")
+                _reject_interpolations(manifest.to_dict(), uri)
+                planned.append((uri, manifest))
+
+        with request.app.state.config_lock, _domain_errors():
+            updated = copy.deepcopy(source.raw())
+            registered: list[dict[str, Any]] = []
+            changed = False
+            for uri, manifest in planned:
+                existing_owner = _section_owner(updated, "projects", uri)
+                target_owner = existing_owner if body.tenant is None and existing_owner is not None else body.tenant
+                bucket = _target_bucket(updated, target_owner)
+                proj_map = bucket.setdefault("projects", {})
+                desired = manifest.to_dict()
+                if proj_map.get(uri) != desired:
+                    proj_map[uri] = desired
+                    changed = True
+                registered.append({"uri": uri, "sha256": manifest.digest(), "tenant": target_owner, "project": desired})
+            if changed:
+                _validate_and_save(source, updated)
+        return {
+            "registered": registered,
+            "count": len(registered),
+            "org": org,
+            "team": body.team,
+            "env": body.env,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/projects/apps")
+    @require("catalog.read", resource=_project_query_resource)
+    async def list_project_apps(
+        request: Request,
+        project_uri: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List user-facing app records from provevi_apps filtered by PermissionBroker."""
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            return {"configured": False, "apps": [], "grant_id": grant.id}
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors():
+            rows = store.apps(project_uri=project_uri or None, status=status or None)
+        allowed = [
+            row
+            for row in rows
+            if broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=_canonical_uri_str(row["app_uri"]))
+            ).granted
+            and broker.decide_action(
+                ActionRequest(
+                    principal=principal, action="catalog.read", resource=_canonical_uri_str(row["project_uri"])
+                )
+            ).granted
+        ]
+        return {"configured": True, "apps": allowed, "grant_id": grant.id}
+
+    @router.post("/projects/apps")
+    @require("catalog.write", resource=_project_app_body_resource)
+    async def upsert_project_app(
+        payload: ProjectAppWritePayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Create or update one user-facing app record under a project in provevi_apps."""
+        ro_store: SqliteStore | None = request.app.state.evidence_store
+        if ro_store is None:
+            raise HTTPException(status_code=503, detail="evidence store is not configured")
+        canon_app = _strict_selectorless_uri(payload.app_uri, schemes=("app",), label="app_uri")
+        canon_proj = _strict_selectorless_uri(payload.project_uri, schemes=("project", "app"), label="project_uri")
+        broker: PermissionBroker = request.app.state.broker
+        app_grant = broker.decide_action(ActionRequest(principal=principal, action="catalog.write", resource=canon_app))
+        if not app_grant.granted:
+            raise AccessForbiddenError(app_grant)
+        proj_grant = broker.decide_action(
+            ActionRequest(principal=principal, action="catalog.write", resource=canon_proj)
+        )
+        if not proj_grant.granted:
+            raise AccessForbiddenError(proj_grant)
+        prof_base: str | None = None
+        if payload.profile_uri:
+            prof_base = _strict_selectorless_uri(payload.profile_uri, schemes=("profile",), label="profile_uri")
+            prof_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=prof_base)
+            )
+            if not prof_grant.granted:
+                raise AccessForbiddenError(prof_grant)
+        clean_profile_pin: str | None = None
+        if payload.profile_pin:
+            try:
+                parsed_pin = parse(payload.profile_pin.strip())
+            except UriError as exc:
+                raise HTTPException(status_code=400, detail=f"profile_pin is not a valid URI: {exc}") from None
+            if parsed_pin.scheme != "profile":
+                raise HTTPException(status_code=400, detail="profile_pin must start with profile://")
+            if not parsed_pin.authority or not parsed_pin.segments:
+                raise HTTPException(status_code=400, detail="profile_pin must include an org and name")
+            pin_base = str(parsed_pin.with_selector(None)).rstrip("/")
+            if prof_base is not None and pin_base != prof_base:
+                raise HTTPException(status_code=400, detail="profile_pin does not match profile_uri")
+            pin_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=pin_base)
+            )
+            if not pin_grant.granted:
+                raise AccessForbiddenError(pin_grant)
+            clean_profile_pin = str(parsed_pin)
+        w_store = SqliteStore(ro_store.path, create=True)
+        with _domain_errors():
+            record = w_store.upsert_app(
+                app_uri=canon_app,
+                project_uri=canon_proj,
+                name=payload.name,
+                description=payload.description,
+                owner=payload.owner or principal.actor,
+                profile_uri=prof_base,
+                profile_pin=clean_profile_pin,
+                surfaces=payload.surfaces,
+                entrypoints=payload.entrypoints,
+                status=payload.status,
+            )
+        return {"app": record, "grant_id": grant.id}
+
+    @router.delete("/projects/apps")
+    @require("catalog.delete", resource=_query_uri_resource)
+    async def delete_project_app(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Delete one user-facing app record from provevi_apps."""
+        ro_store: SqliteStore | None = request.app.state.evidence_store
+        if ro_store is None:
+            raise HTTPException(status_code=503, detail="evidence store is not configured")
+        canon_app = _strict_selectorless_uri(uri, schemes=("app",), label="uri")
+        broker: PermissionBroker = request.app.state.broker
+        app_grant = broker.decide_action(
+            ActionRequest(principal=principal, action="catalog.delete", resource=canon_app)
+        )
+        if not app_grant.granted:
+            raise AccessForbiddenError(app_grant)
+        existing = ro_store.app(canon_app)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"no app {canon_app!r} in evidence store")
+        proj_grant = broker.decide_action(
+            ActionRequest(
+                principal=principal, action="catalog.delete", resource=_canonical_uri_str(existing["project_uri"])
+            )
+        )
+        if not proj_grant.granted:
+            raise AccessForbiddenError(proj_grant)
+        w_store = SqliteStore(ro_store.path, create=True)
+        with _domain_errors():
+            w_store.delete_app(canon_app)
+        return {"deleted": existing["app_uri"], "grant_id": grant.id}
+
+    @router.get("/profiles")
+    @require("catalog.read", resource=_profiles_list_resource)
+    async def list_profiles_route(
+        request: Request,
+        tenant: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List discovered cataloged profile:// YAML files filtered by PermissionBroker."""
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors():
+            cat, loaded_view = _open_catalog(request, principal, tenant=tenant)
+            items, roots, truncated = _discover_catalog_items(cat, loaded_view, "profile")
+        allowed_items = [
+            item
+            for item in items
+            if broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=item["uri"])
+            ).granted
+        ]
+        allowed_roots = [
+            root
+            for root in roots
+            if broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=root["uri"])
+            ).granted
+        ]
+        return {"profiles": allowed_items, "roots": allowed_roots, "truncated": truncated, "grant_id": grant.id}
+
+    @router.get("/profiles/resolve")
+    @require("catalog.read", resource=_query_uri_resource)
+    async def resolve_profile_route(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Load and resolve a cataloged profile:// YAML with confinement and broker checks per ancestor."""
+        from provevi.profiles import _split_profile_folder_and_file
+
+        from .worker import _BlockedFileStore, _is_unrooted_file
+
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors():
+            cat, _ = _open_catalog(request, principal)
+            for name, st in list(cat.stores.items()):
+                if _is_unrooted_file(st):
+                    cat.stores[name] = _BlockedFileStore(name, {})
+
+            def _authorize_profile_node(node_uri: str) -> None:
+                """Verify confinement and selectorless PermissionBroker catalog.read for every profile in the chain."""
+                folder_uri, file_uri = _split_profile_folder_and_file(node_uri)
+                file_base = f"{folder_uri}/profile.yaml"
+                _assert_safe_store(cat, folder_uri)
+                _assert_safe_store(cat, file_uri)
+                for res_uri in (folder_uri, file_base):
+                    node_grant = broker.decide_action(
+                        ActionRequest(principal=principal, action="catalog.read", resource=res_uri)
+                    )
+                    if not node_grant.granted:
+                        raise AccessForbiddenError(node_grant)
+
+            res = read_profile(cat, uri, on_visit=_authorize_profile_node)
+        return {"profile": res.as_dict(), "grant_id": grant.id}
+
+    @router.post("/profiles")
+    @require("catalog.write", resource=_body_uri_resource)
+    async def write_profile_route(
+        payload: ProfileWritePayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Validate, write, and commit a profile:// YAML to the catalog."""
+        from provevi.profiles import _canonical_profile_uri, _split_profile_folder_and_file
+
+        from .worker import _BlockedFileStore, _is_unrooted_file
+
+        _reject_interpolations(payload.spec, "profile")
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors():
+            canon = _canonical_profile_uri(payload.uri)
+            if "?" in canon:
+                raise HTTPException(status_code=400, detail="profile URI must not carry a ?at= selector")
+            folder_uri, file_uri = _split_profile_folder_and_file(canon)
+            for res_uri in (folder_uri, file_uri):
+                write_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.write", resource=res_uri)
+                )
+                if not write_grant.granted:
+                    raise AccessForbiddenError(write_grant)
+            cat, _ = _open_catalog(request, principal)
+            for name, st in list(cat.stores.items()):
+                if _is_unrooted_file(st):
+                    cat.stores[name] = _BlockedFileStore(name, {})
+            _, store = _assert_safe_store(cat, folder_uri)
+            if _is_read_only_store(store):
+                raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
+            _, file_store = _assert_safe_store(cat, file_uri)
+            if _is_read_only_store(file_store):
+                raise HTTPException(
+                    status_code=400, detail=f"store {file_store.name} ({file_store.driver}) is read-only"
+                )
+            pinned, sha256 = write_profile(cat, folder_uri, payload.spec, message=payload.message)
+        return {"uri": folder_uri, "pinned": pinned, "sha256": sha256, "grant_id": grant.id}
 
     @router.get("/evidence/lineage")
     @require("evidence.read", resource=_query_uri_resource)

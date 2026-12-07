@@ -75,6 +75,7 @@ __all__ = [
     "plain_attribute",
     "plain_experiment",
     "plain_name",
+    "plain_project",
     "plain_span_name",
     "span_libraries",
     "split_body",
@@ -433,6 +434,7 @@ def plain_experiment(
 
 
 _APP_URI = re.compile(r"app://[A-Za-z0-9_.:/@+=-]{1,200}")
+_PROJECT_URI = re.compile(r"project://[A-Za-z0-9_.:/@+=-]{1,200}")
 
 
 def plain_app(
@@ -444,6 +446,22 @@ def plain_app(
     if not isinstance(value, str) or _APP_URI.fullmatch(value) is None or "?" in value or "#" in value:
         return False
     path = value[len("app://") :]
+    return (
+        plain_name(path, declared=[path])
+        and plain_name(path + "/x", declared=[path + "/x"])
+        and all(plain_name(p) for p in path.split("/"))
+    )
+
+
+def plain_project(
+    value: Any,  # A project URI, from an event's data
+) -> bool:  # Whether a place below bodies may get the value
+    """Tell whether a ``project://`` URI is safe to expose below ``bodies``.
+
+    Its path, and each part of it, must be a plain name with no query or fragment."""
+    if not isinstance(value, str) or _PROJECT_URI.fullmatch(value) is None or "?" in value or "#" in value:
+        return False
+    path = value[len("project://") :]
     return (
         plain_name(path, declared=[path])
         and plain_name(path + "/x", declared=[path + "/x"])

@@ -16,6 +16,7 @@ export interface RouteState {
   expAppFilter: string;
   dataUri: string | null;
   dataTab: string;
+  dataScheme: string;
   runId: string | null;
   runTab: string;
   auditTab: string;
@@ -35,7 +36,7 @@ export interface BreadcrumbItem {
 }
 
 const VALID_ROLES = new Set<string>(ROLES);
-const VALID_APP_TABS = new Set(["overview", "prompts", "skills", "answers"]);
+const VALID_APP_TABS = new Set(["overview", "apps", "prompts", "skills", "answers"]);
 const VALID_DATA_TABS = new Set(["overview", "lineage", "permissions", "implementation"]);
 const VALID_RUN_TABS = new Set(["overview", "events", "spans", "access", "io", "telemetry", "replay"]);
 const VALID_AUDIT_TABS = new Set(["runs", "jobs", "agents"]);
@@ -99,18 +100,28 @@ export function normalizeRunTab(raw: string): string {
 export function appsListPath(kind?: string): string {
   const clean = (kind ?? "").trim().toLowerCase();
   if (clean && clean !== "all" && VALID_APP_KINDS.has(clean)) {
-    return `/apps?kind=${encodeURIComponent(clean)}`;
+    return `/projects?kind=${encodeURIComponent(clean)}`;
   }
-  return "/apps";
+  return "/projects";
 }
 
 export function appUriToPath(uri: string, tab?: string, subpath?: string): string {
-  const clean = uri.split("?", 1)[0].replace(/^app:\/\//, "").replace(/^\/+|\/+$/g, "");
-  if (!clean) return "/apps";
-  const base = `/apps/${clean.split("/").map(canonicalSegment).join("/")}`;
+  const isLegacyApp = uri.trim().startsWith("app://");
+  const prefix = isLegacyApp ? "/apps" : "/projects";
+  const clean = uri
+    .split("?", 1)[0]
+    .replace(/^(project|app):\/\//, "")
+    .replace(/^\/+|\/+$/g, "");
+  if (!clean) return prefix;
+  const base = `${prefix}/${clean.split("/").map(canonicalSegment).join("/")}`;
   const normTab = (tab ?? "").trim().toLowerCase();
   if (!normTab || normTab === "overview") return base;
   return `${base}/${encodeURIComponent(normTab)}${encodeSubpath(subpath)}`;
+}
+
+export function dataListPath(scheme?: string): string {
+  const clean = (scheme ?? "").trim().toLowerCase();
+  return clean && clean !== "all" ? `/data?scheme=${encodeURIComponent(clean)}` : "/data";
 }
 
 export function expUriToPath(uri: string): string {
@@ -194,6 +205,7 @@ const EVAL_FILTER_KEYS: readonly (keyof EvalFilters)[] = [
   "verdict",
   "disagree",
   "elo_status",
+  "saved_filter",
 ];
 
 export function evalWorkbenchPath(
@@ -249,6 +261,7 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
   let compareUris: string[] = [];
   let dataUri: string | null = null;
   let dataTab = "overview";
+  const dataScheme = (params.get("scheme") ?? "").trim().toLowerCase();
   let runId: string | null = null;
   let runTab = "overview";
   let auditTab = "runs";
@@ -265,17 +278,26 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     if (v) evalFilters[k] = v;
   }
 
-  if (head === "apps") {
-    section = "apps";
-    if (parts.length >= 5) {
-      appUri = `app://${parts.slice(1, 5).map(encodeUriSegment).join("/")}`;
-      const rest = parts.slice(5);
-      const tabFromQuery = canonicalSegments(params.get("tab") ?? "");
-      const rawTab = (rest[0] ?? tabFromQuery[0] ?? "overview").toLowerCase();
-      appTab = VALID_APP_TABS.has(rawTab) ? rawTab : "overview";
-      appAssetSubpath = rest.length > 0 ? rest.slice(1).join("/") : tabFromQuery.slice(1).join("/");
-    } else if (parts.length > 1) {
-      appUri = `app://${parts.slice(1).map(encodeUriSegment).join("/")}`;
+  if (head === "projects" || head === "apps") {
+    section = "projects";
+    const isFiveSegUserApp =
+      head === "apps" && parts.length >= 6 && !VALID_APP_TABS.has(parts[5].toLowerCase()) && parts[5].toLowerCase() !== "runs";
+    if (isFiveSegUserApp) {
+      appUri = `project://${parts.slice(1, 5).map(encodeUriSegment).join("/")}`;
+      appTab = "apps";
+      appAssetSubpath = parts.slice(5).join("/");
+    } else {
+      const uriScheme = head === "apps" ? "app" : "project";
+      if (parts.length >= 5) {
+        appUri = `${uriScheme}://${parts.slice(1, 5).map(encodeUriSegment).join("/")}`;
+        const rest = parts.slice(5);
+        const tabFromQuery = canonicalSegments(params.get("tab") ?? "");
+        const rawTab = (rest[0] ?? tabFromQuery[0] ?? "overview").toLowerCase();
+        appTab = VALID_APP_TABS.has(rawTab) ? rawTab : "overview";
+        appAssetSubpath = rest.length > 0 ? rest.slice(1).join("/") : tabFromQuery.slice(1).join("/");
+      } else if (parts.length > 1) {
+        appUri = `${uriScheme}://${parts.slice(1).map(encodeUriSegment).join("/")}`;
+      }
     }
   } else if (head === "experiments") {
     section = "experiments";
@@ -322,7 +344,14 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
         evalRunId = null;
       }
     }
-  } else if (head === "models" || head === "agents" || head === "prompts" || head === "skills" || head === "answers") {
+  } else if (
+    head === "models" ||
+    head === "agents" ||
+    head === "prompts" ||
+    head === "skills" ||
+    head === "answers" ||
+    head === "profiles"
+  ) {
     section = "data";
     const scheme = head.slice(0, -1);
     const rawDataTab = (params.get("tab") ?? "overview").toLowerCase();
@@ -377,6 +406,7 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     expAppFilter: params.get("app") ?? "",
     dataUri,
     dataTab,
+    dataScheme,
     runId,
     runTab,
     auditTab,
@@ -408,18 +438,18 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
     return [{ label: "Dashboard" }];
   }
 
-  if (route.section === "apps") {
+  if (route.section === "projects") {
     if (!route.appUri) {
       if (route.appsKindFilter) {
-        crumbs.push({ label: "Apps", path: "/apps" });
+        crumbs.push({ label: "Projects", path: "/projects" });
         crumbs.push({ label: `kind: ${route.appsKindFilter}` });
       } else {
-        crumbs.push({ label: "Apps" });
+        crumbs.push({ label: "Projects" });
       }
       return crumbs;
     }
-    crumbs.push({ label: "Apps", path: "/apps" });
-    const segs = route.appUri.replace(/^app:\/\//, "").split("/").map(safeDecode);
+    crumbs.push({ label: "Projects", path: "/projects" });
+    const segs = route.appUri.replace(/^(project|app):\/\//, "").split("/").map(safeDecode);
     const name = segs[segs.length - 1] || route.appUri;
     const scope = segs.slice(0, -1).join(" / ");
     if (scope) crumbs.push({ label: scope });

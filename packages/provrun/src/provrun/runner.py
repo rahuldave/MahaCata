@@ -126,7 +126,9 @@ async def run_agent(
     telemetry: dict | None = None,  # A run file's telemetry section, which narrows the policy
     feed: Any = None,  # LiveFeed receiving each event and streamed text piece; start_run creates one
     experiment: str | None = None,  # The URI of the experiment that the run belongs to
-    app: str | None = None,  # Optional cataloged app:// URI; inherits default_experiment when experiment is None
+    app: str | None = None,  # Optional user-facing app:// URI (or legacy project app:// URI)
+    project: str | None = None,  # Optional cataloged project:// URI; inherits default_experiment
+    profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on the run
     parent_run: str | None = None,  # The ID of the run that started this one, which run_created records
     run_id: str | None = None,  # Optional explicit run ID (root or child <parent>.<setup>.<node>)
     run_kind: str = "agent",  # Run kind recorded in run_created: "agent" (default) or "dag"
@@ -214,6 +216,8 @@ async def run_agent(
                 feed=feed,
                 experiment=experiment,
                 app=app,
+                project=project,
+                profile_pin=profile_pin,
                 parent_run=parent_run,
                 run_id=run_id,
                 run_kind=run_kind,
@@ -250,6 +254,8 @@ async def _run_agent(
     feed=None,
     experiment=None,
     app=None,
+    project=None,
+    profile_pin=None,
     parent_run=None,
     run_id=None,
     run_kind="agent",
@@ -299,16 +305,27 @@ async def _run_agent(
     if depends_on_runs:
         extra_meta["depends_on_runs"] = list(depends_on_runs)
 
-    app_record = None
-    if app is not None:
-        from provevi import ProveviError, read_app
+    project_record = None
+    app_instance_uri: str | None = None
+    if project is not None:
+        from provevi import ProveviError, read_project
 
         try:
-            app_record = read_app(catalog, app)
+            project_record = read_project(catalog, project)
+        except (ProveviError, ProvcatError) as e:
+            raise RunSettingError(f"cannot read the project {project}: {e}") from e
+        if experiment is None and project_record.project.default_experiment is not None:
+            experiment = project_record.project.default_experiment
+        app_instance_uri = app
+    elif app is not None:
+        from provevi import ProveviError, read_project
+
+        try:
+            project_record = read_project(catalog, app)
         except (ProveviError, ProvcatError) as e:
             raise RunSettingError(f"cannot read the app {app}: {e}") from e
-        if experiment is None and app_record.app.default_experiment is not None:
-            experiment = app_record.app.default_experiment
+        if experiment is None and project_record.project.default_experiment is not None:
+            experiment = project_record.project.default_experiment
     if broker is None:
         allow = list(allow or []) + [i.uri for i in agent.inputs] + list(agent.skills) + _own_experiment(experiment)
         broker = StubBroker(allow, physical_schemes=catalog.stores.keys())
@@ -316,7 +333,18 @@ async def _run_agent(
         check_segment(name, value)  # before the broker or the catalog hears of the run
     run_id = run_id if run_id is not None else new_run_id()
     scope = RunScope(run_id, org, domain, env, actor)
-    lineage, grant = await _lineage(catalog, experiment, parent_run, store, runs_root, broker, scope, app_record)
+    lineage, grant = await _lineage(
+        catalog,
+        experiment,
+        parent_run,
+        store,
+        runs_root,
+        broker,
+        scope,
+        project_record,
+        app_instance_uri=app_instance_uri,
+        profile_pin=profile_pin,
+    )
     # The root span of the run: each top-level step is its child, so the run is
     # one trace. run_created and the event that ends the run record its IDs.
     with otel.run(run_id, agent.name) as root:
@@ -381,17 +409,24 @@ async def _lineage(
     runs_root: Path | None,
     broker: Broker,
     scope: RunScope,
-    app_record: Any = None,
+    project_record: Any = None,
+    *,
+    app_instance_uri: str | None = None,
+    profile_pin: str | None = None,
 ) -> tuple[dict, Grant | None]:
-    """What run_created records of where the run belongs: the app, the experiment, its
-    pin and the SHA-256 of its file, and the parent run, each if given, with
-    the broker's decision for the experiment. The broker decides the
-    experiment before it is read, and the parent run must be one that the
-    run's store holds. A refused experiment is not read, and run_created does
-    not name it: the run records the refusal once it opens, and fails."""
+    """What run_created records of where the run belongs: the project, optional user-facing
+    app URI and profile pin, the experiment, its pin and the SHA-256 of its file, and the
+    parent run, each if given, with the broker's decision for the experiment."""
     out: dict = {}
-    if app_record is not None:
-        out.update(app=app_record.uri, app_sha256=app_record.sha256)
+    if project_record is not None:
+        if project_record.uri.startswith("project://"):
+            out.update(project=project_record.uri, project_sha256=project_record.sha256)
+        else:
+            out.update(app=project_record.uri, app_sha256=project_record.sha256)
+    if app_instance_uri is not None:
+        out["app_instance"] = app_instance_uri
+    if profile_pin is not None:
+        out["profile_pin"] = profile_pin
     grant = None
     if experiment is not None:
         from provevi import ProveviError, read_experiment
@@ -414,13 +449,18 @@ async def _lineage(
                 pinned = await _off_loop(read_experiment, catalog, experiment)
             except (ProveviError, ProvcatError, OSError) as e:  # OSError from a store or a hook outside provcat
                 raise RunSettingError(f"cannot pin the experiment {experiment}: {e}") from e
-            if app_record is not None and pinned.experiment.app is not None and pinned.experiment.app != app_record.uri:
+            exp_owner = pinned.experiment.project or pinned.experiment.app
+            if project_record is not None and exp_owner is not None and exp_owner != project_record.uri:
+                owner_noun = "app" if project_record.uri.startswith("app://") else "project"
                 raise RunSettingError(
-                    f"experiment {experiment} belongs to app {pinned.experiment.app}, not {app_record.uri}"
+                    f"experiment {experiment} belongs to {owner_noun} {exp_owner}, not {project_record.uri}"
                 )
             out.update(experiment=experiment, experiment_pin=pinned.pin, experiment_sha256=pinned.sha256)
-            if pinned.experiment.app is not None:
-                out["experiment_app"] = pinned.experiment.app
+            if exp_owner is not None:
+                if exp_owner.startswith("project://"):
+                    out["experiment_project"] = exp_owner
+                else:
+                    out["experiment_app"] = exp_owner
             if pinned.experiment.type is not None:
                 out["experiment_type"] = pinned.experiment.type
     if parent_run is not None:
@@ -630,6 +670,7 @@ async def run_file(
         telemetry=rf.telemetry,
         experiment=parts.pop("experiment", rf.experiment),
         app=parts.pop("app", rf.app),
+        project=parts.pop("project", rf.project),
         **parts,
     )
 

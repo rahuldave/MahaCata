@@ -210,6 +210,7 @@ def test_two_runs_of_one_version_name_one_pin_and_a_change_names_a_new_one(catal
         {
             "id": "acme/risk/dev/credit/q",
             "uri": EXP,
+            "project": None,
             "app": None,
             "type": None,
             "first_run": run_id(1),
@@ -423,7 +424,7 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
 
     # Validation errors for bad app / type.
     for kwargs, match in [
-        ({"app": "data://acme/x"}, "must be an app:// URI"),
+        ({"app": "data://acme/x"}, "must be a project:// or app:// URI"),
         ({"app": "app://acme/a/../b"}, "is not a valid URI"),
         ({"app": f"{app_uri}?at=branch:main"}, "must not carry a \\?at= selector"),
         ({"app": "app://acme"}, "must include an org"),
@@ -836,11 +837,11 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
         assert not chk.ok
         assert any(expected_msg in p for p in chk.problems), chk.problems
 
-    # SQLite tamper of provevi_experiments.(app_uri, exp_type) is caught on latest run of that experiment.
+    # SQLite tamper of provevi_experiments.(project_uri, exp_type) is caught on latest run of that experiment.
     tamper_conn = provevi.sqlite.connect(store.path)
     try:
         tamper_conn.execute(
-            "UPDATE provevi_experiments SET app_uri = ?, exp_type = ? WHERE uri = ?",
+            "UPDATE provevi_experiments SET project_uri = ?, exp_type = ? WHERE uri = ?",
             (other_app, "tampered", p_base.uri),
         )
         tamper_conn.commit()

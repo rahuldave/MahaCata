@@ -19,6 +19,7 @@ from provevi import (
     verify_run,
 )
 from provevi.apps import _canonical_app_uri
+from provevi.projects import _canonical_project_uri
 from provrun.access import Grant
 
 from .broker import ActionRequest, PermissionBroker
@@ -52,8 +53,11 @@ def _sanitize_run_row(row: dict[str, Any]) -> dict[str, Any]:
         "domain": row.get("domain"),
         "env": row.get("env"),
         "mode": row.get("mode"),
+        "project_uri": row.get("project_uri"),
+        "project_sha256": row.get("project_sha256"),
         "app_uri": row.get("app_uri"),
         "app_sha256": row.get("app_sha256"),
+        "profile_pin": row.get("profile_pin"),
         "agent_id": row.get("agent_id"),
         "spec_sha256": row.get("spec_sha256"),
         "experiment_id": row.get("experiment_id"),
@@ -107,6 +111,17 @@ def _app_uri_resource(request: Request) -> str:
         return "*"
     try:
         return _canonical_app_uri(raw)
+    except ProveviError:
+        return _canonical_uri_str(raw.strip())
+
+
+def _project_uri_resource(request: Request) -> str:
+    """Extract and canonicalize a project:// (or legacy app://) URI query parameter for @require."""
+    raw = request.query_params.get("uri")
+    if not raw or not raw.strip():
+        return "*"
+    try:
+        return _canonical_project_uri(raw, allow_legacy_app=True)
     except ProveviError:
         return _canonical_uri_str(raw.strip())
 
@@ -178,6 +193,37 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
     """Build the guarded /api/v1 router for Apps runs, Experiments, Comparisons and Runs."""
     router = api_router(tags=["nouns"])
 
+    @router.get("/projects/runs")
+    @require("run.read", resource=_project_uri_resource)
+    async def project_runs(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List experiments and runs belonging to one cataloged project (or legacy app)."""
+        with _domain_errors():
+            canon = _canonical_project_uri(uri, allow_legacy_app=True)
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            return {
+                "uri": canon,
+                "configured": False,
+                "experiments": [],
+                "runs": [],
+                "grant_id": grant.id,
+            }
+        with _domain_errors():
+            exps = store.experiments(project=canon)
+            run_ids = store.runs_of_project(canon)
+            runs = _load_sanitized_runs(store, reversed(run_ids))
+        return {
+            "uri": canon,
+            "configured": True,
+            "experiments": exps,
+            "runs": runs,
+            "grant_id": grant.id,
+        }
+
     @router.get("/apps/runs")
     @require("run.read", resource=_app_uri_resource)
     async def app_runs(
@@ -213,31 +259,37 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
     @require("run.read", resource="*")
     async def list_experiments(
         request: Request,
+        project: str | None = Query(default=None),
         app: str | None = Query(default=None),
         exp_type: str | None = Query(default=None, alias="type"),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """List experiments from SQLite, optionally filtered by app or compatibility type."""
+        """List experiments from SQLite, optionally filtered by project, app or compatibility type."""
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             return {
                 "configured": False,
                 "experiments": [],
                 "types": [],
+                "projects": [],
                 "apps": [],
                 "grant_id": grant.id,
             }
         with _domain_errors():
-            canon_app = _canonical_app_uri(app) if app else None
+            raw_owner = project or app
+            canon_owner = _canonical_project_uri(raw_owner, allow_legacy_app=True) if raw_owner else None
             all_exps = store.experiments()
             types = sorted({str(e["type"]) for e in all_exps if e.get("type")})
-            apps = sorted({str(e["app"]) for e in all_exps if e.get("app")})
-            filtered = store.experiments(app=canon_app, exp_type=exp_type or None)
+            owners = sorted(
+                {str(e.get("project") or e.get("app")) for e in all_exps if e.get("project") or e.get("app")}
+            )
+            filtered = store.experiments(project=canon_owner, exp_type=exp_type or None)
         return {
             "configured": True,
             "experiments": filtered,
             "types": types,
-            "apps": apps,
+            "projects": owners,
+            "apps": owners,
             "grant_id": grant.id,
         }
 
@@ -352,6 +404,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
     @require("run.read", resource="*")
     async def list_runs(
         request: Request,
+        project: str | None = Query(default=None),
         app: str | None = Query(default=None),
         experiment: str | None = Query(default=None),
         agent: str | None = Query(default=None),
@@ -359,12 +412,16 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         limit: int = Query(default=100, ge=1, le=500),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """List runs from SQLite with optional app, experiment, agent and status filters."""
+        """List runs from SQLite with optional project, app, experiment, agent and status filters."""
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             return {"configured": False, "runs": [], "total": 0, "grant_id": grant.id}
         with _domain_errors():
             candidate_sets: list[set[str]] = []
+            if project:
+                candidate_sets.append(
+                    set(store.runs_of_project(_canonical_project_uri(project, allow_legacy_app=True)))
+                )
             if app:
                 candidate_sets.append(set(store.runs_of_app(_canonical_app_uri(app))))
             if experiment:

@@ -26,11 +26,20 @@ from provcat import (
     UriError,
     open_config,
 )
-from provevi import ProveviError, SqliteStore
-from provevi.apps import read_app
+from provevi import ProveviError, SqliteStore, read_project
 from provevi.mlflow_copy import copy_run
 from provevi.telemetry import TelemetryPolicy, normal_endpoint
-from provrun import AgentSpec, RunFile, SweepSpec, run_judge_pass, run_sweep, start_run
+from provrun import (
+    AgentSpec,
+    AgenticJudge,
+    EloJudge,
+    ReferenceJudge,
+    RunFile,
+    SweepSpec,
+    run_judge_pass,
+    run_sweep,
+    start_run,
+)
 
 from .errors import ProvuiError
 from .jobs import JobStore, _append_done_if_missing
@@ -246,7 +255,7 @@ def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | No
     uris: list[str] = [inp.uri for inp in rf.agent.inputs]
     uris.extend(rf.settings.allow)
     uris.extend(rf.agent.skills)
-    for field_val in (rf.app, rf.agent.model, rf.agent.prompt, rf.agent.instructions):
+    for field_val in (rf.project, rf.app, rf.agent.model, rf.agent.prompt, rf.agent.instructions):
         if isinstance(field_val, str) and "://" in field_val:
             uris.append(field_val)
     exp_uri = rf.experiment or inherited_exp
@@ -282,8 +291,9 @@ def _assert_sweep_confined(
         )
         _assert_bundle_scheme_confined(cat, dummy_rf)
     uris: list[str] = list(spec.settings.allow)
-    if spec.app and "://" in spec.app:
-        uris.append(spec.app)
+    for owner_uri in (spec.project, spec.app):
+        if owner_uri and "://" in owner_uri:
+            uris.append(owner_uri)
     for setup in spec.setups:
         if "://" in setup.model:
             uris.append(setup.model)
@@ -354,9 +364,10 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
 
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
     inherited_exp: str | None = None
-    if rf.app and rf.experiment is None:
+    owner_uri = rf.project or rf.app
+    if owner_uri and rf.experiment is None:
         try:
-            inherited_exp = read_app(catalog, rf.app).app.default_experiment
+            inherited_exp = read_project(catalog, owner_uri).project.default_experiment
         except (ProveviError, UriError, ConfigError, StoreError, NotFound):
             inherited_exp = None
     try:
@@ -550,11 +561,11 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         return 1
 
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
-    eff_app = spec_doc.get("app_uri") or spec.app
+    eff_owner = spec_doc.get("project_uri") or spec.project or spec_doc.get("app_uri") or spec.app
     inherited_exp: str | None = None
-    if eff_app and spec.experiment is None:
+    if eff_owner and spec.experiment is None:
         try:
-            inherited_exp = read_app(catalog, eff_app).app.default_experiment
+            inherited_exp = read_project(catalog, eff_owner).project.default_experiment
         except (ProveviError, UriError, ConfigError, StoreError, NotFound):
             inherited_exp = None
     try:
@@ -603,7 +614,8 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
             mode=spec_doc.get("mode"),
             bundle_scheme=spec_doc.get("bundle_scheme"),
             store=evidence_store,
-            app=eff_app,
+            project=eff_owner if eff_owner and eff_owner.startswith("project://") else None,
+            app=eff_owner if eff_owner and eff_owner.startswith("app://") else None,
             skip_existing=spec_doc.get("skip_existing"),
             on_cell=_emit_cell,
         )
@@ -676,6 +688,39 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
         _append_done_if_missing(stream_path, status="failed", exit_code=1)
         job_store.finish(args.job_id, status="failed", exit_code=1, error_message="invalid metric_name")
         return 1
+
+    def _build_llm_judge_spec(
+        default_prompt: str, default_instr: str, tools: list[str] | None = None
+    ) -> tuple[AgentSpec | None, Catalog | None, str | None]:
+        """Build and confine a judge AgentSpec when an LLM model is configured."""
+        model = str(spec_doc.get("model") or "").strip()
+        backend = str(spec_doc.get("backend") or "litellm").strip()
+        if not model:
+            return None, None, "judge mode requires model"
+        if backend not in _ALLOWED_JUDGE_BACKENDS:
+            return None, None, f"unsupported backend {backend!r}"
+        settings: dict[str, Any] = {}
+        if spec_doc.get("mock_response") is not None:
+            settings["mock_response"] = spec_doc["mock_response"]
+        jspec = AgentSpec(
+            name=f"judge-{metric_name}",
+            backend=backend,
+            model=model,
+            prompt=default_prompt,
+            instructions=str(spec_doc.get("instructions") or default_instr),
+            inputs=[],
+            tools=list(tools or []),
+            settings=settings,
+        )
+        cat = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+        try:
+            for j_uri in (model, jspec.instructions):
+                if isinstance(j_uri, str) and "://" in j_uri:
+                    _assert_uri_confined(cat, j_uri)
+        except ProvuiError as exc:
+            return None, None, str(exc)
+        return jspec, cat, None
+
     if mode == "contains":
         needle = str(spec_doc.get("contains") or "")
 
@@ -698,41 +743,59 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             bounded = text[:16384]
             hit = compiled.search(bounded) is not None
             return (1.0 if hit else 0.0), (f"matched /{raw_pat}/" if hit else f"no match for /{raw_pat}/")
-    else:
-        model = str(spec_doc.get("model") or "").strip()
-        backend = str(spec_doc.get("backend") or "litellm").strip()
-        if not model:
-            _append_done_if_missing(stream_path, status="failed", exit_code=1)
-            job_store.finish(args.job_id, status="failed", exit_code=1, error_message="llm judge requires model")
-            return 1
-        if backend not in _ALLOWED_JUDGE_BACKENDS:
-            _append_done_if_missing(stream_path, status="failed", exit_code=1)
-            job_store.finish(
-                args.job_id, status="failed", exit_code=1, error_message=f"unsupported backend {backend!r}"
-            )
-            return 1
-        settings: dict[str, Any] = {}
-        if spec_doc.get("mock_response") is not None:
-            settings["mock_response"] = spec_doc["mock_response"]
-        judge_spec = AgentSpec(
-            name=f"judge-{metric_name}",
-            backend=backend,
-            model=model,
-            prompt="Grade the candidate run output strictly according to the rubric.",
-            instructions=str(spec_doc.get("instructions") or "Return concise JSON with keys score and rationale."),
-            inputs=[],
-            tools=[],
-            settings=settings,
+    elif mode == "llm":
+        judge_spec, catalog, err = _build_llm_judge_spec(
+            "Grade the candidate run output strictly according to the rubric.",
+            "Return concise JSON with keys score and rationale.",
         )
-        catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
-        try:
-            for j_uri in (model, judge_spec.instructions):
-                if isinstance(j_uri, str) and "://" in j_uri:
-                    _assert_uri_confined(catalog, j_uri)
-        except ProvuiError as exc:
+        if err is not None:
             _append_done_if_missing(stream_path, status="failed", exit_code=1)
-            job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+            job_store.finish(args.job_id, status="failed", exit_code=1, error_message=err)
             return 1
+    elif mode == "reference":
+        ref_uri = spec_doc.get("reference_uri")
+        catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+        if isinstance(ref_uri, str) and ref_uri.strip():
+            try:
+                _assert_uri_confined(catalog, ref_uri.strip())
+            except ProvuiError as exc:
+                _append_done_if_missing(stream_path, status="failed", exit_code=1)
+                job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+                return 1
+        if str(spec_doc.get("model") or "").strip():
+            judge_spec, catalog, err = _build_llm_judge_spec(
+                "Compare the candidate output against the reference answer.",
+                "Return concise JSON with keys score and rationale.",
+            )
+            if err is not None:
+                _append_done_if_missing(stream_path, status="failed", exit_code=1)
+                job_store.finish(args.job_id, status="failed", exit_code=1, error_message=err)
+                return 1
+    elif mode == "agentic":
+        tools_list = [str(t) for t in (spec_doc.get("tools") or [])]
+        judge_spec, catalog, err = _build_llm_judge_spec(
+            "Inspect staged evidence files and grade the candidate output according to the rubric.",
+            "Return concise JSON with keys score and rationale.",
+            tools=tools_list,
+        )
+        if err is not None:
+            _append_done_if_missing(stream_path, status="failed", exit_code=1)
+            job_store.finish(args.job_id, status="failed", exit_code=1, error_message=err)
+            return 1
+    elif mode == "elo":
+        if str(spec_doc.get("model") or "").strip():
+            judge_spec, catalog, err = _build_llm_judge_spec(
+                "Compare Response A and Response B blindly and choose the better answer.",
+                'Return concise JSON: {"winner": "a" | "b" | "tie", "rationale": "..."}.',
+            )
+            if err is not None:
+                _append_done_if_missing(stream_path, status="failed", exit_code=1)
+                job_store.finish(args.job_id, status="failed", exit_code=1, error_message=err)
+                return 1
+    else:
+        _append_done_if_missing(stream_path, status="failed", exit_code=1)
+        job_store.finish(args.job_id, status="failed", exit_code=1, error_message=f"unsupported judge mode {mode!r}")
+        return 1
 
     seq = 0
 
@@ -745,8 +808,77 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             handle.flush()
 
     loop = asyncio.get_running_loop()
-    task = asyncio.create_task(
-        run_judge_pass(
+    if mode == "reference":
+        coro = ReferenceJudge(
+            evidence_store,
+            run_ids=run_ids,
+            metric_name=metric_name,
+            rubric=rubric,
+            reference_uri=(str(spec_doc["reference_uri"]).strip() if spec_doc.get("reference_uri") else None),
+            reference_text=spec_doc.get("reference_text"),
+            judge_spec=judge_spec,
+            catalog=catalog,
+            runs_root=Path(args.runs_root),
+            actor=actor,
+            scale_min=scale_min,
+            scale_max=scale_max,
+            max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
+            on_assessment=_emit_asmt,
+        ).execute()
+    elif mode == "agentic":
+        assert judge_spec is not None
+        coro = AgenticJudge(
+            evidence_store,
+            run_ids=run_ids,
+            metric_name=metric_name,
+            rubric=rubric,
+            judge_spec=judge_spec,
+            stage_candidate_bundle=bool(spec_doc.get("stage_candidate_bundle", True)),
+            catalog=catalog,
+            runs_root=Path(args.runs_root),
+            actor=actor,
+            scale_min=scale_min,
+            scale_max=scale_max,
+            max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
+            on_assessment=_emit_asmt,
+        ).execute()
+    elif mode == "elo":
+        if judge_spec is not None:
+            coro = EloJudge(
+                evidence_store,
+                run_ids=run_ids,
+                metric_name=metric_name,
+                rubric=rubric,
+                judge_spec=judge_spec,
+                catalog=catalog,
+                runs_root=Path(args.runs_root),
+                actor=actor,
+                max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
+                on_assessment=_emit_asmt,
+            ).execute()
+        else:
+
+            def _len_cmp(a: str, b: str, _ra: dict[str, Any], _rb: dict[str, Any]) -> tuple[str, str]:
+                """Deterministic length/completeness tie-breaker when no LLM model is set."""
+                la, lb = len(a.strip()), len(b.strip())
+                if la == lb:
+                    return "tie", f"equal length ({la} chars)"
+                return ("a", f"{la} > {lb} chars") if la > lb else ("b", f"{lb} > {la} chars")
+
+            coro = EloJudge(
+                evidence_store,
+                run_ids=run_ids,
+                metric_name=metric_name,
+                rubric=rubric,
+                comparator=_len_cmp,
+                catalog=catalog,
+                runs_root=Path(args.runs_root),
+                actor=actor,
+                max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
+                on_assessment=_emit_asmt,
+            ).execute()
+    else:
+        coro = run_judge_pass(
             evidence_store,
             run_ids=run_ids,
             metric_name=metric_name,
@@ -761,7 +893,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
             on_assessment=_emit_asmt,
         )
-    )
+    task = asyncio.create_task(coro)
     cancelled = False
 
     def _handle_term() -> None:  # pragma: no cover - SIGTERM handler
@@ -799,11 +931,20 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
 
     final_status = "cancelled" if cancelled else "completed"
     _append_done_if_missing(stream_path, status=final_status, exit_code=0 if not cancelled else 143)
+    if isinstance(recorded, dict):
+        result_doc: dict[str, Any] = {
+            "metric": metric_name,
+            "count": len(recorded.get("votes") or []),
+            "vote_ids": [v["id"] for v in (recorded.get("votes") or [])],
+            "ratings": recorded.get("ratings") or [],
+        }
+    else:
+        result_doc = {"metric": metric_name, "count": len(recorded), "assessment_ids": [a["id"] for a in recorded]}
     job_store.finish(
         args.job_id,
         status=final_status,
         exit_code=0 if not cancelled else 143,
-        result={"metric": metric_name, "count": len(recorded), "assessment_ids": [a["id"] for a in recorded]},
+        result=result_doc,
     )
     return 0 if not cancelled else 143
 

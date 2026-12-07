@@ -5,6 +5,7 @@ import {
   createEvalPairwise,
   fetchEvalRunJudgeTrace,
   fetchEvalRunTrace,
+  saveAnswerFromRun,
   verifyRunEvidence,
 } from "../api";
 import type {
@@ -201,6 +202,12 @@ export function RunDetailStepper({
   const [pairNotice, setPairNotice] = useState<string | null>(null);
   const [votingPair, setVotingPair] = useState(false);
 
+  const [showRefForm, setShowRefForm] = useState(false);
+  const [refUri, setRefUri] = useState("");
+  const [refMessage, setRefMessage] = useState("");
+  const [savingRef, setSavingRef] = useState(false);
+  const [refNotice, setRefNotice] = useState<string | null>(null);
+
   const alternatives = useMemo(() => {
     if (!run) return [];
     return runs.filter((r) => r.run_id !== run.run_id && r.question_key === run.question_key);
@@ -216,6 +223,8 @@ export function RunDetailStepper({
     setTraceError(null);
     setGradeNotice(null);
     setPairNotice(null);
+    setShowRefForm(false);
+    setRefNotice(null);
     setAltIdx(0);
   }, [run?.run_id]);
 
@@ -362,6 +371,43 @@ export function RunDetailStepper({
     }
   };
 
+  const handleOpenSaveRef = () => {
+    const expCore = (experimentUri || (run.experiment_id ? `experiment://${run.experiment_id}` : ""))
+      .split("?", 1)[0]
+      .replace(/^experiment:\/\//, "")
+      .replace(/^\/+|\/+$/g, "");
+    const qSlug = (run.question_key || "answer").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").slice(0, 48) || "answer";
+    const defaultPrefix = expCore ? `answer://${expCore}` : `answer://default/eval/dev`;
+    setRefUri(`${defaultPrefix}/${qSlug}.txt`);
+    setRefMessage(`save reference answer from ${run.run_id}`);
+    setRefNotice(null);
+    setShowRefForm((v) => !v);
+  };
+
+  const handleSaveReference = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!refUri.trim()) return;
+    setSavingRef(true);
+    setRefNotice(null);
+    try {
+      const res = await saveAnswerFromRun({
+        run_id: run.run_id,
+        uri: refUri.trim(),
+        message: refMessage.trim() || `save reference answer from ${run.run_id}`,
+      });
+      setRefNotice(`Saved reference answer -> ${res.pinned} (${res.size} bytes).`);
+      setShowRefForm(false);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      setRefNotice(err instanceof Error ? err.message : "Failed to save reference answer.");
+    } finally {
+      setSavingRef(false);
+    }
+  };
+
   const judgeAssessments: EvalAssessment[] = run.assessments.filter((a) => a.source === "judge");
 
   return (
@@ -412,6 +458,13 @@ export function RunDetailStepper({
           </button>
           <button
             type="button"
+            onClick={handleOpenSaveRef}
+            className="rounded-lg border border-amber-700/70 bg-amber-950/40 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-900/50"
+          >
+            {showRefForm ? "Cancel Ref" : "Save Reference"}
+          </button>
+          <button
+            type="button"
             onClick={() => void handleCopyShareLink()}
             className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:border-indigo-500"
           >
@@ -439,6 +492,41 @@ export function RunDetailStepper({
             ? `Hash chain, outputs and bundle verified cleanly (${verifyResult.pinned ?? "local"}).`
             : `Verification failed: ${verifyResult.problems.join("; ")}`}
         </div>
+      )}
+
+      {refNotice && (
+        <div className="rounded-lg border border-emerald-800 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-200">
+          {refNotice}
+        </div>
+      )}
+
+      {showRefForm && (
+        <form
+          onSubmit={(e) => void handleSaveReference(e)}
+          className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-800/70 bg-slate-900 p-3 text-xs"
+        >
+          <span className="font-semibold text-amber-200">Save run output as answer://</span>
+          <input
+            required
+            value={refUri}
+            onChange={(e) => setRefUri(e.target.value)}
+            placeholder="answer://org/team/env/.../q1.txt"
+            className="min-w-64 flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-white"
+          />
+          <input
+            value={refMessage}
+            onChange={(e) => setRefMessage(e.target.value)}
+            placeholder="Commit message"
+            className="w-48 rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-white"
+          />
+          <button
+            type="submit"
+            disabled={savingRef}
+            className="rounded-lg bg-amber-600 px-3 py-1 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+          >
+            {savingRef ? "Saving..." : "Commit Reference"}
+          </button>
+        </form>
       )}
 
       {/* Main 2-column Stepper Body */}

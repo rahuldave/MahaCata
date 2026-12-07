@@ -18,6 +18,7 @@ import type {
   DeleteElementResponse,
   EvalAssessment,
   EvalAssessmentsResponse,
+  EvalConfigResponse,
   EvalEloRow,
   EvalFilters,
   EvalJudgeTraceResponse,
@@ -39,16 +40,27 @@ import type {
   JobDetailResponse,
   JobRecord,
   JobsListResponse,
+  JudgeProgressionResponse,
   LineageResponse,
   LintResultResponse,
   LiveFeedItem,
+  ProjectAppRecord,
+  ProjectAppsListResponse,
+  ProjectRecord,
+  ProjectShowResponse,
+  ProjectsListResponse,
   RegisterTourAppsResponse,
+  RegisterTourProjectsResponse,
   RerunSpecResponse,
   Role,
   RunDetailResponse,
   RunTourResponse,
   RunVerifyResponse,
   RunsListResponse,
+  SavedFilterRecord,
+  SavedFiltersResponse,
+  ScopedAssetReadResponse,
+  ScopedAssetSaveResponse,
   SessionResponse,
   SystemHealth,
 } from "./types";
@@ -357,6 +369,7 @@ export function authorExperiment(payload: {
   description: string;
   inputs: string[];
   metrics: string[];
+  project?: string | null;
   app?: string | null;
   type?: string | null;
   message?: string;
@@ -524,11 +537,16 @@ export function enqueueEvalJudge(payload: {
   run_ids?: string[];
   metric_name: string;
   rubric?: string;
-  mode: "contains" | "regex" | "llm";
+  mode: "contains" | "regex" | "llm" | "reference" | "agentic" | "elo";
   contains?: string;
   regex?: string;
   model?: string;
+  backend?: string;
   mock_response?: string;
+  reference_uri?: string;
+  reference_text?: string;
+  tools?: string[];
+  stage_candidate_bundle?: boolean;
 }): Promise<{ job: JobRecord; grant_id: string }> {
   return requestJson<{ job: JobRecord; grant_id: string }>("/api/v1/evals/judges", {
     method: "POST",
@@ -579,6 +597,156 @@ export function lintEvalSweep(payload: { sweep_yaml?: string; sweep?: Record<str
     method: "POST",
     body: JSON.stringify(payload),
   });
+}
+
+export function fetchProjects(prefix?: string): Promise<ProjectsListResponse> {
+  const qs = prefix ? `?prefix=${encodeURIComponent(prefix)}` : "";
+  return requestJson<ProjectsListResponse>(`/api/v1/projects${qs}`);
+}
+
+export function showProject(uri: string): Promise<ProjectShowResponse> {
+  return requestJson<ProjectShowResponse>(`/api/v1/projects/show?uri=${encodeURIComponent(uri)}`);
+}
+
+export function upsertProject(payload: {
+  uri: string;
+  kind: string;
+  description: string;
+  owner?: string;
+  default_experiment?: string | null;
+  canary_experiments?: string[];
+  experiments?: string[];
+  agents?: string[];
+  entrypoint?: string;
+  supports_online?: boolean;
+  tenant?: string | null;
+}): Promise<{ project: ProjectRecord; grant_id: string }> {
+  return requestJson<{ project: ProjectRecord; grant_id: string }>("/api/v1/projects", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteProject(uri: string): Promise<{ deleted: string; grant_id: string }> {
+  return requestJson<{ deleted: string; grant_id: string }>(`/api/v1/projects?uri=${encodeURIComponent(uri)}`, {
+    method: "DELETE",
+  });
+}
+
+export function registerTourProjects(payload?: {
+  org?: string;
+  team?: string;
+  env?: string;
+  tour_ids?: string[];
+}): Promise<RegisterTourProjectsResponse> {
+  return requestJson<RegisterTourProjectsResponse>("/api/v1/projects/tours", {
+    method: "POST",
+    body: JSON.stringify(payload ?? {}),
+  });
+}
+
+export function fetchProjectRuns(uri: string): Promise<AppRunsResponse> {
+  return requestJson<AppRunsResponse>(`/api/v1/projects/runs?uri=${encodeURIComponent(uri)}`);
+}
+
+export function fetchProjectApps(projectUri?: string): Promise<ProjectAppsListResponse> {
+  const qs = projectUri ? `?project_uri=${encodeURIComponent(projectUri)}` : "";
+  return requestJson<ProjectAppsListResponse>(`/api/v1/projects/apps${qs}`);
+}
+
+export function upsertProjectApp(payload: {
+  app_uri: string;
+  project_uri: string;
+  name: string;
+  description?: string;
+  owner?: string;
+  profile_uri?: string | null;
+  profile_pin?: string | null;
+  surfaces?: string[];
+  entrypoints?: string[];
+  status?: string;
+}): Promise<{ app: ProjectAppRecord; grant_id: string }> {
+  return requestJson<{ app: ProjectAppRecord; grant_id: string }>("/api/v1/projects/apps", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteProjectApp(uri: string): Promise<{ deleted: string; grant_id: string }> {
+  return requestJson<{ deleted: string; grant_id: string }>(`/api/v1/projects/apps?uri=${encodeURIComponent(uri)}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchEvalConfig(experiment: string): Promise<EvalConfigResponse> {
+  return requestJson<EvalConfigResponse>(`/api/v1/evals/config?experiment=${encodeURIComponent(experiment)}`);
+}
+
+export function saveEvalConfig(payload: {
+  experiment: string;
+  experiment_yaml?: string;
+  sweep_yaml?: string;
+  message?: string;
+}): Promise<{ experiment: string; pinned: string; lint: LintResultResponse | null; grant_id: string }> {
+  return requestJson<{ experiment: string; pinned: string; lint: LintResultResponse | null; grant_id: string }>(
+    "/api/v1/evals/config",
+    { method: "PUT", body: JSON.stringify(payload) },
+  );
+}
+
+export function fetchScopedAsset(uri: string): Promise<ScopedAssetReadResponse> {
+  return requestJson<ScopedAssetReadResponse>(`/api/v1/evals/assets?uri=${encodeURIComponent(uri)}`);
+}
+
+export function saveScopedAsset(payload: {
+  uri: string;
+  content: string;
+  message?: string;
+}): Promise<ScopedAssetSaveResponse> {
+  return requestJson<ScopedAssetSaveResponse>("/api/v1/evals/assets", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveAnswerFromRun(payload: {
+  run_id: string;
+  uri: string;
+  message?: string;
+}): Promise<{ run_id: string; uri: string; pinned: string; size: number; sha256: string; grant_id: string }> {
+  return requestJson<{ run_id: string; uri: string; pinned: string; size: number; sha256: string; grant_id: string }>(
+    "/api/v1/evals/answers/from-run",
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
+export function fetchSavedFilters(experiment: string): Promise<SavedFiltersResponse> {
+  return requestJson<SavedFiltersResponse>(`/api/v1/evals/saved-filters?experiment=${encodeURIComponent(experiment)}`);
+}
+
+export function saveFilterPreset(payload: {
+  experiment: string;
+  name: string;
+  filters: EvalFilters;
+  description?: string;
+  message?: string;
+}): Promise<{ saved_filter: SavedFilterRecord; pinned: string; grant_id: string }> {
+  return requestJson<{ saved_filter: SavedFilterRecord; pinned: string; grant_id: string }>(
+    "/api/v1/evals/saved-filters",
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
+export function deleteFilterPreset(experiment: string, name: string): Promise<{ deleted: string; grant_id: string }> {
+  return requestJson<{ deleted: string; grant_id: string }>(
+    `/api/v1/evals/saved-filters/${encodeURIComponent(name)}?experiment=${encodeURIComponent(experiment)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function fetchJudgeProgression(experiment?: string): Promise<JudgeProgressionResponse> {
+  const qs = experiment ? `?experiment=${encodeURIComponent(experiment)}` : "";
+  return requestJson<JudgeProgressionResponse>(`/api/v1/evals/judges/progression${qs}`);
 }
 
 export async function streamSse(

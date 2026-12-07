@@ -150,11 +150,13 @@ export function ExperimentsView({
     setError(null);
     setNotice(null);
     try {
+      const owner = expAppForm.trim();
       const res = await authorExperiment({
         uri: expUriForm.trim(),
         kind: expKindForm,
         description: expDescForm.trim(),
-        app: expAppForm.trim() || null,
+        project: owner.startsWith("project://") ? owner : null,
+        app: owner.startsWith("app://") ? owner : !owner.startsWith("project://") && owner ? owner : null,
         type: expTypeForm.trim() || null,
         inputs: expInputsForm
           .split("\n")
@@ -230,7 +232,7 @@ export function ExperimentsView({
         <input
           value={expAppForm}
           onChange={(e) => setExpAppForm(e.target.value)}
-          placeholder="Optional app:// URI"
+          placeholder="Optional project:// or app:// URI"
           className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
         />
         <input
@@ -515,7 +517,8 @@ export function ExperimentsView({
               <RunLauncher
                 initial={{
                   experiment: exp.uri,
-                  app: exp.app ?? undefined,
+                  project: exp.app?.startsWith("project://") ? exp.app : undefined,
+                  app: exp.app?.startsWith("app://") ? exp.app : undefined,
                   inputs: exp.manifest?.inputs ?? [],
                 }}
                 defaultOrg={defaultOrg}
