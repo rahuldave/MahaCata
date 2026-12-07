@@ -27,6 +27,7 @@ from .broker import (
 from .catalog_api import catalog_api_router, sanitize_store_options
 from .demo import seed_demo
 from .errors import AccessForbiddenError, AuthError, ConfigError, ProvuiError, RouteGuardError
+from .eval_api import eval_api_router
 from .evidence_api import evidence_api_router
 from .noun_api import noun_api_router
 from .guard import (
@@ -81,6 +82,7 @@ __all__ = [
     "create_app_from_env",
     "current_grant",
     "current_principal",
+    "eval_api_router",
     "evidence_api_router",
     "from_literal",
     "from_path",

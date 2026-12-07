@@ -22,6 +22,7 @@ from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
 from .catalog_api import _source_display, catalog_api_router
 from .errors import AccessForbiddenError, ConfigError
+from .eval_api import eval_api_router
 from .evidence_api import _build_mlflow_policy, evidence_api_router
 from .guard import (
     api_router,
@@ -42,8 +43,8 @@ __all__ = ["AppConfig", "create_app", "create_app_from_env"]
 _ROLE_DESCRIPTIONS: dict[str, dict[str, object]] = {
     "researcher": {
         "title": "Researcher",
-        "focus": "Experiments, version diffs, active runs, pinned inputs and token metrics.",
-        "sections": ["dashboard", "runs", "evidence", "catalog", "tours"],
+        "focus": "Experiments, sweeps, evaluations, active runs, pinned inputs and cost metrics.",
+        "sections": ["dashboard", "evaluations", "runs", "evidence", "catalog", "tours"],
     },
     "user": {
         "title": "User",
@@ -57,13 +58,13 @@ _ROLE_DESCRIPTIONS: dict[str, dict[str, object]] = {
     },
     "compliance": {
         "title": "Compliance",
-        "focus": "Verification health, tamper alerts, access grants and denials, and reverse lineage.",
-        "sections": ["dashboard", "evidence", "catalog", "governance"],
+        "focus": "Verification health, assessments, tamper alerts, access grants and reverse lineage.",
+        "sections": ["dashboard", "evaluations", "evidence", "catalog", "governance"],
     },
     "executive": {
         "title": "Executive",
-        "focus": "Cross-project run counts, completion and verification rates, and usage rollups.",
-        "sections": ["dashboard", "runs"],
+        "focus": "Cross-project run counts, composite scores, cost rollups and verification rates.",
+        "sections": ["dashboard", "evaluations", "runs"],
     },
 }
 
@@ -186,7 +187,7 @@ def _core_api_router() -> APIRouter:
         backend, display_location = _source_display(source)
         return {
             "status": "ok",
-            "phase": 4,
+            "phase": 5,
             "auth_provider": request.app.state.auth_provider.name,
             "broker": request.app.state.broker.name,
             "catalog_backend": backend,
@@ -220,7 +221,7 @@ def _core_api_router() -> APIRouter:
             "principal": principal.as_dict(),
             "broker_policy": grant.policy,
             "grant_id": grant.id,
-            "phase": 4,
+            "phase": 5,
             "tours_count": len(list_tours()),
             "auth_provider": request.app.state.auth_provider.name,
         }
@@ -388,7 +389,7 @@ def create_app(
             if sup is not None:
                 sup.shutdown()
 
-    app = FastAPI(title="MahaCata UI", version="0.4.0", lifespan=_lifespan)
+    app = FastAPI(title="MahaCata UI", version="0.5.0", lifespan=_lifespan)
     app.state.auth_provider = auth_provider
     app.state.broker = broker or AllowAllBroker()
     app.state.catalog_source = catalog_source or EmptyConfig()
@@ -419,6 +420,7 @@ def create_app(
     app.include_router(noun_api_router())
     app.include_router(jobs_api_router())
     app.include_router(evidence_api_router())
+    app.include_router(eval_api_router())
     for extra in extra_routers:
         app.include_router(extra)
 

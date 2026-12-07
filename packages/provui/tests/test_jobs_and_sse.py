@@ -381,7 +381,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
                     # System health & tours report Phase 3 + execution_enabled=True.
                     health = (await client.get("/api/v1/system/health", headers=headers)).json()
-                    assert health["phase"] == 4 and health["jobs_configured"] is True
+                    assert health["phase"] == 5 and health["jobs_configured"] is True
                     tours = (await client.get("/api/v1/tours", headers=headers)).json()
                     assert tours["execution_enabled"] is True
 

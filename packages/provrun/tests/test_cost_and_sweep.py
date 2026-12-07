@@ -960,5 +960,178 @@ def test_sweep_dag_gap_fill_judge_and_cli_end_to_end(tmp_path: Path, monkeypatch
         assert rc_noskip == 0
         parsed_noskip = json.loads(capsys.readouterr().out)
         assert parsed_noskip["executed"] == 4 and parsed_noskip["skipped"] == 0
+
+        # 6. provr judge CLI subcommand (--contains, --regex, --model, --experiment, error paths) + on_assessment
+        from provrun import run_judge_pass_sync
+
+        seen_asmts: list[str] = []
+        sync_res = run_judge_pass_sync(
+            store,
+            run_ids=[target_ids[0]],
+            metric_name="sync_check",
+            evaluator=lambda txt, _r: (1.0 if "45M" in txt else 0.0, "sync ok"),
+            runs_root=runs_root,
+            on_assessment=lambda a: seen_asmts.append(a["id"]),
+        )
+        assert len(sync_res) == 1 and seen_asmts == [sync_res[0]["id"]]
+
+        db_uri = f"sqlite:///{tmp_path / 'evidence.db'}"
+        capsys.readouterr()
+        assert (
+            provr_main(
+                [
+                    "--runs",
+                    str(runs_root),
+                    "--store",
+                    db_uri,
+                    "judge",
+                    target_ids[0],
+                    "--metric",
+                    "cli_contains",
+                    "--contains",
+                    "45M",
+                    "--rubric",
+                    "Must cite 45M",
+                ]
+            )
+            == 0
+        )
+        j_out = json.loads(capsys.readouterr().out)
+        assert j_out["count"] == 1 and j_out["assessments"][0]["value"] == 1.0
+
+        assert (
+            provr_main(
+                [
+                    "--runs",
+                    str(runs_root),
+                    "--store",
+                    db_uri,
+                    "judge",
+                    target_ids[0],
+                    "--metric",
+                    "cli_regex",
+                    "--regex",
+                    r"\$45M",
+                ]
+            )
+            == 0
+        )
+        r_out = json.loads(capsys.readouterr().out)
+        assert r_out["count"] == 1 and r_out["assessments"][0]["value"] == 1.0
+
+        assert (
+            provr_main(
+                [
+                    "--runs",
+                    str(runs_root),
+                    "--store",
+                    db_uri,
+                    "judge",
+                    target_ids[0],
+                    "--metric",
+                    "cli_llm",
+                    "--model",
+                    "openai/gpt-4o-mini",
+                    "--mock-response",
+                    '{"score": 0.95, "rationale": "solid"}',
+                    "--config",
+                    str(cfg_file),
+                ]
+            )
+            == 0
+        )
+        l_out = json.loads(capsys.readouterr().out)
+        assert l_out["count"] == 1 and l_out["assessments"][0]["source"] == "judge"
+
+        # --experiment lookup + error branches (missing --store, file store, bad regex, no targets)
+        assert (
+            provr_main(
+                [
+                    "--runs",
+                    str(runs_root),
+                    "--store",
+                    db_uri,
+                    "judge",
+                    "--experiment",
+                    "experiment://acme/eval/dev/missing",
+                    "--metric",
+                    "m",
+                    "--contains",
+                    "x",
+                ]
+            )
+            == 1
+        )
+        assert provr_main(["--runs", str(runs_root), "judge", target_ids[0], "--metric", "m", "--contains", "x"]) == 1
+        assert (
+            provr_main(
+                [
+                    "--runs",
+                    str(runs_root),
+                    "--store",
+                    "file",
+                    "judge",
+                    target_ids[0],
+                    "--metric",
+                    "m",
+                    "--contains",
+                    "x",
+                ]
+            )
+            == 1
+        )
+        assert (
+            provr_main(
+                [
+                    "--runs",
+                    str(runs_root),
+                    "--store",
+                    db_uri,
+                    "judge",
+                    target_ids[0],
+                    "--metric",
+                    "m",
+                    "--regex",
+                    "[invalid",
+                ]
+            )
+            == 1
+        )
+        # --experiment with real runs resolves completed runs cleanly
+        exp_store = SqliteStore(tmp_path / "exp_judge.db")
+        exp_spec = SweepSpec.from_dict(
+            {
+                "run": {"org": "acme", "domain": "eval", "env": "dev", "actor": "alice@example.com"},
+                "setups": [{"name": "ej", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
+                "questions": [{"id": "q1", "prompt": "Q", "mock_response": "has 45M"}],
+            }
+        )
+        er = run_sweep_sync(exp_spec, catalog=Catalog({}), runs_root=runs_root, store=exp_store)
+        er_rid = er.cells[0].run_id
+        assert er_rid is not None
+        exp_store._execute_write(
+            [("UPDATE provevi_runs SET experiment_id = ? WHERE run_id = ?", ("acme/eval/dev/ex", er_rid))]
+        )
+        capsys.readouterr()
+        assert (
+            provr_main(
+                [
+                    "--runs",
+                    str(runs_root),
+                    "--store",
+                    f"sqlite:///{tmp_path / 'exp_judge.db'}",
+                    "judge",
+                    "--experiment",
+                    "experiment://acme/eval/dev/ex",
+                    "--metric",
+                    "exp_m",
+                    "--contains",
+                    "45M",
+                ]
+            )
+            == 0
+        )
+        ej_out = json.loads(capsys.readouterr().out)
+        assert ej_out["count"] == 1
     finally:
         server.stop()

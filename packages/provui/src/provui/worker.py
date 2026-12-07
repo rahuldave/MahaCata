@@ -28,8 +28,9 @@ from provcat import (
 )
 from provevi import ProveviError, SqliteStore
 from provevi.apps import read_app
-from provevi.telemetry import TelemetryPolicy
-from provrun import RunFile, start_run
+from provevi.mlflow_copy import copy_run
+from provevi.telemetry import TelemetryPolicy, normal_endpoint
+from provrun import AgentSpec, RunFile, SweepSpec, run_judge_pass, run_sweep, start_run
 
 from .errors import ProvuiError
 from .jobs import JobStore, _append_done_if_missing
@@ -39,6 +40,114 @@ __all__ = ["main"]
 
 _UNROOTED_MSG = "unrooted file:// stores are not accessible via the web API; configure a rooted store"
 _TEMPLATE_FIELD_RE = re.compile(r"\{([^}]+)\}")
+_METRIC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
+_ALLOWED_JUDGE_BACKENDS = frozenset({"litellm", "pydantic-ai"})
+_MAX_REGEX_LEN = 256
+_MAX_JUDGE_TEXT_CHARS = 64 * 1024
+_MAX_REGEX_REPEAT_BOUND = 64
+_MAX_REGEX_QUANTIFIERS = 2
+
+
+def _validate_safe_regex(pattern: str) -> re.Pattern[str]:
+    """Validate and compile a linear-time-bounded regex pattern via strict AST allowlist."""
+    import re._parser as sre_parse
+
+    if not pattern:
+        raise ProvuiError("regex pattern must be non-empty")
+    if len(pattern) > _MAX_REGEX_LEN:
+        raise ProvuiError(f"regex pattern exceeds maximum length of {_MAX_REGEX_LEN} characters")
+    try:
+        parsed = sre_parse.parse(pattern)
+    except re.error as exc:
+        raise ProvuiError(f"invalid regex: {exc}") from exc
+
+    safe_leaves = frozenset(
+        {
+            sre_parse.LITERAL,
+            sre_parse.NOT_LITERAL,
+            sre_parse.ANY,
+            sre_parse.AT,
+            sre_parse.IN,
+            sre_parse.CATEGORY,
+            sre_parse.RANGE,
+            sre_parse.NEGATE,
+        }
+    )
+    unbounded_repeats = 0
+    total_quantifiers = 0
+    repeat_product = 1
+
+    def _walk(nodes: Any, *, inside_repeat: bool) -> None:
+        """Recursively verify parsed regex AST nodes against the safe subset."""
+        nonlocal unbounded_repeats, total_quantifiers, repeat_product
+        for op, av in nodes:
+            if op in safe_leaves:
+                continue
+            if op in (sre_parse.MAX_REPEAT, sre_parse.MIN_REPEAT):
+                _min_r, max_r, sub = av
+                if inside_repeat:
+                    raise ProvuiError("regex pattern uses disallowed nested quantifiers")
+                total_quantifiers += 1
+                if total_quantifiers > _MAX_REGEX_QUANTIFIERS:
+                    raise ProvuiError(f"regex pattern exceeds {_MAX_REGEX_QUANTIFIERS} quantifiers")
+                if max_r == sre_parse.MAXREPEAT:
+                    unbounded_repeats += 1
+                    if unbounded_repeats > 1:
+                        raise ProvuiError("regex pattern allows at most one unbounded quantifier")
+                else:
+                    if max_r > _MAX_REGEX_REPEAT_BOUND:
+                        raise ProvuiError(f"regex repeat bound exceeds {_MAX_REGEX_REPEAT_BOUND}")
+                    repeat_product *= max(1, int(max_r))
+                    if repeat_product > _MAX_REGEX_REPEAT_BOUND:
+                        raise ProvuiError("regex chained repeat bounds are too large")
+                if unbounded_repeats >= 1 and total_quantifiers > 1:
+                    raise ProvuiError(
+                        "regex pattern cannot combine an unbounded quantifier with additional quantifiers"
+                    )
+                _walk(sub, inside_repeat=True)
+            elif op == sre_parse.SUBPATTERN:
+                _walk(av[3], inside_repeat=inside_repeat)
+            elif op == sre_parse.BRANCH:
+                if inside_repeat:
+                    raise ProvuiError("regex pattern disallows alternation inside a quantifier")
+                for branch in av[1]:
+                    _walk(branch, inside_repeat=inside_repeat)
+            else:
+                raise ProvuiError(f"regex pattern uses disallowed construct {op}")
+
+    _walk(parsed, inside_repeat=False)
+    try:
+        return re.compile(pattern)
+    except re.error as exc:  # pragma: no cover - sre_parse already validated
+        raise ProvuiError(f"invalid regex: {exc}") from exc
+
+
+def _scrub_paths(
+    message: str,
+    *paths: Path | str | None,
+    extra: tuple[tuple[str, str], ...] = (),
+) -> str:
+    """Redact local filesystem paths and sensitive URIs from message in longest-first order."""
+    pairs: dict[str, str] = {}
+    for raw, repl in extra:
+        if raw:
+            pairs[raw] = repl
+    for item in paths:
+        if item is None:
+            continue
+        raw_s = str(item)
+        if raw_s:
+            pairs.setdefault(raw_s, "<path>")
+        try:
+            res_s = str(Path(item).resolve())
+            if res_s:
+                pairs.setdefault(res_s, "<path>")
+        except OSError:  # pragma: no cover - defensive path resolution
+            pass
+    out = message
+    for raw in sorted(pairs, key=len, reverse=True):
+        out = out.replace(raw, pairs[raw])
+    return out
 
 
 class _BlockedFileStore(Store):
@@ -99,7 +208,7 @@ def _assert_uri_confined(cat: Catalog, uri: str) -> None:
     for candidate in candidates:
         try:
             resolved = cat.resolve(candidate)
-        except (UriError, ResolveError, NotFound, ConfigError, StoreError):
+        except (UriError, ResolveError, NotFound, ConfigError, StoreError, AccessDenied):
             continue
         store = cat.stores.get(resolved.physical.scheme)
         if store is not None and _is_unrooted_file(store):
@@ -137,6 +246,41 @@ def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | No
     uris: list[str] = [inp.uri for inp in rf.agent.inputs]
     uris.extend(rf.settings.allow)
     exp_uri = rf.experiment or inherited_exp
+    if exp_uri:
+        uris.append(exp_uri)
+        exp_base, _, exp_qs = exp_uri.partition("?")
+        exp_yaml = f"{exp_base.rstrip('/')}/experiment.yaml"
+        uris.append(f"{exp_yaml}?{exp_qs}" if exp_qs else exp_yaml)
+        uris.append(f"{exp_yaml}?at=commit:0000000")
+    for uri in uris:
+        _assert_uri_confined(cat, uri)
+
+
+def _assert_sweep_confined(
+    cat: Catalog,
+    spec: SweepSpec,
+    *,
+    bundle_scheme_override: str | None = None,
+    inherited_exp: str | None = None,
+) -> None:
+    """Raise ProvuiError if any URI or bundle_scheme in a SweepSpec targets an unrooted file:// store."""
+    eff_scheme = bundle_scheme_override or spec.settings.bundle_scheme
+    if eff_scheme:
+        dummy_rf = RunFile(
+            settings=spec.settings.__class__(
+                org=spec.settings.org,
+                domain=spec.settings.domain,
+                env=spec.settings.env,
+                actor=spec.settings.actor,
+                bundle_scheme=eff_scheme,
+            ),
+            agent=AgentSpec(name="probe", backend="litellm", model="openai/gpt-4o-mini", prompt="probe"),
+        )
+        _assert_bundle_scheme_confined(cat, dummy_rf)
+    uris: list[str] = list(spec.settings.allow)
+    for question in spec.questions:
+        uris.extend(inp.uri for inp in question.inputs)
+    exp_uri = spec.experiment or inherited_exp
     if exp_uri:
         uris.append(exp_uri)
         exp_base, _, exp_qs = exp_uri.partition("?")
@@ -372,6 +516,401 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
     return 0 if status == "completed" else (143 if cancelled else 1)
 
 
+async def _execute_sweep_job(args: argparse.Namespace) -> int:
+    """Run one validated SweepSpec inside this isolated worker and stream per-cell JSONL progress."""
+    job_store = JobStore(Path(args.jobs_db))
+    stream_path = Path(args.stream_file)
+    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
+    spec = SweepSpec.from_dict(dict(spec_doc["sweep"]), where=f"job:{args.job_id}")
+    if spec.settings.store is not None:
+        _append_done_if_missing(stream_path, status="failed")
+        job_store.finish(
+            args.job_id,
+            status="failed",
+            exit_code=1,
+            error_message="run.store cannot be overridden in worker sweep jobs",
+        )
+        return 1
+
+    catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+    eff_app = spec_doc.get("app_uri") or spec.app
+    inherited_exp: str | None = None
+    if eff_app and spec.experiment is None:
+        try:
+            inherited_exp = read_app(catalog, eff_app).app.default_experiment
+        except (ProveviError, UriError, ConfigError, StoreError, NotFound):
+            inherited_exp = None
+    try:
+        _assert_sweep_confined(
+            catalog,
+            spec,
+            bundle_scheme_override=spec_doc.get("bundle_scheme"),
+            inherited_exp=inherited_exp,
+        )
+    except ProvuiError as exc:
+        _append_done_if_missing(stream_path, status="failed")
+        job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+        return 1
+
+    evidence_store = SqliteStore(Path(args.evidence_db), create=True)
+    worker_paths = (
+        args.evidence_db,
+        Path(args.evidence_db).parent,
+        args.runs_root,
+        Path(args.runs_root).parent,
+        args.catalog_config,
+        Path(args.catalog_config).parent if args.catalog_config else None,
+        args.catalog_cache,
+        args.jobs_db,
+        Path(args.jobs_db).parent,
+    )
+    loop = asyncio.get_running_loop()
+    seq = 0
+
+    def _emit_cell(cell: Any) -> None:
+        """Append one numbered cell progress record to the worker SSE stream."""
+        nonlocal seq
+        seq += 1
+        cell_doc = cell.to_dict()
+        if isinstance(cell_doc.get("error"), str):
+            cell_doc["error"] = _scrub_paths(cell_doc["error"], *worker_paths)
+        with stream_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"n": seq, "type": "cell", **cell_doc}) + "\n")
+            handle.flush()
+
+    task = asyncio.create_task(
+        run_sweep(
+            spec,
+            catalog=catalog,
+            runs_root=Path(args.runs_root),
+            mode=spec_doc.get("mode"),
+            bundle_scheme=spec_doc.get("bundle_scheme"),
+            store=evidence_store,
+            app=eff_app,
+            skip_existing=spec_doc.get("skip_existing"),
+            on_cell=_emit_cell,
+        )
+    )
+    cancelled = False
+
+    def _handle_term() -> None:  # pragma: no cover - SIGTERM handler
+        """Cancel the running sweep coroutine cleanly on SIGTERM."""
+        nonlocal cancelled
+        cancelled = True
+        task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, _handle_term)
+    try:
+        res = await task
+    except asyncio.CancelledError:
+        _append_done_if_missing(stream_path, status="cancelled", exit_code=143)
+        job_store.finish(args.job_id, status="cancelled", exit_code=143, error_message="cancelled by user")
+        return 143
+    except Exception as exc:
+        _append_done_if_missing(stream_path, status="failed", exit_code=1)
+        safe_msg = _scrub_paths(f"{exc.__class__.__name__}: {exc}", *worker_paths)
+        job_store.finish(
+            args.job_id,
+            status="failed",
+            exit_code=1,
+            error_message=safe_msg,
+        )
+        return 1
+
+    ok = not cancelled and res.failed == 0 and res.skipped_dependency == 0
+    final_status = "cancelled" if cancelled else ("completed" if ok else "failed")
+    err_msg = None if ok else f"sweep finished with {res.failed} failed and {res.skipped_dependency} skipped_dependency"
+    first_rid = next((c.run_id for c in res.cells if c.run_id), None)
+    res_doc = res.to_dict()
+    for cell_entry in res_doc.get("cells", []):
+        if isinstance(cell_entry.get("error"), str):
+            cell_entry["error"] = _scrub_paths(cell_entry["error"], *worker_paths)
+    _append_done_if_missing(stream_path, status=final_status, run_id=first_rid, exit_code=0 if ok else 1)
+    job_store.finish(
+        args.job_id,
+        status=final_status,
+        exit_code=0 if ok else 1,
+        run_id=first_rid,
+        result=res_doc,
+        error_message=err_msg,
+    )
+    return 0 if ok else 1
+
+
+async def _execute_judge_job(args: argparse.Namespace) -> int:
+    """Run one deterministic or LLM judge pass inside this isolated worker and stream progress."""
+    job_store = JobStore(Path(args.jobs_db))
+    stream_path = Path(args.stream_file)
+    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
+    evidence_store = SqliteStore(Path(args.evidence_db), create=True)
+    mode = str(spec_doc.get("mode", "contains"))
+    metric_name = str(spec_doc.get("metric_name", "")).strip()
+    rubric = str(spec_doc.get("rubric", ""))
+    run_ids = [str(r) for r in spec_doc.get("run_ids", [])]
+    actor = str(spec_doc.get("actor") or "judge@local")
+    scale_min = float(spec_doc.get("scale_min", 0.0))
+    scale_max = float(spec_doc.get("scale_max", 1.0))
+
+    evaluator = None
+    judge_spec = None
+    catalog = None
+    if not _METRIC_NAME_RE.fullmatch(metric_name):
+        _append_done_if_missing(stream_path, status="failed", exit_code=1)
+        job_store.finish(args.job_id, status="failed", exit_code=1, error_message="invalid metric_name")
+        return 1
+    if mode == "contains":
+        needle = str(spec_doc.get("contains") or "")
+
+        def evaluator(text: str, _row: dict[str, Any]) -> tuple[float, str]:
+            """Return 1.0 when needle appears in the bounded candidate output."""
+            bounded = text[:_MAX_JUDGE_TEXT_CHARS]
+            hit = needle.lower() in bounded.lower()
+            return (1.0 if hit else 0.0), (f"matched {needle!r}" if hit else f"missing {needle!r}")
+    elif mode == "regex":
+        raw_pat = str(spec_doc.get("regex") or "")
+        try:
+            compiled = _validate_safe_regex(raw_pat)
+        except ProvuiError as exc:
+            _append_done_if_missing(stream_path, status="failed", exit_code=1)
+            job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+            return 1
+
+        def evaluator(text: str, _row: dict[str, Any]) -> tuple[float, str]:
+            """Return 1.0 when the validated regular expression matches bounded text."""
+            bounded = text[:16384]
+            hit = compiled.search(bounded) is not None
+            return (1.0 if hit else 0.0), (f"matched /{raw_pat}/" if hit else f"no match for /{raw_pat}/")
+    else:
+        model = str(spec_doc.get("model") or "").strip()
+        backend = str(spec_doc.get("backend") or "litellm").strip()
+        if not model:
+            _append_done_if_missing(stream_path, status="failed", exit_code=1)
+            job_store.finish(args.job_id, status="failed", exit_code=1, error_message="llm judge requires model")
+            return 1
+        if backend not in _ALLOWED_JUDGE_BACKENDS:
+            _append_done_if_missing(stream_path, status="failed", exit_code=1)
+            job_store.finish(
+                args.job_id, status="failed", exit_code=1, error_message=f"unsupported backend {backend!r}"
+            )
+            return 1
+        settings: dict[str, Any] = {}
+        if spec_doc.get("mock_response") is not None:
+            settings["mock_response"] = spec_doc["mock_response"]
+        judge_spec = AgentSpec(
+            name=f"judge-{metric_name}",
+            backend=backend,
+            model=model,
+            prompt="Grade the candidate run output strictly according to the rubric.",
+            instructions=str(spec_doc.get("instructions") or "Return concise JSON with keys score and rationale."),
+            inputs=[],
+            tools=[],
+            settings=settings,
+        )
+        catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+
+    seq = 0
+
+    def _emit_asmt(asmt: dict[str, Any]) -> None:
+        """Append one numbered assessment progress event to the worker SSE stream."""
+        nonlocal seq
+        seq += 1
+        with stream_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"n": seq, "type": "assessment", "assessment": asmt}) + "\n")
+            handle.flush()
+
+    loop = asyncio.get_running_loop()
+    task = asyncio.create_task(
+        run_judge_pass(
+            evidence_store,
+            run_ids=run_ids,
+            metric_name=metric_name,
+            rubric=rubric,
+            evaluator=evaluator,
+            judge_spec=judge_spec,
+            catalog=catalog,
+            runs_root=Path(args.runs_root),
+            actor=actor,
+            scale_min=scale_min,
+            scale_max=scale_max,
+            max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
+            on_assessment=_emit_asmt,
+        )
+    )
+    cancelled = False
+
+    def _handle_term() -> None:  # pragma: no cover - SIGTERM handler
+        """Cancel the running judge pass coroutine cleanly on SIGTERM."""
+        nonlocal cancelled
+        cancelled = True
+        task.cancel()
+
+    loop.add_signal_handler(signal.SIGTERM, _handle_term)
+    try:
+        recorded = await task
+    except asyncio.CancelledError:
+        _append_done_if_missing(stream_path, status="cancelled", exit_code=143)
+        job_store.finish(args.job_id, status="cancelled", exit_code=143, error_message="cancelled by user")
+        return 143
+    except Exception as exc:
+        _append_done_if_missing(stream_path, status="failed", exit_code=1)
+        safe_msg = _scrub_paths(
+            f"{exc.__class__.__name__}: {exc}",
+            args.evidence_db,
+            Path(args.evidence_db).parent,
+            args.runs_root,
+            args.catalog_config,
+            args.catalog_cache,
+            args.jobs_db,
+            Path(args.jobs_db).parent,
+        )
+        job_store.finish(
+            args.job_id,
+            status="failed",
+            exit_code=1,
+            error_message=safe_msg,
+        )
+        return 1
+
+    final_status = "cancelled" if cancelled else "completed"
+    _append_done_if_missing(stream_path, status=final_status, exit_code=0 if not cancelled else 143)
+    job_store.finish(
+        args.job_id,
+        status=final_status,
+        exit_code=0 if not cancelled else 143,
+        result={"metric": metric_name, "count": len(recorded), "assessment_ids": [a["id"] for a in recorded]},
+    )
+    return 0 if not cancelled else 143
+
+
+def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
+    """Copy a batch of sealed runs into the server-approved MLflow tracking store."""
+    from urllib.parse import urlsplit
+
+    os.environ.setdefault("MLFLOW_LOGGING_LEVEL", "WARNING")
+    job_store = JobStore(Path(args.jobs_db))
+    stream_path = Path(args.stream_file)
+    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
+    run_ids = [str(r) for r in spec_doc.get("run_ids", [])]
+    tracking_uri = str(spec_doc.get("tracking_uri") or "")
+    level = str(spec_doc.get("level") or "usage")
+    runs_root = Path(args.runs_root)
+    evidence_store = SqliteStore(Path(args.evidence_db), create=False)
+
+    normal = normal_endpoint(tracking_uri)
+    parts = urlsplit(normal)
+    hosts = [parts.hostname] if parts.scheme != "sqlite" and parts.hostname else []
+    policy = TelemetryPolicy.from_dict(
+        {
+            "version": 1,
+            "hosts": hosts,
+            "destinations": {"provui_mlflow": {"kind": "mlflow", "endpoint": normal, "receives": level}},
+        },
+        source="provui",
+    )
+    redacted_uri = f"sqlite:///{Path(parts.path).name or 'mlflow.db'}" if parts.scheme == "sqlite" else normal
+
+    cancelled = False
+
+    def _handle_term(_signum: int, _frame: Any) -> None:
+        """Stop copying further runs on SIGTERM."""
+        nonlocal cancelled
+        cancelled = True
+
+    signal.signal(signal.SIGTERM, _handle_term)
+
+    items: list[dict[str, Any]] = []
+    copied_count = 0
+    failed_count = 0
+    seq = 0
+    for rid in run_ids:
+        if cancelled:
+            break
+        cand_dir = runs_root / rid
+        folder: Path | None = None
+        if cand_dir.is_dir() and not cand_dir.is_symlink() and cand_dir.resolve().is_relative_to(runs_root.resolve()):
+            ev_dir = cand_dir / "evidence"
+            if ev_dir.is_dir() and not ev_dir.is_symlink():
+                folder = ev_dir
+        if folder is None:
+            rf = evidence_store.run_folder(rid)
+            if rf is not None and rf.name == rid and not rf.is_symlink():
+                ev_dir = rf / "evidence"
+                if ev_dir.is_dir() and not ev_dir.is_symlink():
+                    folder = ev_dir
+        try:
+            res = copy_run(
+                evidence_store,
+                rid,
+                policy,
+                environ={"MLFLOW_TRACKING_URI": tracking_uri},
+                folder=folder,
+            )
+            item: dict[str, Any] = {
+                "run_id": rid,
+                "ok": True,
+                "mlflow_run_id": res.mlflow_run_id,
+                "trace_id": res.trace_id,
+                "spans": res.spans,
+                "assessments": res.assessments,
+            }
+            copied_count += 1
+        except Exception as exc:
+            extra_paths: list[Path | str | None] = [
+                evidence_store.path,
+                evidence_store.path.parent,
+                runs_root,
+                runs_root.parent,
+                args.jobs_db,
+                Path(args.jobs_db).parent,
+            ]
+            if parts.scheme == "sqlite" and parts.path:
+                ml_path = Path("/" + parts.path.lstrip("/"))
+                extra_paths.extend([ml_path, ml_path.parent])
+            msg = _scrub_paths(
+                str(exc),
+                *extra_paths,
+                extra=((tracking_uri, redacted_uri), (normal, redacted_uri)),
+            )
+            item = {"run_id": rid, "ok": False, "error": f"{exc.__class__.__name__}: {msg}"}
+            failed_count += 1
+        items.append(item)
+        seq += 1
+        with stream_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"n": seq, "type": "mlflow_copy", **item}) + "\n")
+            handle.flush()
+
+    if cancelled:
+        status = "cancelled"
+        rc = 143
+        err_msg: str | None = "cancelled by user"
+    elif failed_count == 0:
+        status = "completed"
+        rc = 0
+        err_msg = None
+    else:
+        status = "failed"
+        rc = 1
+        err_msg = f"{failed_count} of {len(run_ids)} runs failed MLflow copy"
+    _append_done_if_missing(stream_path, status=status, exit_code=rc)
+    job_store.finish(
+        args.job_id,
+        status=status,
+        exit_code=rc,
+        result={
+            "copied": copied_count,
+            "failed": failed_count,
+            "tracking_uri": redacted_uri,
+            "level": level,
+            "items": items,
+        },
+        error_message=err_msg,
+    )
+    return rc
+
+
 def main(
     argv: list[str] | None = None,  # Command-line arguments; None reads sys.argv[1:]
 ) -> int:  # Worker exit code (0 completed, 1 failed, 2 config error, 143 cancelled)
@@ -399,9 +938,27 @@ def main(
     tour_p.add_argument("--scratch-dir", required=True)
     tour_p.add_argument("--online", action="store_true")
 
+    for sub_name in ("sweep", "judge", "mlflow_copy"):
+        ep = sub.add_parser(sub_name)
+        ep.add_argument("--jobs-db", required=True)
+        ep.add_argument("--job-id", required=True)
+        ep.add_argument("--spec-file", required=True)
+        ep.add_argument("--stream-file", required=True)
+        ep.add_argument("--runs-root", required=True)
+        ep.add_argument("--evidence-db", required=True)
+        if sub_name in {"sweep", "judge"}:
+            ep.add_argument("--catalog-config", default=None)
+            ep.add_argument("--catalog-cache", default=None)
+
     args = parser.parse_args(argv)
     if args.mode == "run":
         return asyncio.run(_execute_run_job(args))
+    if args.mode == "sweep":
+        return asyncio.run(_execute_sweep_job(args))
+    if args.mode == "judge":
+        return asyncio.run(_execute_judge_job(args))
+    if args.mode == "mlflow_copy":
+        return _execute_mlflow_copy_job(args)
     return _execute_tour_job(args)
 
 

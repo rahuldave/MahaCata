@@ -383,7 +383,7 @@ async def test_catalog_config_resolve_browse_write_and_delete(tmp_path: Path) ->
         # System health reflects current phase metadata.
         health = await client.get("/api/v1/system/health", headers=headers)
         assert health.status_code == 200
-        assert health.json()["phase"] == 4
+        assert health.json()["phase"] == 5
         assert health.json()["catalog_writable"] is True
 
         # Config listing redacts secrets and roots, supports tenant filter.

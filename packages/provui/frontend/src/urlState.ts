@@ -13,6 +13,8 @@ export interface RouteState {
   expAppFilter: string;
   dataUri: string | null;
   runId: string | null;
+  evalTab: string;
+  evalExperiment: string;
 }
 
 export interface BreadcrumbItem {
@@ -111,6 +113,8 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     } else if (rawParts.length > 1) {
       experimentUri = `experiment://${rawParts.slice(1).map(canonicalSegment).join("/")}`;
     }
+  } else if (head === "evaluations") {
+    section = "evaluations";
   } else if (head === "data") {
     section = "data";
     if (rawParts.length > 1) {
@@ -144,6 +148,8 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     expAppFilter: params.get("app") ?? "",
     dataUri,
     runId,
+    evalTab: params.get("tab") ?? "leaderboard",
+    evalExperiment: params.get("experiment") ?? "",
   };
 }
 
@@ -197,6 +203,11 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
     const scope = segs.slice(0, -1).join(" / ");
     if (scope) crumbs.push({ label: scope });
     crumbs.push({ label: name });
+    return crumbs;
+  }
+
+  if (route.section === "evaluations") {
+    crumbs.push({ label: "Evaluations" });
     return crumbs;
   }
 

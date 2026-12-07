@@ -562,3 +562,152 @@ def test_sqlite_v4_assessments_pairwise_elo_summary_and_mlflow(tmp_path: Path, m
         ml_conn.close()
     assert {"cost_usd", "saved_cache_cost_usd", "cached_tokens", "reasoning_tokens"} <= metric_keys
     assert span_costs == [pytest.approx(0.0002)]
+
+
+def test_prove_eval_cli_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from provevi.cli import main as prove_main
+
+    db_path = tmp_path / "cli_evals.db"
+    db_uri = f"sqlite:///{db_path}"
+    runs_root = tmp_path / "runs"
+    store = SqliteStore(db_path)
+    _write_cost_run(store, runs_root, "run-20261206T000010Z-11111111", agent="setup-a", model="openai/gpt-4o-mini")
+    _write_cost_run(
+        store, runs_root, "run-20261206T000011Z-22222222", agent="setup-b", model="anthropic/claude-sonnet-4"
+    )
+
+    # assess add (text + JSON) & list (text + JSON) & delete (text + JSON + missing)
+    assert (
+        prove_main(
+            [
+                "--store",
+                db_uri,
+                "assess",
+                "add",
+                "run-20261206T000010Z-11111111",
+                "--name",
+                "accuracy",
+                "--value",
+                "0.9",
+                "--scale-min",
+                "0",
+                "--scale-max",
+                "1",
+                "--rubric",
+                "exact match",
+                "--rationale",
+                "good",
+                "--created-by",
+                "alice@example.com",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    a1 = json.loads(capsys.readouterr().out)
+    assert a1["value"] == 0.9 and a1["metadata"]["rubric"] == "exact match"
+
+    assert (
+        prove_main(
+            [
+                "--store",
+                db_uri,
+                "assess",
+                "add",
+                "run-20261206T000010Z-11111111",
+                "--name",
+                "accuracy",
+                "--value",
+                "0.9",
+                "--source",
+                "judge",
+                "--created-by",
+                "gpt-4o",
+            ]
+        )
+        == 0
+    )
+    assert "accuracy=0.9" in capsys.readouterr().out
+
+    assert prove_main(["--store", db_uri, "assess", "list", "--run", "run-20261206T000010Z-11111111"]) == 0
+    assert "accuracy=0.9" in capsys.readouterr().out
+    assert prove_main(["--store", db_uri, "assess", "list", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 2
+
+    # pairwise add (text + JSON) & list (text + JSON)
+    assert (
+        prove_main(
+            [
+                "--store",
+                db_uri,
+                "pairwise",
+                "add",
+                "run-20261206T000010Z-11111111",
+                "run-20261206T000011Z-22222222",
+                "--winner",
+                "a",
+                "--experiment",
+                "experiment://acme/risk/dev/qa",
+                "--question",
+                "q1",
+                "--rationale",
+                "clearer",
+                "--created-by",
+                "alice@example.com",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    v1 = json.loads(capsys.readouterr().out)
+    assert v1["winner"] == "a"
+
+    assert (
+        prove_main(
+            [
+                "--store",
+                db_uri,
+                "pairwise",
+                "add",
+                "run-20261206T000010Z-11111111",
+                "run-20261206T000011Z-22222222",
+                "--winner",
+                "tie",
+                "--question",
+                "q2",
+            ]
+        )
+        == 0
+    )
+    assert "winner=tie" in capsys.readouterr().out
+
+    assert prove_main(["--store", db_uri, "pairwise", "list"]) == 0
+    assert "q=q1" in capsys.readouterr().out
+    assert prove_main(["--store", db_uri, "pairwise", "list", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 2
+
+    # elo (text + JSON)
+    assert prove_main(["--store", db_uri, "elo", "--group-by", "agent"]) == 0
+    assert "rating=" in capsys.readouterr().out
+    assert prove_main(["--store", db_uri, "elo", "--group-by", "model", "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)) == 2
+
+    # summary (text + JSON)
+    assert prove_main(["--store", db_uri, "summary", "--org", "acme"]) == 0
+    out_sum = capsys.readouterr().out
+    assert "runs: 2" in out_sum and "agreement accuracy:" in out_sum
+    assert prove_main(["--store", db_uri, "summary", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["total_runs"] == 2
+
+    # assess delete (JSON + text + missing error + missing --store + file store error)
+    assert prove_main(["--store", db_uri, "assess", "delete", a1["id"], "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] is True
+    rem = store.assessments()[0]["id"]
+    assert prove_main(["--store", db_uri, "assess", "delete", rem]) == 0
+    assert f"deleted {rem}" in capsys.readouterr().out
+    assert prove_main(["--store", db_uri, "assess", "delete", "asmt-missing"]) == 1
+    assert prove_main(["assess", "add", "run-20261206T000010Z-11111111", "--name", "m", "--value", "1"]) == 1
+    assert (
+        prove_main(["--store", "file", "assess", "add", "run-20261206T000010Z-11111111", "--name", "m", "--value", "1"])
+        == 1
+    )

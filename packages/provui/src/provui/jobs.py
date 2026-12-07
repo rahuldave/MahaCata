@@ -618,6 +618,164 @@ class JobSupervisor:
             self.dispatch()
         return self.store.get(rec.job_id) or rec
 
+    def enqueue_sweep(
+        self,
+        *,
+        actor: str,  # Authenticated principal actor recorded on the job
+        sweep_dict: Mapping[str, Any],  # Validated SweepSpec mapping serialized for the worker
+        app_uri: str | None = None,  # Optional cataloged app:// URI
+        experiment_uri: str | None = None,  # Optional experiment:// URI
+        mode: str | None = None,  # Optional evidence mode override
+        bundle_scheme: str | None = None,  # Optional bundle scheme override
+        skip_existing: bool | None = None,  # Optional idempotent gap-fill override
+        dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
+    ) -> JobRecord:  # Enqueued or newly started sweep JobRecord
+        """Persist a queued kind=sweep job, write its spec file and dispatch if capacity allows."""
+        if self.evidence_db is None:
+            raise ProvuiError("sweep jobs require a configured SQLite evidence database")
+        setups = sweep_dict.get("setups") if isinstance(sweep_dict, Mapping) else []
+        questions = sweep_dict.get("questions") if isinstance(sweep_dict, Mapping) else []
+        summary_params = {
+            "setups": len(setups) if isinstance(setups, list) else 0,
+            "questions": len(questions) if isinstance(questions, list) else 0,
+            "skip_existing": skip_existing
+            if skip_existing is not None
+            else bool(sweep_dict.get("skip_existing", True)),
+            "mode": mode,
+        }
+        with self._lock:
+            rec = self.store.create_job(
+                "sweep",
+                actor=actor,
+                app_uri=app_uri,
+                experiment_uri=experiment_uri,
+                command="provui.worker sweep",
+                params=summary_params,
+            )
+            job_dir = self._job_dir(rec.job_id)
+            spec_payload = {
+                "sweep": dict(sweep_dict),
+                "app_uri": app_uri,
+                "mode": mode,
+                "bundle_scheme": bundle_scheme,
+                "skip_existing": skip_existing,
+            }
+            spec_path = job_dir / "spec.json"
+            spec_path.write_text(json.dumps(spec_payload, sort_keys=True), encoding="utf-8")
+            os.chmod(spec_path, 0o600)
+        if dispatch_now:
+            self.dispatch()
+        return self.store.get(rec.job_id) or rec
+
+    def enqueue_judge(
+        self,
+        *,
+        actor: str,  # Authenticated principal actor recorded on the job
+        run_ids: Iterable[str],  # Target completed run IDs to evaluate
+        metric_name: str,  # Assessment metric name
+        rubric: str = "",  # Grading rubric text
+        mode: str = "contains",  # Evaluator mode: contains, regex or llm
+        contains: str | None = None,  # Substring needle when mode == "contains"
+        regex: str | None = None,  # Regular expression when mode == "regex"
+        model: str | None = None,  # Judge model identifier when mode == "llm"
+        backend: str = "litellm",  # Judge backend when mode == "llm"
+        instructions: str | None = None,  # Optional system instructions for LLM judge
+        mock_response: str | None = None,  # Optional mock response for offline LLM judge testing
+        scale_min: float = 0.0,  # Lower bound of numeric score scale
+        scale_max: float = 1.0,  # Upper bound of numeric score scale
+        experiment_uri: str | None = None,  # Optional experiment URI context
+        dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
+    ) -> JobRecord:  # Enqueued or newly started judge JobRecord
+        """Persist a queued kind=judge job, write its spec file and dispatch if capacity allows."""
+        if self.evidence_db is None:
+            raise ProvuiError("judge jobs require a configured SQLite evidence database")
+        targets = [str(r) for r in run_ids]
+        if not targets:
+            raise ProvuiError("judge jobs require at least one target run_id")
+        if mode not in {"contains", "regex", "llm"}:
+            raise ProvuiError(f"unsupported judge mode {mode!r}; expected contains, regex or llm")
+        summary_params = {
+            "metric_name": metric_name,
+            "mode": mode,
+            "model": model,
+            "run_count": len(targets),
+        }
+        with self._lock:
+            rec = self.store.create_job(
+                "judge",
+                actor=actor,
+                experiment_uri=experiment_uri,
+                command="provui.worker judge",
+                params=summary_params,
+            )
+            job_dir = self._job_dir(rec.job_id)
+            spec_payload = {
+                "run_ids": targets,
+                "metric_name": metric_name,
+                "rubric": rubric,
+                "mode": mode,
+                "contains": contains,
+                "regex": regex,
+                "model": model,
+                "backend": backend,
+                "instructions": instructions,
+                "mock_response": mock_response,
+                "actor": actor,
+                "scale_min": scale_min,
+                "scale_max": scale_max,
+            }
+            spec_path = job_dir / "spec.json"
+            spec_path.write_text(json.dumps(spec_payload, sort_keys=True), encoding="utf-8")
+            os.chmod(spec_path, 0o600)
+        if dispatch_now:
+            self.dispatch()
+        return self.store.get(rec.job_id) or rec
+
+    def enqueue_mlflow_copy(
+        self,
+        *,
+        actor: str,  # Authenticated principal actor recorded on the job
+        run_ids: Iterable[str],  # Sealed run IDs to copy into MLflow
+        tracking_uri: str,  # Server-approved MLflow tracking URI (kept inside 0o600 spec.json)
+        level: str = "usage",  # Maximum telemetry visibility level for the copy
+        redacted_uri: str | None = None,  # Safe display URI stored in public params
+        experiment_uri: str | None = None,  # Optional experiment URI context
+        dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
+    ) -> JobRecord:  # Enqueued or newly started mlflow_copy JobRecord
+        """Persist a queued kind=mlflow_copy job, write its spec file and dispatch if capacity allows."""
+        if self.evidence_db is None:
+            raise ProvuiError("mlflow_copy jobs require a configured SQLite evidence database")
+        targets = [str(r) for r in run_ids]
+        if not targets:
+            raise ProvuiError("mlflow_copy jobs require at least one target run_id")
+        if not tracking_uri:
+            raise ProvuiError("mlflow_copy jobs require a configured MLflow tracking URI")
+        summary_params = {
+            "run_count": len(targets),
+            "level": level,
+            "tracking_uri": redacted_uri or "configured",
+        }
+        with self._lock:
+            rec = self.store.create_job(
+                "mlflow_copy",
+                actor=actor,
+                experiment_uri=experiment_uri,
+                command="provui.worker mlflow_copy",
+                params=summary_params,
+            )
+            job_dir = self._job_dir(rec.job_id)
+            spec_payload = {
+                "run_ids": targets,
+                "tracking_uri": tracking_uri,
+                "level": level,
+            }
+            spec_path = job_dir / "spec.json"
+            spec_path.write_text(json.dumps(spec_payload, sort_keys=True), encoding="utf-8")
+            os.chmod(spec_path, 0o600)
+        if dispatch_now:
+            self.dispatch()
+        return self.store.get(rec.job_id) or rec
+
     def dispatch(self) -> list[str]:  # Job IDs launched during this dispatch pass
         """Spawn isolated worker subprocesses for queued jobs up to max_concurrent_jobs."""
         started: list[str] = []
@@ -689,6 +847,34 @@ class JobSupervisor:
             ]
             if params.get("online"):
                 cmd.append("--online")
+            return cmd
+        if rec.kind in {"sweep", "judge", "mlflow_copy"}:
+            spec_path = job_dir / "spec.json"
+            if self.evidence_db is None or not spec_path.is_file():
+                raise ProvuiError(f"job kind {rec.kind!r} requires evidence_db and spec.json")
+            cmd = [
+                sys.executable,
+                "-m",
+                "provui.worker",
+                rec.kind,
+                "--jobs-db",
+                str(self.store.path),
+                "--job-id",
+                rec.job_id,
+                "--spec-file",
+                str(spec_path),
+                "--stream-file",
+                str(stream_path),
+                "--runs-root",
+                str(self.runs_root),
+                "--evidence-db",
+                str(self.evidence_db),
+            ]
+            if rec.kind in {"sweep", "judge"}:
+                if self.catalog_config is not None:
+                    cmd.extend(["--catalog-config", self.catalog_config])
+                if self.catalog_cache is not None:
+                    cmd.extend(["--catalog-cache", str(self.catalog_cache)])
             return cmd
         raise ProvuiError(f"job kind {rec.kind!r} has no worker dispatcher yet")
 

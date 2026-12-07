@@ -63,6 +63,7 @@ Four patterns from the earlier runtime conflict with MahaCata's guarantees and s
 - **`AgentSpec.output_schema`** accepts an optional JSON Schema mapping. `LiteLLMBackend` passes `response_format` when not already set and records `output_schema_valid` on `model_called`. When `output_schema` is `None`, `AgentSpec.to_dict()` omits the key so current agent version hashes stay unchanged.
 - **`provrun.sweep`** defines `SweepQuestion`, `SweepSetup`, `SweepSpec`, `SweepCellResult`, `SweepResult`, `topological_questions()`, `run_sweep()`, `run_sweep_sync()` and `run_judge_pass()`.
 - **`provr sweep SWEEPFILE`** exposes sweeps on the CLI with `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--app` and `--no-skip-existing`.
+- **Evaluation CLIs (`provr judge`, `prove assess`, `prove pairwise`, `prove elo`, `prove summary`).** Phase 5B exposes deterministic and LLM judge passes, assessment CRUD, blind pairwise voting, Elo rankings and filtered run summaries directly from the terminal.
 
 ### `provui` worker jobs and evaluation workbench
 

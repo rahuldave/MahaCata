@@ -16,6 +16,12 @@ import type {
   CreateRunResponse,
   DashboardSummary,
   DeleteElementResponse,
+  EvalAssessment,
+  EvalAssessmentsResponse,
+  EvalEloRow,
+  EvalLeaderboardResponse,
+  EvalPairwiseResponse,
+  EvalPairwiseVote,
   EvidenceMlflowResponse,
   EvidenceOutputPreviewResponse,
   EvidencePayloadResponse,
@@ -425,6 +431,115 @@ export function fetchEvidenceReplay(
   return requestJson<EvidenceReplayResponse>(
     `/api/v1/evidence/runs/${encodeURIComponent(runId)}/replay?${params.toString()}`,
   );
+}
+
+export function fetchEvalLeaderboard(filters?: {
+  experiment?: string;
+  org?: string;
+  group_by?: "agent" | "model";
+}): Promise<EvalLeaderboardResponse> {
+  const params = new URLSearchParams();
+  if (filters?.experiment) params.set("experiment", filters.experiment);
+  if (filters?.org) params.set("org", filters.org);
+  if (filters?.group_by) params.set("group_by", filters.group_by);
+  const qs = params.toString();
+  return requestJson<EvalLeaderboardResponse>(qs ? `/api/v1/evals/leaderboard?${qs}` : "/api/v1/evals/leaderboard");
+}
+
+export function fetchEvalAssessments(filters?: {
+  experiment?: string;
+  include_runs?: boolean;
+}): Promise<EvalAssessmentsResponse> {
+  const params = new URLSearchParams();
+  if (filters?.experiment) params.set("experiment", filters.experiment);
+  if (filters?.include_runs) params.set("include_runs", "true");
+  const qs = params.toString();
+  return requestJson<EvalAssessmentsResponse>(qs ? `/api/v1/evals/assessments?${qs}` : "/api/v1/evals/assessments");
+}
+
+export function createEvalAssessment(payload: {
+  target_kind?: "run" | "span";
+  target_id: string;
+  name: string;
+  value: unknown;
+  rationale?: string;
+  source?: "human" | "judge" | "code" | "imported";
+  metadata?: Record<string, unknown>;
+}): Promise<{ assessment: EvalAssessment; grant_id: string }> {
+  return requestJson<{ assessment: EvalAssessment; grant_id: string }>("/api/v1/evals/assessments", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteEvalAssessment(assessmentId: string): Promise<{ deleted: boolean; id: string; grant_id: string }> {
+  return requestJson<{ deleted: boolean; id: string; grant_id: string }>(
+    `/api/v1/evals/assessments/${encodeURIComponent(assessmentId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function fetchEvalPairwise(filters?: {
+  experiment?: string;
+  group_by?: "agent" | "model" | "run";
+}): Promise<EvalPairwiseResponse> {
+  const params = new URLSearchParams({ include_next: "true" });
+  if (filters?.experiment) params.set("experiment", filters.experiment);
+  if (filters?.group_by) params.set("group_by", filters.group_by);
+  return requestJson<EvalPairwiseResponse>(`/api/v1/evals/pairwise?${params.toString()}`);
+}
+
+export function createEvalPairwise(payload: {
+  run_a: string;
+  run_b: string;
+  winner: "a" | "b" | "tie" | "both_bad";
+  experiment?: string | null;
+  question_key?: string | null;
+  rationale?: string;
+}): Promise<{ vote: EvalPairwiseVote; elo: EvalEloRow[]; grant_id: string }> {
+  return requestJson<{ vote: EvalPairwiseVote; elo: EvalEloRow[]; grant_id: string }>("/api/v1/evals/pairwise", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function enqueueEvalSweep(payload: {
+  sweep_yaml?: string;
+  sweep?: Record<string, unknown>;
+  skip_existing?: boolean;
+}): Promise<{ job: JobRecord; grant_id: string }> {
+  return requestJson<{ job: JobRecord; grant_id: string }>("/api/v1/evals/sweeps", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function enqueueEvalJudge(payload: {
+  experiment?: string;
+  run_ids?: string[];
+  metric_name: string;
+  rubric?: string;
+  mode: "contains" | "regex" | "llm";
+  contains?: string;
+  regex?: string;
+  model?: string;
+  mock_response?: string;
+}): Promise<{ job: JobRecord; grant_id: string }> {
+  return requestJson<{ job: JobRecord; grant_id: string }>("/api/v1/evals/judges", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function enqueueEvalMlflowBatch(payload: {
+  experiment?: string;
+  run_ids?: string[];
+  level?: "names" | "usage" | "bodies";
+}): Promise<{ job: JobRecord; grant_id: string }> {
+  return requestJson<{ job: JobRecord; grant_id: string }>("/api/v1/evals/mlflow-batch", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function streamSse(
