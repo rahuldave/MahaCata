@@ -4,13 +4,41 @@ import {
   createCatalogElement,
   deleteCatalogElement,
   fetchCatalogConfig,
+  fetchCatalogItems,
   resolveCatalogUri,
 } from "../api";
-import type { CatalogConfigResponse, CatalogResolveResponse, DeleteElementResponse } from "../types";
-import { dataUriToPath } from "../urlState";
+import type { CatalogConfigResponse, CatalogDataItem, CatalogResolveResponse, DeleteElementResponse } from "../types";
+import { dataUriToPath, systemsPath } from "../urlState";
 import { ElementInspector } from "./ElementInspector";
 
+type SystemsTab = "all" | "stores" | "schemes" | "entries" | "stages" | "files" | "policies";
+
+const SYSTEMS_TABS: readonly { id: SystemsTab; label: string }[] = [
+  { id: "all", label: "Overview" },
+  { id: "stores", label: "Stores" },
+  { id: "schemes", label: "Schemes" },
+  { id: "entries", label: "Entries" },
+  { id: "stages", label: "Stages" },
+  { id: "files", label: "Files & Resolver" },
+  { id: "policies", label: "Policies" },
+];
+
+function normalizeSystemsTab(raw?: string): SystemsTab {
+  if (
+    raw === "stores" ||
+    raw === "schemes" ||
+    raw === "entries" ||
+    raw === "stages" ||
+    raw === "files" ||
+    raw === "policies"
+  ) {
+    return raw;
+  }
+  return "all";
+}
+
 interface SystemsViewProps {
+  initialTab?: string;
   searchQuery: string;
   onNavigate: (path: string) => void;
   onAuthExpired: () => void;
@@ -22,9 +50,11 @@ function formatBackendLabel(backend?: string, location?: string): string {
   return "default catalog";
 }
 
-export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsViewProps) {
+export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAuthExpired }: SystemsViewProps) {
+  const [activeTab, setActiveTab] = useState<SystemsTab>(() => normalizeSystemsTab(initialTab));
   const [tenantFilter, setTenantFilter] = useState("");
   const [config, setConfig] = useState<CatalogConfigResponse | null>(null);
+  const [fileItems, setFileItems] = useState<CatalogDataItem[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedEl, setSelectedEl] = useState<{
@@ -73,8 +103,28 @@ export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsV
   }, [tenantFilter, handleApiError]);
 
   useEffect(() => {
+    setActiveTab(normalizeSystemsTab(initialTab));
+    setSelectedEl(null);
+  }, [initialTab]);
+
+  useEffect(() => {
     loadConfig();
   }, [loadConfig]);
+
+  useEffect(() => {
+    if (activeTab !== "files") return;
+    let alive = true;
+    fetchCatalogItems()
+      .then((res) => {
+        if (alive) setFileItems((res.items ?? []).filter((item) => item.scheme === "files"));
+      })
+      .catch((err) => {
+        if (alive) handleApiError(err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activeTab, handleApiError]);
 
   async function handleResolveRaw(e: React.FormEvent) {
     e.preventDefault();
@@ -218,7 +268,31 @@ export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsV
         </div>
       )}
 
+      {/* Deep-linked Systems section tabs */}
+      <div role="tablist" className="flex flex-wrap gap-2 border-b border-slate-800 pb-3 text-xs">
+        {SYSTEMS_TABS.map((t) => (
+          <button
+            key={t.id}
+            role="tab"
+            aria-selected={activeTab === t.id}
+            type="button"
+            onClick={() => {
+              setActiveTab(t.id);
+              onNavigate(systemsPath(t.id));
+            }}
+            className={`rounded-lg px-3.5 py-1.5 font-medium transition ${
+              activeTab === t.id
+                ? "bg-indigo-600 text-white"
+                : "border border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500"
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
       {/* Raw URI Resolver / Inspector */}
+      {(activeTab === "all" || activeTab === "files") && (
       <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
         <h2 className="text-sm font-semibold text-white">Raw URI Resolver (including files:// &amp; physical stores)</h2>
         <form onSubmit={(e) => void handleResolveRaw(e)} className="mt-3 flex flex-wrap gap-2">
@@ -257,6 +331,69 @@ export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsV
           </div>
         )}
       </section>
+      )}
+
+      {activeTab === "files" && (
+        <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+          <h2 className="text-sm font-semibold text-white">Raw files:// Catalog Entries ({fileItems.length})</h2>
+          {fileItems.length === 0 ? (
+            <p className="mt-3 text-slate-500">
+              No raw <span className="font-mono">files://</span> entries discovered. Use the Raw URI Resolver above to
+              inspect physical paths directly.
+            </p>
+          ) : (
+            <div className="mt-3 space-y-2">
+              {fileItems
+                .filter((item) => !q || item.uri.toLowerCase().includes(q) || item.name.toLowerCase().includes(q))
+                .map((item) => (
+                  <div
+                    key={item.uri}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 p-3"
+                  >
+                    <span className="break-all font-mono text-slate-200">{item.uri}</span>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(dataUriToPath(item.uri))}
+                      className="shrink-0 rounded border border-slate-700 px-2 py-1 text-[11px] text-indigo-300 hover:border-indigo-500"
+                    >
+                      Inspect
+                    </button>
+                  </div>
+                ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activeTab === "policies" && (
+        <div className="space-y-4">
+          <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+            <h2 className="text-sm font-semibold text-white">Active Governance Hooks &amp; Tenant Boundaries</h2>
+            <dl className="mt-3 grid gap-3 sm:grid-cols-2">
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <dt className="text-slate-400">Active provcat hooks</dt>
+                <dd className="mt-1 font-mono text-slate-200">
+                  {(config?.hooks ?? []).length > 0 ? config!.hooks.join(", ") : "none configured"}
+                </dd>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+                <dt className="text-slate-400">Configured tenants</dt>
+                <dd className="mt-1 font-mono text-slate-200">
+                  {(config?.tenants ?? []).length > 0 ? config!.tenants.join(", ") : "shared / single-tenant"}
+                </dd>
+              </div>
+            </dl>
+          </section>
+          <ElementInspector
+            resource="config"
+            kind="uri"
+            showLineage={false}
+            initialTab="permissions"
+            hideTabs={true}
+            onAuthExpired={onAuthExpired}
+          />
+        </div>
+      )}
 
       {deletePreview && (
         <div className="rounded-xl border border-amber-700 bg-amber-950/40 p-4 text-sm">
@@ -285,7 +422,9 @@ export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsV
         </div>
       )}
 
-      <div className="grid gap-6 lg:grid-cols-2">
+      {(activeTab === "all" || activeTab === "stores" || activeTab === "schemes" || activeTab === "entries" || activeTab === "stages") && (
+      <div className={`grid gap-6 ${activeTab === "all" ? "lg:grid-cols-2" : ""}`}>
+        {(activeTab === "all" || activeTab === "stores") && (
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <h2 className="text-sm font-semibold text-white">Stores ({config?.stores.length ?? 0})</h2>
           <div className="mt-3 space-y-2 text-xs">
@@ -325,7 +464,9 @@ export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsV
               ))}
           </div>
         </section>
+        )}
 
+        {(activeTab === "all" || activeTab === "schemes") && (
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <h2 className="text-sm font-semibold text-white">Schemes ({config?.schemes.length ?? 0})</h2>
           <div className="mt-3 space-y-2 text-xs">
@@ -359,7 +500,9 @@ export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsV
               ))}
           </div>
         </section>
+        )}
 
+        {(activeTab === "all" || activeTab === "entries") && (
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <h2 className="text-sm font-semibold text-white">Entries ({config?.entries.length ?? 0})</h2>
           <div className="mt-3 space-y-2 text-xs">
@@ -403,7 +546,9 @@ export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsV
             {(config?.entries.length ?? 0) === 0 && <p className="text-slate-500">No explicit entries configured.</p>}
           </div>
         </section>
+        )}
 
+        {(activeTab === "all" || activeTab === "stages") && (
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <h2 className="text-sm font-semibold text-white">Stages ({config?.stages.length ?? 0})</h2>
           <div className="mt-3 space-y-2 text-xs">
@@ -447,9 +592,11 @@ export function SystemsView({ searchQuery, onNavigate, onAuthExpired }: SystemsV
             {(config?.stages.length ?? 0) === 0 && <p className="text-slate-500">No stages configured.</p>}
           </div>
         </section>
+        )}
       </div>
+      )}
 
-      {config?.writable && (
+      {config?.writable && activeTab !== "files" && activeTab !== "policies" && (
         <form onSubmit={(e) => void handleAddElement(e)} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
           <h2 className="text-sm font-semibold text-white">Add Configuration Element</h2>
           <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

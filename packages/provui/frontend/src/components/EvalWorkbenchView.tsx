@@ -28,13 +28,15 @@ import type {
   LintResultResponse,
   LiveFeedItem,
 } from "../types";
-import { evalWorkbenchPath, runPath } from "../urlState";
+import { appUriToPath, evalWorkbenchPath, runPath } from "../urlState";
 import { RunDetailStepper } from "./RunDetailStepper";
+import { ScopedAssetsPanel } from "./ScopedAssetsPanel";
 
-type EvalTab = "info" | "runs" | "jobs" | "judges" | "arena";
+type EvalTab = "info" | "runs" | "jobs" | "judges" | "arena" | "prompts" | "skills" | "answers";
 
 interface EvalWorkbenchViewProps {
   initialTab: string;
+  initialAssetSubpath?: string;
   initialExperiment: string;
   initialRunId: string | null;
   initialFilters: EvalFilters;
@@ -52,6 +54,9 @@ const VALID_TABS: readonly { id: EvalTab; label: string }[] = [
   { id: "jobs", label: "Sweeps & Jobs" },
   { id: "judges", label: "Judges & Agreement" },
   { id: "arena", label: "Pairwise Arena" },
+  { id: "prompts", label: "Prompts" },
+  { id: "skills", label: "Skills" },
+  { id: "answers", label: "Answers" },
 ];
 
 function normalizeTab(raw: string): EvalTab {
@@ -60,6 +65,9 @@ function normalizeTab(raw: string): EvalTab {
   if (raw === "sweeps" || raw === "jobs") return "jobs";
   if (raw === "assessments" || raw === "judges") return "judges";
   if (raw === "pairwise" || raw === "arena") return "arena";
+  if (raw === "prompts") return "prompts";
+  if (raw === "skills") return "skills";
+  if (raw === "answers") return "answers";
   return "info";
 }
 
@@ -137,6 +145,7 @@ function formatMs(val: number | null): string {
 
 export function EvalWorkbenchView({
   initialTab,
+  initialAssetSubpath = "",
   initialExperiment,
   initialRunId,
   initialFilters,
@@ -279,7 +288,7 @@ export function EvalWorkbenchView({
   }, [activeTab, selectedExp, filters, groupBy, eloGroupBy, handleApiError]);
 
   useEffect(() => {
-    if (activeTab !== "jobs") {
+    if (activeTab !== "jobs" && activeTab !== "prompts" && activeTab !== "skills" && activeTab !== "answers") {
       void loadTabData();
     }
   }, [activeTab, loadTabData]);
@@ -1618,6 +1627,40 @@ export function EvalWorkbenchView({
               </ul>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* TABS 6-8: Experiment-scoped Prompts, Skills & Answers */}
+      {(activeTab === "prompts" || activeTab === "skills" || activeTab === "answers") && (
+        <div className="space-y-4">
+          {(() => {
+            const linkedApp = experiments.find((e) => e.uri === selectedExp)?.app;
+            if (!linkedApp) return null;
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900 px-4 py-3 text-xs">
+                <span className="text-slate-300">
+                  Owning application: <span className="font-mono text-emerald-300">{linkedApp}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate(appUriToPath(linkedApp, activeTab))}
+                  className="rounded-lg border border-emerald-800 bg-emerald-950/60 px-3 py-1 font-medium text-emerald-200 hover:bg-emerald-900"
+                >
+                  Open App {activeTab} &rarr;
+                </button>
+              </div>
+            );
+          })()}
+          <ScopedAssetsPanel
+            assetKind={activeTab}
+            scopeKind="experiment"
+            scopeUri={selectedExp}
+            subpath={initialAssetSubpath}
+            searchQuery={searchQuery}
+            onSelectSubpath={(nextSub) => onNavigate(evalWorkbenchPath(selectedExp, activeTab, undefined, null, nextSub))}
+            onNavigate={onNavigate}
+            onAuthExpired={onAuthExpired}
+          />
         </div>
       )}
     </section>

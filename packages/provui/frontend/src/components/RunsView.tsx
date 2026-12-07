@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, cancelJob, fetchAgents, fetchJobs, fetchRuns, showAgent } from "../api";
 import type { AgentDetailResponse, AgentsListResponse, JobsListResponse, RunsListResponse } from "../types";
-import { appUriToPath, expUriToPath, runPath } from "../urlState";
+import { appUriToPath, auditPath, expUriToPath, runPath } from "../urlState";
 import { EvidenceWorkspace } from "./EvidenceWorkspace";
 import { LiveFeedPanel } from "./LiveFeedPanel";
 import { RunLauncher } from "./RunLauncher";
 
 interface RunsViewProps {
   runId: string | null;
+  runTab?: string;
+  initialAuditTab?: string;
+  initialStatusFilter?: string;
+  initialAgentName?: string;
   defaultOrg: string;
   defaultActor: string;
   searchQuery: string;
@@ -15,21 +19,47 @@ interface RunsViewProps {
   onAuthExpired: () => void;
 }
 
+type AuditTab = "runs" | "jobs" | "agents";
+
+function normalizeAuditTab(raw?: string): AuditTab {
+  if (raw === "jobs" || raw === "agents") return raw;
+  return "runs";
+}
+
 function shortName(uri: string): string {
   const segs = uri.split("?", 1)[0].split("/").filter(Boolean);
   return segs[segs.length - 1] || uri;
 }
 
-export function RunsView({ runId, defaultOrg, defaultActor, searchQuery, onNavigate, onAuthExpired }: RunsViewProps) {
+export function RunsView({
+  runId,
+  runTab = "overview",
+  initialAuditTab = "runs",
+  initialStatusFilter = "",
+  initialAgentName = "",
+  defaultOrg,
+  defaultActor,
+  searchQuery,
+  onNavigate,
+  onAuthExpired,
+}: RunsViewProps) {
   const [listData, setListData] = useState<RunsListResponse | null>(null);
-  const [auditTab, setAuditTab] = useState<"runs" | "jobs" | "agents">("runs");
+  const [auditTab, setAuditTab] = useState<AuditTab>(() => normalizeAuditTab(initialAuditTab));
   const [jobsData, setJobsData] = useState<JobsListResponse | null>(null);
   const [agentsData, setAgentsData] = useState<AgentsListResponse | null>(null);
   const [selectedAgent, setSelectedAgent] = useState<AgentDetailResponse | null>(null);
   const [streamJobId, setStreamJobId] = useState<string | null>(null);
   const [showLauncher, setShowLauncher] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<string>("");
+  const [statusFilter, setStatusFilter] = useState<string>(initialStatusFilter);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setAuditTab(normalizeAuditTab(initialAuditTab));
+  }, [initialAuditTab]);
+
+  useEffect(() => {
+    setStatusFilter(initialStatusFilter);
+  }, [initialStatusFilter]);
 
   const handleApiError = useCallback(
     (err: unknown) => {
@@ -57,6 +87,24 @@ export function RunsView({ runId, defaultOrg, defaultActor, searchQuery, onNavig
     fetchAgents().then(setAgentsData).catch(handleApiError);
   }, [runId, statusFilter, handleApiError, loadJobs]);
 
+  useEffect(() => {
+    if (runId || !initialAgentName) {
+      setSelectedAgent(null);
+      return;
+    }
+    let alive = true;
+    showAgent(initialAgentName)
+      .then((res) => {
+        if (alive) setSelectedAgent(res);
+      })
+      .catch((err) => {
+        if (alive) handleApiError(err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [runId, initialAgentName, handleApiError]);
+
   async function handleCancelJob(jobId: string) {
     setError(null);
     try {
@@ -67,20 +115,17 @@ export function RunsView({ runId, defaultOrg, defaultActor, searchQuery, onNavig
     }
   }
 
-  async function handleInspectAgent(name: string) {
+  function handleInspectAgent(name: string) {
     setError(null);
-    try {
-      setSelectedAgent(await showAgent(name));
-    } catch (err) {
-      handleApiError(err);
-    }
+    onNavigate(auditPath("agents", { agent: name }));
   }
 
-  // RUN EVIDENCE WORKSPACE (/runs/{run_id})
+  // RUN EVIDENCE WORKSPACE (/runs/{run_id}/{tab?})
   if (runId) {
     return (
       <EvidenceWorkspace
         runId={runId}
+        initialTab={runTab}
         defaultOrg={defaultOrg}
         defaultActor={defaultActor}
         onNavigate={onNavigate}
@@ -125,7 +170,11 @@ export function RunsView({ runId, defaultOrg, defaultActor, searchQuery, onNavig
             <select
               aria-label="Filter by run status"
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              onChange={(e) => {
+                const nextStatus = e.target.value;
+                setStatusFilter(nextStatus);
+                onNavigate(auditPath("runs", { status: nextStatus }));
+              }}
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
             >
               <option value="">All statuses</option>
@@ -147,7 +196,10 @@ export function RunsView({ runId, defaultOrg, defaultActor, searchQuery, onNavig
           <button
             key={id}
             type="button"
-            onClick={() => setAuditTab(id)}
+            onClick={() => {
+              setAuditTab(id);
+              onNavigate(auditPath(id, id === "runs" ? { status: statusFilter } : undefined));
+            }}
             className={`rounded-lg px-3.5 py-1.5 font-medium ${
               auditTab === id
                 ? "bg-indigo-600 text-white"
@@ -168,7 +220,7 @@ export function RunsView({ runId, defaultOrg, defaultActor, searchQuery, onNavig
           onClose={() => setShowLauncher(false)}
           onJobStarted={() => {
             loadJobs();
-            setAuditTab("jobs");
+            onNavigate(auditPath("jobs"));
           }}
         />
       )}
@@ -303,7 +355,7 @@ export function RunsView({ runId, defaultOrg, defaultActor, searchQuery, onNavig
                     <td className="py-2 pr-3 font-mono">
                       <button
                         type="button"
-                        onClick={() => void handleInspectAgent(ag.id)}
+                        onClick={() => handleInspectAgent(ag.id)}
                         className="text-indigo-300 hover:underline"
                       >
                         {ag.id}

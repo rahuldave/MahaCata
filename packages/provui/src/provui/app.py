@@ -37,7 +37,7 @@ from .jobs import JobStore, JobSupervisor
 from .jobs_api import jobs_api_router
 from .noun_api import noun_api_router
 from .tours import get_tour, list_tours
-from .web_guard import PUBLIC_WEB_PATHS, _canonical_segments, guard_web_request, verify_web_route_coverage
+from .web_guard import PUBLIC_WEB_PATHS, guard_web_request, request_canonical_segments, verify_web_route_coverage
 
 __all__ = ["AppConfig", "create_app", "create_app_from_env"]
 
@@ -286,13 +286,13 @@ def _mount_frontend(app: FastAPI, frontend_dist: Path) -> None:
 
     async def spa_fallback(full_path: str, request: Request) -> Response:
         """Serve a safe static asset under frontend_dist or gated index.html fallback."""
-        if "\x00" in full_path:
+        norm_segs = request_canonical_segments(request)
+        if any("\x00" in seg for seg in norm_segs):
             raise HTTPException(status_code=404, detail="not found")
         trimmed = full_path.lstrip("/")
         head = trimmed.split("/", 1)[0]
         if head in _RESERVED_PREFIXES:
             raise HTTPException(status_code=404, detail="not found")
-        norm_segs = _canonical_segments(request.url.path or "/")
         if norm_segs and norm_segs[0] in _RESERVED_PREFIXES:
             raise HTTPException(status_code=404, detail="not found")
         candidate = (dist_root / Path(*norm_segs)).resolve() if norm_segs else index_file

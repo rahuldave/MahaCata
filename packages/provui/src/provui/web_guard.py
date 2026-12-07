@@ -24,6 +24,7 @@ __all__ = [
     "DECLARED_SPA_PREFIXES",
     "PUBLIC_WEB_PATHS",
     "guard_web_request",
+    "request_canonical_segments",
     "resolve_web_route_requirements",
     "verify_web_route_coverage",
 ]
@@ -48,8 +49,20 @@ DECLARED_SPA_PREFIXES: tuple[str, ...] = (
     "systems",
 )
 
-_EVAL_CATALOG_TABS = frozenset({"config", "prompts", "answers", "skills"})
+_SCOPED_ASSET_TABS = frozenset({"prompts", "skills", "answers"})
+_EVAL_CATALOG_TABS = frozenset({"config"}) | _SCOPED_ASSET_TABS
 _EVAL_EVIDENCE_TABS = frozenset({"judges", "arena", "assessments", "pairwise"})
+_URI_SAFE = "-._~!$&'()*+,;=:@"
+
+
+def _encode_seg(seg: str) -> str:
+    """Percent-encode one canonical segment using provcat.uri's safe character set."""
+    return quote(seg, safe=_URI_SAFE)
+
+
+def _encode_path(segs: list[str]) -> str:
+    """Join canonical segments with '/' using provcat.uri percent-encoding."""
+    return "/".join(_encode_seg(s) for s in segs)
 
 
 def _accepts_html(request: Request) -> bool:
@@ -100,31 +113,67 @@ def _run_resources(
     return out
 
 
-def _canonical_segments(path: str) -> list[str]:
-    """Percent-decode path segments and resolve '.' / '..' dot segments cleanly."""
+def _resolve_dot_segments(raw_parts: list[str]) -> list[str]:
+    """Resolve empty, '.' and '..' path segments without performing percent-decoding."""
     stack: list[str] = []
-    for raw_seg in path.split("/"):
-        if not raw_seg:
+    for part in raw_parts:
+        if not part or part == ".":
             continue
-        decoded = unquote(raw_seg)
-        for part in decoded.split("/"):
-            if not part or part == ".":
-                continue
-            if part == "..":
-                if stack:
-                    stack.pop()
-            else:
-                stack.append(part)
+        if part == "..":
+            if stack:
+                stack.pop()
+        else:
+            stack.append(part)
     return stack
 
 
+def _canonical_segments(path: str) -> list[str]:
+    """Percent-decode path segments once and resolve '.' / '..' dot segments cleanly."""
+    parts: list[str] = []
+    for raw_seg in path.split("/"):
+        if not raw_seg:
+            continue
+        parts.extend(unquote(raw_seg).split("/"))
+    return _resolve_dot_segments(parts)
+
+
+def request_canonical_segments(
+    request: Request,  # Incoming FastAPI/ASGI request
+) -> list[str]:  # Canonical single-decoded path segments
+    """Extract canonical path segments from a FastAPI Request with exactly one percent-decode."""
+    raw_bytes = request.scope.get("raw_path")
+    if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+        raw_str = bytes(raw_bytes).decode("latin-1").split("?", 1)[0].split("#", 1)[0]
+        root_path = str(request.scope.get("root_path") or "").rstrip("/")
+        if root_path and raw_str.startswith(root_path):
+            raw_str = raw_str[len(root_path) :] or "/"
+        return _canonical_segments(raw_str)
+    decoded_path = str(request.scope.get("path") or request.url.path or "/")
+    return _resolve_dot_segments(decoded_path.split("/"))
+
+
 def _canonical_uri_core(raw: str, scheme_prefix: str) -> str:
-    """Strip selectors, percent-decode, and resolve dot segments on a query-param URI."""
+    """Strip selectors, percent-decode, resolve dot segments and re-encode a query-param URI."""
     base = _strip_selector(raw.strip())
     if base.startswith(scheme_prefix):
         base = base[len(scheme_prefix) :]
     segs = _canonical_segments(base)
-    return "/".join(segs)
+    return _encode_path(segs)
+
+
+def _split_tab_and_subpath(raw: str) -> tuple[str | None, str]:
+    """Normalize a tab path or query value into (lowercase_tab, canonical_encoded_subpath)."""
+    parts = _canonical_segments(raw)
+    if not parts:
+        return None, ""
+    return parts[0].lower(), _encode_path(parts[1:])
+
+
+def _scoped_asset_check(tab: str, scope_core: str, subpath: str = "") -> tuple[str, str]:
+    """Build a canonical catalog.read check for a scoped prompt://, skill:// or answer:// URI."""
+    scheme = tab[:-1]
+    uri = f"{scheme}://{scope_core}/{subpath}" if subpath else f"{scheme}://{scope_core}"
+    return ("catalog.read", uri)
 
 
 def _eval_tab_checks(
@@ -133,6 +182,7 @@ def _eval_tab_checks(
     run_id: str | None,
     store: SqliteStore | None,
     fallback_org_domain_env: tuple[str, str, str] | None = None,
+    asset_subpath: str = "",
 ) -> list[tuple[str, str]]:
     """Build broker requirements for an evaluation experiment/tab/run combination."""
     if run_id:
@@ -146,6 +196,11 @@ def _eval_tab_checks(
         return out
     target = exp_uri or "*"
     norm_tab = tab.strip().lower() if isinstance(tab, str) and tab.strip() else None
+    if norm_tab in _SCOPED_ASSET_TABS:
+        if exp_uri:
+            exp_core = exp_uri.removeprefix("experiment://")
+            return [("catalog.read", exp_uri), _scoped_asset_check(norm_tab, exp_core, asset_subpath)]
+        return [("catalog.read", "*")]
     if norm_tab in _EVAL_CATALOG_TABS:
         return [("catalog.read", target)]
     if norm_tab in _EVAL_EVIDENCE_TABS:
@@ -160,7 +215,8 @@ def resolve_web_route_requirements(
 ) -> list[tuple[str, str]]:  # Ordered list of (action, canonical_resource) broker checks
     """Map a non-public SPA web path to its required PermissionBroker (action, resource) checks."""
     q = query_params or {}
-    segs = _canonical_segments(path)
+    clean_path = path.split("?", 1)[0].split("#", 1)[0]
+    segs = _canonical_segments(clean_path)
     if not segs:
         return [("dashboard.read", "*")]
 
@@ -168,8 +224,19 @@ def resolve_web_route_requirements(
 
     if head == "apps":
         if len(segs) >= 5:
-            org, team, env, name = segs[1:5]
-            return [("catalog.read", f"app://{org}/{team}/{env}/{name}")]
+            app_core = _encode_path(segs[1:5])
+            app_uri = f"app://{app_core}"
+            rest = segs[5:]
+            if rest:
+                app_tab: str | None = rest[0].lower()
+                app_subpath = _encode_path(rest[1:])
+            else:
+                app_tab, app_subpath = _split_tab_and_subpath(str(q.get("tab") or ""))
+            if app_tab in _SCOPED_ASSET_TABS:
+                return [("catalog.read", app_uri), _scoped_asset_check(app_tab, app_core, app_subpath)]
+            return [("catalog.read", app_uri)]
+        if len(segs) >= 2:
+            return [("catalog.read", f"app://{_encode_path(segs[1:])}")]
         return [("run.read", "*")]
 
     if head == "experiments":
@@ -185,20 +252,32 @@ def resolve_web_route_requirements(
                         checks.append(pair)
             return checks or [("run.read", "*")]
         if len(segs) >= 6:
-            org, team, env, project, name = segs[1:6]
-            return [("run.read", f"experiment://{org}/{team}/{env}/{project}/{name}")]
+            exp_core = _encode_path(segs[1:6])
+            exp_uri = f"experiment://{exp_core}"
+            rest = segs[6:]
+            if rest and rest[0].lower() in _SCOPED_ASSET_TABS:
+                return [("run.read", exp_uri), _scoped_asset_check(rest[0].lower(), exp_core, _encode_path(rest[1:]))]
+            return [("run.read", exp_uri)]
+        if len(segs) >= 2:
+            return [("run.read", f"experiment://{_encode_path(segs[1:])}")]
         return [("run.read", "*")]
 
     if head == "evaluations":
         if len(segs) >= 6:
-            org, team, env, project, name = segs[1:6]
-            exp_uri = f"experiment://{org}/{team}/{env}/{project}/{name}"
+            org, team, env = segs[1:4]
+            exp_uri = f"experiment://{_encode_path(segs[1:6])}"
             rest = segs[6:]
             if len(rest) >= 2 and rest[0] == "runs":
                 return _eval_tab_checks(exp_uri, "runs", rest[1], store, fallback_org_domain_env=(org, team, env))
-            tab = rest[0] if rest else (str(q.get("tab") or "").strip() or None)
-            q_run = str(q.get("run") or "").strip() or None
-            return _eval_tab_checks(exp_uri, tab, q_run, store, fallback_org_domain_env=(org, team, env))
+            if rest:
+                tab: str | None = rest[0].lower()
+                subpath = _encode_path(rest[1:])
+            else:
+                tab, subpath = _split_tab_and_subpath(str(q.get("tab") or ""))
+            q_run = str(q.get("run") or "").strip() or None if (tab is None or tab == "runs") else None
+            return _eval_tab_checks(
+                exp_uri, tab, q_run, store, fallback_org_domain_env=(org, team, env), asset_subpath=subpath
+            )
         raw_exp = str(q.get("experiment") or "").strip()
         exp_uri = None
         fallback_ode: tuple[str, str, str] | None = None
@@ -209,9 +288,12 @@ def resolve_web_route_requirements(
                 parts = core.split("/")
                 if len(parts) >= 3:
                     fallback_ode = (parts[0], parts[1], parts[2])
-        q_run = str(q.get("run") or "").strip() or None
-        tab = segs[1] if len(segs) >= 2 else (str(q.get("tab") or "").strip() or None)
-        return _eval_tab_checks(exp_uri, tab, q_run, store, fallback_org_domain_env=fallback_ode)
+        if len(segs) >= 2:
+            tab, subpath = segs[1].lower(), _encode_path(segs[2:])
+        else:
+            tab, subpath = _split_tab_and_subpath(str(q.get("tab") or ""))
+        q_run = str(q.get("run") or "").strip() or None if (tab is None or tab == "runs") else None
+        return _eval_tab_checks(exp_uri, tab, q_run, store, fallback_org_domain_env=fallback_ode, asset_subpath=subpath)
 
     if head == "runs":
         if len(segs) >= 2:
@@ -220,30 +302,29 @@ def resolve_web_route_requirements(
         return [("run.read", "*")]
 
     if head == "models":
-        if len(segs) >= 6:
-            org, domain, env, provider, name = segs[1:6]
-            return [("catalog.read", f"model://{org}/{domain}/{env}/{provider}/{name}")]
+        if len(segs) >= 2:
+            return [("catalog.read", f"model://{_encode_path(segs[1:6])}")]
         return [("catalog.read", "*")]
 
     if head == "agents":
-        if len(segs) >= 5:
-            org, domain, env, name = segs[1:5]
-            return [("catalog.read", f"agent://{org}/{domain}/{env}/{name}")]
+        if len(segs) >= 2:
+            return [("catalog.read", f"agent://{_encode_path(segs[1:5])}")]
         return [("catalog.read", "*")]
 
     if head in ("prompts", "skills", "answers"):
         scheme = head[:-1]  # prompt, skill, answer
-        if len(segs) >= 5:
-            org, domain, env = segs[1:4]
-            tail = "/".join(segs[4:])
-            return [("catalog.read", f"{scheme}://{org}/{domain}/{env}/{tail}")]
+        if len(segs) >= 2:
+            return [("catalog.read", f"{scheme}://{_encode_path(segs[1:])}")]
         return [("catalog.read", "*")]
 
     if head == "data":
-        if len(segs) >= 3:
+        if len(segs) >= 2:
             scheme = segs[1]
-            tail = "/".join(segs[2:])
-            return [("catalog.read", _strip_selector(f"{scheme}://{tail}"))]
+            is_rooted = str(q.get("root") or "") == "1"
+            prefix = f"{scheme}:///" if is_rooted else f"{scheme}://"
+            if len(segs) >= 3:
+                return [("catalog.read", f"{prefix}{_encode_path(segs[2:])}")]
+            return [("catalog.read", prefix)]
         return [("catalog.read", "*")]
 
     if head == "audit":
@@ -286,9 +367,10 @@ async def guard_web_request(
     request: Request,  # Incoming FastAPI SPA page request
 ) -> Response | None:  # Redirect/401/403 denial response, or None when allowed
     """Authenticate and broker-check one SPA web request; return None when permitted."""
-    raw_path = request.url.path or "/"
-    segs = _canonical_segments(raw_path)
-    norm_path = "/" + "/".join(segs) if segs else "/"
+    segs = request_canonical_segments(request)
+    if any("\x00" in seg for seg in segs):
+        return JSONResponse(status_code=404, content={"detail": "not found"})
+    norm_path = "/" + _encode_path(segs) if segs else "/"
     if norm_path in PUBLIC_WEB_PATHS:
         return None
 

@@ -221,11 +221,13 @@ The SPA fallback handler does not serve `index.html` for arbitrary paths without
 | `/` | `dashboard.read` | `*` |
 | `/apps`, `/experiments`, `/evaluations` | `run.read` | `*` |
 | `/models`, `/agents`, `/prompts`, `/skills`, `/answers`, `/data` | `catalog.read` | `*` |
-| `/apps/{org}/{team}/{env}/{name}` (and sub-tabs) | `catalog.read` | `app://{org}/{team}/{env}/{name}` |
-| `/experiments/{org}/{team}/{env}/{project}/{name}` (and sub-tabs) | `run.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
+| `/apps/{org}/{team}/{env}/{name}` (overview) | `catalog.read` | `app://{org}/{team}/{env}/{name}` |
+| `/apps/{org}/{team}/{env}/{name}/{prompts\|skills\|answers}` (and subpaths) | `catalog.read` | `app://{org}/{team}/{env}/{name}` and `{scheme}://{org}/{team}/{env}/{name}[/{subpath}]` |
+| `/experiments/{org}/{team}/{env}/{project}/{name}` (and sub-tabs) | `run.read` | `experiment://{org}/{team}/{env}/{project}/{name}` (plus `catalog.read` on `{scheme}://...` for `prompts`, `skills` or `answers`) |
 | `/experiments/compare?uris=...` | `run.read` | Every normalized `experiment://` URI in `uris` |
 | `/evaluations/{org}/{team}/{env}/{project}/{name}` (`info`, `runs`, `jobs`) | `run.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
-| `/evaluations/{org}/{team}/{env}/{project}/{name}` (`config`, `prompts/*`, `answers`, `skills`) | `catalog.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
+| `/evaluations/{org}/{team}/{env}/{project}/{name}/config` | `catalog.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
+| `/evaluations/{org}/{team}/{env}/{project}/{name}/{prompts\|skills\|answers}` (and subpaths) | `catalog.read` | `experiment://{org}/{team}/{env}/{project}/{name}` and `{scheme}://{org}/{team}/{env}/{project}/{name}[/{subpath}]` |
 | `/evaluations/{org}/{team}/{env}/{project}/{name}` (`judges`, `arena`) | `evidence.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
 | `/evaluations/{org}/{team}/{env}/{project}/{name}/runs/{run_id}` | `evidence.read` | `experiment://...` and `run://{org}/{domain}/{env}/{run_id}` (plus Phase 3–5B aliases `run://{run_id}` and bare `run_id`) |
 | `/runs/{run_id}` (and sub-tabs) | `evidence.read` | `run://{org}/{domain}/{env}/{run_id}` (plus `run://{run_id}` and bare `run_id`), plus owning `experiment://` and `app://` |
@@ -234,8 +236,8 @@ The SPA fallback handler does not serve `index.html` for arbitrary paths without
 | `/prompts/{org}/{domain}/{env}/{path...}` | `catalog.read` | `prompt://{org}/{domain}/{env}/{path}` |
 | `/skills/{org}/{domain}/{env}/{path...}` | `catalog.read` | `skill://{org}/{domain}/{env}/{path}` |
 | `/answers/{org}/{domain}/{env}/{path...}` | `catalog.read` | `answer://{org}/{domain}/{env}/{path}` |
-| `/data/{scheme}/{path...}` | `catalog.read` | `{scheme}://{path}` (with `?at=` stripped for policy matching) |
-| `/audit` | `evidence.read` | `*` |
+| `/data/{scheme}/{path...}` (with optional `?root=1`) | `catalog.read` | `{scheme}://{path}` or `{scheme}:///{path}` when `root=1` (with `?at=` stripped for policy matching) |
+| `/audit` (and `/audit/{runs\|jobs\|agents}`) | `evidence.read` | `*` |
 | `/systems` (and `/systems/*`) | `admin.config` | `*` |
 
 When the broker denies the primary resource of a web URL, the server returns HTTP 403 with a minimal Access Denied HTML page that names `grant_id` and `policy`. It does not reveal whether a denied org, experiment, run or file exists. A startup check verifies that every declared SPA route prefix has a broker mapping.
@@ -256,12 +258,12 @@ The web application has one shared layout:
 - **Top bar.** Workspace/org selector, global URI or run-ID search, signed-in user menu and **Stakeholder View** switcher.
 - **Left navigation and universal `pushState` URLs.** Every screen, sub-tab, filter combination, selected artifact version, comparison and run inspector has a canonical shareable URL. The React SPA updates routes with `history.pushState` and handles `popstate` so browser Back and Forward work across every view. It uses `replaceState` only while a user types in a search box:
   1. **Dashboard (`/`).** Role-tailored summary (`?role=...`).
-  2. **Apps (`/apps` and `/apps/{org}/{team}/{env}/{name}/{tab?}`).** Applications registered in catalog config (`apps:` in YAML or etcd), with URL-addressed tabs for `overview`, `experiments`, `runs` and `launcher`.
-  3. **Experiments (`/experiments`, `/experiments/{org}/{team}/{env}/{project}/{name}/{tab?}` and `/experiments/compare?uris=...`).** Standalone and app-linked experiments, filterable by `app` or compatibility `type`. Run comparison works only across compatible experiments (same `app` or same `type`).
-  4. **Evaluations (`/evaluations` and `/evaluations/{org}/{team}/{env}/{project}/{name}/{tab}` plus `/runs/{run_id}`).** Full evaluation workbench (detailed in [the evaluation workbench specification](eval-workbench-spec.md)) with shareable URLs for `info`, `runs`, `runs/{run_id}`, `prompts/system`, `prompts/user`, `config`, `answers`, `skills`, `judges`, `jobs` and `arena`. Navigation preserves all active filter query parameters.
+  2. **Apps (`/apps?kind=...` and `/apps/{org}/{team}/{env}/{name}/{tab?}`).** Applications registered in catalog config (`apps:` in YAML or etcd), with URL-addressed tabs for `overview`, `prompts` (plus optional subpaths such as `prompts/system` and `prompts/user`), `skills` and `answers`.
+  3. **Experiments (`/experiments`, `/experiments/{org}/{team}/{env}/{project}/{name}` and `/experiments/compare?uris=...`).** Standalone and app-linked experiments, filterable by `app` or compatibility `type`, with direct links to the Evaluation Workbench and experiment-scoped `prompts`, `skills` and `answers`. Run comparison works only across compatible experiments (same `app` or same `type`).
+  4. **Evaluations (`/evaluations` and `/evaluations/{org}/{team}/{env}/{project}/{name}/{tab}` plus `/runs/{run_id}`).** Full evaluation workbench (detailed in [the evaluation workbench specification](eval-workbench-spec.md)) with shareable URLs for `info`, `runs`, `runs/{run_id}`, `prompts` (`prompts/system`, `prompts/user`), `skills`, `answers`, `judges`, `jobs` and `arena`. Navigation preserves all active filter query parameters.
   5. **Models, Agents and Prompts (`/models/...`, `/agents/...`, `/prompts/...`, `/skills/...`, `/answers/...`).** Catalog-addressed registries defined in [the catalog of everything specification](catalog-of-everything-spec.md), with versioned detail URLs (`?at=commit:...`) and reverse lineage links to runs.
-  6. **Data (`/data` and `/data/{scheme}/{path...}?at=...&tab=...`).** Domain corpora, tables, cards and code only (no `app` config). Previews, commits, permissions and reverse lineage to `/runs/{run_id}` each have URL-addressed tabs, while physical store URIs stay in an **Implementation** tab and under `/systems`.
-  7. **Audit (`/audit?tab=...` and `/runs/{run_id}/{tab?}`).** Compliance and operations views (verification health, denials, telemetry blocks and active jobs) and the seven-tab Run Evidence workspace (`verify`, `events`, `payloads`, `spans`, `access`, `io`, `telemetry`).
+  6. **Data (`/data` and `/data/{scheme}/{path...}?at=...&tab=...`).** Domain corpora, tables, cards and code only (no `app` config). Previews (`overview`), `lineage`, `permissions` and `implementation` each have URL-addressed tabs, while physical store URIs stay in the **Implementation** tab and under `/systems`.
+  7. **Audit (`/audit/{runs|jobs|agents}?status=...&agent=...` and `/runs/{run_id}/{tab?}`).** Compliance and operations views (runs ledger, active jobs queue and agent spec versions) and the seven-tab Run Evidence workspace (`overview`, `events`, `spans`, `access`, `io`, `telemetry` and `replay`, with aliases `verify` and `payloads`).
   8. **Systems (`/systems/stores`, `/systems/schemes`, `/systems/entries`, `/systems/stages`, `/systems/files`, `/systems/policies`).** Catalog configuration and storage implementation details.
 - **Role-based default view.** Signing in opens the dashboard for the user's primary role. While `AllowAllBroker` is active, any user can switch to any other stakeholder view or open any section.
 
