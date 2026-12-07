@@ -206,6 +206,42 @@ How `@require` works:
 5. If `grant.granted` is `True`, the decorator stores `grant` on `request.state.grant` so the handler can pass it to audit logs or downstream calls.
 6. A startup check inspects every registered route under `/api/v1` and fails startup if any non-public route lacks `@require(...)`. This check prevents accidental unprotected endpoints.
 
+### Web URL permission gating
+
+One `PermissionBroker` instance (`app.state.broker`) governs Web URLs, API routes, `provrun` runs (`broker.for_run()`) and `provcat` hooks over one unified action set (`catalog.{read,resolve,write,delete}`, `run.{read,create,cancel}`, `evidence.{read,verify,bodies,export}`, `eval.write`, `tour.{read,run}`, `dashboard.read`, `policy.read`, `admin.config`). A principal with several roles or groups gets the union of granted actions across those roles, and any explicit deny wins over a grant.
+
+The SPA fallback handler does not serve `index.html` for arbitrary paths without a broker check. Before serving the React shell on any non-public web path, a server-side web route guard runs three checks:
+
+1. **Public asset and login bypass.** Static bundle files (`/assets/*`), `/healthz` and `/login` stay accessible without a session.
+2. **Authentication check.** Unauthenticated browser requests for protected web routes redirect to `/login?next=<encoded_path_and_query>`. Requests that do not accept HTML receive HTTP 401.
+3. **Broker check on the primary web resource.** A declarative route table maps each web path to its canonical catalog resource URI and required read action before calling `broker.decide_action(...)`:
+
+| Web URL pattern | Required action | Canonical broker resource |
+|---|---|---|
+| `/` | `dashboard.read` | `*` |
+| `/apps`, `/experiments`, `/evaluations` | `run.read` | `*` |
+| `/models`, `/agents`, `/prompts`, `/skills`, `/answers`, `/data` | `catalog.read` | `*` |
+| `/apps/{org}/{team}/{env}/{name}` (and sub-tabs) | `catalog.read` | `app://{org}/{team}/{env}/{name}` |
+| `/experiments/{org}/{team}/{env}/{project}/{name}` (and sub-tabs) | `run.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
+| `/experiments/compare?uris=...` | `run.read` | Every normalized `experiment://` URI in `uris` |
+| `/evaluations/{org}/{team}/{env}/{project}/{name}` (`info`, `runs`, `jobs`) | `run.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
+| `/evaluations/{org}/{team}/{env}/{project}/{name}` (`config`, `prompts/*`, `answers`, `skills`) | `catalog.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
+| `/evaluations/{org}/{team}/{env}/{project}/{name}` (`judges`, `arena`) | `evidence.read` | `experiment://{org}/{team}/{env}/{project}/{name}` |
+| `/evaluations/{org}/{team}/{env}/{project}/{name}/runs/{run_id}` | `evidence.read` | `experiment://...` and `run://{org}/{domain}/{env}/{run_id}` (plus Phase 3–5B aliases `run://{run_id}` and bare `run_id`) |
+| `/runs/{run_id}` (and sub-tabs) | `evidence.read` | `run://{org}/{domain}/{env}/{run_id}` (plus `run://{run_id}` and bare `run_id`), plus owning `experiment://` and `app://` |
+| `/models/{org}/{domain}/{env}/{provider}/{name}` | `catalog.read` | `model://{org}/{domain}/{env}/{provider}/{name}` |
+| `/agents/{org}/{domain}/{env}/{name}` | `catalog.read` | `agent://{org}/{domain}/{env}/{name}` |
+| `/prompts/{org}/{domain}/{env}/{path...}` | `catalog.read` | `prompt://{org}/{domain}/{env}/{path}` |
+| `/skills/{org}/{domain}/{env}/{path...}` | `catalog.read` | `skill://{org}/{domain}/{env}/{path}` |
+| `/answers/{org}/{domain}/{env}/{path...}` | `catalog.read` | `answer://{org}/{domain}/{env}/{path}` |
+| `/data/{scheme}/{path...}` | `catalog.read` | `{scheme}://{path}` (with `?at=` stripped for policy matching) |
+| `/audit` | `evidence.read` | `*` |
+| `/systems` (and `/systems/*`) | `admin.config` | `*` |
+
+When the broker denies the primary resource of a web URL, the server returns HTTP 403 with a minimal Access Denied HTML page that names `grant_id` and `policy`. It does not reveal whether a denied org, experiment, run or file exists. A startup check verifies that every declared SPA route prefix has a broker mapping.
+
+Page access stays separate from embedded resource access. A principal may open a page (for example `/evaluations/.../runs/{run_id}` with `evidence.read`) without holding permission on every resource referenced inside it (such as a restricted `dataset://...` input, a `prompt://...` file, a child judge run or response bodies under `evidence.bodies`). API handlers and `provcat` hooks check each referenced resource independently through the same broker, so denied items render inline as redacted placeholders instead of blocking the whole page.
+
 ### Visibility tiers and telemetry policy
 
 Both the broker and the active `TelemetryPolicy` govern access to evidence bodies and live streamed tokens:
@@ -218,13 +254,15 @@ Both the broker and the active `TelemetryPolicy` govern access to evidence bodie
 The web application has one shared layout:
 
 - **Top bar.** Workspace/org selector, global URI or run-ID search, signed-in user menu and **Stakeholder View** switcher.
-- **Left navigation and path routes.** Six top-level sections, each with bookmarkable path URLs and clickable breadcrumbs instead of query-parameter tabs:
-  1. **Dashboard (`/`).** Role-tailored summary.
-  2. **Apps (`/apps` and `/apps/{org}/{team}/{env}/{name}`).** Applications registered in catalog config (`apps:` in YAML or etcd), with drill-down views for `default_experiment`, `canary_experiments`, linked eval `experiments`, `agents` and runs.
-  3. **Experiments (`/experiments`, `/experiments/{org}/{team}/{env}/{project}/{name}` and `/experiments/compare`).** Standalone and app-linked experiments, filterable by `app` or compatibility `type` (including dynamic `type` chips such as `tutorial` and `tour` populated from the evidence store). Run comparison works only across compatible experiments (same `app` or same `type`).
-  4. **Data (`/data` and `/data/{scheme}/{path...}`).** Domain datasets, tables, models, prompts, cards and code only (no `app` config). Previews and reverse lineage to `/runs/{run_id}` appear on the main view, while physical store URIs, `files://` paths and resolution `via` traces stay in an **Implementation** tab and under `/systems`.
-  5. **Audit (`/audit`).** Compliance and operations views (verification health, denials, telemetry blocks and active jobs). Each item links to canonical `/runs/{run_id}` and `/agents/{org}/{domain}/{env}/{name}` pages with contextual breadcrumbs.
-  6. **Systems (`/systems/stores`, `/systems/schemes`, `/systems/entries`, `/systems/stages`, `/systems/files`, `/systems/policies`).** Catalog configuration and raw storage (`files://`) implementation details.
+- **Left navigation and universal `pushState` URLs.** Every screen, sub-tab, filter combination, selected artifact version, comparison and run inspector has a canonical shareable URL. The React SPA updates routes with `history.pushState` and handles `popstate` so browser Back and Forward work across every view. It uses `replaceState` only while a user types in a search box:
+  1. **Dashboard (`/`).** Role-tailored summary (`?role=...`).
+  2. **Apps (`/apps` and `/apps/{org}/{team}/{env}/{name}/{tab?}`).** Applications registered in catalog config (`apps:` in YAML or etcd), with URL-addressed tabs for `overview`, `experiments`, `runs` and `launcher`.
+  3. **Experiments (`/experiments`, `/experiments/{org}/{team}/{env}/{project}/{name}/{tab?}` and `/experiments/compare?uris=...`).** Standalone and app-linked experiments, filterable by `app` or compatibility `type`. Run comparison works only across compatible experiments (same `app` or same `type`).
+  4. **Evaluations (`/evaluations` and `/evaluations/{org}/{team}/{env}/{project}/{name}/{tab}` plus `/runs/{run_id}`).** Full evaluation workbench (detailed in [the evaluation workbench specification](eval-workbench-spec.md)) with shareable URLs for `info`, `runs`, `runs/{run_id}`, `prompts/system`, `prompts/user`, `config`, `answers`, `skills`, `judges`, `jobs` and `arena`. Navigation preserves all active filter query parameters.
+  5. **Models, Agents and Prompts (`/models/...`, `/agents/...`, `/prompts/...`, `/skills/...`, `/answers/...`).** Catalog-addressed registries defined in [the catalog of everything specification](catalog-of-everything-spec.md), with versioned detail URLs (`?at=commit:...`) and reverse lineage links to runs.
+  6. **Data (`/data` and `/data/{scheme}/{path...}?at=...&tab=...`).** Domain corpora, tables, cards and code only (no `app` config). Previews, commits, permissions and reverse lineage to `/runs/{run_id}` each have URL-addressed tabs, while physical store URIs stay in an **Implementation** tab and under `/systems`.
+  7. **Audit (`/audit?tab=...` and `/runs/{run_id}/{tab?}`).** Compliance and operations views (verification health, denials, telemetry blocks and active jobs) and the seven-tab Run Evidence workspace (`verify`, `events`, `payloads`, `spans`, `access`, `io`, `telemetry`).
+  8. **Systems (`/systems/stores`, `/systems/schemes`, `/systems/entries`, `/systems/stages`, `/systems/files`, `/systems/policies`).** Catalog configuration and storage implementation details.
 - **Role-based default view.** Signing in opens the dashboard for the user's primary role. While `AllowAllBroker` is active, any user can switch to any other stakeholder view or open any section.
 
 | Role | Default dashboard focus | Primary sections used |
@@ -254,7 +292,7 @@ The UI keeps domain data, applications and storage configuration separate:
    - Registers MahaCata's built-in tutorials and tours in catalog config in one click (`POST /api/v1/apps/tours`).
 3. **Systems (`/systems/...`):**
    - **Stores.** Name, driver (`file`, `s3`, `gcs`, `azure`, `lakefs`, `github`, `hf`), read-only status, endpoint/bucket/repo summary and tenant ownership.
-   - **Schemes.** Name (for example `data+table`, `model`, `code`, `artifact+prompt`, `artifact+card`, `files`, `experiment`, `run`), `parts`, `match` patterns, template and `tenant` key.
+   - **Schemes.** Name (for example `dataset`, `model`, `agent`, `prompt`, `skill`, `answer`, `code`, `files`, `experiment`, `run`; older compound examples such as `data+table` or `artifact+prompt` are phased out in favor of implementation-neutral schemes), `parts`, `match` patterns, template and `tenant` key.
    - **Entries.** Logical prefix, target template, `ref` default and tenant scope.
    - **Stages.** Logical URI, stage name (for example `prod` or `staging`) and pinned target.
    - **Files (`files://`).** Browsing raw buckets and underlying storage.
@@ -428,9 +466,12 @@ Three small additions to existing packages, built before or alongside `packages/
 2. **Phase 2: Catalog UI, config-backed `apps:` and Permissions panel.** Add `provcat` `apps:` config support and API routes, writable config support, store browser, URI resolution trace, add/delete/commit/branch workflows, reverse lineage links and the Permissions panel.
 3. **Phase 3: Out-of-process job queue, runs, experiments, tutorials, tours and live SSE.** Add the persistent `jobs` table and the subprocess worker supervisor with `reconcile_jobs()` and cancellation. Support `kind=tour` execution for all repository tutorials and tours, with live streamed output and an optional `--online` flag. Add application, project and experiment scopes, plus experiment authoring and diff. Add guided and YAML run launchers, one-click re-run on pinned inputs, and SSE streams with `Last-Event-ID`.
 4. **Phase 4: Evidence and verification UI.** Add the seven-tab Evidence workspace with verification (tamper diagnostics and external bundle check), event timeline, payload viewer and span waterfall. Also include the access log, inputs and outputs, telemetry governance, MLflow copy and filtered replay.
-5. **Phase 5: Evaluation workbench, offline cost accounting and runner sweeps.** Detailed in [the evaluation workbench specification](eval-workbench-spec.md). Extend `provevi` to `SCHEMA_VERSION = 4` with assessment write/query APIs, blind pairwise A/B votes with Elo ratings, and `summary()` rollups (composite scores, Cohen's kappa, confusion matrices, USD cost, cache savings and latency percentiles). Extend `provrun` with offline cost/cache/reasoning accounting in `model_called` events, `output_schema` support, and `provrun.sweep` + `provr sweep` for cartesian sweeps and `depends_on` question DAGs with idempotent gap-fill. Wire `kind=sweep`, `kind=judge` and `kind=mlflow_copy` into `provui.worker`, add guarded `/api/v1/evals/*` routes, a synthetic multi-backend workbench seed profile, and the React Evaluation Workbench UI.
+5. **Phase 5: Evaluation workbench, offline cost accounting and runner sweeps.** Detailed in [the evaluation workbench specification](eval-workbench-spec.md) and [the catalog of everything specification](catalog-of-everything-spec.md).
+   - **Phase 5A (done).** `provevi` Schema v4 assessments, pairwise Elo, summary rollups and MLflow cost attributes. Also `provrun` offline cost accounting, `output_schema`, `provrun.sweep` and `provr sweep`.
+   - **Phase 5B (done).** `provr judge` and `prove` eval CLIs, `provui.worker` (`sweep`, `judge`, `mlflow_copy`), guarded `/api/v1/evals/*` routes, multi-backend synthetic workbench demo seed and initial four-tab React UI.
+   - **Phase 5C (next).** Deliver catalog-of-everything `fsspec` folder operations and compliance pinning (`model://`, `agent://`, `prompt://`, `skill://`, `answer://`, catalog-native `run://` I/O). Wire universal `pushState` deep URLs across every section with server-side Web URL `PermissionBroker` gating. Build full evaluation UX parity (run stepper with keybindings, trace and telemetry inspector, YAML and structured config and prompt editors, catalog-backed saved filters, and pairwise Arena).
 6. **Phase 6: Stakeholder views.** Build the five role-tailored dashboards (`researcher`, `user`, `systems`, `compliance`, `executive`), role-view switcher and dashboard aggregate queries powered by Phase 5 cost and evaluation rollups.
-7. **Phase 7: Enterprise auth and policy-backed broker.** Implement `EntraAuthProvider` (OIDC/PKCE + group-to-role mapping), replace `AllowAllBroker` with a policy-backed broker (storing element ACLs and role policies) and connect it to `provcat` gate hooks.
+7. **Phase 7: Enterprise auth, policy-backed broker and cloud model adapters.** Implement `EntraAuthProvider` with OIDC/PKCE and group-to-role mapping. Replace `AllowAllBroker` with a policy-backed broker that stores element ACLs and role policies for Web URLs, API URLs and `provcat` gate hooks. Add AWS Bedrock, Azure AI Foundry and GCP Vertex adapters behind `model://`.
 
 ## Decisions locked in
 

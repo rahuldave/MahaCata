@@ -192,6 +192,17 @@ When this plan was written, the provcat cache kept one path for each store and k
 
 **Done when:** the two examples run from a clean checkout, and `provr verify` passes on both bundles.
 
+### Phase 5: catalog-addressed models, agents, prompts and `run://` bundles
+
+This phase is planned and not built yet.
+
+1. Add `ModelResolver` to load `model://org/domain/env/<provider>/<name>` YAML manifests through `provcat`. Support local and direct API providers first, and leave adapter hooks for AWS Bedrock, Azure AI Foundry and GCP Vertex. Planned rule: `strict` compliance mode will require a registered pinned `model://` URI, while `lenient` dev mode will continue to accept bare model strings.
+2. Support pinned `agent://`, `prompt://`, `skill://` and `answer://` catalog URIs in `AgentSpec`, `RunFile` and `SweepSpec`, and stage folders through `cat.fs()`.
+3. Enforce strict compliance pinning. Before execution, resolve and pin every dependency (`app`, `experiment`, `agent`, `model`, `prompt`, `skill` and each input) to `?at=commit:<sha256>` or `?at=version:<id>`. Record every pin in `run_created` and `access` events.
+4. Commit sealed run outputs, inputs manifests and evidence to `run://org/domain/env/<run_id>` through `cat.fs()`. Local `--runs-root` then holds only scratch files, not the system of record.
+
+**Done when:** runs and sweeps execute and verify against `model://`, `agent://`, `prompt://` and `run://` URIs on S3 and local lakeFS. Strict mode aborts on any unpinned or unversioned reference.
+
 ## What is copied from the earlier runtime
 
 | Earlier runtime source | provrun destination | Change |
@@ -225,7 +236,7 @@ These parts of the earlier runtime stay out:
 
 ## Out of scope for this plan
 
-- Docker, Foundry and Azure Container Apps backends.
+- Cloud serving adapters for AWS Bedrock, Azure AI Foundry, GCP Vertex and Azure Container Apps (planned behind `model://` in a later phase).
 - Importers for Foundry, Application Insights, Claude Code and Codex traces.
 - Profiles, a real broker and identity.
 - An evidence server, Blob storage with immutability policies and redaction policies. The recorder has a redaction hook that does nothing yet.

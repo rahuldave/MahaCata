@@ -92,7 +92,51 @@ Phase 5B adds the worker jobs, API routes, demo seed and React UI on top of Phas
   3. **Assessments & Agreement** shows a score grid of run outputs, inline human grading, a one-click control to start judge jobs, Cohen's kappa and a confusion matrix.
   4. **Pairwise Arena** shows blind side-by-side output A vs B comparisons, four-way vote controls (`A`, `B`, `Tie`, `Both bad`) and live Elo rankings.
 
+## Phase 5C: full workbench UX parity and historical compatibility
+
+Phase 5B shipped the evaluation API, worker jobs, CLIs and a four-tab prototype. Phase 5C closes the remaining UX and compatibility gaps against the earlier runtime. It also enforces [the catalog of everything specification](catalog-of-everything-spec.md) and server-side Web URL broker checks from [the unified web UI specification](ui-spec.md).
+
+### Deep `pushState` URLs and experiment-scoped tabs
+
+Every evaluation workflow lives under one experiment-scoped URL tree:
+
+`/evaluations/{org}/{team}/{env}/{project}/{name}/{tab}?<filters>`
+
+All filter axes (`question`, `model`, `setup`, `input`, `status`, `judge`, `verdict`, `disagree`, `elo_status`, `saved_filter`) serialize into the URL through `history.pushState`. Reloads and browser Back and Forward (`popstate`) restore them. Opening a run preserves the active filter query so next and previous navigation steps through the exact filtered slice.
+
+| Tab URL segment | Purpose | Broker actions |
+|---|---|---|
+| `info` | Latest job status, next gap-fill actions, question `depends_on` DAG, composite score tables, Model x Setup matrix, human and judge breakdowns, Cohen's kappa and pairwise win matrix. Every matrix cell links directly to a pre-filtered `runs` URL. | `run.read`, `evidence.read` |
+| `runs` | Multi-axis filter bar synced to the URL, named Saved Filter presets, score columns and one-click drill-down into run detail. | `run.read`, `evidence.read` |
+| `runs/{run_id}` | Full Run Detail Stepper (described below) with preserved filter context. | `evidence.read` (plus `evidence.bodies` for full prompts, outputs and messages) |
+| `prompts/system` | Catalog-backed (`prompt://`) system prompt editor with Markdown preview, `+ New`, versioned save and version history. | `catalog.read`, `catalog.write` |
+| `prompts/user` | Catalog-backed (`prompt://`) user and question prompt editor with Markdown preview, `+ New`, versioned save and version history. | `catalog.read`, `catalog.write` |
+| `config` | Dual-mode experiment editor: raw YAML editor (with Reload, live `/lint` validation and versioned `provcat` commit) alongside structured forms for setups, `model://` entries, runners, pinned inputs, questions and `depends_on`, criteria, judges, scoring weights and Elo settings. | `catalog.read`, `catalog.write` |
+| `answers` | Catalog-backed (`answer://`) reference answer browser and editor, plus Save Reference from Run. | `catalog.read`, `catalog.write` |
+| `skills` | Catalog-backed (`skill://`) folder editor (`SKILL.md` and helper files) for agentic setups. | `catalog.read`, `catalog.write` |
+| `judges` | Per-judge alignment, inter-judge disagreement, confusion matrices and prompt-version progression. | `evidence.read`, `eval.write` |
+| `jobs` | Sweep and judge job launcher, live SSE log stream, Cancel button and persistent job history. | `run.create`, `eval.write`, `run.read` |
+| `arena` | Dedicated blind A/B voting queue and live Elo leaderboard complementing the inline carousel in `runs/{run_id}`. | `evidence.read`, `evidence.bodies`, `eval.write` |
+
+### Run detail stepper with keybindings and trace telemetry
+
+The `runs/{run_id}` view reproduces the fast review loop of the earlier runtime:
+
+- **Navigation bar and keyboard bindings.** The top bar shows `Up`, `Prev`, `Next`, slice position (`3 / 24`) and a Copy Share Link button. On `runs`, `ArrowDown` opens the first filtered run. On `runs/{run_id}`, `ArrowLeft` and `ArrowRight` step across filtered runs (or slide the focused pairwise carousel), and `ArrowUp` returns to the filtered `runs` list. Keybindings stay inactive whenever focus is inside an `<input>`, `<textarea>`, `<select>` or content-editable element.
+- **Content and provenance pane.** The pane displays the question, pinned input URIs (`dataset://...?at=...`) and response text with a **Rendered Markdown / Raw Markdown** toggle. It also shows run metadata (pinned `model://`, `agent://`, tokens, cached tokens, USD cost, latency and `verify_run` badge) and expandable pinned system prompt context. All response and prompt bodies load from the run's pinned `run://` bundle URI through `cat.fs()`.
+- **Unified trace and telemetry pane.** The pane renders both the candidate **LLM Trace** and any linked **Judge LLM Trace**. It shows the span tree, tool calls, token and cost breakdown, latency bars and an opt-in **View Full Messages** toggle. Data loads from `provevi` spans. When MLflow is configured, it also pulls linked MLflow trace details through new guarded routes (`GET /api/v1/evals/runs/{run_id}/trace`, `GET /api/v1/evals/runs/{run_id}/judge-trace` and `GET /api/v1/evals/traces`). Message bodies require `evidence.bodies`.
+- **Evaluation and pairwise pane.** The pane shows the composite score, the reference answer (with one-click Save Reference from Run) and inline human grading per criterion with **Agree-with-judge** shortcuts. It also shows all judge rationales and an inline **Pairwise Comparisons** carousel (`Current Better`, `Alternative Better`, `Tie`, `Both Bad`).
+
+### Decisions locked in for Phase 5C
+
+1. **Saved filters storage.** Saved Filter presets live as versioned YAML files under the experiment's catalog prefix (`experiment://.../saved_filters/<name>.yaml`) so teams share them through `provcat`.
+2. **Config and prompt save semantics.** Saving `experiment.yaml` or a prompt in the Config or Prompts tab immediately writes a `provcat` folder commit with a commit message prompt.
+3. **Trace viewer default.** When both local `provevi` spans and MLflow traces exist for a run, the Run Detail trace pane renders `provevi` spans by default and provides a tab to inspect or compare the linked MLflow trace.
+4. **No legacy importer in MahaCata.** MahaCata does not ship a legacy database importer command. Any script that migrates an existing outside-Git workspace into a private tailnet catalog stays outside Git.
+
 ## Delivery split
 
-1. **Phase 5A:** Update the specifications (`eval-workbench-spec.md`, `ui-spec.md`, `provevi-design.md`, `provrun-plan.md`) and `docs/`. Implement `provevi` Schema v4 (`evals.py`, `sqlite.py`, `live.py`, `mlflow_copy.py`), `provrun` offline cost tracking, `output_schema`, `provrun.sweep` and `provr sweep`.
-2. **Phase 5B:** Implement `provui.worker` (`sweep`, `judge`, `mlflow_copy`), `provui.eval_api`, `provu seed-demo --profile workbench`, `EvalWorkbenchView.tsx`, updated shell system smoke tests and docs.
+1. **Phase 5A (done).** Update specifications and `docs/`. Implement `provevi` Schema v4 (`evals.py`, `sqlite.py`, `live.py`, `mlflow_copy.py`), `provrun` offline cost tracking, `output_schema`, `provrun.sweep` and `provr sweep`.
+2. **Phase 5B (done).** Implement `provr judge` and `prove` eval CLIs, `provui.worker` (`sweep`, `judge`, `mlflow_copy`), `provui.eval_api`, `provu seed-demo --profile workbench`, initial four-tab `EvalWorkbenchView.tsx`, system smoke tests and docs.
+3. **Phase 5C-1 (next: catalog of everything and core UX).** Implement `provcat.fs` folder operations and commits across S3, GCS, Azure and lakeFS, `model://`/`agent://`/`prompt://`/`skill://`/`answer://` registries and catalog-first `run://` bundle loading. Add universal `pushState` deep URLs, server-side Web URL `PermissionBroker` gating, the run detail stepper with keybindings, trace and telemetry viewers and full Info and Runs tabs.
+4. **Phase 5C-2 (next: editors and saved filters).** Implement the dual-mode Config and YAML editor with `/lint` and commit-on-save, Prompts, Answers and Skills catalog editors, catalog-backed Saved Filters and Judge version progression.

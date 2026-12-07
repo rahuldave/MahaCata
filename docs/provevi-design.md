@@ -256,11 +256,18 @@ Decided on 2026-11-05. An experiment and an agent are different things. An exper
 5. **provrun pins the experiment** through the run's catalog, as it pins an input. It records `experiment`, `experiment_pin`, `experiment_sha256` and, when set, `experiment_app` and `experiment_type` in `run_created`. When a run names an `app`, `run_created` also records `app` and `app_sha256` (the digest of the catalog's app record).
 6. **provevi keeps each version that the runs report.** `prove experiment show` lists the versions and the runs of each. `prove experiments` can filter by `--app` or `--type`, and `SqliteStore.comparable_experiments()` finds experiments that share the same `app` or `type`. `prove verify --config` reads the experiment at the pin and checks its hash.
 
-### An agent
+### An agent and a model
 
 1. **An agent has no URL before promotion.** Its class and version come from the runs in the store, and nothing goes into the catalog. `prove agents` lists the classes, and `prove agent show` lists the versions and their runs.
-2. **An agent is promoted when something else reuses it.** Its spec is written and committed at `agent://org/team/env/project/name`, as `model://` registers a model. A run file then names it, and provrun pins it. Promotion is not built.
+2. **Promotion writes catalog manifests (planned, not built yet).** A promoted agent has a committed manifest at `agent://org/domain/env/name` that references pinned `model://`, `prompt://` and `skill://` URIs. A registered model has a committed manifest at `model://org/domain/env/provider/name` that binds the provider, pinned snapshot ID, pricing and tenant rules.
 3. **A run records its spec's hash either way.** So the runs from before a promotion match the promoted version by hash.
+
+### Catalog-addressed run bundles
+
+This design is planned and not built yet. Today, `verify_run()` and UI readers still look up local run folders when a caller passes a folder path. Under the catalog-of-everything design:
+
+1. `provevi_runs` already records the unpinned `bundle_uri` and committed `pinned_bundle` URI (`run://org/domain/env/<run_id>?at=commit:<id>`).
+2. `verify_run(..., require_bundle=True)`, `provevi.mlflow_copy` and `provui` read `evidence/`, `inputs/manifest.json` and `output/` directly from `pinned_bundle` through `cat.fs()`. They do not expect a local `--runs-root/<run_id>` folder.
 
 Before this, provevi called each agent class an experiment. Version 2 of the store's schema moves those rows to the agent tables, and `prove runs --agent` replaces `prove runs --experiment` for them.
 
@@ -300,6 +307,7 @@ Writing belongs to provrun, so the provevi command, `prove`, only reads, checks 
 | `verify RUN` | Checks the hash chain, the manifest, the outputs and the committed bundle. |
 | `export RUN --to URI` | Copies a run to another driver, for example from `file` to `sqlite`. |
 | `ui` | Opens a viewer, for example `mlflow ui` on the MLflow driver. |
+| `assess`, `pairwise`, `elo`, `summary` | Records and queries assessments, blind pairwise votes, Elo ratings and filtered cost and score rollups. |
 
 The command does not take in an agent's files after the fact. That import runs at the end of a run, inside provrun.
 

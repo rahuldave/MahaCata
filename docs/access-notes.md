@@ -209,8 +209,9 @@ The GitHub driver reads the content of a Git LFS file through the Git LFS batch 
 4. **The lifecycle spots and the hooks. Done.** The catalog runs each operation through its spots. The proxy configuration and the entry points come in, with two hooks, `provcat.log` and `provcat.logical_only`. Nothing changes for users who have no hooks file. The catalog pins before a fetch only where the driver already did, and cache layers are not built yet.
 5. **The fsspec file system. Done.** `catalog.fs()` gives the adapter, with a pin at open. The logical schemes register as fsspec protocols. A read fetches the whole pinned file at open, and the cache of blocks is not built yet. A bucket without versioning cannot be opened, because it has no version to pin.
 6. **provrun on the hooks.** The broker becomes a gate hook, and the evidence becomes a recorder hook. The agent moves to its own process or container, and undeclared opens go from it to the provrun process. This step changes provrun, so it needs agreement on provrun's design first. provrun now reads pinned physical URIs to check a bundle, so a gate that refuses physical URIs would stop it.
+7. **`fsspec` folder operations and transactional commits (planned, not built yet).** Add `fs.pin()`, `fs.commit()`, `with fs.transaction(commit_folder=...):` and recursive `get`, `put`, `copy` and `rm` to `CatalogFileSystem` (`provcat.fs`). Preserve `?at=commit:` selectors on all child URIs across `s3`, `gcs`, `azure` and `lakefs`. `LocalStore` (`driver: file`) stays unversioned; local workspaces that need commits run lakeFS over a filesystem blockstore. Workspaces that register data schemes with `fsspec` use implementation-neutral names such as `dataset://` (superseding earlier `data+table://` examples above; bare `data://` still works through `Catalog` and `cat.fs(register=False)`), keeping physical formats in YAML or `etcd` targets.
 
-Steps 1 to 3 do not depend on each other. Step 5 needs step 4, and step 6 needs steps 4 and 5.
+Steps 1 to 3 do not depend on each other. Step 5 needs step 4, step 6 needs steps 4 and 5, and step 7 extends step 5.
 
 ## Decisions
 
