@@ -921,3 +921,156 @@ export interface EvalPairwiseResponse {
   next_pair: EvalBlindPair | null;
   grant_id: string;
 }
+
+export interface EvalFilters {
+  question?: string;
+  model?: string;
+  setup?: string;
+  input?: string;
+  status?: string;
+  judge?: string;
+  verdict?: string;
+  disagree?: string;
+  elo_status?: string;
+}
+
+export interface EvalRunInputItem {
+  seq?: number;
+  uri: string;
+  pinned?: string | null;
+  sha256?: string | null;
+  agent_path?: string | null;
+  redacted: boolean;
+  grant_id?: string;
+  policy?: string;
+}
+
+export interface EvalRunItem {
+  run_id: string;
+  run_kind?: string;
+  parent_run?: string | null;
+  depends_on_runs?: string[];
+  agent_id: string | null;
+  setup: string;
+  model: string;
+  experiment_id: string | null;
+  status: string | null;
+  actor: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  latency_ms: number | null;
+  pinned_bundle?: string | null;
+  model_pinned?: string | null;
+  prompt_pinned?: string | null;
+  question_key: string;
+  tokens: {
+    input_tokens: number;
+    output_tokens: number;
+    cached_tokens: number;
+    reasoning_tokens: number;
+  };
+  cost_usd: number;
+  saved_cache_cost_usd: number;
+  inputs: EvalRunInputItem[];
+  scores: Record<string, number>;
+  composite_score: number | null;
+  assessments: EvalAssessment[];
+  disagree: boolean;
+  elo_votes: number;
+  bodies_redacted: boolean;
+  prompt: string | null;
+  instructions: string | null;
+  output: string | null;
+}
+
+export interface EvalRunsResponse {
+  runs: EvalRunItem[];
+  total: number;
+  facets: {
+    questions: string[];
+    models: string[];
+    setups: string[];
+    inputs: string[];
+    statuses: string[];
+    judges: string[];
+  };
+  dag_edges: Array<{ from: string; to: string }>;
+  win_matrix: Record<string, Record<string, { wins: number; losses: number; ties: number }>>;
+  grant_id: string;
+}
+
+export interface EvalTraceSpan {
+  seq: number | null;
+  type: string;
+  component: string | null;
+  time: string | null;
+  offset_ms: number;
+  duration_ms: number | null;
+  span_id: string | null;
+  parent_span_id: string | null;
+  model: string | null;
+  tool: string | null;
+  finish_reason: string | null;
+  payload_sha: string | null;
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
+  reasoning_tokens?: number;
+  cost_usd?: number;
+  saved_cache_cost_usd?: number;
+  messages?: unknown;
+}
+
+export interface EvalRunTraceResponse {
+  run_id: string;
+  status: string | null;
+  agent_id: string | null;
+  model: string;
+  trace_id: string | null;
+  spans: EvalTraceSpan[];
+  totals: {
+    input_tokens: number;
+    output_tokens: number;
+    cached_tokens: number;
+    reasoning_tokens: number;
+    cost_usd: number;
+    saved_cache_cost_usd: number;
+  };
+  messages_included: boolean;
+  messages_redacted: boolean;
+  mlflow: { configured: boolean; tracking_uri: string | null };
+  grant_id: string;
+}
+
+export interface EvalJudgeTraceEntry {
+  run_id: string;
+  redacted: boolean;
+  reason?: string;
+  status?: string | null;
+  agent_id?: string | null;
+  model?: string;
+  trace_id?: string | null;
+  spans?: EvalTraceSpan[];
+  totals?: EvalRunTraceResponse["totals"];
+  messages_included?: boolean;
+  messages_redacted?: boolean;
+  mlflow?: { configured: boolean; tracking_uri: string | null };
+}
+
+export interface EvalJudgeTraceResponse {
+  run_id: string;
+  judge_traces: EvalJudgeTraceEntry[];
+  grant_id: string;
+}
+
+export interface LintIssue {
+  severity: "error" | "warning";
+  path: string;
+  message: string;
+}
+
+export interface LintResultResponse {
+  ok: boolean;
+  issues: LintIssue[];
+  grant_id: string;
+}

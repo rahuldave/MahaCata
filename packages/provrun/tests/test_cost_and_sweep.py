@@ -474,11 +474,15 @@ def test_sweep_dag_gap_fill_judge_and_cli_end_to_end(tmp_path: Path, monkeypatch
             on_cell=lambda c: seen_cells.append(f"{c.setup}:{c.question}:{c.skipped}"),
         )
         assert res1.completed == 4 and res1.executed == 4 and res1.skipped == 0 and res1.failed == 0
-        assert len(seen_cells) == 4 and res1.total_cost_usd >= 0.0
+        assert res1.dag_run_id is not None and len(seen_cells) == 4 and res1.total_cost_usd >= 0.0
+        dag_row = store.run(res1.dag_run_id)
+        assert dag_row is not None and dag_row["run_kind"] == "dag"
+        assert verify_run(runs_root / res1.dag_run_id, catalog=cat, store=store, require_bundle=True).ok is True
         q2_cell = next(c for c in res1.cells if c.question == "q2")
         q1_cell = next(c for c in res1.cells if c.question == "q1" and c.setup == q2_cell.setup)
-        assert q2_cell.parent_run == q1_cell.run_id and q2_cell.pinned_bundle is not None
-        assert store.child_runs(q1_cell.run_id) == [q2_cell.run_id]
+        assert q2_cell.parent_run == res1.dag_run_id and q2_cell.depends_on_runs == (q1_cell.run_id,)
+        assert q2_cell.pinned_bundle is not None
+        assert set(store.child_runs(res1.dag_run_id)) == {c.run_id for c in res1.cells}
         # Verify q2 staged q1's pinned bundle response.txt and verifies cleanly!
         q2_inputs = store.inputs(q2_cell.run_id)
         assert any("output/response.txt" in inp["uri"] for inp in q2_inputs)

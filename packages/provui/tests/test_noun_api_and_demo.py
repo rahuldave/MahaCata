@@ -122,7 +122,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                     "/audit",
                     "/systems",
                 ):
-                    spa_resp = await client.get(spa_path)
+                    spa_resp = await client.get(spa_path, headers=headers)
                     assert spa_resp.status_code == 200 and "MahaCata UI" in spa_resp.text
                 assert (await client.get("/api/v1/unknown-route", headers=headers)).status_code == 404
 

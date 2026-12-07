@@ -11,7 +11,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from provevi import (
@@ -20,6 +20,7 @@ from provevi import (
     ProveviError,
     SqliteStore,
     TelemetryPolicy,
+    read_bundle_file,
     replay,
     shown_at,
     verify_run,
@@ -256,24 +257,43 @@ def _safe_run_folder(store: SqliteStore, run_id: str) -> Path | None:
     return folder
 
 
-def _safe_payload_bytes(store: SqliteStore, run_id: str, sha256: str) -> bytes | None:
-    """Read and SHA-256 verify one payload confined inside run_folder/evidence/payloads."""
+def _safe_payload_bytes(
+    store: SqliteStore,
+    run_id: str,
+    sha256: str,
+    *,
+    catalog: Any = None,
+) -> bytes | None:
+    """Read and SHA-256 verify one payload from local run_folder, falling back to pinned_bundle."""
     run_folder = _safe_run_folder(store, run_id)
-    if run_folder is None:
-        return None
-    payloads_dir = run_folder / "evidence" / "payloads"
-    if payloads_dir.is_symlink() or not payloads_dir.is_dir():
-        return None
-    target = payloads_dir / sha256
-    if target.is_symlink():
-        return None
-    resolved = target.resolve()
-    if not resolved.is_relative_to(payloads_dir.resolve()) or not resolved.is_file():
-        return None
-    raw = resolved.read_bytes()
-    if sha256_bytes(raw) != sha256:
-        raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
-    return raw
+    if run_folder is not None:
+        payloads_dir = run_folder / "evidence" / "payloads"
+        if payloads_dir.is_symlink() or not payloads_dir.is_dir():
+            return None
+        target = payloads_dir / sha256
+        if target.is_symlink():
+            return None
+        resolved = target.resolve()
+        if not resolved.is_relative_to(payloads_dir.resolve()) or not resolved.is_file():
+            return None
+        raw = resolved.read_bytes()
+        if sha256_bytes(raw) != sha256:
+            raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
+        return raw
+    row = store.run(run_id)
+    pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
+    if isinstance(pinned, str) and pinned and catalog is not None:
+        try:
+            raw = read_bundle_file(catalog, pinned, f"evidence/payloads/{sha256}")
+            if raw is not None:
+                if sha256_bytes(raw) != sha256:
+                    raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
+                return raw
+        except HTTPException:
+            raise
+        except Exception:  # pragma: no cover - bundle read fallback
+            pass
+    return None
 
 
 def _decode_utf8_preview(chunk: bytes, *, max_bytes: int, truncated: bool) -> tuple[bool, str | None]:
@@ -700,9 +720,10 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         sha256: str,
         request: Request,
         max_bytes: int = Query(default=262144, ge=64, le=1048576),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Fetch one SHA-256 verified evidence payload confined to run_folder/evidence/payloads."""
+        """Fetch one SHA-256 verified evidence payload catalog-first or from local evidence/payloads."""
         safe_id = _validate_run_id(run_id)
         clean_sha = sha256.strip().lower()
         if not _SHA256_RE.fullmatch(clean_sha):
@@ -713,7 +734,12 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         with _domain_errors():
             if store.run(safe_id) is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
-            raw_bytes = _safe_payload_bytes(store, safe_id, clean_sha)
+            cat_opt = None
+            try:
+                cat_opt = _open_confined_catalog(request, principal)
+            except Exception:  # pragma: no cover - defensive catalog fallback
+                cat_opt = None
+            raw_bytes = _safe_payload_bytes(store, safe_id, clean_sha, catalog=cat_opt)
         if raw_bytes is None:
             raise HTTPException(status_code=404, detail=f"no payload {clean_sha} for run {safe_id}")
         try:
@@ -745,9 +771,10 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         request: Request,
         download: bool = Query(default=False),
         max_bytes: int = Query(default=131072, ge=64, le=1048576),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> Any:
-        """Preview or download one recorded output artifact confined inside run_folder/output."""
+        """Preview or download one recorded output artifact catalog-first or from run_folder/output."""
         safe_id = _validate_run_id(run_id)
         rel = _request_output_rel_path(artifact_path)
         if rel is None:
@@ -755,8 +782,11 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
+        bundle_bytes: bytes | None = None
+        target: Path | None = None
         with _domain_errors():
-            if store.run(safe_id) is None:
+            row = store.run(safe_id)
+            if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
             record = store.read_run(safe_id)
             recorded_meta: dict[str, Any] | None = None
@@ -771,22 +801,38 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             if recorded_meta is None:
                 raise HTTPException(status_code=404, detail=f"no recorded output {rel!r} for run {safe_id}")
             run_folder = _safe_run_folder(store, safe_id)
-            target = _safe_output_file(run_folder, rel)
-            if target is None:
-                raise HTTPException(status_code=404, detail=f"output file {rel!r} is unavailable on this server")
-            file_size = target.stat().st_size
+            if run_folder is not None:
+                target = _safe_output_file(run_folder, rel)
+                if target is None:
+                    raise HTTPException(status_code=404, detail=f"output file {rel!r} is unavailable on this server")
+                file_size = target.stat().st_size
+            else:
+                pinned_bundle = row.get("pinned_bundle")
+                if isinstance(pinned_bundle, str) and pinned_bundle:
+                    try:
+                        cat_opt = _open_confined_catalog(request, principal)
+                        bundle_bytes = read_bundle_file(cat_opt, pinned_bundle, f"output/{rel}")
+                    except Exception:  # pragma: no cover - defensive bundle read fallback
+                        bundle_bytes = None
+                if bundle_bytes is None:
+                    raise HTTPException(status_code=404, detail=f"output file {rel!r} is unavailable on this server")
+                file_size = len(bundle_bytes)
 
         if download:
-            return FileResponse(
-                path=target,
-                media_type="application/octet-stream",
-                headers={
-                    "Content-Disposition": _content_disposition_attachment(Path(rel).name),
-                    "X-Content-Type-Options": "nosniff",
-                },
-            )
-        with target.open("rb") as fh:
-            chunk = fh.read(max_bytes + 4)
+            headers = {
+                "Content-Disposition": _content_disposition_attachment(Path(rel).name),
+                "X-Content-Type-Options": "nosniff",
+            }
+            if bundle_bytes is not None:
+                return Response(content=bundle_bytes, media_type="application/octet-stream", headers=headers)
+            assert target is not None
+            return FileResponse(path=target, media_type="application/octet-stream", headers=headers)
+        if bundle_bytes is not None:
+            chunk = bundle_bytes[: max_bytes + 4]
+        else:
+            assert target is not None
+            with target.open("rb") as fh:
+                chunk = fh.read(max_bytes + 4)
         truncated = file_size > max_bytes
         is_text, text = _decode_utf8_preview(chunk, max_bytes=max_bytes, truncated=truncated)
         return {
@@ -846,7 +892,10 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                     _assert_safe_store(cat_check, uri_item)
 
             run_folder = _safe_run_folder(store, safe_id)
-            if run_folder is None:
+            effective_pinned = bundle_uri or (
+                row.get("pinned_bundle") if isinstance(row.get("pinned_bundle"), str) else None
+            )
+            if run_folder is None and not effective_pinned:
                 return {
                     "run_id": safe_id,
                     "ok": False,
@@ -857,6 +906,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                     "require_bundle": body.require_bundle,
                     "grant_id": grant.id,
                 }
+            verify_target = run_folder if run_folder is not None else Path(safe_id)
 
             def _cat_opener():
                 """Open the configured catalog with unrooted file:// stores blocked."""
@@ -864,7 +914,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
 
             result = await asyncio.to_thread(
                 verify_run,
-                run_folder,
+                verify_target,
                 catalog=_cat_opener,
                 bundle=bundle_uri,
                 require_bundle=body.require_bundle,
@@ -874,7 +924,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         out = result.to_dict()
         out["problems"] = _sanitize_problems(
             out["problems"],
-            run_folder=run_folder,
+            run_folder=verify_target,
             store_path=store.path,
             catalog_source=getattr(request.app.state, "catalog_source", None),
             catalog_cache=getattr(request.app.state, "catalog_cache", None),

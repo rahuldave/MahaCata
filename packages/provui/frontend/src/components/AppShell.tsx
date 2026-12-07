@@ -285,6 +285,8 @@ export function AppShell({
             <EvalWorkbenchView
               initialTab={route.evalTab}
               initialExperiment={route.evalExperiment}
+              initialRunId={route.evalRunId}
+              initialFilters={route.evalFilters}
               defaultOrg={session.principal.org}
               defaultActor={session.principal.actor}
               mlflowConfigured={Boolean(health?.mlflow_configured)}

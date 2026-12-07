@@ -11,7 +11,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from provcat import ConfigError as ProvcatConfigError
 from provcat import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
@@ -37,6 +37,7 @@ from .jobs import JobStore, JobSupervisor
 from .jobs_api import jobs_api_router
 from .noun_api import noun_api_router
 from .tours import get_tour, list_tours
+from .web_guard import PUBLIC_WEB_PATHS, _canonical_segments, guard_web_request, verify_web_route_coverage
 
 __all__ = ["AppConfig", "create_app", "create_app_from_env"]
 
@@ -276,20 +277,38 @@ def _mount_frontend(app: FastAPI, frontend_dist: Path) -> None:
         return
 
     @app.get("/", include_in_schema=False)
-    async def spa_root() -> FileResponse:
-        """Serve the frontend SPA entry point."""
+    async def spa_root(request: Request) -> Response:
+        """Serve the frontend SPA entry point after Web URL PermissionBroker checks."""
+        denied = await guard_web_request(request)
+        if denied is not None:
+            return denied
         return FileResponse(index_file)
 
-    async def spa_fallback(full_path: str) -> FileResponse:
-        """Serve a safe static asset under frontend_dist or fall back to index.html."""
+    async def spa_fallback(full_path: str, request: Request) -> Response:
+        """Serve a safe static asset under frontend_dist or gated index.html fallback."""
         if "\x00" in full_path:
             raise HTTPException(status_code=404, detail="not found")
         trimmed = full_path.lstrip("/")
         head = trimmed.split("/", 1)[0]
         if head in _RESERVED_PREFIXES:
             raise HTTPException(status_code=404, detail="not found")
-        candidate = (dist_root / trimmed).resolve()
-        if candidate.is_relative_to(dist_root) and candidate.is_file():
+        norm_segs = _canonical_segments(request.url.path or "/")
+        if norm_segs and norm_segs[0] in _RESERVED_PREFIXES:
+            raise HTTPException(status_code=404, detail="not found")
+        candidate = (dist_root / Path(*norm_segs)).resolve() if norm_segs else index_file
+        if candidate != index_file and candidate.is_relative_to(dist_root) and candidate.is_file():
+            rel_parts = candidate.relative_to(dist_root).parts
+            is_public_static = (len(rel_parts) >= 2 and rel_parts[0] == "assets") or (
+                f"/{'/'.join(rel_parts)}" in PUBLIC_WEB_PATHS
+            )
+            if is_public_static:
+                return FileResponse(candidate)
+        if norm_segs and norm_segs[0] == "assets":
+            raise HTTPException(status_code=404, detail="not found")
+        denied = await guard_web_request(request)
+        if denied is not None:
+            return denied
+        if candidate != index_file and candidate.is_relative_to(dist_root) and candidate.is_file():
             return FileResponse(candidate)
         return FileResponse(index_file)
 
@@ -425,6 +444,7 @@ def create_app(
         app.include_router(extra)
 
     verify_route_guards(app)
+    verify_web_route_coverage()
     if frontend_dist is not None:
         _mount_frontend(app, frontend_dist)
     return app

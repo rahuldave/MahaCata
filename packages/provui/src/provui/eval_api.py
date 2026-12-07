@@ -11,13 +11,15 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from urllib.parse import unquote
+
 from provcat import ConfigError as ProvcatConfigError
-from provcat import NotFound, StoreError, UriError
-from provevi import LEVELS, ProveviError, SqliteStore
+from provcat import NotFound, StoreError, UriError, parse
+from provevi import LEVELS, ProveviError, SqliteStore, read_bundle_file
 from provevi.apps import read_app
 from provevi.evals import cohens_kappa, compute_elo, numeric_score, parse_assessment_value, percentile
 from provevi.sqlite import connect as sqlite_connect
-from provrun import ProvrunError, SweepSpec
+from provrun import ProvrunError, SweepSpec, lint_sweep_spec
 from provrun.access import Grant
 from provrun.spec import load_yaml
 
@@ -34,6 +36,7 @@ from .worker import (
     _METRIC_NAME_RE,
     _BlockedFileStore,
     _assert_sweep_confined,
+    _assert_uri_confined,
     _is_unrooted_file,
     _scrub_paths,
     _validate_safe_regex,
@@ -105,6 +108,14 @@ class EnqueueMlflowBatchPayload(BaseModel):
     run_ids: list[str] = Field(default_factory=list)
     experiment: str | None = None
     level: str | None = None
+
+
+class LintSweepPayload(BaseModel):
+    """Request body for POST /api/v1/evals/lint."""
+
+    sweep: dict[str, Any] | None = None
+    sweep_yaml: str | None = None
+    check_catalog: bool = True
 
 
 def _clean_opt(raw: str | None) -> str | None:
@@ -249,15 +260,28 @@ def _collect_target_resources(
             if owner not in all_rids:
                 all_rids.append(owner)
     for rid in all_rids:
-        # Check both bare run_id (Phase 3/4 convention) and run:// URI form.
+        # Check bare run_id, run://{run_id}, and canonical run://{org}/{domain}/{env}/{run_id}.
         _add(rid)
         _add(f"run://{rid}")
         row = store.run(rid)
-        if row is not None and isinstance(row.get("app_uri"), str) and row["app_uri"].strip():
-            _add(_normalize_app_uri(row["app_uri"]))
+        if row is not None:
+            org, domain, env = row.get("org"), row.get("domain"), row.get("env")
+            if org and domain and env:
+                _add(f"run://{org}/{domain}/{env}/{rid}")
+            if isinstance(row.get("app_uri"), str) and row["app_uri"].strip():
+                _add(_normalize_app_uri(row["app_uri"]))
     for exp_uri in _run_experiment_uris(store, all_rids):
         _add(exp_uri)
     return resources
+
+
+def _canon_no_sel(uri: str) -> str:
+    """Canonicalize, strip whitespace, and percent-decode a catalog URI with any ?at= selector removed."""
+    cleaned = uri.strip()
+    try:
+        return str(parse(cleaned).with_selector(None))
+    except UriError:
+        return unquote(cleaned).split("?", 1)[0].rstrip("/") or cleaned
 
 
 def _broker_check(request: Request, principal: Principal, *, action: str, resource: str) -> None:
@@ -393,7 +417,7 @@ def _filtered_summary(
         if app_set is not None and rid not in app_set:
             continue
         row = store.run(rid)
-        if row is None:  # pragma: no cover - concurrent deletion guard
+        if row is None or row.get("run_kind") == "dag":
             continue
         if org and row.get("org") != org:
             continue
@@ -611,12 +635,26 @@ def _filtered_summary(
     }
 
 
+def _try_open_catalog(request: Request, principal: Principal) -> Any:
+    """Best-effort open the request's provcat Catalog with unrooted file:// stores confined."""
+    try:
+        cat, _ = _open_catalog(request, principal)
+        for name, st in list(cat.stores.items()):
+            if _is_unrooted_file(st):
+                cat.stores[name] = _BlockedFileStore(name, {})
+        return cat
+    except Exception:
+        return None
+
+
 def _read_run_output_and_prompt(
     store: SqliteStore,
     runs_root: Path | None,
     run_id: str,
+    *,
+    catalog: Any = None,
 ) -> tuple[str | None, str | None]:
-    """Safely read a bounded output/response.txt snippet and prompt text for one run."""
+    """Safely read a bounded output/response.txt snippet (catalog-first) and prompt text for one run."""
     prompt_text: str | None = None
     try:
         rec = store.read_run(run_id)
@@ -629,10 +667,21 @@ def _read_run_output_and_prompt(
                 spec_doc = (ev.get("data") or {}).get("spec") or {}
                 raw_p = spec_doc.get("prompt")
                 if isinstance(raw_p, str):
-                    prompt_text = raw_p[:1000]
+                    prompt_text = raw_p[:4000]
                 break
     except ProveviError:  # pragma: no cover - defensive read fallback
         pass
+
+    # Catalog-first read from pinned run:// bundle so --runs-root may be empty or absent.
+    row = store.run(run_id)
+    pinned_bundle = row.get("pinned_bundle") if isinstance(row, dict) else None
+    if isinstance(pinned_bundle, str) and pinned_bundle and catalog is not None:
+        try:
+            raw = read_bundle_file(catalog, pinned_bundle, "output/response.txt")
+            if raw is not None:
+                return raw[:_MAX_SNIPPET_BYTES].decode("utf-8", errors="replace"), prompt_text
+        except Exception:
+            pass
 
     folder: Path | None = None
     if runs_root is not None:
@@ -662,6 +711,151 @@ def _read_run_output_and_prompt(
         return None, prompt_text
 
 
+def _read_payload_json(
+    store: SqliteStore,
+    runs_root: Path | None,
+    run_id: str,
+    digest: str,
+    *,
+    catalog: Any = None,
+) -> Any:
+    """Read a run payload by SHA-256 catalog-first, falling back to local disk."""
+    raw: bytes | None = None
+    row = store.run(run_id)
+    pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
+    if isinstance(pinned, str) and pinned and catalog is not None:
+        try:
+            raw = read_bundle_file(catalog, pinned, f"evidence/payloads/{digest}")
+        except Exception:  # pragma: no cover - fallback to local payload
+            raw = None
+    if raw is None:
+        try:
+            rec = store.read_run(run_id, folder=(runs_root / run_id / "evidence") if runs_root else None)
+            raw = rec.payload_bytes(digest)
+        except Exception:  # pragma: no cover - fallback to local payload
+            raw = None
+    if raw is None:
+        return None
+    text = raw[: _MAX_SNIPPET_BYTES * 2].decode("utf-8", errors="replace")
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _build_run_trace(
+    request: Request,
+    principal: Principal,
+    store: SqliteStore,
+    runs_root: Path | None,
+    run_id: str,
+    *,
+    include_messages: bool,
+    catalog: Any,
+) -> dict[str, Any]:
+    """Build a structured provevi trace tree for one run, gating message bodies independently."""
+    from datetime import datetime, timezone
+
+    row = store.run(run_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id!r}")
+    can_bodies = _can_eval_target(request, principal, action="evidence.bodies", store=store, run_ids=[run_id])
+    want_bodies = include_messages and can_bodies
+    messages_redacted = include_messages and not can_bodies
+
+    def _iso_ms(raw: Any) -> float | None:
+        """Convert ISO-8601 string to epoch milliseconds."""
+        if not isinstance(raw, str) or not raw:  # pragma: no cover - defensive timestamp guard
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp() * 1000.0
+        except ValueError:  # pragma: no cover - malformed timestamp guard
+            return None
+
+    spans: list[dict[str, Any]] = []
+    trace_id: str | None = None
+    totals = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_tokens": 0,
+        "reasoning_tokens": 0,
+        "cost_usd": 0.0,
+        "saved_cache_cost_usd": 0.0,
+    }
+    first_ts: float | None = None
+    for line in store.read_run(run_id).lines():
+        try:
+            ev = json.loads(line)
+        except ValueError:  # pragma: no cover - corrupt event line guard
+            continue
+        ev_type = str(ev.get("type") or "")
+        data = ev.get("data") or {}
+        if trace_id is None and isinstance(data.get("trace_id"), str):
+            trace_id = data["trace_id"]
+        ts_ms = _iso_ms(ev.get("time"))
+        if first_ts is None and ts_ms is not None:
+            first_ts = ts_ms
+        if ev_type not in {
+            "run_created",
+            "prompt_rendered",
+            "model_called",
+            "tool_called",
+            "trace_imported",
+            "run_completed",
+            "run_failed",
+        }:
+            continue
+        span_item: dict[str, Any] = {
+            "seq": ev.get("seq"),
+            "type": ev_type,
+            "component": ev.get("component"),
+            "time": ev.get("time"),
+            "offset_ms": round(ts_ms - first_ts, 2) if ts_ms is not None and first_ts is not None else 0.0,
+            "duration_ms": data.get("duration_ms") or data.get("elapsed_ms"),
+            "span_id": data.get("span_id"),
+            "parent_span_id": data.get("parent_span_id"),
+            "model": data.get("model"),
+            "tool": data.get("tool"),
+            "finish_reason": data.get("finish_reason"),
+            "payload_sha": ev.get("payload"),
+        }
+        if ev_type == "model_called":
+            for k in ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens"):
+                v = data.get(k)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    span_item[k] = v
+                    totals[k] += v
+            for k in ("cost_usd", "saved_cache_cost_usd"):
+                v = data.get(k)
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                    span_item[k] = round(float(v), 8)
+                    totals[k] += float(v)
+        if want_bodies and isinstance(ev.get("payload"), str):
+            span_item["messages"] = _read_payload_json(store, runs_root, run_id, ev["payload"], catalog=catalog)
+        spans.append(span_item)
+
+    totals["cost_usd"] = round(totals["cost_usd"], 8)
+    totals["saved_cache_cost_usd"] = round(totals["saved_cache_cost_usd"], 8)
+    mlflow_uri: str | None = request.app.state.mlflow_tracking_uri
+    return {
+        "run_id": run_id,
+        "status": row.get("status"),
+        "agent_id": row.get("agent_id"),
+        "model": _run_model_name(store, run_id),
+        "trace_id": trace_id,
+        "spans": spans,
+        "totals": totals,
+        "messages_included": want_bodies,
+        "messages_redacted": messages_redacted,
+        "mlflow": {
+            "configured": bool(mlflow_uri),
+            "tracking_uri": _redact_mlflow_tracking_uri(mlflow_uri) if mlflow_uri else None,
+        },
+    }
+
+
 def _resolve_target_run_ids(
     store: SqliteStore,
     run_ids: list[str],
@@ -678,7 +872,12 @@ def _resolve_target_run_ids(
     if experiment_lookup:
         for rid in store.runs_of_experiment(experiment_lookup):
             row = store.run(rid)
-            if row is not None and row.get("status") == "completed" and rid not in resolved:
+            if (
+                row is not None
+                and row.get("status") == "completed"
+                and row.get("run_kind") != "dag"
+                and rid not in resolved
+            ):
                 resolved.append(rid)
     if not resolved:
         raise HTTPException(status_code=400, detail="provide at least one valid run_id or experiment")
@@ -701,9 +900,10 @@ def _select_next_pair(
     candidate_ids = store.runs_of_experiment(experiment_lookup) if experiment_lookup else store.list_runs()
 
     eligible: list[dict[str, Any]] = []
+    cat = _try_open_catalog(request, principal)
     for rid in candidate_ids:
         row = store.run(rid)
-        if row is None or row.get("status") != "completed":
+        if row is None or row.get("status") != "completed" or row.get("run_kind") == "dag":
             continue
         agent = str(row.get("agent_id") or "")
         if "/judge-" in agent or agent.startswith("judge-"):
@@ -712,7 +912,7 @@ def _select_next_pair(
             continue
         if not _can_eval_target(request, principal, action="evidence.bodies", store=store, run_ids=[rid]):
             continue
-        output_text, prompt_text = _read_run_output_and_prompt(store, runs_root, rid)
+        output_text, prompt_text = _read_run_output_and_prompt(store, runs_root, rid, catalog=cat)
         if output_text is None:
             continue
         qkey = prompt_text or (row.get("experiment_id") or "default")
@@ -839,7 +1039,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if app_run_set is not None and rid not in app_run_set:
                 continue
             row = store.run(rid)
-            if row is None:  # pragma: no cover - concurrent deletion guard
+            if row is None or row.get("run_kind") == "dag":  # pragma: no cover - defensive check
                 continue
             if clean_org and row.get("org") != clean_org:
                 continue
@@ -986,6 +1186,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         if include_runs:
             sup: JobSupervisor | None = request.app.state.job_supervisor
             runs_root = sup.runs_root if sup is not None else None
+            cat = _try_open_catalog(request, principal)
             if clean_rid is not None:
                 rids = [clean_rid]
             elif exp_lookup is not None:
@@ -994,13 +1195,13 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 rids = store.list_runs()
             for rid in reversed(rids):
                 row = store.run(rid)
-                if row is None:  # pragma: no cover - concurrent deletion guard
+                if row is None or row.get("run_kind") == "dag":
                     continue
                 if not _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[rid]):
                     continue
                 san = _sanitize_run_row(row)
                 if _can_eval_target(request, principal, action="evidence.bodies", store=store, run_ids=[rid]):
-                    output_text, prompt_text = _read_run_output_and_prompt(store, runs_root, rid)
+                    output_text, prompt_text = _read_run_output_and_prompt(store, runs_root, rid, catalog=cat)
                     san["prompt"] = prompt_text
                     san["output"] = output_text
                 else:
@@ -1251,11 +1452,19 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if _is_unrooted_file(st):
                 cat.stores[name] = _BlockedFileStore(name, {})
         inherited_exp: str | None = None
-        if spec.app and spec.experiment is None:
+        if spec.app:
             try:
-                inherited_exp = read_app(cat, spec.app).app.default_experiment
-            except (ProveviError, UriError, ProvcatConfigError, StoreError, NotFound):
-                inherited_exp = None
+                _assert_uri_confined(cat, spec.app)
+            except ProvuiError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            canon_app = _canon_no_sel(spec.app)
+            _broker_check(request, principal, action="catalog.read", resource=canon_app)
+            _broker_check(request, principal, action="run.create", resource=canon_app)
+            if spec.experiment is None:
+                try:
+                    inherited_exp = read_app(cat, spec.app).app.default_experiment
+                except (ProveviError, UriError, ProvcatConfigError, StoreError, NotFound):
+                    inherited_exp = None
         try:
             _assert_sweep_confined(
                 cat,
@@ -1276,10 +1485,26 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             app=spec.app,
         )
         for allow_uri in spec.settings.allow:
-            _broker_check(request, principal, action="run.create", resource=_canonical_uri_str(allow_uri))
+            _broker_check(request, principal, action="run.create", resource=_canon_no_sel(allow_uri))
         for q in spec.questions:
             for inp in q.inputs:
-                _broker_check(request, principal, action="run.create", resource=_canonical_uri_str(inp.uri))
+                _broker_check(request, principal, action="run.create", resource=_canon_no_sel(inp.uri))
+        sweep_assets: list[str] = []
+        for setup in spec.setups:
+            if "://" in setup.model:
+                sweep_assets.append(setup.model)
+            if setup.instructions and "://" in setup.instructions:
+                sweep_assets.append(setup.instructions)
+            sweep_assets.extend(getattr(setup, "skills", ()))
+        for q in spec.questions:
+            if "://" in q.prompt:
+                sweep_assets.append(q.prompt)
+            if q.instructions and "://" in q.instructions:
+                sweep_assets.append(q.instructions)
+        for asset_uri in sweep_assets:
+            canon_asset = _canon_no_sel(asset_uri)
+            _broker_check(request, principal, action="catalog.read", resource=canon_asset)
+            _broker_check(request, principal, action="run.create", resource=canon_asset)
 
         try:
             rec = sup.enqueue_sweep(
@@ -1323,8 +1548,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _validate_safe_regex(payload.regex or "")
             except ProvuiError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+        clean_model = payload.model.strip() if isinstance(payload.model, str) else None
+        clean_instructions = payload.instructions.strip() if isinstance(payload.instructions, str) else None
         if payload.mode == "llm":
-            if not (payload.model or "").strip():
+            if not clean_model:
                 raise HTTPException(status_code=400, detail="llm mode requires a model identifier")
             if payload.backend not in _ALLOWED_JUDGE_BACKENDS:
                 raise HTTPException(
@@ -1333,14 +1560,41 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 )
             if payload.mock_response is not None and payload.backend != "litellm":
                 raise HTTPException(status_code=400, detail="mock_response is only supported for the litellm backend")
+            judge_assets = [u for u in (clean_model, clean_instructions) if isinstance(u, str) and "://" in u]
+            if judge_assets:
+                with _domain_errors():
+                    j_cat, _ = _open_catalog(request, principal)
+                for name, st in list(j_cat.stores.items()):
+                    if _is_unrooted_file(st):
+                        j_cat.stores[name] = _BlockedFileStore(name, {})
+                for j_uri in judge_assets:
+                    try:
+                        _assert_uri_confined(j_cat, j_uri)
+                    except ProvuiError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                    canon_j = _canon_no_sel(j_uri)
+                    _broker_check(request, principal, action="catalog.read", resource=canon_j)
+                    _broker_check(request, principal, action="run.create", resource=canon_j)
 
         explicit_exp, query_exp = _clean_exp_query(payload.experiment)
-        # Check explicit experiment before resolving runs so unauthorized callers receive 403 before 404.
+        # Check explicit experiment & caller run_ids before resolving so unauthorized callers get 403 before 404.
         if explicit_exp:
             _authorize_eval_target(request, principal, action="eval.write", store=store, experiment=explicit_exp)
             _authorize_eval_target(request, principal, action="evidence.bodies", store=store, experiment=explicit_exp)
             if payload.mode == "llm":
                 _authorize_eval_target(request, principal, action="run.create", store=store, experiment=explicit_exp)
+        if payload.run_ids:
+            pre_ids = [_validate_run_id(r) for r in payload.run_ids]
+            _authorize_eval_target(
+                request, principal, action="eval.write", store=store, run_ids=pre_ids, experiment=explicit_exp
+            )
+            _authorize_eval_target(
+                request, principal, action="evidence.bodies", store=store, run_ids=pre_ids, experiment=explicit_exp
+            )
+            if payload.mode == "llm":
+                _authorize_eval_target(
+                    request, principal, action="run.create", store=store, run_ids=pre_ids, experiment=explicit_exp
+                )
         target_ids = _resolve_target_run_ids(store, payload.run_ids, query_exp)
         _authorize_eval_target(
             request, principal, action="eval.write", store=store, run_ids=target_ids, experiment=explicit_exp
@@ -1361,9 +1615,9 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 mode=payload.mode,
                 contains=payload.contains,
                 regex=payload.regex,
-                model=payload.model,
+                model=clean_model,
                 backend=payload.backend,
-                instructions=payload.instructions,
+                instructions=clean_instructions,
                 mock_response=payload.mock_response,
                 scale_min=payload.scale_min,
                 scale_max=payload.scale_max,
@@ -1403,6 +1657,15 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _authorize_eval_target(
                     request, principal, action="evidence.bodies", store=store, experiment=explicit_exp
                 )
+        if payload.run_ids:
+            pre_ids = [_validate_run_id(r) for r in payload.run_ids]
+            _authorize_eval_target(
+                request, principal, action="evidence.export", store=store, run_ids=pre_ids, experiment=explicit_exp
+            )
+            if eff_level == "bodies":
+                _authorize_eval_target(
+                    request, principal, action="evidence.bodies", store=store, run_ids=pre_ids, experiment=explicit_exp
+                )
         target_ids = _resolve_target_run_ids(store, payload.run_ids, query_exp)
         _authorize_eval_target(
             request, principal, action="evidence.export", store=store, run_ids=target_ids, experiment=explicit_exp
@@ -1423,5 +1686,536 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"job": rec.to_public_dict(), "grant_id": grant.id}
+
+    @router.get("/runs")
+    @require("run.read", resource="*")
+    async def list_eval_runs(
+        request: Request,
+        experiment: str | None = Query(default=None),
+        question: str | None = Query(default=None),
+        model: str | None = Query(default=None),
+        setup: str | None = Query(default=None),
+        input_uri: str | None = Query(default=None, alias="input"),
+        status: str | None = Query(default=None),
+        judge: str | None = Query(default=None),
+        verdict: str | None = Query(default=None),
+        disagree: bool | None = Query(default=None),
+        elo_status: str | None = Query(default=None),
+        include_dag: bool = Query(default=False),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Return multi-axis filtered runs, facets, DAG edges and win matrix for the workbench."""
+        from datetime import datetime, timezone
+
+        store = _require_evidence(request)
+        exp_canon, exp_lookup = _clean_exp_query(experiment)
+        _authorize_eval_target(request, principal, action="run.read", store=store, experiment=exp_canon)
+
+        clean_q = _clean_opt(question)
+        clean_model = _clean_opt(model)
+        clean_setup = _clean_opt(setup)
+        clean_input = _clean_opt(input_uri)
+        clean_status = _clean_opt(status)
+        clean_judge = _clean_opt(judge)
+        clean_verdict = _clean_opt(verdict)
+        clean_elo = _clean_opt(elo_status)
+        if clean_elo is not None and clean_elo not in {"voted", "unvoted"}:
+            raise HTTPException(status_code=400, detail="elo_status must be 'voted' or 'unvoted'")
+
+        sup: JobSupervisor | None = request.app.state.job_supervisor
+        runs_root = sup.runs_root if sup is not None else None
+        cat = _try_open_catalog(request, principal)
+        broker: PermissionBroker = request.app.state.broker
+
+        candidate_ids = store.runs_of_experiment(exp_lookup) if exp_lookup else store.list_runs()
+        raw_votes = store.pairwise_votes(experiment=exp_canon)
+        allowed_votes: list[dict[str, Any]] = []
+        votes_by_run: dict[str, list[dict[str, Any]]] = {}
+        for v in raw_votes:
+            if not _can_eval_target(
+                request,
+                principal,
+                action="evidence.read",
+                store=store,
+                run_ids=[v["run_a"], v["run_b"]],
+                experiment=v.get("experiment_id"),
+            ):
+                continue
+            allowed_votes.append(v)
+            votes_by_run.setdefault(v["run_a"], []).append(v)
+            votes_by_run.setdefault(v["run_b"], []).append(v)
+
+        all_runs: list[dict[str, Any]] = []
+        facets: dict[str, set[str]] = {
+            "questions": set(),
+            "models": set(),
+            "setups": set(),
+            "inputs": set(),
+            "statuses": set(),
+            "judges": set(),
+        }
+        dag_edges: list[dict[str, str]] = []
+        run_setup_map: dict[str, str] = {}
+
+        for rid in reversed(candidate_ids):
+            row = store.run(rid)
+            if row is None:  # pragma: no cover - concurrent deletion guard
+                continue
+            rkind = str(row.get("run_kind") or "agent")
+            if not include_dag and rkind == "dag":
+                continue
+            if not _can_eval_target(request, principal, action="run.read", store=store, run_ids=[rid]):
+                continue
+
+            agent_id = str(row.get("agent_id") or "")
+            setup_name = agent_id.rsplit("/", 1)[-1] if "/" in agent_id else (agent_id or rid)
+            run_setup_map[rid] = setup_name
+            model_name = _run_model_name(store, rid)
+
+            # Inspect run_created & model_called events for prompt, instructions, model_pinned, tokens & cost.
+            prompt_text: str | None = None
+            instructions_text: str | None = None
+            model_pinned: str | None = None
+            prompt_pinned: str | None = None
+            in_t = out_t = cache_t = reas_t = 0
+            c_usd = s_usd = 0.0
+            try:
+                for line in store.read_run(rid).lines():
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:  # pragma: no cover - corrupt line guard
+                        continue
+                    etype = ev.get("type")
+                    d = ev.get("data") or {}
+                    if etype == "run_created":
+                        sp = d.get("spec") or {}
+                        if isinstance(sp.get("prompt"), str):
+                            prompt_text = sp["prompt"]
+                        if isinstance(sp.get("instructions"), str):
+                            instructions_text = sp["instructions"]
+                        if isinstance(d.get("model_pinned"), str):
+                            model_pinned = d["model_pinned"]
+                        if isinstance(d.get("prompt_pinned"), str):
+                            prompt_pinned = d["prompt_pinned"]
+                    elif etype == "model_called":
+                        for key_n, acc in (
+                            ("input_tokens", 0),
+                            ("output_tokens", 1),
+                            ("cached_tokens", 2),
+                            ("reasoning_tokens", 3),
+                        ):
+                            v = d.get(key_n)
+                            if isinstance(v, int) and not isinstance(v, bool):
+                                if acc == 0:
+                                    in_t += v
+                                elif acc == 1:
+                                    out_t += v
+                                elif acc == 2:
+                                    cache_t += v
+                                else:
+                                    reas_t += v
+                        cv = d.get("cost_usd")
+                        if isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(cv):
+                            c_usd += float(cv)
+                        sv = d.get("saved_cache_cost_usd")
+                        if isinstance(sv, (int, float)) and not isinstance(sv, bool) and math.isfinite(sv):
+                            s_usd += float(sv)
+            except ProveviError:  # pragma: no cover - defensive read fallback
+                pass
+
+            can_bodies = _can_eval_target(request, principal, action="evidence.bodies", store=store, run_ids=[rid])
+            prompt_lines = (prompt_text or "").strip().splitlines()
+            q_key = prompt_lines[0][:120] if (can_bodies and prompt_lines) else (row.get("experiment_id") or rid)
+            # Extract node slug from dotted child run IDs when present (run-... .setup.question[-hash]).
+            parts = rid.split(".")
+            if len(parts) == 3 and parts[2]:
+                q_key = re.sub(r"-[0-9a-f]{8}$", "", parts[2]) or parts[2]
+
+            # Independently check each referenced input URI through the same PermissionBroker.
+            raw_inputs = store.inputs(rid)
+            gated_inputs: list[dict[str, Any]] = []
+            input_uris_for_filter: list[str] = []
+            for inp in raw_inputs:
+                iuri = str(inp.get("uri") or "")
+                canon_in = _canon_no_sel(iuri)
+                ig = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=canon_in))
+                if ig.decision == "grant":
+                    gated_inputs.append({**inp, "redacted": False})
+                    input_uris_for_filter.append(iuri)
+                    facets["inputs"].add(canon_in)
+                else:
+                    gated_inputs.append(
+                        {
+                            "seq": inp.get("seq"),
+                            "uri": "<redacted>",
+                            "pinned": None,
+                            "sha256": None,
+                            "agent_path": inp.get("agent_path"),
+                            "redacted": True,
+                            "grant_id": ig.id,
+                            "policy": ig.policy,
+                        }
+                    )
+
+            # Assessments & disagreement check (gated by evidence.read).
+            can_ev = _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[rid])
+            asmts = store.assessments(run_id=rid) if can_ev else []
+            scores_by_metric: dict[str, list[float]] = {}
+            human_lbl: dict[str, str] = {}
+            judge_lbl: dict[str, str] = {}
+            judge_names: set[str] = set()
+            verdicts: set[str] = set()
+            for a in asmts:
+                m_name = str(a["name"])
+                val = a["value"]
+                meta = a.get("metadata") or {}
+                s_min = float(meta.get("scale_min", 0.0)) if isinstance(meta.get("scale_min"), (int, float)) else 0.0
+                s_max = float(meta.get("scale_max", 1.0)) if isinstance(meta.get("scale_max"), (int, float)) else 1.0
+                ns = numeric_score(val, scale_min=s_min, scale_max=s_max)
+                if ns is not None:
+                    scores_by_metric.setdefault(m_name, []).append(ns)
+                if val is not None:
+                    lbl = str(val).strip().lower()
+                    verdicts.add(lbl)
+                    if a["source"] == "human":
+                        human_lbl[m_name] = lbl
+                    elif a["source"] == "judge":
+                        judge_lbl[m_name] = lbl
+                        if a.get("created_by"):
+                            judge_names.add(str(a["created_by"]))
+                            facets["judges"].add(str(a["created_by"]))
+
+            mean_scores = {k: round(sum(v) / len(v), 4) for k, v in sorted(scores_by_metric.items()) if v}
+            composite = round(sum(mean_scores.values()) / len(mean_scores), 4) if mean_scores else None
+            has_disagree = any(human_lbl[m] != judge_lbl[m] for m in human_lbl if m in judge_lbl)
+
+            output_text: str | None = None
+            if can_bodies:
+                output_text, _ = _read_run_output_and_prompt(store, runs_root, rid, catalog=cat)
+
+            lat_ms: float | None = None
+            if row.get("started_at") and row.get("ended_at"):
+                try:
+                    t0 = datetime.fromisoformat(str(row["started_at"]).replace("Z", "+00:00"))
+                    t1 = datetime.fromisoformat(str(row["ended_at"]).replace("Z", "+00:00"))
+                    t0 = t0 if t0.tzinfo else t0.replace(tzinfo=timezone.utc)
+                    t1 = t1 if t1.tzinfo else t1.replace(tzinfo=timezone.utc)
+                    lat_ms = round(max(0.0, (t1 - t0).total_seconds() * 1000.0), 2)
+                except ValueError:  # pragma: no cover - malformed timestamp guard
+                    pass
+
+            deps = list(row.get("depends_on_runs") or [])
+            for d_rid in deps:
+                if _can_eval_target(request, principal, action="run.read", store=store, run_ids=[d_rid]):
+                    dag_edges.append({"from": d_rid, "to": rid})
+
+            facets["questions"].add(q_key)
+            facets["models"].add(model_name)
+            facets["setups"].add(setup_name)
+            facets["statuses"].add(str(row.get("status") or "unknown"))
+
+            # Apply multi-axis filters (never match redacted prompt bodies when evidence.bodies is denied).
+            allowed_prompt_match = (prompt_text or "").strip() if can_bodies else None
+            if clean_q and clean_q != q_key and (allowed_prompt_match is None or clean_q != allowed_prompt_match):
+                continue
+            if clean_model and model_name != clean_model:
+                continue
+            if clean_setup and clean_setup not in (setup_name, agent_id):
+                continue
+            if clean_input and not any(clean_input in u for u in input_uris_for_filter):
+                continue
+            if clean_status and str(row.get("status") or "") != clean_status:
+                continue
+            if clean_judge and clean_judge not in judge_names:
+                continue
+            if clean_verdict and clean_verdict.lower() not in verdicts:
+                continue
+            if disagree is True and not has_disagree:
+                continue
+            if disagree is False and has_disagree:
+                continue
+            run_votes = votes_by_run.get(rid, [])
+            if clean_elo == "voted" and not run_votes:
+                continue
+            if clean_elo == "unvoted" and run_votes:
+                continue
+
+            item = _sanitize_run_row(row)
+            item.update(
+                {
+                    "setup": setup_name,
+                    "model": model_name,
+                    "question_key": q_key,
+                    "model_pinned": model_pinned,
+                    "prompt_pinned": prompt_pinned,
+                    "latency_ms": lat_ms,
+                    "tokens": {
+                        "input_tokens": in_t,
+                        "output_tokens": out_t,
+                        "cached_tokens": cache_t,
+                        "reasoning_tokens": reas_t,
+                    },
+                    "cost_usd": round(c_usd, 8),
+                    "saved_cache_cost_usd": round(s_usd, 8),
+                    "inputs": gated_inputs,
+                    "scores": mean_scores,
+                    "composite_score": composite,
+                    "assessments": asmts,
+                    "disagree": has_disagree,
+                    "elo_votes": len(run_votes),
+                    "bodies_redacted": not can_bodies,
+                    "prompt": prompt_text if can_bodies else None,
+                    "instructions": instructions_text if can_bodies else None,
+                    "output": output_text if can_bodies else None,
+                }
+            )
+            all_runs.append(item)
+
+        # Build setup x setup pairwise win matrix for Info tab from authorized votes only.
+        win_matrix: dict[str, dict[str, dict[str, int]]] = {}
+        for v in allowed_votes:
+            sa = run_setup_map.get(v["run_a"])
+            sb = run_setup_map.get(v["run_b"])
+            if not sa or not sb or sa == sb:
+                continue
+            cell_ab = win_matrix.setdefault(sa, {}).setdefault(sb, {"wins": 0, "losses": 0, "ties": 0})
+            cell_ba = win_matrix.setdefault(sb, {}).setdefault(sa, {"wins": 0, "losses": 0, "ties": 0})
+            if v["winner"] == "a":
+                cell_ab["wins"] += 1
+                cell_ba["losses"] += 1
+            elif v["winner"] == "b":
+                cell_ab["losses"] += 1
+                cell_ba["wins"] += 1
+            else:
+                cell_ab["ties"] += 1
+                cell_ba["ties"] += 1
+
+        return {
+            "runs": all_runs,
+            "total": len(all_runs),
+            "facets": {k: sorted(v) for k, v in facets.items()},
+            "dag_edges": dag_edges,
+            "win_matrix": win_matrix,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/runs/{run_id}/trace")
+    @require("evidence.read", resource=from_path("run_id"))
+    async def get_run_trace(
+        run_id: str,
+        request: Request,
+        messages: bool = Query(default=False),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Return provevi span tree, token/cost telemetry, optional bodies and MLflow tab metadata."""
+        rid = _validate_run_id(run_id)
+        store = _require_evidence(request)
+        _authorize_eval_target(request, principal, action="evidence.read", store=store, run_ids=[rid])
+        sup: JobSupervisor | None = request.app.state.job_supervisor
+        runs_root = sup.runs_root if sup is not None else None
+        cat = _try_open_catalog(request, principal)
+        trace = _build_run_trace(request, principal, store, runs_root, rid, include_messages=messages, catalog=cat)
+        return {**trace, "grant_id": grant.id}
+
+    @router.get("/runs/{run_id}/judge-trace")
+    @require("evidence.read", resource=from_path("run_id"))
+    async def get_run_judge_trace(
+        run_id: str,
+        request: Request,
+        messages: bool = Query(default=False),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Return linked judge LLM traces for run_id, redacting any denied judge runs inline."""
+        rid = _validate_run_id(run_id)
+        store = _require_evidence(request)
+        _authorize_eval_target(request, principal, action="evidence.read", store=store, run_ids=[rid])
+        if store.run(rid) is None:
+            raise HTTPException(status_code=404, detail=f"unknown run {rid!r}")
+
+        judge_ids: list[str] = []
+        for a in store.assessments(run_id=rid):
+            jrid = (a.get("metadata") or {}).get("judge_run_id")
+            if isinstance(jrid, str) and jrid and jrid not in judge_ids:
+                judge_ids.append(jrid)
+        for child_id in store.child_runs(rid):
+            crow = store.run(child_id)
+            if crow is not None and crow.get("run_kind") != "dag" and child_id not in judge_ids:
+                judge_ids.append(child_id)
+
+        sup: JobSupervisor | None = request.app.state.job_supervisor
+        runs_root = sup.runs_root if sup is not None else None
+        cat = _try_open_catalog(request, principal)
+
+        traces: list[dict[str, Any]] = []
+        for jrid in judge_ids:
+            if store.run(jrid) is None:
+                continue
+            if not _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[jrid]):
+                traces.append({"run_id": jrid, "redacted": True, "reason": "access denied"})
+                continue
+            tr = _build_run_trace(request, principal, store, runs_root, jrid, include_messages=messages, catalog=cat)
+            traces.append({**tr, "redacted": False})
+        return {"run_id": rid, "judge_traces": traces, "grant_id": grant.id}
+
+    @router.get("/traces")
+    @require("evidence.read", resource="*")
+    async def list_eval_traces(
+        request: Request,
+        experiment: str | None = Query(default=None),
+        model: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List trace summaries across permitted runs with span counts, costs and judge links."""
+        store = _require_evidence(request)
+        exp_canon, exp_lookup = _clean_exp_query(experiment)
+        _authorize_eval_target(request, principal, action="evidence.read", store=store, experiment=exp_canon)
+        clean_model = _clean_opt(model)
+        sup: JobSupervisor | None = request.app.state.job_supervisor
+        runs_root = sup.runs_root if sup is not None else None
+        cat = _try_open_catalog(request, principal)
+
+        candidate_ids = store.runs_of_experiment(exp_lookup) if exp_lookup else store.list_runs()
+        items: list[dict[str, Any]] = []
+        for rid in reversed(candidate_ids):
+            if len(items) >= limit:
+                break
+            row = store.run(rid)
+            if row is None or row.get("run_kind") == "dag":  # pragma: no cover - defensive check
+                continue
+            if not _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[rid]):
+                continue
+            m_name = _run_model_name(store, rid)
+            if clean_model and m_name != clean_model:
+                continue
+            tr = _build_run_trace(request, principal, store, runs_root, rid, include_messages=False, catalog=cat)
+            j_ids = [
+                str((a.get("metadata") or {}).get("judge_run_id"))
+                for a in store.assessments(run_id=rid)
+                if isinstance((a.get("metadata") or {}).get("judge_run_id"), str)
+            ]
+            items.append(
+                {
+                    "run_id": rid,
+                    "agent_id": tr["agent_id"],
+                    "model": m_name,
+                    "status": tr["status"],
+                    "trace_id": tr["trace_id"],
+                    "span_count": len(tr["spans"]),
+                    "tool_calls": sum(1 for s in tr["spans"] if s["type"] == "tool_called"),
+                    "totals": tr["totals"],
+                    "judge_run_ids": sorted(set(j_ids)),
+                    "mlflow": tr["mlflow"],
+                }
+            )
+        return {"traces": items, "total": len(items), "grant_id": grant.id}
+
+    @router.post("/lint")
+    @require("catalog.read", resource="*")
+    async def lint_sweep(
+        payload: LintSweepPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Validate a sweep specification YAML or dict via shared provrun.lint_sweep_spec()."""
+        if (payload.sweep is None) == (payload.sweep_yaml is None):
+            raise HTTPException(status_code=400, detail="provide exactly one of sweep or sweep_yaml")
+        cat = _try_open_catalog(request, principal) if payload.check_catalog else None
+        if cat is not None:
+            for name, st in list(cat.stores.items()):
+                if _is_unrooted_file(st):
+                    cat.stores[name] = _BlockedFileStore(name, {})
+        source: str | dict[str, Any]
+        if payload.sweep_yaml is not None:
+            try:
+                parsed = load_yaml(payload.sweep_yaml)
+            except Exception:
+                source = payload.sweep_yaml
+            else:
+                if isinstance(parsed, dict) and isinstance(parsed.get("run"), dict):
+                    doc_copy = dict(parsed)
+                    run_copy = dict(parsed["run"])
+                    run_copy.setdefault("actor", principal.actor)
+                    doc_copy["run"] = run_copy
+                    source = doc_copy
+                else:
+                    source = payload.sweep_yaml
+        else:
+            doc_copy = dict(payload.sweep or {})
+            if isinstance(doc_copy.get("run"), dict):
+                run_copy = dict(doc_copy["run"])
+                run_copy.setdefault("actor", principal.actor)
+                doc_copy["run"] = run_copy
+            source = doc_copy
+        if cat is not None and isinstance(source, dict):
+            broker: PermissionBroker = request.app.state.broker
+            referenced_uris: list[str] = []
+            for top_key in ("experiment", "app"):
+                val = source.get(top_key)
+                if isinstance(val, str) and "://" in val:
+                    referenced_uris.append(val)
+            top_models = source.get("models")
+            if isinstance(top_models, str) and "://" in top_models:
+                referenced_uris.append(top_models)
+            elif isinstance(top_models, (list, tuple)):
+                for m_item in top_models:
+                    if isinstance(m_item, str) and "://" in m_item:
+                        referenced_uris.append(m_item)
+            raw_setups = source.get("setups")
+            if isinstance(raw_setups, (list, tuple)):
+                for setup_item in raw_setups:
+                    if not isinstance(setup_item, dict):
+                        continue
+                    for k in ("model", "instructions"):
+                        v = setup_item.get(k)
+                        if isinstance(v, str) and "://" in v:
+                            referenced_uris.append(v)
+                    setup_models = setup_item.get("models")
+                    if isinstance(setup_models, (list, tuple)):
+                        for m_item in setup_models:
+                            if isinstance(m_item, str) and "://" in m_item:
+                                referenced_uris.append(m_item)
+                    setup_skills = setup_item.get("skills")
+                    if isinstance(setup_skills, (list, tuple)):
+                        for sk in setup_skills:
+                            if isinstance(sk, str) and "://" in sk:
+                                referenced_uris.append(sk)
+            raw_questions = source.get("questions")
+            if isinstance(raw_questions, (list, tuple)):
+                for q_item in raw_questions:
+                    if not isinstance(q_item, dict):
+                        continue
+                    for k in ("prompt", "instructions"):
+                        v = q_item.get(k)
+                        if isinstance(v, str) and "://" in v:
+                            referenced_uris.append(v)
+                    q_inputs = q_item.get("inputs")
+                    if isinstance(q_inputs, (list, tuple)):
+                        for inp in q_inputs:
+                            if isinstance(inp, str) and "://" in inp:
+                                referenced_uris.append(inp)
+                            elif isinstance(inp, dict) and isinstance(inp.get("uri"), str) and "://" in inp["uri"]:
+                                referenced_uris.append(inp["uri"])
+            for raw_uri in referenced_uris:
+                canon_uri = _canon_no_sel(raw_uri)
+                d_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.read", resource=canon_uri)
+                )
+                if d_grant.decision != "grant":
+                    raise HTTPException(
+                        status_code=403,
+                        detail={
+                            "message": d_grant.reason or "access denied",
+                            "grant_id": d_grant.id,
+                            "policy": d_grant.policy,
+                        },
+                    )
+        result = lint_sweep_spec(source, catalog=cat)
+        return {**result.to_dict(), "grant_id": grant.id}
 
     return router

@@ -167,13 +167,16 @@ def evidence_capability(
                 if details["reasoning_tokens"] > 0:
                     usage_fields["reasoning_tokens"] = details["reasoning_tokens"]
                 priced_model = response.model_name or request_context.model.model_name
-                cost_info = estimate_call_cost(priced_model, **details)
+                custom_prices = getattr(ctx, "custom_prices", None)
+                cost_info = estimate_call_cost(priced_model, **details, custom_prices=custom_prices)
                 if (
                     not cost_info
                     and request_context.model.model_name
                     and priced_model != request_context.model.model_name
                 ):
-                    cost_info = estimate_call_cost(request_context.model.model_name, **details)
+                    cost_info = estimate_call_cost(
+                        request_context.model.model_name, **details, custom_prices=custom_prices
+                    )
                 step.data.update(usage_fields, **cost_info, finish_reason=response.finish_reason)
                 pieces.record(step.data)
                 # Every tool call the model asks for, valid or not. PydanticAI checks the
@@ -267,27 +270,26 @@ class PydanticAIBackend(InProcessBackend):
 
         from ..tools import RunDeps, ToolRegistry
 
-        sandbox = Sandbox(
-            SandboxConfig(
-                mounts=[
-                    Mount(host_path=run.input_dir, mount_point=run.agent_input, mode="ro"),
-                    Mount(
-                        host_path=run.output_dir,
-                        mount_point=run.agent_output,
-                        mode="rw",
-                        write_approval=False,
-                        read_approval=False,
-                    ),
-                    Mount(
-                        host_path=run.scratch_dir,
-                        mount_point=run.agent_scratch,
-                        mode="rw",
-                        write_approval=False,
-                        read_approval=False,
-                    ),
-                ]
-            )
-        )
+        mounts = [
+            Mount(host_path=run.input_dir, mount_point=run.agent_input, mode="ro"),
+            Mount(
+                host_path=run.output_dir,
+                mount_point=run.agent_output,
+                mode="rw",
+                write_approval=False,
+                read_approval=False,
+            ),
+            Mount(
+                host_path=run.scratch_dir,
+                mount_point=run.agent_scratch,
+                mode="rw",
+                write_approval=False,
+                read_approval=False,
+            ),
+        ]
+        if run.skills_dir is not None and run.skills_dir.is_dir():
+            mounts.append(Mount(host_path=run.skills_dir, mount_point=run.agent_skills, mode="ro"))
+        sandbox = Sandbox(SandboxConfig(mounts=mounts))
         registry = self._registry or ToolRegistry()
         toolsets = [FileSystemToolset(sandbox)]
         tools = registry.get(agent.tools)
@@ -313,8 +315,9 @@ class PydanticAIBackend(InProcessBackend):
             tel.policy if tel is not None else telemetry.TelemetryPolicy.deny_all()
         )
         listing = ", ".join(i.agent_path for i in run.inputs) or "none"
+        skills_note = f"\n[Skills, read-only: {', '.join(s.agent_path for s in run.skills)}]" if run.skills else ""
         prompt = (
-            f"[Inputs, read-only: {listing}]\n[Write results under {run.agent_output}; "
+            f"[Inputs, read-only: {listing}]{skills_note}\n[Write results under {run.agent_output}; "
             f"work under {run.agent_scratch}]\n\n{agent.prompt}"
         )
         ctx.recorder.emit(

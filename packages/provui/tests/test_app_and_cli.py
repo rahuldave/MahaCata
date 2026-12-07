@@ -98,23 +98,29 @@ async def test_core_endpoints_tours_and_spa_serving(tmp_path):
             health = await client.get("/healthz")
             assert health.status_code == 200 and health.json() == {"status": "ok"}
 
-            # SPA root, static asset, client fallback, reserved 404 and safe traversal fallback.
-            root = await client.get("/")
-            assert root.status_code == 200 and "MahaCata" in root.text
+            # Public static assets and /login stay accessible without a session.
             asset = await client.get("/assets/app.js")
             assert asset.status_code == 200 and "console.log" in asset.text
-            spa_route = await client.get("/workspace/runs")
-            assert spa_route.status_code == 200 and "MahaCata" in spa_route.text
+            login_page = await client.get("/login")
+            assert login_page.status_code == 200 and "MahaCata" in login_page.text
+            # Unauthenticated non-HTML gets 401; browser HTML redirects to /login?next=...
+            assert (await client.get("/")).status_code == 401
+            redir = await client.get("/evaluations", headers={"Accept": "text/html"}, follow_redirects=False)
+            assert redir.status_code == 302 and redir.headers["location"] == "/login?next=%2Fevaluations"
             assert (await client.get("/api/v1/does-not-exist")).status_code == 404
             assert (await client.get("http://test//api/v1/does-not-exist")).status_code == 404
             assert (await client.get("/foo%00bar")).status_code == 404
-            traversal = await client.get("/..%2Fsecret.txt")
-            assert traversal.status_code == 200 and "do-not-serve" not in traversal.text
 
-            # Sign in and exercise all Phase 1 guarded /api/v1 routes.
+            # Sign in and exercise SPA routes and all Phase 1 guarded /api/v1 routes.
             assert (
                 await client.post("/auth/login", json={"username": "alice", "password": "secret"})
             ).status_code == 200
+            root = await client.get("/")
+            assert root.status_code == 200 and "MahaCata" in root.text
+            spa_route = await client.get("/workspace/runs")
+            assert spa_route.status_code == 200 and "MahaCata" in spa_route.text
+            traversal = await client.get("/..%2Fsecret.txt")
+            assert traversal.status_code == 200 and "do-not-serve" not in traversal.text
 
             sys_health = await client.get("/api/v1/system/health")
             assert sys_health.status_code == 200

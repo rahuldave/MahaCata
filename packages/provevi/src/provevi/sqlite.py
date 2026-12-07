@@ -64,7 +64,7 @@ from .store import EvidenceStore, FileRunWriter, RunRecord, RunWriter
 __all__ = ["SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
 
 #: The schema version that this provevi writes.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _V1 = """
 CREATE TABLE provevi_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -253,6 +253,30 @@ CREATE TABLE provevi_pairwise (
 CREATE INDEX provevi_pairwise_exp ON provevi_pairwise (experiment_id, question_key)
 """
 
+_V5 = """
+ALTER TABLE provevi_runs ADD COLUMN run_kind TEXT NOT NULL DEFAULT 'agent';
+ALTER TABLE provevi_runs ADD COLUMN depends_on_runs TEXT;
+CREATE INDEX provevi_runs_kind ON provevi_runs (run_kind)
+"""
+
+
+def _v5_run_kind_and_deps(conn: sqlite3.Connection) -> None:
+    """Backfill run_kind and depends_on_runs from run_created events."""
+    rows = conn.execute(
+        "SELECT run_id, line FROM provevi_events WHERE type = 'run_created' ORDER BY time, run_id"
+    ).fetchall()
+    for run_id, line in rows:
+        try:
+            event = EvidenceEvent.from_line(line)
+        except (ValueError, TypeError):
+            continue
+        run = derive(event, None, False)["run"]
+        if run["run_kind"] != "agent" or run["depends_on_runs"] is not None:
+            conn.execute(
+                "UPDATE provevi_runs SET run_kind = ?, depends_on_runs = ? WHERE run_id = ?",
+                (run["run_kind"], run["depends_on_runs"], run_id),
+            )
+
 
 #: The steps that bring a schema to each version, from the one before it.
 #: Each is a list of statements, so a later step may hold a trigger. A step
@@ -263,6 +287,7 @@ MIGRATIONS = {
     2: [st.strip() for st in _V2.split(";") if st.strip()] + [_v2_versions],
     3: [st.strip() for st in _V3.split(";") if st.strip()] + [_v3_apps_and_types],
     4: [st.strip() for st in _V4.split(";") if st.strip()],
+    5: [st.strip() for st in _V5.split(";") if st.strip()] + [_v5_run_kind_and_deps],
 }
 
 #: The settings of a run kept in provevi_run_params, taken from run_created.
@@ -430,6 +455,14 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
         else None
     )
     exp_type = _text(d.get("experiment_type"))
+    raw_kind = _text(d.get("run_kind"))
+    run_kind = raw_kind if raw_kind in ("agent", "dag") else "agent"
+    raw_deps = d.get("depends_on_runs")
+    depends_on_runs = (
+        canonical(raw_deps)
+        if isinstance(raw_deps, list) and raw_deps and all(isinstance(x, str) and x for x in raw_deps)
+        else None
+    )
     values = {"agent": agent, "mode": d.get("mode"), **{k: spec.get(k) for k in PARAMS if k in spec}}
     if ending is not None:
         status, ended_at = ending.type.removeprefix("run_"), ending.time
@@ -450,6 +483,8 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
             "actor": created.actor if created is not None else None,
             "mode": d.get("mode"),
             "parent_run": d.get("parent_run"),
+            "run_kind": run_kind,
+            "depends_on_runs": depends_on_runs,
             "started_at": created.time if created is not None else None,
             "status": status,
             "ended_at": ended_at,
@@ -872,14 +907,18 @@ class SqliteStore(EvidenceStore):
         rows = self._query(
             "SELECT run_id, agent_id, spec_sha256, app_uri, app_sha256, experiment_id, experiment_pin, "
             "experiment_sha256, org, domain, env, actor, status, started_at, ended_at, parent_run, "
-            "mode, folder, last_hash, manifest_sha256, sealed_at, bundle_uri, pinned_bundle "
+            "run_kind, depends_on_runs, mode, folder, last_hash, manifest_sha256, sealed_at, "
+            "bundle_uri, pinned_bundle "
             "FROM provevi_runs WHERE run_id = ?",
             (run_id,),
         )
         if not rows:
             return None
         params = self._query("SELECT key, value FROM provevi_run_params WHERE run_id = ? ORDER BY key", (run_id,))
-        return {**dict(rows[0]), "params": {k: json.loads(v) for k, v in params}}
+        row = dict(rows[0])
+        raw_deps = row.get("depends_on_runs")
+        row["depends_on_runs"] = json.loads(raw_deps) if isinstance(raw_deps, str) and raw_deps else []
+        return {**row, "params": {k: json.loads(v) for k, v in params}}
 
     def access(
         self,
@@ -1126,11 +1165,14 @@ class SqliteStore(EvidenceStore):
             raise ProveviError(f"winner must be one of {', '.join(PAIRWISE_WINNERS)}, got {winner!r}")
         if run_a == run_b:
             raise ProveviError("pairwise vote requires two distinct run IDs")
-        row_a = self._query("SELECT experiment_id FROM provevi_runs WHERE run_id = ?", (run_a,))
+        row_a = self._query("SELECT experiment_id, run_kind FROM provevi_runs WHERE run_id = ?", (run_a,))
         if not row_a:
             raise RunNotFound(f"no run {run_a!r} in {self.path}")
-        if not self._query("SELECT 1 FROM provevi_runs WHERE run_id = ?", (run_b,)):
+        row_b = self._query("SELECT run_kind FROM provevi_runs WHERE run_id = ?", (run_b,))
+        if not row_b:
             raise RunNotFound(f"no run {run_b!r} in {self.path}")
+        if row_a[0]["run_kind"] == "dag" or row_b[0]["run_kind"] == "dag":
+            raise ProveviError("cannot record pairwise vote on a DAG coordinator run")
         exp_id = (
             experiment.split("?", 1)[0].removeprefix("experiment://").rstrip("/")
             if isinstance(experiment, str) and experiment.strip()
@@ -1240,7 +1282,7 @@ class SqliteStore(EvidenceStore):
         actor: str | None = None,  # Optional actor filter
     ) -> dict[str, Any]:  # Aggregated run counts, tokens, USD cost, latency percentiles, scores and agreement
         """Compute cross-run cost, token, latency, assessment score and Cohen's kappa rollups."""
-        clauses: list[str] = []
+        clauses: list[str] = ["r.run_kind != 'dag'"]
         args: list[Any] = []
         for col, val in (("r.org", org), ("r.domain", domain), ("r.env", env), ("r.actor", actor)):
             if val is not None:
@@ -1642,7 +1684,8 @@ class SqliteRunWriter(RunWriter):
             (
                 "UPDATE provevi_runs SET agent_id = ?, spec_sha256 = ?, app_uri = ?, app_sha256 = ?, "
                 "experiment_id = ?, experiment_pin = ?, experiment_sha256 = ?, org = ?, domain = ?, env = ?, "
-                "actor = ?, mode = ?, parent_run = ?, started_at = ? WHERE run_id = ?",
+                "actor = ?, mode = ?, parent_run = ?, run_kind = ?, depends_on_runs = ?, started_at = ? "
+                "WHERE run_id = ?",
                 (
                     run["agent_id"],
                     run["spec_sha256"],
@@ -1657,6 +1700,8 @@ class SqliteRunWriter(RunWriter):
                     run["actor"],
                     run["mode"],
                     run["parent_run"],
+                    run["run_kind"],
+                    run["depends_on_runs"],
                     run["started_at"],
                     self.run_id,
                 ),

@@ -48,7 +48,7 @@ from .identity import Principal
 from .jobs import JOB_KINDS, JOB_STATUSES, TERMINAL_STATUSES, JobSupervisor, _JOB_ID_RE
 from .noun_api import _normalize_exp_uri, _validate_run_id
 from .tours import get_tour
-from .worker import _assert_run_file_confined
+from .worker import _BlockedFileStore, _assert_run_file_confined, _assert_uri_confined, _is_unrooted_file
 
 __all__ = ["jobs_api_router"]
 
@@ -495,16 +495,33 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         except ProveviError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
-        # Open catalog to resolve inherited default_experiment and block unrooted host file:// stores.
+        # Open catalog, block unrooted host file:// stores, authorize app:// before read_app(), then confine.
+        broker: PermissionBroker = request.app.state.broker
         with _domain_errors():
             cat, _ = _open_catalog(request, principal)
+            for name, st in list(cat.stores.items()):
+                if _is_unrooted_file(st):
+                    cat.stores[name] = _BlockedFileStore(name, {})
+
             inherited_exp: str | None = None
-            if rf.app and rf.experiment is None:
+            if rf.app:
                 try:
-                    app_rec = read_app(cat, rf.app)
-                    inherited_exp = app_rec.app.default_experiment
-                except (ProveviError, UriError, ConfigError, StoreError, NotFound):
-                    inherited_exp = None
+                    _assert_uri_confined(cat, rf.app)
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from None
+                canon_app = _canonical_uri_str(rf.app).split("?", 1)[0].rstrip("/") or _canonical_uri_str(rf.app)
+                for app_action in ("catalog.read", "run.create"):
+                    app_grant = broker.decide_action(
+                        ActionRequest(principal=principal, action=app_action, resource=canon_app)
+                    )
+                    if not app_grant.granted:
+                        raise AccessForbiddenError(app_grant)
+                if rf.experiment is None:
+                    try:
+                        app_rec = read_app(cat, rf.app)
+                        inherited_exp = app_rec.app.default_experiment
+                    except (ProveviError, UriError, ConfigError, StoreError, NotFound):
+                        inherited_exp = None
 
             uri_checks: list[str] = [inp.uri for inp in rf.agent.inputs]
             uri_checks.extend(rf.settings.allow)
@@ -517,19 +534,32 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             except ProvuiError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from None
 
-        # Evaluate broker grants for every declared input, allow, app and experiment URI.
-        broker: PermissionBroker = request.app.state.broker
+        # Evaluate broker grants for every declared input, allow, asset, app and experiment URI.
         checked_resources = list(uri_checks)
+        asset_uris: list[str] = []
+        for field_val in (rf.agent.model, rf.agent.prompt, rf.agent.instructions):
+            if isinstance(field_val, str) and "://" in field_val:
+                asset_uris.append(field_val)
+        asset_uris.extend(rf.agent.skills)
+        checked_resources.extend(asset_uris)
         if rf.app:
             checked_resources.append(rf.app)
         preflight_grants: list[dict[str, Any]] = []
         for res_uri in checked_resources:
+            canon_res = _canonical_uri_str(res_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(res_uri)
             item_grant = broker.decide_action(
-                ActionRequest(principal=principal, action="run.create", resource=_canonical_uri_str(res_uri))
+                ActionRequest(principal=principal, action="run.create", resource=canon_res)
             )
             if not item_grant.granted:
                 raise AccessForbiddenError(item_grant)
             preflight_grants.append({"resource": res_uri, "decision": item_grant.decision, "policy": item_grant.policy})
+        for asset_uri in asset_uris:
+            canon_asset = _canonical_uri_str(asset_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(asset_uri)
+            read_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=canon_asset)
+            )
+            if not read_grant.granted:
+                raise AccessForbiddenError(read_grant)
 
         rf_dict = _run_file_to_dict(rf)
         effective_live = effective_policy.live_level()

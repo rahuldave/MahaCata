@@ -85,11 +85,14 @@ import json, sys, time, httpx
 port = sys.argv[1]
 base = f"http://127.0.0.1:{port}"
 with httpx.Client(base_url=base, timeout=30.0) as c:
-    # 1. Auth & core health
+    # 1. Auth, web URL guard & core health
     assert c.get("/healthz").json()["status"] == "ok"
+    assert c.get("/evaluations", headers={"Accept": "text/html"}, follow_redirects=False).status_code == 302
+    assert c.get("/evaluations", headers={"Accept": "application/json"}, follow_redirects=False).status_code == 401
     tok_resp = c.post("/auth/token", json={"username": "smoke", "password": "smoke-test-password-123"})
     assert tok_resp.status_code == 200, tok_resp.text
     hdrs = {"Authorization": f"Bearer {tok_resp.json()['access_token']}"}
+    assert c.get("/evaluations", headers=hdrs).status_code == 200
     me = c.get("/auth/me", headers=hdrs)
     assert me.status_code == 200 and me.json()["principal"]["org"] == "acme"
     health = c.get("/api/v1/system/health", headers=hdrs).json()
@@ -196,6 +199,21 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
             break
         time.sleep(0.25)
     assert jj["status"] == "completed", jj
+
+    # 5b. Phase 5C-1 Eval Runs list, trace, judge-trace & sweep linter
+    er = c.get("/api/v1/evals/runs", params={"experiment": wb_exp}, headers=hdrs)
+    assert er.status_code == 200 and er.json()["total"] >= 3, er.text
+    tr_run = er.json()["runs"][0]["run_id"]
+    tr_resp = c.get(f"/api/v1/evals/runs/{tr_run}/trace", headers=hdrs)
+    assert tr_resp.status_code == 200 and tr_resp.json()["run_id"] == tr_run, tr_resp.text
+    jt_resp = c.get(f"/api/v1/evals/runs/{rid}/judge-trace", headers=hdrs)
+    assert jt_resp.status_code == 200, jt_resp.text
+    lint_resp = c.post(
+        "/api/v1/evals/lint",
+        json={"sweep_yaml": "run:\n  org: acme\n  domain: eval\n  env: dev\nsetups:\n  - name: s1\n    backend: litellm\n    model: openai/gpt-4o-mini\nquestions:\n  - id: q1\n    prompt: Hi\n"},
+        headers=hdrs,
+    )
+    assert lint_resp.status_code == 200 and lint_resp.json()["ok"] is True, lint_resp.text
 
     # 6. Real repository walkthrough tour execution
     tr = c.post("/api/v1/tours/provcat-tutorial/run", json={"online": False}, headers=hdrs)

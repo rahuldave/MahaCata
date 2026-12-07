@@ -200,11 +200,12 @@ def _validate_web_store_options(driver: str, options: Mapping[str, Any]) -> dict
 
 
 def _canonical_uri_str(uri: str) -> str:
-    """Canonicalize a catalog URI string (stripping trailing slashes) for broker checks."""
+    """Canonicalize a catalog URI string (stripping whitespace/trailing slashes) for broker checks."""
+    cleaned = uri.strip()
     try:
-        return str(parse(uri))
+        return str(parse(cleaned))
     except UriError:
-        return uri.rstrip("/") or uri
+        return cleaned.rstrip("/") or cleaned
 
 
 def _canonical_resource(kind: str, uri: str) -> str:

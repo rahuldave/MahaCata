@@ -10,6 +10,7 @@ are reused without calling the model again.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from collections.abc import Callable
@@ -18,21 +19,22 @@ from pathlib import Path
 from typing import Any
 
 from provcat import Catalog
-from provevi import EvidenceStore, ProveviError, RunNotFound, SqliteStore, find_run, open_store, read_app
-from provevi.sqlite import spec_sha256
+from provevi import EvidenceStore, ProveviError, RunNotFound, SqliteStore, find_run
 from provevi.telemetry import load_yaml
 
-from .context import default_runs_root
 from .errors import RunFileError
-from .runner import input_name, run_agent
+from .executors import _parse_judge_score as _parse_judge_score
 from .spec import AgentSpec, InputSpec, RunSettings, _input, check_uri
 
 __all__ = [
+    "LintIssue",
+    "LintResult",
     "SweepCellResult",
     "SweepQuestion",
     "SweepResult",
     "SweepSetup",
     "SweepSpec",
+    "lint_sweep_spec",
     "run_judge_pass",
     "run_judge_pass_sync",
     "run_sweep",
@@ -342,6 +344,86 @@ class SweepSpec:
 
 
 @dataclass(frozen=True)
+class LintIssue:
+    """One error or warning reported by ``lint_sweep_spec()``."""
+
+    severity: str  # "error" or "warning"
+    path: str  # Section or dotted field path, e.g. "questions[1].depends_on"
+    message: str  # Human-readable diagnostic message
+
+    def to_dict(self) -> dict[str, str]:  # JSON-safe dict with severity, path and message
+        """Serialize this lint issue to a plain dictionary."""
+        return {"severity": self.severity, "path": self.path, "message": self.message}
+
+
+@dataclass(frozen=True)
+class LintResult:
+    """Structured result of ``lint_sweep_spec()`` shared across CLI and UI."""
+
+    ok: bool  # True when no issues have severity == "error"
+    issues: tuple[LintIssue, ...] = ()  # Ordered errors and warnings
+
+    def to_dict(self) -> dict[str, Any]:  # JSON-safe dict with ok and issues list
+        """Serialize this lint result to a plain dictionary."""
+        return {"ok": self.ok, "issues": [i.to_dict() for i in self.issues]}
+
+
+def lint_sweep_spec(
+    source: str | dict[str, Any],  # Raw YAML text or parsed sweep specification dict
+    *,
+    catalog: Catalog | None = None,  # Optional catalog used to verify referenced URIs resolve
+) -> LintResult:  # Structured lint result with ok flag and issues
+    """Validate a sweep specification (YAML syntax, DAG acyclicity, setups and optional catalog refs)."""
+    issues: list[LintIssue] = []
+    doc: Any
+    if isinstance(source, str):
+        try:
+            doc = load_yaml(source)
+        except Exception as exc:
+            return LintResult(ok=False, issues=(LintIssue("error", "$", f"invalid YAML: {exc}"),))
+    else:
+        doc = source
+
+    try:
+        spec = SweepSpec.from_dict(doc, where="sweep")
+    except RunFileError as exc:
+        return LintResult(ok=False, issues=(LintIssue("error", "$", str(exc)),))
+
+    if catalog is not None:
+        from provcat import ProvcatError
+
+        from .models import ModelResolver
+
+        mres = ModelResolver()
+        if spec.experiment:
+            try:
+                catalog.resolve(spec.experiment)
+            except ProvcatError as exc:
+                issues.append(LintIssue("error", "experiment", f"cannot resolve {spec.experiment}: {exc}"))
+        for idx, setup in enumerate(spec.setups):
+            if setup.model.startswith("model://"):
+                try:
+                    mres.resolve_model(catalog, setup.model, env=spec.settings.env, mode="lenient")
+                except Exception as exc:
+                    issues.append(LintIssue("error", f"setups[{idx}].model", str(exc)))
+            elif "model" in getattr(catalog.resolver, "specs", {}):
+                issues.append(
+                    LintIssue(
+                        "warning",
+                        f"setups[{idx}].model",
+                        f"bare model {setup.model!r} is unregistered; strict mode requires model://",
+                    )
+                )
+        for idx, q in enumerate(spec.questions):
+            for inp_idx, inp in enumerate(q.inputs):
+                try:
+                    catalog.resolve(inp.uri)
+                except ProvcatError as exc:
+                    issues.append(LintIssue("error", f"questions[{idx}].inputs[{inp_idx}]", str(exc)))
+    return LintResult(ok=not any(i.severity == "error" for i in issues), issues=tuple(issues))
+
+
+@dataclass(frozen=True)
 class SweepCellResult:
     """Outcome of one (setup, question) cell inside a sweep."""
 
@@ -351,7 +433,8 @@ class SweepCellResult:
     status: str  # completed, failed, cancelled, skipped_dependency
     run_id: str | None  # Executed or reused run ID, or None if skipped_dependency
     skipped: bool = False  # True when an existing completed run was reused via gap-fill
-    parent_run: str | None = None  # Primary upstream dependency run ID, if any
+    parent_run: str | None = None  # Parent DAG coordinator run ID, if any
+    depends_on_runs: tuple[str, ...] = ()  # Upstream dependency leaf run IDs staged into this cell
     pinned_bundle: str | None = None  # Committed bundle pin, if available
     output_path: str | None = None  # Local sealed response.txt path, if present
     cost_usd: float | None = None  # Estimated call cost for this cell, if known
@@ -367,6 +450,7 @@ class SweepCellResult:
             "run_id": self.run_id,
             "skipped": self.skipped,
             "parent_run": self.parent_run,
+            "depends_on_runs": list(self.depends_on_runs),
             "pinned_bundle": self.pinned_bundle,
             "cost_usd": self.cost_usd,
             "error": self.error,
@@ -384,10 +468,12 @@ class SweepResult:
     failed: int  # Cells that failed or were cancelled
     skipped_dependency: int  # Cells skipped because an upstream depends_on question failed
     total_cost_usd: float  # Sum of known USD costs across cells
+    dag_run_id: str | None = None  # Parent DAG coordinator run ID (run_kind="dag")
 
     def to_dict(self) -> dict[str, Any]:  # JSON-safe sweep summary and per-cell outcomes
         """Serialize the sweep summary and per-cell results to a JSON-safe dictionary."""
         return {
+            "dag_run_id": self.dag_run_id,
             "total_cells": len(self.cells),
             "completed": self.completed,
             "executed": self.executed,
@@ -411,37 +497,108 @@ def _find_existing_cell_run(
     parent_run: str | None,
     prompt: str,
     expected_inputs: tuple[tuple[str, str], ...],
+    catalog: Catalog | None = None,
+    env: str | None = None,
+    agent_spec: AgentSpec | None = None,
 ) -> dict[str, Any] | None:
     """Find an already-completed sealed matching run in store for provenance-native gap-fill."""
+
     exp_id = (
         experiment.split("?", 1)[0].removeprefix("experiment://").rstrip("/")
         if isinstance(experiment, str) and experiment
         else None
     )
     exp_pinned = experiment if isinstance(experiment, str) and "?" in experiment else None
+    exp_sha256: str | None = None
+    if isinstance(experiment, str) and experiment and catalog is not None:
+        try:
+            from provevi import read_experiment
+
+            pinned_exp = read_experiment(catalog, experiment)
+            if exp_pinned is None:
+                exp_pinned = pinned_exp.pin
+            exp_sha256 = pinned_exp.sha256
+        except Exception:
+            return None
     canon_app = app.split("?", 1)[0].rstrip("/") if isinstance(app, str) and app else None
+
+    # Resolve current pins AND content digests for inputs, model://, prompt://, and instructions prompt://
+    # so moving or unversioned file:// catalog assets never reuse a stale run from an older revision.
+    expected_input_digests: tuple[tuple[str, str, str | None, str | None], ...] | None = None
+    if catalog is not None and expected_inputs:
+        resolved_inp: list[tuple[str, str, str | None, str | None]] = []
+        for uri, agent_path in expected_inputs:
+            try:
+                snap = catalog.snapshot(uri)
+            except Exception:
+                return None
+            resolved_inp.append((uri, agent_path, str(snap.pinned), snap.digest))
+        expected_input_digests = tuple(resolved_inp)
+
+    expected_model_pin: str | None = None
+    expected_model_sha: str | None = None
+    expected_prompt_pin: str | None = None
+    expected_prompt_sha: str | None = None
+    expected_instr_pin: str | None = None
+    expected_instr_sha: str | None = None
+    if catalog is not None and agent_spec is not None:
+        from .models import ModelResolver
+
+        mres = ModelResolver()
+        if agent_spec.model.startswith("model://"):
+            try:
+                rm = mres.resolve_model(catalog, agent_spec.model, env=env, mode=mode)
+            except Exception:
+                return None
+            expected_model_pin = rm.pinned_uri
+            expected_model_sha = rm.sha256
+        if agent_spec.prompt.startswith("prompt://"):
+            try:
+                rp_text, rp_pin = mres.resolve_prompt(catalog, agent_spec.prompt, mode=mode)
+            except Exception:
+                return None
+            expected_prompt_pin = rp_pin
+            expected_prompt_sha = hashlib.sha256(rp_text.encode("utf-8")).hexdigest()
+        if agent_spec.instructions and agent_spec.instructions.startswith("prompt://"):
+            try:
+                ri_text, ri_pin = mres.resolve_prompt(catalog, agent_spec.instructions, mode=mode)
+            except Exception:
+                return None
+            expected_instr_pin = ri_pin
+            expected_instr_sha = hashlib.sha256(ri_text.encode("utf-8")).hexdigest()
+
     candidates = store.runs_of_agent(agent_id, version=spec_hash)
     for rid in reversed(candidates):
         row = store.run(rid)
-        if row is None or row.get("status") != "completed":
+        if row is None or row.get("status") != "completed" or row.get("run_kind") == "dag":
             continue
         if row.get("experiment_id") != exp_id:
             continue
         if exp_pinned is not None and row.get("experiment_pin") != exp_pinned:
             continue
+        if exp_sha256 is not None and row.get("experiment_sha256") != exp_sha256:
+            continue
         if row.get("app_uri") != canon_app:
             continue
         if row.get("mode") != mode:
             continue
-        if row.get("parent_run") != parent_run:
+        if parent_run is not None and row.get("parent_run") != parent_run:
             continue
         if bundle_scheme:
             bundle_uri = str(row.get("bundle_uri") or "")
             if not row.get("pinned_bundle") or not bundle_uri.startswith(f"{bundle_scheme}://"):
                 continue
-        staged = tuple((inp["uri"], inp["agent_path"]) for inp in store.inputs(rid))
-        if staged != expected_inputs:
-            continue
+        raw_staged = store.inputs(rid)
+        if expected_input_digests is not None:
+            staged_digests = tuple(
+                (inp["uri"], inp["agent_path"], inp.get("pinned"), inp.get("sha256")) for inp in raw_staged
+            )
+            if staged_digests != expected_input_digests:
+                continue
+        else:
+            staged = tuple((inp["uri"], inp["agent_path"]) for inp in raw_staged)
+            if staged != expected_inputs:
+                continue
         # Require a sealed, valid JSON object manifest in every mode (and complete=True in strict mode).
         rec = store.read_run(rid)
         raw_m = rec.manifest_bytes()
@@ -455,17 +612,35 @@ def _find_existing_cell_run(
             continue
         if mode == "strict" and not manifest_doc.get("complete", False):
             continue
-        matched_prompt = False
+        matched_created = False
         for line in rec.lines():
             try:
                 ev = json.loads(line)
             except ValueError:
                 continue
             if ev.get("type") == "run_created":
-                spec_doc = (ev.get("data") or {}).get("spec") or {}
-                matched_prompt = spec_doc.get("prompt") == prompt
+                ev_data = ev.get("data") or {}
+                spec_doc = ev_data.get("spec") or {}
+                if spec_doc.get("prompt") != prompt:
+                    break
+                if expected_model_pin is not None and (
+                    ev_data.get("model_pinned") != expected_model_pin
+                    or ev_data.get("model_sha256") != expected_model_sha
+                ):
+                    break
+                if expected_prompt_pin is not None and (
+                    ev_data.get("prompt_pinned") != expected_prompt_pin
+                    or ev_data.get("prompt_sha256") != expected_prompt_sha
+                ):
+                    break
+                if expected_instr_pin is not None and (
+                    ev_data.get("instructions_pinned") != expected_instr_pin
+                    or ev_data.get("instructions_sha256") != expected_instr_sha
+                ):
+                    break
+                matched_created = True
                 break
-        if matched_prompt:
+        if matched_created:
             return row
     return None
 
@@ -534,199 +709,21 @@ async def run_sweep(
     skip_existing: bool | None = None,  # Override spec.skip_existing when not None
     on_cell: Callable[[SweepCellResult], None] | None = None,  # Optional callback after each cell
 ) -> SweepResult:  # Aggregated sweep outcome
-    """Execute a cartesian setups x questions DAG sweep using immutable run_agent() runs."""
-    ordered_questions = topological_questions(spec.questions)
-    eff_catalog = catalog if catalog is not None else Catalog.open()
-    eff_store = store if store is not None else (open_store(spec.settings.store) if spec.settings.store else None)
-    explicit_root = runs_root is not None
-    eff_root = Path(runs_root) if runs_root is not None else default_runs_root()
-    eff_mode = mode
-    resolved_mode = eff_mode if eff_mode is not None else ("lenient" if spec.settings.env == "dev" else "strict")
-    eff_bundle = bundle_scheme if bundle_scheme is not None else spec.settings.bundle_scheme
-    eff_app = app if app is not None else spec.app
-    eff_exp = spec.experiment
-    if eff_exp is None and eff_app is not None:
-        try:
-            eff_exp = read_app(eff_catalog, eff_app).app.default_experiment
-        except Exception:
-            eff_exp = None
-    eff_skip = spec.skip_existing if skip_existing is None else skip_existing
+    """Execute a cartesian setups x questions DAG sweep through ``DagRunExecutor``."""
+    from .executors import DagRunExecutor
 
-    cells: list[SweepCellResult] = []
-    by_setup_q: dict[tuple[str, str], SweepCellResult] = {}
-    executed = 0
-    skipped = 0
-    completed = 0
-    failed = 0
-    skipped_dep = 0
-    total_cost = 0.0
-
-    for setup in spec.setups:
-        agent_id = f"{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/{setup.name}"
-        for question in ordered_questions:
-            dep_inputs: list[InputSpec] = []
-            dep_allow: list[str] = []
-            parent_run_id: str | None = None
-            dep_error: str | None = None
-
-            for dep_id in question.depends_on:
-                upstream = by_setup_q.get((setup.name, dep_id))
-                if upstream is None or upstream.status != "completed" or upstream.run_id is None:
-                    dep_error = f"upstream question {dep_id!r} did not complete"
-                    break
-                parent_run_id = upstream.run_id
-                if upstream.pinned_bundle:
-                    base, sep, qs = upstream.pinned_bundle.partition("?")
-                    uri = f"{base.rstrip('/')}/output/response.txt{sep}{qs}"
-                    dep_inputs.append(InputSpec(uri=uri, name=f"{dep_id}_response.txt"))
-                    dep_allow.append(uri)
-                elif upstream.output_path and spec.settings.env == "dev":
-                    uri = f"file://{upstream.output_path}"
-                    dep_inputs.append(InputSpec(uri=uri, name=f"{dep_id}_response.txt"))
-                    dep_allow.append(uri)
-                else:
-                    dep_error = f"upstream question {dep_id!r} has no committed bundle URI for depends_on staging"
-                    break
-
-            if dep_error is not None:
-                cell = SweepCellResult(
-                    setup=setup.name,
-                    model=setup.model,
-                    question=question.id,
-                    status="skipped_dependency",
-                    run_id=None,
-                    error=dep_error,
-                )
-                cells.append(cell)
-                by_setup_q[(setup.name, question.id)] = cell
-                skipped_dep += 1
-                if on_cell is not None:
-                    on_cell(cell)
-                continue
-
-            all_inputs = [*question.inputs, *dep_inputs]
-            eff_settings = dict(setup.settings)
-            if question.mock_response is not None and setup.backend == "litellm" and not setup.tools:
-                eff_settings["mock_response"] = question.mock_response
-
-            agent_spec = AgentSpec(
-                name=setup.name,
-                backend=setup.backend,
-                model=setup.model,
-                prompt=question.prompt,
-                instructions=question.instructions if question.instructions is not None else setup.instructions,
-                inputs=all_inputs,
-                tools=list(setup.tools),
-                settings=eff_settings,
-                limits=dict(setup.limits),
-                stream=setup.stream,
-                output_schema=question.output_schema if question.output_schema is not None else setup.output_schema,
-            )
-
-            # Provenance-native idempotent gap-fill against SqliteStore.
-            reused: dict[str, Any] | None = None
-            if eff_skip and isinstance(eff_store, SqliteStore):
-                s_hash = spec_sha256(agent_spec.to_dict())
-                expected_inputs = tuple((inp.uri, f"/input/{input_name(inp.uri, inp.name)}") for inp in all_inputs)
-                reused = _find_existing_cell_run(
-                    eff_store,
-                    agent_id=agent_id,
-                    spec_hash=s_hash,
-                    experiment=eff_exp,
-                    app=eff_app,
-                    mode=resolved_mode,
-                    bundle_scheme=eff_bundle,
-                    parent_run=parent_run_id,
-                    prompt=question.prompt,
-                    expected_inputs=expected_inputs,
-                )
-
-            if reused is not None:
-                rid = reused["run_id"]
-                rfolder = (
-                    _resolve_run_folder(eff_store, rid, eff_root, confine_to_root=explicit_root)
-                    if isinstance(eff_store, SqliteStore)
-                    else None
-                )
-                resp_path = _safe_response_path(rfolder)
-                c_usd = _run_cost_usd(eff_store, rid)
-                if c_usd is not None:
-                    total_cost += c_usd
-                cell = SweepCellResult(
-                    setup=setup.name,
-                    model=setup.model,
-                    question=question.id,
-                    status="completed",
-                    run_id=rid,
-                    skipped=True,
-                    parent_run=reused.get("parent_run"),
-                    pinned_bundle=reused.get("pinned_bundle"),
-                    output_path=str(resp_path) if resp_path is not None else None,
-                    cost_usd=c_usd,
-                )
-                cells.append(cell)
-                by_setup_q[(setup.name, question.id)] = cell
-                skipped += 1
-                completed += 1
-                if on_cell is not None:
-                    on_cell(cell)
-                continue
-
-            allow_list = list(spec.settings.allow) + dep_allow
-            outcome = await run_agent(
-                agent_spec,
-                catalog=eff_catalog,
-                runs_root=eff_root,
-                org=spec.settings.org,
-                domain=spec.settings.domain,
-                env=spec.settings.env,
-                actor=spec.settings.actor,
-                mode=eff_mode,
-                bundle_scheme=eff_bundle,
-                store=eff_store,
-                policy=policy,
-                telemetry=spec.telemetry,
-                experiment=spec.experiment,
-                app=eff_app,
-                allow=allow_list,
-                parent_run=parent_run_id,
-            )
-            executed += 1
-            resp_path = _safe_response_path(outcome.folder)
-            c_usd = _run_cost_usd(eff_store, outcome.run_id)
-            if c_usd is not None:
-                total_cost += c_usd
-            cell = SweepCellResult(
-                setup=setup.name,
-                model=setup.model,
-                question=question.id,
-                status=outcome.status,
-                run_id=outcome.run_id,
-                skipped=False,
-                parent_run=parent_run_id,
-                pinned_bundle=outcome.bundle.pinned,
-                output_path=str(resp_path) if resp_path is not None else None,
-                cost_usd=c_usd,
-                error=f"{outcome.error.__class__.__name__}: {outcome.error}" if outcome.error is not None else None,
-            )
-            cells.append(cell)
-            by_setup_q[(setup.name, question.id)] = cell
-            if outcome.status == "completed":
-                completed += 1
-            else:
-                failed += 1
-            if on_cell is not None:
-                on_cell(cell)
-
-    return SweepResult(
-        cells=tuple(cells),
-        completed=completed,
-        executed=executed,
-        skipped=skipped,
-        failed=failed,
-        skipped_dependency=skipped_dep,
-        total_cost_usd=round(total_cost, 8),
-    )
+    return await DagRunExecutor(
+        spec,
+        catalog=catalog,
+        runs_root=runs_root,
+        store=store,
+        mode=mode,
+        bundle_scheme=bundle_scheme,
+        policy=policy,
+        app=app,
+        skip_existing=skip_existing,
+        on_cell=on_cell,
+    ).execute()
 
 
 def run_sweep_sync(
@@ -737,19 +734,6 @@ def run_sweep_sync(
     return asyncio.run(run_sweep(spec, **kwargs))
 
 
-def _parse_judge_score(text: str) -> tuple[Any, str | None]:
-    """Parse a judge model's JSON response ({score, rationale}) or fallback to plain text."""
-    stripped = text.strip()
-    try:
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict) and "score" in parsed:
-            rat = parsed.get("rationale")
-            return parsed["score"], str(rat) if rat is not None else None
-        return parsed, None
-    except ValueError:
-        return stripped, None
-
-
 async def run_judge_pass(
     store: SqliteStore,  # Writable SQLite evidence store receiving assessments
     *,
@@ -757,9 +741,9 @@ async def run_judge_pass(
     metric_name: str,  # Rubric / assessment metric name
     rubric: str = "",  # Judge instructions / grading rubric
     evaluator: Callable[[str, dict[str, Any]], tuple[Any, str | None]] | None = None,  # Deterministic Python scorer
-    judge_spec: AgentSpec | None = None,  # Optional LLM judge AgentSpec executed via run_agent()
-    catalog: Catalog | None = None,  # Catalog passed to run_agent() when using judge_spec
-    runs_root: str | Path | None = None,  # Runs root passed to run_agent() when using judge_spec
+    judge_spec: AgentSpec | None = None,  # Optional LLM judge AgentSpec executed via SingleRunExecutor
+    catalog: Catalog | None = None,  # Catalog passed to SingleRunExecutor and catalog-first bundle reads
+    runs_root: str | Path | None = None,  # Runs root passed to SingleRunExecutor and local fallback
     org: str | None = None,  # Org override for judge runs (defaults to target run's org)
     domain: str | None = None,  # Domain override for judge runs (defaults to target run's domain)
     env: str | None = None,  # Env override for judge runs (defaults to target run's env)
@@ -769,102 +753,44 @@ async def run_judge_pass(
     max_response_bytes: int = 256 * 1024,  # Maximum bytes read from each run's output/response.txt
     on_assessment: Callable[[dict[str, Any]], None] | None = None,  # Optional progress callback per recorded assessment
 ) -> list[dict[str, Any]]:  # Recorded provevi assessment rows
-    """Score a batch of runs with a deterministic evaluator or an LLM judge run and write assessments."""
+    """Score a batch of runs via ``CodeJudge`` or ``RubricJudge`` and write assessments."""
+    from .executors import CodeJudge, RubricJudge
+
     if (evaluator is None) == (judge_spec is None):
         raise ProveviError("run_judge_pass requires exactly one of evaluator or judge_spec")
-    if not isinstance(metric_name, str) or not metric_name.strip():
-        raise ProveviError("metric_name must be a non-empty string")
-    explicit_root = runs_root is not None
-    eff_root = Path(runs_root) if runs_root is not None else default_runs_root()
-    eff_catalog = catalog if catalog is not None else (Catalog.open() if judge_spec is not None else None)
-    recorded: list[dict[str, Any]] = []
-
-    for rid in run_ids:
-        row = store.run(rid)
-        if row is None:
-            raise ProveviError(f"no run {rid!r} in evidence store")
-        rfolder = _resolve_run_folder(store, rid, eff_root, confine_to_root=explicit_root)
-        resp_file = _safe_response_path(rfolder)
-        if resp_file is None:
-            raise ProveviError(f"run {rid!r} has no readable output/response.txt")
-        with resp_file.open("rb") as fh:
-            response_text = fh.read(max_response_bytes).decode("utf-8", errors="replace")
-
-        if evaluator is not None:
-            score_val, rationale = evaluator(response_text, row)
-            meta: dict[str, Any] = {"scale_min": scale_min, "scale_max": scale_max}
-            if rubric:
-                meta["rubric"] = rubric
-            asmt = store.record_assessment(
-                target_kind="run",
-                target_id=rid,
-                name=metric_name,
-                value=score_val,
-                rationale=rationale,
-                source="code",
-                created_by=actor,
-                metadata=meta,
-            )
-            recorded.append(asmt)
-            if on_assessment is not None:
-                on_assessment(asmt)
-            continue
-
-        assert judge_spec is not None
-        prompt_text = (
-            f"{judge_spec.prompt}\n\n"
-            f"Rubric: {rubric}\n\n"
-            f"Candidate run {rid} output:\n{response_text}\n\n"
-            'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
-        )
-        per_run_spec = AgentSpec(
-            name=judge_spec.name,
-            backend=judge_spec.backend,
-            model=judge_spec.model,
-            prompt=prompt_text,
-            instructions=judge_spec.instructions,
-            inputs=list(judge_spec.inputs),
-            tools=list(judge_spec.tools),
-            settings=dict(judge_spec.settings),
-            limits=dict(judge_spec.limits),
-            stream=False,
-            output_schema=judge_spec.output_schema,
-        )
-        outcome = await run_agent(
-            per_run_spec,
-            catalog=eff_catalog,
-            runs_root=eff_root,
-            org=org or row.get("org") or "default",
-            domain=domain or row.get("domain") or "eval",
-            env=env or row.get("env") or "dev",
+    if evaluator is not None:
+        return await CodeJudge(
+            store,
+            run_ids=run_ids,
+            metric_name=metric_name,
+            rubric=rubric,
+            evaluator=evaluator,
+            catalog=catalog,
+            runs_root=runs_root,
             actor=actor,
-            store=store,
-            parent_run=rid,
-        )
-        if outcome.status != "completed":
-            raise ProveviError(f"judge run {outcome.run_id} for {rid} failed: {outcome.error}")
-        judge_resp = _safe_response_path(outcome.folder)
-        raw_judge_text = judge_resp.read_text(encoding="utf-8", errors="replace") if judge_resp is not None else ""
-        score_val, rationale = _parse_judge_score(raw_judge_text)
-        asmt = store.record_assessment(
-            target_kind="run",
-            target_id=rid,
-            name=metric_name,
-            value=score_val,
-            rationale=rationale,
-            source="judge",
-            created_by=judge_spec.model,
-            metadata={
-                "judge_run_id": outcome.run_id,
-                "rubric": rubric,
-                "scale_min": scale_min,
-                "scale_max": scale_max,
-            },
-        )
-        recorded.append(asmt)
-        if on_assessment is not None:
-            on_assessment(asmt)
-    return recorded
+            scale_min=scale_min,
+            scale_max=scale_max,
+            max_response_bytes=max_response_bytes,
+            on_assessment=on_assessment,
+        ).execute()
+    assert judge_spec is not None
+    return await RubricJudge(
+        store,
+        run_ids=run_ids,
+        metric_name=metric_name,
+        rubric=rubric,
+        judge_spec=judge_spec,
+        catalog=catalog,
+        runs_root=runs_root,
+        org=org,
+        domain=domain,
+        env=env,
+        actor=actor,
+        scale_min=scale_min,
+        scale_max=scale_max,
+        max_response_bytes=max_response_bytes,
+        on_assessment=on_assessment,
+    ).execute()
 
 
 def run_judge_pass_sync(

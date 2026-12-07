@@ -245,6 +245,10 @@ def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | No
     _assert_bundle_scheme_confined(cat, rf)
     uris: list[str] = [inp.uri for inp in rf.agent.inputs]
     uris.extend(rf.settings.allow)
+    uris.extend(rf.agent.skills)
+    for field_val in (rf.app, rf.agent.model, rf.agent.prompt, rf.agent.instructions):
+        if isinstance(field_val, str) and "://" in field_val:
+            uris.append(field_val)
     exp_uri = rf.experiment or inherited_exp
     if exp_uri:
         uris.append(exp_uri)
@@ -278,8 +282,20 @@ def _assert_sweep_confined(
         )
         _assert_bundle_scheme_confined(cat, dummy_rf)
     uris: list[str] = list(spec.settings.allow)
+    if spec.app and "://" in spec.app:
+        uris.append(spec.app)
+    for setup in spec.setups:
+        if "://" in setup.model:
+            uris.append(setup.model)
+        if setup.instructions and "://" in setup.instructions:
+            uris.append(setup.instructions)
+        uris.extend(getattr(setup, "skills", ()))
     for question in spec.questions:
         uris.extend(inp.uri for inp in question.inputs)
+        if "://" in question.prompt:
+            uris.append(question.prompt)
+        if question.instructions and "://" in question.instructions:
+            uris.append(question.instructions)
     exp_uri = spec.experiment or inherited_exp
     if exp_uri:
         uris.append(exp_uri)
@@ -709,6 +725,14 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             settings=settings,
         )
         catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+        try:
+            for j_uri in (model, judge_spec.instructions):
+                if isinstance(j_uri, str) and "://" in j_uri:
+                    _assert_uri_confined(catalog, j_uri)
+        except ProvuiError as exc:
+            _append_done_if_missing(stream_path, status="failed", exit_code=1)
+            job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+            return 1
 
     seq = 0
 

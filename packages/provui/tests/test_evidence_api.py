@@ -439,10 +439,10 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 def _fail_copy(*_a, **_kw):
                     raise ProveviError(f"failed at {mlflow_uri} in {ev_store.path}")
 
-                monkeypatch.setattr("provui.evidence_api.copy_run", _fail_copy)
-                mf_err = await client.post(f"/api/v1/evidence/runs/{target_run}/mlflow", headers=headers)
-                assert mf_err.status_code == 400 and str(tmp_path) not in mf_err.json()["detail"]
-                monkeypatch.undo()
+                with monkeypatch.context() as mp:
+                    mp.setattr("provui.evidence_api.copy_run", _fail_copy)
+                    mf_err = await client.post(f"/api/v1/evidence/runs/{target_run}/mlflow", headers=headers)
+                    assert mf_err.status_code == 400 and str(tmp_path) not in mf_err.json()["detail"]
 
                 assert (
                     await client.post(
@@ -613,12 +613,21 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 ).status_code == 404
                 out_file.write_bytes(orig_bytes)
 
-                # Missing run folder on verify returns ok=False cleanly.
+                # Missing local run folder still verifies catalog-first when pinned_bundle exists,
+                # and returns ok=False cleanly when no pinned_bundle is available.
                 assert _safe_run_folder(ev_store, "run-missing") is None
-                monkeypatch.setattr("provui.evidence_api._safe_run_folder", lambda _s, _r: None)
-                v_nofolder = await client.post(f"/api/v1/evidence/runs/{target_run}/verify", headers=headers)
-                assert v_nofolder.status_code == 200 and v_nofolder.json()["ok"] is False
-                monkeypatch.undo()
+                with monkeypatch.context() as mp:
+                    mp.setattr("provui.evidence_api._safe_run_folder", lambda _s, _r: None)
+                    v_cat = await client.post(f"/api/v1/evidence/runs/{target_run}/verify", headers=headers)
+                    assert v_cat.status_code == 200 and v_cat.json()["ok"] is True
+                    orig_run = ev_store.run
+                    mp.setattr(
+                        ev_store,
+                        "run",
+                        lambda rid: {**orig_run(rid), "pinned_bundle": None} if orig_run(rid) else None,
+                    )
+                    v_nofolder = await client.post(f"/api/v1/evidence/runs/{target_run}/verify", headers=headers)
+                    assert v_nofolder.status_code == 200 and v_nofolder.json()["ok"] is False
 
                 # Corrupt event lines and non-indexed access_denied event are handled cleanly.
                 orig_read_run = ev_store.read_run
@@ -639,14 +648,14 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                         ).line()
                         return ["{bad-json", *base, denied_ev]
 
-                monkeypatch.setattr(ev_store, "read_run", lambda _rid: _CorruptAndDeniedRec())
-                ws_c = await client.get(f"/api/v1/evidence/runs/{target_run}", headers=headers)
-                assert ws_c.status_code == 200
-                assert any(e["type"] == "corrupt_event" for e in ws_c.json()["events"])
-                assert any(a.get("decision") == "deny" for a in ws_c.json()["access"])
-                out_c = await client.get(f"/api/v1/evidence/runs/{target_run}/outputs/{rel_path}", headers=headers)
-                assert out_c.status_code == 200
-                monkeypatch.undo()
+                with monkeypatch.context() as mp:
+                    mp.setattr(ev_store, "read_run", lambda _rid: _CorruptAndDeniedRec())
+                    ws_c = await client.get(f"/api/v1/evidence/runs/{target_run}", headers=headers)
+                    assert ws_c.status_code == 200
+                    assert any(e["type"] == "corrupt_event" for e in ws_c.json()["events"])
+                    assert any(a.get("decision") == "deny" for a in ws_c.json()["access"])
+                    out_c = await client.get(f"/api/v1/evidence/runs/{target_run}/outputs/{rel_path}", headers=headers)
+                    assert out_c.status_code == 200
 
             # 10. RBAC enforcement: deny evidence.bodies & catalog.read on external bundle, SSE & workspace!
             class _RestrictBroker(AllowAllBroker):
@@ -708,15 +717,13 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                     t_fb.status_code == 202 and t_fb.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
                 )
                 # Tour when _open_catalog fails still falls back cleanly
-                monkeypatch.setattr(
-                    "provui.jobs_api._open_catalog", lambda *_a: (_ for _ in ()).throw(ProveviError("x"))
-                )
-                t_fb2 = await gc.post("/api/v1/tours/provcat-tutorial/run", headers=headers)
-                assert (
-                    t_fb2.status_code == 202
-                    and t_fb2.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
-                )
-                monkeypatch.undo()
+                with monkeypatch.context() as mp:
+                    mp.setattr("provui.jobs_api._open_catalog", lambda *_a: (_ for _ in ()).throw(ProveviError("x")))
+                    t_fb2 = await gc.post("/api/v1/tours/provcat-tutorial/run", headers=headers)
+                    assert (
+                        t_fb2.status_code == 202
+                        and t_fb2.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+                    )
 
             # Unconfigured evidence store on app WITH mlflow configured still returns 404 on /mlflow
             no_ev_mlflow = create_app(
