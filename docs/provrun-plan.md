@@ -192,6 +192,20 @@ When this plan was written, the provcat cache kept one path for each store and k
 
 **Done when:** the two examples run from a clean checkout, and `provr verify` passes on both bundles.
 
+### Phase 5: unified run executors, DAG child runs and catalog-addressed specs
+
+This phase is planned and not built yet.
+
+1. **Unified `RunExecutor` hierarchy.** Replace the three separate entry-point pipelines with one shared `RunExecutor` base class that owns dependency pinning, `cat.fs()` staging, `Broker` checks, `RunContext` evidence and `run://` bundle commits:
+   - **`SingleRunExecutor`** runs one agent or prompt step. Existing `run_agent()` and `run_file()` stay as thin wrappers so current callers and tests remain unchanged.
+   - **`DagRunExecutor`** opens one parent DAG coordinator run (`run-<ts>-<8hex>`, marked `run_kind="dag"` in `run_created` and `provevi_runs`), records the pinned question graph and executes each node through `SingleRunExecutor` as a leaf child run (`run_kind="agent"`). Child IDs use `<parent>.<setup_slug>.<node_slug>` where each slug strips dots to `[a-z0-9_-]` and appends a short hash when truncated, staying at or under 128 characters with no `..` so `runner.py:_RUN_ID` and `provui._validate_run_id` accept them safely. Each child sets `parent_run` to the DAG `run_id` and records all upstream edges in `depends_on_runs`. Cross-sweep gap-fill (`skip_existing=True`) matches on agent class, spec hash, experiment, prompt and staged upstream input pins (rather than `parent_run`) so new DAG sweeps reuse finished leaf cells. Coordinator runs (`run_kind="dag"`) appear as workflow roots in the UI and stay excluded from `SqliteStore.summary()`, leaderboards, automatic experiment-wide judge passes and pairwise target selection. `run_sweep()` wraps `DagRunExecutor`, and `_RUN_ID` relaxes to accept at most two dot-separated `[a-z0-9_-]+` child suffixes (forbidding `..`) so child runs can also parent judge runs.
+   - **`JudgeExecutor`** defines the common evaluation runner interface. Phase 5C-1 ships the base class, deterministic `CodeJudge` (running Python evaluators directly without opening an agent run) and single-LLM `RubricJudge` (delegating to `SingleRunExecutor`), with `run_judge_pass()` wrapping them. Phase 5C-2 adds `ReferenceJudge`, `AgenticJudge` (delegating to `SingleRunExecutor` with tools and traces) and pairwise `EloJudge` (comparing pairs through `SingleRunExecutor` and writing `provevi_pairwise` votes).
+2. **Stagers, multimodal inputs, skills and config linting.** Extend `Stager` with binary and multimodal staging, UTF-8 text sniffing for extensionless files and `skill://` folder injection into `RunDeps`. Add `lint_sweep_spec()` (`LintResult`, `LintIssue`) so the CLI and web UI share one config validator.
+3. **Catalog-addressed models, agents and prompts.** Add `ModelResolver` to load `model://org/domain/env/<provider>/<name>` YAML manifests through `provcat`. Support local and direct API providers first, and leave adapter hooks for AWS Bedrock, Azure AI Foundry and GCP Vertex. Planned rule: `strict` compliance mode will require a registered pinned `model://` URI, while `lenient` dev mode will continue to accept bare model strings. Support pinned `agent://`, `prompt://`, `skill://` and `answer://` URIs across `AgentSpec`, `RunFile` and `SweepSpec`.
+4. **Strict compliance pinning and catalog-first `run://` bundles.** Before execution, resolve and pin every dependency (`app`, `experiment`, `agent`, `model`, `prompt`, `skill` and each input) to `?at=commit:<sha256>` or `?at=version:<id>`. Record every pin in `run_created` and `access` events. Seal `evidence/manifest.json` first, commit outputs, inputs manifests and evidence to `run://org/domain/env/<run_id>` through `cat.fs()` and record the pin in `bundle.json` and `provevi_runs.pinned_bundle`. Local `--runs-root` then holds only scratch files, not the system of record.
+
+**Done when:** single runs, DAG sweeps (with parent and child run IDs and diamond edges) and judge passes execute through `RunExecutor` subclasses against `model://`, `agent://`, `prompt://` and `run://` URIs on S3 and local lakeFS. Existing tests stay green and strict mode aborts on any unpinned or unversioned reference.
+
 ## What is copied from the earlier runtime
 
 | Earlier runtime source | provrun destination | Change |
@@ -206,7 +220,7 @@ When this plan was written, the provcat cache kept one path for each store and k
 
 These parts of the earlier runtime were adapted later on MahaCata's own provenance architecture (rather than copied verbatim):
 
-- **Cartesian sweeps and `depends_on` question DAGs** live in `provrun.sweep` (`SweepSpec`, `run_sweep`, `provr sweep`). Every cell runs through immutable `run_agent()`, stages upstream outputs from pinned bundle URIs (with `parent_run` linked), and reuses matching completed runs in `SqliteStore` for idempotent gap-fill.
+- **Cartesian sweeps and `depends_on` question DAGs** live in `provrun.sweep` (`SweepSpec`, `run_sweep`, `provr sweep`). Today every cell runs through immutable `run_agent()`, stages upstream outputs from pinned bundle URIs (linking `parent_run` to the last upstream cell) and reuses matching completed runs in `SqliteStore` for gap-fill. Planned Phase 5 moves `parent_run` to the parent DAG coordinator run (`run_kind="dag"`), stores every upstream edge in `depends_on_runs` and keys gap-fill on staged upstream input pins.
 - **Judge passes** live in `run_judge_pass()`, running either a deterministic Python evaluator (`source="code"`) or an immutable `run_agent()` judge (`source="judge"`) and writing rows into `provevi_assessments`.
 - **Offline cost, cache savings and reasoning token accounting** live in `provrun.cost`, writing `cost_usd`, `saved_cache_cost_usd`, `cached_tokens` and `reasoning_tokens` into `model_called` events without network calls.
 - **Elo ratings, composite scores, Cohen's kappa and post-seal MLflow copies** live in `provevi` (`provevi.evals`, `SqliteStore` Schema v4 and `provevi.mlflow_copy`).
@@ -225,7 +239,7 @@ These parts of the earlier runtime stay out:
 
 ## Out of scope for this plan
 
-- Docker, Foundry and Azure Container Apps backends.
+- Cloud serving adapters for AWS Bedrock, Azure AI Foundry, GCP Vertex and Azure Container Apps (planned behind `model://` in a later phase).
 - Importers for Foundry, Application Insights, Claude Code and Codex traces.
 - Profiles, a real broker and identity.
 - An evidence server, Blob storage with immutability policies and redaction policies. The recorder has a redaction hook that does nothing yet.
