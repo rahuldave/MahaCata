@@ -33,6 +33,7 @@ import type {
   EvalLeaderboardResponse,
   EvalPairwiseResponse,
   EvalRunsResponse,
+  EvalSweepDag,
   ExperimentSummary,
   JobRecord,
   JudgeProgressionRow,
@@ -44,6 +45,7 @@ import type {
 import { appUriToPath, evalWorkbenchPath, runPath } from "../urlState";
 import { RunDetailStepper } from "./RunDetailStepper";
 import { ScopedAssetsPanel } from "./ScopedAssetsPanel";
+import { WorkflowDagDiagram } from "./WorkflowDagDiagram";
 
 type EvalTab = "info" | "config" | "runs" | "jobs" | "judges" | "arena" | "prompts" | "skills" | "answers";
 type JudgeMode = "contains" | "regex" | "llm" | "reference" | "agentic" | "elo";
@@ -114,37 +116,25 @@ questions:
 `;
 }
 
-function parseDagEdgesFromYaml(yamlText: string): Array<{ id: string; deps: string[] }> {
-  const nodes: Array<{ id: string; deps: string[] }> = [];
-  const lines = yamlText.split("\n");
-  let inQuestions = false;
-  let current: { id: string; deps: string[] } | null = null;
-  for (const raw of lines) {
-    const trimmed = raw.trim();
-    if (/^questions:\s*$/.test(trimmed)) {
-      inQuestions = true;
-      continue;
-    }
-    if (inQuestions && /^[a-z_]+:/.test(raw) && !raw.startsWith(" ")) {
-      inQuestions = false;
-      continue;
-    }
-    if (!inQuestions) continue;
-    const idMatch = trimmed.match(/^-\s*id:\s*["']?([^"'\s#]+)["']?/);
-    if (idMatch) {
-      current = { id: idMatch[1], deps: [] };
-      nodes.push(current);
-      continue;
-    }
-    const inlineDep = trimmed.match(/^depends_on:\s*\[([^\]]*)\]/);
-    if (inlineDep && current) {
-      current.deps = inlineDep[1]
-        .split(",")
-        .map((s) => s.trim().replace(/^["']|["']$/g, ""))
-        .filter(Boolean);
-    }
+function childRunSlug(text: string): string {
+  const cleaned = text
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "");
+  return cleaned || "step";
+}
+
+function runMatchesQuestionId(runId: string, questionKey: string, questionId: string): boolean {
+  if (questionKey === questionId) return true;
+  const parts = runId.split(".");
+  if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+    const slug = childRunSlug(questionId);
+    const budget = 128 - parts[0].length - 2;
+    const maxN = Math.min(55, Math.max(1, budget - parts[1].length - 9));
+    const expected = slug.slice(0, maxN).replace(/[-_]+$/g, "") || "n";
+    if (questionKey === expected) return true;
   }
-  return nodes;
+  return false;
 }
 
 function formatUsd(val: number): string {
@@ -185,6 +175,9 @@ export function EvalWorkbenchView({
   const [assessmentsData, setAssessmentsData] = useState<EvalAssessmentsResponse | null>(null);
   const [pairwiseData, setPairwiseData] = useState<EvalPairwiseResponse | null>(null);
   const [lintResult, setLintResult] = useState<LintResultResponse | null>(null);
+  const [lastLintedYaml, setLastLintedYaml] = useState<string | null>(null);
+  const [infoDag, setInfoDag] = useState<EvalSweepDag | null>(null);
+  const [infoDagSource, setInfoDagSource] = useState<"questions" | "runs">("questions");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -306,13 +299,15 @@ export function EvalWorkbenchView({
     const exp = selectedExp || undefined;
     try {
       if (activeTab === "info") {
-        const [lb, rn] = await Promise.all([
+        const [lb, rn, cfg] = await Promise.all([
           fetchEvalLeaderboard({ experiment: exp, group_by: groupBy }),
           fetchEvalRuns({ experiment: exp }),
+          exp ? fetchEvalConfig(exp).catch(() => null) : Promise.resolve(null),
         ]);
         if (seq !== loadSeqRef.current) return;
         setLeaderboard(lb);
         setRunsData(rn);
+        setInfoDag(cfg?.dag ?? null);
       } else if (activeTab === "config") {
         if (!exp) {
           setConfigData(null);
@@ -579,6 +574,7 @@ export function EvalWorkbenchView({
     try {
       const res = await lintEvalSweep({ sweep_yaml: sweepYaml });
       setLintResult(res);
+      setLastLintedYaml(sweepYaml);
     } catch (err) {
       handleApiError(err);
     }
@@ -810,7 +806,33 @@ export function EvalWorkbenchView({
     }
   };
 
-  const dagNodes = useMemo(() => parseDagEdgesFromYaml(sweepYaml), [sweepYaml]);
+  const questionRunCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    const runs = runsData?.runs ?? [];
+    for (const r of runs) {
+      if (r.question_key) {
+        counts[r.question_key] = (counts[r.question_key] ?? 0) + 1;
+      }
+    }
+    for (const node of infoDag?.nodes ?? []) {
+      let matched = 0;
+      for (const r of runs) {
+        if (runMatchesQuestionId(r.run_id, r.question_key, node.id)) {
+          matched += 1;
+        }
+      }
+      counts[node.id] = matched;
+    }
+    return counts;
+  }, [runsData?.runs, infoDag?.nodes]);
+
+  const runNodeLabels = useMemo(() => {
+    const labels: Record<string, string> = {};
+    for (const r of runsData?.runs ?? []) {
+      labels[r.run_id] = r.question_key ? `${r.question_key} (${r.run_id.slice(-6)})` : r.run_id.slice(-12);
+    }
+    return labels;
+  }, [runsData?.runs]);
 
   const filteredRows = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -1094,25 +1116,53 @@ export function EvalWorkbenchView({
             </table>
           </div>
 
-          {/* Phase 5C-1: DAG Dependencies & Setup x Setup Pairwise Win Matrix (clickable pre-filtered links) */}
+          {/* Phase 5C-1 + Slice 2: Interactive SVG/Mermaid Workflow DAG & Setup x Setup Pairwise Win Matrix */}
           <div className="grid gap-4 lg:grid-cols-2">
-            <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-2">
-              <h3 className="text-sm font-semibold text-white">Question &amp; Run DAG Dependencies</h3>
-              {(runsData?.dag_edges.length ?? 0) === 0 ? (
-                <p className="text-xs text-slate-500">No depends_on DAG edges recorded in this scope yet.</p>
-              ) : (
-                <div className="flex flex-wrap gap-2">
-                  {(runsData?.dag_edges ?? []).slice(0, 16).map((edge, i) => (
+            <div className="space-y-2">
+              {infoDag && infoDag.nodes.length > 0 && (runsData?.dag_edges.length ?? 0) > 0 && (
+                <div className="flex items-center justify-end gap-1.5 text-[11px]">
+                  <span className="text-slate-400">DAG view:</span>
+                  <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
                     <button
-                      key={`${edge.from}-${edge.to}-${i}`}
                       type="button"
-                      onClick={() => openStepperRun(edge.to)}
-                      className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-[11px] text-indigo-300 hover:border-indigo-400"
+                      onClick={() => setInfoDagSource("questions")}
+                      className={`rounded-md px-2 py-0.5 font-medium ${
+                        infoDagSource === "questions" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
+                      }`}
                     >
-                      {edge.from.slice(-12)} &rarr; {edge.to.slice(-12)}
+                      Question DAG
                     </button>
-                  ))}
+                    <button
+                      type="button"
+                      onClick={() => setInfoDagSource("runs")}
+                      className={`rounded-md px-2 py-0.5 font-medium ${
+                        infoDagSource === "runs" ? "bg-indigo-600 text-white" : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      Run Edges ({runsData?.dag_edges.length ?? 0})
+                    </button>
+                  </div>
                 </div>
+              )}
+              {infoDag && infoDag.nodes.length > 0 && (infoDagSource === "questions" || (runsData?.dag_edges.length ?? 0) === 0) ? (
+                <WorkflowDagDiagram
+                  serverDag={infoDag}
+                  nodeRunCounts={questionRunCounts}
+                  title="Question Workflow DAG"
+                  subtitle="Configured sweep.yaml dependencies (click a node to filter runs)"
+                  onSelectNode={(qid) => openFilteredRuns({ question: qid })}
+                  compact
+                />
+              ) : (
+                <WorkflowDagDiagram
+                  fallbackEdges={runsData?.dag_edges ?? []}
+                  nodeLabels={runNodeLabels}
+                  title="Question & Run DAG Dependencies"
+                  subtitle="Recorded depends_on run edges (click a node to open in stepper)"
+                  emptyMessage="No sweep.yaml or depends_on DAG edges recorded in this scope yet."
+                  onSelectNode={(rid) => openStepperRun(rid)}
+                  compact
+                />
               )}
             </div>
 
@@ -1300,9 +1350,13 @@ export function EvalWorkbenchView({
                       <button
                         type="button"
                         onClick={() => {
-                          if (!cfgSweepYaml.trim()) return;
-                          void lintEvalSweep({ sweep_yaml: cfgSweepYaml })
-                            .then(setLintResult)
+                          const targetYaml = cfgSweepYaml;
+                          if (!targetYaml.trim()) return;
+                          void lintEvalSweep({ sweep_yaml: targetYaml })
+                            .then((res) => {
+                              setLintResult(res);
+                              setLastLintedYaml(targetYaml);
+                            })
                             .catch(handleApiError);
                         }}
                         className="rounded-lg border border-indigo-700 px-2.5 py-1 text-indigo-200 hover:bg-indigo-950"
@@ -1484,16 +1538,32 @@ export function EvalWorkbenchView({
                     </div>
                   </div>
 
-                  <label className="block space-y-1">
-                    <span className="font-mono text-slate-400">sweep.yaml</span>
-                    <textarea
-                      rows={16}
-                      value={cfgSweepYaml}
-                      onChange={(e) => setCfgSweepYaml(e.target.value)}
-                      placeholder="Declarative provrun sweep specification (setups with agent:// or model://, questions DAG)..."
-                      className="w-full rounded border border-slate-700 bg-slate-950 p-3 font-mono text-slate-100"
+                  <div className="grid gap-4 xl:grid-cols-2">
+                    <label className="block space-y-1">
+                      <span className="font-mono text-slate-400">sweep.yaml</span>
+                      <textarea
+                        rows={16}
+                        value={cfgSweepYaml}
+                        onChange={(e) => setCfgSweepYaml(e.target.value)}
+                        placeholder="Declarative provrun sweep specification (setups with agent:// or model://, questions DAG)..."
+                        className="w-full rounded border border-slate-700 bg-slate-950 p-3 font-mono text-slate-100"
+                      />
+                    </label>
+                    <WorkflowDagDiagram
+                      serverDag={
+                        lintResult && lastLintedYaml !== null && cfgSweepYaml === lastLintedYaml
+                          ? (lintResult.dag ?? null)
+                          : cfgSweepYaml === (configData?.sweep_yaml ?? "")
+                            ? (configData?.dag ?? null)
+                            : null
+                      }
+                      yamlText={cfgSweepYaml}
+                      title="Live Sweep DAG Preview"
+                      subtitle="Updates live as you edit sweep.yaml or add question nodes"
+                      emptyMessage="Add questions under questions: to preview the workflow DAG."
+                      compact
                     />
-                  </label>
+                  </div>
                 </div>
               )}
 
@@ -1545,6 +1615,9 @@ export function EvalWorkbenchView({
                 className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
               >
                 <option value="">All Questions</option>
+                {filters.question && !(runsData?.facets.questions ?? []).includes(filters.question) && (
+                  <option value={filters.question}>{filters.question.slice(0, 48)}</option>
+                )}
                 {(runsData?.facets.questions ?? []).map((q) => (
                   <option key={q} value={q}>
                     {q.slice(0, 48)}
@@ -1837,35 +1910,20 @@ export function EvalWorkbenchView({
           </div>
 
           <div className="space-y-4">
-            <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-              <h3 className="text-sm font-semibold text-white">Question DAG Preview</h3>
-              {dagNodes.length === 0 ? (
-                <p className="mt-2 text-xs text-slate-500">Add questions to preview depends_on order.</p>
-              ) : (
-                <ol className="mt-3 space-y-2">
-                  {dagNodes.map((n, i) => (
-                    <li
-                      key={`${n.id}-${i}`}
-                      className="rounded-lg border border-slate-800 bg-slate-950 px-3 py-2 text-xs text-slate-200"
-                    >
-                      <span className="font-mono font-semibold text-indigo-300">
-                        {i + 1}. {n.id}
-                      </span>
-                      {n.deps.length > 0 && (
-                        <span className="ml-2 text-slate-400">&larr; depends_on: {n.deps.join(", ")}</span>
-                      )}
-                    </li>
-                  ))}
-                </ol>
-              )}
-              <button
-                type="button"
-                onClick={() => setSweepYaml(defaultSweepYaml(defaultOrg, selectedExp))}
-                className="mt-3 rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:border-indigo-500"
-              >
-                Reset YAML template
-              </button>
-            </div>
+            <WorkflowDagDiagram
+              serverDag={lintResult && lastLintedYaml !== null && sweepYaml === lastLintedYaml ? (lintResult.dag ?? null) : null}
+              yamlText={sweepYaml}
+              title="Question DAG Preview"
+              subtitle="Live topological wavefronts and Mermaid flowchart from sweep YAML"
+              emptyMessage="Add questions to preview depends_on order."
+            />
+            <button
+              type="button"
+              onClick={() => setSweepYaml(defaultSweepYaml(defaultOrg, selectedExp))}
+              className="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:border-indigo-500"
+            >
+              Reset YAML template
+            </button>
           </div>
         </div>
       )}

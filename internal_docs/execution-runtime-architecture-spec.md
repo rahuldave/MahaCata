@@ -173,12 +173,28 @@ Prior evaluation workbench designs grouped DAG questions into topological depend
 2. Enforce `profile.sandbox.per_node_isolation` so strict profiles refuse `single_container` sharing across nodes.
 3. **Add a streaming multi-agent example** built on top of `examples/financial_analysis/`, demonstrating warm Compose services streaming tokens and tool events over Streamable HTTP MCP (WebMCP) and SSE with linked `parent_run` and `experiment_pin` provenance.
 
-### Phase 3: Unified `mcp://` HTTP gateway, cloud secrets, and agent-to-agent provenance
+### Stage (a): Cataloged `mcp://` infrastructure, GitHub MCP and reusable headless agent
 
 1. Add `AzureKeyVaultSecretsManager` behind the Phase 0 `SecretsManager` interface.
-2. Add cataloged `mcp://` service manifests in `provcat` and a Streamable HTTP MCP (WebMCP) mediation gateway for live databases (Postgres, Unity Catalog / Iceberg query endpoints, vector stores) and agent-to-agent services, enforcing read-only and row/schema limits on the gateway.
-3. Propagate `parent_run`, `experiment_id`, `experiment_pin`, `trace_id`, and `grant_id` headers across `mcp://` agent-to-agent calls so every downstream agent records a linked child run in `provevi`.
-4. Add optional host HTTP LLM and OTLP proxy behind `SecretsManager` for zero-secret containers (`ambient_credentials_allowed: false`).
+2. Add cataloged `mcp://` service manifests in `provcat` and a Streamable HTTP MCP (WebMCP) mediation gateway. The gateway mediates live databases (Postgres, Unity Catalog or Iceberg query endpoints, vector stores) and external API tools, enforcing read-only and row or schema limits.
+3. Build a cataloged GitHub MCP server backed by `SecretsManager` and a reusable GitHub-repository Q&A `agent://` manifest whose prompt is versioned as a cataloged `prompt://` commit.
+4. Validate the GitHub MCP and reusable agent headless through `provrun` experiments (no UX surface yet) with full hash-chained evidence and optional host HTTP LLM and OTLP proxy support (`ambient_credentials_allowed: false`).
+
+### Stage (b): Phase 6 stakeholder role panes (the Views)
+
+1. Build the role-specific workspace panes for `executive`, `compliance`, `user`, `researcher` and `systems` backed by real Docker runs, cataloged `mcp://` services, versioned prompts, reusable `agent://` definitions and CLI-to-GUI parity.
+2. Design the role views so they display where each run executes (host process, single Docker container, Docker Compose or external surface) and account for inversion of control when external apps invoke agents outside `provui`.
+
+### Stage (c): Agent-as-MCP, multi-surface apps and inversion of control
+
+1. Expose the Stage (a) reusable GitHub Q&A agent itself as a cataloged `mcp://` (WebMCP) service independent of any fixed input or output data shape. Derive its contract from the workflow YAML and propagate `parent_run`, `experiment_id`, `experiment_pin`, `trace_id` and `grant_id` headers so every call records a linked run in `provevi`.
+2. Build two distinct access surfaces reusing that same `mcp://` agent. One is a web chat app for repository Q&A, and the other is a CLI app that lists commits on any requested date.
+3. Give each app its own tracking experiment (`app://` plus `experiment://`) and add prompt-improvement experiments that produce new `prompt://` versions which can be promoted back to the original apps.
+4. Spec and implement inversion-of-control attachment so external UX surfaces outside `provrun` attach cleanly to `provrun` orchestration, `ExecutionStore` and `provevi` evidence tracking.
+
+### Stage (d): Spec-to-reality gap audit
+
+1. Re-run a full audit comparing the live repository against all planning documents and internal architecture specs to verify every gap is closed or tracked.
 
 ### Future seams (deferred beyond 2026)
 
@@ -195,8 +211,8 @@ Prior evaluation workbench designs grouped DAG questions into topological depend
 
 5. **Secrets and live data access (Q3 and Q6).** Introduce a host-side `SecretsManager` abstraction (`LocalEnvSecretsManager` and `LocalEncryptedSecretsManager` first, `AzureKeyVaultSecretsManager` next) instead of ad-hoc env lookups. Unify live external databases (Postgres, Databricks Unity Catalog, Iceberg query services) and agent-to-agent services under cataloged `mcp://` Streamable HTTP (WebMCP) endpoints rather than Unix sockets so the same transport scales from local Docker Compose to remote networks. Every sub-agent call propagates `parent_run` and `experiment_id`/`experiment_pin`, while static table snapshots stay on `data+table://` and `fsspec`.
 
-6. **Delivery order.** Complete the three current PRs first (Slice 3 CLI-GUI parity, Slice 2 Mermaid DAG diagram, Slice 1 ported financial-analysis and custom-executor examples). Next, execute Phases 0 to 3 of this spec, landing `SecretsManager` in Phase 0, verifying all ported examples under `LocalProcessOrchestrator`, and adding the streaming example in Phase 2. Start Phase 6 stakeholder role panes (executive, compliance, user, researcher, and systems views) only after Phases 0 to 3 finish.
+6. **Delivery order.** Complete the three current PRs first (Slice 3 CLI-GUI parity, Slice 2 Mermaid and SVG DAG diagram, Slice 1 ported financial-analysis and custom-executor examples). Next, execute Phases 0 to 2 of this spec (`LocalProcessOrchestrator`, `SecretsManager`, local Docker single container, local Docker Compose and the streaming example). Then run Stage (a) for cataloged `mcp://` infra, GitHub MCP and the reusable headless agent, followed by Stage (b) for Phase 6 stakeholder role panes. Finish with Stage (c) (agent-as-MCP, web chat and CLI apps, prompt-versioning experiments and external-surface inversion of control) and Stage (d) (full spec-to-reality gap audit).
 
 ### Remaining open items
 
-All architectural decisions for Phases 0 to 3 are settled and ready to schedule after Slices 3, 2, and 1 merge.
+All architectural decisions for Phases 0 to 2 and Stages (a) to (d) are settled and ready to schedule after Slices 3, 2 and 1 merge.
