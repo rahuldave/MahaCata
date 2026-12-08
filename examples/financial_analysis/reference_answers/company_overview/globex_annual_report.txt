@@ -1,0 +1,6 @@
+---
+source: manual
+question: company_overview
+file: globex_annual_report
+---
+Globex Corporation is a Nevada corporation established in 1995 (exact founding year not stated; incorporation year implied), headquartered in Cypress Creek, California. The company develops and markets advanced technology solutions for enterprise and government clients worldwide, operating 8 offices globally with 2,156 employees. Globex has a wholly-owned subsidiary, Globex Defense Systems, focused on defense and intelligence community contracts. CEO: Marcus Chen (since 2018). CFO: Diana Patel (since 2020).

@@ -106,7 +106,7 @@ uv run provu serve --port 8000 \
   --evidence-db /tmp/provui-demo/evidence.db
 ```
 
-The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type, `tutorial` and `tour` experiments, executes real runs, writes them to `evidence.db` and checks every run with `verify_run()`. Pass `--profile workbench` to also seed multi-backend catalog stores (versioned S3, rooted `file`, `lakefs`, read-only `github` and `hf`), a two-step `depends_on` DAG sweep across three models, human and judge assessments with non-trivial Cohen's kappa and blind pairwise votes.
+The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type, `tutorial` and `tour` experiments, executes real runs, writes them to `evidence.db` and checks every run with `verify_run()`. Pass `--profile workbench` to also seed multi-backend catalog stores (versioned S3, rooted `file`, `lakefs`, read-only `github` and `hf`), a two-step `depends_on` DAG sweep across three models, human and judge assessments with non-trivial Cohen's kappa and blind pairwise votes. Pass `--profile tutorial` to seed the [Financial analysis tutorials](financial-analysis-tutorial.md) workspace (Acme and Globex FY2025 annual reports, scoped `prompt://`, `skill://` and `answer://` assets, `model://` and `agent://` manifests, a committed four-question diamond DAG `sweep.yaml`, precision-checker code judge scores and pairwise votes).
 
 ## Configuration variables
 

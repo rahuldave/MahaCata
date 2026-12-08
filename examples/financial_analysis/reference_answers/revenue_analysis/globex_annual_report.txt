@@ -1,0 +1,14 @@
+---
+source: manual
+question: revenue_analysis
+file: globex_annual_report
+---
+Total revenue for fiscal year 2025 was $287.6 million USD (audited figure: $287.64M per Footnote 1), a 7.0% increase from $268.8M in FY2024. Gross profit: $143.8M (50.0% gross margin). Operating income: $45.4M (15.8% operating margin). Net income after tax: $33.1M (11.5% net margin).
+
+Revenue by division:
+- Enterprise Software: $115.0M (40.0% of total) — includes $5.1M in professional services reclassified from Government Services per contract scope review
+- Cybersecurity Solutions: $74.8M (26.0% of total) — grew 18% YoY, fastest-growing division
+- Government Services: $63.3M (22.0% of total) — includes $41.2M from subsidiary Globex Defense Systems; remaining $22.1M from civilian agency contracts
+- Research & Development: $34.5M (12.0% of total) — primarily patent licensing ($28.2M) and technology transfer ($6.3M)
+
+Note: The CEO letter states revenue "approached nearly $290 million." The Financial Highlights report $287.6M. Footnote 1 clarifies the precise audited figure is $287.64M. The preliminary Q3 earnings release had estimated $286.9M.

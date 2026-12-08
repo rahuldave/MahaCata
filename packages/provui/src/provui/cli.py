@@ -238,9 +238,12 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
     seed_cmd.add_argument("--env", default="dev", help="Environment segment used in demo URIs (default: dev).")
     seed_cmd.add_argument(
         "--profile",
-        choices=["default", "workbench"],
+        choices=["default", "workbench", "tutorial"],
         default="default",
-        help="Seed profile: default (Phase 3/4 demo) or workbench (Phase 5 multi-backend eval workbench).",
+        help=(
+            "Seed profile: default (Phase 3/4 demo), workbench (Phase 5 eval workbench) "
+            "or tutorial (Financial Analysis Tutorials 0-3)."
+        ),
     )
     return parser
 

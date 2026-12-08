@@ -1,0 +1,1 @@
+Provide a company overview including the full legal name, state of incorporation, headquarters location, industry sector, workforce size, key subsidiary, CEO name and CFO name. Use exact details from the staged annual report.

@@ -1,0 +1,12 @@
+---
+source: manual
+question: strategic_outlook
+file: globex_annual_report
+---
+Globex Corporation is a diversified technology company with $287.6M revenue growing 7% YoY and strong profitability (50.0% gross margin, 15.8% operating margin). The deliberate shift from volume growth (14% in FY2024) to margin improvement positions the company for sustainable profitability.
+
+Key strengths: Diversified revenue across four divisions reduces single-segment dependency. The cybersecurity division ($74.8M, grew 18% YoY) and R&D licensing ($34.5M at 38.7% operating margin) provide high-growth, high-margin engines. A security-cleared workforce of 890 employees creates a significant moat in government services. The patent portfolio (47 active, 12 pending) generates recurring licensing revenue with minimal COGS.
+
+Main risks: Government contract dependency (22% of revenue subject to annual appropriations) creates budget uncertainty. Technology obsolescence requires sustained R&D spending (14% of revenue, $40.3M). Customer concentration (top 10 = 31% of revenue, top 5 loss = 4-8% impact) and talent competition (average security-cleared engineer cost: $245K) are ongoing concerns. Cloud migration costs reduced Enterprise Software margins by 1.9 percentage points in FY2025. Unhedged FX exposure of ~$28M as international revenue grows (now 18%).
+
+Strategic opportunities: International expansion (London and Singapore offices, 18% of revenue up from 12%, targeting 25% by FY2027) diversifies geographic risk. The Sentinel cybersecurity platform (launched Q3 2025, 45 early customers, $8.2M initial contracts) addresses the growing enterprise security market. Cloud migration will improve Enterprise Software margins by 3-4 points by FY2027 once transition costs subside. Three new multi-year federal contracts ($47M total) provide revenue visibility.
