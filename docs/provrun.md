@@ -66,18 +66,23 @@ To call another model, change `model` in the run file, and set the key of its pr
 
 | Command | What it does |
 |---|---|
-| `provr run RUNFILE` | Runs the agent in a run file, and prints the summary as JSON, with the run ID, the status and the run folder. |
+| `provr run RUNFILE` | Runs the agent in a run file, or validates and prints resolved pins with `--dry-run`, as JSON. |
 | `provr sweep SWEEPFILE` | Runs a cartesian setups, models and `depends_on` question DAG sweep, reusing matching completed runs in SQLite by default. |
-| `provr judge RUN [RUN ...]` | Scores completed runs with a deterministic check (`--contains`, `--regex`) or an LLM judge (`--model`) and writes assessments to SQLite. |
+| `provr lint SWEEPFILE` | Validates a sweep file's YAML syntax, question DAG and optional catalog references without calling any model (`--config`, `--tenant`, `--json`). |
+| `provr dag SWEEPFILE` | Renders a sweep file's question dependency graph as Mermaid (default), numbered text or JSON (`--format mermaid\|text\|json`). |
+| `provr rerun-spec RUN_ID` | Reconstructs a validated runnable `run.yaml` (or JSON with `--json`) from a recorded leaf run's `run_created` event and staged inputs. |
+| `provr model list\|show\|write` | Lists, inspects, validates and commits cataloged `model://` manifests (`--config`, `--tenant`, `--file`, `-m`, `--provider`, `--pinned-model-id`, `--backend`, `--endpoint-kind`, `--base-url`, `--credential-ref`, `--allowed-env`, `--json`). |
+| `provr agent list\|show\|write` | Lists, inspects, validates and commits cataloged `agent://` manifests (`--config`, `--tenant`, `--file`, `-m`, `--model`, `--system-prompt`, `--skill`, `--tool`, `--json`). |
+| `provr judge [RUN ...]` | Scores completed runs with `code`, `rubric`, `reference`, `agentic` or `elo` judges and writes assessments or Elo votes to SQLite. |
 | `provr show RUN` | Prints the events of a run, one line for each, as `prove show` does. |
 | `provr verify RUN` | Checks the evidence, the outputs, the committed bundle and the experiment of a run. It calls the same code as `prove verify`. |
 
-These options go before the command name:
+These options go before the command name (and `run`, `sweep`, `rerun-spec` and `judge` also accept them after the subcommand):
 
 | Option | Meaning |
 |---|---|
 | `--runs FOLDER` | The runs root. The default is `PROVRUN_RUNS`, or else `$XDG_DATA_HOME/provrun/runs`, or else `~/.local/share/provrun/runs`. |
-| `--store URI` | The evidence store, `file` or `sqlite:///path`. For `run`, it takes the place of the run file's `store`. `show` and `verify` read the run from it. |
+| `--store URI` | The evidence store, `file` or `sqlite:///path`. Resolution order is `--store`, the run or sweep file's `store` (for `run` and `sweep`), `PROVEVI_STORE`, and then `PROVUI_EVIDENCE_DB` (a plain path becomes `sqlite:///<path>`). Without any of these, provrun uses the `file` store. |
 
 `provr run` also takes these options, after the run file:
 
@@ -88,12 +93,24 @@ These options go before the command name:
 | `--mode strict` or `--mode lenient` | The evidence mode. The default is `lenient` in `dev` and `strict` in every other environment. [What the evidence holds](#what-the-evidence-holds) says what each mode does. |
 | `--bundle-scheme SCHEME` | The provcat scheme that holds run bundles, such as `run`. It takes the place of the run file's `bundle_scheme`. [The bundle](#the-bundle) says more. |
 | `--policy FILE` | The operator's telemetry policy file. The default is the file that `PROVRUN_TELEMETRY_POLICY` names, or else a policy that approves nothing. |
-| `--app URI` | The application URI (`app://org/team/env/name`) this run belongs to. It takes the place of the run file's `app` and inherits the app's `default_experiment` when no experiment is named. |
+| `--project URI` | The cataloged project URI (`project://org/team/env/name`) this run belongs to. |
+| `--app URI` | A 5-segment user-facing app URI (`app://org/team/env/proj/app_name`) or a legacy 4-segment `app://org/team/env/name` URI. When `--project` is omitted for a 5-segment app URI, provrun derives the parent `project://org/team/env/proj` (preferring `store.app(app)` in SQLite), validates it in the catalog and records both. |
+| `--profile-pin URI` | A resolved governance profile URI (`profile://org/team/env/name?at=commit:...`) recorded on the run. |
 | `--parent-run RUN_ID` | The run that started this one. It must be in the same evidence store, and `run_created` records it. |
+| `--mock-response TEXT` | Injects `mock_response` into the agent's `settings` for offline deterministic runs without editing the run file. |
+| `--dry-run` | Validates the run file, backend, model, `prompt://` assets, inputs, skills, project, app, experiment and profile pins through the catalog without running the model or making a run folder, and prints the resolved summary as JSON. |
 
-`provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--app` and `--no-skip-existing` after the sweep file. It prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
+`provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--project`, `--app`, `--profile-pin` and `--no-skip-existing` after the sweep file. `--profile-pin` is recorded on both the coordinator run and every cell run. A 5-segment `--app` URI auto-resolves its parent project the same way as `provr run`. The command prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
 
-`provr judge` requires `--store sqlite:///path`, `--metric NAME`, at least one target `RUN` (or `--experiment URI`) and one evaluator flag (`--contains SUBSTRING`, `--regex PATTERN` or `--model MODEL`). It accepts `--rubric`, `--actor`, `--scale-min`, `--scale-max` and (for `--model`) `--backend`, `--instructions`, `--mock-response`, `--config` and `--tenant`. It writes assessments to `provevi_assessments` and prints JSON with `metric`, `count` and `assessments`.
+`provr lint` checks YAML syntax and DAG acyclicity on disk, and checks catalog references when `--config` or `--tenant` is passed. It exits 0 when no errors are found and 1 otherwise. `provr rerun-spec` refuses `run_kind="dag"` coordinator runs and validates the emitted `run.yaml` through `RunFile.from_dict()`. In `dev`, reconstructed inputs keep their pinned URIs when recorded, while other environments keep logical URIs.
+
+`provr judge` requires a SQLite store (from `--store`, `PROVEVI_STORE` or `PROVUI_EVIDENCE_DB`) and at least one target `RUN` or `--experiment URI`. Pass `--kind` (`code`, `rubric`, `reference`, `agentic` or `elo`), or omit it to infer the kind from the evaluator flags. All non-`elo` kinds require `--metric NAME`, and all kinds accept `--rubric`, `--actor`, `--scale-min`, `--scale-max`, `--backend`, `--instructions`, `--mock-response`, `--config` and `--tenant`.
+
+- **`code`:** takes one of `--contains SUBSTRING`, `--regex PATTERN` or `--code-file PATH`. A `--code-file` Python file defines either `judge(...)` (receiving only the keyword parameters its signature accepts from response, question, file, context, reference_answer, trace, eval_criteria and config) or `evaluate(text, row)`. With `--code-file`, optional `--reference-text`, `--reference-uri` or `--answers-prefix` loads the reference answer.
+- **`rubric`:** grades each run against `--rubric` using `--model`.
+- **`reference`:** requires one of `--answers-prefix URI` (matching each run to its reference file by question ID, input filename stem or run ID), `--reference-uri URI` or `--reference-text TEXT`, with optional `--model` for LLM grading.
+- **`agentic`:** requires `--model`, accepts `--tools` (repeatable or comma-separated; defaults `--backend` to `pydantic-ai` when tools are set) and stages the candidate's `pinned_bundle` at `/input/candidate` unless `--no-stage-bundle` is given.
+- **`elo`:** runs blind pairwise matches under `--question` (falling back to `--metric`) using `--model`, a `--code-file` defining `compare(a, b, row_a, row_b)` or `comparator`, or a deterministic length tie-breaker when neither is set. It prints JSON with `kind`, `question`, `count`, `votes` and `ratings`.
 
 `provr verify` takes `--config`, `--tenant`, `--bundle URI` and `--require-bundle` after the run, as `prove verify` does. [provevi's page](provevi.md#the-command-prove) says what each one does.
 
@@ -258,14 +275,14 @@ The server is an example, not a service to put on a network as it is. Any client
 
 ## The run file
 
-A run file has two required sections, and three optional ones:
+A run file has two required sections, and four optional ones:
 
-- **`run`** names the org, the domain, the environment and the actor of the run. It can also hold `allow`, a list of more URIs that the stub broker allows, `bundle_scheme`, and `store`, the evidence store, such as `sqlite:///evidence.db`. [provevi's page](provevi.md) describes the stores. Any other key is refused. The org, the domain and the environment become parts of the run URI. So each must be one part, with no `/`, `?`, `#` or space. Each entry of `allow` must be a URI.
+- **`run`** names the org, the domain, the environment and the actor of the run. It can also hold `allow`, a list of more URIs that the stub broker allows, `bundle_scheme`, `store` (such as `sqlite:///evidence.db`) and `profile_pin` (a `profile://` URI). [provevi's page](provevi.md) describes the stores. Any other key is refused. The org, the domain and the environment become parts of the run URI. So each must be one part, with no `/`, `?`, `#` or space. Each entry of `allow` must be a URI.
 - **`agent`** is an agent spec.
 - **`telemetry`**, which is optional, narrows the operator's telemetry policy for this run. "Control of library telemetry" below describes it.
 - **`experiment`**, which is optional, is the URI of the experiment that the run belongs to, such as `experiment://acme/risk/dev/credit/revenue`. "Name the experiment" below describes it.
 - **`project`**, which is optional, is the URI of the cataloged project that the run belongs to, such as `project://acme/risk/prod/revenue-assistant`. When a run names `project` with no `experiment` and the project sets `default_experiment`, provrun attaches that experiment.
-- **`app`**, which is optional, names either a user-facing `app://` instantiation (when `project` is also set) or a legacy cataloged `app://` project.
+- **`app`**, which is optional, names either a 5-segment user-facing `app://org/team/env/proj/app_name` instantiation (auto-resolving its parent `project://` when `project` is omitted) or a legacy 4-segment cataloged `app://` project.
 
 | Key of the agent spec | Meaning |
 |---|---|

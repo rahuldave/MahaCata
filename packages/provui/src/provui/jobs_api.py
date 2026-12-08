@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from provcat import ConfigError, NotFound, StoreError, UriError
+from provcat import ConfigError, NotFound, StoreError, UriError, parse
 from provevi import (
     LEVELS,
     EvidenceEvent,
@@ -32,6 +32,7 @@ from provevi.projects import _canonical_project_uri
 from provevi.telemetry import TelemetryPolicy
 from provrun import RunFile, RunFileError
 from provrun.access import Grant
+from provrun.spec import RunSettings, load_yaml
 
 from .broker import ActionRequest, PermissionBroker
 from .catalog_api import (
@@ -48,7 +49,13 @@ from .identity import Principal
 from .jobs import JOB_KINDS, JOB_STATUSES, TERMINAL_STATUSES, JobSupervisor, _JOB_ID_RE
 from .noun_api import _normalize_exp_uri, _validate_run_id
 from .tours import get_tour
-from .worker import _BlockedFileStore, _assert_run_file_confined, _assert_uri_confined, _is_unrooted_file
+from .worker import (
+    _BlockedFileStore,
+    _assert_run_file_confined,
+    _assert_uri_confined,
+    _is_unrooted_file,
+    _manifest_folder_and_file_uris,
+)
 
 __all__ = ["jobs_api_router"]
 
@@ -64,6 +71,7 @@ class CreateRunPayload(BaseModel):
     experiment: str | None = None
     telemetry: dict[str, Any] | None = None
     parent_run: str | None = None
+    profile_pin: str | None = None
     dry_run: bool = False
     mock_response: str | None = None
     live_level: str = "bodies"
@@ -410,6 +418,9 @@ def _run_file_to_dict(rf: RunFile) -> dict[str, Any]:
         run_section["bundle_scheme"] = rf.settings.bundle_scheme
     if rf.settings.store:
         run_section["store"] = rf.settings.store
+    settings_profile_pin = getattr(rf.settings, "profile_pin", None)
+    if settings_profile_pin and "profile_pin" in getattr(RunSettings, "KEYS", ()):
+        run_section["profile_pin"] = settings_profile_pin
     out: dict[str, Any] = {
         "run": run_section,
         "agent": rf.agent.to_dict(),
@@ -425,16 +436,69 @@ def _run_file_to_dict(rf: RunFile) -> dict[str, Any]:
     return out
 
 
-def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal) -> RunFile:
-    """Parse guided fields or raw YAML into a validated RunFile bound to principal.actor."""
+def _canonicalize_profile_pin(raw: Any) -> str:
+    """Validate and canonicalize one profile:// URI string, raising HTTP 400 on invalid input."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(status_code=400, detail="profile_pin must be a non-empty profile:// URI")
+    cleaned = raw.strip()
+    try:
+        parsed_pin = parse(cleaned)
+    except UriError as exc:
+        raise HTTPException(status_code=400, detail=f"profile_pin is not a valid URI: {exc}") from None
+    if parsed_pin.scheme != "profile":
+        raise HTTPException(status_code=400, detail="profile_pin must start with profile://")
+    return str(parsed_pin)
+
+
+def _reconcile_profile_pins(*raw_values: Any) -> str | None:
+    """Canonicalize every supplied profile_pin and reject differing values with HTTP 400."""
+    canonical: str | None = None
+    for val in raw_values:
+        if val is None:
+            continue
+        cur = _canonicalize_profile_pin(val)
+        if canonical is not None and cur != canonical:
+            raise HTTPException(status_code=400, detail="conflicting profile_pin values")
+        canonical = cur
+    return canonical
+
+
+def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal) -> tuple[RunFile, str | None]:
+    """Parse guided fields or raw YAML into a validated RunFile bound to principal.actor plus optional profile_pin."""
+    supports_pin = "profile_pin" in getattr(RunSettings, "KEYS", ())
+    eff_pin: str | None = None
     try:
         if payload.yaml_text is not None:
-            raw_rf = RunFile.from_yaml(payload.yaml_text, where="run request")
+            parsed_yaml = load_yaml(payload.yaml_text)
+            if isinstance(parsed_yaml, dict):
+                doc = dict(parsed_yaml)
+                raw_run = dict(doc.get("run") or {}) if isinstance(doc.get("run"), dict) else {}
+                eff_pin = _reconcile_profile_pins(
+                    payload.profile_pin,
+                    raw_run.get("profile_pin"),
+                    doc.get("profile_pin"),
+                )
+                doc.pop("profile_pin", None)
+                if eff_pin is not None and supports_pin:
+                    raw_run["profile_pin"] = eff_pin
+                else:
+                    raw_run.pop("profile_pin", None)
+                doc["run"] = raw_run
+                raw_rf = RunFile.from_dict(doc, where="run request")
+            else:
+                eff_pin = _reconcile_profile_pins(payload.profile_pin)
+                raw_rf = RunFile.from_yaml(payload.yaml_text, where="run request")
             doc = _run_file_to_dict(raw_rf)
         else:
             if not payload.run or not payload.agent:
                 raise HTTPException(status_code=400, detail="provide either 'yaml' or both 'run' and 'agent' sections")
-            doc = {"run": dict(payload.run), "agent": dict(payload.agent)}
+            raw_run = dict(payload.run)
+            eff_pin = _reconcile_profile_pins(payload.profile_pin, raw_run.get("profile_pin"))
+            if eff_pin is not None and supports_pin:
+                raw_run["profile_pin"] = eff_pin
+            else:
+                raw_run.pop("profile_pin", None)
+            doc = {"run": raw_run, "agent": dict(payload.agent)}
             if payload.project is not None:
                 doc["project"] = payload.project
             if payload.app is not None:
@@ -443,11 +507,22 @@ def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal
                 doc["experiment"] = payload.experiment
             if payload.telemetry is not None:
                 doc["telemetry"] = dict(payload.telemetry)
-        # Always bind actor to the authenticated principal to prevent actor spoofing.
-        doc["run"] = {**dict(doc["run"]), "actor": principal.actor}
-        return RunFile.from_dict(doc, where="run request")
+        # Always bind actor to the authenticated principal and enforce the reconciled profile_pin.
+        final_run = {**dict(doc["run"]), "actor": principal.actor}
+        if eff_pin is not None and supports_pin:
+            final_run["profile_pin"] = eff_pin
+        else:
+            final_run.pop("profile_pin", None)
+        doc["run"] = final_run
+        rf = RunFile.from_dict(doc, where="run request")
     except RunFileError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    except Exception as exc:
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    return rf, eff_pin
 
 
 def _diff_experiments(left: dict[str, Any], right: dict[str, Any]) -> list[dict[str, Any]]:
@@ -582,7 +657,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if payload.live_level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"live_level must be one of {', '.join(LEVELS)}")
         parent_run = _validate_run_id(payload.parent_run) if payload.parent_run else None
-        rf = _build_and_validate_run_file(payload, principal)
+        rf, eff_profile_pin = _build_and_validate_run_file(payload, principal)
 
         # Forbid overriding server evidence store path from client run requests.
         if rf.settings.store is not None:
@@ -648,6 +723,12 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 uri_checks.append(inherited_exp)
             try:
                 _assert_run_file_confined(cat, rf, inherited_exp=inherited_exp)
+                if eff_profile_pin:
+                    prof_folder, prof_file_sel, prof_file_base = _manifest_folder_and_file_uris(
+                        eff_profile_pin, "profile.yaml"
+                    )
+                    for p_uri in dict.fromkeys((eff_profile_pin, prof_folder, prof_file_sel, prof_file_base)):
+                        _assert_uri_confined(cat, p_uri)
             except ProvuiError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from None
 
@@ -658,6 +739,10 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             if isinstance(field_val, str) and "://" in field_val:
                 asset_uris.append(field_val)
         asset_uris.extend(rf.agent.skills)
+        if eff_profile_pin:
+            prof_folder, _, prof_file_base = _manifest_folder_and_file_uris(eff_profile_pin, "profile.yaml")
+            for p_res in dict.fromkeys((prof_folder, prof_file_base)):
+                asset_uris.append(p_res)
         checked_resources.extend(asset_uris)
         if rf.project:
             checked_resources.append(rf.project)
@@ -691,6 +776,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     "dry_run": True,
                     "run_file": rf_dict,
                     "parent_run": parent_run,
+                    "profile_pin": eff_profile_pin,
                     "live_level": effective_live,
                     "telemetry_policy_sha256": effective_policy.digest(),
                     "grants": preflight_grants,
@@ -706,6 +792,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 app_uri=rf.app,
                 experiment_uri=rf.experiment or inherited_exp,
                 parent_run=parent_run,
+                profile_pin=eff_profile_pin,
                 mock_response=payload.mock_response,
                 live_level=effective_live,
             )

@@ -32,6 +32,7 @@ __all__ = [
     "Sink",
     "check_store_uri",
     "open_store",
+    "resolve_store_uri",
 ]
 
 
@@ -431,6 +432,28 @@ def check_store_uri(
             raise ProveviError(f"{uri!r} has a query or a fragment; a sqlite store URI takes only a path")
         return
     raise ProveviError(f"{uri!r} names no store; use file or sqlite:///path")
+
+
+def resolve_store_uri(
+    uri: str | None = None,  # Explicit `--store` URI, or `None` when omitted on the CLI
+) -> str | None:  # Effective store URI, or `None` to fall back to the file store
+    """Resolve the effective store URI from an explicit flag or environment defaults.
+
+    Precedence: explicit ``uri`` (including ``file``), then ``PROVEVI_STORE``, then
+    ``PROVUI_EVIDENCE_DB`` (converting a plain filesystem path to ``sqlite:///<path>``
+    when it does not already start with ``sqlite:``), else ``None``.
+    """
+    if uri is not None:
+        return uri
+    env_store = (os.environ.get("PROVEVI_STORE") or "").strip()
+    if env_store:
+        return env_store
+    env_db = (os.environ.get("PROVUI_EVIDENCE_DB") or "").strip()
+    if env_db:
+        if env_db.startswith("sqlite:"):
+            return env_db
+        return f"sqlite:///{env_db}"
+    return None
 
 
 def open_store(

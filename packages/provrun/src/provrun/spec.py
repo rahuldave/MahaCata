@@ -248,8 +248,9 @@ class RunSettings:
     allow: tuple[str, ...] = ()  # More URIs the stub broker allows, besides the agent's inputs
     bundle_scheme: str | None = None  # A logical scheme to write the bundle through; None keeps it in the run folder
     store: str | None = None  # The evidence store, such as sqlite:///evidence.db; the file store if None
+    profile_pin: str | None = None  # Optional resolved profile:// pin recorded on the run
 
-    KEYS = ("org", "domain", "env", "actor", "allow", "bundle_scheme", "store")
+    KEYS = ("org", "domain", "env", "actor", "allow", "bundle_scheme", "store", "profile_pin")
 
     @classmethod
     def from_dict(
@@ -264,12 +265,15 @@ class RunSettings:
         missing = [k for k in ("org", "domain", "env", "actor") if not d.get(k)]
         if missing:
             raise RunFileError(f"{where} needs {missing}")
-        for k in ("org", "domain", "env", "actor", "bundle_scheme", "store"):
+        for k in ("org", "domain", "env", "actor", "bundle_scheme", "store", "profile_pin"):
             if d.get(k) is not None and not isinstance(d[k], str):
                 raise RunFileError(f"{where}: {k} must be a string")
         allow = d.get("allow") or []
         if not isinstance(allow, list) or not all(isinstance(a, str) for a in allow):
             raise RunFileError(f"{where}: allow must be a list of URIs")
+        profile_pin = d.get("profile_pin")
+        if profile_pin is not None and not profile_pin.startswith("profile://"):
+            raise RunFileError(f"{where}: profile_pin must start with profile://")
         try:
             for k in ("org", "domain", "env"):
                 check_segment(k, d[k])
@@ -279,9 +283,20 @@ class RunSettings:
                 check_uri(a, "allow")
             if d.get("store") is not None:
                 check_store_uri(d["store"])
+            if profile_pin is not None:
+                check_uri(profile_pin, "profile_pin")
         except (RunSettingError, ProveviError, TypeError, ValueError) as e:
             raise RunFileError(f"{where}: {e}") from e
-        return cls(d["org"], d["domain"], d["env"], d["actor"], tuple(allow), d.get("bundle_scheme"), d.get("store"))
+        return cls(
+            d["org"],
+            d["domain"],
+            d["env"],
+            d["actor"],
+            tuple(allow),
+            d.get("bundle_scheme"),
+            d.get("store"),
+            profile_pin,
+        )
 
 
 @dataclass(frozen=True)

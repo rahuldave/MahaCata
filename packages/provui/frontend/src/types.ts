@@ -925,6 +925,7 @@ export interface EvalAssessment {
   id: string;
   target_kind: string;
   target_id: string;
+  run_id?: string | null;
   name: string;
   value: unknown;
   rationale: string | null;

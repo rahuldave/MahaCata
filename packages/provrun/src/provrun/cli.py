@@ -1,10 +1,15 @@
-"""provr: run an agent spec, and show or verify the evidence of a run.
+"""provr: run an agent spec, manage manifests, lint/visualize sweeps, judge runs and verify evidence.
 
-- `provr run RUNFILE`: run the agent in a run file and print the run ID.
-- `provr sweep SWEEPFILE`: run a setups x questions DAG sweep.
-- `provr judge RUN [RUN ...]`: score completed runs and record assessments.
-- `provr show RUN`: print the events of a run.
-- `provr verify RUN`: check the hash chain, the payloads and the outputs.
+- `provr run RUNFILE` runs the agent in a run file and prints the run ID.
+- `provr sweep SWEEPFILE` runs a setups x questions DAG sweep.
+- `provr lint SWEEPFILE` validates a sweep file's YAML, DAG and optional catalog references.
+- `provr dag SWEEPFILE` renders a sweep's question dependency graph as Mermaid, text or JSON.
+- `provr rerun-spec RUN` reconstructs a runnable `run.yaml` from a recorded run.
+- `provr model list|show|write` inspects and publishes cataloged `model://` manifests.
+- `provr agent list|show|write` inspects and publishes cataloged `agent://` manifests.
+- `provr judge [RUN ...]` scores completed runs with code, rubric, reference, agentic or Elo judges.
+- `provr show RUN` prints the events of a run.
+- `provr verify RUN` checks the hash chain, the payloads and the outputs.
 
 RUN is a run ID under the runs root, or the path of a run folder. A run file
 has a ``run`` section, with org, domain, env and actor, and an ``agent``
@@ -14,37 +19,216 @@ section; docs/provrun.md shows one.
 from __future__ import annotations
 
 import argparse
+import importlib.util
+import inspect
 import json
+import os
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import provevi
-from provcat import ProvcatError
 import provevi.cli
+import yaml
+from provcat import Catalog, NotFound, ProvcatError
 from provevi.cli import add_verify_arguments, verify_command
+from provevi.telemetry import load_yaml
 
-from .context import default_runs_root
-from .errors import ProvrunError
+from .context import default_runs_root, evidence_mode
+from .errors import ProvrunError, RunFileError, RunSettingError
 
 __all__ = ["main"]
+
+_NODE_HASH_SUFFIX_RE = re.compile(r"-[0-9a-f]{8}$")
+_NORM_TOKEN_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _resolve_store_uri(explicit: str | None, fallback: str | None = None) -> str | None:
+    """Resolve evidence store URI from CLI flag, manifest setting, PROVEVI_STORE or PROVUI_EVIDENCE_DB."""
+    for candidate in (explicit, fallback, os.environ.get("PROVEVI_STORE")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+    env_db = os.environ.get("PROVUI_EVIDENCE_DB")
+    if isinstance(env_db, str) and env_db.strip():
+        val = env_db.strip()
+        if val in ("file", "file:") or "://" in val or val.startswith("sqlite:"):
+            return val
+        return f"sqlite:///{val}"
+    return None
+
+
+def _dry_run_preflight(
+    rf: Any,
+    *,
+    catalog: Catalog,
+    store: Any,
+    store_uri: str | None,
+    mode: str | None,
+    bundle_scheme: str | None,
+    app: str | None,
+    project: str | None,
+    profile_pin: str | None,
+) -> dict[str, Any]:
+    """Validate RunFile and resolve model, prompt, input, skill, project, experiment and profile pins."""
+    from provevi import ProveviError, read_experiment
+
+    from .backends import load_backend
+    from .models import ModelResolver
+    from .runner import _resolve_project_and_app, input_name
+
+    s = rf.settings
+    eff_mode = evidence_mode(s.env, mode)
+    try:
+        load_backend(rf.agent.backend)
+    except ValueError as exc:
+        raise RunSettingError(str(exc)) from exc
+
+    for inp in rf.agent.inputs:
+        if inp.mode == "pinned_read":
+            raise RunSettingError(f"the input {inp.uri} asks for pinned_read, which is only for provrun's own reads")
+
+    mres = ModelResolver()
+    model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode)
+    instructions_pinned: str | None = None
+    if rf.agent.instructions.startswith("prompt://"):
+        _, instructions_pinned = mres.resolve_prompt(catalog, rf.agent.instructions, mode=eff_mode)
+    prompt_pinned: str | None = None
+    if rf.agent.prompt.startswith("prompt://"):
+        _, prompt_pinned = mres.resolve_prompt(catalog, rf.agent.prompt, mode=eff_mode)
+
+    fs = catalog.fs(register=False)
+    resolved_inputs: list[dict[str, str]] = []
+    for inp in rf.agent.inputs:
+        catalog.stat(inp.uri)
+        pinned_inp = fs.pin(inp.uri)
+        resolved_inputs.append(
+            {
+                "uri": inp.uri,
+                "name": input_name(inp.uri, inp.name),
+                "pinned": pinned_inp,
+            }
+        )
+
+    resolved_skills: list[dict[str, str]] = []
+    for sk in rf.agent.skills:
+        catalog.stat(sk)
+        resolved_skills.append({"uri": sk, "pinned": fs.pin(sk)})
+
+    eff_project = project if project is not None else rf.project
+    eff_app = app if app is not None else rf.app
+    project_record, app_instance_uri = _resolve_project_and_app(catalog, store, eff_project, eff_app)
+
+    eff_exp = rf.experiment
+    if eff_exp is None and project_record is not None and project_record.project.default_experiment is not None:
+        eff_exp = project_record.project.default_experiment
+    exp_pin: str | None = None
+    exp_sha256: str | None = None
+    if eff_exp is not None:
+        try:
+            pinned_exp = read_experiment(catalog, eff_exp)
+        except (ProveviError, ProvcatError, OSError) as exc:
+            raise RunSettingError(f"cannot pin the experiment {eff_exp}: {exc}") from exc
+        exp_owner = pinned_exp.experiment.project or pinned_exp.experiment.app
+        if project_record is not None and exp_owner is not None and exp_owner != project_record.uri:
+            owner_noun = "app" if project_record.uri.startswith("app://") else "project"
+            raise RunSettingError(f"experiment {eff_exp} belongs to {owner_noun} {exp_owner}, not {project_record.uri}")
+        exp_pin = pinned_exp.pin
+        exp_sha256 = pinned_exp.sha256
+
+    eff_profile = profile_pin or s.profile_pin
+    resolved_profile_pin: str | None = eff_profile
+    if eff_profile is not None:
+        if not eff_profile.startswith("profile://"):
+            raise RunSettingError(f"profile_pin must start with profile://; got {eff_profile!r}")
+        if "profile" in getattr(catalog.resolver, "specs", {}):
+            try:
+                resolved_profile_pin = fs.pin(eff_profile)
+            except (ProvcatError, FileNotFoundError) as exc:
+                raise RunSettingError(f"cannot pin profile {eff_profile!r}: {exc}") from exc
+
+    eff_bundle = bundle_scheme if bundle_scheme is not None else s.bundle_scheme
+    return {
+        "dry_run": True,
+        "ok": True,
+        "run": {
+            "org": s.org,
+            "domain": s.domain,
+            "env": s.env,
+            "actor": s.actor,
+            "mode": eff_mode,
+            "store": store_uri,
+            "bundle_scheme": eff_bundle,
+            "project": project_record.uri if project_record and project_record.uri.startswith("project://") else None,
+            "app": app_instance_uri
+            or (project_record.uri if project_record and project_record.uri.startswith("app://") else None),
+            "experiment": eff_exp,
+            "experiment_pin": exp_pin,
+            "experiment_sha256": exp_sha256,
+            "profile_pin": resolved_profile_pin,
+        },
+        "agent": {
+            "name": rf.agent.name,
+            "backend": rf.agent.backend,
+            "model": rf.agent.model,
+            "model_pinned": model_manifest.pinned_uri if model_manifest is not None else None,
+            "model_backend_id": (
+                model_manifest.backend_model_id(rf.agent.backend) if model_manifest is not None else rf.agent.model
+            ),
+            "prompt_pinned": prompt_pinned,
+            "instructions_pinned": instructions_pinned,
+            "inputs": resolved_inputs,
+            "skills": resolved_skills,
+            "tools": list(rf.agent.tools),
+        },
+    }
 
 
 def cmd_run(args) -> int:
     """Execute the provr run subcommand and print the outcome as JSON."""
-    from provcat import Catalog
-
     from .runner import run_file_sync
     from .spec import RunFile
 
     rf = RunFile.load(args.runfile)
+    if args.mock_response is not None:
+        rf = replace(rf, agent=replace(rf.agent, settings={**rf.agent.settings, "mock_response": args.mock_response}))
     catalog = Catalog.open(args.config, tenant=args.tenant)
-    store = provevi.open_store(args.store) if args.store else None
+    store_uri = _resolve_store_uri(args.store, rf.settings.store)
+
+    if args.dry_run:
+        store = None
+        if store_uri:
+            provevi.check_store_uri(store_uri)
+            if store_uri.startswith("sqlite:///"):
+                db_path = Path(store_uri.removeprefix("sqlite:///")).expanduser().resolve()
+                if db_path.is_file():
+                    store = provevi.open_store(store_uri, create=False)
+            else:
+                store = provevi.open_store(store_uri, create=False)
+        summary = _dry_run_preflight(
+            rf,
+            catalog=catalog,
+            store=store,
+            store_uri=store_uri,
+            mode=args.mode,
+            bundle_scheme=args.bundle_scheme,
+            app=args.app,
+            project=args.project,
+            profile_pin=args.profile_pin,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    store = provevi.open_store(store_uri) if store_uri else None
+
     extra: dict[str, str] = {}
     if args.app:
         extra["app"] = args.app
     if args.project:
         extra["project"] = args.project
+    if args.profile_pin:
+        extra["profile_pin"] = args.profile_pin
     outcome = run_file_sync(
         rf,
         catalog=catalog,
@@ -62,13 +246,11 @@ def cmd_run(args) -> int:
 
 def cmd_sweep(args) -> int:
     """Execute the provr sweep subcommand and print the SweepResult as JSON."""
-    from provcat import Catalog
-
     from .sweep import SweepSpec, run_sweep_sync
 
     spec = SweepSpec.load(args.sweepfile)
     catalog = Catalog.open(args.config, tenant=args.tenant)
-    store_uri = args.store or spec.settings.store
+    store_uri = _resolve_store_uri(args.store, spec.settings.store)
     store = provevi.open_store(store_uri) if store_uri else None
     result = run_sweep_sync(
         spec,
@@ -80,23 +262,580 @@ def cmd_sweep(args) -> int:
         policy=args.policy,
         app=args.app,
         project=args.project,
+        profile_pin=args.profile_pin,
         skip_existing=False if args.no_skip_existing else None,
     )
     print(json.dumps(result.to_dict(), indent=2))
     return 0 if result.failed == 0 and result.skipped_dependency == 0 else 1
 
 
+def cmd_lint(args) -> int:
+    """Validate a sweep specification and print lint issues as text or JSON."""
+    from .sweep import lint_sweep_spec
+
+    path = Path(args.sweepfile)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RunFileError(f"cannot read sweep file {path}: {exc}") from exc
+    catalog = Catalog.open(args.config, tenant=args.tenant) if (args.config or args.tenant) else None
+    result = lint_sweep_spec(text, catalog=catalog)
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        for issue in result.issues:
+            print(f"[{issue.severity}] {issue.path}: {issue.message}")
+        if result.ok and not result.issues:
+            print("ok: no issues")
+        elif result.ok:
+            print(f"ok ({len(result.issues)} warning(s))")
+    return 0 if result.ok else 1
+
+
+def cmd_dag(args) -> int:
+    """Render a sweep file's question DAG as Mermaid, plain topological text or JSON."""
+    from .sweep import SweepSpec, build_sweep_dag, format_sweep_dag_mermaid
+
+    spec = SweepSpec.load(args.sweepfile)
+    if args.format == "mermaid":
+        print(format_sweep_dag_mermaid(spec))
+    elif args.format == "json":
+        print(json.dumps(build_sweep_dag(spec), indent=2))
+    else:
+        dag = build_sweep_dag(spec)
+        for idx, node in enumerate(dag["nodes"], start=1):
+            deps = node["depends_on"]
+            detail = f"{node['kind']} <- {', '.join(deps)}" if deps else node["kind"]
+            print(f"{idx}. {node['id']} ({detail})")
+    return 0
+
+
+def cmd_rerun_spec(args) -> int:
+    """Reconstruct a valid run.yaml (or JSON) from a recorded run's run_created event."""
+    from provevi import EvidenceEvent, ProveviError, SqliteStore, find_run
+    from provevi.store import FolderRecord
+
+    from .spec import RunFile
+
+    store_uri = _resolve_store_uri(args.store)
+    store = provevi.open_store(store_uri, args.runs, create=False) if store_uri else provevi.open_store(None, args.runs)
+
+    row: dict[str, Any] | None = None
+    staged_inputs: list[dict[str, Any]] = []
+    if isinstance(store, SqliteStore):
+        row = store.run(args.run_id)
+        if row is None:
+            raise ProveviError(f"no run {args.run_id!r} in evidence store")
+        if row.get("run_kind") == "dag":
+            raise ProveviError(f"run {args.run_id!r} is a DAG coordinator run; specify a leaf run ID")
+        record = store.read_run(args.run_id)
+        staged_inputs = store.inputs(args.run_id)
+    else:
+        folder = find_run(args.run_id, args.runs)
+        ev_dir = folder / "evidence" if (folder / "evidence").is_dir() else folder
+        record = FolderRecord(ev_dir)
+
+    created_ev: EvidenceEvent | None = None
+    event_inputs: list[dict[str, Any]] = []
+    bundle_uri: str | None = row.get("bundle_uri") if row is not None else None
+    for line in record.lines():
+        try:
+            ev = EvidenceEvent.from_line(line)
+        except (ValueError, TypeError):
+            continue
+        if ev.type == "run_created" and created_ev is None:
+            created_ev = ev
+        elif ev.type == "input_staged":
+            if ev.data.get("role") == "skill" or str(ev.data.get("agent_path") or "").startswith("/skills/"):
+                continue
+            refs = list(ev.refs or [])
+            event_inputs.append(
+                {
+                    "uri": refs[0] if len(refs) >= 1 else None,
+                    "pinned": refs[1] if len(refs) >= 2 else None,
+                    "agent_path": ev.data.get("agent_path"),
+                }
+            )
+        elif ev.type in ("run_completed", "run_failed", "bundle_written") and bundle_uri is None:
+            b = ev.data.get("bundle")
+            if isinstance(b, str) and "://" in b:
+                bundle_uri = b
+
+    if created_ev is None:
+        raise ProveviError(f"run {args.run_id!r} has no run_created event")
+    d = created_ev.data
+    if d.get("run_kind") == "dag":
+        raise ProveviError(f"run {args.run_id!r} is a DAG coordinator run; specify a leaf run ID")
+    spec_dict = d.get("spec") if isinstance(d.get("spec"), dict) else {}
+    run_env = str(d.get("env") or (row.get("env") if row else None) or "dev")
+
+    raw_inputs = staged_inputs if staged_inputs else event_inputs
+    rerun_inputs: list[dict[str, Any]] = []
+    for inp in raw_inputs:
+        agent_path = str(inp.get("agent_path") or "")
+        if agent_path.startswith("/skills/"):
+            continue
+        logical_uri = inp.get("uri")
+        pinned_uri = inp.get("pinned")
+        chosen_uri = (pinned_uri or logical_uri) if run_env == "dev" else logical_uri
+        if not isinstance(chosen_uri, str) or not chosen_uri:
+            continue
+        entry: dict[str, Any] = {"uri": chosen_uri}
+        if agent_path:
+            entry["name"] = Path(agent_path).name
+        rerun_inputs.append(entry)
+    if not rerun_inputs and isinstance(spec_dict.get("inputs"), list):
+        for orig in spec_dict["inputs"]:
+            if isinstance(orig, dict) and isinstance(orig.get("uri"), str):
+                entry = {"uri": orig["uri"]}
+                if orig.get("name"):
+                    entry["name"] = orig["name"]
+                rerun_inputs.append(entry)
+            elif isinstance(orig, str):
+                rerun_inputs.append({"uri": orig})
+
+    agent_section: dict[str, Any] = {
+        "name": spec_dict.get("name") or d.get("agent") or "agent",
+        "backend": spec_dict.get("backend") or d.get("backend") or "litellm",
+        "model": spec_dict.get("model") or "gpt-4o-mini",
+        "prompt": spec_dict.get("prompt") or "",
+        "instructions": spec_dict.get("instructions") or "",
+        "inputs": rerun_inputs,
+        "tools": list(spec_dict.get("tools") or []),
+        "settings": dict(spec_dict.get("settings") or {}),
+        "limits": dict(spec_dict.get("limits") or {}),
+        "stream": bool(spec_dict.get("stream", False)),
+    }
+    if spec_dict.get("skills"):
+        agent_section["skills"] = list(spec_dict["skills"])
+    if spec_dict.get("output_schema") is not None:
+        agent_section["output_schema"] = dict(spec_dict["output_schema"])
+
+    run_section: dict[str, Any] = {
+        "org": str(d.get("org") or (row.get("org") if row else None) or "default"),
+        "domain": str(d.get("domain") or (row.get("domain") if row else None) or "default"),
+        "env": run_env,
+        "actor": str(created_ev.actor or (row.get("actor") if row else None) or "local"),
+    }
+    if isinstance(bundle_uri, str) and "://" in bundle_uri:
+        scheme = bundle_uri.split("://", 1)[0]
+        if scheme != "file":
+            run_section["bundle_scheme"] = scheme
+    prof_pin = d.get("profile_pin") or (row.get("profile_pin") if row else None)
+    if isinstance(prof_pin, str) and prof_pin.startswith("profile://"):
+        run_section["profile_pin"] = prof_pin
+
+    run_file_doc: dict[str, Any] = {"run": run_section, "agent": agent_section}
+    proj_uri = d.get("project") or (row.get("project_uri") if row else None)
+    app_inst = d.get("app_instance") or (row.get("app_uri") if row else None)
+    legacy_app = d.get("app")
+    if isinstance(proj_uri, str) and proj_uri.startswith("project://"):
+        run_file_doc["project"] = proj_uri
+        if isinstance(app_inst, str) and app_inst.startswith("app://"):
+            run_file_doc["app"] = app_inst
+    elif isinstance(proj_uri, str) and proj_uri.startswith("app://"):
+        run_file_doc["app"] = proj_uri
+    elif isinstance(legacy_app, str) and legacy_app.startswith("app://"):
+        run_file_doc["app"] = legacy_app
+    elif isinstance(app_inst, str) and app_inst.startswith("app://"):
+        run_file_doc["app"] = app_inst
+
+    exp_pin = d.get("experiment_pin") or (row.get("experiment_pin") if row else None)
+    exp_raw = d.get("experiment") or (row.get("experiment_id") if row else None)
+    if isinstance(exp_pin, str) and exp_pin.startswith("experiment://"):
+        run_file_doc["experiment"] = exp_pin
+    elif isinstance(exp_raw, str) and exp_raw:
+        run_file_doc["experiment"] = exp_raw if exp_raw.startswith("experiment://") else f"experiment://{exp_raw}"
+
+    # Verify the emitted document is a valid RunFile ready for provr run.
+    RunFile.from_dict(run_file_doc, where=f"rerun-spec({args.run_id})")
+
+    if args.json:
+        print(json.dumps({"run_id": args.run_id, "parent_run": args.run_id, "run_file": run_file_doc}, indent=2))
+    else:
+        print(yaml.safe_dump(run_file_doc, sort_keys=False, allow_unicode=True), end="")
+    return 0
+
+
+def cmd_model(args) -> int:
+    """List, inspect or write cataloged ``model://`` manifests."""
+    from .models import list_models, read_model, write_model
+
+    catalog = Catalog.open(args.config, tenant=args.tenant)
+    action = args.model_cmd
+    if action == "list":
+        models = list_models(catalog)
+        if args.json:
+            print(json.dumps({"models": [m.to_dict() for m in models], "count": len(models)}, indent=2))
+        else:
+            for m in models:
+                envs = ",".join(m.allowed_envs) if m.allowed_envs else "*"
+                print(f"{m.uri}  provider={m.provider}  model={m.pinned_model_id}  backend={m.backend}  envs={envs}")
+        return 0
+    if action == "show":
+        manifest = read_model(catalog, args.uri)
+        if args.json:
+            print(json.dumps(manifest.to_dict(), indent=2))
+        else:
+            print(yaml.safe_dump(manifest.to_dict(), sort_keys=False, allow_unicode=True), end="")
+        return 0
+    # write
+    doc: dict[str, Any] = {}
+    if args.file:
+        path = Path(args.file)
+        try:
+            loaded = load_yaml(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, Exception) as exc:
+            raise RunSettingError(f"cannot read model file {path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise RunSettingError(f"{path}: model.yaml must be a mapping")
+        doc.update(loaded)
+    if args.provider is not None:
+        doc["provider"] = args.provider
+    if args.pinned_model_id is not None:
+        doc["pinned_model_id"] = args.pinned_model_id
+    if args.backend is not None:
+        doc["backend"] = args.backend
+    endpoint: dict[str, Any] = dict(doc.get("endpoint") or {}) if isinstance(doc.get("endpoint"), dict) else {}
+    if args.endpoint_kind is not None:
+        endpoint["kind"] = args.endpoint_kind
+    if args.base_url is not None:
+        endpoint["base_url"] = args.base_url
+    if args.credential_ref is not None:
+        endpoint["credential_ref"] = args.credential_ref
+    if endpoint:
+        doc["endpoint"] = endpoint
+    if args.allowed_env:
+        policy = dict(doc.get("policy") or {}) if isinstance(doc.get("policy"), dict) else {}
+        policy["allowed_envs"] = list(args.allowed_env)
+        doc["policy"] = policy
+    pinned, sha = write_model(catalog, args.uri, doc, message=args.message)
+    out = {"uri": args.uri.rstrip("/"), "pinned": pinned, "sha256": sha}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"{pinned}  sha256={sha[:12]}")
+    return 0
+
+
+def cmd_agent(args) -> int:
+    """List, inspect or write cataloged ``agent://`` manifests."""
+    from .models import list_agents, read_agent, write_agent
+
+    catalog = Catalog.open(args.config, tenant=args.tenant)
+    action = args.agent_cmd
+    if action == "list":
+        agents = list_agents(catalog)
+        if args.json:
+            print(json.dumps({"agents": [a.to_dict() for a in agents], "count": len(agents)}, indent=2))
+        else:
+            for a in agents:
+                tools = ",".join(a.tools) if a.tools else "-"
+                print(f"{a.uri}  model={a.model}  tools={tools}  skills={len(a.skills)}")
+        return 0
+    if action == "show":
+        manifest = read_agent(catalog, args.uri)
+        if args.json:
+            print(json.dumps(manifest.to_dict(), indent=2))
+        else:
+            print(yaml.safe_dump(manifest.to_dict(), sort_keys=False, allow_unicode=True), end="")
+        return 0
+    # write
+    doc: dict[str, Any] = {}
+    if args.file:
+        path = Path(args.file)
+        try:
+            loaded = load_yaml(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError, Exception) as exc:
+            raise RunSettingError(f"cannot read agent file {path}: {exc}") from exc
+        if not isinstance(loaded, dict):
+            raise RunSettingError(f"{path}: agent.yaml must be a mapping")
+        doc.update(loaded)
+    if args.model is not None:
+        doc["model"] = args.model
+    if args.system_prompt is not None:
+        doc["system_prompt"] = args.system_prompt
+    if args.skill:
+        doc["skills"] = list(args.skill)
+    if args.tool:
+        doc["tools"] = list(args.tool)
+    pinned, sha = write_agent(catalog, args.uri, doc, message=args.message)
+    out = {"uri": args.uri.rstrip("/"), "pinned": pinned, "sha256": sha}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"{pinned}  sha256={sha[:12]}")
+    return 0
+
+
+def _norm_token(text: str) -> str:
+    """Normalize a question ID or filename stem for fuzzy reference-answer matching."""
+    return _NORM_TOKEN_RE.sub("_", text.lower()).strip("_")
+
+
+def _extract_run_question_and_inputs(
+    store: Any, run_id: str
+) -> tuple[str | None, list[str], dict[str, Any], list[dict[str, Any]]]:
+    """Extract question ID, non-skill input filenames, spec dict and parsed event trace for run_id."""
+    question_id: str | None = None
+    parts = run_id.split(".")
+    if len(parts) == 3:
+        question_id = _NODE_HASH_SUFFIX_RE.sub("", parts[2])
+    inputs = [inp for inp in store.inputs(run_id) if not str(inp.get("agent_path") or "").startswith("/skills/")]
+    input_names: list[str] = []
+    for inp in inputs:
+        ap = str(inp.get("agent_path") or "")
+        if ap:
+            input_names.append(Path(ap).name)
+        elif isinstance(inp.get("uri"), str):
+            input_names.append(inp["uri"].split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1])
+    spec_dict: dict[str, Any] = {}
+    trace: list[dict[str, Any]] = []
+    for line in store.read_run(run_id).lines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev, dict):
+            trace.append(ev)
+            if ev.get("type") == "run_created" and isinstance((ev.get("data") or {}).get("spec"), dict):
+                spec_dict = dict(ev["data"]["spec"])
+    return question_id, input_names, spec_dict, trace
+
+
+def _resolve_answer_uri_from_prefix(
+    catalog: Catalog,
+    answers_prefix: str,
+    *,
+    run_id: str,
+    question_id: str | None,
+    input_names: list[str],
+    cached_files: list[str] | None = None,
+) -> str:
+    """Match a candidate run to its gold reference-answer URI beneath ``answers_prefix``."""
+    from provevi import ProveviError
+
+    prefix = answers_prefix.rstrip("/")
+    files = cached_files
+    if files is None:
+        fs = catalog.fs(register=False)
+        try:
+            found = fs.find(prefix, maxdepth=4)
+        except (ProvcatError, OSError) as exc:
+            raise ProveviError(f"cannot list answers under {prefix}: {exc}") from exc
+        files = sorted(p.split("?", 1)[0] for p in found if "/.provcat/" not in p and not p.endswith("/.provcat"))
+    if not files:
+        raise ProveviError(f"no reference answer files found under {prefix}")
+
+    q_norm = _norm_token(question_id) if question_id else None
+    input_stems = [_norm_token(Path(n).stem) for n in input_names if n]
+    rid_norm = _norm_token(run_id)
+
+    rel_entries: list[tuple[str, list[str], str]] = []
+    for uri in files:
+        rel = uri[len(prefix) :].lstrip("/") if uri.startswith(prefix) else uri
+        segs = [s for s in rel.split("/") if s]
+        if not segs:
+            continue
+        stem = _norm_token(Path(segs[-1]).stem)
+        rel_entries.append((uri, [_norm_token(s) for s in segs[:-1]], stem))
+
+    # 1. Match <question>/<input_stem>.* (exact folder + document stem)
+    if q_norm and input_stems:
+        for uri, dirs, stem in rel_entries:
+            if q_norm in dirs and any(st == stem or st.startswith(stem) or stem.startswith(st) for st in input_stems):
+                return uri
+    # 2. Match <question>.* or <question>/answer.*
+    if q_norm:
+        for uri, dirs, stem in rel_entries:
+            if stem == q_norm or (q_norm in dirs and stem in ("answer", "reference", q_norm)):
+                return uri
+    # 3. Match <input_stem>.*
+    if input_stems:
+        for uri, _dirs, stem in rel_entries:
+            if any(st == stem for st in input_stems):
+                return uri
+    # 4. Match <run_id>.*
+    for uri, _dirs, stem in rel_entries:
+        if stem == rid_norm:
+            return uri
+    # 5. Single unambiguous answer file when no question ID distinguishes cells
+    if len(rel_entries) == 1 and q_norm is None:
+        return rel_entries[0][0]
+    raise ProveviError(
+        f"no matching reference answer under {prefix} for run {run_id!r} "
+        f"(question={question_id!r}, inputs={input_names!r})"
+    )
+
+
+def _load_code_judge_module(path: str | Path) -> Any:
+    """Import a user-supplied Python code-judge file via ``importlib.util``."""
+    from provevi import ProveviError
+
+    p = Path(path)
+    if not p.is_file():
+        raise ProveviError(f"code judge file not found: {p}")
+    spec = importlib.util.spec_from_file_location(f"_provr_code_judge_{p.stem}", p)
+    if spec is None or spec.loader is None:
+        raise ProveviError(f"cannot load Python module from {p}")
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception as exc:
+        raise ProveviError(f"error loading code judge {p}: {exc}") from exc
+    return mod
+
+
+def _build_code_file_evaluator(
+    code_file: str,
+    *,
+    store: Any,
+    metric_name: str,
+    rubric: str,
+    scale_min: float,
+    scale_max: float,
+    reference_text: str | None = None,
+    reference_uri: str | None = None,
+    answers_prefix: str | None = None,
+    catalog: Catalog | None = None,
+) -> Any:
+    """Wrap a ``--code-file`` module's ``judge(...)`` or ``evaluate(text, row)`` for ``CodeJudge``."""
+    from provevi import ProveviError
+
+    mod = _load_code_judge_module(code_file)
+    judge_fn = getattr(mod, "judge", None)
+    eval_fn = getattr(mod, "evaluate", None)
+    if not callable(judge_fn) and not callable(eval_fn):
+        raise ProveviError(f"{code_file}: expected callable judge(...) or evaluate(text, row)")
+
+    cached_ref_text: str | None = reference_text
+    if cached_ref_text is None and reference_uri is not None and catalog is not None:
+        fs = catalog.fs(register=False)
+        try:
+            pinned_ref = fs.pin(reference_uri)
+            with fs.open(pinned_ref, "rb") as fh:
+                cached_ref_text = fh.read().decode("utf-8", errors="replace")
+        except (FileNotFoundError, NotFound, ProvcatError, OSError) as exc:
+            raise ProveviError(f"cannot read reference answer {reference_uri!r}: {exc}") from exc
+
+    cached_prefix_files: list[str] | None = None
+    if answers_prefix is not None and catalog is not None:
+        fs = catalog.fs(register=False)
+        prefix = answers_prefix.rstrip("/")
+        try:
+            cached_prefix_files = sorted(
+                p.split("?", 1)[0]
+                for p in fs.find(prefix, maxdepth=4)
+                if "/.provcat/" not in p and not p.endswith("/.provcat")
+            )
+        except (FileNotFoundError, NotFound, ProvcatError, OSError) as exc:
+            raise ProveviError(f"cannot list reference answers under {prefix!r}: {exc}") from exc
+
+    if callable(judge_fn):
+        sig = inspect.signature(judge_fn)
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        accepted_names = set(sig.parameters.keys())
+
+        def _invoke_structured_judge(text: str, row: dict[str, Any]) -> Any:
+            """Call a structured judge(...) function with rich run context."""
+            rid = str(row.get("run_id") or "")
+            q_id, input_names, spec_dict, trace = _extract_run_question_and_inputs(store, rid)
+            ref_answer = cached_ref_text
+            if ref_answer is None and answers_prefix is not None and catalog is not None:
+                ans_uri = _resolve_answer_uri_from_prefix(
+                    catalog,
+                    answers_prefix,
+                    run_id=rid,
+                    question_id=q_id,
+                    input_names=input_names,
+                    cached_files=cached_prefix_files,
+                )
+                fs = catalog.fs(register=False)
+                try:
+                    with fs.open(fs.pin(ans_uri), "rb") as fh:
+                        ref_answer = fh.read().decode("utf-8", errors="replace")
+                except (FileNotFoundError, NotFound, ProvcatError, OSError) as exc:
+                    raise ProveviError(f"cannot read reference answer {ans_uri!r}: {exc}") from exc
+            all_kwargs: dict[str, Any] = {
+                "response": text,
+                "question": q_id or spec_dict.get("prompt") or "",
+                "file": input_names[0] if input_names else "",
+                "context": {
+                    "run_id": rid,
+                    "row": row,
+                    "inputs": store.inputs(rid),
+                    "spec": spec_dict,
+                },
+                "reference_answer": ref_answer,
+                "trace": trace,
+                "eval_criteria": {metric_name: rubric} if rubric else {},
+                "config": {
+                    "metric": metric_name,
+                    "rubric": rubric,
+                    "scale_min": scale_min,
+                    "scale_max": scale_max,
+                },
+            }
+            call_kwargs = all_kwargs if accepts_var_kw else {k: v for k, v in all_kwargs.items() if k in accepted_names}
+            res = judge_fn(**call_kwargs)
+            if isinstance(res, (dict, tuple)):
+                return res
+            return res, None
+
+        return _invoke_structured_judge
+
+    assert callable(eval_fn)
+
+    def _invoke_simple_evaluate(text: str, row: dict[str, Any]) -> Any:
+        """Call a simple evaluate(text, row) code judge function."""
+        res = eval_fn(text, row)
+        if isinstance(res, (dict, tuple)):
+            return res
+        return res, None
+
+    return _invoke_simple_evaluate
+
+
+def _parse_tools_arg(raw_tools: list[str] | None) -> list[str]:
+    """Flatten repeatable and comma-separated --tools values into a clean list of names."""
+    out: list[str] = []
+    for item in raw_tools or []:
+        for part in item.split(","):
+            name = part.strip()
+            if name and name not in out:
+                out.append(name)
+    return out
+
+
+def _infer_judge_kind(args) -> str:
+    """Resolve the judge kind from --kind or infer it from the supplied flags."""
+    from provevi import ProveviError
+
+    if args.kind is not None:
+        return args.kind
+    if args.contains is not None or args.regex is not None or args.code_file is not None:
+        return "code"
+    if args.reference_uri is not None or args.reference_text is not None or args.answers_prefix is not None:
+        return "reference"
+    if args.model is not None:
+        return "rubric"
+    raise ProveviError(
+        "provr judge requires --contains, --regex, --code-file, --model, --reference-uri/--answers-prefix, or --kind"
+    )
+
+
 def cmd_judge(args) -> int:
-    """Execute the provr judge subcommand and print recorded assessments as JSON."""
-    from provcat import Catalog
+    """Execute the provr judge subcommand across code, rubric, reference, agentic and Elo modes."""
     from provevi import ProveviError, SqliteStore
 
+    from .executors import AgenticJudge, EloJudge, ReferenceJudge
     from .spec import AgentSpec
     from .sweep import run_judge_pass_sync
 
-    if not args.store:
-        raise ProveviError("provr judge requires --store sqlite:///path to record assessments")
-    store = provevi.open_store(args.store, create=True)
+    store_uri = _resolve_store_uri(args.store)
+    if not store_uri:
+        raise ProveviError("provr judge requires --store sqlite:///path (or PROVEVI_STORE / PROVUI_EVIDENCE_DB)")
+    store = provevi.open_store(store_uri, create=True)
     if not isinstance(store, SqliteStore):
         raise ProveviError("provr judge requires a SQLite store (--store sqlite:///path)")
 
@@ -104,51 +843,278 @@ def cmd_judge(args) -> int:
     if args.experiment:
         for rid in store.runs_of_experiment(args.experiment):
             row = store.run(rid)
-            if row is not None and row.get("status") == "completed" and rid not in target_runs:
+            if (
+                row is not None
+                and row.get("status") == "completed"
+                and row.get("run_kind") != "dag"
+                and rid not in target_runs
+            ):
                 target_runs.append(rid)
     if not target_runs:
         raise ProveviError("provr judge needs at least one run ID or --experiment with completed runs")
 
-    evaluator = None
-    judge_spec = None
-    catalog = None
-    if args.contains is not None:
-        needle = args.contains
+    kind = _infer_judge_kind(args)
+    if kind != "elo" and not args.metric:
+        raise ProveviError(f"provr judge --kind {kind} requires --metric")
 
-        def evaluator(text: str, _row: dict) -> tuple[float, str]:
-            """Return 1.0 when needle appears case-insensitively in text."""
-            hit = needle.lower() in text.lower()
-            return (1.0 if hit else 0.0), (f"matched {needle!r}" if hit else f"missing {needle!r}")
-    elif args.regex is not None:
-        try:
-            pattern = re.compile(args.regex)
-        except re.error as exc:
-            raise ProveviError(f"invalid --regex pattern: {exc}") from exc
-
-        def evaluator(text: str, _row: dict) -> tuple[float, str]:
-            """Return 1.0 when the compiled regular expression matches text."""
-            hit = pattern.search(text) is not None
-            return (1.0 if hit else 0.0), (f"matched /{args.regex}/" if hit else f"no match for /{args.regex}/")
-    else:
+    def _make_llm_spec(
+        name: str,
+        prompt: str,
+        default_instr: str,
+        tools: list[str] | None = None,
+        default_backend: str = "litellm",
+    ) -> AgentSpec:
+        """Build an AgentSpec for LLM-backed judge modes."""
         settings: dict[str, object] = {}
         if args.mock_response is not None:
             settings["mock_response"] = args.mock_response
-        judge_spec = AgentSpec(
-            name=f"judge-{args.metric}",
-            backend=args.backend,
+        return AgentSpec(
+            name=name,
+            backend=args.backend or default_backend,
             model=args.model,
-            prompt="Grade the candidate run output strictly according to the rubric.",
-            instructions=args.instructions or "Return concise JSON with keys score and rationale.",
+            prompt=prompt,
+            instructions=args.instructions or default_instr,
+            tools=list(tools or []),
             settings=settings,
         )
-        catalog = Catalog.open(args.config, tenant=args.tenant)
 
+    if kind == "elo":
+        question_key = args.question or args.metric
+        if not question_key:
+            raise ProveviError("provr judge --kind elo requires --question or --metric")
+        comparator = None
+        judge_spec = None
+        catalog = None
+        if args.model:
+            judge_spec = _make_llm_spec(
+                f"elo-{question_key}",
+                "Compare Response A and Response B blindly and choose the better answer.",
+                'Return concise JSON: {"winner": "a" | "b" | "tie", "rationale": "..."}.',
+            )
+            catalog = Catalog.open(args.config, tenant=args.tenant)
+        elif args.code_file:
+            mod = _load_code_judge_module(args.code_file)
+            cmp_fn = getattr(mod, "compare", None) or getattr(mod, "comparator", None)
+            if not callable(cmp_fn):
+                raise ProveviError(f"{args.code_file}: Elo code judge requires callable compare(a, b, row_a, row_b)")
+            comparator = cmp_fn
+        else:
+
+            def _len_cmp(a: str, b: str, _ra: dict[str, Any], _rb: dict[str, Any]) -> tuple[str, str]:
+                """Deterministic length tie-breaker when no --model or --code-file is given."""
+                la, lb = len(a.strip()), len(b.strip())
+                if la == lb:
+                    return "tie", f"equal length ({la} chars)"
+                return ("a", f"{la} > {lb} chars") if la > lb else ("b", f"{lb} > {la} chars")
+
+            comparator = _len_cmp
+
+        res = EloJudge(
+            store,
+            run_ids=target_runs,
+            metric_name=question_key,
+            rubric=args.rubric,
+            comparator=comparator,
+            judge_spec=judge_spec,
+            catalog=catalog,
+            runs_root=args.runs,
+            actor=args.actor,
+        ).execute_sync()
+        print(
+            json.dumps(
+                {
+                    "kind": "elo",
+                    "question": question_key,
+                    "count": len(res["votes"]),
+                    "votes": res["votes"],
+                    "ratings": res["ratings"],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if kind == "reference":
+        ref_sources = sum(x is not None for x in (args.answers_prefix, args.reference_uri, args.reference_text))
+        if ref_sources != 1:
+            raise ProveviError(
+                "provr judge --kind reference requires exactly one of "
+                "--answers-prefix, --reference-uri, or --reference-text"
+            )
+        judge_spec = None
+        if args.model:
+            judge_spec = _make_llm_spec(
+                f"ref-judge-{args.metric}",
+                "Compare the candidate output against the reference answer strictly according to the rubric.",
+                "Return concise JSON with keys score and rationale.",
+            )
+        needs_catalog = args.answers_prefix is not None or args.reference_uri is not None or judge_spec is not None
+        catalog = Catalog.open(args.config, tenant=args.tenant) if needs_catalog else None
+        recorded: list[dict[str, Any]] = []
+        if args.answers_prefix is not None:
+            assert catalog is not None
+            fs = catalog.fs(register=False)
+            prefix = args.answers_prefix.rstrip("/")
+            try:
+                cached_files = sorted(
+                    p.split("?", 1)[0]
+                    for p in fs.find(prefix, maxdepth=4)
+                    if "/.provcat/" not in p and not p.endswith("/.provcat")
+                )
+            except (ProvcatError, OSError) as exc:
+                raise ProveviError(f"cannot list answers under {prefix}: {exc}") from exc
+            for rid in target_runs:
+                q_id, input_names, _, _ = _extract_run_question_and_inputs(store, rid)
+                ref_uri = _resolve_answer_uri_from_prefix(
+                    catalog,
+                    prefix,
+                    run_id=rid,
+                    question_id=q_id,
+                    input_names=input_names,
+                    cached_files=cached_files,
+                )
+                recorded.extend(
+                    ReferenceJudge(
+                        store,
+                        run_ids=[rid],
+                        metric_name=args.metric,
+                        rubric=args.rubric,
+                        reference_uri=ref_uri,
+                        judge_spec=judge_spec,
+                        catalog=catalog,
+                        runs_root=args.runs,
+                        actor=args.actor,
+                        scale_min=args.scale_min,
+                        scale_max=args.scale_max,
+                    ).execute_sync()
+                )
+        else:
+            recorded = ReferenceJudge(
+                store,
+                run_ids=target_runs,
+                metric_name=args.metric,
+                rubric=args.rubric,
+                reference_uri=args.reference_uri,
+                reference_text=args.reference_text,
+                judge_spec=judge_spec,
+                catalog=catalog,
+                runs_root=args.runs,
+                actor=args.actor,
+                scale_min=args.scale_min,
+                scale_max=args.scale_max,
+            ).execute_sync()
+        print(
+            json.dumps(
+                {"kind": "reference", "metric": args.metric, "count": len(recorded), "assessments": recorded},
+                indent=2,
+            )
+        )
+        return 0
+
+    if kind == "agentic":
+        if not args.model:
+            raise ProveviError("provr judge --kind agentic requires --model")
+        tools = _parse_tools_arg(args.tools)
+        judge_spec = _make_llm_spec(
+            f"agentic-judge-{args.metric}",
+            "Inspect staged candidate artifacts and grade the output strictly according to the rubric.",
+            "Return concise JSON with keys score and rationale.",
+            tools=tools,
+            default_backend="pydantic-ai" if tools else "litellm",
+        )
+        catalog = Catalog.open(args.config, tenant=args.tenant)
+        recorded = AgenticJudge(
+            store,
+            run_ids=target_runs,
+            metric_name=args.metric,
+            rubric=args.rubric,
+            judge_spec=judge_spec,
+            stage_candidate_bundle=not args.no_stage_bundle,
+            catalog=catalog,
+            runs_root=args.runs,
+            actor=args.actor,
+            scale_min=args.scale_min,
+            scale_max=args.scale_max,
+        ).execute_sync()
+        print(
+            json.dumps(
+                {"kind": "agentic", "metric": args.metric, "count": len(recorded), "assessments": recorded},
+                indent=2,
+            )
+        )
+        return 0
+
+    if kind == "code":
+        code_modes = sum(x is not None for x in (args.contains, args.regex, args.code_file))
+        if code_modes != 1:
+            raise ProveviError("provr judge --kind code requires exactly one of --contains, --regex, or --code-file")
+        catalog = (
+            Catalog.open(args.config, tenant=args.tenant)
+            if (args.config or args.tenant or args.reference_uri or args.answers_prefix)
+            else None
+        )
+        if args.contains is not None:
+            needle = args.contains
+
+            def evaluator(text: str, _row: dict) -> tuple[float, str]:
+                """Return 1.0 when needle appears case-insensitively in text."""
+                hit = needle.lower() in text.lower()
+                return (1.0 if hit else 0.0), (f"matched {needle!r}" if hit else f"missing {needle!r}")
+
+        elif args.regex is not None:
+            try:
+                pattern = re.compile(args.regex)
+            except re.error as exc:
+                raise ProveviError(f"invalid --regex pattern: {exc}") from exc
+
+            def evaluator(text: str, _row: dict) -> tuple[float, str]:
+                """Return 1.0 when the compiled regular expression matches text."""
+                hit = pattern.search(text) is not None
+                return (1.0 if hit else 0.0), (f"matched /{args.regex}/" if hit else f"no match for /{args.regex}/")
+
+        else:
+            evaluator = _build_code_file_evaluator(
+                args.code_file,
+                store=store,
+                metric_name=args.metric,
+                rubric=args.rubric,
+                scale_min=args.scale_min,
+                scale_max=args.scale_max,
+                reference_text=args.reference_text,
+                reference_uri=args.reference_uri,
+                answers_prefix=args.answers_prefix,
+                catalog=catalog,
+            )
+
+        recorded = run_judge_pass_sync(
+            store,
+            run_ids=target_runs,
+            metric_name=args.metric,
+            rubric=args.rubric,
+            evaluator=evaluator,
+            catalog=catalog,
+            runs_root=args.runs,
+            actor=args.actor,
+            scale_min=args.scale_min,
+            scale_max=args.scale_max,
+        )
+        print(json.dumps({"metric": args.metric, "count": len(recorded), "assessments": recorded}, indent=2))
+        return 0
+
+    # kind == "rubric"
+    if not args.model:
+        raise ProveviError("provr judge --kind rubric requires --model")
+    judge_spec = _make_llm_spec(
+        f"judge-{args.metric}",
+        "Grade the candidate run output strictly according to the rubric.",
+        "Return concise JSON with keys score and rationale.",
+    )
+    catalog = Catalog.open(args.config, tenant=args.tenant)
     recorded = run_judge_pass_sync(
         store,
         run_ids=target_runs,
         metric_name=args.metric,
         rubric=args.rubric,
-        evaluator=evaluator,
         judge_spec=judge_spec,
         catalog=catalog,
         runs_root=args.runs,
@@ -170,6 +1136,12 @@ def cmd_verify(args) -> int:
     return verify_command(args, "provr")
 
 
+def _add_store_runs_overrides(parser: argparse.ArgumentParser) -> None:
+    """Allow --store and --runs after a subcommand without overwriting top-level values."""
+    parser.add_argument("--runs", type=Path, default=argparse.SUPPRESS, help="the runs root")
+    parser.add_argument("--store", default=argparse.SUPPRESS, help="the evidence store: file or sqlite:///path")
+
+
 def main(
     argv: list[str] | None = None,  # The arguments after provr; None reads them from the command line
 ) -> int:  # Exit code: 0 on success, 1 on run/verify/provrun/provevi/provcat error, 2 on evidence error
@@ -184,8 +1156,11 @@ def main(
         "the run file's store; show and verify read the run from it",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # run
     r = sub.add_parser("run", help="run the agent in a run file")
     r.add_argument("runfile")
+    _add_store_runs_overrides(r)
     r.add_argument("--config", help="the provcat configuration")
     r.add_argument("--tenant", help="the provcat tenant")
     r.add_argument("--mode", choices=["strict", "lenient"], help="the evidence mode")
@@ -201,53 +1176,194 @@ def main(
     )
     r.add_argument(
         "--app",
-        help="the cataloged application URI (app://org/team/env/name) this run belongs to",
+        help="the application URI (app://org/team/env/proj/app_name or legacy app://org/team/env/name)",
+    )
+    r.add_argument(
+        "--profile-pin",
+        help="resolved governance profile URI (profile://org/team/env/name?at=commit:...) recorded on the run",
     )
     r.add_argument(
         "--parent-run",
         help="the ID of the run that started this one, which must be in the "
         "same evidence store; run_created records it",
     )
+    r.add_argument(
+        "--mock-response",
+        help="inject mock_response into agent settings for offline deterministic testing",
+    )
+    r.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate the run file and resolve pins through the catalog without executing the LLM",
+    )
     r.set_defaults(fn=cmd_run)
+
+    # sweep
     sw = sub.add_parser("sweep", help="run a cartesian setups x models x questions DAG sweep")
     sw.add_argument("sweepfile")
+    _add_store_runs_overrides(sw)
     sw.add_argument("--config", help="the provcat configuration")
     sw.add_argument("--tenant", help="the provcat tenant")
     sw.add_argument("--mode", choices=["strict", "lenient"], help="the evidence mode")
     sw.add_argument("--bundle-scheme", help="the provcat scheme that holds run bundles, for example run")
     sw.add_argument("--policy", help="the operator's telemetry policy file")
     sw.add_argument("--project", help="the cataloged project URI (project://org/team/env/name) this sweep belongs to")
-    sw.add_argument("--app", help="the cataloged application URI this sweep belongs to")
+    sw.add_argument("--app", help="the application URI this sweep belongs to")
+    sw.add_argument(
+        "--profile-pin",
+        help="resolved governance profile URI recorded on the sweep coordinator and cell runs",
+    )
     sw.add_argument(
         "--no-skip-existing",
         action="store_true",
         help="execute every cell even when a matching completed run exists in the store",
     )
     sw.set_defaults(fn=cmd_sweep)
-    jd = sub.add_parser("judge", help="score completed runs with a deterministic rule or LLM judge")
+
+    # lint
+    lt = sub.add_parser("lint", help="validate a sweep file's syntax, DAG and optional catalog references")
+    lt.add_argument("sweepfile")
+    lt.add_argument("--config", help="the provcat configuration for catalog reference checks")
+    lt.add_argument("--tenant", help="the provcat tenant")
+    lt.add_argument("--json", action="store_true", help="output lint result as JSON")
+    lt.set_defaults(fn=cmd_lint)
+
+    # dag
+    dg = sub.add_parser("dag", help="render a sweep file's question DAG as Mermaid, text or JSON")
+    dg.add_argument("sweepfile")
+    dg.add_argument(
+        "--format",
+        choices=["mermaid", "text", "json"],
+        default="mermaid",
+        help="output format (default mermaid)",
+    )
+    dg.set_defaults(fn=cmd_dag)
+
+    # rerun-spec
+    rr = sub.add_parser("rerun-spec", help="output a runnable run.yaml reconstructed from a past run")
+    rr.add_argument("run_id", metavar="RUN_ID", help="recorded run ID or run folder path")
+    _add_store_runs_overrides(rr)
+    rr.add_argument("--json", action="store_true", help="output JSON instead of YAML")
+    rr.set_defaults(fn=cmd_rerun_spec)
+
+    # model list|show|write
+    md = sub.add_parser("model", help="list, show or write cataloged model:// manifests")
+    md_sub = md.add_subparsers(dest="model_cmd", required=True)
+    md_ls = md_sub.add_parser("list", help="list registered model:// manifests in the catalog")
+    md_ls.add_argument("--config", help="the provcat configuration")
+    md_ls.add_argument("--tenant", help="the provcat tenant")
+    md_ls.add_argument("--json", action="store_true", help="output JSON")
+    md_ls.set_defaults(fn=cmd_model)
+
+    md_sh = md_sub.add_parser("show", help="show one model:// manifest from the catalog")
+    md_sh.add_argument("uri", help="logical model:// URI")
+    md_sh.add_argument("--config", help="the provcat configuration")
+    md_sh.add_argument("--tenant", help="the provcat tenant")
+    md_sh.add_argument("--json", action="store_true", help="output JSON")
+    md_sh.set_defaults(fn=cmd_model)
+
+    md_wr = md_sub.add_parser("write", help="validate and commit a model.yaml manifest to the catalog")
+    md_wr.add_argument("uri", help="target unpinned model:// folder or model.yaml URI")
+    md_wr.add_argument("--file", help="path to a local model.yaml manifest file")
+    md_wr.add_argument("-m", "--message", default="commit model", help="commit message on versioned stores")
+    md_wr.add_argument("--config", help="the provcat configuration")
+    md_wr.add_argument("--tenant", help="the provcat tenant")
+    md_wr.add_argument(
+        "--provider",
+        help="model provider (openai, anthropic, azure-foundry, aws-bedrock, gcp-vertex, local)",
+    )
+    md_wr.add_argument("--pinned-model-id", help="exact serving snapshot model ID")
+    md_wr.add_argument("--backend", help="preferred provrun backend (litellm or pydantic-ai)")
+    md_wr.add_argument(
+        "--endpoint-kind",
+        help="serving endpoint kind (direct, openai_compatible, azure_foundry, bedrock, vertex)",
+    )
+    md_wr.add_argument("--base-url", help="serving endpoint http(s) base URL")
+    md_wr.add_argument("--credential-ref", help="credential reference (env:VAR, vault:KEY, or role:ARN)")
+    md_wr.add_argument("--allowed-env", action="append", help="permitted environment name (repeatable)")
+    md_wr.add_argument("--json", action="store_true", help="output JSON")
+    md_wr.set_defaults(fn=cmd_model)
+
+    # agent list|show|write
+    ag = sub.add_parser("agent", help="list, show or write cataloged agent:// manifests")
+    ag_sub = ag.add_subparsers(dest="agent_cmd", required=True)
+    ag_ls = ag_sub.add_parser("list", help="list registered agent:// manifests in the catalog")
+    ag_ls.add_argument("--config", help="the provcat configuration")
+    ag_ls.add_argument("--tenant", help="the provcat tenant")
+    ag_ls.add_argument("--json", action="store_true", help="output JSON")
+    ag_ls.set_defaults(fn=cmd_agent)
+
+    ag_sh = ag_sub.add_parser("show", help="show one agent:// manifest from the catalog")
+    ag_sh.add_argument("uri", help="logical agent:// URI")
+    ag_sh.add_argument("--config", help="the provcat configuration")
+    ag_sh.add_argument("--tenant", help="the provcat tenant")
+    ag_sh.add_argument("--json", action="store_true", help="output JSON")
+    ag_sh.set_defaults(fn=cmd_agent)
+
+    ag_wr = ag_sub.add_parser("write", help="validate and commit an agent.yaml manifest to the catalog")
+    ag_wr.add_argument("uri", help="target unpinned agent:// folder or agent.yaml URI")
+    ag_wr.add_argument("--file", help="path to a local agent.yaml manifest file")
+    ag_wr.add_argument("-m", "--message", default="commit agent", help="commit message on versioned stores")
+    ag_wr.add_argument("--config", help="the provcat configuration")
+    ag_wr.add_argument("--tenant", help="the provcat tenant")
+    ag_wr.add_argument("--model", help="model:// URI or bare model identifier")
+    ag_wr.add_argument("--system-prompt", help="prompt:// URI or literal system instructions")
+    ag_wr.add_argument("--skill", action="append", help="skill:// folder URI (repeatable)")
+    ag_wr.add_argument("--tool", action="append", help="allowed tool name (repeatable)")
+    ag_wr.add_argument("--json", action="store_true", help="output JSON")
+    ag_wr.set_defaults(fn=cmd_agent)
+
+    # judge
+    jd = sub.add_parser("judge", help="score completed runs with code, rubric, reference, agentic or Elo judges")
     jd.add_argument("run_ids", nargs="*", metavar="RUN", help="target run IDs to evaluate")
+    _add_store_runs_overrides(jd)
     jd.add_argument("--experiment", metavar="URI", help="evaluate all completed runs of this experiment URI")
-    jd.add_argument("--metric", required=True, help="assessment metric name, such as accuracy or grounded")
+    jd.add_argument("--metric", help="assessment metric name, such as accuracy or grounded")
+    jd.add_argument("--question", help="question key for --kind elo pairwise votes (falls back to --metric)")
+    jd.add_argument(
+        "--kind",
+        choices=["rubric", "code", "reference", "agentic", "elo"],
+        help="judge mode (default auto-inferred from flags)",
+    )
     jd.add_argument("--rubric", default="", help="grading rubric text recorded in assessment metadata")
-    mode_grp = jd.add_mutually_exclusive_group(required=True)
-    mode_grp.add_argument("--contains", help="deterministic case-insensitive substring check")
-    mode_grp.add_argument("--regex", help="deterministic regular-expression check")
-    mode_grp.add_argument("--model", help="LLM judge model identifier, such as openai/gpt-4o-mini")
-    jd.add_argument("--backend", default="litellm", help="agent backend for --model judges (default litellm)")
-    jd.add_argument("--instructions", help="optional system instructions for --model judges")
-    jd.add_argument("--mock-response", help="optional mock response for offline --model judge testing")
-    jd.add_argument("--config", help="the provcat configuration for --model judges")
-    jd.add_argument("--tenant", help="the provcat tenant for --model judges")
+    jd.add_argument("--contains", help="deterministic case-insensitive substring check")
+    jd.add_argument("--regex", help="deterministic regular-expression check")
+    jd.add_argument(
+        "--code-file",
+        help="Python file defining judge(*, response, ...) or evaluate(text, row) for code judging",
+    )
+    jd.add_argument("--model", help="LLM judge model identifier or model:// URI")
+    jd.add_argument("--answers-prefix", help="catalog answer:// folder prefix for --kind reference")
+    jd.add_argument("--reference-uri", help="single catalog answer:// URI for --kind reference")
+    jd.add_argument("--reference-text", help="inline reference answer text for --kind reference")
+    jd.add_argument("--tools", action="append", help="tool names for --kind agentic (repeatable or comma-separated)")
+    jd.add_argument(
+        "--no-stage-bundle",
+        action="store_true",
+        help="do not stage candidate pinned_bundle under /input/candidate for --kind agentic",
+    )
+    jd.add_argument(
+        "--backend",
+        default=None,
+        help="agent backend for LLM judges (default litellm, or pydantic-ai for agentic with --tools)",
+    )
+    jd.add_argument("--instructions", help="optional system instructions for LLM judges")
+    jd.add_argument("--mock-response", help="optional mock response for offline LLM judge testing")
+    jd.add_argument("--config", help="the provcat configuration for catalog/LLM judges")
+    jd.add_argument("--tenant", help="the provcat tenant for catalog/LLM judges")
     jd.add_argument("--actor", default="judge@local", help="actor recorded on judge runs and assessments")
     jd.add_argument("--scale-min", type=float, default=0.0, help="lower bound of numeric score scale (default 0.0)")
     jd.add_argument("--scale-max", type=float, default=1.0, help="upper bound of numeric score scale (default 1.0)")
     jd.set_defaults(fn=cmd_judge)
+
+    # show & verify
     s = sub.add_parser("show", help="print the events of a run")
     s.add_argument("run")
     s.set_defaults(fn=cmd_show)
     v = sub.add_parser("verify", help="check the evidence and the outputs of a run, as prove verify does")
     add_verify_arguments(v)
     v.set_defaults(fn=cmd_verify)
+
     args = ap.parse_args(argv)
     try:
         return args.fn(args)

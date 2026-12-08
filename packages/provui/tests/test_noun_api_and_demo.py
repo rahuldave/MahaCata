@@ -42,6 +42,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
     try:
         host, port = server.get_host_and_port()
         endpoint = f"http://{host}:{port}"
+        httpx.post(f"{endpoint}/moto-api/reset", timeout=5.0)
 
         # Empty s3_endpoint is rejected.
         with pytest.raises(ProvuiError, match="s3_endpoint is required"):
@@ -146,12 +147,14 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 assert len(ar_body["runs"]) == 3
                 assert all("folder" not in r for r in ar_body["runs"])
 
-                # GET /api/v1/experiments returns all experiments + dynamic types (revenue-qa, tutorial, tour).
+                # GET /api/v1/experiments returns all 7 seeded experiments (6 with runs + 1 zero-run catalog).
                 exps_all = await client.get("/api/v1/experiments", headers=headers)
                 assert exps_all.status_code == 200
                 exps_body = exps_all.json()
                 assert exps_body["types"] == ["revenue-qa", "tour", "tutorial"]
-                assert len(exps_body["experiments"]) == 6
+                assert len(exps_body["experiments"]) == 7
+                zero_run_exps = [e for e in exps_body["experiments"] if e["runs"] == 0]
+                assert len(zero_run_exps) == 1 and zero_run_exps[0]["uri"].endswith("/credit-qa/baseline")
 
                 exps_tut = await client.get("/api/v1/experiments?type=tutorial", headers=headers)
                 assert exps_tut.status_code == 200

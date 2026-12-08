@@ -72,7 +72,7 @@ outcome = run_file_sync(RunFile.load("run.yaml"), catalog=Catalog.open(), store=
 
 A store is a subclass of `EvidenceStore`. Its `open_run(run_id, folder)` returns a `RunWriter`, which appends lines, stores payloads by their SHA-256, and seals the run with its manifest.
 
-`open_store(uri)` gives the store of a store URI. A store can also read a run back, with `read_run(run_id)`, which returns a `RunRecord`. The checks read a run through a `RunRecord`.
+`open_store(uri)` gives the store of a store URI, and `resolve_store_uri(uri)` resolves an explicit URI or falls back to `PROVEVI_STORE` and then `PROVUI_EVIDENCE_DB`. A store can also read a run back, with `read_run(run_id)`, which returns a `RunRecord`. The checks read a run through a `RunRecord`.
 
 Every store must also keep `events.jsonl`, `payloads/` and `manifest.json` in `folder`. provrun commits that folder as the bundle. A store that keeps no `events.jsonl` and `manifest.json` fails the run when it closes, in both modes, because no check could verify the run without them. A seal that fails also fails the run in both modes.
 
@@ -490,7 +490,7 @@ $ uv run prove --store $S ui --port 5088
 MLflow's viewer on /private/tmp/provevi-mlflow/evidence.db: http://127.0.0.1:5088
 ```
 
-provrun makes the copy itself when a run is sealed, if the policy approves an MLflow place, as [provrun's page](provrun.md#copy-a-sealed-run-into-mlflow) says. `prove mlflow` makes the copy again, or makes it for a run with no approved place at the time.
+provrun makes the copy itself when a run is sealed, if the policy approves an MLflow place, as [provrun's page](provrun.md#copy-a-sealed-run-into-mlflow) says. `prove mlflow RUN` makes the copy again for one run. `prove mlflow --experiment URI` batch-copies every completed, verified non-DAG run of an experiment in a SQLite store, skipping incomplete or unverified runs. Pass `--level names|usage|bodies` to clamp the export level within the matched policy destination's ceiling.
 
 ## Show a run to a live viewer
 
@@ -528,25 +528,32 @@ A run that provrun cancelled ends with `run_failed`, whose error is `CancelledEr
 
 ## The command `prove`
 
-`prove` reads and checks immutable runs written by provrun. Commands that write record companion evaluation rows (`prove assess`, `prove pairwise`) or copy a sealed run into MLflow (`prove mlflow`), leaving run evidence untouched.
+`prove` reads and checks immutable runs written by provrun. Commands that write record companion evaluation rows (`prove assess`, `prove pairwise`), manage cataloged projects, apps, profiles, experiments, reference answers and saved filters, or copy sealed runs into MLflow (`prove mlflow`). Run evidence stays untouched.
 
 | Command | What it does |
 |---|---|
-| `prove runs` | Lists the run IDs in the store, oldest first. |
-| `prove runs --reading URI` | Lists the runs that staged the URI as an input. |
-| `prove runs --experiment URI` | Lists the runs that named an experiment, or one pinned version of it. |
-| `prove runs --app URI` | Lists the runs that belong to an application, directly or through a linked experiment version. |
-| `prove runs --agent NAME` | Lists the runs of an agent class. |
-| `prove experiments` | Lists the experiments that runs named, with their numbers of versions and runs. Accepts `--app URI` and `--type TAG` to filter. |
-| `prove experiment show URI` | Prints each version of an experiment that runs reported, and its runs. With `--config`, and `--tenant` for a tenant's part of it, it also prints the newest version in the catalog. |
+| `prove runs [FILTERS]` | Lists run IDs (or JSON summaries with `--json`). Combines `--reading URI`, `--experiment URI`, `--project URI`, `--app URI`, `--agent NAME`, `--status STATUS`, `--question KEY`, `--model MODEL` and `--limit N`. |
+| `prove project list\|show\|write\|delete` | Lists, inspects, creates or updates, and deletes cataloged `project://` manifests in provcat configuration (`--config`, `--tenant`, `--prefix`, `--json`). |
+| `prove app list\|show\|write\|delete` | Lists, inspects, creates or updates, and deletes 5-segment user-facing `app://org/team/env/project/app_name` records in SQLite (`--project`, `--status`, `--profile`, `--profile-pin`, `--surface`, `--entrypoint`, `--update-pin`, `--json`). |
+| `prove profile list\|show\|resolve\|write` | Discovers, shows raw YAML and ancestor chains, resolves merged config with control-loosening warnings, and commits `profile://` YAML files (`--config`, `--tenant`, `--prefix`, `--file`, `-m`, `--json`). |
+| `prove experiments` | Lists experiments from SQLite, optionally filtered by `--project` (`--app`) and `--type TAG`. With `--config`, merges zero-run `experiment.yaml` folders discovered in the catalog (`--tenant`, `--json`). |
+| `prove experiment show URI` | Prints each version of an experiment that runs reported, and its runs. With `--config` (and `--tenant`), also prints the newest catalog version and falls back to the catalog for zero-run experiments (`--json`). |
+| `prove experiment write URI` | Writes and commits `experiment.yaml` through provcat (`--kind`, `--description`, `--input`, `--metric`, `--project`/`--app`, `--type`, `-m`, `--config`, `--tenant`, `--json`). |
+| `prove experiment diff URI PIN_A PIN_B` | Prints a unified diff between two pinned `experiment.yaml` versions. Each pin may be a full pinned URI, `commit:<id>` or a bare commit ID (`--config`, `--tenant`, `--json`). |
+| `prove experiment compare EXP_A EXP_B [MORE ...]` | Checks compatibility across experiments and prints combined runs, counts, cost, p50 latency and scores (`--json`). |
 | `prove agents` | Lists the agent classes, with their numbers of versions and runs. |
 | `prove agent show NAME` | Prints each version of an agent class, with its settings and its runs. |
+| `prove agent diff NAME SHA_A SHA_B` | Prints a unified diff and change list of recorded settings between two observed spec SHA-256 versions, matched by full hash or unique prefix (`--json`). |
 | `prove access RUN` | Prints the grants and refusals of a run. |
 | `prove show RUN` | Prints the events of a run. |
+| `prove trace RUN` | Prints a structured span and LLM-call tree for one run with timestamps, offsets, durations, token totals and USD cost (`--json`). |
+| `prove replay RUN` | Replays a verified run's live feed through `provevi.live.replay` (`--level names\|usage\|bodies`, `--policy FILE`, `--json`). |
+| `prove outputs RUN` | Lists recorded output artifacts, or reads and extracts one with `--path RELPATH` and optional `--out FILE`, verifying SHA-256 (`--config`, `--tenant`, `--json`). |
+| `prove payloads RUN [SHA256]` | Lists content-addressed evidence payloads, or inspects and extracts one by full SHA-256 or unique 8+ hex prefix with optional `--out FILE`, verifying its hash (`--config`, `--tenant`, `--json`). |
 | `prove telemetry RUN` | Prints the attempts that the telemetry policy blocked in a run, and the telemetry problems that the run found. |
 | `prove policy FILE` | Checks a telemetry policy file, and the installed version of each library it approves. |
 | `prove verify RUN` | Checks the evidence, the outputs, the committed bundle, and the experiment that the run names, at its pin. It takes `--config`, `--tenant`, `--bundle` and `--require-bundle`, as `provr verify` does. |
-| `prove mlflow RUN` | Copies a sealed run into MLflow, at the place that `MLFLOW_TRACKING_URI` names and the policy approves. It takes `--policy FILE`. |
+| `prove mlflow [RUN] [--experiment URI]` | Copies one sealed run or batch-copies all completed, verified non-DAG runs of an experiment into MLflow under the policy (`--level names\|usage\|bodies`, `--policy FILE`, `--json`). |
 | `prove ui` | Opens MLflow's viewer on the `sqlite` store's own file, on 127.0.0.1. It takes `--port`. |
 | `prove assess add TARGET_ID --name METRIC --value VALUE` | Records an assessment on a run or span in SQLite (`--target-kind`, `--rationale`, `--source`, `--created-by`, `--scale-min`, `--scale-max`, `--rubric`, `--json`). |
 | `prove assess list` | Lists assessments from SQLite (`--run`, `--target-kind`, `--target-id`, `--name`, `--source`, `--experiment`, `--json`). |
@@ -554,9 +561,19 @@ A run that provrun cancelled ends with `run_failed`, whose error is `CancelledEr
 | `prove pairwise add RUN_A RUN_B --winner OUTCOME --question KEY` | Records a blind pairwise vote (`a`, `b`, `tie` or `both_bad`) in SQLite (`--experiment`, `--rationale`, `--created-by`, `--json`). |
 | `prove pairwise list` | Lists pairwise votes from SQLite (`--experiment`, `--question`, `--run`, `--json`). |
 | `prove elo` | Computes chronological Elo ratings from pairwise votes (`--experiment`, `--group-by agent\|model\|run`, `--json`). |
-| `prove summary` | Summarizes run counts, tokens, USD cost, cache savings, latency percentiles and Cohen's kappa (`--org`, `--domain`, `--env`, `--app`, `--experiment`, `--actor`, `--json`). |
+| `prove summary` | Summarizes run counts, tokens, USD cost, cache savings, latency percentiles and Cohen's kappa (`--org`, `--domain`, `--env`, `--project`/`--app`, `--experiment`, `--actor`, `--json`). |
+| `prove leaderboard` | Ranks agents, models or runs by composite score, Elo rating and cost, excluding `run_kind='dag'` coordinator runs (`--experiment`, `--project`/`--app`, `--group-by agent\|model\|run`, `--json`). |
+| `prove progression --experiment URI` | Groups run metrics, mean scores, pass rates (score at least 0.5) and human-vs-judge Cohen's kappa across `experiment_pin` versions (`--metric NAME`, `--json`). |
+| `prove answer promote RUN ANSWER_URI --config CFG` | Promotes a run's `output/response.txt` to an unpinned `answer://` URI and commits it on stores that support commits (`-m`, `--tenant`, `--json`). |
+| `prove filter list\|save\|delete --experiment URI --config CFG` | Lists, saves (`--file PATH` or `--filters JSON`, `--description`, `--created-by`) and deletes saved filter YAML presets under `<experiment>/saved_filters/` (`-m`, `--tenant`, `--json`). |
 
-`--store URI` chooses the store, before the command, as in `prove --store sqlite:///evidence.db runs`. The default is the file store under the runs root. The file store has no index of runs, so `--reading`, `--experiment`, `--app`, `--agent`, `experiments`, `experiment`, `agents`, `agent` and `access` need a `sqlite` store.
+**Store resolution.** `--store URI` chooses the store before the command (and after subcommands that accept it), as in `prove --store sqlite:///evidence.db runs`. Without `--store`, `prove` checks `PROVEVI_STORE`, and then `PROVUI_EVIDENCE_DB`. A plain filesystem path in `PROVUI_EVIDENCE_DB` becomes `sqlite:///<path>` unless it already starts with `sqlite:`. When none is set, `prove` uses the `file` store under the runs root.
+
+The file store has no index of runs. Filtering `runs`, querying `experiments` or `experiment show` without `--config`, and running `experiment compare`, `agents`, `agent` or `access` need a `sqlite` store. So do `app`, `assess`, `pairwise`, `elo`, `summary`, `leaderboard`, `progression` and batch `mlflow --experiment`.
+
+**Combinable run filters and catalog discovery.** All filter flags on `prove runs` intersect in SQLite. Pass `--config` to `prove experiments` or `prove experiment show` to discover zero-run `experiment.yaml` folders in the catalog alongside SQLite records. `prove experiments --config` works even with the file store.
+
+**App pin updates, replay ceilings and bundle fallbacks.** Creating a new app with `prove app write` requires `--project` and `--name`, while updates keep omitted fields. Passing `--update-pin` with `--config` (or `PROVCAT_CONFIG`) resolves the latest folder-level pin of `--profile` (or the existing `profile_uri`) through `read_profile_chain` and stores it in `profile_pin`. `prove replay` defaults to `names` when neither `--level` nor a policy is given, and refuses a `--level` higher than the policy's live viewer ceiling. `prove outputs` and `prove payloads` read from the local run folder first and fall back to the committed `pinned_bundle` when `--config` is given. `prove answer promote` prefers the committed `pinned_bundle` first and falls back to the local output folder.
 
 `RUN` is a run ID under the runs root, or the path of a run folder. With a `sqlite` store, a run ID that is not under the runs root is found at the folder that the store records. `show` reads the events from the store when the run is in it. A run ID that names a link under the runs root is refused, so a link cannot pass off one run as another. The runs root is the same as provrun's. It is `--runs`, or else `PROVRUN_RUNS`, or else `$XDG_DATA_HOME/provrun/runs`, or else `~/.local/share/provrun/runs`.
 

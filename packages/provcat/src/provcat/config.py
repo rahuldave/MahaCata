@@ -41,24 +41,51 @@ transaction, and deletes the sections that the new configuration does not have.
 from __future__ import annotations
 
 import base64
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shutil
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from pathlib import Path
 
 from .errors import ConfigError
 
-__all__ = ["View", "ConfigSource", "EmptyConfig", "YamlConfig", "EtcdConfig", "open_config"]
+__all__ = [
+    "View",
+    "ConfigSource",
+    "EmptyConfig",
+    "YamlConfig",
+    "EtcdConfig",
+    "open_config",
+    "validate_config",
+    "config_delete_impact",
+]
 
 SECTIONS = ("stores", "schemes", "stages", "entries", "projects", "apps", "cache", "tenants", "admin")
 TENANT_SECTIONS = ("stores", "stages", "entries", "projects", "apps", "cache")
 DEFAULT_FILE = "provcat.yaml"
 TENANT_NAME = re.compile(r"[a-z0-9]{1,20}")  # as the org in the example schemes
+
+
+class _FileLockState:
+    """Per-path re-entrant thread lock and advisory flock descriptor state."""
+
+    def __init__(self) -> None:
+        self.rlock = threading.RLock()
+        self.depth = 0
+        self.fd: int | None = None
+        self.waiters = 0
+
+
+_LOCK_GUARD = threading.Lock()
+_PATH_LOCKS: dict[Path, _FileLockState] = {}
 
 
 def _has_interpolation(obj: object) -> bool:
@@ -324,6 +351,11 @@ class ConfigSource(ABC):
         """Replace the stored configuration. A source that cannot be written, as this one, raises ConfigError."""
         raise ConfigError(f"{self.location} is read-only")
 
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:  # Context manager yielding while the configuration lock is held
+        """Hold an exclusive lock around read-modify-write when the source supports locking."""
+        yield
+
 
 class EmptyConfig(ConfigSource):
     """No configuration: the catalog has only the default stores."""
@@ -363,6 +395,53 @@ class YamlConfig(ConfigSource):
             raise ConfigError(f"{self.path}: {e}") from e
         return check(cfg, self.location)
 
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:  # Context manager yielding while the advisory file lock is held
+        """Hold an exclusive advisory file lock on the sibling ``<filename>.lock`` file.
+
+        Re-entrant within the same thread so read-modify-write callers can wrap
+        ``raw()`` and ``save()`` while serializing concurrent threads and processes.
+        """
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        lock_key = lock_path.resolve()
+        with _LOCK_GUARD:
+            state = _PATH_LOCKS.get(lock_key)
+            if state is None:
+                state = _FileLockState()
+                _PATH_LOCKS[lock_key] = state
+            state.waiters += 1
+        try:
+            state.rlock.acquire()
+            try:
+                if state.depth == 0:
+                    lock_path.parent.mkdir(parents=True, exist_ok=True)
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    state.fd = fd
+                state.depth += 1
+                try:
+                    yield
+                finally:
+                    state.depth -= 1
+                    if state.depth == 0 and state.fd is not None:
+                        fd = state.fd
+                        state.fd = None
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        finally:
+                            os.close(fd)
+            finally:
+                state.rlock.release()
+        finally:
+            with _LOCK_GUARD:
+                state.waiters -= 1
+                if state.waiters == 0 and _PATH_LOCKS.get(lock_key) is state:
+                    del _PATH_LOCKS[lock_key]
+
     def save(
         self,
         cfg: dict,  # The whole configuration, as written
@@ -376,18 +455,26 @@ class YamlConfig(ConfigSource):
         # Validate tenant isolation and section rules before touching disk.
         view(checked, None, self.location)
         text = yaml.safe_dump(checked, sort_keys=False, allow_unicode=True)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        if self.path.is_file():
-            shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
-        fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=".provcat-", suffix=".tmp")
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-            os.replace(tmp_path, self.path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        with self.locked():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            existing_mode: int | None = None
+            if self.path.exists():
+                existing_mode = os.stat(self.path).st_mode & 0o777
+            fd, tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=".provcat-", suffix=".tmp")
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                if existing_mode is not None:
+                    os.chmod(tmp_path, existing_mode)
+                if self.path.is_file():
+                    shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
+                os.replace(tmp_path, self.path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
 
 class EtcdConfig(ConfigSource):
@@ -576,6 +663,8 @@ class EtcdConfig(ConfigSource):
 
 def open_config(
     spec: str | None = None,  # A YAML path or an etcd://host:port/prefix URL
+    *,
+    writable: bool = False,  # Allow atomic save() on YamlConfig when True
 ) -> ConfigSource:  # An EtcdConfig, a YamlConfig or an EmptyConfig
     """Pick a config source.
 
@@ -585,7 +674,213 @@ def open_config(
     """
     spec = spec or os.environ.get("PROVCAT_CONFIG")
     if not spec:
-        return YamlConfig(DEFAULT_FILE) if Path(DEFAULT_FILE).is_file() else EmptyConfig()
+        return YamlConfig(DEFAULT_FILE, writable=writable) if Path(DEFAULT_FILE).is_file() else EmptyConfig()
     if spec.startswith("etcd://"):
         return EtcdConfig(spec)
-    return YamlConfig(spec)
+    return YamlConfig(spec, writable=writable)
+
+
+def _iter_strings(obj: object):
+    """Yield every string value nested inside a mapping, list or tuple."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            yield from _iter_strings(val)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_strings(item)
+
+
+def _uri_matches_prefix(uri_str: str, prefix: str) -> bool:
+    """Return True when uri_str equals prefix or sits under prefix by whole path segments."""
+    clean_uri = uri_str.split("?", 1)[0].rstrip("/")
+    clean_prefix = prefix.split("?", 1)[0].rstrip("/")
+    return clean_uri == clean_prefix or clean_uri.startswith(clean_prefix + "/")
+
+
+def _scheme_uses_store(target: str, store_name: str) -> bool:
+    """Return True when a scheme target template directs URIs to store_name."""
+    if not isinstance(target, str) or "://" not in target:
+        return False
+    scheme_part = target.split("://", 1)[0]
+    if scheme_part == store_name:
+        return True
+    if "{" not in scheme_part:
+        return False
+    parts = re.split(r"\{[^{}]+\}", scheme_part)
+    pattern = "[a-z0-9]+".join(re.escape(part) for part in parts)
+    return re.fullmatch(pattern, store_name) is not None
+
+
+def _all_config_containers(raw: dict) -> list[dict]:
+    """Return top-level, admin and every tenant mapping in a raw configuration."""
+    out: list[dict] = [raw]
+    if isinstance(raw.get("admin"), dict):
+        out.append(raw["admin"])
+    for part in (raw.get("tenants") or {}).values():
+        if isinstance(part, dict):
+            out.append(part)
+    return out
+
+
+def validate_config(
+    cfg: dict,  # Whole raw configuration mapping to validate before saving
+    where: str = "config",  # Location label used in error messages
+) -> dict:  # The validated raw configuration mapping
+    """Validate sections, tenant isolation, stores, stages, schemes, entries and cache rules."""
+    from .resolver import TemplateResolver
+    from .stores import DEFAULT_STORES, DRIVERS, make_store
+    from .uri import _SCHEME, parse, parse_selector
+
+    checked = check(cfg, where)
+    for scheme_name in checked.get("schemes") or {}:
+        if not isinstance(scheme_name, str) or not _SCHEME.fullmatch(scheme_name):
+            raise ConfigError(f"{where}: invalid scheme name {scheme_name!r}")
+
+    tenant_views: list[str | None] = [None, *sorted((checked.get("tenants") or {}).keys())]
+    for tenant_name in tenant_views:
+        v = view(checked, tenant_name, where)
+        stores_cfg = v.get("stores") or {}
+        store_refs_in_path: dict[str, bool] = {
+            name: DRIVERS[spec["driver"]].refs_in_path
+            for name, spec in DEFAULT_STORES.items()
+            if spec["driver"] in DRIVERS
+        }
+        for store_name, spec in stores_cfg.items():
+            if not isinstance(store_name, str) or not _SCHEME.fullmatch(store_name):
+                raise ConfigError(f"{where}: invalid store name {store_name!r}")
+            if not isinstance(spec, dict):
+                raise ConfigError(f"{where}: stores.{store_name} must be a mapping")
+            if _has_interpolation(spec):
+                driver = spec.get("driver", store_name)
+                if isinstance(driver, str) and not _has_interpolation(driver):
+                    if driver not in DRIVERS:
+                        known = ", ".join(sorted(DRIVERS))
+                        raise ConfigError(f"{where}: stores.{store_name}: unknown driver {driver!r}; known: {known}")
+                    store_refs_in_path[store_name] = DRIVERS[driver].refs_in_path
+            else:
+                store_obj = make_store(store_name, dict(spec))
+                store_refs_in_path[store_name] = getattr(store_obj, "refs_in_path", True)
+
+        for stage_uri, stage_map in (v.get("stages") or {}).items():
+            if not isinstance(stage_uri, str):
+                raise ConfigError(f"{where}: stages key {stage_uri!r} must be a URI string")
+            parsed_stage = parse(stage_uri)
+            if parsed_stage.selector is not None:
+                raise ConfigError(f"{where}: stages.{stage_uri}: stage keys must not carry ?at=")
+            if not isinstance(stage_map, dict):
+                raise ConfigError(f"{where}: stages.{stage_uri} must be a mapping")
+            for stage_name, target in stage_map.items():
+                if not isinstance(stage_name, str) or not stage_name:
+                    raise ConfigError(f"{where}: stages.{stage_uri}: stage name must be a non-empty string")
+                if not isinstance(target, str) or not target:
+                    raise ConfigError(f"{where}: stages.{stage_uri}.{stage_name}: selector must be a non-empty string")
+                if not _has_interpolation(target):
+                    sel = parse_selector(target)
+                    if sel.kind == "stage":
+                        raise ConfigError(f"{where}: stages.{stage_uri}.{stage_name} points at another stage")
+
+        resolver = TemplateResolver(
+            v.get("schemes"),
+            v.get("stages"),
+            v.tenant,
+            v.get("entries"),
+            lambda name, refs=store_refs_in_path: refs.get(name),
+        )
+        known_stores = set(DEFAULT_STORES) | set(stores_cfg)
+        clash = sorted(name for name in known_stores if resolver.handles(name))
+        if clash:
+            raise ConfigError(f"{where}: {clash} are both stores and logical schemes; rename one")
+        for entry in resolver.entries.values():
+            if entry.store not in known_stores and resolver.serves(entry.key):
+                raise ConfigError(f"{where}: entries.{entry.key}: there is no store named {entry.store!r}")
+
+        cache_cfg = v.get("cache") or {}
+        unknown_cache = set(cache_cfg) - {"root"}
+        if unknown_cache:
+            raise ConfigError(f"{where}: cache: unknown keys {sorted(unknown_cache)}")
+
+    return checked
+
+
+def config_delete_impact(
+    raw: dict,  # Whole raw configuration mapping
+    kind: str,  # Element kind: "entry", "stage", "scheme" or "store"
+    key: str,  # Key being deleted in that section
+    *,
+    stage: str | None = None,  # Optional single stage name when kind is "stage"
+    container: dict | None = None,  # Optional scoped mapping owning the element being deleted
+) -> dict[str, list[str]]:  # Sorted lists of impacted schemes, entries, stages and projects
+    """Compute schemes, entries, stages and projects that reference a config element to delete."""
+    containers = _all_config_containers(raw)
+    impacted_schemes: set[str] = set()
+    impacted_entries: set[str] = set()
+    impacted_stages: set[str] = set()
+    impacted_projects: set[str] = set()
+
+    if kind == "store":
+        for s_name, s_spec in (raw.get("schemes") or {}).items():
+            if isinstance(s_spec, dict) and _scheme_uses_store(s_spec.get("target", ""), key):
+                impacted_schemes.add(str(s_name))
+        store_prefix = f"{key}://"
+        scheme_prefixes = tuple(f"{s}://" for s in impacted_schemes)
+        for scope_map in containers:
+            for e_uri, e_spec in (scope_map.get("entries") or {}).items():
+                if isinstance(e_spec, dict) and str(e_spec.get("target") or "").startswith(store_prefix):
+                    impacted_entries.add(str(e_uri))
+        for scope_map in containers:
+            for st_uri, st_map in (scope_map.get("stages") or {}).items():
+                if any(_uri_matches_prefix(st_uri, e_uri) for e_uri in impacted_entries) or (
+                    scheme_prefixes and st_uri.startswith(scheme_prefixes)
+                ):
+                    for st_name in st_map or {}:
+                        impacted_stages.add(f"{st_uri}?at=stage:{st_name}")
+            for p_uri, p_spec in (scope_map.get("projects") or {}).items():
+                values = [str(p_uri), *_iter_strings(p_spec)]
+                if any(
+                    val.startswith(store_prefix)
+                    or (scheme_prefixes and val.startswith(scheme_prefixes))
+                    or any(_uri_matches_prefix(val, e_uri) for e_uri in impacted_entries)
+                    for val in values
+                ):
+                    impacted_projects.add(str(p_uri))
+    elif kind == "scheme":
+        scheme_prefix = f"{key}://"
+        for scope_map in containers:
+            for e_uri in scope_map.get("entries") or {}:
+                if str(e_uri).startswith(scheme_prefix):
+                    impacted_entries.add(str(e_uri))
+            for st_uri, st_map in (scope_map.get("stages") or {}).items():
+                if str(st_uri).startswith(scheme_prefix):
+                    for st_name in st_map or {}:
+                        impacted_stages.add(f"{st_uri}?at=stage:{st_name}")
+            for p_uri, p_spec in (scope_map.get("projects") or {}).items():
+                values = [str(p_uri), *_iter_strings(p_spec)]
+                if any(val.startswith(scheme_prefix) for val in values):
+                    impacted_projects.add(str(p_uri))
+    elif kind == "entry":
+        for scope_map in containers:
+            for st_uri, st_map in (scope_map.get("stages") or {}).items():
+                if _uri_matches_prefix(str(st_uri), key):
+                    for st_name in st_map or {}:
+                        impacted_stages.add(f"{st_uri}?at=stage:{st_name}")
+            for p_uri, p_spec in (scope_map.get("projects") or {}).items():
+                values = [str(p_uri), *_iter_strings(p_spec)]
+                if any(_uri_matches_prefix(val, key) for val in values):
+                    impacted_projects.add(str(p_uri))
+    elif kind == "stage":
+        if stage is not None:
+            impacted_stages.add(f"{key}?at=stage:{stage}")
+        else:
+            owner_map = container if container is not None else raw
+            stage_map = (owner_map.get("stages") or {}).get(key) or {}
+            for st_name in stage_map:
+                impacted_stages.add(f"{key}?at=stage:{st_name}")
+
+    return {
+        "schemes": sorted(impacted_schemes),
+        "entries": sorted(impacted_entries),
+        "stages": sorted(impacted_stages),
+        "projects": sorted(impacted_projects),
+    }

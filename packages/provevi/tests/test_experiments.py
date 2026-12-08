@@ -395,8 +395,9 @@ def test_prove_lists_and_shows_experiments_and_agents(catalog, tmp_path, capsys)
     assert spec_sha256(SPEC)[:12] in capsys.readouterr().out
     assert main(s + ["runs", "--experiment", EXP]) == 0 and capsys.readouterr().out.split() == [run_id(1)]
     assert main(s + ["runs", "--agent", "acme/demo/dev/q"]) == 0 and capsys.readouterr().out.split() == [run_id(1)]
-    assert main(s + ["runs", "--agent", "a", "--experiment", EXP]) == 1
-    assert "give one of" in capsys.readouterr().err
+    assert main(s + ["runs", "--agent", "a", "--experiment", EXP]) == 0 and capsys.readouterr().out.split() == []
+    assert main(s + ["runs", "--agent", "acme/demo/dev/q", "--experiment", EXP]) == 0
+    assert capsys.readouterr().out.split() == [run_id(1)]
     assert main(s + ["verify", run_id(1), "--config", config_file(tmp_path)]) == 0
     assert f"its experiment matches {named.pin}" in capsys.readouterr().out
     assert main(s + ["experiment", "show", "experiment://acme/risk/dev/credit/none"]) == 1

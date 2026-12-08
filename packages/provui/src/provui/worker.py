@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -456,6 +457,9 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         return 1
     parent_run: str | None = spec_doc.get("parent_run")
     live_level: str | None = spec_doc.get("live_level")
+    profile_pin: str | None = (
+        spec_doc.get("profile_pin") or getattr(rf.settings, "profile_pin", None) or getattr(rf, "profile_pin", None)
+    )
 
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
     inherited_exp: str | None = None
@@ -467,20 +471,24 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
             inherited_exp = None
     try:
         _assert_run_file_confined(catalog, rf, inherited_exp=inherited_exp)
+        if profile_pin:
+            _assert_uri_confined(catalog, profile_pin)
     except ProvuiError as exc:
         _append_done_if_missing(stream_path, status="failed")
         job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
         return 1
     evidence_store = SqliteStore(Path(args.evidence_db), create=True) if args.evidence_db else None
 
-    live = start_run(
-        rf,
-        catalog=catalog,
-        runs_root=Path(args.runs_root),
-        store=evidence_store,
-        parent_run=parent_run,
-        policy=_live_policy(live_level),
-    )
+    run_kwargs: dict[str, Any] = {
+        "catalog": catalog,
+        "runs_root": Path(args.runs_root),
+        "store": evidence_store,
+        "parent_run": parent_run,
+        "policy": _live_policy(live_level),
+    }
+    if profile_pin:
+        run_kwargs["profile_pin"] = profile_pin
+    live = start_run(rf, **run_kwargs)
 
     loop = asyncio.get_running_loop()
     cancelled = False
@@ -663,6 +671,9 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
             inherited_exp = read_project(catalog, eff_owner).project.default_experiment
         except (ProveviError, UriError, ConfigError, StoreError, NotFound):
             inherited_exp = None
+    profile_pin: str | None = (
+        spec_doc.get("profile_pin") or getattr(spec.settings, "profile_pin", None) or getattr(spec, "profile_pin", None)
+    )
     try:
         _assert_sweep_confined(
             catalog,
@@ -670,6 +681,8 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
             bundle_scheme_override=spec_doc.get("bundle_scheme"),
             inherited_exp=inherited_exp,
         )
+        if profile_pin:
+            _assert_uri_confined(catalog, profile_pin)
     except ProvuiError as exc:
         _append_done_if_missing(stream_path, status="failed")
         job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
@@ -701,20 +714,23 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
             handle.write(json.dumps({"n": seq, "type": "cell", **cell_doc}) + "\n")
             handle.flush()
 
-    task = asyncio.create_task(
-        run_sweep(
-            spec,
-            catalog=catalog,
-            runs_root=Path(args.runs_root),
-            mode=spec_doc.get("mode"),
-            bundle_scheme=spec_doc.get("bundle_scheme"),
-            store=evidence_store,
-            project=eff_owner if eff_owner and eff_owner.startswith("project://") else None,
-            app=eff_owner if eff_owner and eff_owner.startswith("app://") else None,
-            skip_existing=spec_doc.get("skip_existing"),
-            on_cell=_emit_cell,
-        )
-    )
+    sweep_kwargs: dict[str, Any] = {
+        "catalog": catalog,
+        "runs_root": Path(args.runs_root),
+        "mode": spec_doc.get("mode"),
+        "bundle_scheme": spec_doc.get("bundle_scheme"),
+        "store": evidence_store,
+        "project": eff_owner if eff_owner and eff_owner.startswith("project://") else None,
+        "app": eff_owner if eff_owner and eff_owner.startswith("app://") else None,
+        "skip_existing": spec_doc.get("skip_existing"),
+        "on_cell": _emit_cell,
+    }
+    if profile_pin:
+        sig_params = inspect.signature(run_sweep).parameters
+        if "profile_pin" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+            sweep_kwargs["profile_pin"] = profile_pin
+
+    task = asyncio.create_task(run_sweep(spec, **sweep_kwargs))
     cancelled = False
 
     def _handle_term() -> None:  # pragma: no cover - SIGTERM handler

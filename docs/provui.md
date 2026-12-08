@@ -29,7 +29,7 @@ Every `Principal` has one or more roles from `ROLES`.
 | `compliance` | Verification health, assessments, tamper alerts, access grants and reverse lineage. |
 | `executive` | Cross-project run counts, composite scores, cost rollups and verification rates. |
 
-## Manage users with `provu`
+## Manage users, tours and permissions with `provu`
 
 Run `provu user add` to create a password file and add a user.
 
@@ -43,14 +43,35 @@ uv run provu user add \
   --roles researcher,systems
 ```
 
-Use `provu user passwd` to rotate a password. `provu user list` lists accounts and does not print hashes.
+Use `provu user passwd` to rotate a password, `provu user update` to change metadata, roles or groups (pass `--groups ""` to clear groups), `provu user delete` to remove an account, and `provu user list` to print accounts without password hashes.
 
 ```bash
 uv run provu user passwd --file /tmp/provui-users.yaml --id alice
+uv run provu user update --file /tmp/provui-users.yaml --id alice --roles researcher,compliance
 uv run provu user list --file /tmp/provui-users.yaml
+uv run provu user delete --file /tmp/provui-users.yaml --id alice
 ```
 
 `provu` saves user files atomically with `0600` permissions, and the server reloads the file when it changes on disk.
+
+Use `provu tours` to list and run allowlisted tutorials and tours from the terminal, and `provu permissions` to inspect `PermissionBroker` decisions and effective catalog permissions for a user in a users file.
+
+```bash
+uv run provu tours list --json
+uv run provu tours run provcat
+uv run provu permissions --users /tmp/provui-users.yaml --id alice --resource "experiment://acme/*" --json
+```
+
+| Command | What it does |
+|---|---|
+| `provu user add` | Adds a user with an `scrypt`-hashed password (`--file`, `--id`, `--actor`, `--name`, `--org`, `--roles`, optional `--groups` and `--password`). |
+| `provu user passwd` | Rotates a user's password (`--file`, `--id`, optional `--password`). |
+| `provu user list` | Lists users in a password file without hashes (`--file`). |
+| `provu user update` | Updates one or more fields (`--actor`, `--name`, `--org`, `--roles`, `--groups`) for an existing user (`--file`, `--id`). |
+| `provu user delete` | Removes an existing user from a password file (`--file`, `--id`). |
+| `provu tours list` | Lists allowlisted MahaCata tutorials and tours and whether each script is present (`--repo-root`, `--json`). |
+| `provu tours run TOUR_ID` | Runs one allowlisted tutorial or tour script and exits with its return code (`--repo-root`, `--online`). |
+| `provu permissions` | Evaluates `PermissionBroker` (`AllowAllBroker`) decisions and effective catalog permissions for a user (`--users`, `--id`, optional `--action`, `--resource`, `--read-only`, `--json`). |
 
 ## Run the server and frontend
 
@@ -122,7 +143,7 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 
 ### Catalog, applications and lineage
 
-- `GET /api/v1/catalog/items` (`catalog.read`) lists discovered datasets, files and folders across configured data schemes, entries and stages (excluding `app` config).
+- `GET /api/v1/catalog/items` (`catalog.read`) lists discovered datasets, files and folders across configured data schemes, entries and stages (excluding `app` and `project` config). It infers omitted template parts and authority placeholders from known tenants, projects and the caller's org, and returns a `warnings` list for any scheme that cannot be enumerated automatically (such as unrooted file stores, missing stores or unresolvable placeholders).
 - `GET /api/v1/catalog/config` (`catalog.read`) lists configured stores, schemes, entries, stages, tenant views and active hooks.
 - `GET /api/v1/catalog/resolve` (`catalog.resolve`) resolves a logical or physical URI, returns its `via` trace and pins it when `pin=true`.
 - `GET /api/v1/catalog/ls`, `GET /api/v1/catalog/stat` and `GET /api/v1/catalog/cat` (`catalog.read`) list folders, inspect metadata with commit logs and return bounded file previews.
@@ -131,11 +152,11 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 - `POST /api/v1/catalog/commit`, `POST /api/v1/catalog/branch` and `POST /api/v1/catalog/merge` (`catalog.write`) commit folders, create branches and merge branches on supported stores.
 - `GET /api/v1/apps`, `GET /api/v1/apps/show` (`catalog.read`), `POST /api/v1/apps` (`catalog.write`) and `DELETE /api/v1/apps` (`catalog.delete`) list, inspect, write and remove application records in provcat's `apps` configuration (YAML or etcd). `GET /api/v1/apps/runs` (`run.read`) lists runs and experiments for an application. Each record can set `default_experiment`, `canary_experiments`, `entrypoint` and `supports_online`.
 - `POST /api/v1/apps/tours` (`catalog.write`) registers MahaCata's allowlisted tutorials and tours in provcat's `apps` configuration (`kind: agent` for agent walkthroughs and `kind: workflow` for pure catalog walkthroughs).
-- `GET /api/v1/experiments` (`run.read`) lists experiments with `app` and `type` filters and returns distinct `types` in the store. `POST /api/v1/experiments` (`catalog.write`) commits a new `experiment.yaml` version through `provevi.experiments.write_experiment()`. `GET /api/v1/experiments/show` shows versions, runs and comparable experiments, `GET /api/v1/experiments/diff` compares two pinned versions side by side, and `GET /api/v1/experiments/compare` compares runs across compatible experiments with `SqliteStore.runs_of_experiments()`.
+- `GET /api/v1/experiments` (`run.read`) lists experiments from SQLite merged with zero-run `experiment.yaml` folders discovered in the configured catalog (gated by `catalog.read` and `run.read`), with `project`, `app` and `type` filters and distinct `types`, `projects` and `apps`. It works when a catalog is configured even with no evidence database. `POST /api/v1/experiments` (`catalog.write`) commits a new `experiment.yaml` version through `provevi.experiments.write_experiment()`. `GET /api/v1/experiments/show` shows versions, runs, live manifest and comparable experiments, and falls back to reading the catalog manifest for zero-run experiments not yet in SQLite. `GET /api/v1/experiments/diff` compares two pinned versions side by side, and `GET /api/v1/experiments/compare` compares runs across compatible experiments with `SqliteStore.runs_of_experiments()`.
 - `GET /api/v1/agents` and `GET /api/v1/agents/{name}` (`run.read`) list agent classes and inspect recorded spec SHA-256 digests.
 - `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}` (`run.read`), `GET /api/v1/jobs/{job_id}/events` (`evidence.read`) and `DELETE /api/v1/jobs/{job_id}` (`run.cancel`) inspect queued and active workers, tail redacted logs, stream SSE events with `Last-Event-ID` and cancel jobs with `SIGTERM` and `SIGKILL`.
 - `GET /api/v1/runs` (`run.read`) lists runs, `POST /api/v1/runs` (`run.create`) validates guided or YAML run specs (with `dry_run=true` pre-flight checks) and enqueues isolated workers, and `DELETE /api/v1/runs/{run_id}` (`run.cancel`) stops active runs.
-- `GET /api/v1/runs/{run_id}` (`evidence.read`), `GET /api/v1/runs/{run_id}/events` (`evidence.read`), `GET /api/v1/runs/{run_id}/rerun-spec` (`run.read`) and `POST /api/v1/runs/{run_id}/verify` (`evidence.verify`) inspect runs, stream live SSE or replay sealed runs with `provevi.live.replay()`, prepare pinned re-runs and verify bundles.
+- `GET /api/v1/runs/{run_id}` (`evidence.read`), `GET /api/v1/runs/{run_id}/events` (`evidence.read`), `GET /api/v1/runs/{run_id}/rerun-spec` (`run.read`) and `POST /api/v1/runs/{run_id}/verify` (`evidence.verify`) inspect runs, stream live SSE or replay sealed runs with `provevi.live.replay()`, prepare pinned re-runs and verify bundles. When a run's local folder is absent on the server, `POST /api/v1/runs/{run_id}/verify` falls back to verifying directly from the run's committed `pinned_bundle` URI in the catalog.
 - `GET /api/v1/evidence/lineage` (`evidence.read`) queries `SqliteStore.runs_reading()` to list runs that staged a URI or a pinned version of it.
 - `GET /api/v1/evidence/runs/{run_id}` (`evidence.read`) returns the structured data for all seven Evidence tabs, including metadata, child runs, timeline events, span waterfalls, access decisions, verified inputs, output artifacts and telemetry governance.
 - `GET /api/v1/evidence/runs/{run_id}/payloads/{sha256}` (`evidence.bodies`) returns one SHA-256 verified payload with a bounded preview size.
@@ -144,9 +165,9 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 - `POST /api/v1/evidence/runs/{run_id}/mlflow` (`evidence.export`) copies a verified run to the server-configured MLflow destination through `provevi.mlflow_copy.copy_run()`.
 - `GET /api/v1/evidence/runs/{run_id}/replay` (`evidence.read`, plus `evidence.bodies` for `bodies`) returns verified replay items from `provevi.live.replay()` at `names`, `usage` or `bodies`.
 - `GET /api/v1/evals/summary` (`run.read`) and `GET /api/v1/evals/leaderboard` (`run.read`) accept `?project=` alongside `?app=` and return filtered cost, cache savings, latency percentiles, composite scores, Elo rankings and Cohen's kappa agreement, excluding `run_kind='dag'` coordinator runs.
-- `GET /api/v1/evals/runs` (`run.read`) accepts `?project=` and `?app=` alongside experiment and facet filters. `GET /api/v1/evals/runs/{run_id}/trace` (`evidence.read`), `GET /api/v1/evals/runs/{run_id}/judge-trace` (`evidence.read`) and `GET /api/v1/evals/traces` (`evidence.read`) power the multi-axis Runs list and Run Detail Stepper with inline redaction when `evidence.bodies` or a judge run is denied.
+- `GET /api/v1/evals/runs` (`run.read`) accepts `?project=` and `?app=` alongside experiment and facet filters, and attaches each run's `run` and `span` assessments (with `run_id`) when `evidence.read` is granted. `GET /api/v1/evals/runs/{run_id}/trace` (`evidence.read`), `GET /api/v1/evals/runs/{run_id}/judge-trace` (`evidence.read`) and `GET /api/v1/evals/traces` (`evidence.read`) power the multi-axis Runs list and Run Detail Stepper with inline redaction when `evidence.bodies` or a judge run is denied.
 - `POST /api/v1/evals/lint` (`catalog.read`) validates a sweep YAML spec (including `setup.agent` references) through `provrun.lint_sweep_spec()` without executing any model calls.
-- `GET /api/v1/evals/assessments` (`evidence.read`, plus `evidence.bodies` for run snippets), `POST /api/v1/evals/assessments` (`eval.write`) and `DELETE /api/v1/evals/assessments/{assessment_id}` (`eval.write`) list, record and remove human or automated assessments.
+- `GET /api/v1/evals/assessments` (`evidence.read`, plus `evidence.bodies` for run snippets), `POST /api/v1/evals/assessments` (`eval.write`) and `DELETE /api/v1/evals/assessments/{assessment_id}` (`eval.write`) list, record and remove human or automated assessments on both `run` and `span` targets. `GET /api/v1/evals/assessments` annotates each `span` assessment with its owning `run_id`, and the Eval Workbench renders span assessments on their parent run with a `span:<id>` badge.
 - `GET /api/v1/evals/pairwise` (`evidence.read`, plus `evidence.bodies` for blind candidate outputs), `POST /api/v1/evals/pairwise` (`eval.write`) and `GET /api/v1/evals/elo` (`evidence.read`) serve unvoted blind A/B pairs, record votes and rank Elo ratings.
 - `POST /api/v1/evals/sweeps` (`run.create`), `POST /api/v1/evals/judges` (`eval.write`, `evidence.bodies`, plus `run.create` for LLM judges) and `POST /api/v1/evals/mlflow-batch` (`evidence.export`, plus `evidence.bodies` for `bodies`) enqueue out-of-process `sweep`, `judge` and `mlflow_copy` worker jobs with SSE progress. `POST /api/v1/evals/judges` supports `contains`, `regex`, `llm`, `reference`, `agentic` and `elo` modes.
 - `GET /api/v1/projects`, `GET /api/v1/projects/show`, `POST /api/v1/projects`, `DELETE /api/v1/projects`, `POST /api/v1/projects/tours` and `GET /api/v1/projects/runs` manage cataloged `project://` records and list their experiments and runs.
@@ -156,5 +177,5 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 - `GET /api/v1/profiles`, `GET /api/v1/profiles/show`, `GET /api/v1/profiles/resolve`, `POST /api/v1/profiles/preview` and `POST /api/v1/profiles` list, inspect multi-hop inheritance chains, dry-run preview edits and commit `profile://` governance profiles.
 - `GET /api/v1/evals/config` (`catalog.read`) and `PUT /api/v1/evals/config` (`catalog.write`) power the split Experiment (`/config/experiment`) and `provrun` Sweep (`/config/sweep`) editors with `agent://` and `model://` pickers, live linting and commit-on-save.
 - `GET /api/v1/evals/assets` (`catalog.read`), `PUT /api/v1/evals/assets` (`catalog.write`) and `POST /api/v1/evals/answers/from-run` (`evidence.bodies` and `catalog.write`) read, commit and promote scoped `prompt://`, `skill://` and `answer://` files.
-- `GET /api/v1/evals/saved-filters`, `POST /api/v1/evals/saved-filters` and `DELETE /api/v1/evals/saved-filters/{name}` store catalog-backed YAML filter presets under `experiment://.../saved_filters/<name>.yaml`.
+- `GET /api/v1/evals/saved-filters`, `POST /api/v1/evals/saved-filters` and `DELETE /api/v1/evals/saved-filters/{name}` store catalog-backed YAML filter presets under `experiment://.../saved_filters/<name>.yaml`. `GET /api/v1/evals/saved-filters` also returns a `warnings` list reporting any skipped files (non-`.yaml` files, invalid names, unreadable YAML or non-mapping roots).
 - `GET /api/v1/evals/judges/progression` (`evidence.read`) summarizes judge scores, pass rates and normalized human agreement across experiment commit pins.

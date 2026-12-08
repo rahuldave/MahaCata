@@ -10,14 +10,21 @@ import logging
 import math
 import os
 import secrets
+import stat
 import tempfile
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -31,12 +38,14 @@ __all__ = [
     "PasswordFileAuthProvider",
     "UserRecord",
     "add_user",
+    "delete_user",
     "hash_password",
     "is_valid_password_hash",
     "load_users_file",
     "save_users_file",
     "set_user_password",
     "sign_token",
+    "update_user",
     "verify_password",
     "verify_token",
 ]
@@ -253,13 +262,36 @@ def load_users_file(
     return records
 
 
+@contextmanager
+def _users_file_lock(file_path: Path) -> Iterator[None]:
+    """Acquire an exclusive advisory flock on a sibling <filename>.lock file."""
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = file_path.parent / f"{file_path.name}.lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def save_users_file(
     path: str | Path,  # Destination YAML or JSON path
     users: Mapping[str, UserRecord],  # Mapping of user ID to UserRecord to persist
 ) -> None:  # Nothing
-    """Atomically write user records with owner-only file permissions."""
+    """Atomically write user records, preserving existing file mode (default 0o600) with fsync."""
     file_path = Path(path)
     file_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = 0o600
+    try:
+        mode = stat.S_IMODE(file_path.stat().st_mode)
+    except FileNotFoundError:
+        pass
     serialized = {
         "users": [
             {
@@ -281,9 +313,11 @@ def save_users_file(
     fd, tmp_name = tempfile.mkstemp(dir=file_path.parent, prefix=".users-", suffix=".tmp")
     tmp_path = Path(tmp_name)
     try:
-        os.chmod(fd, 0o600)
+        os.chmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_path, file_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
@@ -303,25 +337,26 @@ def add_user(
 ) -> UserRecord:  # Newly created UserRecord
     """Add a new hashed user entry to a password file."""
     file_path = Path(path)
-    users = load_users_file(file_path) if file_path.is_file() else {}
-    if user_id in users:
-        raise ConfigError(f"user {user_id!r} already exists in {file_path}")
-    try:
-        principal = Principal(
-            id=user_id,
-            actor=actor,
-            display_name=display_name,
-            org=org,
-            roles=tuple(roles),
-            groups=tuple(groups),
-            auth_source="password_file",
-        )
-    except ValueError as exc:
-        raise ConfigError(str(exc)) from exc
-    record = UserRecord(principal=principal, password_hash=hash_password(password))
-    users[user_id] = record
-    save_users_file(file_path, users)
-    return record
+    with _users_file_lock(file_path):
+        users = load_users_file(file_path) if file_path.is_file() else {}
+        if user_id in users:
+            raise ConfigError(f"user {user_id!r} already exists in {file_path}")
+        try:
+            principal = Principal(
+                id=user_id,
+                actor=actor,
+                display_name=display_name,
+                org=org,
+                roles=tuple(roles),
+                groups=tuple(groups),
+                auth_source="password_file",
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        record = UserRecord(principal=principal, password_hash=hash_password(password))
+        users[user_id] = record
+        save_users_file(file_path, users)
+        return record
 
 
 def set_user_password(
@@ -331,14 +366,66 @@ def set_user_password(
 ) -> UserRecord:  # Updated UserRecord
     """Replace the password hash of an existing user in a password file."""
     file_path = Path(path)
-    users = load_users_file(file_path)
-    if user_id not in users:
-        raise ConfigError(f"no user {user_id!r} in {file_path}")
-    existing = users[user_id]
-    updated = UserRecord(principal=existing.principal, password_hash=hash_password(password))
-    users[user_id] = updated
-    save_users_file(file_path, users)
-    return updated
+    with _users_file_lock(file_path):
+        users = load_users_file(file_path)
+        if user_id not in users:
+            raise ConfigError(f"no user {user_id!r} in {file_path}")
+        existing = users[user_id]
+        updated = UserRecord(principal=existing.principal, password_hash=hash_password(password))
+        users[user_id] = updated
+        save_users_file(file_path, users)
+        return updated
+
+
+def update_user(
+    path: str | Path,  # Existing users file to update
+    user_id: str,  # Existing user ID to modify
+    *,
+    actor: str | None = None,  # Optional replacement actor email
+    display_name: str | None = None,  # Optional replacement display name
+    org: str | None = None,  # Optional replacement default org or tenant
+    roles: Iterable[str] | None = None,  # Optional replacement roles from ROLES
+    groups: Iterable[str] | None = None,  # Optional replacement group identifiers
+) -> UserRecord:  # Updated UserRecord persisted atomically
+    """Update metadata, roles or groups of an existing user in a password file."""
+    file_path = Path(path)
+    with _users_file_lock(file_path):
+        users = load_users_file(file_path)
+        if user_id not in users:
+            raise ConfigError(f"no user {user_id!r} in {file_path}")
+        existing = users[user_id]
+        old = existing.principal
+        try:
+            principal = Principal(
+                id=old.id,
+                actor=old.actor if actor is None else actor,
+                display_name=old.display_name if display_name is None else display_name,
+                org=old.org if org is None else org,
+                roles=old.roles if roles is None else tuple(roles),
+                groups=old.groups if groups is None else tuple(groups),
+                auth_source=old.auth_source,
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from exc
+        updated = UserRecord(principal=principal, password_hash=existing.password_hash)
+        users[user_id] = updated
+        save_users_file(file_path, users)
+        return updated
+
+
+def delete_user(
+    path: str | Path,  # Existing users file to update
+    user_id: str,  # Existing user ID to remove
+) -> UserRecord:  # Removed UserRecord
+    """Remove an existing user entry atomically from a password file."""
+    file_path = Path(path)
+    with _users_file_lock(file_path):
+        users = load_users_file(file_path)
+        if user_id not in users:
+            raise ConfigError(f"no user {user_id!r} in {file_path}")
+        removed = users.pop(user_id)
+        save_users_file(file_path, users)
+        return removed
 
 
 class _LoginPayload(BaseModel):

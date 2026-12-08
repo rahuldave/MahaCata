@@ -42,17 +42,27 @@ Every command but `config` takes a URI, logical or physical. These options go be
 | `provc pin URI` | The URI with a branch or tag replaced by its commit. In a versioned bucket, a file gets its version and a folder its newest commit. |
 | `provc stat URI` | One entry with its kind, size and version, as JSON. |
 | `provc ls URI` | The entries in a folder, as JSON. |
+| `provc find URI` | Sorted file URIs under a folder (or the file URI itself), hiding `.provcat` metadata, as JSON. |
+| `provc log URI [--limit N]` | Commit records newest first on stores that record commits, as JSON. Default `--limit` is `20` (at least `1`). |
 | `provc fetch URI` | The local path of the file or folder. |
 | `provc cat URI` | The bytes of a file. |
 | `provc put URI PATH` | Writes a local file or folder at the URI, or standard input for `-`. |
-| `provc rm URI` | Deletes one object. |
+| `provc rm URI [--dry-run]` | Deletes one object. With `--dry-run`, checks writability and prints a JSON preview of the target without deleting anything. |
 | `provc commit URI -m MSG [--meta K=V]` | Commits a lakeFS branch or a folder in a versioned bucket, and prints the URI pinned to the new commit. |
 | `provc branch URI --from REF` | Makes a lakeFS branch from a branch, a tag or a commit. In a bucket, copies a branch or a commit to a new branch. See [Commits in a bucket](design.md#commits-in-a-bucket). |
 | `provc merge URI --from REF [-m MSG] [--meta K=V] [--strategy S]` | Merges a branch, a tag or a commit into a lakeFS branch, and prints the URI pinned to the merge commit. `--strategy` is `source-wins` or `dest-wins`. |
 | `provc config show` | The configuration and its source. |
 | `provc config push --to etcd://...` | Copies the configuration into etcd. |
+| `provc config set KIND KEY SPEC [--tenant NAME] [--admin]` | Validates and saves an `entry`, `stage`, `scheme` or `store` in the configuration, and prints JSON. |
+| `provc config delete KIND KEY [--stage NAME] [--tenant NAME] [--admin] [--dry-run]` | Removes an `entry`, `stage`, `scheme` or `store`, or previews deletion impact with `--dry-run`, and prints JSON. |
 
 `-m MSG` is short for `--message MSG`. `commit` needs it, and `merge` uses an empty message without it. `--meta KEY=VALUE` can be given more than once.
+
+`provc find` uses `CatalogFileSystem.find` when `fsspec` is installed, and falls back to walking `Catalog.list` otherwise. `provc rm --dry-run` checks that the URI is writable and prints the file's size and version, or a folder's entries and count, without changing the store.
+
+For `provc config set` and `provc config delete`, `KIND` is `entry`, `stage`, `scheme` or `store`. `SPEC` is an inline JSON or YAML mapping, `@path/to/file.yaml`, or `-` for standard input. Pass `--tenant NAME` to edit `tenants.<name>`, `--admin` to edit `admin`, or neither for the shared top-level section. Schemes are shared across tenants, so `scheme` refuses `--tenant` and `--admin`.
+
+With `provc config delete stage KEY --stage NAME`, provcat removes only that named stage under `KEY` and drops `KEY` when no stages remain. With `--dry-run`, provcat opens the configuration read-only and prints the deletion impact without saving changes.
 
 ## Catalog URIs
 
@@ -128,7 +138,7 @@ A source that starts with `etcd://host:port/prefix` is etcd. Any other source is
 
 `YamlConfig` is read-only by default. Pass `writable=True` to write changes through `YamlConfig.save()`. `YamlConfig.save()` validates the configuration, writes a `.bak` backup and replaces the file atomically.
 
-In Python, `Catalog.log(uri, limit=20)` lists `CommitInfo` records newest first on object stores and lakeFS repositories that record commits.
+In Python, `Catalog.log(uri, limit=20)` and `provc log URI --limit N` list `CommitInfo` records newest first on object stores and lakeFS repositories that record commits.
 
 To copy a YAML configuration into etcd, run the command below. It copies the `${...}` references as written, so each reader fills them in from its own environment. It also deletes the sections in etcd that the file does not have.
 

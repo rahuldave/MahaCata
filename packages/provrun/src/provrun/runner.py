@@ -186,6 +186,15 @@ async def run_agent(
     if depends_on_runs is not None:
         if not isinstance(depends_on_runs, list) or not all(_valid_run_id(d) for d in depends_on_runs):
             raise RunSettingError("depends_on_runs must be a list of valid run IDs")
+    if profile_pin is not None:
+        if not isinstance(profile_pin, str) or not profile_pin.startswith("profile://"):
+            raise RunSettingError(f"profile_pin must start with profile://; got {profile_pin!r}")
+        from provcat import UriError, parse
+
+        try:
+            parse(profile_pin)
+        except UriError as e:
+            raise RunSettingError(f"profile_pin is not a valid URI: {e}") from e
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -320,27 +329,9 @@ async def _run_agent(
     if agent_sha256:
         extra_meta["agent_sha256"] = agent_sha256
 
-    project_record = None
-    app_instance_uri: str | None = None
-    if project is not None:
-        from provevi import ProveviError, read_project
-
-        try:
-            project_record = read_project(catalog, project)
-        except (ProveviError, ProvcatError) as e:
-            raise RunSettingError(f"cannot read the project {project}: {e}") from e
-        if experiment is None and project_record.project.default_experiment is not None:
-            experiment = project_record.project.default_experiment
-        app_instance_uri = app
-    elif app is not None:
-        from provevi import ProveviError, read_project
-
-        try:
-            project_record = read_project(catalog, app)
-        except (ProveviError, ProvcatError) as e:
-            raise RunSettingError(f"cannot read the app {app}: {e}") from e
-        if experiment is None and project_record.project.default_experiment is not None:
-            experiment = project_record.project.default_experiment
+    project_record, app_instance_uri = _resolve_project_and_app(catalog, store, project, app)
+    if experiment is None and project_record is not None and project_record.project.default_experiment is not None:
+        experiment = project_record.project.default_experiment
     if broker is None:
         allow = list(allow or []) + [i.uri for i in agent.inputs] + list(agent.skills) + _own_experiment(experiment)
         broker = StubBroker(allow, physical_schemes=catalog.stores.keys())
@@ -411,6 +402,92 @@ async def _run_agent(
     if error is not None and not isinstance(error, Exception):
         raise error  # a cancel or an interrupt goes on after the run is recorded
     return outcome
+
+
+def _resolve_project_and_app(
+    catalog: Catalog,
+    store: EvidenceStore | None,
+    project: str | None,
+    app: str | None,
+) -> tuple[Any, str | None]:
+    """Resolve cataloged project record and optional 5-segment user-facing app URI.
+
+    When ``project`` is omitted and ``app`` is a 5-segment ``app://org/team/env/proj/app_name``
+    URI, derives the parent ``project://org/team/env/proj`` (preferring ``store.app(app)``'s
+    ``project_uri`` when ``store`` is a ``SqliteStore``), validates it in ``catalog``, and
+    returns ``(project_record, app_instance_uri)``. Legacy 4-segment ``app://org/team/env/name``
+    URIs continue to resolve directly via ``read_project(catalog, app)``.
+    """
+    from provcat import UriError, parse
+    from provevi import ProveviError, SqliteStore, read_project
+
+    if project is not None:
+        try:
+            project_record = read_project(catalog, project)
+        except (ProveviError, ProvcatError) as e:
+            raise RunSettingError(f"cannot read the project {project}: {e}") from e
+        if app is None:
+            return project_record, None
+        if not isinstance(app, str) or not app.startswith("app://"):
+            raise RunSettingError(f"app {app!r} must be a valid app:// URI")
+        try:
+            parsed_app = parse(app)
+        except UriError as e:
+            raise RunSettingError(f"cannot read the app {app}: {e}") from e
+        if parsed_app.scheme != "app" or not parsed_app.authority or not parsed_app.segments:
+            raise RunSettingError(f"app {app!r} must be a valid app:// URI with an org and name")
+        if parsed_app.selector is not None or "?" in app:
+            raise RunSettingError(f"app {app!r} must not carry a ?at= selector")
+        canon_app = str(parsed_app.without_selector()).rstrip("/")
+        canon_project = project_record.uri.split("?", 1)[0].rstrip("/")
+        if len(parsed_app.segments) != 4:
+            raise RunSettingError(
+                f"app {canon_app} must be a 5-segment app://org/team/env/project/app_name URI "
+                f"when paired with project {canon_project}"
+            )
+        derived_project = f"project://{parsed_app.authority}/{'/'.join(parsed_app.segments[:3])}"
+        if derived_project != canon_project:
+            raise RunSettingError(f"app {canon_app} belongs to project {derived_project}, not {canon_project}")
+        if isinstance(store, SqliteStore):
+            app_row = store.app(canon_app)
+            if app_row is not None and isinstance(app_row.get("project_uri"), str) and app_row["project_uri"].strip():
+                stored_project = app_row["project_uri"].strip().split("?", 1)[0].rstrip("/")
+                if stored_project != canon_project:
+                    raise RunSettingError(
+                        f"app {canon_app} belongs to project {stored_project} in store, not {canon_project}"
+                    )
+        return project_record, canon_app
+
+    if app is None:
+        return None, None
+
+    try:
+        parsed = parse(app)
+    except UriError as e:
+        raise RunSettingError(f"cannot read the app {app}: {e}") from e
+
+    if parsed.scheme == "app" and parsed.authority and len(parsed.segments) == 4:
+        if parsed.selector is not None or "?" in app:
+            raise RunSettingError(f"app {app!r} must not carry a ?at= selector")
+        canon_app = str(parsed.without_selector()).rstrip("/")
+        derived_project: str | None = None
+        if isinstance(store, SqliteStore):
+            app_row = store.app(canon_app)
+            if app_row is not None and isinstance(app_row.get("project_uri"), str) and app_row["project_uri"].strip():
+                derived_project = app_row["project_uri"].strip()
+        if derived_project is None:
+            derived_project = f"project://{parsed.authority}/{'/'.join(parsed.segments[:3])}"
+        try:
+            project_record = read_project(catalog, derived_project)
+        except (ProveviError, ProvcatError) as e:
+            raise RunSettingError(f"cannot read the project {derived_project} for app {canon_app}: {e}") from e
+        return project_record, canon_app
+
+    try:
+        project_record = read_project(catalog, app)
+    except (ProveviError, ProvcatError) as e:
+        raise RunSettingError(f"cannot read the app {app}: {e}") from e
+    return project_record, None
 
 
 _RUN_ID = re.compile(r"run-\d{8}T\d{6}Z-[0-9a-f]{8}(?:\.[a-z0-9_-]{1,64}){0,2}")
@@ -686,6 +763,7 @@ async def run_file(
         experiment=parts.pop("experiment", rf.experiment),
         app=parts.pop("app", rf.app),
         project=parts.pop("project", rf.project),
+        profile_pin=parts.pop("profile_pin", None) or s.profile_pin,
         **parts,
     )
 

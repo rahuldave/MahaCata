@@ -18,20 +18,30 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from provcat import Catalog
-from provevi import EvidenceStore, ProveviError, SqliteStore, open_store, read_bundle_file, read_project
+from provcat import Catalog, NotFound, ProvcatError
+from provevi import EvidenceStore, ProveviError, SqliteStore, open_store, read_bundle_file
 from provevi.sqlite import spec_sha256
 
 from .access import RunScope, StubBroker
 from .context import RunContext, default_runs_root, evidence_mode, new_run_id
 from .resolve import ProvcatResolver
-from .runner import RunOutcome, _lineage, _own_experiment, _RUN_ID, input_name, run_agent, run_file
+from .runner import (
+    _RUN_ID,
+    RunOutcome,
+    _lineage,
+    _own_experiment,
+    _resolve_project_and_app,
+    input_name,
+    run_agent,
+    run_file,
+)
 from .spec import AgentSpec, InputSpec, RunFile
 
 __all__ = [
@@ -168,8 +178,9 @@ class DagRunExecutor(RunExecutor):
         mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
         bundle_scheme: str | None = None,  # Optional bundle scheme override
         policy: Any = None,  # Optional operator TelemetryPolicy or file path
-        app: str | None = None,  # Optional legacy app:// URI override
+        app: str | None = None,  # Optional legacy or 5-segment app:// URI override
         project: str | None = None,  # Optional project:// URI override
+        profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on sweep runs
         skip_existing: bool | None = None,  # Override spec.skip_existing when not None
         on_cell: Callable[[Any], None] | None = None,  # Optional callback after each cell
     ) -> None:
@@ -182,6 +193,7 @@ class DagRunExecutor(RunExecutor):
         self.policy = policy
         self.app = app
         self.project = project
+        self.profile_pin = profile_pin
         self.skip_existing = skip_existing
         self.on_cell = on_cell
 
@@ -208,13 +220,13 @@ class DagRunExecutor(RunExecutor):
         eff_mode = self.mode
         resolved_mode = evidence_mode(spec.settings.env, eff_mode)
         eff_bundle = self.bundle_scheme if self.bundle_scheme is not None else spec.settings.bundle_scheme
-        eff_project = self.project or getattr(spec, "project", None) or self.app or spec.app
+        raw_project = self.project or getattr(spec, "project", None)
+        raw_app = self.app or spec.app
+        eff_profile_pin = self.profile_pin or spec.settings.profile_pin
         project_record = None
-        if eff_project is not None:
-            try:
-                project_record = read_project(eff_catalog, eff_project)
-            except Exception:
-                project_record = None
+        app_instance_uri: str | None = None
+        if raw_project is not None or raw_app is not None:
+            project_record, app_instance_uri = _resolve_project_and_app(eff_catalog, eff_store, raw_project, raw_app)
         eff_exp = spec.experiment
         if eff_exp is None and project_record is not None:
             eff_exp = project_record.project.default_experiment
@@ -239,6 +251,8 @@ class DagRunExecutor(RunExecutor):
             dag_broker,
             dag_scope,
             project_record=project_record,
+            app_instance_uri=app_instance_uri,
+            profile_pin=eff_profile_pin,
         )
         dag_data: dict[str, Any] = {
             "agent": "dag-coordinator",
@@ -407,13 +421,28 @@ class DagRunExecutor(RunExecutor):
                                 *((sk, f"/skills/{input_name(sk, None)}") for sk in eff_skills),
                             ]
                         )
+                        gap_project = (
+                            project_record.uri
+                            if project_record is not None and project_record.uri.startswith("project://")
+                            else raw_project
+                        )
+                        gap_app = (
+                            app_instance_uri
+                            if app_instance_uri is not None
+                            else (
+                                project_record.uri
+                                if project_record is not None and project_record.uri.startswith("app://")
+                                else raw_app
+                            )
+                        )
                         reused = _find_existing_cell_run(
                             eff_store,
                             agent_id=agent_id,
                             spec_hash=spec_sha256(agent_spec.to_dict()),
                             experiment=eff_exp,
-                            app=eff_project if eff_project and eff_project.startswith("app://") else None,
-                            project=eff_project if eff_project and eff_project.startswith("project://") else None,
+                            app=gap_app,
+                            project=gap_project,
+                            profile_pin=eff_profile_pin,
                             mode=resolved_mode,
                             bundle_scheme=eff_bundle,
                             parent_run=None,
@@ -474,8 +503,9 @@ class DagRunExecutor(RunExecutor):
                         policy=self.policy,
                         telemetry=spec.telemetry,
                         experiment=spec.experiment,
-                        app=eff_project if eff_project and eff_project.startswith("app://") else None,
-                        project=eff_project if eff_project and eff_project.startswith("project://") else None,
+                        app=raw_app,
+                        project=raw_project,
+                        profile_pin=eff_profile_pin,
                         allow=allow_list,
                         parent_run=dag_run_id,
                         run_id=child_run_id,
@@ -586,6 +616,43 @@ class JudgeExecutor(RunExecutor):
         return row, text
 
 
+def _validate_assessment_value(val: Any, label: str) -> Any:
+    """Validate that a code-judge assessment value is a finite number, bool, or non-empty label."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ProveviError(f"code judge {label} must be a finite number, got {val!r}")
+        return val
+    if isinstance(val, str) and val.strip():
+        return val
+    raise ProveviError(
+        f"code judge {label} must be a finite number, bool, or non-empty label, got {type(val).__name__}"
+    )
+
+
+def _extract_dict_score(payload: dict[str, Any], label: str) -> Any:
+    """Extract a validated scalar score from a code-judge dict (score, value, or boolean acceptable)."""
+    if "score" in payload and payload["score"] is not None:
+        return _validate_assessment_value(payload["score"], f"{label}.score")
+    if "value" in payload and payload["value"] is not None:
+        return _validate_assessment_value(payload["value"], f"{label}.value")
+    if "acceptable" in payload and payload["acceptable"] is not None:
+        acc = payload["acceptable"]
+        if not isinstance(acc, bool):
+            raise ProveviError(f"code judge {label}.acceptable must be a bool, got {type(acc).__name__}")
+        return 1.0 if acc else 0.0
+    raise ProveviError(f"code judge {label} dict must include 'score', 'value', or boolean 'acceptable'")
+
+
+def _extract_rationale(payload: dict[str, Any]) -> str | None:
+    """Extract optional rationale/reason/explanation string from a code-judge mapping."""
+    for key in ("rationale", "reason", "explanation"):
+        if key in payload and payload[key] is not None:
+            return str(payload[key])
+    return None
+
+
 class CodeJudge(JudgeExecutor):
     """Deterministic Python evaluator writing ``source='code'`` assessments without an agent run."""
 
@@ -593,34 +660,177 @@ class CodeJudge(JudgeExecutor):
         self,
         store: SqliteStore,  # Writable SQLite evidence store receiving assessments
         *,
-        evaluator: Callable[[str, dict[str, Any]], tuple[Any, str | None]],  # Callable returning (score, rationale)
+        evaluator: Callable[[str, dict[str, Any]], Any],  # Callable returning (score, rationale[, criteria]) or dict
         **kwargs: Any,  # Forwarded to JudgeExecutor.__init__
     ) -> None:
         super().__init__(store, **kwargs)
         self.evaluator = evaluator
 
+    def _prepare_assessments(self, raw_res: Any, clean_metric: str) -> list[dict[str, Any]]:
+        """Validate one evaluator result and build all assessment payloads before writing to the store."""
+        extra_criteria: dict[str, Any] = {}
+        primary_acceptable: bool | None = None
+        primary_score: Any = None
+        has_primary_score = False
+        rationale: str | None = None
+
+        if isinstance(raw_res, dict):
+            raw_crit = raw_res.get("eval_criteria")
+            if raw_crit is not None:
+                if not isinstance(raw_crit, dict):
+                    raise ProveviError(f"code judge eval_criteria must be a dict, got {type(raw_crit).__name__}")
+                extra_criteria = dict(raw_crit)
+            rationale = _extract_rationale(raw_res)
+            if "acceptable" in raw_res and raw_res["acceptable"] is not None:
+                if not isinstance(raw_res["acceptable"], bool):
+                    raise ProveviError(
+                        f"code judge 'acceptable' must be a bool, got {type(raw_res['acceptable']).__name__}"
+                    )
+                primary_acceptable = raw_res["acceptable"]
+            if "score" in raw_res and raw_res["score"] is not None:
+                primary_score = _validate_assessment_value(raw_res["score"], "score")
+                has_primary_score = True
+            elif "value" in raw_res and raw_res["value"] is not None:
+                primary_score = _validate_assessment_value(raw_res["value"], "value")
+                has_primary_score = True
+            elif primary_acceptable is not None:
+                primary_score = 1.0 if primary_acceptable else 0.0
+                has_primary_score = True
+            if not extra_criteria and not has_primary_score:
+                raise ProveviError(
+                    "code judge dict return must include 'score', 'value', boolean 'acceptable', "
+                    "or non-empty 'eval_criteria'"
+                )
+        elif isinstance(raw_res, tuple):
+            if len(raw_res) == 2:
+                raw_score, raw_rat = raw_res
+                primary_score = _validate_assessment_value(raw_score, "score")
+                has_primary_score = True
+                rationale = str(raw_rat) if raw_rat is not None else None
+            elif len(raw_res) == 3:
+                raw_score, raw_rat, third = raw_res
+                primary_score = _validate_assessment_value(raw_score, "score")
+                has_primary_score = True
+                rationale = str(raw_rat) if raw_rat is not None else None
+                if third is not None:
+                    if not isinstance(third, dict):
+                        raise ProveviError(
+                            f"code judge 3-tuple third element must be a dict or None, got {type(third).__name__}"
+                        )
+                    if "eval_criteria" in third:
+                        if third["eval_criteria"] is not None and not isinstance(third["eval_criteria"], dict):
+                            raise ProveviError(
+                                f"code judge eval_criteria must be a dict, got {type(third['eval_criteria']).__name__}"
+                            )
+                        extra_criteria = dict(third["eval_criteria"] or {})
+                        if "acceptable" in third and third["acceptable"] is not None:
+                            if not isinstance(third["acceptable"], bool):
+                                raise ProveviError(
+                                    f"code judge 'acceptable' must be a bool, got {type(third['acceptable']).__name__}"
+                                )
+                            primary_acceptable = third["acceptable"]
+                    else:
+                        extra_criteria = dict(third)
+            else:
+                raise ProveviError(f"code judge tuple return must have 2 or 3 elements, got {len(raw_res)}")
+        else:
+            raise ProveviError(f"code judge must return a dict or a 2/3-tuple, got {type(raw_res).__name__}")
+
+        base_meta: dict[str, Any] = {"scale_min": self.scale_min, "scale_max": self.scale_max}
+        if self.rubric:
+            base_meta["rubric"] = self.rubric
+
+        validated_criteria: list[tuple[str, Any, str | None]] = []
+        seen_criteria: set[str] = set()
+        collided_value: Any = None
+        collided_rationale: str | None = None
+        has_collided = False
+
+        for crit_name, crit_raw in extra_criteria.items():
+            if not isinstance(crit_name, str) or not crit_name.strip():
+                raise ProveviError("code judge eval_criteria keys must be non-empty strings")
+            clean_crit = crit_name.strip()
+            if isinstance(crit_raw, dict):
+                c_val = _extract_dict_score(crit_raw, f"eval_criteria[{clean_crit!r}]")
+                c_rat = _extract_rationale(crit_raw)
+                if c_rat is None:
+                    c_rat = rationale
+            else:
+                c_val = _validate_assessment_value(crit_raw, f"eval_criteria[{clean_crit!r}]")
+                c_rat = rationale
+            if clean_crit == clean_metric:
+                collided_value = c_val
+                collided_rationale = c_rat
+                has_collided = True
+                continue
+            if clean_crit in seen_criteria:
+                raise ProveviError(f"duplicate criterion {clean_crit!r} in eval_criteria")
+            seen_criteria.add(clean_crit)
+            validated_criteria.append((clean_crit, c_val, c_rat))
+
+        if validated_criteria:
+            crit_names = [name for name, _, _ in validated_criteria]
+            pending: list[dict[str, Any]] = []
+            for clean_crit, c_val, c_rat in validated_criteria:
+                c_meta: dict[str, Any] = {
+                    **base_meta,
+                    "parent_metric": clean_metric,
+                    "criterion": clean_crit,
+                    "eval_criteria": crit_names,
+                }
+                if primary_acceptable is not None:
+                    c_meta["acceptable"] = primary_acceptable
+                if rationale is not None:
+                    c_meta["explanation"] = rationale
+                if has_primary_score:
+                    c_meta["parent_score"] = primary_score
+                pending.append({"name": clean_crit, "value": c_val, "rationale": c_rat, "metadata": c_meta})
+            return pending
+
+        if has_primary_score:
+            final_val = primary_score
+            final_rat = rationale
+        elif has_collided:
+            final_val = collided_value
+            final_rat = collided_rationale
+        else:  # pragma: no cover
+            raise ProveviError("code judge returned no valid score or eval_criteria")
+        meta = dict(base_meta)
+        if primary_acceptable is not None:
+            meta["acceptable"] = primary_acceptable
+        return [{"name": clean_metric, "value": final_val, "rationale": final_rat, "metadata": meta}]
+
     async def execute(self) -> list[dict[str, Any]]:  # Recorded assessment rows
-        """Evaluate every candidate run with the deterministic Python callable."""
+        """Evaluate every candidate run with the deterministic Python callable.
+
+        Supports evaluators returning ``(score, rationale)``, ``(score, rationale, metadata_or_criteria)``,
+        or a dictionary with ``score``/``value``/``acceptable``, optional ``rationale``/``explanation``,
+        and optional multi-criterion ``eval_criteria`` mapping. When ``eval_criteria`` is non-empty,
+        only the validated individual criterion assessments are recorded (with ``parent_metric``
+        and primary metadata) so composite scores are never double-counted.
+        """
+        clean_metric = self.metric_name.strip() if isinstance(self.metric_name, str) else ""
+        if not clean_metric:
+            raise ProveviError("metric_name must be a non-empty string")
         recorded: list[dict[str, Any]] = []
         for rid in self.run_ids:
             row, response_text = self._load_candidate(rid, self.catalog)
-            score_val, rationale = self.evaluator(response_text, row)
-            meta: dict[str, Any] = {"scale_min": self.scale_min, "scale_max": self.scale_max}
-            if self.rubric:
-                meta["rubric"] = self.rubric
-            asmt = self.store.record_assessment(
-                target_kind="run",
-                target_id=rid,
-                name=self.metric_name,
-                value=score_val,
-                rationale=rationale,
-                source="code",
-                created_by=self.actor,
-                metadata=meta,
-            )
-            recorded.append(asmt)
-            if self.on_assessment is not None:
-                self.on_assessment(asmt)
+            raw_res = self.evaluator(response_text, row)
+            pending = self._prepare_assessments(raw_res, clean_metric)
+            for item in pending:
+                asmt = self.store.record_assessment(
+                    target_kind="run",
+                    target_id=rid,
+                    name=item["name"],
+                    value=item["value"],
+                    rationale=item["rationale"],
+                    source="code",
+                    created_by=self.actor,
+                    metadata=item["metadata"],
+                )
+                recorded.append(asmt)
+                if self.on_assessment is not None:
+                    self.on_assessment(asmt)
         return recorded
 
 
@@ -785,9 +995,12 @@ class ReferenceJudge(JudgeExecutor):
         assert self.reference_uri is not None
         cat = eff_catalog if eff_catalog is not None else Catalog.open()
         fs = cat.fs(register=False)
-        pinned = fs.pin(self.reference_uri)
-        with fs.open(pinned, "rb") as fh:
-            text = fh.read(self.max_response_bytes).decode("utf-8", errors="replace")
+        try:
+            pinned = fs.pin(self.reference_uri)
+            with fs.open(pinned, "rb") as fh:
+                text = fh.read(self.max_response_bytes).decode("utf-8", errors="replace")
+        except (FileNotFoundError, NotFound, ProvcatError, OSError) as exc:
+            raise ProveviError(f"cannot read reference answer {self.reference_uri!r}: {exc}") from exc
         return text, pinned
 
     async def execute(self) -> list[dict[str, Any]]:  # Recorded reference-graded assessment rows
