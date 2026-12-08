@@ -1,8 +1,9 @@
 """prove: list, show, query, evaluate and verify the evidence of runs.
 
 prove reads and checks immutable runs written by provrun. Commands that write
-record companion evaluation rows (`prove assess`, `prove pairwise`) or copy a
-sealed run to MLflow (`prove mlflow`), leaving run evidence untouched.
+record companion evaluation rows (`prove assess`, `prove pairwise`), manage
+projects, apps, profiles, experiments, answers and saved filters, or copy
+sealed runs to MLflow (`prove mlflow`), leaving run evidence untouched.
 """
 
 from __future__ import annotations
@@ -11,20 +12,60 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
+from typing import Any
 
+from ._cli_ops import (
+    clamp_mlflow_policy,
+    cmd_agent_diff,
+    cmd_answer_promote,
+    cmd_app_delete,
+    cmd_app_list,
+    cmd_app_show,
+    cmd_app_write,
+    cmd_experiment_compare,
+    cmd_experiment_diff,
+    cmd_experiment_write,
+    cmd_filter_delete,
+    cmd_filter_list,
+    cmd_filter_save,
+    cmd_leaderboard,
+    cmd_outputs,
+    cmd_payloads,
+    cmd_profile_list,
+    cmd_profile_resolve,
+    cmd_profile_show,
+    cmd_profile_write,
+    cmd_progression,
+    cmd_project_delete,
+    cmd_project_list,
+    cmd_project_show,
+    cmd_project_write,
+    cmd_replay,
+    cmd_trace,
+    discover_manifest_folders,
+    extract_question_keys,
+    mlflow_copy_batch,
+    open_cli_catalog,
+    run_model_of,
+)
 from .checks import read_events, verify_run
 from .errors import EvidenceError, ProveviError, RunNotFound
 from .events import EvidenceEvent
+from .experiments import KINDS as EXPERIMENT_KINDS
+from .projects import PROJECT_KINDS
 from .runs import default_runs_root, find_run
-from .store import EvidenceStore, FileStore, open_store
+from .sqlite import APP_STATUSES
+from .store import EvidenceStore, FileStore, open_store, resolve_store_uri
+from .telemetry import LEVELS
 
 __all__ = ["main", "add_verify_arguments", "verify_command", "cmd_show"]
 
 
 def store_of(args) -> EvidenceStore:
-    """The store that --store names, opened to read, or the file store under --runs."""
-    return open_store(getattr(args, "store", None), args.runs, create=False)
+    """The store that --store or env fallbacks name, opened to read, or the file store under --runs."""
+    return open_store(resolve_store_uri(getattr(args, "store", None)), args.runs, create=False)
 
 
 def run_folder(args, store: EvidenceStore) -> Path:
@@ -48,38 +89,183 @@ def _sqlite(store: EvidenceStore, what: str):
 
 def _writable_sqlite(args, what: str):
     """Open the configured SQLite store in writable mode for evaluation mutations."""
-    if not getattr(args, "store", None):
+    uri = resolve_store_uri(getattr(args, "store", None))
+    if not uri:
         raise ProveviError(f"recording {what} requires --store sqlite:///path")
-    store = open_store(args.store, args.runs, create=True)
+    store = open_store(uri, args.runs, create=True)
     if isinstance(store, FileStore):
         raise ProveviError(f"the file store cannot store {what}; give --store sqlite:///path")
     return store
 
 
+def _add_store_override(parser: argparse.ArgumentParser) -> None:
+    """Allow ``--store`` after a subcommand without clobbering a top-level ``--store``."""
+    parser.add_argument(
+        "--store",
+        default=argparse.SUPPRESS,
+        help="the evidence store: file or sqlite:///path (overrides PROVEVI_STORE / PROVUI_EVIDENCE_DB)",
+    )
+
+
 def cmd_runs(args) -> int:
-    """List runs in the store, optionally filtered by input, experiment, app, or agent."""
+    """List runs in the store with optional combinable multi-axis filters."""
     store = store_of(args)
-    if sum(bool(x) for x in (args.reading, args.experiment, args.app, args.agent)) > 1:
-        raise ProveviError("give one of --reading, --experiment, --app and --agent")
-    if args.reading:
-        runs = _sqlite(store, "which runs read a URI").runs_reading(args.reading)
-    elif args.experiment:
-        runs = _sqlite(store, "which runs belong to an experiment").runs_of_experiment(args.experiment)
-    elif args.app:
-        runs = _sqlite(store, "which runs belong to an app").runs_of_app(args.app)
-    elif args.agent:
-        runs = _sqlite(store, "which runs are of an agent").runs_of_agent(args.agent)
-    else:
+    if args.limit is not None and args.limit < 1:
+        raise ProveviError("--limit must be at least 1")
+
+    has_filters = any(
+        (
+            args.reading,
+            args.experiment,
+            args.project,
+            args.app,
+            args.agent,
+            args.status,
+            args.question,
+            args.model,
+        )
+    )
+    if not has_filters:
         runs = store.list_runs()
-    for run_id in runs:
+        if args.limit is not None:
+            runs = runs[: args.limit]
+        if args.json:
+            if isinstance(store, FileStore):
+                print(json.dumps([{"run_id": rid} for rid in runs], indent=2))
+            else:
+                out_rows: list[dict[str, Any]] = []
+                for rid in runs:
+                    row = store.run(rid)
+                    if row is not None:
+                        out_rows.append(
+                            {
+                                "run_id": rid,
+                                "status": row.get("status"),
+                                "agent_id": row.get("agent_id"),
+                                "experiment_id": row.get("experiment_id"),
+                                "project_uri": row.get("project_uri"),
+                                "app_uri": row.get("app_uri"),
+                                "model": run_model_of(store, rid, row),
+                                "started_at": row.get("started_at"),
+                                "ended_at": row.get("ended_at"),
+                            }
+                        )
+                print(json.dumps(out_rows, indent=2))
+            return 0
+        for run_id in runs:
+            print(run_id)
+        return 0
+
+    sq = _sqlite(store, "filtering runs")
+    candidate_sets: list[set[str]] = []
+    if args.reading:
+        candidate_sets.append(set(sq.runs_reading(args.reading)))
+    if args.experiment:
+        candidate_sets.append(set(sq.runs_of_experiment(args.experiment)))
+    if args.project:
+        if args.project.startswith("project://"):
+            candidate_sets.append(set(sq.runs_of_project(args.project)))
+        else:
+            candidate_sets.append(set(sq.runs_of_app(args.project)))
+    if args.app:
+        if args.app.startswith("project://"):
+            candidate_sets.append(set(sq.runs_of_project(args.app)))
+        else:
+            candidate_sets.append(set(sq.runs_of_app(args.app)))
+    if args.agent:
+        candidate_sets.append(set(sq.runs_of_agent(args.agent)))
+
+    if candidate_sets:
+        candidates = sorted(set.intersection(*candidate_sets))
+    else:
+        candidates = sq.list_runs()
+
+    matched_ids: list[str] = []
+    matched_rows: list[dict[str, Any]] = []
+    for rid in candidates:
+        row = sq.run(rid)
+        if row is None:
+            continue
+        if args.status and row.get("status") != args.status:
+            continue
+        model_val = run_model_of(sq, rid, row)
+        if args.model and model_val != args.model:
+            continue
+        if args.question:
+            qkeys = extract_question_keys(sq, rid, row)
+            if args.question not in qkeys:
+                continue
+        matched_ids.append(rid)
+        if args.json:
+            matched_rows.append(
+                {
+                    "run_id": rid,
+                    "status": row.get("status"),
+                    "agent_id": row.get("agent_id"),
+                    "experiment_id": row.get("experiment_id"),
+                    "project_uri": row.get("project_uri"),
+                    "app_uri": row.get("app_uri"),
+                    "model": model_val,
+                    "started_at": row.get("started_at"),
+                    "ended_at": row.get("ended_at"),
+                }
+            )
+        if args.limit is not None and len(matched_ids) >= args.limit:
+            break
+
+    if args.json:
+        print(json.dumps(matched_rows, indent=2))
+        return 0
+    for run_id in matched_ids:
         print(run_id)
     return 0
 
 
 def cmd_experiments(args) -> int:
-    """List the experiments recorded in the store, optionally filtered by app or type."""
-    rows = _sqlite(store_of(args), "which experiments there are").experiments(app=args.app, exp_type=args.type)
-    for e in rows:
+    """List experiments from SQLite, optionally merged with zero-run catalog experiments."""
+    store = store_of(args)
+    if args.config:
+        rows = [] if isinstance(store, FileStore) else store.experiments(app=args.app, exp_type=args.type)
+        by_uri: dict[str, dict[str, Any]] = {r["uri"]: dict(r) for r in rows}
+        cat = open_cli_catalog(args.config, args.tenant, writable=False)
+        from .experiments import read_experiment
+
+        canon_app_filter = args.app.split("?", 1)[0].rstrip("/") if args.app else None
+        for folder_uri in discover_manifest_folders(cat, "experiment", "experiment.yaml"):
+            if folder_uri in by_uri:
+                continue
+            try:
+                pinned = read_experiment(cat, folder_uri)
+                exp_owner = pinned.experiment.project or pinned.experiment.app
+                exp_type = pinned.experiment.type
+                versions = 1
+            except ProveviError:
+                exp_owner = None
+                exp_type = None
+                versions = 0
+            if canon_app_filter and exp_owner != canon_app_filter:
+                continue
+            if args.type and exp_type != args.type:
+                continue
+            by_uri[folder_uri] = {
+                "id": folder_uri.removeprefix("experiment://"),
+                "uri": folder_uri,
+                "project": exp_owner,
+                "app": exp_owner,
+                "type": exp_type,
+                "first_run": None,
+                "created_at": None,
+                "versions": versions,
+                "runs": 0,
+            }
+        merged = [by_uri[k] for k in sorted(by_uri)]
+    else:
+        merged = _sqlite(store, "which experiments there are").experiments(app=args.app, exp_type=args.type)
+
+    if args.json:
+        print(json.dumps(merged, indent=2))
+        return 0
+    for e in merged:
         tags = []
         if e.get("app"):
             tags.append(f"app={e['app']}")
@@ -91,21 +277,65 @@ def cmd_experiments(args) -> int:
 
 
 def cmd_experiment(args) -> int:
-    """Show the versions and runs of one experiment."""
-    e = _sqlite(store_of(args), "what an experiment holds").experiment(args.experiment)
+    """Show the versions and runs of one experiment, falling back to the catalog when ``--config`` is given."""
+    store = store_of(args)
+    if isinstance(store, FileStore):
+        if not args.config:
+            _sqlite(store, "what an experiment holds")
+        e = None
+    else:
+        e = store.experiment(args.experiment)
+
+    now_ = None
+    if args.config:
+        from .experiments import read_experiment
+
+        cat = open_cli_catalog(args.config, args.tenant, writable=False)
+        target_uri = e["uri"] if e is not None else args.experiment
+        now_ = read_experiment(cat, target_uri)
+
     if e is None:
-        raise ProveviError(f"no run in the store names the experiment {args.experiment}")
+        if now_ is None:
+            raise ProveviError(f"no run in the store names the experiment {args.experiment}")
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "uri": now_.uri,
+                        "runs": 0,
+                        "versions": [],
+                        "catalog": {
+                            "pin": now_.pin,
+                            "sha256": now_.sha256,
+                            "experiment": now_.experiment.to_dict(),
+                        },
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        print(f"{now_.uri}  0 runs")
+        print(f"  newest version in the catalog: {now_.pin}")
+        print("    " + now_.experiment.to_bytes().decode().rstrip().replace("\n", "\n    "))
+        return 0
+
+    if args.json:
+        out: dict[str, Any] = dict(e)
+        if now_ is not None:
+            out["catalog"] = {
+                "pin": now_.pin,
+                "sha256": now_.sha256,
+                "experiment": now_.experiment.to_dict(),
+            }
+        print(json.dumps(out, indent=2))
+        return 0
+
     print(f"{e['uri']}  first named by {e['first_run']}")
     for v in e["versions"]:
         print(f"  {v['pin']}  sha256 {v['sha256'][:12]}  {_count(len(v['runs']), 'run')}")
         for run_id in v["runs"]:
             print(f"    {run_id}")
-    if args.config:
-        from provcat import Catalog
-
-        from .experiments import read_experiment
-
-        now_ = read_experiment(Catalog.open(args.config, tenant=args.tenant), e["uri"])
+    if now_ is not None:
         print(f"  newest version in the catalog: {now_.pin}")
         print("    " + now_.experiment.to_bytes().decode().rstrip().replace("\n", "\n    "))
     return 0
@@ -221,17 +451,63 @@ def _policy(path: str | None):
 
 
 def cmd_mlflow(args) -> int:
-    """Copy a sealed run into MLflow under the telemetry policy."""
+    """Copy one sealed run or all completed verified runs of an experiment into MLflow."""
     from .mlflow_copy import copy_run
 
     # MLflow sets its logger's level as it is imported, from this variable;
     # without it, MLflow logs a note to the terminal as it makes its tables.
     os.environ.setdefault("MLFLOW_LOGGING_LEVEL", "WARNING")
+    has_run = bool(args.run)
+    has_exp = bool(args.experiment)
+    if has_run == has_exp:
+        raise ProveviError("give either a RUN or --experiment URI")
+
     store = store_of(args)
+    policy = _policy(args.policy)
+
+    if has_exp:
+        sq = _sqlite(store, "batch MLflow export by experiment")
+        result = mlflow_copy_batch(sq, args.experiment, policy, requested_level=args.level)
+        if args.json:
+            print(json.dumps(result, indent=2))
+            return 0
+        for c in result["copied"]:
+            print(
+                f"{c['run_id']}: copied to MLflow at {c['tracking_uri']}, "
+                f"destination {c['destination']}, level {c['level']}"
+            )
+        for sk in result["skipped"]:
+            print(f"prove: skipped {sk['run_id']}: {sk['reason']}", file=sys.stderr)
+        print(
+            f"{args.experiment}: copied {_count(len(result['copied']), 'run')}, "
+            f"skipped {_count(len(result['skipped']), 'run')}"
+        )
+        return 0
+
+    effective_policy = clamp_mlflow_policy(policy, store, args.level) if args.level is not None else policy
     folder = None
     if isinstance(store, FileStore):
         folder = run_folder(args, store) / "evidence"
-    c = copy_run(store, str(args.run), _policy(args.policy), folder=folder)
+    c = copy_run(store, str(args.run), effective_policy, folder=folder)
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "run_id": c.run_id,
+                    "destination": c.destination,
+                    "level": c.level,
+                    "tracking_uri": c.tracking_uri,
+                    "experiment_id": c.experiment_id,
+                    "mlflow_run_id": c.mlflow_run_id,
+                    "trace_id": c.trace_id,
+                    "spans": c.spans,
+                    "assessments": c.assessments,
+                    "replaced": c.replaced,
+                },
+                indent=2,
+            )
+        )
+        return 0
     print(f"{c.run_id}: copied to MLflow at {c.tracking_uri}, destination {c.destination}, level {c.level}")
     print(
         f"  experiment {c.experiment_id}, MLflow run {c.mlflow_run_id}, "
@@ -401,6 +677,19 @@ def cmd_summary(args) -> int:
     return 0
 
 
+def _can_verify_bundle_without_folder(args: argparse.Namespace, store: EvidenceStore, run_id: str) -> bool:
+    """Return True when ``verify_run`` can verify ``run_id`` directly from a catalog bundle."""
+    if not getattr(args, "config", None):
+        return False
+    if getattr(args, "bundle", None):
+        return True
+    if not isinstance(store, FileStore):
+        row = store.run(run_id)
+        if isinstance(row, dict) and isinstance(row.get("pinned_bundle"), str) and row["pinned_bundle"]:
+            return True
+    return False
+
+
 def verify_command(
     args: argparse.Namespace,  # The parsed arguments that `add_verify_arguments` adds, with `runs` and `store`
     prog: str,  # The program's name, which starts each problem printed to stderr
@@ -411,7 +700,31 @@ def verify_command(
     It checks the run with ``verify_run``, prints each problem to stderr, and prints a summary when the run
     verifies."""
     store = store_of(args)
-    folder = folder if folder is not None else run_folder(args, store)
+    run_text = str(args.run)
+    is_bare_id = bool(run_text) and run_text not in (".", "..") and "/" not in run_text and "\\" not in run_text
+    bundle_fallback = False
+
+    if folder is None:
+        if is_bare_id:
+            try:
+                folder = find_run(args.run, args.runs, ids_only=True)
+            except RunNotFound:
+                stored_folder = None if isinstance(store, FileStore) else store.run_folder(run_text)
+                if stored_folder is not None and (stored_folder / "evidence").is_dir():
+                    folder = stored_folder
+                elif _can_verify_bundle_without_folder(args, store, run_text):
+                    bundle_fallback = True
+                else:
+                    folder = run_folder(args, store)
+        else:
+            try:
+                folder = run_folder(args, store)
+            except RunNotFound:
+                run_name = Path(run_text).name
+                if run_name not in ("", ".", "..") and _can_verify_bundle_without_folder(args, store, run_name):
+                    bundle_fallback = True
+                else:
+                    raise
 
     def open_catalog():
         """Open the configured provcat catalog."""
@@ -419,9 +732,21 @@ def verify_command(
 
         return Catalog.open(args.config, tenant=args.tenant)
 
-    check = verify_run(
-        folder, catalog=open_catalog, bundle=args.bundle, require_bundle=args.require_bundle, store=store
-    )
+    if bundle_fallback:
+        run_name = run_text if is_bare_id else Path(run_text).name
+        with tempfile.TemporaryDirectory(prefix="provevi-verify-cli-") as tmp:
+            check = verify_run(
+                Path(tmp) / run_name,
+                catalog=open_catalog,
+                bundle=args.bundle,
+                require_bundle=args.require_bundle,
+                store=store,
+            )
+    else:
+        assert folder is not None
+        check = verify_run(
+            folder, catalog=open_catalog, bundle=args.bundle, require_bundle=args.require_bundle, store=store
+        )
     for p in check.problems:
         print(f"{prog}: {p}", file=sys.stderr)
     if check.ok:
@@ -456,10 +781,18 @@ def main(
     EvidenceError, and the MLflow exit code for ui. Bad arguments raise SystemExit with 2 from argparse."""
     ap = argparse.ArgumentParser(prog="prove", description=__doc__.splitlines()[0])
     ap.add_argument("--runs", type=Path, default=default_runs_root(), help="the runs root")
-    ap.add_argument("--store", help="the evidence store: file (the default) or sqlite:///path")
+    ap.add_argument(
+        "--store",
+        default=None,
+        help="the evidence store: file (the default) or sqlite:///path "
+        "(falls back to PROVEVI_STORE, then PROVUI_EVIDENCE_DB)",
+    )
     sub = ap.add_subparsers(dest="cmd", required=True)
+
+    # runs
     r = sub.add_parser(
-        "runs", help="list the runs in the store, or those that read a URI, name an experiment or are of an agent"
+        "runs",
+        help="list runs in the store with optional combinable filters",
     )
     r.add_argument("--reading", metavar="URI", help="only the runs that staged this URI as an input")
     r.add_argument(
@@ -470,14 +803,25 @@ def main(
     )
     r.add_argument(
         "--project",
-        "--app",
-        dest="app",
         metavar="URI",
-        help="only the runs of this project or application, such as project://acme/risk/prod/bot",
+        help="only the runs of this project, such as project://acme/risk/prod/bot",
+    )
+    r.add_argument(
+        "--app",
+        metavar="URI",
+        help="only the runs of this user-facing app or legacy app:// project URI",
     )
     r.add_argument("--agent", metavar="NAME", help="only the runs of this agent class, such as acme/demo/dev/q")
+    r.add_argument("--status", help="only runs with this status, such as completed or failed")
+    r.add_argument("--question", help="only runs matching this question key or prompt")
+    r.add_argument("--model", help="only runs using this model identifier")
+    r.add_argument("--limit", type=int, help="maximum number of runs to return")
+    r.add_argument("--json", action="store_true", help="print JSON output")
+    _add_store_override(r)
     r.set_defaults(fn=cmd_runs)
-    exps = sub.add_parser("experiments", help="list the experiments that runs named")
+
+    # experiments
+    exps = sub.add_parser("experiments", help="list experiments recorded in the store and optionally in the catalog")
     exps.add_argument(
         "--project",
         "--app",
@@ -486,20 +830,195 @@ def main(
         help="only experiments belonging to this project URI",
     )
     exps.add_argument("--type", metavar="TAG", help="only experiments with this compatibility type tag")
+    exps.add_argument("--config", help="the provcat configuration, to also discover zero-run catalog experiments")
+    exps.add_argument("--tenant", help="the provcat tenant")
+    exps.add_argument("--json", action="store_true", help="print JSON output")
+    _add_store_override(exps)
     exps.set_defaults(fn=cmd_experiments)
-    x = sub.add_parser("experiment", help="show an experiment's versions and their runs")
+
+    # experiment show|write|diff|compare
+    x = sub.add_parser("experiment", help="show, write, diff or compare experiments")
     xs = x.add_subparsers(dest="what", required=True)
     xshow = xs.add_parser("show", help="show an experiment's versions and their runs")
     xshow.add_argument("experiment", help="its URI, such as experiment://acme/risk/dev/credit/q")
-    xshow.add_argument("--config", help="the provcat configuration, to also print the newest version in the catalog")
+    xshow.add_argument("--config", help="the provcat configuration, to read the newest version or zero-run experiment")
     xshow.add_argument("--tenant", help="the provcat tenant")
+    xshow.add_argument("--json", action="store_true", help="print JSON output")
+    _add_store_override(xshow)
     xshow.set_defaults(fn=cmd_experiment)
+
+    xwrite = xs.add_parser("write", help="write and commit an experiment.yaml manifest to provcat")
+    xwrite.add_argument("uri", help="target experiment:// folder URI (no ?at= selector)")
+    xwrite.add_argument("--kind", required=True, choices=list(EXPERIMENT_KINDS), help="experiment kind")
+    xwrite.add_argument("--description", required=True, help="research question or description")
+    xwrite.add_argument("--input", action="append", default=[], metavar="URI", help="input URI (repeatable)")
+    xwrite.add_argument("--metric", action="append", default=[], metavar="NAME", help="metric name (repeatable)")
+    xwrite.add_argument("--project", "--app", dest="project", metavar="URI", help="optional owning project:// URI")
+    xwrite.add_argument("--type", metavar="TAG", help="optional compatibility type tag")
+    xwrite.add_argument("-m", "--message", default="write experiment", help="commit message")
+    xwrite.add_argument("--config", help="the provcat configuration")
+    xwrite.add_argument("--tenant", help="the provcat tenant")
+    xwrite.add_argument("--json", action="store_true", help="print JSON output")
+    xwrite.set_defaults(fn=cmd_experiment_write)
+
+    xdiff = xs.add_parser("diff", help="print a unified diff between two pinned experiment.yaml versions")
+    xdiff.add_argument("uri", help="experiment:// folder URI")
+    xdiff.add_argument("pin_a", help="first commit pin (full pinned URI, commit:<id>, or commit ID)")
+    xdiff.add_argument("pin_b", help="second commit pin (full pinned URI, commit:<id>, or commit ID)")
+    xdiff.add_argument("--config", help="the provcat configuration")
+    xdiff.add_argument("--tenant", help="the provcat tenant")
+    xdiff.add_argument("--json", action="store_true", help="print JSON output")
+    xdiff.set_defaults(fn=cmd_experiment_diff)
+
+    xcmp = xs.add_parser("compare", help="compare runs and metrics across compatible experiments")
+    xcmp.add_argument("exp_a", help="first experiment URI or ID")
+    xcmp.add_argument("exp_b", help="second experiment URI or ID")
+    xcmp.add_argument("more", nargs="*", help="optional additional experiment URIs or IDs")
+    _add_store_override(xcmp)
+    xcmp.add_argument("--json", action="store_true", help="print JSON output")
+    xcmp.set_defaults(fn=cmd_experiment_compare)
+
+    # project list|show|write|delete
+    proj = sub.add_parser("project", help="list, show, write or delete cataloged projects")
+    proj_sub = proj.add_subparsers(dest="what", required=True)
+    proj_list = proj_sub.add_parser("list", help="list cataloged projects")
+    proj_list.add_argument("--config", help="the provcat configuration")
+    proj_list.add_argument("--tenant", help="the provcat tenant")
+    proj_list.add_argument("--prefix", metavar="URI", help="filter by whole-segment project:// prefix")
+    proj_list.add_argument("--json", action="store_true", help="print JSON output")
+    proj_list.set_defaults(fn=cmd_project_list)
+
+    proj_show = proj_sub.add_parser("show", help="show one cataloged project")
+    proj_show.add_argument("uri", help="project:// URI")
+    proj_show.add_argument("--config", help="the provcat configuration")
+    proj_show.add_argument("--tenant", help="the provcat tenant")
+    proj_show.add_argument("--json", action="store_true", help="print JSON output")
+    proj_show.set_defaults(fn=cmd_project_show)
+
+    proj_write = proj_sub.add_parser("write", help="create or update one cataloged project")
+    proj_write.add_argument("uri", help="project:// URI")
+    proj_write.add_argument("--kind", required=True, choices=list(PROJECT_KINDS), help="project kind")
+    proj_write.add_argument("--description", required=True, help="project description")
+    proj_write.add_argument("--owner", help="owning team or email")
+    proj_write.add_argument("--default-experiment", metavar="URI", help="baseline experiment:// URI")
+    proj_write.add_argument(
+        "--canary-experiment", action="append", default=[], metavar="URI", help="canary experiment:// URI (repeatable)"
+    )
+    proj_write.add_argument(
+        "--experiment", action="append", default=[], metavar="URI", help="eval experiment:// URI (repeatable)"
+    )
+    proj_write.add_argument(
+        "--agent", action="append", default=[], metavar="NAME", help="linked agent name (repeatable)"
+    )
+    proj_write.add_argument("--entrypoint", help="single-line script or run entrypoint")
+    proj_write.add_argument("--supports-online", action="store_true", help="enable online execution mode")
+    proj_write.add_argument("--config", help="the provcat configuration")
+    proj_write.add_argument("--tenant", help="the provcat tenant")
+    proj_write.add_argument("--json", action="store_true", help="print JSON output")
+    proj_write.set_defaults(fn=cmd_project_write)
+
+    proj_del = proj_sub.add_parser("delete", help="delete one cataloged project")
+    proj_del.add_argument("uri", help="project:// URI to delete")
+    proj_del.add_argument("--config", help="the provcat configuration")
+    proj_del.add_argument("--tenant", help="the provcat tenant")
+    proj_del.add_argument("--json", action="store_true", help="print JSON output")
+    proj_del.set_defaults(fn=cmd_project_delete)
+
+    # app list|show|write|delete (5-segment apps in provevi_apps)
+    app_p = sub.add_parser("app", help="list, show, write or delete 5-segment user-facing apps in SQLite")
+    app_sub = app_p.add_subparsers(dest="what", required=True)
+    app_list = app_sub.add_parser("list", help="list user-facing apps")
+    _add_store_override(app_list)
+    app_list.add_argument("--project", metavar="URI", help="filter by owning project:// URI")
+    app_list.add_argument("--status", choices=list(APP_STATUSES), help="filter by lifecycle status")
+    app_list.add_argument("--profile", metavar="URI", help="filter by bound profile:// URI")
+    app_list.add_argument("--json", action="store_true", help="print JSON output")
+    app_list.set_defaults(fn=cmd_app_list)
+
+    app_show = app_sub.add_parser("show", help="show one user-facing app")
+    app_show.add_argument("uri", help="5-segment app://org/team/env/project/app_name URI")
+    _add_store_override(app_show)
+    app_show.add_argument("--json", action="store_true", help="print JSON output")
+    app_show.set_defaults(fn=cmd_app_show)
+
+    app_write = app_sub.add_parser("write", help="create or update one user-facing app in SQLite")
+    app_write.add_argument("uri", help="5-segment app://org/team/env/project/app_name URI")
+    _add_store_override(app_write)
+    app_write.add_argument("--project", metavar="URI", help="owning project:// URI")
+    app_write.add_argument("--name", help="display name")
+    app_write.add_argument("--description", help="short description")
+    app_write.add_argument("--owner", help="owning team or email")
+    app_write.add_argument("--profile", metavar="URI", help="bound profile:// URI")
+    app_write.add_argument("--profile-pin", metavar="URI", help="pinned profile://...?at=commit:... URI")
+    app_write.add_argument("--surface", action="append", default=None, help="entry UI surface (repeatable)")
+    app_write.add_argument("--entrypoint", action="append", default=None, help="API/CLI entrypoint (repeatable)")
+    app_write.add_argument("--status", choices=list(APP_STATUSES), help="lifecycle status")
+    app_write.add_argument(
+        "--update-pin",
+        action="store_true",
+        help="resolve the latest profile:// pin from --config and update profile_pin",
+    )
+    app_write.add_argument("--config", help="the provcat configuration (used with --update-pin)")
+    app_write.add_argument("--tenant", help="the provcat tenant (used with --update-pin)")
+    app_write.add_argument("--json", action="store_true", help="print JSON output")
+    app_write.set_defaults(fn=cmd_app_write)
+
+    app_del = app_sub.add_parser("delete", help="delete one user-facing app from SQLite")
+    app_del.add_argument("uri", help="5-segment app:// URI to delete")
+    _add_store_override(app_del)
+    app_del.add_argument("--json", action="store_true", help="print JSON output")
+    app_del.set_defaults(fn=cmd_app_delete)
+
+    # profile list|show|resolve|write
+    prof = sub.add_parser("profile", help="list, show, resolve or write governance profiles")
+    prof_sub = prof.add_subparsers(dest="what", required=True)
+    prof_list = prof_sub.add_parser("list", help="discover and list profile.yaml manifests in the catalog")
+    prof_list.add_argument("--config", help="the provcat configuration")
+    prof_list.add_argument("--tenant", help="the provcat tenant")
+    prof_list.add_argument("--prefix", metavar="URI", help="filter by whole-segment profile:// prefix")
+    prof_list.add_argument("--json", action="store_true", help="print JSON output")
+    prof_list.set_defaults(fn=cmd_profile_list)
+
+    prof_show = prof_sub.add_parser("show", help="show raw profile YAML and its ancestor chain")
+    prof_show.add_argument("uri", help="profile:// URI (optional ?at= selector)")
+    prof_show.add_argument("--config", help="the provcat configuration")
+    prof_show.add_argument("--tenant", help="the provcat tenant")
+    prof_show.add_argument("--json", action="store_true", help="print JSON output")
+    prof_show.set_defaults(fn=cmd_profile_show)
+
+    prof_res = prof_sub.add_parser("resolve", help="resolve a profile's inheritance chain and control warnings")
+    prof_res.add_argument("uri", help="profile:// URI (optional ?at= selector)")
+    prof_res.add_argument("--config", help="the provcat configuration")
+    prof_res.add_argument("--tenant", help="the provcat tenant")
+    prof_res.add_argument("--json", action="store_true", help="print JSON output")
+    prof_res.set_defaults(fn=cmd_profile_resolve)
+
+    prof_write = prof_sub.add_parser("write", help="validate and commit a profile.yaml file to provcat")
+    prof_write.add_argument("uri", help="target unpinned profile:// folder URI")
+    prof_write.add_argument("--file", required=True, help="local YAML file holding the profile document")
+    prof_write.add_argument("-m", "--message", default="commit profile", help="commit message")
+    prof_write.add_argument("--config", help="the provcat configuration")
+    prof_write.add_argument("--tenant", help="the provcat tenant")
+    prof_write.add_argument("--json", action="store_true", help="print JSON output")
+    prof_write.set_defaults(fn=cmd_profile_write)
+
+    # agents & agent show|diff
     sub.add_parser("agents", help="list the agent classes of the runs").set_defaults(fn=cmd_agents)
-    g = sub.add_parser("agent", help="show an agent class's versions and their runs")
+    g = sub.add_parser("agent", help="show or diff observed versions of an agent class")
     gs = g.add_subparsers(dest="what", required=True)
     gshow = gs.add_parser("show", help="show an agent class's versions and their runs")
     gshow.add_argument("agent", help="its name, such as acme/demo/dev/q")
+    _add_store_override(gshow)
     gshow.set_defaults(fn=cmd_agent)
+    gdiff = gs.add_parser("diff", help="diff settings between two observed spec_sha256 versions of an agent")
+    gdiff.add_argument("agent", help="agent class name, such as acme/demo/dev/q")
+    gdiff.add_argument("sha_a", help="first spec_sha256 (full hash or unique prefix)")
+    gdiff.add_argument("sha_b", help="second spec_sha256 (full hash or unique prefix)")
+    _add_store_override(gdiff)
+    gdiff.add_argument("--json", action="store_true", help="print JSON output")
+    gdiff.set_defaults(fn=cmd_agent_diff)
+
+    # access, show, telemetry, policy
     a = sub.add_parser("access", help="print the grants and refusals of a run")
     a.add_argument("run")
     a.set_defaults(fn=cmd_access)
@@ -514,24 +1033,34 @@ def main(
     p = sub.add_parser("policy", help="check a telemetry policy file, and the installed versions of its libraries")
     p.add_argument("file")
     p.set_defaults(fn=cmd_policy)
+
+    # mlflow (single run or batch --experiment)
     m = sub.add_parser(
         "mlflow",
-        help="copy a sealed run into MLflow, at the place that MLFLOW_TRACKING_URI names "
-        "and the telemetry policy approves",
+        help="copy a sealed run or an experiment's completed verified runs into MLflow under the telemetry policy",
     )
-    m.add_argument("run")
+    m.add_argument("run", nargs="?", default=None, help="run ID to copy (omit when using --experiment)")
+    m.add_argument("--experiment", metavar="URI", help="batch-export all completed verified runs of this experiment")
+    m.add_argument("--level", choices=list(LEVELS), help="optional maximum export level within the policy ceiling")
     m.add_argument(
         "--policy",
         help=f"the telemetry policy file; the default is the file that {POLICY_ENV} names, "
         "else a policy that approves nothing",
     )
+    _add_store_override(m)
+    m.add_argument("--json", action="store_true", help="print JSON output")
     m.set_defaults(fn=cmd_mlflow)
+
+    # ui, verify
     u = sub.add_parser("ui", help="open MLflow's viewer on the store's own file, on this machine only")
     u.add_argument("--port", type=int, default=5000, help="the port, on 127.0.0.1 (default 5000)")
     u.set_defaults(fn=cmd_ui)
     v = sub.add_parser("verify", help="check the evidence, the outputs and the committed bundle of a run")
     add_verify_arguments(v)
+    _add_store_override(v)
     v.set_defaults(fn=lambda a: verify_command(a, "prove"))
+
+    # assess
     asmt = sub.add_parser("assess", help="record, list or delete assessments on runs and spans")
     asmt_sub = asmt.add_subparsers(dest="what", required=True)
     asmt_add = asmt_sub.add_parser("add", help="record one assessment in the SQLite store")
@@ -560,6 +1089,8 @@ def main(
     asmt_del.add_argument("id", help="assessment ID to remove")
     asmt_del.add_argument("--json", action="store_true", help="print JSON output")
     asmt_del.set_defaults(fn=cmd_assess_delete)
+
+    # pairwise
     pw = sub.add_parser("pairwise", help="record or list blind pairwise A/B votes")
     pw_sub = pw.add_subparsers(dest="what", required=True)
     pw_add = pw_sub.add_parser("add", help="record one pairwise vote between two runs")
@@ -578,11 +1109,14 @@ def main(
     pw_list.add_argument("--run", help="filter to votes involving this run ID")
     pw_list.add_argument("--json", action="store_true", help="print JSON output")
     pw_list.set_defaults(fn=cmd_pairwise_list)
+
+    # elo, summary, leaderboard, progression
     el = sub.add_parser("elo", help="rank agents, models or runs by Elo rating from pairwise votes")
     el.add_argument("--experiment", metavar="URI", help="filter votes by experiment URI")
     el.add_argument("--group-by", choices=["agent", "model", "run"], default="agent", help="rating grouping")
     el.add_argument("--json", action="store_true", help="print JSON output")
     el.set_defaults(fn=cmd_elo)
+
     sm = sub.add_parser("summary", help="summarize run counts, tokens, USD cost, latency and agreement")
     sm.add_argument("--org", help="filter by organization")
     sm.add_argument("--domain", help="filter by domain")
@@ -592,6 +1126,102 @@ def main(
     sm.add_argument("--actor", help="filter by actor")
     sm.add_argument("--json", action="store_true", help="print JSON output")
     sm.set_defaults(fn=cmd_summary)
+
+    lb = sub.add_parser("leaderboard", help="rank agents, models or runs by composite scores, Elo and cost")
+    lb.add_argument("--experiment", metavar="URI", help="filter by experiment URI")
+    lb.add_argument("--project", "--app", dest="app", metavar="URI", help="filter by project or application URI")
+    lb.add_argument("--group-by", choices=["agent", "model", "run"], default="agent", help="ranking grouping")
+    _add_store_override(lb)
+    lb.add_argument("--json", action="store_true", help="print JSON output")
+    lb.set_defaults(fn=cmd_leaderboard)
+
+    pg = sub.add_parser("progression", help="group run metrics and human-vs-judge agreement across experiment pins")
+    pg.add_argument("--experiment", required=True, metavar="URI", help="experiment URI")
+    pg.add_argument("--metric", help="optional metric name filter")
+    _add_store_override(pg)
+    pg.add_argument("--json", action="store_true", help="print JSON output")
+    pg.set_defaults(fn=cmd_progression)
+
+    # trace, replay, outputs, payloads
+    tr = sub.add_parser("trace", help="print a structured span and LLM-call tree for one run")
+    tr.add_argument("run", help="run ID or path to a run folder")
+    _add_store_override(tr)
+    tr.add_argument("--json", action="store_true", help="print JSON output")
+    tr.set_defaults(fn=cmd_trace)
+
+    rp = sub.add_parser("replay", help="replay a verified run's live feed under a visibility level or telemetry policy")
+    rp.add_argument("run", help="run ID or path to a run folder")
+    rp.add_argument("--level", choices=list(LEVELS), help="visibility level: names, usage or bodies")
+    rp.add_argument("--policy", help="optional telemetry policy YAML enforcing the live viewer ceiling")
+    _add_store_override(rp)
+    rp.add_argument("--json", action="store_true", help="print JSON output")
+    rp.set_defaults(fn=cmd_replay)
+
+    out_p = sub.add_parser("outputs", help="list or extract output artifacts of a run")
+    out_p.add_argument("run", help="run ID or path to a run folder")
+    out_p.add_argument("--path", help="relative path under output/ to read or extract")
+    out_p.add_argument("--out", help="destination file path to write extracted bytes to")
+    out_p.add_argument("--config", help="provcat configuration, for committed pinned_bundle fallback")
+    out_p.add_argument("--tenant", help="the provcat tenant")
+    _add_store_override(out_p)
+    out_p.add_argument("--json", action="store_true", help="print JSON output")
+    out_p.set_defaults(fn=cmd_outputs)
+
+    pay_p = sub.add_parser("payloads", help="list or inspect content-addressed payloads of a run")
+    pay_p.add_argument("run", help="run ID or path to a run folder")
+    pay_p.add_argument("sha256", nargs="?", default=None, help="payload SHA-256 (full hash or unique prefix)")
+    pay_p.add_argument("--out", help="destination file path to write extracted payload bytes to")
+    pay_p.add_argument("--config", help="provcat configuration, for committed pinned_bundle fallback")
+    pay_p.add_argument("--tenant", help="the provcat tenant")
+    _add_store_override(pay_p)
+    pay_p.add_argument("--json", action="store_true", help="print JSON output")
+    pay_p.set_defaults(fn=cmd_payloads)
+
+    # answer promote
+    ans = sub.add_parser("answer", help="manage cataloged reference answers")
+    ans_sub = ans.add_subparsers(dest="what", required=True)
+    ans_prom = ans_sub.add_parser("promote", help="promote a run's output/response.txt to an answer:// URI")
+    ans_prom.add_argument("run", help="source run ID")
+    ans_prom.add_argument("answer_uri", help="target answer:// URI (no ?at= selector)")
+    ans_prom.add_argument("--config", required=True, help="the provcat configuration")
+    ans_prom.add_argument("--tenant", help="the provcat tenant")
+    ans_prom.add_argument("-m", "--message", help="optional commit message")
+    _add_store_override(ans_prom)
+    ans_prom.add_argument("--json", action="store_true", help="print JSON output")
+    ans_prom.set_defaults(fn=cmd_answer_promote)
+
+    # filter list|save|delete
+    flt = sub.add_parser("filter", help="manage cataloged saved filter presets for an experiment")
+    flt_sub = flt.add_subparsers(dest="what", required=True)
+    flt_list = flt_sub.add_parser("list", help="list saved filter presets under an experiment")
+    flt_list.add_argument("--experiment", required=True, metavar="URI", help="experiment:// URI")
+    flt_list.add_argument("--config", required=True, help="the provcat configuration")
+    flt_list.add_argument("--tenant", help="the provcat tenant")
+    flt_list.add_argument("--json", action="store_true", help="print JSON output")
+    flt_list.set_defaults(fn=cmd_filter_list)
+
+    flt_save = flt_sub.add_parser("save", help="save a named filter preset under an experiment")
+    flt_save.add_argument("name", help="filter preset name ([A-Za-z0-9][A-Za-z0-9._-]{0,63})")
+    flt_save.add_argument("--experiment", required=True, metavar="URI", help="experiment:// URI")
+    flt_save.add_argument("--config", required=True, help="the provcat configuration")
+    flt_save.add_argument("--tenant", help="the provcat tenant")
+    flt_save.add_argument("--file", help="YAML or JSON file containing filter key-value pairs")
+    flt_save.add_argument("--filters", help="inline JSON/YAML mapping of filter key-value pairs")
+    flt_save.add_argument("--description", help="optional preset description")
+    flt_save.add_argument("--created-by", help="optional creator identity")
+    flt_save.add_argument("-m", "--message", help="optional commit message")
+    flt_save.add_argument("--json", action="store_true", help="print JSON output")
+    flt_save.set_defaults(fn=cmd_filter_save)
+
+    flt_del = flt_sub.add_parser("delete", help="delete a saved filter preset from an experiment")
+    flt_del.add_argument("name", help="filter preset name to remove")
+    flt_del.add_argument("--experiment", required=True, metavar="URI", help="experiment:// URI")
+    flt_del.add_argument("--config", required=True, help="the provcat configuration")
+    flt_del.add_argument("--tenant", help="the provcat tenant")
+    flt_del.add_argument("-m", "--message", help="optional commit message")
+    flt_del.add_argument("--json", action="store_true", help="print JSON output")
+    flt_del.set_defaults(fn=cmd_filter_delete)
+
     args = ap.parse_args(argv)
     from provcat import ProvcatError
 

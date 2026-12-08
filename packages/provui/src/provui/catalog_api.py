@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import ipaddress
+import itertools
 import json
 import re
 import socket
@@ -965,10 +966,360 @@ def _encode_logical_uri(scheme: str, segments: tuple[str, ...]) -> str:
     return f"{scheme}://" + "/".join(quote(seg, safe=_SAFE) for seg in segments)
 
 
+def _known_part_values(
+    cat: Catalog,
+    loaded_view: Mapping[str, Any],
+    scheme_name: str,
+    spec: Mapping[str, Any],
+    parts: list[str],
+    tenant_part: str | None,
+    *,
+    default_org: str | None = None,
+) -> dict[str, list[str]]:
+    """Infer candidate values for scheme parts from tenant, tenants, projects, entries and stages."""
+    known_tenants: set[str] = set()
+    if cat.tenant is not None:
+        known_tenants.add(cat.tenant)
+    else:
+        raw_tenants = loaded_view.get("tenants")
+        if isinstance(raw_tenants, Mapping):
+            for key in raw_tenants:
+                if isinstance(key, str) and key.strip():
+                    known_tenants.add(key.strip())
+        elif isinstance(raw_tenants, (list, tuple, set)):
+            for item in raw_tenants:
+                if isinstance(item, str) and item.strip():
+                    known_tenants.add(item.strip())
+        for section in ("projects", "apps", "entries", "stages"):
+            sec_map = loaded_view.get(section)
+            if not isinstance(sec_map, Mapping):
+                continue
+            for uri_key in sec_map:
+                try:
+                    parsed = parse(str(uri_key))
+                except UriError:
+                    continue
+                if parsed.authority:
+                    known_tenants.add(parsed.authority)
+        if not known_tenants and default_org and default_org.strip():
+            known_tenants.add(default_org.strip())
+
+    vals: dict[str, set[str]] = {p: set() for p in parts}
+    tenant_idx = parts.index(tenant_part) if tenant_part in parts else None
+
+    raw_defaults = spec.get("defaults")
+    if isinstance(raw_defaults, Mapping):
+        for p in parts:
+            dval = raw_defaults.get(p)
+            if isinstance(dval, str) and dval.strip() and "{" not in dval:
+                if cat.tenant is not None and p == tenant_part and dval.strip() != cat.tenant:
+                    continue
+                vals[p].add(dval.strip())
+
+    for section in ("entries", "stages"):
+        sec_map = loaded_view.get(section)
+        if not isinstance(sec_map, Mapping):
+            continue
+        for uri_key in sec_map:
+            try:
+                parsed = parse(str(uri_key))
+            except UriError:
+                continue
+            if parsed.scheme != scheme_name or not parsed.authority:
+                continue
+            segs = (parsed.authority, *parsed.segments)
+            if cat.tenant is not None and tenant_idx is not None and len(segs) > tenant_idx:
+                if segs[tenant_idx] != cat.tenant:
+                    continue
+            for idx, p in enumerate(parts):
+                if idx < len(segs) and segs[idx]:
+                    vals[p].add(segs[idx])
+
+    for section in ("projects", "apps"):
+        sec_map = loaded_view.get(section)
+        if not isinstance(sec_map, Mapping):
+            continue
+        for uri_key in sec_map:
+            try:
+                parsed = parse(str(uri_key))
+            except UriError:
+                continue
+            if not parsed.authority:
+                continue
+            if cat.tenant is not None and parsed.authority != cat.tenant:
+                continue
+            proj_segs = (parsed.authority, *parsed.segments)
+            mapped: dict[str, str] = {"org": proj_segs[0]}
+            if tenant_part:
+                mapped[tenant_part] = proj_segs[0]
+            if len(proj_segs) > 1:
+                mapped["team"] = proj_segs[1]
+                mapped["domain"] = proj_segs[1]
+            if len(proj_segs) > 2:
+                mapped["env"] = proj_segs[2]
+            if len(proj_segs) > 3:
+                mapped["project"] = proj_segs[3]
+            for p, v in mapped.items():
+                if p in vals and v:
+                    vals[p].add(v)
+
+    if tenant_part in vals:
+        if cat.tenant is not None:
+            vals[tenant_part] = {cat.tenant}
+        else:
+            vals[tenant_part] |= known_tenants
+    if "org" in vals and not vals["org"]:
+        vals["org"] |= known_tenants
+
+    return {p: sorted(v) for p, v in vals.items()}
+
+
+def _descend_physical_target(
+    cat: Catalog,
+    scheme_name: str,
+    parts: list[str],
+    tenant_part: str | None,
+    rest_name: str | None,
+    static_root: str,
+    target_resolved: str,
+    fixed_parts: Mapping[str, str],
+    known_vals: Mapping[str, list[str]],
+    *,
+    visit_budget: int,
+    max_results: int = _MAX_MANIFEST_SCAN,
+) -> tuple[list[tuple[str, tuple[str, ...]]], bool, int, bool, list[str]]:
+    """Descend present placeholders under static_root and reconstruct any omitted scheme parts."""
+    try:
+        parsed_root = parse(static_root)
+    except UriError:
+        return [], False, 0, False, []
+    store = cat.stores.get(parsed_root.scheme)
+    if store is None or _is_unrooted_file_store(store):
+        return [], False, 0, False, []
+
+    tail = target_resolved[len(static_root) :] if target_resolved.startswith(static_root) else ""
+    parts_set = set(parts)
+    steps: list[tuple[str, str]] = []
+    for seg in (s for s in tail.split("/") if s):
+        if rest_name and seg == f"{{{rest_name}}}":
+            break
+        if "{" in seg or "}" in seg:
+            match = _PLACEHOLDER_RE.fullmatch(seg)
+            if match and match.group(1) in parts_set:
+                steps.append(("part", match.group(1)))
+            else:
+                return [], False, 0, False, []
+        else:
+            steps.append(("literal", seg))
+
+    present = {val for kind, val in steps if kind == "part"} | set(fixed_parts.keys())
+    missing_parts = [p for p in parts if p not in present]
+    unresolved = [p for p in missing_parts if not known_vals.get(p)]
+    if unresolved:
+        return [], False, 0, False, unresolved
+
+    missing_combos: list[tuple[str, ...]] = (
+        list(itertools.islice(itertools.product(*(known_vals[p] for p in missing_parts)), 64))
+        if missing_parts
+        else [()]
+    )
+
+    stack: list[tuple[str, int, dict[str, str]]] = [(static_root, 0, dict(fixed_parts))]
+    visits = 0
+    found: list[tuple[str, tuple[str, ...]]] = []
+    seen: set[str] = set()
+    hit_cap = False
+    while stack and visits < visit_budget and len(found) < max_results:
+        visits += 1
+        cur_uri, step_idx, collected = stack.pop()
+        if step_idx == len(steps):
+            if len(steps) == 0:
+                try:
+                    cat.list(cur_uri)
+                except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+                    try:
+                        cat.stat(cur_uri)
+                    except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+                        continue
+            for combo in missing_combos:
+                full = dict(collected)
+                for mp, mv in zip(missing_parts, combo, strict=True):
+                    full[mp] = mv
+                segs_tuple = tuple(full[p] for p in parts)
+                logical_uri = _encode_logical_uri(scheme_name, segs_tuple)
+                if logical_uri not in seen:
+                    if len(found) >= max_results:
+                        hit_cap = True
+                        break
+                    seen.add(logical_uri)
+                    found.append((logical_uri, segs_tuple))
+            continue
+        step_kind, step_val = steps[step_idx]
+        if step_kind == "literal":
+            next_uri = f"{cur_uri.rstrip('/')}/{quote(step_val, safe=_SAFE)}"
+            stack.append((next_uri, step_idx + 1, collected))
+            continue
+        try:
+            children = cat.list(cur_uri)
+        except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+            continue
+        has_more = step_idx + 1 < len(steps)
+        for child in children:
+            if not child.uri.segments:
+                continue
+            seg = child.uri.segments[-1]
+            if seg == ".provcat":
+                continue
+            if cat.tenant is not None and tenant_part == step_val and seg != cat.tenant:
+                continue
+            if has_more and child.kind != "folder":
+                continue
+            stack.append((str(child.uri), step_idx + 1, {**collected, step_val: seg}))
+
+    return found, bool(stack) or hit_cap, visits, True, []
+
+
+def _enumerate_scheme_roots(
+    cat: Catalog,
+    loaded_view: Mapping[str, Any],
+    scheme_name: str,
+    spec: Mapping[str, Any],
+    *,
+    default_org: str | None = None,
+    warnings: list[str] | None = None,
+    visit_budget: int | None = None,
+    max_results: int = _MAX_MANIFEST_SCAN,
+) -> tuple[list[tuple[str, tuple[str, ...]]], bool, int]:
+    """Enumerate logical root URIs for one scheme, handling omitted parts and authority placeholders."""
+    parts = list(spec.get("parts") or [])
+    if not parts:
+        return [], False, 0
+    budget = _MAX_APPS_VISITS if visit_budget is None else visit_budget
+    tenant_part = spec.get("tenant") if isinstance(spec.get("tenant"), str) else None
+    rest_name = spec.get("rest") if isinstance(spec.get("rest"), str) else None
+    raw_target = str(spec.get("target") or "").split("?", 1)[0]
+    default_ref = spec.get("ref")
+    target_resolved = (
+        raw_target.replace("{ref}", default_ref)
+        if raw_target and "{ref}" in raw_target and isinstance(default_ref, str) and "{" not in default_ref
+        else raw_target
+    )
+    known_vals = _known_part_values(cat, loaded_view, scheme_name, spec, parts, tenant_part, default_org=default_org)
+    static_root = _scheme_static_root(spec)
+
+    if static_root is not None:
+        found, truncated, used, ok, unresolved = _descend_physical_target(
+            cat,
+            scheme_name,
+            parts,
+            tenant_part,
+            rest_name,
+            static_root,
+            target_resolved,
+            {},
+            known_vals,
+            visit_budget=budget,
+            max_results=max_results,
+        )
+        if not ok and warnings is not None:
+            if unresolved:
+                joined_missing = ", ".join(unresolved)
+                warnings.append(
+                    f"scheme '{scheme_name}': omitted part(s) {joined_missing} could not be inferred for discovery"
+                )
+            else:
+                try:
+                    st = cat.stores.get(parse(static_root).scheme)
+                except UriError:  # pragma: no cover - _scheme_static_root already validates static_root
+                    st = None
+                if st is not None and _is_unrooted_file_store(st):
+                    warnings.append(f"scheme '{scheme_name}': unrooted file store cannot be enumerated")
+                elif st is None:
+                    warnings.append(f"scheme '{scheme_name}': backing store for {static_root!r} is not configured")
+                else:
+                    warnings.append(
+                        f"scheme '{scheme_name}': target {spec.get('target')!r} could not be enumerated automatically"
+                    )
+        return found, truncated, used
+
+    # Authority or store-scheme placeholders (e.g. lakefs://{org}-{domain}/{ref}/{env}/{path})
+    if "://" in target_resolved:
+        scheme_tpl, rest_tpl = target_resolved.split("://", 1)
+        auth_tpl, _, _ = rest_tpl.partition("/")
+        head_names = list(dict.fromkeys(_PLACEHOLDER_RE.findall(f"{scheme_tpl}://{auth_tpl}")))
+        if head_names and all(h in parts and known_vals.get(h) for h in head_names):
+            all_found: list[tuple[str, tuple[str, ...]]] = []
+            seen: set[str] = set()
+            total_visits = 0
+            truncated = False
+            any_ok = False
+            for combo in itertools.islice(itertools.product(*(known_vals[h] for h in head_names)), 64):
+                remaining = max(0, budget - total_visits)
+                remaining_results = max(0, max_results - len(all_found))
+                if remaining <= 0 or remaining_results <= 0:
+                    truncated = True
+                    break
+                fixed = dict(zip(head_names, combo, strict=True))
+                concrete = target_resolved
+                for k, v in fixed.items():
+                    concrete = concrete.replace(f"{{{k}}}", v)
+                sub_spec = {**spec, "target": concrete}
+                sub_root = _scheme_static_root(sub_spec)
+                if sub_root is None and "{" not in concrete and "}" not in concrete:
+                    try:
+                        parse(concrete)
+                        sub_root = concrete
+                    except UriError:
+                        sub_root = None
+                if sub_root is None:
+                    continue
+                found_sub, trunc_sub, used_sub, ok_sub, _ = _descend_physical_target(
+                    cat,
+                    scheme_name,
+                    parts,
+                    tenant_part,
+                    rest_name,
+                    sub_root,
+                    concrete,
+                    fixed,
+                    known_vals,
+                    visit_budget=remaining,
+                    max_results=remaining_results,
+                )
+                total_visits += used_sub
+                if trunc_sub:
+                    truncated = True
+                if ok_sub:
+                    any_ok = True
+                for item in found_sub:
+                    if item[0] not in seen:
+                        if len(all_found) >= max_results:  # pragma: no cover - bounded by remaining_results
+                            truncated = True
+                            break
+                        seen.add(item[0])
+                        all_found.append(item)
+            if not any_ok and warnings is not None:
+                warnings.append(
+                    f"scheme '{scheme_name}': target {spec.get('target')!r} "
+                    "could not be enumerated from known tenants or projects"
+                )
+            return all_found, truncated, total_visits
+
+    if warnings is not None:
+        warnings.append(
+            f"scheme '{scheme_name}': target {spec.get('target')!r} "
+            "has no static root and cannot be enumerated automatically"
+        )
+    return [], False, 0
+
+
 def _discover_catalog_items(
     cat: Catalog,
     loaded_view: Mapping[str, Any],
     scheme_filter: str | None,
+    *,
+    default_org: str | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Discover real cataloged data objects and folders across entries, schemes and stages."""
     stages_by_uri: dict[str, list[str]] = {}
@@ -1053,7 +1404,7 @@ def _discover_catalog_items(
         if item is not None and item["kind"] == "folder":
             _expand_folder(item["uri"], item["scheme"], "entry")
 
-    # 2. Logical schemes with a static physical root (excluding app/project config)
+    # 2. Logical schemes (handling omitted parts and authority placeholders)
     for scheme_name, spec in sorted((loaded_view.get("schemes") or {}).items()):
         if (
             scheme_name in ("app", "project")
@@ -1064,53 +1415,38 @@ def _discover_catalog_items(
         if len(items) >= _MAX_APPS_SCAN or visits >= _MAX_APPS_VISITS:
             truncated = True
             break
-        parts = list(spec.get("parts") or [])
-        static_root = _scheme_static_root(spec)
-        store = cat.stores.get(parse(static_root).scheme) if static_root is not None else None
-        if not parts or static_root is None or store is None or _is_unrooted_file_store(store):
-            continue
-        depth = len(parts)
-        tenant_part = spec.get("tenant")
-        stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
-        while stack and len(items) < _MAX_APPS_SCAN and visits < _MAX_APPS_VISITS:
-            visits += 1
-            cur_uri, collected = stack.pop()
-            if len(collected) == depth:
-                candidate = _encode_logical_uri(scheme_name, collected)
-                item = _record_item(candidate, None)
-                if item is not None and item["kind"] == "folder":
-                    if spec.get("rest"):
-                        _expand_folder(candidate, scheme_name, "scheme")
-                    else:
-                        roots.setdefault(
-                            candidate,
-                            {
-                                "uri": candidate,
-                                "scheme": scheme_name,
-                                "label": "/".join(collected),
-                                "kind": "folder",
-                                "source": "scheme",
-                            },
-                        )
-                continue
-            try:
-                children = cat.list(cur_uri)
-            except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
-                continue
-            part_name = parts[len(collected)]
-            for child in children:
-                if child.uri.segments:
-                    seg = child.uri.segments[-1]
-                    if seg == ".provcat":
-                        continue
-                    if cat.tenant is not None and tenant_part == part_name and seg != cat.tenant:
-                        continue
-                    next_parts = (*collected, seg)
-                    if len(next_parts) < depth and child.kind != "folder":
-                        continue
-                    stack.append((str(child.uri), next_parts))
-        if stack:
+        remaining = max(0, _MAX_APPS_VISITS - visits)
+        discovered_roots, scheme_trunc, used = _enumerate_scheme_roots(
+            cat,
+            loaded_view,
+            scheme_name,
+            spec,
+            default_org=default_org,
+            warnings=warnings,
+            visit_budget=remaining,
+        )
+        visits += used
+        if scheme_trunc:
             truncated = True
+        for candidate, collected in discovered_roots:
+            if len(items) >= _MAX_APPS_SCAN or visits >= _MAX_APPS_VISITS:
+                truncated = True
+                break
+            item = _record_item(candidate, None)
+            if item is not None and item["kind"] == "folder":
+                if spec.get("rest"):
+                    _expand_folder(candidate, scheme_name, "scheme")
+                else:
+                    roots.setdefault(
+                        candidate,
+                        {
+                            "uri": candidate,
+                            "scheme": scheme_name,
+                            "label": "/".join(collected),
+                            "kind": "folder",
+                            "source": "scheme",
+                        },
+                    )
 
     # 3. Staged URIs not already discovered
     for stage_uri in sorted(stages_by_uri):
@@ -1126,6 +1462,9 @@ def _discover_manifest_folders(
     loaded_view: Mapping[str, Any],
     scheme: str,
     filename: str,
+    *,
+    default_org: str | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Bounded recursive discovery of folders containing ``filename`` under ``scheme://``."""
     fs = cat.fs(register=False)
@@ -1177,48 +1516,34 @@ def _discover_manifest_folders(
         else:
             candidate_roots.append((canon_entry, "entry"))
 
-    # 2. Logical scheme roots descended to len(parts) respecting tenant
+    # 2. Logical scheme roots respecting present parts, omitted parts, authority placeholders and tenant
     spec = (loaded_view.get("schemes") or {}).get(scheme)
     if isinstance(spec, Mapping):
-        parts = list(spec.get("parts") or [])
-        static_root = _scheme_static_root(spec)
-        store = cat.stores.get(parse(static_root).scheme) if static_root is not None else None
-        if parts and static_root is not None and store is not None and not _is_unrooted_file_store(store):
-            depth = len(parts)
-            tenant_part = spec.get("tenant")
-            stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
-            visits = 0
-            while stack and visits < _MAX_APPS_VISITS:
-                visits += 1
-                cur_uri, collected = stack.pop()
-                if len(collected) == depth:
-                    candidate_roots.append((_encode_logical_uri(scheme, collected), "scheme"))
-                    continue
-                try:
-                    children = cat.list(cur_uri)
-                except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
-                    continue
-                part_name = parts[len(collected)]
-                for child in children:
-                    if not child.uri.segments:
-                        continue
-                    seg = child.uri.segments[-1]
-                    if seg == ".provcat":
-                        continue
-                    if cat.tenant is not None and tenant_part == part_name and seg != cat.tenant:
-                        continue
-                    next_parts = (*collected, seg)
-                    if len(next_parts) < depth and child.kind != "folder":
-                        continue
-                    stack.append((str(child.uri), next_parts))
-            if stack:
+        discovered_roots, scheme_trunc, _ = _enumerate_scheme_roots(
+            cat,
+            loaded_view,
+            scheme,
+            spec,
+            default_org=default_org,
+            warnings=warnings,
+            visit_budget=_MAX_APPS_VISITS,
+        )
+        if scheme_trunc:
+            truncated = True
+        for root_uri, _ in discovered_roots:
+            if len(candidate_roots) >= _MAX_MANIFEST_SCAN:
                 truncated = True
+                break
+            candidate_roots.append((root_uri, "scheme"))
 
     # 3. Recursively find manifest files beneath each discovered root using CatalogFS.find()
     seen_roots: set[str] = set()
     for root_uri, source_kind in candidate_roots:
         if root_uri in seen_roots:
             continue
+        if len(seen_roots) >= _MAX_MANIFEST_SCAN:
+            truncated = True
+            break
         seen_roots.add(root_uri)
         roots.setdefault(
             root_uri,
@@ -1470,9 +1795,27 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
     ) -> dict[str, Any]:
         """List discovered cataloged data objects and browseable folders across configured schemes."""
         source: ConfigSource = request.app.state.catalog_source
-        with _domain_errors():
-            cat, loaded_view = _open_catalog(request, principal, tenant=tenant)
-            items, roots, truncated = _discover_catalog_items(cat, loaded_view, scheme)
+        broker: PermissionBroker = request.app.state.broker
+        warnings: list[str] = []
+        with _domain_errors(source=source):
+            cat, loaded_view = _open_safe_catalog(request, principal, tenant=tenant)
+            raw_items, raw_roots, truncated = _discover_catalog_items(
+                cat, loaded_view, scheme, default_org=principal.org, warnings=warnings
+            )
+        items = [
+            item
+            for item in raw_items
+            if broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=str(item["uri"]))
+            ).granted
+        ]
+        roots = [
+            root
+            for root in raw_roots
+            if broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=str(root["uri"]))
+            ).granted
+        ]
         backend, display_location = _source_display(source)
         return {
             "backend": backend,
@@ -1482,6 +1825,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             "items": items,
             "roots": roots,
             "truncated": truncated,
+            "warnings": warnings,
             "grant_id": grant.id,
         }
 
@@ -2606,9 +2950,12 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         broker: PermissionBroker = request.app.state.broker
         store: SqliteStore | None = request.app.state.evidence_store
         source: ConfigSource = request.app.state.catalog_source
+        warnings: list[str] = []
         with _domain_errors(source=source):
             cat, loaded_view = _open_safe_catalog(request, principal, tenant=tenant)
-            folders, roots, truncated = _discover_manifest_folders(cat, loaded_view, "model", "model.yaml")
+            folders, roots, truncated = _discover_manifest_folders(
+                cat, loaded_view, "model", "model.yaml", default_org=principal.org, warnings=warnings
+            )
 
         fs = cat.fs(register=False)
         prov_filter = provider.strip().lower() if isinstance(provider, str) and provider.strip() else None
@@ -2720,6 +3067,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             "models": out_models,
             "roots": allowed_roots,
             "truncated": truncated,
+            "warnings": warnings,
             "grant_id": grant.id,
         }
 
@@ -2884,9 +3232,12 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         """List registered agent:// manifests filtered per item by PermissionBroker."""
         broker: PermissionBroker = request.app.state.broker
         source: ConfigSource = request.app.state.catalog_source
+        warnings: list[str] = []
         with _domain_errors(source=source):
             cat, loaded_view = _open_safe_catalog(request, principal, tenant=tenant)
-            folders, roots, truncated = _discover_manifest_folders(cat, loaded_view, "agent", "agent.yaml")
+            folders, roots, truncated = _discover_manifest_folders(
+                cat, loaded_view, "agent", "agent.yaml", default_org=principal.org, warnings=warnings
+            )
 
         fs = cat.fs(register=False)
         q_filter = q.strip().lower() if isinstance(q, str) and q.strip() else None
@@ -2957,6 +3308,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             "agents": out_agents,
             "roots": allowed_roots,
             "truncated": truncated,
+            "warnings": warnings,
             "grant_id": grant.id,
         }
 
@@ -3204,9 +3556,12 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         broker: PermissionBroker = request.app.state.broker
         store: SqliteStore | None = request.app.state.evidence_store
         source: ConfigSource = request.app.state.catalog_source
+        warnings: list[str] = []
         with _domain_errors(source=source):
             cat, loaded_view = _open_safe_catalog(request, principal, tenant=tenant)
-            folders, roots, truncated = _discover_manifest_folders(cat, loaded_view, "profile", "profile.yaml")
+            folders, roots, truncated = _discover_manifest_folders(
+                cat, loaded_view, "profile", "profile.yaml", default_org=principal.org, warnings=warnings
+            )
 
         fs = cat.fs(register=False)
         status_filter = status.strip().lower() if isinstance(status, str) and status.strip() else None
@@ -3307,7 +3662,13 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 ActionRequest(principal=principal, action="catalog.read", resource=root["uri"])
             ).granted
         ]
-        return {"profiles": out_profiles, "roots": allowed_roots, "truncated": truncated, "grant_id": grant.id}
+        return {
+            "profiles": out_profiles,
+            "roots": allowed_roots,
+            "truncated": truncated,
+            "warnings": warnings,
+            "grant_id": grant.id,
+        }
 
     @router.get("/profiles/show")
     @require("catalog.read", resource=_manifest_query_resource("profile", "profile.yaml"))

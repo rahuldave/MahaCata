@@ -23,7 +23,7 @@ from provevi.evals import cohens_kappa, compute_elo, numeric_score, parse_assess
 from provevi.sqlite import connect as sqlite_connect
 from provrun import ProvrunError, SweepSpec, lint_sweep_spec
 from provrun.access import Grant
-from provrun.spec import load_yaml
+from provrun.spec import RunSettings, load_yaml
 
 from .broker import ActionRequest, PermissionBroker
 from .catalog_api import (
@@ -99,6 +99,7 @@ class EnqueueSweepPayload(BaseModel):
     mode: str | None = None
     bundle_scheme: str | None = None
     skip_existing: bool | None = None
+    profile_pin: str | None = None
 
 
 class EnqueueJudgePayload(BaseModel):
@@ -264,13 +265,16 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
 
 
 def _broker_resources_for_ref(raw_uri: str) -> list[str]:
-    """Expand a logical URI into its selectorless folder and manifest file resources when model:// or agent://."""
+    """Expand a logical URI into its selectorless folder and manifest file resources when model://, agent:// or profile://."""
     canon = _canon_no_sel(raw_uri)
     if canon.startswith("model://"):
         folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "model.yaml")
         return list(dict.fromkeys([folder, file_base]))
     if canon.startswith("agent://"):
         folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "agent.yaml")
+        return list(dict.fromkeys([folder, file_base]))
+    if canon.startswith("profile://"):
+        folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "profile.yaml")
         return list(dict.fromkeys([folder, file_base]))
     return [canon]
 
@@ -1459,6 +1463,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             experiment=exp_canon,
         )
         items: list[dict[str, Any]] = []
+        span_owners_cache: dict[str, list[str]] = {}
         for a in raw_items:
             tk = str(a["target_kind"])
             tid = str(a["target_id"])
@@ -1470,8 +1475,31 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 run_ids=[tid] if tk == "run" else (),
                 span_id=tid if tk == "span" else None,
             )
-            if allowed:
-                items.append(a)
+            if not allowed:
+                continue
+            row_out = dict(a)
+            if tk == "run":
+                row_out["run_id"] = tid
+            elif tk == "span":
+                if tid not in span_owners_cache:
+                    owners = _owning_run_ids_for_target(store, "span", tid)
+                    span_owners_cache[tid] = [
+                        oid
+                        for oid in owners
+                        if _can_eval_target(
+                            request,
+                            principal,
+                            action="evidence.read",
+                            store=store,
+                            run_ids=[oid],
+                        )
+                    ]
+                readable_owners = span_owners_cache[tid]
+                if clean_rid and clean_rid in readable_owners:
+                    row_out["run_id"] = clean_rid
+                else:
+                    row_out["run_id"] = readable_owners[0] if readable_owners else None
+            items.append(row_out)
 
         summ = _filtered_summary(request, principal, store, experiment=exp_lookup, action="evidence.read")
         runs_payload: list[dict[str, Any]] = []
@@ -1728,6 +1756,27 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             raise HTTPException(status_code=400, detail="sweep.run.store cannot be overridden via the web API")
         run_copy = dict(run_block)
         run_copy["actor"] = principal.actor
+        eff_profile_pin: str | None = None
+        for raw_cand in (payload.profile_pin, run_copy.get("profile_pin"), sweep_doc.get("profile_pin")):
+            if raw_cand is None:
+                continue
+            if not isinstance(raw_cand, str) or not raw_cand.strip():
+                raise HTTPException(status_code=400, detail="profile_pin must be a non-empty profile:// URI")
+            try:
+                parsed_pin = parse(raw_cand.strip())
+            except UriError as exc:
+                raise HTTPException(status_code=400, detail=f"profile_pin is not a valid URI: {exc}") from None
+            if parsed_pin.scheme != "profile":
+                raise HTTPException(status_code=400, detail="profile_pin must start with profile://")
+            canon_pin = str(parsed_pin)
+            if eff_profile_pin is not None and canon_pin != eff_profile_pin:
+                raise HTTPException(status_code=400, detail="conflicting profile_pin values")
+            eff_profile_pin = canon_pin
+        if eff_profile_pin is not None and "profile_pin" in getattr(RunSettings, "KEYS", ()):
+            run_copy["profile_pin"] = eff_profile_pin
+        else:
+            run_copy.pop("profile_pin", None)
+        sweep_doc.pop("profile_pin", None)
         sweep_doc["run"] = run_copy
 
         try:
@@ -1816,6 +1865,17 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _broker_check(request, principal, action="catalog.read", resource=res_u)
                 _broker_check(request, principal, action="run.create", resource=res_u)
 
+        if eff_profile_pin:
+            prof_folder, prof_file_sel, prof_file_base = _manifest_folder_and_file_uris(eff_profile_pin, "profile.yaml")
+            try:
+                for p_uri in dict.fromkeys((eff_profile_pin, prof_folder, prof_file_sel, prof_file_base)):
+                    _assert_uri_confined(cat, p_uri)
+            except ProvuiError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            for res_u in _broker_resources_for_ref(eff_profile_pin):
+                _broker_check(request, principal, action="catalog.read", resource=res_u)
+                _broker_check(request, principal, action="run.create", resource=res_u)
+
         try:
             _assert_sweep_confined(
                 cat,
@@ -1836,6 +1896,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 mode=payload.mode,
                 bundle_scheme=payload.bundle_scheme,
                 skip_existing=payload.skip_existing,
+                profile_pin=eff_profile_pin,
             )
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2221,7 +2282,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
 
             # Assessments & disagreement check (gated by evidence.read).
             can_ev = _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[rid])
-            asmts = store.assessments(run_id=rid) if can_ev else []
+            asmts = [{**a, "run_id": rid} for a in store.assessments(run_id=rid)] if can_ev else []
             scores_by_metric: dict[str, list[float]] = {}
             human_lbl: dict[str, str] = {}
             judge_lbl: dict[str, str] = {}
@@ -2825,6 +2886,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         _broker_check(request, principal, action="catalog.read", resource=exp_canon)
         folder = f"{exp_canon}/saved_filters"
         items: list[dict[str, Any]] = []
+        warnings: list[str] = []
         source = request.app.state.catalog_source
         with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
@@ -2838,16 +2900,23 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 if entry.kind != "file" or not entry.uri.segments:
                     continue
                 fname = entry.uri.segments[-1]
+                if fname == ".provcat":
+                    continue
                 if not fname.endswith(".yaml"):
+                    warnings.append(f"skipped {fname}: expected a .yaml file")
                     continue
                 stem = fname[:-5]
                 if not _FILTER_NAME_RE.fullmatch(stem):
+                    warnings.append(
+                        f"skipped {fname}: filter name {stem!r} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}"
+                    )
                     continue
                 f_uri = f"{folder}/{fname}"
                 try:
                     _assert_safe_store(cat, f_uri)
                     doc = load_yaml(cat.read(f_uri).decode("utf-8", errors="replace"))
-                except Exception:
+                except Exception as exc:
+                    warnings.append(f"skipped {fname}: failed to read or parse YAML ({type(exc).__name__})")
                     continue
                 if isinstance(doc, dict):
                     items.append(
@@ -2859,11 +2928,14 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                             "created_by": doc.get("created_by"),
                         }
                     )
+                else:
+                    warnings.append(f"skipped {fname}: YAML root must be a mapping")
         items.sort(key=lambda x: x["name"])
         return {
             "experiment": exp_canon,
             "writable": not _is_read_only_store(store),
             "saved_filters": items,
+            "warnings": warnings,
             "grant_id": grant.id,
         }
 

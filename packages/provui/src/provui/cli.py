@@ -4,18 +4,51 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from .app import AppConfig, _build_app_from_config
-from .auth import add_user, load_users_file, set_user_password
+from .auth import add_user, delete_user, load_users_file, set_user_password, update_user
+from .broker import CATALOG_ACTIONS, ActionRequest, AllowAllBroker, PermissionBroker
 from .demo import seed_demo
 from .errors import ProvuiError
 from .identity import ROLES
+from .tours import get_tour, list_tours
 
 __all__ = ["build_parser", "main"]
+
+_DEFAULT_PERMISSION_ACTIONS: tuple[str, ...] = (
+    *CATALOG_ACTIONS,
+    "run.read",
+    "run.create",
+    "run.cancel",
+    "evidence.read",
+    "evidence.bodies",
+    "evidence.verify",
+    "evidence.export",
+    "eval.write",
+    "policy.read",
+    "tour.read",
+    "tour.run",
+)
+
+
+def _resolve_repo_root(given: str | None) -> Path:
+    """Resolve the repository root containing allowlisted tours/*/run.sh scripts."""
+    if given:
+        return Path(given).resolve()
+    env_root = os.environ.get("PROVUI_REPO_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).resolve()
+    for base in (Path.cwd().resolve(), Path(__file__).resolve().parent):
+        for cand in (base, *base.parents):
+            if (cand / "tours").is_dir():
+                return cand
+    return Path.cwd().resolve()
 
 
 def _read_password(given: str | None) -> str:
@@ -58,6 +91,76 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
 
     list_cmd = user_sub.add_parser("list", help="List users in a password file without password hashes.")
     list_cmd.add_argument("--file", required=True, help="Path to the YAML or JSON users file.")
+
+    update_cmd = user_sub.add_parser("update", help="Update metadata, roles or groups for an existing user.")
+    update_cmd.add_argument("--file", required=True, help="Path to the YAML or JSON users file.")
+    update_cmd.add_argument("--id", required=True, dest="user_id", help="User ID to update.")
+    update_cmd.add_argument("--actor", default=None, help="Replacement actor email recorded in provrun evidence.")
+    update_cmd.add_argument("--name", default=None, dest="display_name", help="Replacement display name.")
+    update_cmd.add_argument("--org", default=None, help="Replacement default organization or tenant.")
+    update_cmd.add_argument(
+        "--roles",
+        default=None,
+        help=f"Replacement comma-separated stakeholder roles from {', '.join(ROLES)}.",
+    )
+    update_cmd.add_argument(
+        "--groups",
+        default=None,
+        help="Replacement comma-separated group IDs (pass empty string to clear).",
+    )
+
+    delete_cmd = user_sub.add_parser("delete", help="Delete an existing user from a password file.")
+    delete_cmd.add_argument("--file", required=True, help="Path to the YAML or JSON users file.")
+    delete_cmd.add_argument("--id", required=True, dest="user_id", help="User ID to delete.")
+
+    tours_cmd = sub.add_parser("tours", help="List and run allowlisted MahaCata tutorials and tours.")
+    tours_sub = tours_cmd.add_subparsers(dest="tours_command", required=True)
+
+    tours_list_cmd = tours_sub.add_parser("list", help="List allowlisted tutorials and tours.")
+    tours_list_cmd.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root containing tours/*/run.sh scripts (default: auto-detected).",
+    )
+    tours_list_cmd.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    tours_run_cmd = tours_sub.add_parser("run", help="Run one allowlisted tutorial or tour script.")
+    tours_run_cmd.add_argument("tour_id", help="Allowlisted tour ID (see `provu tours list`).")
+    tours_run_cmd.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root containing tours/*/run.sh scripts (default: auto-detected).",
+    )
+    tours_run_cmd.add_argument(
+        "--online",
+        action="store_true",
+        default=False,
+        help="Pass --online when the tour script supports live services.",
+    )
+
+    perms_cmd = sub.add_parser(
+        "permissions",
+        help="Evaluate effective PermissionBroker decision(s) for a user in a users file.",
+    )
+    perms_cmd.add_argument("--users", required=True, help="Path to the YAML or JSON users file.")
+    perms_cmd.add_argument("--id", required=True, dest="user_id", help="User ID to evaluate permissions for.")
+    perms_cmd.add_argument(
+        "--action",
+        default=None,
+        help="Optional single action to evaluate (omit to evaluate the full standard action matrix).",
+    )
+    perms_cmd.add_argument(
+        "--resource",
+        default="*",
+        help="Resource URI or scope to evaluate (default: '*').",
+    )
+    perms_cmd.add_argument(
+        "--read-only",
+        action="store_true",
+        default=False,
+        help="Evaluate catalog effective permissions assuming a read-only backing store.",
+    )
+    perms_cmd.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     serve_cmd = sub.add_parser("serve", help="Run the provui FastAPI server with Uvicorn.")
     serve_cmd.add_argument("--users", default=None, help="Users file path (overrides PROVUI_USERS_FILE).")
@@ -216,6 +319,112 @@ def main(
                     roles_text = ",".join(rec.principal.roles)
                     print(f"{uid}\t{rec.principal.actor}\t{rec.principal.org}\t{roles_text}")
                 return 0
+            if args.user_command == "update":
+                if (
+                    args.actor is None
+                    and args.display_name is None
+                    and args.org is None
+                    and args.roles is None
+                    and args.groups is None
+                ):
+                    raise ProvuiError(
+                        "provide at least one field to update (--actor, --name, --org, --roles or --groups)"
+                    )
+                roles_val = [r.strip() for r in args.roles.split(",") if r.strip()] if args.roles is not None else None
+                groups_val = (
+                    [g.strip() for g in args.groups.split(",") if g.strip()] if args.groups is not None else None
+                )
+                record = update_user(
+                    Path(args.file),
+                    args.user_id,
+                    actor=args.actor,
+                    display_name=args.display_name,
+                    org=args.org,
+                    roles=roles_val,
+                    groups=groups_val,
+                )
+                print(f"updated user {record.principal.id} ({record.principal.actor})")
+                return 0
+            if args.user_command == "delete":
+                removed = delete_user(Path(args.file), args.user_id)
+                print(f"deleted user {removed.principal.id}")
+                return 0
+        if args.command == "tours":
+            repo_root = _resolve_repo_root(args.repo_root)
+            if args.tours_command == "list":
+                rows: list[dict[str, object]] = []
+                for entry in list_tours():
+                    script_path = (repo_root / entry.script).resolve()
+                    available = script_path.is_relative_to(repo_root) and script_path.is_file()
+                    rows.append({**entry.as_dict(), "available": available})
+                if args.as_json:
+                    print(json.dumps({"repo_root": str(repo_root), "tours": rows}, indent=2))
+                else:
+                    for row in rows:
+                        status = "available" if row["available"] else "missing"
+                        print(f"{row['id']}\t{row['kind']}\t{row['package']}\t{status}\t{row['title']}")
+                return 0
+            if args.tours_command == "run":
+                entry = get_tour(args.tour_id)
+                if entry is None:
+                    raise ProvuiError(f"unknown tour {args.tour_id!r}")
+                if args.online and not entry.supports_online:
+                    raise ProvuiError(f"tour {args.tour_id!r} does not support --online mode")
+                script_path = (repo_root / entry.script).resolve()
+                if not script_path.is_relative_to(repo_root) or not script_path.is_file():
+                    raise ProvuiError(f"tour script not found: {entry.script} under {repo_root}")
+                cmd = ["bash", str(script_path)]
+                if args.online:
+                    cmd.append("--online")
+                proc = subprocess.run(cmd, cwd=str(repo_root), check=False)
+                return int(proc.returncode)
+        if args.command == "permissions":
+            users = load_users_file(Path(args.users))
+            if args.user_id not in users:
+                raise ProvuiError(f"no user {args.user_id!r} in {args.users}")
+            principal = users[args.user_id].principal
+            broker: PermissionBroker = AllowAllBroker()
+            resource = args.resource
+            actions = (args.action,) if args.action else _DEFAULT_PERMISSION_ACTIONS
+            decisions: list[dict[str, object]] = []
+            for act in actions:
+                grant = broker.decide_action(ActionRequest(principal=principal, action=act, resource=resource))
+                decisions.append(
+                    {
+                        "action": act,
+                        "resource": resource,
+                        "decision": grant.decision,
+                        "granted": grant.granted,
+                        "reason": grant.reason,
+                        "policy": grant.policy,
+                        "grant_id": grant.id,
+                    }
+                )
+            effective = [
+                s.as_dict()
+                for s in broker.effective_permissions(resource, principal.roles, read_only=bool(args.read_only))
+            ]
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "broker": broker.name,
+                            "principal": principal.as_dict(),
+                            "resource": resource,
+                            "decisions": decisions,
+                            "effective": effective,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(
+                    f"user={principal.id} org={principal.org} roles={','.join(principal.roles)} "
+                    f"broker={broker.name} resource={resource}"
+                )
+                for item in decisions:
+                    print(f"{item['action']}\t{item['decision']}\t{item['policy']}\t{item['reason']}")
+            return 0
         if args.command == "serve":
             return _run_serve(args)
         if args.command == "seed-demo":

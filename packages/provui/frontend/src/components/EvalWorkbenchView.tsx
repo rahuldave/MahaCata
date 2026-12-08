@@ -827,10 +827,11 @@ export function EvalWorkbenchView({
   const assessmentsByRun = useMemo(() => {
     const map = new Map<string, EvalAssessment[]>();
     for (const a of assessmentsData?.assessments ?? []) {
-      if (a.target_kind !== "run") continue;
-      const list = map.get(a.target_id) ?? [];
+      const parentRunId = a.target_kind === "run" ? a.target_id : a.run_id;
+      if (!parentRunId) continue;
+      const list = map.get(parentRunId) ?? [];
       list.push(a);
-      map.set(a.target_id, list);
+      map.set(parentRunId, list);
     }
     return map;
   }, [assessmentsData?.assessments]);
@@ -2161,6 +2162,14 @@ export function EvalWorkbenchView({
                           key={a.id}
                           className="inline-flex items-center gap-1.5 rounded-full border border-slate-700 bg-slate-800/80 px-2.5 py-0.5 text-xs text-slate-200"
                         >
+                          {a.target_kind === "span" && (
+                            <span
+                              title={`Span ${a.target_id}`}
+                              className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300"
+                            >
+                              span:{a.target_id.slice(0, 8)}
+                            </span>
+                          )}
                           <span className="font-semibold text-indigo-300">{a.name}</span>
                           <span>=</span>
                           <span className="font-mono">{String(a.value)}</span>

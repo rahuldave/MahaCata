@@ -9,13 +9,15 @@ bundled price table without network calls.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import yaml
 from provcat import Catalog, NotFound, ProvcatError, UriError, parse
+from provcat.uri import _SAFE as _URI_SAFE
 from provevi.events import sha256_bytes
 from provevi.telemetry import load_yaml
 
@@ -26,11 +28,19 @@ __all__ = [
     "ModelEndpoint",
     "ModelManifest",
     "ModelResolver",
+    "list_agents",
+    "list_models",
     "parse_agent_manifest",
     "parse_model_manifest",
+    "read_agent",
+    "read_model",
     "write_agent",
     "write_model",
 ]
+
+_PLACEHOLDER_RE = re.compile(r"^\{[a-z_][a-z0-9_]*\}$")
+_MAX_MANIFEST_SCAN = 500
+_MAX_SCHEME_VISITS = 2000
 
 _VALID_PROVIDERS = frozenset({"anthropic", "openai", "azure-foundry", "aws-bedrock", "gcp-vertex", "local"})
 _VALID_BACKENDS = frozenset({"litellm", "pydantic-ai"})
@@ -190,6 +200,33 @@ class ModelManifest:
             self.uri: entry,
         }
 
+    def to_dict(
+        self,
+    ) -> dict[str, Any]:  # JSON-safe manifest dictionary
+        """Serialize this model manifest to a plain dictionary."""
+        return {
+            "uri": self.uri,
+            "provider": self.provider,
+            "pinned_model_id": self.pinned_model_id,
+            "backend": self.backend,
+            "endpoint": {
+                "kind": self.endpoint.kind,
+                "base_url": self.endpoint.base_url,
+                "region": self.endpoint.region,
+                "deployment_name": self.endpoint.deployment_name,
+                "api_version": self.endpoint.api_version,
+                "credential_ref": self.endpoint.credential_ref,
+            },
+            "limits": dict(self.limits),
+            "pricing_usd_per_1m": dict(self.pricing_usd_per_1m),
+            "policy": {
+                "allowed_envs": list(self.allowed_envs),
+                "data_classification_max": self.data_classification_max,
+            },
+            "pinned_uri": self.pinned_uri,
+            "sha256": self.sha256,
+        }
+
 
 @dataclass(frozen=True)
 class AgentManifest:
@@ -204,6 +241,22 @@ class AgentManifest:
     limits: dict[str, Any] = field(default_factory=dict)  # Execution limits
     pinned_uri: str = ""  # Resolved pinned catalog URI
     sha256: str = ""  # SHA-256 of the raw agent.yaml bytes
+
+    def to_dict(
+        self,
+    ) -> dict[str, Any]:  # JSON-safe manifest dictionary
+        """Serialize this agent manifest to a plain dictionary."""
+        return {
+            "uri": self.uri,
+            "model": self.model,
+            "system_prompt": self.system_prompt,
+            "skills": list(self.skills),
+            "tools": list(self.tools),
+            "output_schema": dict(self.output_schema) if self.output_schema is not None else None,
+            "limits": dict(self.limits),
+            "pinned_uri": self.pinned_uri,
+            "sha256": self.sha256,
+        }
 
 
 def parse_model_manifest(
@@ -400,6 +453,185 @@ def write_agent(
     manifest = parse_agent_manifest(raw_bytes, uri=folder_uri)
     pinned = _write_manifest_bytes(catalog, folder_uri, file_uri, raw_bytes, message)
     return pinned, manifest.sha256
+
+
+def _scheme_static_root(spec: Any) -> str | None:
+    """Return the static physical URI prefix before the first placeholder segment of a SchemeSpec."""
+    parts = list(getattr(spec, "parts", ()) or ())
+    target = str(getattr(spec, "target", "") or "").split("?", 1)[0]
+    default_ref = getattr(spec, "ref", None)
+    if parts and target and "{ref}" in target and isinstance(default_ref, str) and "{" not in default_ref:
+        target = target.replace("{ref}", default_ref)
+    if "://" not in target or "{" not in target:
+        return None
+    scheme_part, rest = target.split("://", 1)
+    if "{" in scheme_part or "}" in scheme_part:
+        return None
+    authority, sep, path_part = rest.partition("/")
+    if not sep or "{" in authority or "}" in authority:
+        return None
+    prefix_segs: list[str] = []
+    for seg in path_part.split("/"):
+        if "{" in seg or "}" in seg:
+            if not _PLACEHOLDER_RE.fullmatch(seg):
+                return None
+            break
+        if seg:
+            prefix_segs.append(seg)
+    if not authority:
+        static_root = f"{scheme_part}:///{'/'.join(prefix_segs)}" if prefix_segs else f"{scheme_part}://"
+    else:
+        static_root = (
+            f"{scheme_part}://{authority}/{'/'.join(prefix_segs)}" if prefix_segs else f"{scheme_part}://{authority}"
+        )
+    try:
+        parse(static_root)
+    except UriError:
+        return None
+    return static_root
+
+
+def _discover_manifest_folders(catalog: Catalog, scheme: str, filename: str) -> list[str]:
+    """Discover sorted logical folder URIs under ``scheme://`` containing ``filename``."""
+    fs = catalog.fs(register=False)
+    found: set[str] = set()
+    candidate_roots: list[str] = []
+
+    def _record(folder_uri: str) -> None:
+        """Normalize and record one discovered manifest folder URI."""
+        if len(found) >= _MAX_MANIFEST_SCAN:
+            return
+        try:
+            parsed = parse(folder_uri)
+        except UriError:
+            return
+        if parsed.scheme != scheme or not parsed.authority or not parsed.segments:
+            return
+        found.add(str(parsed.without_selector()).rstrip("/"))
+
+    # 1. Explicit resolver entries matching scheme
+    entries = getattr(catalog.resolver, "entries", None) or {}
+    for key in sorted(entries.keys()):
+        if not key or key[0] != scheme or len(key) < 2:
+            continue
+        encoded = f"{scheme}://" + "/".join(quote(seg, safe=_URI_SAFE) for seg in key[1:])
+        if encoded.endswith(f"/{filename}"):
+            _record(encoded[: -(len(filename) + 1)])
+        else:
+            candidate_roots.append(encoded)
+
+    # 2. Scheme template roots descended through parts
+    specs = getattr(catalog.resolver, "specs", None) or {}
+    spec = specs.get(scheme)
+    if spec is not None:
+        parts = tuple(getattr(spec, "parts", ()) or ())
+        static_root = _scheme_static_root(spec)
+        tenant_part = getattr(spec, "tenant", None)
+        if parts and static_root is not None:
+            depth = len(parts)
+            stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
+            visits = 0
+            while stack and visits < _MAX_SCHEME_VISITS:
+                visits += 1
+                cur_uri, collected = stack.pop()
+                if len(collected) == depth:
+                    logical = f"{scheme}://" + "/".join(quote(seg, safe=_URI_SAFE) for seg in collected)
+                    candidate_roots.append(logical)
+                    continue
+                try:
+                    children = catalog.list(cur_uri)
+                except (ProvcatError, OSError):
+                    continue
+                part_name = parts[len(collected)]
+                for child in children:
+                    if not child.uri.segments:
+                        continue
+                    seg = child.uri.segments[-1]
+                    if seg == ".provcat":
+                        continue
+                    if catalog.tenant is not None and tenant_part == part_name and seg != catalog.tenant:
+                        continue
+                    next_parts = (*collected, seg)
+                    if len(next_parts) < depth and child.kind != "folder":
+                        continue
+                    stack.append((str(child.uri), next_parts))
+
+    # 3. Recursively search each candidate root for filename
+    seen_roots: set[str] = set()
+    for root_uri in candidate_roots:
+        if root_uri in seen_roots:
+            continue
+        seen_roots.add(root_uri)
+        if len(found) >= _MAX_MANIFEST_SCAN:
+            break
+        try:
+            paths = fs.find(root_uri, maxdepth=8)
+        except (ProvcatError, OSError):
+            continue
+        for raw_path in sorted(paths):
+            if "/.provcat/" in raw_path or raw_path.endswith("/.provcat"):
+                continue
+            clean = raw_path.split("?", 1)[0].rstrip("/")
+            if clean.endswith(f"/{filename}"):
+                _record(clean[: -(len(filename) + 1)])
+
+    return sorted(found)
+
+
+def read_model(
+    catalog: Catalog,  # Open provcat Catalog holding model:// manifests
+    uri: str,  # Logical model:// folder or model.yaml URI (optionally pinned with ?at=...)
+) -> ModelManifest:  # Validated ModelManifest without active-environment filtering
+    """Read and parse one ``model://`` manifest from the catalog across any environment."""
+    if not isinstance(uri, str) or not uri.startswith("model://"):
+        raise RunSettingError(f"model URI must start with model://; got {uri!r}")
+    try:
+        pinned = catalog.fs(register=False).pin(uri)
+    except (ProvcatError, FileNotFoundError) as e:
+        raise RunSettingError(f"cannot pin model {uri!r}: {e}") from e
+    raw = _read_manifest_bytes(catalog, pinned, "model.yaml")
+    return parse_model_manifest(raw, uri=uri, pinned_uri=pinned)
+
+
+def read_agent(
+    catalog: Catalog,  # Open provcat Catalog holding agent:// manifests
+    uri: str,  # Logical agent:// folder or agent.yaml URI (optionally pinned with ?at=...)
+) -> AgentManifest:  # Validated AgentManifest without eager dependency resolution
+    """Read and parse one ``agent://`` manifest from the catalog without resolving linked URIs."""
+    if not isinstance(uri, str) or not uri.startswith("agent://"):
+        raise RunSettingError(f"agent URI must start with agent://; got {uri!r}")
+    try:
+        pinned = catalog.fs(register=False).pin(uri)
+    except (ProvcatError, FileNotFoundError) as e:
+        raise RunSettingError(f"cannot pin agent {uri!r}: {e}") from e
+    raw = _read_manifest_bytes(catalog, pinned, "agent.yaml")
+    return parse_agent_manifest(raw, uri=uri, pinned_uri=pinned)
+
+
+def list_models(
+    catalog: Catalog,  # Open provcat Catalog whose model:// scheme is scanned
+) -> list[ModelManifest]:  # Validated ModelManifest entries ordered by URI
+    """Discover and parse all ``model://`` manifests configured in ``catalog``."""
+    out: list[ModelManifest] = []
+    for folder_uri in _discover_manifest_folders(catalog, "model", "model.yaml"):
+        try:
+            out.append(read_model(catalog, folder_uri))
+        except (RunSettingError, ProvcatError, OSError):
+            continue
+    return out
+
+
+def list_agents(
+    catalog: Catalog,  # Open provcat Catalog whose agent:// scheme is scanned
+) -> list[AgentManifest]:  # Validated AgentManifest entries ordered by URI
+    """Discover and parse all ``agent://`` manifests configured in ``catalog``."""
+    out: list[AgentManifest] = []
+    for folder_uri in _discover_manifest_folders(catalog, "agent", "agent.yaml"):
+        try:
+            out.append(read_agent(catalog, folder_uri))
+        except (RunSettingError, ProvcatError, OSError):
+            continue
+    return out
 
 
 class ModelResolver:

@@ -547,19 +547,22 @@ class JobSupervisor:
         app_uri: str | None = None,  # Optional cataloged app:// URI
         experiment_uri: str | None = None,  # Optional experiment:// URI
         parent_run: str | None = None,  # Optional parent run ID
+        profile_pin: str | None = None,  # Optional resolved profile:// pin forwarded to run_agent
         mock_response: str | None = None,  # Optional offline mock response for litellm runs
         live_level: str | None = "bodies",  # Live telemetry visibility level, or None for no live feed
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
     ) -> JobRecord:  # Enqueued or newly started JobRecord
         """Persist a queued kind=run job, write its spec file and dispatch if capacity allows."""
         agent_block = run_file_dict.get("agent") if isinstance(run_file_dict, Mapping) else {}
-        summary_params = {
+        summary_params: dict[str, Any] = {
             "agent": agent_block.get("name") if isinstance(agent_block, Mapping) else None,
             "model": agent_block.get("model") if isinstance(agent_block, Mapping) else None,
             "backend": agent_block.get("backend") if isinstance(agent_block, Mapping) else None,
             "live_level": live_level,
             "mock": mock_response is not None,
         }
+        if profile_pin:
+            summary_params["profile_pin"] = profile_pin
         # Hold _lock across create_job + spec.json write so dispatch() never sees a missing spec file.
         with self._lock:
             rec = self.store.create_job(
@@ -575,6 +578,7 @@ class JobSupervisor:
             spec_payload = {
                 "run_file": dict(run_file_dict),
                 "parent_run": parent_run,
+                "profile_pin": profile_pin,
                 "mock_response": mock_response,
                 "live_level": live_level,
             }
@@ -629,6 +633,7 @@ class JobSupervisor:
         mode: str | None = None,  # Optional evidence mode override
         bundle_scheme: str | None = None,  # Optional bundle scheme override
         skip_existing: bool | None = None,  # Optional idempotent gap-fill override
+        profile_pin: str | None = None,  # Optional resolved profile:// pin forwarded to run_sweep
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
     ) -> JobRecord:  # Enqueued or newly started sweep JobRecord
         """Persist a queued kind=sweep job, write its spec file and dispatch if capacity allows."""
@@ -636,7 +641,7 @@ class JobSupervisor:
             raise ProvuiError("sweep jobs require a configured SQLite evidence database")
         setups = sweep_dict.get("setups") if isinstance(sweep_dict, Mapping) else []
         questions = sweep_dict.get("questions") if isinstance(sweep_dict, Mapping) else []
-        summary_params = {
+        summary_params: dict[str, Any] = {
             "setups": len(setups) if isinstance(setups, list) else 0,
             "questions": len(questions) if isinstance(questions, list) else 0,
             "skip_existing": skip_existing
@@ -644,6 +649,8 @@ class JobSupervisor:
             else bool(sweep_dict.get("skip_existing", True)),
             "mode": mode,
         }
+        if profile_pin:
+            summary_params["profile_pin"] = profile_pin
         with self._lock:
             rec = self.store.create_job(
                 "sweep",
@@ -661,6 +668,7 @@ class JobSupervisor:
                 "mode": mode,
                 "bundle_scheme": bundle_scheme,
                 "skip_existing": skip_existing,
+                "profile_pin": profile_pin,
             }
             spec_path = job_dir / "spec.json"
             spec_path.write_text(json.dumps(spec_payload, sort_keys=True), encoding="utf-8")

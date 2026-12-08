@@ -34,6 +34,8 @@ __all__ = [
     "SweepResult",
     "SweepSetup",
     "SweepSpec",
+    "build_sweep_dag",
+    "format_sweep_dag_mermaid",
     "lint_sweep_spec",
     "run_judge_pass",
     "run_judge_pass_sync",
@@ -156,6 +158,89 @@ def topological_questions(
     if len(ordered) != len(questions):
         raise RunFileError("sweep questions contain a circular depends_on cycle")
     return ordered
+
+
+def _mermaid_node_id(question_id: str) -> str:
+    """Convert a question ID into a valid Mermaid flowchart node identifier."""
+    safe = re.sub(r"[^A-Za-z0-9_]", "_", question_id)
+    if not safe or safe[0].isdigit():
+        safe = f"q_{safe}"
+    return safe
+
+
+def build_sweep_dag(
+    spec: SweepSpec,  # Validated sweep specification whose questions form a DAG
+) -> dict[str, Any]:  # Structured DAG mapping with nodes, edges and topological order
+    """Build a structured topological DAG representation with root, dependent and standalone classes."""
+    ordered = topological_questions(spec.questions)
+    dependents_map: dict[str, list[str]] = {q.id: [] for q in ordered}
+    for q in ordered:
+        for dep in q.depends_on:
+            dependents_map[dep].append(q.id)
+
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, str]] = []
+    for q in ordered:
+        has_deps = len(q.depends_on) > 0
+        has_children = len(dependents_map[q.id]) > 0
+        if has_deps:
+            kind = "dependent"
+        elif has_children:
+            kind = "root"
+        else:
+            kind = "standalone"
+        nodes.append(
+            {
+                "id": q.id,
+                "kind": kind,
+                "depends_on": list(q.depends_on),
+                "inputs": [inp.uri for inp in q.inputs],
+            }
+        )
+        for dep in q.depends_on:
+            edges.append({"from": dep, "to": q.id})
+
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "order": [q.id for q in ordered],
+    }
+
+
+def format_sweep_dag_mermaid(
+    spec: SweepSpec,  # Validated sweep specification whose questions form a DAG
+) -> str:  # Mermaid flowchart TD definition with root, dependent and standalone classes
+    """Render a sweep question DAG as a Mermaid ``flowchart TD`` definition."""
+    dag = build_sweep_dag(spec)
+    lines: list[str] = ["flowchart TD"]
+    id_map: dict[str, str] = {}
+    used_ids: set[str] = set()
+    by_kind: dict[str, list[str]] = {"root": [], "dependent": [], "standalone": []}
+
+    for node in dag["nodes"]:
+        qid = node["id"]
+        base_mid = _mermaid_node_id(qid)
+        mid = base_mid
+        suffix = 2
+        while mid in used_ids:
+            mid = f"{base_mid}_{suffix}"
+            suffix += 1
+        used_ids.add(mid)
+        id_map[qid] = mid
+        label = qid.replace('"', "'")
+        lines.append(f'    {mid}["{label}"]')
+        by_kind[node["kind"]].append(mid)
+
+    for edge in dag["edges"]:
+        lines.append(f"    {id_map[edge['from']]} --> {id_map[edge['to']]}")
+
+    lines.append("    classDef root fill:#dcfce7,stroke:#16a34a,color:#14532d")
+    lines.append("    classDef dependent fill:#dbeafe,stroke:#2563eb,color:#1e3a8a")
+    lines.append("    classDef standalone fill:#f1f5f9,stroke:#64748b,color:#1e293b")
+    for kind in ("root", "dependent", "standalone"):
+        if by_kind[kind]:
+            lines.append(f"    class {','.join(by_kind[kind])} {kind}")
+    return "\n".join(lines)
 
 
 def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> tuple[SweepSetup, ...]:
@@ -599,6 +684,7 @@ def _find_existing_cell_run(
     env: str | None = None,
     agent_spec: AgentSpec | None = None,
     project: str | None = None,
+    profile_pin: str | None = None,
     expected_agent_pinned: str | None = None,
     expected_agent_sha: str | None = None,
 ) -> dict[str, Any] | None:
@@ -621,8 +707,29 @@ def _find_existing_cell_run(
             exp_sha256 = pinned_exp.sha256
         except Exception:
             return None
-    raw_owner = project if project is not None else app
-    canon_project = raw_owner.split("?", 1)[0].rstrip("/") if isinstance(raw_owner, str) and raw_owner else None
+    canon_app = app.split("?", 1)[0].rstrip("/") if isinstance(app, str) and app else None
+    if project is not None:
+        canon_project = project.split("?", 1)[0].rstrip("/") if isinstance(project, str) and project else None
+    elif canon_app is not None:
+        from provcat import UriError, parse
+
+        canon_project = canon_app
+        try:
+            parsed_app = parse(canon_app)
+            if parsed_app.scheme == "app" and parsed_app.authority and len(parsed_app.segments) == 4:
+                app_row = store.app(canon_app)
+                if (
+                    app_row is not None
+                    and isinstance(app_row.get("project_uri"), str)
+                    and app_row["project_uri"].strip()
+                ):
+                    canon_project = app_row["project_uri"].strip().split("?", 1)[0].rstrip("/")
+                else:
+                    canon_project = f"project://{parsed_app.authority}/{'/'.join(parsed_app.segments[:3])}"
+        except UriError:
+            pass
+    else:
+        canon_project = None
 
     # Resolve current pins AND content digests for inputs, model://, prompt://, and instructions prompt://
     # so moving or unversioned file:// catalog assets never reuse a stale run from an older revision.
@@ -681,6 +788,10 @@ def _find_existing_cell_run(
         if exp_sha256 is not None and row.get("experiment_sha256") != exp_sha256:
             continue
         if row.get("project_uri") != canon_project:
+            continue
+        if row.get("app_uri") != canon_app:
+            continue
+        if row.get("profile_pin") != profile_pin:
             continue
         if row.get("mode") != mode:
             continue
@@ -812,8 +923,9 @@ async def run_sweep(
     mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
     bundle_scheme: str | None = None,  # Optional bundle scheme override
     policy: Any = None,  # Optional operator TelemetryPolicy or file path
-    app: str | None = None,  # Optional legacy app:// URI override
+    app: str | None = None,  # Optional legacy or 5-segment app:// URI override
     project: str | None = None,  # Optional cataloged project:// URI override
+    profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on sweep runs
     skip_existing: bool | None = None,  # Override spec.skip_existing when not None
     on_cell: Callable[[SweepCellResult], None] | None = None,  # Optional callback after each cell
 ) -> SweepResult:  # Aggregated sweep outcome
@@ -830,6 +942,7 @@ async def run_sweep(
         policy=policy,
         app=app,
         project=project,
+        profile_pin=profile_pin,
         skip_existing=skip_existing,
         on_cell=on_cell,
     ).execute()
