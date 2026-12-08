@@ -9,10 +9,13 @@ bundled price table without network calls.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
-from provcat import Catalog, NotFound, ProvcatError, parse
+import yaml
+from provcat import Catalog, NotFound, ProvcatError, UriError, parse
 from provevi.events import sha256_bytes
 from provevi.telemetry import load_yaml
 
@@ -23,11 +26,41 @@ __all__ = [
     "ModelEndpoint",
     "ModelManifest",
     "ModelResolver",
+    "parse_agent_manifest",
+    "parse_model_manifest",
+    "write_agent",
+    "write_model",
 ]
 
 _VALID_PROVIDERS = frozenset({"anthropic", "openai", "azure-foundry", "aws-bedrock", "gcp-vertex", "local"})
+_VALID_BACKENDS = frozenset({"litellm", "pydantic-ai"})
 _VALID_ENDPOINT_KINDS = frozenset({"direct", "azure_foundry", "bedrock", "vertex", "openai_compatible"})
 _VALID_CRED_PREFIXES = ("env:", "vault:", "role:")
+
+
+def _check_base_url(raw: Any, where: str) -> str | None:
+    """Validate optional endpoint base_url as http(s) without embedded credentials."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise RunSettingError(f"{where}: base_url must be null or a non-empty http(s) URL")
+    url = raw.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RunSettingError(f"{where}: base_url {url!r} must use http:// or https:// with a host")
+    if parsed.username is not None or parsed.password is not None:
+        raise RunSettingError(f"{where}: base_url must not contain embedded credentials")
+    return url
+
+
+def _check_opt_str(raw: Any, field_name: str, where: str) -> str | None:
+    """Validate an optional string field on a manifest."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise RunSettingError(f"{where}: {field_name} must be null or a string")
+    stripped = raw.strip()
+    return stripped or None
 
 
 def _check_credential_ref(ref: Any, where: str) -> str | None:
@@ -100,12 +133,16 @@ class ModelEndpoint:
         if kind not in _VALID_ENDPOINT_KINDS:
             raise RunSettingError(f"{where}: endpoint.kind must be one of {sorted(_VALID_ENDPOINT_KINDS)}")
         cred = _check_credential_ref(doc.get("credential_ref"), f"{where}.endpoint")
+        base_url = _check_base_url(doc.get("base_url"), f"{where}.endpoint")
+        region = _check_opt_str(doc.get("region"), "region", f"{where}.endpoint")
+        deployment_name = _check_opt_str(doc.get("deployment_name"), "deployment_name", f"{where}.endpoint")
+        api_version = _check_opt_str(doc.get("api_version"), "api_version", f"{where}.endpoint")
         return cls(
             kind=kind,
-            base_url=doc.get("base_url") if isinstance(doc.get("base_url"), str) else None,
-            region=doc.get("region") if isinstance(doc.get("region"), str) else None,
-            deployment_name=doc.get("deployment_name") if isinstance(doc.get("deployment_name"), str) else None,
-            api_version=doc.get("api_version") if isinstance(doc.get("api_version"), str) else None,
+            base_url=base_url,
+            region=region,
+            deployment_name=deployment_name,
+            api_version=api_version,
             credential_ref=cred,
         )
 
@@ -169,6 +206,202 @@ class AgentManifest:
     sha256: str = ""  # SHA-256 of the raw agent.yaml bytes
 
 
+def parse_model_manifest(
+    raw: bytes | str,  # Raw UTF-8 YAML bytes or text of a model.yaml manifest
+    *,
+    uri: str,  # Canonical logical model:// URI
+    pinned_uri: str = "",  # Optional resolved pinned catalog URI
+) -> ModelManifest:  # Validated ModelManifest without active-environment filtering
+    """Parse and validate ``model.yaml`` bytes into a ``ModelManifest`` without checking an active env."""
+    raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
+    try:
+        doc = load_yaml(raw_bytes.decode("utf-8"))
+    except Exception as e:
+        raise RunSettingError(f"model {uri!r}: invalid model.yaml: {e}") from e
+    if not isinstance(doc, dict):
+        raise RunSettingError(f"model {uri!r}: model.yaml must be a mapping")
+    provider = str(doc.get("provider") or "").strip()
+    if provider not in _VALID_PROVIDERS:
+        raise RunSettingError(f"model {uri!r}: provider must be one of {sorted(_VALID_PROVIDERS)}")
+    pinned_model_id = str(doc.get("pinned_model_id") or "").strip()
+    if not pinned_model_id:
+        raise RunSettingError(f"model {uri!r}: pinned_model_id must be a non-empty string")
+    backend = str(doc.get("backend") or "litellm").strip()
+    if backend not in _VALID_BACKENDS:
+        raise RunSettingError(f"model {uri!r}: backend must be one of {sorted(_VALID_BACKENDS)}")
+    endpoint = ModelEndpoint.from_dict(doc.get("endpoint"), f"model {uri!r}")
+    limits_raw = doc.get("limits") if doc.get("limits") is not None else {}
+    if not isinstance(limits_raw, dict):
+        raise RunSettingError(f"model {uri!r}: limits must be a mapping")
+    limits: dict[str, int] = {}
+    for k, v in limits_raw.items():
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            raise RunSettingError(f"model {uri!r}: limits.{k} must be a non-negative integer")
+        limits[str(k)] = v
+    pricing_raw = doc.get("pricing_usd_per_1m") if doc.get("pricing_usd_per_1m") is not None else {}
+    if not isinstance(pricing_raw, dict):
+        raise RunSettingError(f"model {uri!r}: pricing_usd_per_1m must be a mapping")
+    pricing: dict[str, float] = {}
+    for k, v in pricing_raw.items():
+        if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v < 0:
+            raise RunSettingError(f"model {uri!r}: pricing_usd_per_1m.{k} must be a non-negative number")
+        pricing[str(k)] = float(v)
+    policy_raw = doc.get("policy") if doc.get("policy") is not None else {}
+    if not isinstance(policy_raw, dict):
+        raise RunSettingError(f"model {uri!r}: policy must be a mapping")
+    allowed_raw = policy_raw.get("allowed_envs") if policy_raw.get("allowed_envs") is not None else []
+    if not isinstance(allowed_raw, list) or not all(isinstance(x, str) and x.strip() for x in allowed_raw):
+        raise RunSettingError(f"model {uri!r}: policy.allowed_envs must be a list of env names")
+    allowed_envs = tuple(x.strip() for x in allowed_raw)
+    classification = _check_opt_str(
+        policy_raw.get("data_classification_max"),
+        "policy.data_classification_max",
+        f"model {uri!r}",
+    )
+    return ModelManifest(
+        uri=str(doc.get("uri") or uri.split("?", 1)[0]),
+        provider=provider,
+        pinned_model_id=pinned_model_id,
+        backend=backend,
+        endpoint=endpoint,
+        limits=limits,
+        pricing_usd_per_1m=pricing,
+        allowed_envs=allowed_envs,
+        data_classification_max=classification,
+        pinned_uri=pinned_uri,
+        sha256=sha256_bytes(raw_bytes),
+    )
+
+
+def parse_agent_manifest(
+    raw: bytes | str,  # Raw UTF-8 YAML bytes or text of an agent.yaml manifest
+    *,
+    uri: str,  # Canonical logical agent:// URI
+    pinned_uri: str = "",  # Optional resolved pinned catalog URI
+) -> AgentManifest:  # Validated AgentManifest without eager dependency resolution
+    """Parse and validate ``agent.yaml`` bytes into an ``AgentManifest`` without resolving linked URIs."""
+    raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
+    try:
+        doc = load_yaml(raw_bytes.decode("utf-8"))
+    except Exception as e:
+        raise RunSettingError(f"agent {uri!r}: invalid agent.yaml: {e}") from e
+    if not isinstance(doc, dict):
+        raise RunSettingError(f"agent {uri!r}: agent.yaml must be a mapping")
+    model = doc.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise RunSettingError(f"agent {uri!r}: model must be a non-empty string")
+    skills_raw = doc.get("skills") if doc.get("skills") is not None else []
+    if not isinstance(skills_raw, list) or not all(isinstance(s, str) and s.strip() for s in skills_raw):
+        raise RunSettingError(f"agent {uri!r}: skills must be a list of URI strings")
+    tools_raw = doc.get("tools") if doc.get("tools") is not None else []
+    if not isinstance(tools_raw, list) or not all(isinstance(t, str) and t.strip() for t in tools_raw):
+        raise RunSettingError(f"agent {uri!r}: tools must be a list of tool names")
+    output_schema = doc.get("output_schema")
+    if output_schema is not None and not isinstance(output_schema, dict):
+        raise RunSettingError(f"agent {uri!r}: output_schema must be a mapping")
+    limits_raw = doc.get("limits") if doc.get("limits") is not None else {}
+    if not isinstance(limits_raw, dict):
+        raise RunSettingError(f"agent {uri!r}: limits must be a mapping")
+    sys_prompt = doc.get("system_prompt")
+    if sys_prompt is not None and not isinstance(sys_prompt, str):
+        raise RunSettingError(f"agent {uri!r}: system_prompt must be a string")
+    return AgentManifest(
+        uri=str(doc.get("uri") or uri.split("?", 1)[0]),
+        model=model.strip(),
+        system_prompt=sys_prompt,
+        skills=tuple(s.strip() for s in skills_raw),
+        tools=tuple(t.strip() for t in tools_raw),
+        output_schema=output_schema,
+        limits=dict(limits_raw),
+        pinned_uri=pinned_uri,
+        sha256=sha256_bytes(raw_bytes),
+    )
+
+
+def _split_manifest_folder_and_file(uri: str, scheme: str, filename: str) -> tuple[str, str, str]:
+    """Validate an unpinned logical manifest URI and return ``(org, folder_uri, file_uri)``."""
+    if not isinstance(uri, str) or not uri.startswith(f"{scheme}://"):
+        raise RunSettingError(f"{uri!r} must start with {scheme}://")
+    if "?" in uri:
+        raise RunSettingError(f"{uri}: write requires an unpinned {scheme}:// URI without ?at= selector")
+    try:
+        parsed = parse(uri)
+    except UriError as exc:
+        raise RunSettingError(f"{uri!r} is not a valid {scheme}:// URI: {exc}") from exc
+    if not parsed.authority or not parsed.segments:
+        raise RunSettingError(f"{uri}: a {scheme}:// URI must include an org and path segments")
+    clean_base = str(parsed).rstrip("/")
+    last = parsed.segments[-1]
+    if last.lower().endswith((".yaml", ".yml")):
+        if last != filename:
+            raise RunSettingError(f"{uri}: manifest URI must name the folder or {filename}")
+        folder = clean_base[: -(len(filename) + 1)]
+        parsed_folder = parse(folder)
+        if not parsed_folder.authority or not parsed_folder.segments:
+            raise RunSettingError(f"{uri}: a {scheme}:// URI must include an org and path segments")
+    else:
+        folder = clean_base
+    return parsed.authority, folder, f"{folder}/{filename}"
+
+
+def _write_manifest_bytes(catalog: Catalog, folder_uri: str, file_uri: str, raw_bytes: bytes, message: str) -> str:
+    """Write manifest bytes and commit the folder when the backing store supports commits."""
+    resolved = catalog.resolve(file_uri).physical
+    store = catalog.stores.get(resolved.scheme)
+    fs = catalog.fs(register=False)
+    if store is not None and callable(getattr(store, "commit", None)):
+        with fs.transaction(commit_folder=folder_uri, message=message) as txn:
+            with fs.open(file_uri, "wb") as fh:
+                fh.write(raw_bytes)
+        return txn.committed_uri or folder_uri
+    with fs.open(file_uri, "wb") as fh:
+        fh.write(raw_bytes)
+    try:
+        return fs.pin(folder_uri)
+    except Exception:
+        return folder_uri
+
+
+def write_model(
+    catalog: Catalog,  # Open provcat Catalog used to store model.yaml
+    uri: str,  # Target unpinned model:// folder or model.yaml URI
+    doc: Mapping[str, Any],  # Model manifest mapping to validate and persist
+    *,
+    message: str = "commit model",  # Folder commit message on versioned stores
+) -> tuple[str, str]:  # (committed_or_pinned_uri, sha256)
+    """Validate, write and commit ``model.yaml`` under a ``model://`` folder URI."""
+    if not isinstance(doc, Mapping):
+        raise RunSettingError("model manifest must be a mapping")
+    _, folder_uri, file_uri = _split_manifest_folder_and_file(uri, "model", "model.yaml")
+    payload = dict(doc)
+    payload["uri"] = folder_uri
+    raw_bytes = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).encode("utf-8")
+    manifest = parse_model_manifest(raw_bytes, uri=folder_uri)
+    pinned = _write_manifest_bytes(catalog, folder_uri, file_uri, raw_bytes, message)
+    return pinned, manifest.sha256
+
+
+def write_agent(
+    catalog: Catalog,  # Open provcat Catalog used to store agent.yaml
+    uri: str,  # Target unpinned agent:// folder or agent.yaml URI
+    doc: Mapping[str, Any],  # Agent manifest mapping to validate and persist
+    *,
+    message: str = "commit agent",  # Folder commit message on versioned stores
+) -> tuple[str, str]:  # (committed_or_pinned_uri, sha256)
+    """Validate, write and commit ``agent.yaml`` under an ``agent://`` folder URI."""
+    if not isinstance(doc, Mapping):
+        raise RunSettingError("agent manifest must be a mapping")
+    org, folder_uri, file_uri = _split_manifest_folder_and_file(uri, "agent", "agent.yaml")
+    if org == "observed":
+        raise RunSettingError(f"{uri}: org 'observed' is reserved for SQLite observed agent routes")
+    payload = dict(doc)
+    payload["uri"] = folder_uri
+    raw_bytes = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True).encode("utf-8")
+    manifest = parse_agent_manifest(raw_bytes, uri=folder_uri)
+    pinned = _write_manifest_bytes(catalog, folder_uri, file_uri, raw_bytes, message)
+    return pinned, manifest.sha256
+
+
 class ModelResolver:
     """Resolve and pin ``model://``, ``agent://`` and ``prompt://`` objects through ``provcat``."""
 
@@ -197,56 +430,12 @@ class ModelResolver:
             raise RunSettingError(f"cannot pin model {model_ref!r}: {e}") from e
         _check_strict_pin(catalog, model_ref, pinned, mode, f"model {model_ref!r}")
         raw = _read_manifest_bytes(catalog, pinned, "model.yaml")
-        try:
-            doc = load_yaml(raw.decode("utf-8"))
-        except Exception as e:
-            raise RunSettingError(f"model {model_ref!r}: invalid model.yaml: {e}") from e
-        if not isinstance(doc, dict):
-            raise RunSettingError(f"model {model_ref!r}: model.yaml must be a mapping")
-        provider = str(doc.get("provider") or "").strip()
-        if provider not in _VALID_PROVIDERS:
-            raise RunSettingError(f"model {model_ref!r}: provider must be one of {sorted(_VALID_PROVIDERS)}")
-        pinned_model_id = str(doc.get("pinned_model_id") or "").strip()
-        if not pinned_model_id:
-            raise RunSettingError(f"model {model_ref!r}: pinned_model_id must be a non-empty string")
-        backend = str(doc.get("backend") or "litellm").strip()
-        endpoint = ModelEndpoint.from_dict(doc.get("endpoint"), f"model {model_ref!r}")
-        limits_raw = doc.get("limits") or {}
-        if not isinstance(limits_raw, dict):
-            raise RunSettingError(f"model {model_ref!r}: limits must be a mapping")
-        pricing_raw = doc.get("pricing_usd_per_1m") or {}
-        if not isinstance(pricing_raw, dict):
-            raise RunSettingError(f"model {model_ref!r}: pricing_usd_per_1m must be a mapping")
-        pricing: dict[str, float] = {}
-        for k, v in pricing_raw.items():
-            if not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v < 0:
-                raise RunSettingError(f"model {model_ref!r}: pricing_usd_per_1m.{k} must be a non-negative number")
-            pricing[str(k)] = float(v)
-        policy_raw = doc.get("policy") or {}
-        if not isinstance(policy_raw, dict):
-            raise RunSettingError(f"model {model_ref!r}: policy must be a mapping")
-        allowed_raw = policy_raw.get("allowed_envs") or []
-        if not isinstance(allowed_raw, list) or not all(isinstance(x, str) and x for x in allowed_raw):
-            raise RunSettingError(f"model {model_ref!r}: policy.allowed_envs must be a list of env names")
-        allowed_envs = tuple(allowed_raw)
-        if allowed_envs and env not in allowed_envs:
+        manifest = parse_model_manifest(raw, uri=model_ref, pinned_uri=pinned)
+        if manifest.allowed_envs and env not in manifest.allowed_envs:
             raise RunSettingError(
-                f"model {model_ref!r} is not allowed in env {env!r}; allowed_envs={list(allowed_envs)}"
+                f"model {model_ref!r} is not allowed in env {env!r}; allowed_envs={list(manifest.allowed_envs)}"
             )
-        classification = policy_raw.get("data_classification_max")
-        return ModelManifest(
-            uri=str(doc.get("uri") or model_ref.split("?", 1)[0]),
-            provider=provider,
-            pinned_model_id=pinned_model_id,
-            backend=backend,
-            endpoint=endpoint,
-            limits=dict(limits_raw),
-            pricing_usd_per_1m=pricing,
-            allowed_envs=allowed_envs,
-            data_classification_max=str(classification) if isinstance(classification, str) else None,
-            pinned_uri=pinned,
-            sha256=sha256_bytes(raw),
-        )
+        return manifest
 
     def resolve_agent(
         self,
@@ -255,6 +444,7 @@ class ModelResolver:
         *,
         env: str,  # Active run environment
         mode: str = "lenient",  # "strict" enforces pinned manifests and rejects unversioned file stores
+        validate_model: bool = True,  # When False, skip eager validation of manifest.model (e.g. setup override)
     ) -> AgentManifest:  # Validated AgentManifest
         """Pin and load an ``agent://`` manifest from the catalog."""
         if not isinstance(agent_ref, str) or not agent_ref.startswith("agent://"):
@@ -265,43 +455,11 @@ class ModelResolver:
             raise RunSettingError(f"cannot pin agent {agent_ref!r}: {e}") from e
         _check_strict_pin(catalog, agent_ref, pinned, mode, f"agent {agent_ref!r}")
         raw = _read_manifest_bytes(catalog, pinned, "agent.yaml")
-        try:
-            doc = load_yaml(raw.decode("utf-8"))
-        except Exception as e:
-            raise RunSettingError(f"agent {agent_ref!r}: invalid agent.yaml: {e}") from e
-        if not isinstance(doc, dict):
-            raise RunSettingError(f"agent {agent_ref!r}: agent.yaml must be a mapping")
-        model = doc.get("model")
-        if not isinstance(model, str) or not model.strip():
-            raise RunSettingError(f"agent {agent_ref!r}: model must be a non-empty string")
-        # Validate model ref (and allowed_envs) eagerly when it is a model:// URI.
-        self.resolve_model(catalog, model, env=env, mode=mode)
-        skills_raw = doc.get("skills") or []
-        if not isinstance(skills_raw, list) or not all(isinstance(s, str) for s in skills_raw):
-            raise RunSettingError(f"agent {agent_ref!r}: skills must be a list of URI strings")
-        tools_raw = doc.get("tools") or []
-        if not isinstance(tools_raw, list) or not all(isinstance(t, str) for t in tools_raw):
-            raise RunSettingError(f"agent {agent_ref!r}: tools must be a list of tool names")
-        output_schema = doc.get("output_schema")
-        if output_schema is not None and not isinstance(output_schema, dict):
-            raise RunSettingError(f"agent {agent_ref!r}: output_schema must be a mapping")
-        limits_raw = doc.get("limits") or {}
-        if not isinstance(limits_raw, dict):
-            raise RunSettingError(f"agent {agent_ref!r}: limits must be a mapping")
-        sys_prompt = doc.get("system_prompt")
-        if sys_prompt is not None and not isinstance(sys_prompt, str):
-            raise RunSettingError(f"agent {agent_ref!r}: system_prompt must be a string")
-        return AgentManifest(
-            uri=str(doc.get("uri") or agent_ref.split("?", 1)[0]),
-            model=model,
-            system_prompt=sys_prompt,
-            skills=tuple(skills_raw),
-            tools=tuple(tools_raw),
-            output_schema=output_schema,
-            limits=dict(limits_raw),
-            pinned_uri=pinned,
-            sha256=sha256_bytes(raw),
-        )
+        manifest = parse_agent_manifest(raw, uri=agent_ref, pinned_uri=pinned)
+        # Validate model ref (and allowed_envs) eagerly when not overridden by caller.
+        if validate_model:
+            self.resolve_model(catalog, manifest.model, env=env, mode=mode)
+        return manifest
 
     def resolve_prompt(
         self,

@@ -61,10 +61,15 @@ from .evals import (
 from .events import EvidenceEvent, canonical, now, sha256_bytes
 from .store import EvidenceStore, FileRunWriter, RunRecord, RunWriter
 
-__all__ = ["SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
+__all__ = ["APP_STATUSES", "SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
 
 #: The schema version that this provevi writes.
 SCHEMA_VERSION = 6
+
+#: Valid lifecycle statuses for user-facing apps stored in ``provevi_apps``.
+APP_STATUSES: tuple[str, ...] = ("draft", "active", "paused", "retired")
+
+_RESERVED_APP_NAMES = frozenset({"overview", "apps", "runs", "profile", "prompts", "skills", "answers", "permissions"})
 
 _V1 = """
 CREATE TABLE provevi_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -779,6 +784,138 @@ class SqliteStore(EvidenceStore):
         )
         return [r[0] for r in rows]
 
+    def runs_of_profile(
+        self,
+        profile_uri: str,  # Logical profile:// folder URI (selector stripped automatically)
+    ) -> list[str]:  # Matching run IDs, sorted
+        """List runs whose ``profile_pin`` matches ``profile_uri`` or starts with ``profile_uri?at=``."""
+        canon = profile_uri.split("?", 1)[0].rstrip("/")
+        rows = self._query(
+            "SELECT run_id FROM provevi_runs "
+            "WHERE profile_pin = ? OR substr(profile_pin, 1, length(?) + 4) = ? || '?at=' "
+            "ORDER BY run_id",
+            (canon, canon, canon),
+        )
+        return [r[0] for r in rows]
+
+    def runs_of_model(
+        self,
+        model_uri: str,  # Logical model:// URI (selector stripped automatically)
+        *,
+        pinned_model_id: str | None = None,  # Optional serving model ID for tenant-scoped fallback matches
+        org: str | None = None,  # Required org scope for pinned_model_id fallback matches
+        env: str | None = None,  # Required env scope for pinned_model_id fallback matches
+    ) -> dict[str, list[str]]:  # Mapping with exact_uri and pinned_model_id sorted run ID lists
+        """Find runs referencing ``model_uri`` directly, plus optional org/env-scoped ``pinned_model_id`` matches."""
+        canon = model_uri.split("?", 1)[0].rstrip("/")
+        exact_ids: set[str] = set()
+
+        for row in self._query("SELECT run_id, value FROM provevi_run_params WHERE key = 'model'"):
+            val = parse_assessment_value(row["value"])
+            if isinstance(val, str):
+                clean = val.strip()
+                if clean == canon or clean.startswith(f"{canon}?"):
+                    exact_ids.add(row["run_id"])
+
+        for ev_row in self._query("SELECT run_id, data FROM provevi_events WHERE type = 'run_created'"):
+            try:
+                data = json.loads(ev_row["data"]) if isinstance(ev_row["data"], str) else {}
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            for key in ("model_uri", "model_pinned"):
+                val = data.get(key)
+                if isinstance(val, str) and (val == canon or val.startswith(f"{canon}?")):
+                    exact_ids.add(ev_row["run_id"])
+                    break
+            spec_doc = data.get("spec")
+            if isinstance(spec_doc, dict):
+                sm = spec_doc.get("model")
+                if isinstance(sm, str) and (sm == canon or sm.startswith(f"{canon}?")):
+                    exact_ids.add(ev_row["run_id"])
+
+        pinned_ids: set[str] = set()
+        if pinned_model_id and pinned_model_id.strip() and org and env:
+            target_id = pinned_model_id.strip()
+            scoped_rows = self._query(
+                "SELECT r.run_id, p.value FROM provevi_runs r "
+                "JOIN provevi_run_params p ON p.run_id = r.run_id AND p.key = 'model' "
+                "WHERE r.org = ? AND r.env = ?",
+                (org, env),
+            )
+            for row in scoped_rows:
+                rid = row["run_id"]
+                if rid in exact_ids:
+                    continue
+                val = parse_assessment_value(row["value"])
+                if not isinstance(val, str):
+                    continue
+                clean = val.strip()
+                if clean == target_id or clean.endswith(f"/{target_id}") or clean.endswith(f":{target_id}"):
+                    pinned_ids.add(rid)
+
+        return {
+            "exact_uri": sorted(exact_ids),
+            "pinned_model_id": sorted(pinned_ids),
+        }
+
+    def model_usage(
+        self,
+        run_ids: list[str] | tuple[str, ...],  # Caller-supplied, broker-approved run IDs to aggregate
+    ) -> dict[str, Any]:  # Usage summary with run_count, call_count, cost_usd and token totals
+        """Aggregate ``model_called`` token counts and offline USD spend over the supplied ``run_ids``."""
+        unique_ids = list(dict.fromkeys(r for r in run_ids if isinstance(r, str) and r))
+        if not unique_ids:
+            return {
+                "run_count": 0,
+                "call_count": 0,
+                "cost_usd": 0.0,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cached_tokens": 0,
+            }
+        call_count = 0
+        cost_usd = 0.0
+        input_tokens = 0
+        output_tokens = 0
+        cached_tokens = 0
+        for idx in range(0, len(unique_ids), 500):
+            chunk = unique_ids[idx : idx + 500]
+            marks = ", ".join("?" for _ in chunk)
+            rows = self._query(
+                f"SELECT data FROM provevi_events WHERE type = 'model_called' AND run_id IN ({marks})",
+                tuple(chunk),
+            )
+            for row in rows:
+                call_count += 1
+                try:
+                    data = json.loads(row["data"]) if isinstance(row["data"], str) else {}
+                except ValueError:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                cost = data.get("cost_usd")
+                if isinstance(cost, (int, float)) and not isinstance(cost, bool) and math.isfinite(cost):
+                    cost_usd += float(cost)
+                it = data.get("input_tokens")
+                if isinstance(it, int) and not isinstance(it, bool):
+                    input_tokens += it
+                ot = data.get("output_tokens")
+                if isinstance(ot, int) and not isinstance(ot, bool):
+                    output_tokens += ot
+                ct = data.get("cached_tokens")
+                if isinstance(ct, int) and not isinstance(ct, bool):
+                    cached_tokens += ct
+        return {
+            "run_count": len(unique_ids),
+            "call_count": call_count,
+            "cost_usd": round(cost_usd, 8),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached_tokens": cached_tokens,
+        }
+
     def upsert_app(
         self,
         app_uri: str,  # Canonical app://org/team/env/project/app_name URI
@@ -807,6 +944,14 @@ class SqliteStore(EvidenceStore):
             raise ProveviError(f"app_uri must not carry a ?at= selector: {app_uri!r}")
         if not parsed_app.authority or not parsed_app.segments:
             raise ProveviError(f"app_uri must include an org and name: {app_uri!r}")
+        if len(parsed_app.segments) != 4:
+            raise ProveviError(f"app_uri must have 5 segments (app://org/team/env/project/app_name): {app_uri!r}")
+        if parsed_app.segments[-1] in _RESERVED_APP_NAMES:
+            raise ProveviError(
+                f"app_name {parsed_app.segments[-1]!r} is a reserved tab name and cannot be used in app_uri"
+            )
+        if not isinstance(status, str) or status not in APP_STATUSES:
+            raise ProveviError(f"status must be one of {', '.join(APP_STATUSES)}, got {status!r}")
         canon_app = str(parsed_app).rstrip("/")
 
         if not isinstance(project_uri, str) or not (
@@ -822,6 +967,10 @@ class SqliteStore(EvidenceStore):
         if not parsed_proj.authority or not parsed_proj.segments:
             raise ProveviError(f"project_uri must include an org and name: {project_uri!r}")
         canon_proj = str(parsed_proj).rstrip("/")
+        app_proj_parts = (parsed_app.authority, *parsed_app.segments[:3])
+        proj_parts = (parsed_proj.authority, *parsed_proj.segments)
+        if app_proj_parts != proj_parts:
+            raise ProveviError(f"app_uri {canon_app!r} does not match owning project_uri {canon_proj!r}")
 
         if not isinstance(name, str) or not name.strip():
             raise ProveviError("app name must be non-empty text")
@@ -913,6 +1062,7 @@ class SqliteStore(EvidenceStore):
         *,
         project_uri: str | None = None,  # Optional owning project:// URI filter
         status: str | None = None,  # Optional lifecycle status filter
+        profile_uri: str | None = None,  # Optional bound profile:// URI filter
     ) -> list[dict[str, Any]]:  # Matching user-facing app records, ordered by app_uri
         """List user-facing apps stored in ``provevi_apps``."""
         clauses: list[str] = []
@@ -923,6 +1073,9 @@ class SqliteStore(EvidenceStore):
         if status is not None:
             clauses.append("status = ?")
             args.append(status)
+        if profile_uri is not None:
+            clauses.append("profile_uri = ?")
+            args.append(profile_uri.split("?", 1)[0].rstrip("/"))
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         rows = self._query(f"SELECT * FROM provevi_apps {where}ORDER BY app_uri", tuple(args))
         return [self._app_row_to_dict(r) for r in rows]

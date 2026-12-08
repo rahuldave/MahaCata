@@ -25,8 +25,11 @@ if TYPE_CHECKING:
 __all__ = [
     "AUTHORITY_LEVELS",
     "OVERRIDE_POLICIES",
+    "ProfileChainNode",
+    "ProfileChainResult",
     "ProfileResolution",
     "read_profile",
+    "read_profile_chain",
     "resolve_profile",
     "write_profile",
 ]
@@ -94,6 +97,11 @@ def _validate_profile_doc(doc: Any, where: str) -> dict[str, Any]:
     if inh is not None:
         if not isinstance(inh, Mapping):
             raise ProveviError(f"{where}: inheritance must be a mapping")
+        parent = inh.get("parent")
+        if parent is not None:
+            if not isinstance(parent, str) or not parent.strip():
+                raise ProveviError(f"{where}: inheritance.parent must be null or a profile:// URI string")
+            _split_profile_folder_and_file(_canonical_profile_uri(parent))
         pol = inh.get("override_policy")
         if pol is not None and pol not in OVERRIDE_POLICIES:
             raise ProveviError(f"{where}: override_policy must be one of {', '.join(OVERRIDE_POLICIES)}, not {pol!r}")
@@ -140,6 +148,44 @@ def _check_control_loosening(
             elif key in r_sec and r_sec[key] is None:
                 warnings.append(f"{sec}.{key} cleared from {p_sec[key]!r}")
     return warnings
+
+
+@dataclass(frozen=True)
+class ProfileChainNode:
+    """One profile document in an ordered inheritance chain from root ancestor to leaf child."""
+
+    uri: str  # Canonical selectorless profile:// folder URI
+    pinned_uri: str  # Resolved pinned catalog URI, or requested file URI on unversioned stores
+    sha256: str  # SHA-256 hex digest of raw profile.yaml bytes
+    doc: dict[str, Any]  # Raw validated YAML mapping for this profile
+
+    def as_dict(self) -> dict[str, Any]:  # JSON-serializable dictionary
+        """Return a JSON-serializable representation of this profile chain node."""
+        return {
+            "uri": self.uri,
+            "pinned_uri": self.pinned_uri,
+            "sha256": self.sha256,
+            "doc": self.doc,
+        }
+
+
+@dataclass(frozen=True)
+class ProfileChainResult:
+    """Full inheritance chain and merged resolution returned by ``read_profile_chain()``."""
+
+    raw_doc: dict[str, Any]  # Raw validated YAML mapping of the leaf child profile
+    chain: tuple[ProfileChainNode, ...]  # Ordered ancestor chain [root, ..., child]
+    resolution: ProfileResolution  # Merged profile resolution with accumulated warnings
+    raw_yaml: str = ""  # Raw UTF-8 YAML text of the leaf child profile
+
+    def as_dict(self) -> dict[str, Any]:  # JSON-serializable dictionary
+        """Return a JSON-serializable representation of this profile chain result."""
+        return {
+            "raw_doc": self.raw_doc,
+            "chain": [node.as_dict() for node in self.chain],
+            "resolution": self.resolution.as_dict(),
+            "raw_yaml": self.raw_yaml,
+        }
 
 
 @dataclass(frozen=True)
@@ -252,7 +298,7 @@ def _split_profile_folder_and_file(canon: str) -> tuple[str, str]:
             raise ProveviError(f"{canon!r} is not a valid profile URI: {exc}") from exc
         if not parsed_folder.authority or not parsed_folder.segments:
             raise ProveviError(f"{canon}: a profile URI must include an org and name")
-    elif clean_base.endswith((".yaml", ".yml")):
+    elif clean_base.lower().endswith((".yaml", ".yml")):
         raise ProveviError(f"{canon}: profile URI must name the profile folder or profile.yaml")
     else:
         folder = clean_base
@@ -265,6 +311,87 @@ def _profile_file_uri(uri: str) -> str:
     return _split_profile_folder_and_file(uri)[1]
 
 
+def _read_profile_node(
+    catalog: Catalog,
+    canon: str,
+    *,
+    on_visit: Callable[[str], None] | None,
+) -> tuple[ProfileChainNode, str]:
+    """Read, parse and validate one profile node from provcat."""
+    folder, file_uri = _split_profile_folder_and_file(canon)
+    if on_visit is not None:
+        on_visit(canon)
+
+    fs = catalog.fs(register=False)
+    try:
+        with fs.open(file_uri, "rb") as fh:
+            raw = fh.read()
+    except Exception as exc:
+        raise ProveviError(f"cannot read profile {canon}: {exc}") from exc
+    try:
+        raw_text = raw.decode("utf-8")
+        parsed = yaml.safe_load(raw_text)
+    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ProveviError(f"{canon} is not valid YAML: {exc}") from exc
+
+    doc = _validate_profile_doc(parsed, canon)
+    try:
+        pinned = fs.pin(file_uri)
+    except Exception:
+        pinned = file_uri
+    node = ProfileChainNode(
+        uri=folder,
+        pinned_uri=pinned,
+        sha256=sha256_bytes(raw),
+        doc=doc,
+    )
+    return node, raw_text
+
+
+def read_profile_chain(
+    catalog: Catalog,  # Open provcat Catalog used to fetch profile.yaml files
+    uri: str,  # Logical profile:// URI (folder or profile.yaml, optional ?at= selector)
+    *,
+    on_visit: Callable[[str], None] | None = None,  # Optional hook called before reading each profile URI
+    _seen: set[str] | None = None,  # Internal normalized folder cycle guard
+) -> ProfileChainResult:  # Full ancestor chain, raw leaf document and accumulated resolution
+    """Read a ``profile://`` inheritance chain from root ancestor to child and accumulate all hop warnings."""
+    canon = _canonical_profile_uri(uri)
+    folder, _ = _split_profile_folder_and_file(canon)
+    seen = set() if _seen is None else _seen
+    if folder in seen:
+        raise ProveviError(f"profile inheritance cycle detected at {canon}")
+    seen.add(folder)
+
+    node, raw_text = _read_profile_node(catalog, canon, on_visit=on_visit)
+    inh = node.doc.get("inheritance")
+    parent_uri = inh.get("parent") if isinstance(inh, Mapping) else None
+    if parent_uri:
+        parent_chain = read_profile_chain(catalog, parent_uri, on_visit=on_visit, _seen=seen)
+        merged_res = resolve_profile(node.doc, parent_chain.resolution.resolved, parent_uri=parent_uri)
+        combined_warnings = tuple(dict.fromkeys([*parent_chain.resolution.warnings, *merged_res.warnings]))
+        resolution = ProfileResolution(
+            resolved=merged_res.resolved,
+            field_origins=merged_res.field_origins,
+            warnings=combined_warnings,
+            sha256=merged_res.sha256,
+            parent_uri=merged_res.parent_uri,
+        )
+        return ProfileChainResult(
+            raw_doc=node.doc,
+            chain=(*parent_chain.chain, node),
+            resolution=resolution,
+            raw_yaml=raw_text,
+        )
+    resolution = resolve_profile(node.doc, None, parent_uri=None)
+    return ProfileChainResult(
+        raw_doc=node.doc,
+        chain=(node,),
+        resolution=resolution,
+        raw_yaml=raw_text,
+    )
+
+
 def read_profile(
     catalog: Catalog,  # Open provcat Catalog used to fetch profile.yaml
     uri: str,  # Logical profile:// URI (folder or profile.yaml, optional ?at= selector)
@@ -274,35 +401,18 @@ def read_profile(
     _seen: set[str] | None = None,  # Internal cycle guard
 ) -> ProfileResolution:  # Validated and optionally parent-resolved ProfileResolution
     """Read and optionally resolve a ``profile://`` YAML contract from provcat."""
+    if resolve_parent:
+        return read_profile_chain(catalog, uri, on_visit=on_visit, _seen=_seen).resolution
     canon = _canonical_profile_uri(uri)
+    folder, _ = _split_profile_folder_and_file(canon)
     seen = set() if _seen is None else _seen
-    key = canon.split("?", 1)[0].rstrip("/")
-    if key in seen:
+    if folder in seen:
         raise ProveviError(f"profile inheritance cycle detected at {canon}")
-    seen.add(key)
-
-    if on_visit is not None:
-        on_visit(canon)
-
-    fs = catalog.fs(register=False)
-    file_uri = _profile_file_uri(canon)
-    try:
-        with fs.open(file_uri, "rb") as fh:
-            raw = fh.read()
-    except Exception as exc:
-        raise ProveviError(f"cannot read profile {canon}: {exc}") from exc
-    try:
-        parsed = yaml.safe_load(raw.decode("utf-8"))
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ProveviError(f"{canon} is not valid YAML: {exc}") from exc
-
-    doc = _validate_profile_doc(parsed, canon)
-    inh = doc.get("inheritance")
-    parent_uri = inh.get("parent") if isinstance(inh, Mapping) and isinstance(inh.get("parent"), str) else None
-    if resolve_parent and parent_uri:
-        parent_res = read_profile(catalog, parent_uri, resolve_parent=True, on_visit=on_visit, _seen=seen)
-        return resolve_profile(doc, parent_res.resolved, parent_uri=parent_uri)
-    return resolve_profile(doc, None, parent_uri=parent_uri)
+    seen.add(folder)
+    node, _ = _read_profile_node(catalog, canon, on_visit=on_visit)
+    inh = node.doc.get("inheritance")
+    parent_uri = inh.get("parent") if isinstance(inh, Mapping) else None
+    return resolve_profile(node.doc, None, parent_uri=parent_uri)
 
 
 def write_profile(

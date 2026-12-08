@@ -133,6 +133,9 @@ async def run_agent(
     run_id: str | None = None,  # Optional explicit run ID (root or child <parent>.<setup>.<node>)
     run_kind: str = "agent",  # Run kind recorded in run_created: "agent" (default) or "dag"
     depends_on_runs: list[str] | None = None,  # Optional upstream run IDs for DAG child runs
+    agent_uri: str | None = None,  # Optional logical agent:// manifest URI recorded in run_created
+    agent_pinned: str | None = None,  # Optional pinned agent:// manifest URI recorded in run_created
+    agent_sha256: str | None = None,  # Optional SHA-256 of the resolved agent.yaml manifest
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -222,6 +225,9 @@ async def run_agent(
                 run_id=run_id,
                 run_kind=run_kind,
                 depends_on_runs=depends_on_runs,
+                agent_uri=agent_uri,
+                agent_pinned=agent_pinned,
+                agent_sha256=agent_sha256,
             )
     finally:
         if tel.routes is not None:
@@ -260,6 +266,9 @@ async def _run_agent(
     run_id=None,
     run_kind="agent",
     depends_on_runs=None,
+    agent_uri=None,
+    agent_pinned=None,
+    agent_sha256=None,
 ) -> RunOutcome:
     """Validate settings, check lineage, open the run context, and execute run steps."""
     if backend is None:
@@ -304,6 +313,12 @@ async def _run_agent(
         extra_meta["run_kind"] = run_kind
     if depends_on_runs:
         extra_meta["depends_on_runs"] = list(depends_on_runs)
+    if agent_uri:
+        extra_meta["agent_uri"] = agent_uri
+    if agent_pinned:
+        extra_meta["agent_pinned"] = agent_pinned
+    if agent_sha256:
+        extra_meta["agent_sha256"] = agent_sha256
 
     project_record = None
     app_instance_uri: str | None = None

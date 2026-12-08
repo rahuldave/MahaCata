@@ -286,7 +286,48 @@ class DagRunExecutor(RunExecutor):
         coord_error: BaseException | None = None
 
         try:
+            from .models import ModelResolver
+
+            mres = ModelResolver()
             for setup in spec.setups:
+                resolved_agent = None
+                if setup.agent:
+                    resolved_agent = mres.resolve_agent(
+                        eff_catalog,
+                        setup.agent,
+                        env=spec.settings.env,
+                        mode=resolved_mode,
+                        validate_model=not bool(setup.model),
+                    )
+                eff_model = setup.model or (resolved_agent.model if resolved_agent is not None else "")
+                eff_backend = setup.backend
+                if not eff_backend:
+                    if eff_model.startswith("model://"):
+                        rm = mres.resolve_model(eff_catalog, eff_model, env=spec.settings.env, mode=resolved_mode)
+                        eff_backend = rm.backend if rm is not None else "litellm"
+                    else:
+                        eff_backend = "litellm"
+                eff_setup_instructions = (
+                    setup.instructions
+                    if setup.instructions
+                    else (resolved_agent.system_prompt or "" if resolved_agent is not None else "")
+                )
+                eff_tools = (
+                    list(setup.tools)
+                    if setup.tools
+                    else (list(resolved_agent.tools) if resolved_agent is not None else [])
+                )
+                eff_skills = (
+                    list(setup.skills)
+                    if setup.skills
+                    else (list(resolved_agent.skills) if resolved_agent is not None else [])
+                )
+                eff_limits = {**(resolved_agent.limits if resolved_agent is not None else {}), **setup.limits}
+                eff_output_schema = (
+                    setup.output_schema
+                    if setup.output_schema is not None
+                    else (resolved_agent.output_schema if resolved_agent is not None else None)
+                )
                 agent_id = f"{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/{setup.name}"
                 for question in ordered_questions:
                     dep_inputs: list[InputSpec] = []
@@ -318,7 +359,7 @@ class DagRunExecutor(RunExecutor):
                     if dep_error is not None:
                         cell = SweepCellResult(
                             setup=setup.name,
-                            model=setup.model,
+                            model=eff_model,
                             question=question.id,
                             status="skipped_dependency",
                             run_id=None,
@@ -335,30 +376,36 @@ class DagRunExecutor(RunExecutor):
 
                     all_inputs = [*question.inputs, *dep_inputs]
                     eff_settings = dict(setup.settings)
-                    if question.mock_response is not None and setup.backend == "litellm" and not setup.tools:
+                    if question.mock_response is not None and eff_backend == "litellm" and not eff_tools:
                         eff_settings["mock_response"] = question.mock_response
 
                     agent_spec = AgentSpec(
                         name=setup.name,
-                        backend=setup.backend,
-                        model=setup.model,
+                        backend=eff_backend,
+                        model=eff_model,
                         prompt=question.prompt,
-                        instructions=question.instructions if question.instructions is not None else setup.instructions,
+                        instructions=(
+                            question.instructions if question.instructions is not None else eff_setup_instructions
+                        ),
                         inputs=all_inputs,
-                        tools=list(setup.tools),
+                        skills=eff_skills,
+                        tools=eff_tools,
                         settings=eff_settings,
-                        limits=dict(setup.limits),
+                        limits=eff_limits,
                         stream=setup.stream,
                         output_schema=(
-                            question.output_schema if question.output_schema is not None else setup.output_schema
+                            question.output_schema if question.output_schema is not None else eff_output_schema
                         ),
                     )
 
-                    # Provenance-native cross-sweep gap-fill keyed on current pinned asset/input revisions.
+                    # Provenance-native cross-sweep gap-fill keyed on current pinned asset/input/skill revisions.
                     reused: dict[str, Any] | None = None
                     if eff_skip and isinstance(eff_store, SqliteStore):
                         expected_inputs = tuple(
-                            (inp.uri, f"/input/{input_name(inp.uri, inp.name)}") for inp in all_inputs
+                            [
+                                *((inp.uri, f"/input/{input_name(inp.uri, inp.name)}") for inp in all_inputs),
+                                *((sk, f"/skills/{input_name(sk, None)}") for sk in eff_skills),
+                            ]
                         )
                         reused = _find_existing_cell_run(
                             eff_store,
@@ -375,6 +422,8 @@ class DagRunExecutor(RunExecutor):
                             catalog=eff_catalog,
                             env=spec.settings.env,
                             agent_spec=agent_spec,
+                            expected_agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
+                            expected_agent_sha=resolved_agent.sha256 if resolved_agent is not None else None,
                         )
 
                     if reused is not None:
@@ -390,7 +439,7 @@ class DagRunExecutor(RunExecutor):
                             total_cost += c_usd
                         cell = SweepCellResult(
                             setup=setup.name,
-                            model=setup.model,
+                            model=eff_model,
                             question=question.id,
                             status="completed",
                             run_id=rid,
@@ -431,6 +480,9 @@ class DagRunExecutor(RunExecutor):
                         parent_run=dag_run_id,
                         run_id=child_run_id,
                         depends_on_runs=dep_run_ids or None,
+                        agent_uri=resolved_agent.uri if resolved_agent is not None else None,
+                        agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
+                        agent_sha256=resolved_agent.sha256 if resolved_agent is not None else None,
                     ).execute()
                     executed += 1
                     resp_path = _safe_response_path(outcome.folder)
@@ -439,7 +491,7 @@ class DagRunExecutor(RunExecutor):
                         total_cost += c_usd
                     cell = SweepCellResult(
                         setup=setup.name,
-                        model=setup.model,
+                        model=eff_model,
                         question=question.id,
                         status=outcome.status,
                         run_id=outcome.run_id,

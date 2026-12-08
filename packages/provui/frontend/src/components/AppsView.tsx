@@ -13,7 +13,16 @@ import {
   upsertProjectApp,
 } from "../api";
 import type { AppRunsResponse, ProjectAppRecord, ProjectShowResponse, ProjectsListResponse } from "../types";
-import { appUriToPath, appsListPath, compareExpsPath, evalWorkbenchPath, expUriToPath, runPath } from "../urlState";
+import {
+  appUriToPath,
+  appsListPath,
+  compareExpsPath,
+  evalWorkbenchPath,
+  expUriToPath,
+  profileUriToPath,
+  runPath,
+  userAppUriToPath,
+} from "../urlState";
 import { LiveFeedPanel } from "./LiveFeedPanel";
 import { RunLauncher } from "./RunLauncher";
 import { ScopedAssetsPanel } from "./ScopedAssetsPanel";
@@ -667,26 +676,58 @@ export function AppsView({
                       >
                         <div className="space-y-1">
                           <div className="flex items-center gap-2">
-                            <span className="font-semibold text-white">{a.name}</span>
+                            <button
+                              type="button"
+                              onClick={() => onNavigate(userAppUriToPath(a.app_uri))}
+                              className="font-semibold text-white hover:text-indigo-300 hover:underline"
+                            >
+                              {a.name}
+                            </button>
                             <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300">
                               {a.status}
                             </span>
                           </div>
-                          <p className="font-mono text-[11px] text-indigo-300">{a.app_uri}</p>
+                          <button
+                            type="button"
+                            onClick={() => onNavigate(userAppUriToPath(a.app_uri))}
+                            className="block font-mono text-[11px] text-indigo-300 hover:underline"
+                          >
+                            {a.app_uri}
+                          </button>
                           {a.description && <p className="text-slate-300">{a.description}</p>}
                           <p className="font-mono text-[11px] text-slate-400">
-                            profile: {a.profile_uri || "—"} &middot; surfaces:{" "}
-                            {a.surfaces.length ? a.surfaces.join(", ") : "—"} &middot; entrypoints:{" "}
+                            profile:{" "}
+                            {a.profile_uri ? (
+                              <button
+                                type="button"
+                                onClick={() => onNavigate(profileUriToPath(a.profile_uri!))}
+                                className="text-emerald-300 hover:underline"
+                              >
+                                {a.profile_uri}
+                              </button>
+                            ) : (
+                              "—"
+                            )}{" "}
+                            &middot; surfaces: {a.surfaces.length ? a.surfaces.join(", ") : "—"} &middot; entrypoints:{" "}
                             {a.entrypoints.length ? a.entrypoints.join(", ") : "—"}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteProjectApp(a.app_uri)}
-                          className="rounded border border-rose-800/80 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-950"
-                        >
-                          Remove
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => onNavigate(userAppUriToPath(a.app_uri))}
+                            className="rounded border border-indigo-700/80 px-2.5 py-1 text-[11px] text-indigo-200 hover:bg-indigo-950"
+                          >
+                            Inspect &rarr;
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteProjectApp(a.app_uri)}
+                            className="rounded border border-rose-800/80 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-950"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>

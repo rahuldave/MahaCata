@@ -23,8 +23,11 @@ from .apps import APP_KINDS, AppManifest, AppRecord, delete_app, list_apps, read
 from .profiles import (
     AUTHORITY_LEVELS,
     OVERRIDE_POLICIES,
+    ProfileChainNode,
+    ProfileChainResult,
     ProfileResolution,
     read_profile,
+    read_profile_chain,
     resolve_profile,
     write_profile,
 )
@@ -72,7 +75,7 @@ from .experiments import (
 )
 from .live import answer_of, payload_of, replay, shown_at
 from .runs import default_runs_root, find_run, list_runs
-from .sqlite import SCHEMA_VERSION, SqliteRecord, SqliteRunWriter, SqliteStore
+from .sqlite import APP_STATUSES, SCHEMA_VERSION, SqliteRecord, SqliteRunWriter, SqliteStore
 from .telemetry import (
     BLOCKED,
     LEVELS,
@@ -156,6 +159,7 @@ __all__ = [
     "verify_run",
     "verify_store_copy",
     "APP_KINDS",
+    "APP_STATUSES",
     "ASSESSMENT_SOURCES",
     "AUTHORITY_LEVELS",
     "AppManifest",
@@ -163,6 +167,8 @@ __all__ = [
     "OVERRIDE_POLICIES",
     "PAIRWISE_WINNERS",
     "PROJECT_KINDS",
+    "ProfileChainNode",
+    "ProfileChainResult",
     "ProfileResolution",
     "ProjectManifest",
     "ProjectRecord",
@@ -177,6 +183,7 @@ __all__ = [
     "percentile",
     "read_app",
     "read_profile",
+    "read_profile_chain",
     "read_project",
     "resolve_profile",
     "write_app",
