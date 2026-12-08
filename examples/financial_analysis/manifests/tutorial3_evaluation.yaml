@@ -1,0 +1,48 @@
+# Tutorial 3 — Full diamond DAG evaluation over Acme and Globex reports with precision judging.
+run:
+  org: acme
+  domain: finance
+  env: dev
+  actor: analyst@acme.example
+  bundle_scheme: run
+project: project://acme/finance/dev/annual-report-analysis
+experiment: experiment://acme/finance/dev/annual-report-analysis/tutorial-dag
+setups:
+  - name: analyst-v1
+    agent: agent://acme/finance/dev/analyst-v1
+    backend: litellm
+    model: openai/gpt-4o-mini
+  - name: analyst-v2
+    agent: agent://acme/finance/dev/analyst-v2
+    backend: litellm
+    model: anthropic/claude-sonnet-4
+questions:
+  - id: company_overview
+    prompt: Provide a company overview for Acme Widgets and Globex Corporation including headquarters, workforce, subsidiaries, CEO and CFO.
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+      - data://acme/finance/dev/reports/globex_annual_report.txt
+    mock_response: Acme Widgets Incorporated (Delaware, Springfield, IL; 1,847 staff; subsidiary Acme Digital Solutions; CEO Sarah Mitchell, CFO James Rodriguez) reported $142.3M revenue. Globex Corporation (Nevada, Cypress Creek, CA; 2,156 staff; subsidiary Globex Defense Systems; CEO Marcus Chen, CFO Diana Patel) reported $287.6M revenue.
+  - id: revenue_analysis
+    prompt: Compare FY2025 audited revenue, YoY growth, margins and footnote restatements across Acme and Globex.
+    depends_on:
+      - company_overview
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+      - data://acme/finance/dev/reports/globex_annual_report.txt
+    mock_response: Acme FY2025 revenue was $142.3M ($142.28M audited per Footnote 1, +12.0% YoY; 37.2% gross, 15.3% operating, 11.1% net margin). Globex FY2025 revenue was $287.6M ($287.64M audited per Footnote 1, +7.0% YoY; 50.0% gross, 15.8% operating, 11.5% net margin).
+  - id: product_segments
+    prompt: Break down business segments, margins and subsidiary contributions for both Acme and Globex.
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+      - data://acme/finance/dev/reports/globex_annual_report.txt
+    mock_response: Acme segments are Industrial ($78.5M, 55.2%), Consumer ($41.2M, 29.0%) and Custom Solutions ($22.6M, 15.9%, including $8.3M from Acme Digital Solutions). Globex divisions are Enterprise Software ($115.0M, 40.0%), Cybersecurity ($74.8M, 26.0%, +18% YoY), Government Services ($63.3M, 22.0%, including $41.2M from Globex Defense Systems) and R&D ($34.5M, 12.0%, 38.7% margin).
+  - id: strategic_outlook
+    prompt: Synthesize comparative strengths, quantified risks and strategic opportunities for Acme and Globex.
+    depends_on:
+      - revenue_analysis
+      - product_segments
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+      - data://acme/finance/dev/reports/globex_annual_report.txt
+    mock_response: Acme ($142.3M, +12.0% YoY) leans on high-margin Custom Solutions (22.7% margin, +28% YoY) and its $28M Precision Parts acquisition while managing 94% North American concentration and 62% COGS steel/aluminum risk. Globex ($287.6M, +7.0% YoY, 50.0% gross margin) pairs 18% Cybersecurity growth and 38.7% R&D licensing margins with $47M new federal awards while managing 22% appropriations risk and $28M FX exposure.

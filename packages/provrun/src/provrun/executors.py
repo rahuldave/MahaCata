@@ -357,6 +357,11 @@ class DagRunExecutor(RunExecutor):
                         dep_run_ids.append(upstream.run_id)
                         if upstream.pinned_bundle:
                             base, sep, qs = upstream.pinned_bundle.partition("?")
+                            if eff_bundle and upstream.run_id and not base.startswith(f"{eff_bundle}://"):
+                                base = (
+                                    f"{eff_bundle}://{spec.settings.org}/{spec.settings.domain}"
+                                    f"/{spec.settings.env}/{upstream.run_id}"
+                                )
                             uri = f"{base.rstrip('/')}/output/response.txt{sep}{qs}"
                             dep_inputs.append(InputSpec(uri=uri, name=f"{dep_id}_response.txt"))
                             dep_allow.append(uri)

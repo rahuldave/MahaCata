@@ -1,0 +1,23 @@
+---
+source: manual
+question: product_segments
+file: acme_annual_report
+---
+Acme Widgets operates three primary business segments:
+
+1. Industrial Widgets ($78.5M, 55.2% of revenue, 18.4% operating margin)
+   - Precision-engineered components for manufacturing: high-tolerance bearings, custom fastener systems, automated assembly components
+   - Serves 340+ industrial customers across North America
+   - Backlog of $23.1M as of December 31, 2025
+   - Includes $3.4M reclassified from Other Revenue per ASC 606 adoption (long-term service contracts)
+
+2. Consumer Widgets ($41.2M, 29.0% of revenue, 11.2% operating margin)
+   - Retail-grade widgets for home improvement and DIY markets
+   - Distributed through 2,100+ retail locations and major e-commerce platforms
+   - Brand recognition improved 14% YoY
+
+3. Custom Solutions ($22.6M, 15.9% of revenue, 22.7% operating margin — highest margin segment)
+   - Bespoke widget engineering for enterprise clients
+   - Grew 28% YoY (fastest-growing segment)
+   - Subsidiary: Acme Digital Solutions contributed $8.3M through digital twin modeling and IoT-enabled monitoring
+   - Remaining $14.3M from traditional custom fabrication: aerospace ($6.8M) and automotive ($5.2M)

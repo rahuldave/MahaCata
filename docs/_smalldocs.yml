@@ -34,6 +34,7 @@ website:
       - index.md
       - overview.md
       - tutorial.md
+      - financial-analysis-tutorial.md
       - section: provcat
         contents:
           - provcat-tutorial.md

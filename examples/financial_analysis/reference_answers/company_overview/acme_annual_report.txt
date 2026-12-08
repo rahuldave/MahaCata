@@ -1,0 +1,6 @@
+---
+source: manual
+question: company_overview
+file: acme_annual_report
+---
+Acme Widgets Incorporated is a Delaware corporation founded in 1987, headquartered in Springfield, Illinois. The company specializes in industrial widget manufacturing and distribution across North America, operating 14 facilities with 1,847 employees. Acme has a wholly-owned subsidiary, Acme Digital Solutions, which focuses on digital twin modeling and IoT-enabled widget monitoring services. CEO: Sarah Mitchell (since 2019). CFO: James Rodriguez (since 2021).

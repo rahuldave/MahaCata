@@ -1,0 +1,31 @@
+---
+source: manual
+question: product_segments
+file: globex_annual_report
+---
+Globex Corporation operates four business divisions:
+
+1. Enterprise Software ($115.0M, 40.0% of revenue, 14.2% operating margin — down from 16.1% due to cloud migration costs)
+   - Cloud-based workflow automation platforms for mid-market enterprises (500-5,000 employees)
+   - Key product: GlobexFlow platform with 1,840 active enterprise customers
+   - ARR: $98.2M, up 11% YoY; net revenue retention rate: 112%
+   - Professional services backlog: $12.3M
+   - Includes $5.1M reclassified from Government Services (professional services under government enterprise license)
+
+2. Cybersecurity Solutions ($74.8M, 26.0% of revenue, 21.8% operating margin)
+   - Threat detection and response systems for enterprise and government clients
+   - Flagship product: Sentinel platform (next-gen, AI-powered), launched Q3 2025
+   - 620+ customers across financial services, healthcare, critical infrastructure
+   - Grew 18% YoY (fastest-growing division by revenue)
+
+3. Government Services ($63.3M, 22.0% of revenue, 12.4% operating margin)
+   - Classified and unclassified contract work across 14 federal agencies
+   - Subsidiary: Globex Defense Systems contributed $41.2M (defense and intelligence community)
+   - Remaining $22.1M from civilian agency contracts (GSA, DHS, DOE)
+   - 890 employees hold active security clearances
+   - Secured 3 new multi-year federal contracts totaling $47M
+
+4. Research & Development ($34.5M, 12.0% of revenue, 38.7% operating margin — highest)
+   - Patent licensing: $28.2M; technology transfer agreements: $6.3M
+   - 47 active patents, 12 pending applications (AI/ML, network security, distributed computing)
+   - Technology transfer agreements with 8 university research labs

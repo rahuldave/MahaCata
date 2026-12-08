@@ -1,0 +1,207 @@
+GLOBEX CORPORATION
+ANNUAL REPORT — FISCAL YEAR ENDING DECEMBER 31, 2025
+Nevada Corporation | Headquarters: Cypress Creek, California
+
+================================================================================
+LETTER FROM THE CEO
+================================================================================
+
+Dear Shareholders,
+
+Fiscal year 2025 marks a significant milestone for Globex Corporation. Our
+revenue approached nearly $290 million, reflecting the successful execution of
+our multi-year strategy to become a diversified technology leader. While overall
+growth moderated to 7% from the 14% we achieved in FY2024, this reflects the
+maturation of our enterprise software business and a deliberate shift toward
+higher-margin cybersecurity and government services.
+
+I am especially proud of our Government Services division, which includes our
+specialized subsidiary Globex Defense Systems. This division secured three new
+multi-year federal contracts totaling $47M, reinforcing our position as a
+trusted partner to the U.S. government. Our cybersecurity team's work on the
+next-generation threat detection platform, code-named "Sentinel," positions us
+well for the growing enterprise security market.
+
+Our R&D division continues to be a strategic differentiator. We filed 12 new
+patent applications this year, bringing our total portfolio to 47 active patents
+with 12 pending. The licensing revenue from these patents provides a
+high-margin revenue stream that funds further innovation.
+
+On a personal note, I am committed to our employees and our culture of
+innovation. We added 312 new team members this year, bringing our total
+workforce to 2,156 across 8 offices globally.
+
+Regards,
+Marcus Chen
+Chief Executive Officer
+
+================================================================================
+FINANCIAL HIGHLIGHTS
+================================================================================
+
+                                    FY2025          FY2024          Change
+Total Revenue                    $287.6M         $268.8M           +7.0%
+Cost of Revenue                  $143.8M         $137.3M           +4.7%
+Gross Profit                     $143.8M         $131.5M           +9.4%
+Operating Expenses                $98.4M          $91.2M           +7.9%
+Operating Income                  $45.4M          $40.3M          +12.7%
+Net Income (after tax)            $33.1M          $29.7M          +11.4%
+
+Gross Margin: 50.0%  |  Operating Margin: 15.8%  |  Net Margin: 11.5%
+
+Quarterly Revenue Breakdown:
+  Q1: $67.3M  |  Q2: $71.2M  |  Q3: $74.8M  |  Q4: $74.3M
+
+================================================================================
+DETAILED FINANCIAL STATEMENTS
+================================================================================
+
+Revenue by Business Division:
+  Enterprise Software¹          $115.0M    (40.0% of total revenue)
+  Cybersecurity Solutions        $74.8M    (26.0% of total revenue)
+  Government Services²           $63.3M    (22.0% of total revenue)
+  Research & Development³        $34.5M    (12.0% of total revenue)
+
+Division Operating Margins:
+  Enterprise Software           14.2%     (down from 16.1% due to cloud migration costs)
+  Cybersecurity Solutions       21.8%     (highest growth potential)
+  Government Services           12.4%     (stable, contract-driven)
+  Research & Development        38.7%     (primarily licensing, minimal COGS)
+
+Capital Expenditures: $14.2M (data center expansion: $8.7M, office buildout: $5.5M)
+Research & Development Spend: $40.3M (14.0% of revenue, core strategic investment)
+Depreciation & Amortization: $11.4M
+Stock-Based Compensation: $8.9M
+
+¹ Enterprise Software includes $5.1M in professional services revenue
+  reclassified from Government Services per contract scope review; see
+  Footnote 2.
+² Government Services includes revenue from subsidiary Globex Defense Systems;
+  see Footnote 3 for breakdown.
+³ R&D division revenue is primarily patent licensing ($28.2M) and technology
+  transfer agreements ($6.3M).
+
+================================================================================
+PRODUCT LINES AND BUSINESS DIVISIONS
+================================================================================
+
+ENTERPRISE SOFTWARE ($115.0M, 40% of revenue)
+Cloud-based workflow automation platforms serving mid-market enterprises (500-
+5,000 employees). Key product: GlobexFlow platform with 1,840 active enterprise
+customers. Annual recurring revenue (ARR) of $98.2M, up 11% YoY. Net revenue
+retention rate: 112%. Professional services backlog: $12.3M.
+
+CYBERSECURITY SOLUTIONS ($74.8M, 26% of revenue)
+Threat detection and response systems for enterprise and government clients.
+Flagship product: Sentinel platform (next-gen, AI-powered). 620+ customers
+across financial services, healthcare, and critical infrastructure. Grew 18%
+YoY, the fastest-growing division by revenue.
+
+GOVERNMENT SERVICES ($63.3M, 22% of revenue)
+Classified and unclassified contract work across 14 federal agencies. This
+division includes Globex Defense Systems, our wholly-owned subsidiary focused
+on defense and intelligence community contracts, which contributed $41.2M in
+revenue. The remaining $22.1M came from civilian agency contracts (GSA schedule,
+DHS, DOE). All government contracts require security clearances; 890 employees
+hold active clearances.
+
+RESEARCH & DEVELOPMENT ($34.5M, 12% of revenue)
+Emerging technology licensing and patent portfolio management. 47 active patents
+with 12 pending applications covering AI/ML algorithms, network security
+protocols, and distributed computing architectures. Technology transfer
+agreements with 8 university research labs.
+
+================================================================================
+MARKET POSITION AND COMPETITION
+================================================================================
+
+Globex is the fourth-largest cybersecurity vendor in North America with 8%
+market share (behind CrowdStrike 18%, Palo Alto 15%, Fortinet 12%). The
+enterprise software division competes in the mid-market workflow segment,
+holding approximately 5% share. Government services revenue is diversified
+across 14 agencies, reducing single-contract dependency.
+
+Key competitive advantages: security clearance workforce, dual-use technology
+platform (commercial + government), and strong patent portfolio providing
+licensing moat.
+
+================================================================================
+STRATEGIC INITIATIVES
+================================================================================
+
+1. INTERNATIONAL EXPANSION: Opened London and Singapore offices in FY2025.
+   International revenue grew to 18% of total ($51.8M), up from 12% in FY2024.
+   Target: 25% international by FY2027.
+2. SENTINEL PLATFORM: Next-gen cybersecurity platform launched Q3 2025. Early
+   adoption: 45 enterprise customers, $8.2M in initial contract value.
+3. CLOUD MIGRATION: Enterprise Software division completing migration from
+   on-premise to SaaS. Migration costs impacted margins by 1.9 percentage
+   points in FY2025; expected to improve margins by 3-4 points by FY2027.
+4. TALENT: Expanded workforce 17% (312 net new hires). Engineering headcount
+   increased 24%. Voluntary turnover reduced to 8.2% from 11.4%.
+
+================================================================================
+RISK FACTORS
+================================================================================
+
+GOVERNMENT CONTRACT DEPENDENCY: 22% of revenue ($63.3M) subject to annual
+congressional appropriations. Contract protests and continuing resolutions
+can delay new awards by 6-12 months.
+
+TECHNOLOGY OBSOLESCENCE: Rapid pace of AI/ML innovation requires sustained
+R&D investment (currently 14% of revenue). Failure to maintain technology
+leadership could result in customer attrition within 2-3 product cycles.
+
+TALENT RETENTION: Cybersecurity professionals command premium compensation.
+Average fully-loaded cost per security-cleared engineer: $245K. Competition
+from FAANG companies and well-funded startups remains intense.
+
+CYBERSECURITY LIABILITY: As a cybersecurity vendor, product vulnerabilities
+carry reputational and financial risk. Insurance coverage: $50M aggregate,
+$10M per incident.
+
+FOREIGN EXCHANGE: International revenue (18% of total) exposes the company
+to currency fluctuation. Unhedged FX exposure: approximately $28M.
+
+CONCENTRATION RISK: Top 10 customers account for 31% of revenue. Loss of
+any single top-5 customer would impact revenue by 4-8%.
+
+================================================================================
+CORPORATE GOVERNANCE
+================================================================================
+
+Board of Directors: 11 members (8 independent). Lead Independent Director:
+Dr. Jennifer Walsh. Audit Committee Chair: Thomas Nakamura, CPA.
+
+Executive Officers: Marcus Chen (CEO, since 2018), Diana Patel (CFO, since
+2020), Kevin O'Brien (CTO, since 2022), Dr. Priya Sharma (VP R&D, since 2023).
+
+================================================================================
+FOOTNOTES
+================================================================================
+
+[1] Revenue Restatement: FY2025 total revenue was finalized at $287.64M
+    following completion of the year-end audit. The $287.6M figure in Financial
+    Highlights reflects standard rounding. The preliminary Q3 earnings release
+    had estimated full-year revenue at $286.9M.
+
+[2] Revenue Reclassification: $5.1M in professional services revenue was
+    reclassified from Government Services to Enterprise Software following a
+    contract scope review. The services were delivered by the Enterprise
+    Software team under a government customer's enterprise license agreement.
+    Prior year figures have not been restated.
+
+[3] Subsidiary Revenue: Globex Defense Systems (wholly-owned subsidiary)
+    generated $41.2M in revenue within the Government Services division.
+    Intercompany transactions of $2.8M (internal cybersecurity licensing)
+    have been eliminated in consolidation.
+
+[4] Contingent Consideration: The Company is party to an earnout agreement
+    related to the FY2023 acquisition of SecureNet Analytics. Maximum
+    remaining earnout payment: $7.5M, contingent on Sentinel platform
+    revenue milestones through FY2026.
+
+[5] Operating Lease Commitments: Total remaining lease obligations of $34.2M,
+    of which $8.1M is due within 12 months. Primarily relates to the Cypress
+    Creek headquarters (lease through 2032) and London office (lease through
+    2030).

@@ -1,0 +1,27 @@
+# Tutorial 0 — Quickstart: single model, two questions over Acme's FY2025 annual report.
+run:
+  org: acme
+  domain: finance
+  env: dev
+  actor: analyst@acme.example
+  bundle_scheme: run
+project: project://acme/finance/dev/annual-report-analysis
+experiment: experiment://acme/finance/dev/annual-report-analysis/tutorial0-quickstart
+setups:
+  - name: analyst-mini
+    backend: litellm
+    model: openai/gpt-4o-mini
+    instructions: prompt://acme/finance/dev/annual-report-analysis/tutorial-dag/system/analyst.txt
+questions:
+  - id: company_overview
+    prompt: Provide a company overview including full legal name, state of incorporation, headquarters, workforce size, key subsidiary, CEO and CFO.
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+    mock_response: Acme Widgets Incorporated is a Delaware corporation headquartered in Springfield, Illinois with 1,847 employees across 14 facilities. Subsidiary Acme Digital Solutions leads IoT initiatives. CEO is Sarah Mitchell and CFO is James Rodriguez.
+  - id: revenue_analysis
+    prompt: Analyze FY2025 revenue, YoY growth, margins, segment breakdown and any footnote restatements.
+    depends_on:
+      - company_overview
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+    mock_response: Acme FY2025 total revenue was $142.3M (audited restated figure $142.28M per Footnote 1), up 12.0% from $127.1M. Gross margin was 37.2% ($52.9M), operating margin 15.3% ($21.7M), and net margin 11.1% ($15.8M).

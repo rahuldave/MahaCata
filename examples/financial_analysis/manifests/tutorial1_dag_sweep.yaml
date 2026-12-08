@@ -1,0 +1,44 @@
+# Tutorial 1 — Full 4-question diamond DAG comparing two models across Acme's annual report.
+run:
+  org: acme
+  domain: finance
+  env: dev
+  actor: analyst@acme.example
+  bundle_scheme: run
+project: project://acme/finance/dev/annual-report-analysis
+experiment: experiment://acme/finance/dev/annual-report-analysis/tutorial1-dag-sweep
+setups:
+  - name: analyst-mini
+    backend: litellm
+    model: openai/gpt-4o-mini
+    instructions: prompt://acme/finance/dev/annual-report-analysis/tutorial-dag/system/analyst.txt
+  - name: analyst-sonnet
+    backend: litellm
+    model: anthropic/claude-sonnet-4
+    instructions: prompt://acme/finance/dev/annual-report-analysis/tutorial-dag/system/analyst.txt
+questions:
+  - id: company_overview
+    prompt: Provide a company overview including full legal name, state of incorporation, headquarters, workforce size, key subsidiary, CEO and CFO.
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+    mock_response: Acme Widgets Incorporated (Delaware) is headquartered in Springfield, Illinois with 1,847 employees across 14 facilities and wholly-owned subsidiary Acme Digital Solutions. CEO Sarah Mitchell, CFO James Rodriguez.
+  - id: revenue_analysis
+    prompt: Analyze FY2025 revenue, YoY growth, margins, segment breakdown and any footnote restatements.
+    depends_on:
+      - company_overview
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+    mock_response: "FY2025 total revenue was $142.3M ($142.28M restated per Footnote 1), up 12.0% from $127.1M. Gross profit $52.9M (37.2%), operating income $21.7M (15.3%), net income $15.8M (11.1%). Segments: Industrial Widgets $78.5M (55.2%), Consumer Widgets $41.2M (29.0%), Custom Solutions $22.6M (15.9%)."
+  - id: product_segments
+    prompt: Describe each business segment with revenue, percentage share, operating margin, products, growth trends and subsidiary contributions.
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+    mock_response: Acme operates Industrial Widgets ($78.5M, 55.2%, 18.4% margin), Consumer Widgets ($41.2M, 29.0%, 11.2% margin), and Custom Solutions ($22.6M, 15.9%, 22.7% margin, +28% YoY, including $8.3M from subsidiary Acme Digital Solutions).
+  - id: strategic_outlook
+    prompt: Synthesize strengths, quantified risks and strategic opportunities from the financial results and segment profile.
+    depends_on:
+      - revenue_analysis
+      - product_segments
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+    mock_response: Acme holds 18% North American industrial share on $142.3M revenue (+12.0% YoY) with Custom Solutions (22.7% margin, +28% YoY) driving growth. Main risks include 94% North American concentration, 62% COGS exposure to steel/aluminum, and $4-6M potential EPA compliance costs, offset by the $28M Precision Parts acquisition and Columbus plant expansion.

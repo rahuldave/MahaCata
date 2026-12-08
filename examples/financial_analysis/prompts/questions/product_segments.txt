@@ -1,0 +1,8 @@
+Describe the company's main product lines or business segments. For each segment, include:
+- Segment name
+- Revenue (dollar amount and percentage of total)
+- Operating margin
+- Key products or services and growth trend
+- Any notable subsidiaries or sub-segments
+
+Clearly distinguish between parent company operations and subsidiary contributions within each segment.

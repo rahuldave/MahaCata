@@ -1,0 +1,56 @@
+# Tutorial 2 — Live skilled PydanticAI agents with cataloged agent:// and model:// manifests,
+# skill:// folders and tools (load examples/financial_analysis/tools via ToolRegistry).
+run:
+  org: acme
+  domain: finance
+  env: dev
+  actor: analyst@acme.example
+  bundle_scheme: run
+project: project://acme/finance/dev/annual-report-analysis
+experiment: experiment://acme/finance/dev/annual-report-analysis/tutorial2-skilled-agents
+setups:
+  - name: skilled-v1
+    agent: agent://acme/finance/dev/analyst-skilled-pydantic
+    backend: pydantic-ai
+    model: model://acme/finance/dev/openai/gpt-4o-mini
+    instructions: prompt://acme/finance/dev/annual-report-analysis/tutorial-dag/system/agent_analyst_skilled.txt
+    skills:
+      - skill://acme/finance/dev/annual-report-analysis/tutorial-dag/numerical-verification
+      - skill://acme/finance/dev/annual-report-analysis/tutorial-dag/financial-calculator
+    tools:
+      - grep_file
+      - add_note
+      - financial_calculator
+  - name: skilled-v2
+    agent: agent://acme/finance/dev/analyst-skilled-pydantic
+    backend: pydantic-ai
+    model: model://acme/finance/dev/anthropic/claude-sonnet-4
+    skills:
+      - skill://acme/finance/dev/annual-report-analysis/tutorial-dag/numerical-verification
+      - skill://acme/finance/dev/annual-report-analysis/tutorial-dag/financial-calculator
+    tools:
+      - grep_file
+      - add_note
+      - financial_calculator
+questions:
+  - id: company_overview
+    prompt: Provide a company overview including full legal name, state of incorporation, headquarters, workforce size, key subsidiary, CEO and CFO.
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+  - id: revenue_analysis
+    prompt: Analyze FY2025 revenue, YoY growth, margins, segment breakdown and any footnote restatements. Use financial_calculator to verify ratios.
+    depends_on:
+      - company_overview
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+  - id: product_segments
+    prompt: Describe each business segment with revenue, share, operating margin, products and subsidiary attribution.
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+  - id: strategic_outlook
+    prompt: Synthesize strengths, quantified risks and strategic opportunities connecting financial ratios to segment strategy.
+    depends_on:
+      - revenue_analysis
+      - product_segments
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt

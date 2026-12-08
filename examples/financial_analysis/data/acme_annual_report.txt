@@ -1,0 +1,184 @@
+ACME WIDGETS INCORPORATED
+ANNUAL REPORT — FISCAL YEAR ENDING DECEMBER 31, 2025
+Delaware Corporation | Headquarters: Springfield, Illinois
+
+================================================================================
+LETTER FROM THE CEO
+================================================================================
+
+Dear Shareholders,
+
+I am pleased to report another year of strong performance for Acme Widgets. Our
+revenue crossed the $142 million mark, continuing the growth trajectory we have
+maintained for six consecutive years. This represents approximately 12% growth
+over the prior period, a testament to the dedication of our 1,847 employees
+across 14 facilities.
+
+Our digital transformation initiative, led by our subsidiary Acme Digital
+Solutions, has exceeded expectations. The team has been instrumental in
+modernizing our manufacturing processes and I am particularly proud of the
+progress in our Custom Solutions division, which continues to attract premium
+enterprise clients in the aerospace and automotive sectors.
+
+Looking ahead, we are excited about the pending acquisition of Precision Parts
+LLC, which will strengthen our supply chain and expand our footprint in the
+precision engineering market. We remain cautiously optimistic about the
+regulatory environment, though we continue to monitor pending environmental
+legislation closely.
+
+I want to thank our Board of Directors for their continued guidance, and our
+shareholders for their trust in our vision.
+
+Sincerely,
+Sarah Mitchell
+Chief Executive Officer
+
+================================================================================
+FINANCIAL HIGHLIGHTS
+================================================================================
+
+                                    FY2025          FY2024          Change
+Total Revenue                    $142.3M         $127.1M          +12.0%
+Cost of Goods Sold                $89.4M          $81.2M          +10.1%
+Gross Profit                      $52.9M          $45.9M          +15.3%
+Operating Expenses                $31.2M          $28.7M           +8.7%
+Operating Income                  $21.7M          $17.2M          +26.2%
+Net Income (after tax)            $15.8M          $12.4M          +27.4%
+
+Gross Margin: 37.2%  |  Operating Margin: 15.3%  |  Net Margin: 11.1%
+
+Quarterly Revenue Breakdown:
+  Q1: $32.1M  |  Q2: $35.8M  |  Q3: $37.2M  |  Q4: $37.2M
+
+================================================================================
+DETAILED FINANCIAL STATEMENTS
+================================================================================
+
+Revenue by Business Segment:
+  Industrial Widgets¹         $78.5M    (55.2% of total revenue)
+  Consumer Widgets            $41.2M    (29.0% of total revenue)
+  Custom Solutions²           $22.6M    (15.9% of total revenue)
+
+Segment Operating Margins:
+  Industrial Widgets          18.4%
+  Consumer Widgets            11.2%
+  Custom Solutions            22.7%     (highest margin, driven by enterprise pricing)
+
+Capital Expenditures: $8.3M (new Ohio facility: $5.1M, equipment upgrades: $3.2M)
+Research & Development: $4.2M (2.9% of revenue, up from 2.1% in FY2024)
+Depreciation & Amortization: $6.8M
+
+¹ Industrial Widgets revenue includes $3.4M from long-term service contracts
+  reclassified from Other Revenue per ASC 606 adoption (see Footnote 2).
+² Custom Solutions includes revenue from subsidiary Acme Digital Solutions;
+  see Footnote 3 for breakdown.
+
+================================================================================
+PRODUCT LINES AND BUSINESS SEGMENTS
+================================================================================
+
+INDUSTRIAL WIDGETS ($78.5M, 55% of revenue)
+Precision-engineered components for manufacturing applications. Serves 340+
+industrial customers across North America. Key products: high-tolerance bearings,
+custom fastener systems, and automated assembly components. Backlog of $23.1M
+as of December 31, 2025.
+
+CONSUMER WIDGETS ($41.2M, 29% of revenue)
+Retail-grade widgets for home improvement and DIY markets. Distributed through
+2,100+ retail locations and major e-commerce platforms. Brand recognition
+improved 14% YoY per independent consumer survey.
+
+CUSTOM SOLUTIONS ($22.6M, 16% of revenue)
+Bespoke widget engineering for enterprise clients. This segment includes our
+subsidiary Acme Digital Solutions, which contributed $8.3M in revenue through
+digital twin modeling and IoT-enabled widget monitoring services. The remaining
+$14.3M came from traditional custom fabrication contracts, primarily serving
+the aerospace ($6.8M) and automotive ($5.2M) industries. Custom Solutions grew
+28% YoY, the fastest-growing segment.
+
+================================================================================
+MARKET POSITION AND COMPETITION
+================================================================================
+
+Acme holds approximately 18% market share in the North American industrial
+widget segment, ranking second behind Global Widget Corp (23% share). In the
+consumer widget segment, market share is 11%, ranking fourth. The custom
+solutions market is fragmented with no dominant player; Acme is estimated to
+hold 7% share in this segment.
+
+Key competitive advantages: 38-year manufacturing heritage, vertically
+integrated supply chain, and proprietary precision manufacturing processes
+protected by 12 active patents (3 pending).
+
+================================================================================
+STRATEGIC INITIATIVES
+================================================================================
+
+1. ACQUISITION: Pending acquisition of Precision Parts LLC for $28M (expected
+   closing Q2 2026). Will add 210 employees and $18M in annual revenue.
+2. EXPANSION: New manufacturing facility in Columbus, Ohio — operational Q3 2026.
+   Total investment: $12.4M over 3 years (Phase 1: $5.1M completed FY2025).
+3. R&D: Increased R&D budget to $4.2M, focused on next-gen industrial IoT
+   integration and sustainable materials research.
+4. DIGITAL: Acme Digital Solutions expanding into predictive maintenance SaaS,
+   targeting $12M revenue by FY2027.
+
+================================================================================
+RISK FACTORS
+================================================================================
+
+MATERIAL COST VOLATILITY: Steel and aluminum account for 62% of COGS. A 10%
+increase in raw material costs would reduce gross margin by approximately 2.3
+percentage points.
+
+GEOGRAPHIC CONCENTRATION: 94% of revenue derived from North American markets.
+Limited international diversification exposes the company to regional economic
+downturns.
+
+SUPPLY CHAIN: 34% of components sourced from overseas suppliers (primarily
+Southeast Asia). Shipping disruptions and tariff changes pose ongoing risk.
+
+COMPETITIVE PRESSURE: Low-cost Asian manufacturers continue to gain share in
+the consumer segment. Price erosion of 3-5% annually in commodity widget lines.
+
+REGULATORY: Pending EPA environmental legislation (Clean Manufacturing Act of
+2026) could require $4-6M in facility upgrades over 3 years.
+
+ACQUISITION RISK: Precision Parts LLC acquisition subject to regulatory approval
+and integration risk. Due diligence identified $2.1M in deferred maintenance.
+
+================================================================================
+CORPORATE GOVERNANCE
+================================================================================
+
+Board of Directors: 9 members (6 independent). Lead Independent Director:
+Patricia Huang. Audit Committee Chair: Robert Chen, CPA.
+
+Executive Officers: Sarah Mitchell (CEO, since 2019), James Rodriguez (CFO,
+since 2021), David Park (COO, since 2023), Lisa Torres (CTO, since 2024).
+
+================================================================================
+FOOTNOTES
+================================================================================
+
+[1] Revenue Restatement: FY2025 total revenue was restated from the preliminary
+    figure of $141.8M to $142.28M due to the timing of a Q4 contract completion
+    for Industrial Widgets. The $142.3M figure in Financial Highlights reflects
+    standard rounding to one decimal place.
+
+[2] Accounting Method Change: Effective January 1, 2025, the Company adopted
+    ASC 606 for revenue recognition on long-term service contracts. This resulted
+    in $3.4M being reclassified from Other Revenue to Industrial Widgets segment
+    revenue. Prior year figures have not been restated.
+
+[3] Subsidiary Revenue: Acme Digital Solutions (wholly-owned subsidiary) generated
+    $8.3M in revenue, included within the Custom Solutions segment. Intercompany
+    transactions of $1.1M have been eliminated in consolidation.
+
+[4] Contingent Liability: The Company has recorded a $3.2M provision for
+    environmental remediation at the Springfield facility related to legacy
+    manufacturing waste. Settlement expected by Q4 2026.
+
+[5] Subsequent Event: On January 15, 2026, the Company entered into a $15M
+    revolving credit facility with First National Bank to fund the Precision
+    Parts acquisition.

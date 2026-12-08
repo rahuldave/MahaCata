@@ -1,0 +1,13 @@
+---
+source: manual
+question: revenue_analysis
+file: acme_annual_report
+---
+Total revenue for fiscal year 2025 was $142.3 million USD (audited figure: $142.28M per Footnote 1), a 12.0% increase from $127.1M in FY2024. Gross profit: $52.9M (37.2% gross margin). Operating income: $21.7M (15.3% operating margin). Net income after tax: $15.8M (11.1% net margin).
+
+Revenue by segment:
+- Industrial Widgets: $78.5M (55.2% of total) — includes $3.4M reclassified from Other Revenue per ASC 606 adoption
+- Consumer Widgets: $41.2M (29.0% of total)
+- Custom Solutions: $22.6M (15.9% of total) — includes $8.3M from subsidiary Acme Digital Solutions; remaining $14.3M from traditional custom fabrication
+
+Note: The CEO letter references revenue as "approximately $142 million" and "crossed the $142 million mark." The Financial Highlights report $142.3M. Footnote 1 clarifies the precise audited figure is $142.28M, restated from a preliminary $141.8M due to Q4 contract timing. The $142.3M reflects standard rounding.

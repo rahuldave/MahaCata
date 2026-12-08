@@ -1,0 +1,9 @@
+Analyze the company's revenue for the reported fiscal year. Include:
+- Total revenue (exact figure with currency, noting any footnote restatement)
+- Year-over-year growth rate
+- Gross profit and gross margin
+- Operating income and operating margin
+- Net income and net margin
+- Revenue breakdown by business segment (dollar amounts and percentages)
+
+If revenue figures differ between sections (CEO letter, financial highlights and footnotes), note the discrepancy and identify the authoritative audited figure.

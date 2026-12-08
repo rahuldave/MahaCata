@@ -1,0 +1,12 @@
+---
+source: manual
+question: strategic_outlook
+file: acme_annual_report
+---
+Acme Widgets is well-positioned as the #2 industrial widget manufacturer in North America (18% market share, behind Global Widget Corp at 23%), with $142.3M revenue growing 12% YoY and strong profitability (15.3% operating margin, 11.1% net margin).
+
+Key strengths: 38-year manufacturing heritage, vertically integrated supply chain, 12 active patents, and a high-margin Custom Solutions segment ($22.6M, 22.7% operating margin) growing 28% YoY. The Acme Digital Solutions subsidiary ($8.3M) provides a digital transformation capability in IoT and predictive maintenance.
+
+Main risks: Geographic concentration (94% North American revenue) limits diversification. Raw material exposure (steel and aluminum at 62% of COGS) threatens margins — a 10% cost increase would reduce gross margin by ~2.3 percentage points. Pending EPA legislation (Clean Manufacturing Act of 2026) could require $4-6M in facility upgrades. Consumer segment (29% of revenue) faces 3-5% annual price erosion from low-cost Asian competitors.
+
+Strategic opportunities: The pending $28M acquisition of Precision Parts LLC (expected Q2 2026, adding $18M annual revenue and 210 employees) will strengthen the supply chain. The new Columbus, Ohio facility ($12.4M investment, operational Q3 2026) expands manufacturing capacity. Acme Digital Solutions' expansion into predictive maintenance SaaS (targeting $12M by FY2027) could accelerate the shift toward higher-margin recurring revenue. Increased R&D investment ($4.2M, up from 2.1% to 2.9% of revenue) supports innovation in industrial IoT.
