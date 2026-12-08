@@ -1,0 +1,124 @@
+"""Isolated subprocess worker invoked by LocalProcessOrchestrator(topology="subprocess")."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from provcat import Catalog
+from provevi import EvidenceError, open_store
+
+from .executors import DagRunExecutor, SingleRunExecutor
+from .orchestrator import ExecutionStore, _extract_run_ids, _utc_now
+from .spec import RunFile
+from .sweep import SweepSpec
+
+__all__ = ["run_worker_payload"]
+
+
+def _open_worker_catalog(catalog_config: str | None, tenant: str | None = None) -> Catalog:
+    """Open the worker's provcat Catalog from a YAML file, etcd:// URI or default discovery."""
+    return Catalog.open(catalog_config, tenant=tenant)
+
+
+def run_worker_payload(
+    payload_path: str | Path,  # Path to the JSON worker payload file written by LocalProcessOrchestrator
+) -> int:  # Process exit code (0 on success, 2 on EvidenceError, 1 on other failures)
+    """Execute one serialized single_run or dag_sweep payload in an isolated subprocess."""
+    doc = json.loads(Path(payload_path).read_text(encoding="utf-8"))
+    execution_id = str(doc["execution_id"])
+    kind = str(doc["kind"])
+    store = ExecutionStore(Path(doc["executions_db"]))
+    event_log = Path(doc["event_log_path"])
+    result_path = Path(doc["result_path"])
+    payload: dict[str, Any] = dict(doc.get("payload") or {})
+
+    try:
+        cat = _open_worker_catalog(payload.get("catalog_config"), payload.get("tenant"))
+        ev_store = open_store(payload["evidence_store"]) if payload.get("evidence_store") else None
+        runs_root = Path(payload["runs_root"]) if payload.get("runs_root") else None
+
+        if kind == "single_run":
+            rf = RunFile.from_dict(payload["run_file"], where="worker-run")
+            optional_kw: dict[str, Any] = {}
+            for key in ("mode", "bundle_scheme", "policy", "project", "app", "profile_pin", "parent_run"):
+                if payload.get(key) is not None:
+                    optional_kw[key] = payload[key]
+            outcome = SingleRunExecutor(
+                rf,
+                catalog=cat,
+                runs_root=runs_root,
+                store=ev_store,
+                **optional_kw,
+            ).execute_sync()
+            result_doc = outcome.to_dict()
+            run_ids = _extract_run_ids(outcome)
+            ok = outcome.status == "completed"
+            err = None if ok else str(outcome.error or "run failed")
+        elif kind == "dag_sweep":
+            spec = SweepSpec.from_dict(payload["sweep_doc"], where="worker-sweep")
+            sw_res = DagRunExecutor(
+                spec,
+                catalog=cat,
+                runs_root=runs_root,
+                store=ev_store,
+                mode=payload.get("mode"),
+                bundle_scheme=payload.get("bundle_scheme"),
+                policy=payload.get("policy"),
+                project=payload.get("project"),
+                app=payload.get("app"),
+                profile_pin=payload.get("profile_pin"),
+                skip_existing=payload.get("skip_existing"),
+                max_parallel=int(doc.get("max_parallel") or 1),
+                stage_all_outputs=bool(payload.get("stage_all_outputs", False)),
+            ).execute_sync()
+            result_doc = sw_res.to_dict()
+            run_ids = _extract_run_ids(sw_res)
+            ok = sw_res.failed == 0 and sw_res.skipped_dependency == 0
+            err = (
+                None if ok else f"{sw_res.failed} sweep cell(s) failed, {sw_res.skipped_dependency} skipped_dependency"
+            )
+        else:
+            raise ValueError(f"unsupported worker execution kind {kind!r}")
+
+        result_path.write_text(json.dumps(result_doc, indent=2), encoding="utf-8")
+        final_status = "completed" if ok else "failed"
+        exit_code = 0 if ok else 1
+        store.append_event(
+            event_log,
+            {"type": f"execution_{final_status}", "execution_id": execution_id, "run_ids": list(run_ids)},
+        )
+        store.update_status(
+            execution_id,
+            final_status,
+            run_ids=run_ids,
+            finished_at=_utc_now(),
+            error=err,
+            metadata={"exit_code": exit_code},
+        )
+        return exit_code
+    except Exception as exc:
+        exit_code = 2 if isinstance(exc, EvidenceError) else 1
+        err_msg = f"{exc.__class__.__name__}: {exc}"
+        store.append_event(
+            event_log,
+            {"type": "execution_failed", "execution_id": execution_id, "error": err_msg, "exit_code": exit_code},
+        )
+        store.update_status(
+            execution_id,
+            "failed",
+            finished_at=_utc_now(),
+            error=err_msg,
+            metadata={"exit_code": exit_code, "error_type": exc.__class__.__name__},
+        )
+        print(f"provr: {exc}", file=sys.stderr)
+        return exit_code
+
+
+if __name__ == "__main__":  # pragma: no cover - subprocess entrypoint
+    if len(sys.argv) != 2:
+        print("usage: python -m provrun.orchestrator_worker <payload.json>", file=sys.stderr)
+        sys.exit(2)
+    sys.exit(run_worker_payload(sys.argv[1]))

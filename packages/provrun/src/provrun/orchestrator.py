@@ -1,0 +1,1160 @@
+"""Execution orchestrator control plane, sibling ExecutionStore and LocalProcessOrchestrator.
+
+`Orchestrator` is the controlling and tracking seam shared by `provr` CLI runs,
+Python callers, `provui` web jobs, future local Docker/Compose drivers and remote
+controllers. Mutable execution state lives in a sibling SQLite file (`executions.db`)
+separate from immutable `provevi` evidence (`evidence.db`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import sqlite3
+import sys
+import uuid
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .context import default_runs_root
+from .errors import ProvrunError, RunSettingError
+from .secrets import SecretLease, SecretsManager, default_secrets_manager
+from .spec import RunSettings
+
+__all__ = [
+    "DagNodePlan",
+    "EXECUTION_KINDS",
+    "EXECUTION_STATUSES",
+    "EXECUTION_TOPOLOGIES",
+    "ExecutionHandle",
+    "ExecutionOutcome",
+    "ExecutionPlan",
+    "ExecutionStore",
+    "LocalProcessOrchestrator",
+    "Orchestrator",
+    "RuntimeConfig",
+    "TERMINAL_EXECUTION_STATUSES",
+    "default_executions_db",
+    "new_execution_id",
+]
+
+EXECUTION_KINDS: tuple[str, ...] = ("single_run", "dag_sweep", "judge_pass")
+EXECUTION_STATUSES: tuple[str, ...] = ("queued", "running", "completed", "failed", "cancelled")
+TERMINAL_EXECUTION_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
+EXECUTION_TOPOLOGIES: tuple[str, ...] = ("in_process", "subprocess", "single_container", "compose", "remote")
+
+_SAFE_BASE_ENV_KEYS: tuple[str, ...] = (
+    "PATH",
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+)
+_SAFE_CONFIG_ENV_KEYS: tuple[str, ...] = (
+    "PROVCAT_CONFIG",
+    "PROVCAT_CACHE",
+    "PROVCAT_TENANT",
+    "PROVCAT_APP",
+    "PROVCAT_HOOKS",
+    "PROVEVI_STORE",
+    "PROVEVI_EXECUTIONS_DB",
+    "PROVRUN_RUNS",
+    "PROVRUN_TELEMETRY_POLICY",
+)
+_QUEUED_RECONCILE_GRACE_SECONDS = 5.0
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS provrun_executions (
+    execution_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    orchestrator_name TEXT NOT NULL,
+    topology TEXT NOT NULL,
+    status TEXT NOT NULL,
+    run_ids_json TEXT NOT NULL,
+    external_ref TEXT,
+    requested_by TEXT NOT NULL,
+    event_log_path TEXT,
+    started_at TEXT,
+    finished_at TEXT,
+    error TEXT,
+    metadata_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_provrun_executions_status ON provrun_executions(status, updated_at DESC);
+"""
+
+
+def _utc_now() -> str:
+    """Return the current UTC timestamp in ISO-8601 format."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def new_execution_id() -> str:  # Stable orchestration ID shaped exec-YYYYMMDDTHHMMSSZ-xxxxxxxx
+    """Generate a unique orchestration execution ID."""
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"exec-{ts}-{uuid.uuid4().hex[:8]}"
+
+
+def _parse_sqlite_store_path(ref: str | Path) -> Path | None:
+    """Extract a filesystem path from a SQLite store URI or plain path, ignoring file store markers."""
+    if isinstance(ref, Path):
+        return ref.expanduser().resolve()
+    raw = ref.strip()
+    if not raw or raw == "file" or raw.startswith("file:"):
+        return None
+    if raw.startswith("sqlite:///"):
+        raw = raw.removeprefix("sqlite:///")
+    elif "://" in raw:
+        return None
+    if not raw:
+        return None
+    return Path(raw).expanduser().resolve()
+
+
+def default_executions_db(
+    evidence_db: str | Path | None = None,  # Optional provevi SQLite path or sqlite:/// URI
+    *,
+    environ: Mapping[str, str] | None = None,  # Optional env override for PROVEVI_EXECUTIONS_DB / PROVEVI_STORE
+) -> Path:  # Path to the sibling executions.db SQLite file
+    """Resolve the sibling `executions.db` path from env or alongside `evidence.db`."""
+    env = os.environ if environ is None else environ
+    explicit = (env.get("PROVEVI_EXECUTIONS_DB") or "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    ref_db = evidence_db if evidence_db is not None else (env.get("PROVEVI_STORE") or "").strip() or None
+    if ref_db is not None:
+        parsed = _parse_sqlite_store_path(ref_db)
+        if parsed is not None:
+            parent = parsed if parsed.is_dir() else parsed.parent
+            return parent / "executions.db"
+    return default_runs_root().resolve() / "executions.db"
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """Runtime execution settings attached to an ExecutionPlan."""
+
+    topology: str = "in_process"  # in_process | subprocess | single_container | compose | remote
+    image: str | None = None  # Optional container image reference for Docker/remote drivers
+    network_mode: str = "none"  # Container network policy (none, internal, host)
+    env_allowlist: tuple[str, ...] = ()  # Explicit non-secret host env var names forwarded to subprocesses
+    credential_refs: tuple[str, ...] = ()  # Secret references resolved host-side via SecretsManager
+    extra: Mapping[str, Any] = field(default_factory=dict)  # Driver-specific non-secret options
+
+    def __post_init__(self) -> None:
+        if self.topology not in EXECUTION_TOPOLOGIES:
+            raise RunSettingError(f"runtime topology must be one of {EXECUTION_TOPOLOGIES}; got {self.topology!r}")
+
+
+@dataclass(frozen=True)
+class DagNodePlan:
+    """One scheduled node inside an ExecutionPlan."""
+
+    node_id: str  # Unique node key (e.g. setup:question_id or single)
+    setup_name: str  # Agent setup or agent name
+    question_id: str  # Question identifier (or "single" for single_run)
+    depends_on: tuple[str, ...] = ()  # Upstream node IDs (question_id or setup:question_id)
+    inputs: tuple[str, ...] = ()  # Declared catalog input URIs for this node
+
+
+@dataclass(frozen=True)
+class ExecutionPlan:
+    """Declarative unit of work submitted to an Orchestrator."""
+
+    kind: str  # "single_run" | "dag_sweep" | "judge_pass"
+    run_settings: RunSettings  # Common org/domain/env/actor/mode/store settings
+    execution_id: str = field(default_factory=new_execution_id)  # Stable orchestration ID
+    nodes: tuple[DagNodePlan, ...] = ()  # 1 node for single_run, topological nodes for dag_sweep
+    runtime_config: RuntimeConfig = field(default_factory=RuntimeConfig)  # Topology, env allowlist and secrets
+    requested_by: str = ""  # Submitting actor or principal
+    max_parallel: int = 1  # Maximum concurrent cells per wavefront (>= 1)
+    payload: Mapping[str, Any] = field(default_factory=dict)  # Serializable plan payload for subprocess workers
+
+    def __post_init__(self) -> None:
+        if self.kind not in EXECUTION_KINDS:
+            raise RunSettingError(f"execution kind must be one of {EXECUTION_KINDS}; got {self.kind!r}")
+        if self.max_parallel < 1:
+            raise RunSettingError(f"max_parallel must be >= 1; got {self.max_parallel!r}")
+
+
+@dataclass(frozen=True)
+class ExecutionHandle:
+    """Persistent tracking handle returned immediately by Orchestrator.submit()."""
+
+    execution_id: str  # Stable orchestration execution ID
+    kind: str  # "single_run" | "dag_sweep" | "judge_pass"
+    orchestrator_name: str  # Driver name, e.g. "local_process"
+    topology: str  # Execution topology, e.g. "in_process" or "subprocess"
+    status: str = "queued"  # queued | running | completed | failed | cancelled
+    run_ids: tuple[str, ...] = ()  # Associated provevi run IDs (root, coordinator or child runs)
+    external_ref: str | None = None  # Local PID ("pid:123"), container ID or remote job UID
+    requested_by: str = ""  # Actor who submitted the execution
+    event_log_path: str | None = None  # Path to NDJSON event stream for this execution
+    started_at: str | None = None  # ISO-8601 UTC start timestamp
+    finished_at: str | None = None  # ISO-8601 UTC completion timestamp
+    error: str | None = None  # Optional failure or cancellation reason
+    metadata: Mapping[str, Any] = field(default_factory=dict)  # Non-secret tracking metadata
+
+    def to_dict(self) -> dict[str, Any]:  # JSON-serializable dictionary representation
+        """Return a JSON-serializable dictionary representing this handle."""
+        return {
+            "execution_id": self.execution_id,
+            "kind": self.kind,
+            "orchestrator_name": self.orchestrator_name,
+            "topology": self.topology,
+            "status": self.status,
+            "run_ids": list(self.run_ids),
+            "external_ref": self.external_ref,
+            "requested_by": self.requested_by,
+            "event_log_path": self.event_log_path,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "error": self.error,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass(frozen=True)
+class ExecutionOutcome:
+    """Final result returned by Orchestrator.wait()."""
+
+    handle: ExecutionHandle  # Terminal ExecutionHandle
+    result: Any = None  # Underlying RunOutcome, SweepResult, judge results or subprocess summary dict
+    error: str | None = None  # Optional error summary when handle.status != "completed"
+
+
+class ExecutionStore:
+    """SQLite registry persisting mutable ExecutionHandle state in sibling `executions.db`."""
+
+    def __init__(
+        self,
+        path: str | Path,  # Path to executions.db
+        *,
+        create: bool = True,  # When False, read-only callers avoid creating directories or DB files
+    ) -> None:
+        self.path = Path(path).expanduser().resolve()
+        self._create = create
+        if create:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.closing(self._connect()) as conn:
+                conn.executescript(_SCHEMA_SQL)
+
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
+        """Open a SQLite connection with row factory enabled (WAL for writers, read-only URI when requested)."""
+        if readonly:
+            conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000")
+            return conn
+        conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    @staticmethod
+    def _row_to_handle(row: sqlite3.Row) -> ExecutionHandle:
+        """Convert one SQLite row into an ExecutionHandle."""
+        return ExecutionHandle(
+            execution_id=row["execution_id"],
+            kind=row["kind"],
+            orchestrator_name=row["orchestrator_name"],
+            topology=row["topology"],
+            status=row["status"],
+            run_ids=tuple(json.loads(row["run_ids_json"] or "[]")),
+            external_ref=row["external_ref"],
+            requested_by=row["requested_by"],
+            event_log_path=row["event_log_path"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+            error=row["error"],
+            metadata=json.loads(row["metadata_json"] or "{}"),
+        )
+
+    def upsert(
+        self,
+        handle: ExecutionHandle,  # ExecutionHandle to insert or replace
+    ) -> ExecutionHandle:  # The persisted ExecutionHandle
+        """Insert or replace an ExecutionHandle row."""
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute(
+                """
+                INSERT INTO provrun_executions (
+                    execution_id, kind, orchestrator_name, topology, status,
+                    run_ids_json, external_ref, requested_by, event_log_path,
+                    started_at, finished_at, error, metadata_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(execution_id) DO UPDATE SET
+                    kind=excluded.kind,
+                    orchestrator_name=excluded.orchestrator_name,
+                    topology=excluded.topology,
+                    status=excluded.status,
+                    run_ids_json=excluded.run_ids_json,
+                    external_ref=excluded.external_ref,
+                    requested_by=excluded.requested_by,
+                    event_log_path=excluded.event_log_path,
+                    started_at=excluded.started_at,
+                    finished_at=excluded.finished_at,
+                    error=excluded.error,
+                    metadata_json=excluded.metadata_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    handle.execution_id,
+                    handle.kind,
+                    handle.orchestrator_name,
+                    handle.topology,
+                    handle.status,
+                    json.dumps(list(handle.run_ids)),
+                    handle.external_ref,
+                    handle.requested_by,
+                    handle.event_log_path,
+                    handle.started_at,
+                    handle.finished_at,
+                    handle.error,
+                    json.dumps(dict(handle.metadata)),
+                    now,
+                ),
+            )
+            conn.commit()
+        return handle
+
+    def get(
+        self,
+        execution_id: str,  # Execution ID to look up
+    ) -> ExecutionHandle | None:  # Stored ExecutionHandle or None
+        """Fetch one ExecutionHandle by execution_id."""
+        if not self._create and not self.path.is_file():
+            return None
+        with contextlib.closing(self._connect(readonly=not self._create)) as conn:
+            row = conn.execute(
+                "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+        return self._row_to_handle(row) if row is not None else None
+
+    def list(
+        self,
+        *,
+        status: str | None = None,  # Optional status filter
+        kind: str | None = None,  # Optional kind filter
+        limit: int = 100,  # Maximum handles returned
+    ) -> list[ExecutionHandle]:  # Matching ExecutionHandle rows ordered most-recent first
+        """List ExecutionHandle records with optional status and kind filters."""
+        if not self._create and not self.path.is_file():
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        with contextlib.closing(self._connect(readonly=not self._create)) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM provrun_executions {where} ORDER BY updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_handle(r) for r in rows]
+
+    def update_status(
+        self,
+        execution_id: str,  # Execution ID to update
+        status: str,  # New status value from EXECUTION_STATUSES
+        *,
+        run_ids: tuple[str, ...] | list[str] | None = None,  # Optional updated run IDs
+        external_ref: str | None = None,  # Optional updated external_ref
+        finished_at: str | None = None,  # Optional terminal timestamp
+        error: str | None = None,  # Optional error message
+        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
+        allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+    ) -> ExecutionHandle | None:  # Updated ExecutionHandle or None when execution_id is unknown
+        """Atomically update status and optional fields inside a single IMMEDIATE transaction."""
+        if status not in EXECUTION_STATUSES:
+            raise RunSettingError(f"invalid execution status {status!r}")
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None
+                cur = self._row_to_handle(row)
+                if not allow_from_terminal and cur.status in TERMINAL_EXECUTION_STATUSES:
+                    conn.execute("COMMIT")
+                    return cur
+                merged_meta = dict(cur.metadata)
+                if metadata:
+                    merged_meta.update(metadata)
+                updated = ExecutionHandle(
+                    execution_id=cur.execution_id,
+                    kind=cur.kind,
+                    orchestrator_name=cur.orchestrator_name,
+                    topology=cur.topology,
+                    status=status,
+                    run_ids=tuple(run_ids) if run_ids is not None else cur.run_ids,
+                    external_ref=external_ref if external_ref is not None else cur.external_ref,
+                    requested_by=cur.requested_by,
+                    event_log_path=cur.event_log_path,
+                    started_at=cur.started_at,
+                    finished_at=finished_at if finished_at is not None else cur.finished_at,
+                    error=error if error is not None else cur.error,
+                    metadata=merged_meta,
+                )
+                conn.execute(
+                    """
+                    UPDATE provrun_executions
+                    SET status = ?, run_ids_json = ?, external_ref = ?,
+                        finished_at = ?, error = ?, metadata_json = ?, updated_at = ?
+                    WHERE execution_id = ?
+                    """,
+                    (
+                        updated.status,
+                        json.dumps(list(updated.run_ids)),
+                        updated.external_ref,
+                        updated.finished_at,
+                        updated.error,
+                        json.dumps(dict(updated.metadata)),
+                        now,
+                        execution_id,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return updated
+            except BaseException:  # pragma: no cover - sqlite rollback guard
+                conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def append_event(
+        event_log_path: str | Path,  # NDJSON log file path
+        event: Mapping[str, Any],  # Event dictionary to serialize as one JSON line
+    ) -> None:  # Nothing
+        """Append one NDJSON event line to event_log_path."""
+        p = Path(event_log_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        record = {"time": _utc_now(), **dict(event)}
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+
+    @staticmethod
+    def _read_events_raw(
+        event_log_path: str | Path | None,
+        *,
+        offset: int = 0,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Read NDJSON events from line offset and return (events, next_raw_line_offset)."""
+        if not event_log_path:
+            return [], offset
+        p = Path(event_log_path)
+        if not p.is_file():
+            return [], offset
+        events: list[dict[str, Any]] = []
+        next_offset = offset
+        with p.open("r", encoding="utf-8") as fh:
+            for idx, line in enumerate(fh):
+                if idx < offset:
+                    continue
+                if not line.endswith("\n"):  # pragma: no cover - incomplete write guard
+                    break
+                next_offset = idx + 1
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    item = json.loads(stripped)
+                except ValueError:  # pragma: no cover - corrupt line guard
+                    continue
+                if isinstance(item, dict):
+                    events.append(item)
+        return events, next_offset
+
+    @staticmethod
+    def read_events(
+        event_log_path: str | Path | None,  # NDJSON log file path
+        *,
+        offset: int = 0,  # 0-based line offset to resume reading from
+    ) -> list[dict[str, Any]]:  # Parsed event dictionaries from offset onward
+        """Read NDJSON events starting at line index offset."""
+        events, _ = ExecutionStore._read_events_raw(event_log_path, offset=offset)
+        return events
+
+
+def _extract_run_ids(result: Any) -> tuple[str, ...]:
+    """Extract recorded provevi run IDs from a RunOutcome, SweepResult, judge list or dict."""
+    if result is None:
+        return ()
+    if hasattr(result, "run_id") and isinstance(result.run_id, str):
+        return (result.run_id,)
+    if hasattr(result, "dag_run_id") and hasattr(result, "cells"):
+        ids: list[str] = []
+        if isinstance(result.dag_run_id, str) and result.dag_run_id:
+            ids.append(result.dag_run_id)
+        for cell in result.cells:
+            rid = getattr(cell, "run_id", None)
+            if isinstance(rid, str) and rid and rid not in ids:
+                ids.append(rid)
+        return tuple(ids)
+    if isinstance(result, dict):
+        raw_ids = result.get("run_ids")
+        if isinstance(raw_ids, list):
+            return tuple(str(x) for x in raw_ids if x)
+        rid = result.get("run_id")
+        if isinstance(rid, str) and rid:
+            return (rid,)
+    if isinstance(result, list):
+        found: list[str] = []
+        for item in result:
+            if isinstance(item, dict):
+                tid = item.get("target_id") or item.get("run_id")
+                if isinstance(tid, str) and tid and tid not in found:
+                    found.append(tid)
+        return tuple(found)
+    return ()
+
+
+def _pid_from_ref(external_ref: str | None) -> int | None:
+    """Parse an integer PID from an external_ref string shaped `pid:<int>`."""
+    if not external_ref or not external_ref.startswith("pid:"):
+        return None
+    try:
+        pid = int(external_ref.split(":", 1)[1])
+    except ValueError:
+        return None
+    return pid if pid > 0 else None
+
+
+def _pid_start_ticks(pid: int) -> int | None:
+    """Read Linux process start ticks (field 22 of /proc/<pid>/stat) to defeat PID reuse."""
+    stat_path = Path(f"/proc/{pid}/stat")
+    if not stat_path.is_file():
+        return None
+    try:
+        text = stat_path.read_text(encoding="utf-8", errors="replace")
+        rparen = text.rfind(")")
+        if rparen < 0:  # pragma: no cover - malformed procfs guard
+            return None
+        fields = text[rparen + 2 :].split()
+        if len(fields) > 19:
+            return int(fields[19])
+    except (OSError, ValueError):  # pragma: no cover - transient procfs race
+        return None
+    return None  # pragma: no cover - short procfs line guard
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process pid currently exists and is not a zombie."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover - foreign-owner PID guard
+        return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            text = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = text.rfind(")")
+            if rparen >= 0 and text[rparen + 2 : rparen + 3] == "Z":
+                return False
+        except OSError:  # pragma: no cover - transient procfs race
+            pass
+    return True
+
+
+def _is_handle_pid_alive(handle: ExecutionHandle) -> bool:
+    """Return True only when handle's PID is alive and matches any recorded pid_start_ticks."""
+    pid = _pid_from_ref(handle.external_ref)
+    if pid is None or not _is_pid_alive(pid):
+        return False
+    expected_ticks = handle.metadata.get("pid_start_ticks")
+    if isinstance(expected_ticks, int):
+        cur_ticks = _pid_start_ticks(pid)
+        if cur_ticks is not None and cur_ticks != expected_ticks:
+            return False
+    return True
+
+
+def _build_worker_env(
+    runtime_config: RuntimeConfig,
+    leases: list[SecretLease],
+    *,
+    base_environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Construct a clean allowlisted worker environment without forwarding ambient secrets."""
+    src = os.environ if base_environ is None else base_environ
+    env: dict[str, str] = {}
+    for key in _SAFE_BASE_ENV_KEYS:
+        if key in src:
+            env[key] = src[key]
+    for key in _SAFE_CONFIG_ENV_KEYS:
+        if key in src:
+            env[key] = src[key]
+    for key in runtime_config.env_allowlist:
+        if key in src:
+            env[key] = src[key]
+    for lease in leases:
+        for k, v in lease.env_vars.items():
+            env[k] = v
+    return env
+
+
+class Orchestrator(ABC):
+    """Controlling and tracking seam for local processes, local Docker, Compose and remote controllers."""
+
+    name: str = "orchestrator"
+
+    @abstractmethod
+    async def submit(
+        self,
+        plan: ExecutionPlan,  # Declarative execution plan to launch
+        *,
+        callable_fn: Callable[[], Awaitable[Any]] | None = None,  # Optional in-process coroutine factory
+    ) -> ExecutionHandle:  # Persistent tracking handle returned immediately
+        """Submit plan for execution and return its tracking handle."""
+
+    @abstractmethod
+    async def status(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Latest persisted ExecutionHandle
+        """Return the latest status of an execution."""
+
+    @abstractmethod
+    async def list_executions(
+        self,
+        *,
+        status: str | None = None,  # Optional status filter
+        kind: str | None = None,  # Optional kind filter
+        limit: int = 100,  # Maximum handles returned
+    ) -> list[ExecutionHandle]:  # Matching handles ordered most-recent first
+        """List tracked executions from the backing store."""
+
+    @abstractmethod
+    def stream_events(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding NDJSON event dicts until terminal status
+        """Stream execution lifecycle and progress events until completion."""
+
+    @abstractmethod
+    async def cancel(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Updated ExecutionHandle after cancellation
+        """Cancel a running or queued execution."""
+
+    @abstractmethod
+    async def wait(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionOutcome:  # Terminal ExecutionOutcome with result or error
+        """Wait until the execution reaches a terminal status and return its outcome."""
+
+    @abstractmethod
+    async def reconcile(self) -> list[ExecutionHandle]:  # Handles transitioned during crash reconciliation
+        """Detect orphaned running executions whose backing process died and mark them failed."""
+
+
+class LocalProcessOrchestrator(Orchestrator):
+    """Local orchestrator supporting `in_process` and isolated `subprocess` execution."""
+
+    name = "local_process"
+
+    def __init__(
+        self,
+        store: ExecutionStore | None = None,  # Optional ExecutionStore; None opens default_executions_db()
+        *,
+        work_dir: str | Path | None = None,  # Folder storing NDJSON event logs and subprocess payloads
+        secrets_manager: SecretsManager | None = None,  # Host-side SecretsManager for credential_refs
+        environ: Mapping[str, str] | None = None,  # Optional host environment mapping
+    ) -> None:
+        self.store = store if store is not None else ExecutionStore(default_executions_db(environ=environ))
+        self.work_dir = (
+            Path(work_dir).expanduser().resolve() if work_dir is not None else self.store.path.parent / "executions"
+        )
+        self.secrets_manager = (
+            secrets_manager if secrets_manager is not None else default_secrets_manager(environ=environ)
+        )
+        self._environ = environ
+        self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._procs: dict[str, asyncio.subprocess.Process] = {}
+        self._proc_waiters: dict[str, asyncio.Task[ExecutionHandle]] = {}
+        self._cancelling: set[str] = set()
+        self._results: dict[str, Any] = {}
+        self._leases: dict[str, list[SecretLease]] = {}
+
+    @staticmethod
+    def _id_of(handle_or_id: ExecutionHandle | str) -> str:
+        """Extract the execution_id string from an ExecutionHandle or raw string."""
+        return handle_or_id.execution_id if isinstance(handle_or_id, ExecutionHandle) else str(handle_or_id)
+
+    def _resolve_leases(self, plan: ExecutionPlan) -> list[SecretLease]:
+        """Resolve all credential_refs declared on plan.runtime_config via host SecretsManager."""
+        return [self.secrets_manager.resolve(ref) for ref in plan.runtime_config.credential_refs]
+
+    def _revoke_leases(self, execution_id: str) -> None:
+        """Revoke and discard any leases held for execution_id."""
+        for lease in self._leases.pop(execution_id, ()):
+            self.secrets_manager.revoke(lease)
+
+    @staticmethod
+    def _is_recent_queued(handle: ExecutionHandle) -> bool:
+        """Return True when a queued handle was created within the startup grace window."""
+        if handle.status != "queued" or not handle.started_at:
+            return False
+        try:
+            started = datetime.strptime(handle.started_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+        except ValueError:  # pragma: no cover - legacy timestamp format guard
+            return False
+        return (datetime.now(timezone.utc) - started).total_seconds() < _QUEUED_RECONCILE_GRACE_SECONDS
+
+    async def submit(
+        self,
+        plan: ExecutionPlan,  # Declarative execution plan to launch
+        *,
+        callable_fn: Callable[[], Awaitable[Any]] | None = None,  # Optional in-process coroutine factory
+    ) -> ExecutionHandle:  # Persistent tracking handle returned immediately
+        """Submit plan in-process (when callable_fn is supplied) or as an isolated subprocess."""
+        topology = plan.runtime_config.topology
+        if topology not in {"in_process", "subprocess"}:
+            raise RunSettingError(
+                f"LocalProcessOrchestrator supports 'in_process' and 'subprocess' topologies; got {topology!r}"
+            )
+        if topology == "in_process" and callable_fn is None:
+            raise RunSettingError("in_process topology requires callable_fn")
+        if topology == "subprocess" and not plan.payload:
+            raise RunSettingError("subprocess topology requires a non-empty plan.payload")
+        leases = self._resolve_leases(plan)
+        if any(lease.mount_paths for lease in leases):
+            for lease in leases:
+                self.secrets_manager.revoke(lease)
+            raise RunSettingError(
+                "LocalProcessOrchestrator cannot mount auth-file: leases; use a container orchestrator"
+            )
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        event_log = self.work_dir / f"{plan.execution_id}.ndjson"
+        lease_audit = [lease.redacted_dict() for lease in leases]
+        now = _utc_now()
+        base_meta: dict[str, Any] = {
+            "org": plan.run_settings.org,
+            "domain": plan.run_settings.domain,
+            "env": plan.run_settings.env,
+            "max_parallel": plan.max_parallel,
+            "nodes_count": len(plan.nodes),
+            "leases": lease_audit,
+        }
+        if topology == "in_process":
+            ticks = _pid_start_ticks(os.getpid())
+            if ticks is not None:
+                base_meta["pid_start_ticks"] = ticks
+        handle = ExecutionHandle(
+            execution_id=plan.execution_id,
+            kind=plan.kind,
+            orchestrator_name=self.name,
+            topology=topology,
+            status="running" if topology == "in_process" else "queued",
+            run_ids=(),
+            external_ref=f"pid:{os.getpid()}" if topology == "in_process" else None,
+            requested_by=plan.requested_by or plan.run_settings.actor,
+            event_log_path=str(event_log),
+            started_at=now,
+            metadata=base_meta,
+        )
+        self.store.upsert(handle)
+        self._leases[plan.execution_id] = leases
+        self.store.append_event(
+            event_log,
+            {
+                "type": "execution_started",
+                "execution_id": plan.execution_id,
+                "kind": plan.kind,
+                "topology": topology,
+            },
+        )
+
+        if topology == "in_process":
+            assert callable_fn is not None
+
+            async def _runner() -> Any:
+                """Run the in-process callable and seal handle state in ExecutionStore."""
+                try:
+                    res = await callable_fn()
+                except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as exc:
+                    reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else exc.__class__.__name__
+                    self.store.append_event(
+                        event_log,
+                        {"type": "execution_cancelled", "execution_id": plan.execution_id, "reason": reason},
+                    )
+                    self.store.update_status(
+                        plan.execution_id,
+                        "cancelled",
+                        finished_at=_utc_now(),
+                        error=reason,
+                    )
+                    raise
+                except Exception as exc:
+                    err_text = f"{exc.__class__.__name__}: {exc}"
+                    self.store.append_event(
+                        event_log,
+                        {
+                            "type": "execution_failed",
+                            "execution_id": plan.execution_id,
+                            "error": err_text,
+                        },
+                    )
+                    self.store.update_status(
+                        plan.execution_id,
+                        "failed",
+                        finished_at=_utc_now(),
+                        error=err_text,
+                    )
+                    raise
+                finally:
+                    self._revoke_leases(plan.execution_id)
+                self._results[plan.execution_id] = res
+                run_ids = _extract_run_ids(res)
+                self.store.append_event(
+                    event_log,
+                    {
+                        "type": "execution_completed",
+                        "execution_id": plan.execution_id,
+                        "run_ids": list(run_ids),
+                    },
+                )
+                self.store.update_status(
+                    plan.execution_id,
+                    "completed",
+                    run_ids=run_ids,
+                    finished_at=_utc_now(),
+                )
+                return res
+
+            self._tasks[plan.execution_id] = asyncio.create_task(_runner())
+            return handle
+
+        # Subprocess topology: serialize plan payload and spawn isolated worker in its own process group.
+        payload_path = self.work_dir / f"{plan.execution_id}.payload.json"
+        result_path = self.work_dir / f"{plan.execution_id}.result.json"
+        worker_doc = {
+            "execution_id": plan.execution_id,
+            "kind": plan.kind,
+            "executions_db": str(self.store.path),
+            "event_log_path": str(event_log),
+            "result_path": str(result_path),
+            "max_parallel": plan.max_parallel,
+            "payload": dict(plan.payload),
+        }
+        try:
+            payload_path.write_text(json.dumps(worker_doc, indent=2), encoding="utf-8")
+            worker_env = _build_worker_env(plan.runtime_config, leases, base_environ=self._environ)
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "provrun.orchestrator_worker",
+                str(payload_path),
+                env=worker_env,
+                start_new_session=True,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except BaseException as exc:
+            err_text = f"{exc.__class__.__name__}: {exc}"
+            self.store.append_event(
+                event_log,
+                {"type": "execution_failed", "execution_id": plan.execution_id, "error": err_text},
+            )
+            self.store.update_status(
+                plan.execution_id,
+                "failed",
+                finished_at=_utc_now(),
+                error=err_text,
+            )
+            self._revoke_leases(plan.execution_id)
+            raise
+
+        self._procs[plan.execution_id] = proc
+        proc_meta: dict[str, Any] = {}
+        proc_ticks = _pid_start_ticks(proc.pid)
+        if proc_ticks is not None:
+            proc_meta["pid_start_ticks"] = proc_ticks
+        updated = self.store.update_status(
+            plan.execution_id,
+            "running",
+            external_ref=f"pid:{proc.pid}",
+            metadata=proc_meta or None,
+        )
+        assert updated is not None
+        if updated.status == "cancelled":
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):  # pragma: no cover - already exited
+                pass
+            await proc.communicate()
+            self._procs.pop(plan.execution_id, None)
+            self._revoke_leases(plan.execution_id)
+            return updated
+        self._proc_waiters[plan.execution_id] = asyncio.create_task(self._watch_subprocess(plan.execution_id, proc))
+        return updated
+
+    async def _watch_subprocess(self, execution_id: str, proc: asyncio.subprocess.Process) -> ExecutionHandle:
+        """Single-flight drain of subprocess pipes and final handle reconciliation."""
+        try:
+            _, stderr_bytes = await proc.communicate()
+        finally:
+            self._procs.pop(execution_id, None)
+        result_path = self.work_dir / f"{execution_id}.result.json"
+        if result_path.is_file():
+            try:
+                self._results[execution_id] = json.loads(result_path.read_text(encoding="utf-8"))
+            except ValueError:  # pragma: no cover - corrupt worker result guard
+                pass
+        cur = self.store.get(execution_id)
+        if cur is not None and cur.status not in TERMINAL_EXECUTION_STATUSES:
+            err_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+            if execution_id in self._cancelling and proc.returncode != 0:
+                final_status = "cancelled"
+                err_val: str | None = "cancelled"
+            elif proc.returncode == 0:
+                final_status = "completed"
+                err_val = None
+            else:
+                final_status = "failed"
+                err_val = err_text or f"worker exited with code {proc.returncode}"
+            run_ids = _extract_run_ids(self._results.get(execution_id))
+            if cur.event_log_path:
+                self.store.append_event(
+                    cur.event_log_path,
+                    {
+                        "type": f"execution_{final_status}",
+                        "execution_id": execution_id,
+                        "exit_code": proc.returncode,
+                    },
+                )
+            updated = self.store.update_status(
+                execution_id,
+                final_status,
+                run_ids=run_ids,
+                finished_at=_utc_now(),
+                error=err_val,
+                metadata={"exit_code": proc.returncode},
+            )
+            self._revoke_leases(execution_id)
+            assert updated is not None
+            return updated
+        self._revoke_leases(execution_id)
+        assert cur is not None
+        return cur
+
+    async def status(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Latest persisted ExecutionHandle
+        """Return the latest persisted ExecutionHandle, raising ProvrunError if unknown."""
+        eid = self._id_of(handle_or_id)
+        waiter = self._proc_waiters.get(eid)
+        if waiter is not None and waiter.done():
+            await waiter
+        found = self.store.get(eid)
+        if found is None:
+            raise ProvrunError(f"execution {eid!r} not found")
+        return found
+
+    async def list_executions(
+        self,
+        *,
+        status: str | None = None,  # Optional status filter
+        kind: str | None = None,  # Optional kind filter
+        limit: int = 100,  # Maximum handles returned
+    ) -> list[ExecutionHandle]:  # Matching ExecutionHandle rows ordered most-recent first
+        """List ExecutionHandle records from ExecutionStore."""
+        return self.store.list(status=status, kind=kind, limit=limit)
+
+    async def stream_events(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding NDJSON event dicts until terminal status
+        """Tail the execution's NDJSON event log until it reaches a terminal status."""
+        eid = self._id_of(handle_or_id)
+        offset = 0
+        while True:
+            cur = await self.status(eid)
+            batch, offset = self.store._read_events_raw(cur.event_log_path, offset=offset)
+            for item in batch:
+                yield item
+            if cur.status in TERMINAL_EXECUTION_STATUSES:
+                # One final drain after observing terminal status so no trailing line is ever dropped.
+                tail, offset = self.store._read_events_raw(cur.event_log_path, offset=offset)
+                for item in tail:  # pragma: no cover - concurrent tail race guard
+                    yield item
+                break
+            await asyncio.sleep(0.05)
+
+    async def cancel(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Updated ExecutionHandle after cancellation
+        """Cancel an active in-process task, managed subprocess or cross-process subprocess PID."""
+        eid = self._id_of(handle_or_id)
+        cur = self.store.get(eid)
+        if cur is None:
+            raise ProvrunError(f"execution {eid!r} not found")
+        if cur.status in TERMINAL_EXECUTION_STATUSES:
+            return cur
+
+        task = self._tasks.get(eid)
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+            cur_after = self.store.get(eid)
+            if cur_after is not None and cur_after.status not in TERMINAL_EXECUTION_STATUSES:
+                if cur_after.event_log_path:
+                    self.store.append_event(
+                        cur_after.event_log_path,
+                        {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
+                    )
+                self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
+                self._revoke_leases(eid)
+            return await self.status(eid)
+
+        proc = self._procs.get(eid)
+        if proc is not None and proc.returncode is None:
+            self._cancelling.add(eid)
+            try:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):  # pragma: no cover - already exited or permission guard
+                    pass
+                waiter = self._proc_waiters.get(eid)
+                try:
+                    await asyncio.wait_for(asyncio.shield(waiter) if waiter is not None else proc.wait(), timeout=2.0)
+                except TimeoutError:  # pragma: no cover - unresponsive child escalation
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    await (waiter if waiter is not None else proc.wait())
+            finally:
+                self._cancelling.discard(eid)
+            self._procs.pop(eid, None)
+            cur_after = self.store.get(eid)
+            if cur_after is not None and cur_after.status not in TERMINAL_EXECUTION_STATUSES:
+                if cur_after.event_log_path:
+                    self.store.append_event(
+                        cur_after.event_log_path, {"type": "execution_cancelled", "execution_id": eid}
+                    )
+                self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
+            self._revoke_leases(eid)
+            return await self.status(eid)
+
+        if cur.topology == "in_process":
+            raise ProvrunError(f"cannot cancel in_process execution {eid!r} from another process")
+
+        # Cross-process cancellation for subprocess handles verified via PID + start ticks.
+        pid = _pid_from_ref(cur.external_ref)
+        if pid is not None and pid != os.getpid() and _is_handle_pid_alive(cur):
+            try:
+                os.killpg(pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):  # pragma: no cover - race with exit
+                    pass
+        if cur.event_log_path:
+            self.store.append_event(cur.event_log_path, {"type": "execution_cancelled", "execution_id": eid})
+        updated = self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
+        self._revoke_leases(eid)
+        assert updated is not None
+        return updated
+
+    async def wait(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionOutcome:  # Terminal ExecutionOutcome carrying handle and result or error
+        """Await completion of handle_or_id (locally or cross-process) and return its ExecutionOutcome."""
+        eid = self._id_of(handle_or_id)
+        task = self._tasks.get(eid)
+        if task is not None:
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        waiter = self._proc_waiters.get(eid)
+        if waiter is not None:
+            await waiter
+        else:
+            # Cross-process wait: poll until terminal or the backing process exits.
+            while True:
+                cur = await self.status(eid)
+                if cur.status in TERMINAL_EXECUTION_STATUSES:
+                    break
+                if not _is_handle_pid_alive(cur) and not self._is_recent_queued(cur):
+                    await self.reconcile()
+                    break
+                await asyncio.sleep(0.05)
+        final = await self.status(eid)
+        result = self._results.get(eid)
+        if result is None:
+            result_path = self.work_dir / f"{eid}.result.json"
+            if result_path.is_file():
+                try:
+                    result = json.loads(result_path.read_text(encoding="utf-8"))
+                except ValueError:  # pragma: no cover - corrupt result file guard
+                    result = None
+        return ExecutionOutcome(handle=final, result=result, error=final.error)
+
+    async def reconcile(self) -> list[ExecutionHandle]:  # Orphaned handles transitioned to failed
+        """Mark running or stale queued local_process executions whose PID is no longer alive as failed."""
+        reconciled: list[ExecutionHandle] = []
+        active = [*self.store.list(status="running", limit=500), *self.store.list(status="queued", limit=500)]
+        for handle in active:
+            if handle.orchestrator_name != self.name:
+                continue
+            if handle.execution_id in self._tasks and not self._tasks[handle.execution_id].done():
+                continue
+            if handle.execution_id in self._procs:
+                continue
+            if self._is_recent_queued(handle):
+                continue
+            if not _is_handle_pid_alive(handle):
+                if handle.event_log_path:
+                    self.store.append_event(
+                        handle.event_log_path,
+                        {
+                            "type": "execution_failed",
+                            "execution_id": handle.execution_id,
+                            "error": "reconciled orphaned process",
+                        },
+                    )
+                updated = self.store.update_status(
+                    handle.execution_id,
+                    "failed",
+                    finished_at=_utc_now(),
+                    error="process exited unexpectedly before sealing execution",
+                )
+                self._revoke_leases(handle.execution_id)
+                if updated is not None and updated.status == "failed":
+                    reconciled.append(updated)
+        return reconciled

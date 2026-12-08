@@ -42,6 +42,7 @@ __all__ = [
     "run_sweep",
     "run_sweep_sync",
     "topological_questions",
+    "wavefront_questions",
 ]
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -125,10 +126,18 @@ class SweepSetup:
             raise RunFileError(f"sweep setup {self.name!r}: {exc}") from exc
 
 
+def _parse_dep_ref(dep: str) -> tuple[str | None, str]:
+    """Parse a depends_on entry shaped `question_id` or `setup_name:question_id`."""
+    if ":" in dep:
+        setup_part, q_part = dep.split(":", 1)
+        return setup_part.strip(), q_part.strip()
+    return None, dep.strip()
+
+
 def topological_questions(
     questions: tuple[SweepQuestion, ...] | list[SweepQuestion],  # Questions forming a DAG
 ) -> list[SweepQuestion]:  # Questions ordered so every dependency precedes its dependents
-    """Validate and topologically sort sweep questions by ``depends_on``."""
+    """Validate and topologically sort sweep questions by `depends_on`."""
     by_id: dict[str, SweepQuestion] = {}
     order_index: dict[str, int] = {}
     for idx, q in enumerate(questions):
@@ -141,11 +150,12 @@ def topological_questions(
     dependents: dict[str, list[str]] = {q.id: [] for q in questions}
     for q in questions:
         for dep in q.depends_on:
-            if dep == q.id:
+            _, dep_qid = _parse_dep_ref(dep)
+            if dep_qid == q.id:
                 raise RunFileError(f"sweep question {q.id!r} cannot depend on itself")
-            if dep not in by_id:
+            if dep_qid not in by_id:
                 raise RunFileError(f"sweep question {q.id!r} depends on unknown question {dep!r}")
-            dependents[dep].append(q.id)
+            dependents[dep_qid].append(q.id)
             in_degree[q.id] += 1
 
     ready = sorted([qid for qid, deg in in_degree.items() if deg == 0], key=lambda x: order_index[x])
@@ -164,6 +174,23 @@ def topological_questions(
     return ordered
 
 
+def wavefront_questions(
+    questions: tuple[SweepQuestion, ...] | list[SweepQuestion],  # Questions forming a DAG
+) -> list[list[SweepQuestion]]:  # Topological wavefront layers where each layer can run in parallel
+    """Group sweep questions into topological wavefront layers based on `depends_on` depth."""
+    ordered = topological_questions(questions)
+    layer_of: dict[str, int] = {}
+    buckets: dict[int, list[SweepQuestion]] = {}
+    for q in ordered:
+        if not q.depends_on:
+            lyr = 0
+        else:
+            lyr = 1 + max(layer_of[_parse_dep_ref(dep)[1]] for dep in q.depends_on)
+        layer_of[q.id] = lyr
+        buckets.setdefault(lyr, []).append(q)
+    return [buckets[idx] for idx in sorted(buckets)]
+
+
 def _mermaid_node_id(question_id: str) -> str:
     """Convert a question ID into a valid Mermaid flowchart node identifier."""
     safe = re.sub(r"[^A-Za-z0-9_]", "_", question_id)
@@ -180,7 +207,8 @@ def build_sweep_dag(
     dependents_map: dict[str, list[str]] = {q.id: [] for q in ordered}
     for q in ordered:
         for dep in q.depends_on:
-            dependents_map[dep].append(q.id)
+            _, dep_qid = _parse_dep_ref(dep)
+            dependents_map[dep_qid].append(q.id)
 
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, str]] = []
@@ -202,7 +230,11 @@ def build_sweep_dag(
             }
         )
         for dep in q.depends_on:
-            edges.append({"from": dep, "to": q.id})
+            dep_setup, dep_qid = _parse_dep_ref(dep)
+            edge: dict[str, str] = {"from": dep_qid, "to": q.id}
+            if dep_setup:
+                edge["from_setup"] = dep_setup
+            edges.append(edge)
 
     return {
         "nodes": nodes,
@@ -423,6 +455,12 @@ class SweepSpec:
             raise RunFileError(f"{where}: models must be a list of model strings")
         setups = _parse_setup_entries(doc.get("setups"), top_models_raw, where)
         questions = _parse_question_entries(doc.get("questions"), where)
+        setup_names = {s.name for s in setups}
+        for q in questions:
+            for dep in q.depends_on:
+                dep_setup, _ = _parse_dep_ref(dep)
+                if dep_setup is not None and dep_setup not in setup_names:
+                    raise RunFileError(f"{where}: question {q.id!r} depends_on unknown setup {dep_setup!r} in {dep!r}")
 
         exp = doc.get("experiment")
         if exp is not None:
@@ -931,9 +969,11 @@ async def run_sweep(
     project: str | None = None,  # Optional cataloged project:// URI override
     profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on sweep runs
     skip_existing: bool | None = None,  # Override spec.skip_existing when not None
+    max_parallel: int = 1,  # Maximum concurrent cells per topological wavefront (>= 1)
+    stage_all_outputs: bool = False,  # When True, stage all upstream /output/ files beyond response.txt
     on_cell: Callable[[SweepCellResult], None] | None = None,  # Optional callback after each cell
 ) -> SweepResult:  # Aggregated sweep outcome
-    """Execute a cartesian setups x questions DAG sweep through ``DagRunExecutor``."""
+    """Execute a cartesian setups x questions DAG sweep through `DagRunExecutor`."""
     from .executors import DagRunExecutor
 
     return await DagRunExecutor(
@@ -948,6 +988,8 @@ async def run_sweep(
         project=project,
         profile_pin=profile_pin,
         skip_existing=skip_existing,
+        max_parallel=max_parallel,
+        stage_all_outputs=stage_all_outputs,
         on_cell=on_cell,
     ).execute()
 

@@ -185,9 +185,82 @@ def _dry_run_preflight(
     }
 
 
+def _open_cli_orchestrator(
+    executions_db: str | None,
+    store_uri: str | None,
+    runs_root: str | Path | None,
+    *,
+    create: bool = True,
+) -> Any:
+    """Open a LocalProcessOrchestrator backed by the resolved sibling executions.db."""
+    from .orchestrator import ExecutionStore, LocalProcessOrchestrator, default_executions_db
+
+    env_explicit = (os.environ.get("PROVEVI_EXECUTIONS_DB") or "").strip()
+    if executions_db:
+        db_path = Path(executions_db).expanduser().resolve()
+    elif env_explicit:
+        db_path = Path(env_explicit).expanduser().resolve()
+    elif store_uri and store_uri.startswith("sqlite:///"):
+        db_path = default_executions_db(store_uri)
+    elif runs_root:
+        db_path = Path(runs_root).expanduser().resolve() / "executions.db"
+    else:
+        db_path = default_executions_db()
+    return LocalProcessOrchestrator(ExecutionStore(db_path, create=create))
+
+
+def _run_file_to_payload_dict(rf: Any) -> dict[str, Any]:
+    """Serialize a RunFile back into a clean mapping for isolated subprocess execution."""
+    doc: dict[str, Any] = {
+        "run": {
+            "org": rf.settings.org,
+            "domain": rf.settings.domain,
+            "env": rf.settings.env,
+            "actor": rf.settings.actor,
+            **({"allow": list(rf.settings.allow)} if rf.settings.allow else {}),
+            **({"bundle_scheme": rf.settings.bundle_scheme} if rf.settings.bundle_scheme else {}),
+            **({"store": rf.settings.store} if rf.settings.store else {}),
+            **({"profile_pin": rf.settings.profile_pin} if rf.settings.profile_pin else {}),
+        },
+        "agent": {
+            "name": rf.agent.name,
+            "backend": rf.agent.backend,
+            "model": rf.agent.model,
+            "prompt": rf.agent.prompt,
+            "instructions": rf.agent.instructions,
+            "inputs": [
+                {
+                    "uri": i.uri,
+                    **({"name": i.name} if i.name else {}),
+                    **({"mode": i.mode} if i.mode != "mounted_snapshot" else {}),
+                }
+                for i in rf.agent.inputs
+            ],
+            "skills": list(rf.agent.skills),
+            "tools": list(rf.agent.tools),
+            "settings": dict(rf.agent.settings),
+            "limits": dict(rf.agent.limits),
+            "stream": rf.agent.stream,
+            **({"output_schema": rf.agent.output_schema} if rf.agent.output_schema is not None else {}),
+        },
+    }
+    if rf.telemetry is not None:
+        doc["telemetry"] = rf.telemetry
+    if rf.experiment is not None:
+        doc["experiment"] = rf.experiment
+    if rf.app is not None:
+        doc["app"] = rf.app
+    if rf.project is not None:
+        doc["project"] = rf.project
+    return doc
+
+
 def cmd_run(args) -> int:
-    """Execute the provr run subcommand and print the outcome as JSON."""
-    from .runner import run_file_sync
+    """Execute the provr run subcommand through LocalProcessOrchestrator and print JSON."""
+    import asyncio
+
+    from .orchestrator import DagNodePlan, ExecutionPlan, RuntimeConfig
+    from .runner import run_file
     from .spec import RunFile
 
     rf = RunFile.load(args.runfile)
@@ -220,8 +293,50 @@ def cmd_run(args) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
-    store = provevi.open_store(store_uri) if store_uri else None
+    orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs)
+    node = DagNodePlan(
+        node_id="single",
+        setup_name=rf.agent.name,
+        question_id="single",
+        inputs=tuple(i.uri for i in rf.agent.inputs),
+    )
 
+    if args.isolated:
+        plan = ExecutionPlan(
+            kind="single_run",
+            run_settings=rf.settings,
+            nodes=(node,),
+            runtime_config=RuntimeConfig(topology="subprocess"),
+            requested_by=rf.settings.actor,
+            payload={
+                "run_file": _run_file_to_payload_dict(rf),
+                "catalog_config": str(args.config) if args.config is not None else None,
+                "tenant": args.tenant,
+                "evidence_store": store_uri,
+                "runs_root": str(args.runs) if args.runs is not None else None,
+                "mode": args.mode,
+                "bundle_scheme": args.bundle_scheme,
+                "policy": str(args.policy) if args.policy is not None else None,
+                "app": args.app,
+                "project": args.project,
+                "profile_pin": args.profile_pin,
+                "parent_run": args.parent_run,
+            },
+        )
+
+        async def _run_sub() -> Any:
+            """Submit and wait on an isolated single_run subprocess."""
+            handle = await orch.submit(plan)
+            return await orch.wait(handle)
+
+        exec_out = asyncio.run(_run_sub())
+        if exec_out.result is None:
+            print(f"provr: {exec_out.error or 'isolated execution failed'}", file=sys.stderr)
+            return int(exec_out.handle.metadata.get("exit_code") or 1)
+        print(json.dumps(exec_out.result, indent=2))
+        return 0 if exec_out.handle.status == "completed" else 1
+
+    store = provevi.open_store(store_uri) if store_uri else None
     extra: dict[str, str] = {}
     if args.app:
         extra["app"] = args.app
@@ -229,44 +344,202 @@ def cmd_run(args) -> int:
         extra["project"] = args.project
     if args.profile_pin:
         extra["profile_pin"] = args.profile_pin
-    outcome = run_file_sync(
-        rf,
-        catalog=catalog,
-        runs_root=args.runs,
-        mode=args.mode,
-        bundle_scheme=args.bundle_scheme,
-        store=store,
-        policy=args.policy,
-        parent_run=args.parent_run,
-        **extra,
+    plan = ExecutionPlan(
+        kind="single_run",
+        run_settings=rf.settings,
+        nodes=(node,),
+        runtime_config=RuntimeConfig(topology="in_process"),
+        requested_by=rf.settings.actor,
     )
+
+    async def _run_inproc() -> Any:
+        """Submit and wait on an in-process single_run execution."""
+        exc_box: list[BaseException] = []
+
+        async def _body() -> Any:
+            """Run single_run and capture original exception type for CLI propagation."""
+            try:
+                return await run_file(
+                    rf,
+                    catalog=catalog,
+                    runs_root=args.runs,
+                    mode=args.mode,
+                    bundle_scheme=args.bundle_scheme,
+                    store=store,
+                    policy=args.policy,
+                    parent_run=args.parent_run,
+                    **extra,
+                )
+            except BaseException as exc:
+                exc_box.append(exc)
+                raise
+
+        handle = await orch.submit(plan, callable_fn=_body)
+        out = await orch.wait(handle)
+        if exc_box:
+            raise exc_box[0]
+        return out
+
+    exec_out = asyncio.run(_run_inproc())
+    outcome = exec_out.result
     print(json.dumps(outcome.to_dict(), indent=2))
     return 0 if outcome.status == "completed" else 1
 
 
 def cmd_sweep(args) -> int:
-    """Execute the provr sweep subcommand and print the SweepResult as JSON."""
-    from .sweep import SweepSpec, run_sweep_sync
+    """Execute the provr sweep subcommand through LocalProcessOrchestrator and print JSON."""
+    import asyncio
+
+    from provevi.telemetry import load_yaml
+
+    from .orchestrator import DagNodePlan, ExecutionPlan, RuntimeConfig
+    from .sweep import SweepSpec, run_sweep
 
     spec = SweepSpec.load(args.sweepfile)
     catalog = Catalog.open(args.config, tenant=args.tenant)
     store_uri = _resolve_store_uri(args.store, spec.settings.store)
-    store = provevi.open_store(store_uri) if store_uri else None
-    result = run_sweep_sync(
-        spec,
-        catalog=catalog,
-        runs_root=args.runs,
-        mode=args.mode,
-        bundle_scheme=args.bundle_scheme,
-        store=store,
-        policy=args.policy,
-        app=args.app,
-        project=args.project,
-        profile_pin=args.profile_pin,
-        skip_existing=False if args.no_skip_existing else None,
+    orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs)
+    nodes = tuple(
+        DagNodePlan(
+            node_id=f"{s.name}:{q.id}",
+            setup_name=s.name,
+            question_id=q.id,
+            depends_on=q.depends_on,
+            inputs=tuple(i.uri for i in q.inputs),
+        )
+        for s in spec.setups
+        for q in spec.questions
     )
+
+    if args.isolated:
+        sweep_doc = load_yaml(Path(args.sweepfile).read_text(encoding="utf-8"))
+        plan = ExecutionPlan(
+            kind="dag_sweep",
+            run_settings=spec.settings,
+            nodes=nodes,
+            runtime_config=RuntimeConfig(topology="subprocess"),
+            requested_by=spec.settings.actor,
+            max_parallel=args.max_parallel,
+            payload={
+                "sweep_doc": sweep_doc,
+                "catalog_config": str(args.config) if args.config is not None else None,
+                "tenant": args.tenant,
+                "evidence_store": store_uri,
+                "runs_root": str(args.runs) if args.runs is not None else None,
+                "mode": args.mode,
+                "bundle_scheme": args.bundle_scheme,
+                "policy": str(args.policy) if args.policy is not None else None,
+                "app": args.app,
+                "project": args.project,
+                "profile_pin": args.profile_pin,
+                "skip_existing": False if args.no_skip_existing else None,
+            },
+        )
+
+        async def _sweep_sub() -> Any:
+            """Submit and wait on an isolated dag_sweep subprocess."""
+            handle = await orch.submit(plan)
+            return await orch.wait(handle)
+
+        exec_out = asyncio.run(_sweep_sub())
+        if exec_out.result is None:
+            print(f"provr: {exec_out.error or 'isolated sweep failed'}", file=sys.stderr)
+            return int(exec_out.handle.metadata.get("exit_code") or 1)
+        res_doc = exec_out.result
+        print(json.dumps(res_doc, indent=2))
+        if isinstance(res_doc, dict) and "failed" in res_doc:
+            return 0 if res_doc["failed"] == 0 and res_doc.get("skipped_dependency", 0) == 0 else 1
+        return 0 if exec_out.handle.status == "completed" else 1
+
+    store = provevi.open_store(store_uri) if store_uri else None
+    plan = ExecutionPlan(
+        kind="dag_sweep",
+        run_settings=spec.settings,
+        nodes=nodes,
+        runtime_config=RuntimeConfig(topology="in_process"),
+        requested_by=spec.settings.actor,
+        max_parallel=args.max_parallel,
+    )
+
+    async def _sweep_inproc() -> Any:
+        """Submit and wait on an in-process dag_sweep execution."""
+        exc_box: list[BaseException] = []
+
+        async def _body() -> Any:
+            """Run dag_sweep and capture original exception type for CLI propagation."""
+            try:
+                return await run_sweep(
+                    spec,
+                    catalog=catalog,
+                    runs_root=args.runs,
+                    mode=args.mode,
+                    bundle_scheme=args.bundle_scheme,
+                    store=store,
+                    policy=args.policy,
+                    app=args.app,
+                    project=args.project,
+                    profile_pin=args.profile_pin,
+                    skip_existing=False if args.no_skip_existing else None,
+                    max_parallel=args.max_parallel,
+                )
+            except BaseException as exc:
+                exc_box.append(exc)
+                raise
+
+        handle = await orch.submit(plan, callable_fn=_body)
+        out = await orch.wait(handle)
+        if exc_box:
+            raise exc_box[0]
+        return out
+
+    exec_out = asyncio.run(_sweep_inproc())
+    result = exec_out.result
     print(json.dumps(result.to_dict(), indent=2))
     return 0 if result.failed == 0 and result.skipped_dependency == 0 else 1
+
+
+def cmd_executions(args) -> int:
+    """List, inspect, cancel or reconcile orchestrator executions in executions.db."""
+    import asyncio
+
+    store_uri = _resolve_store_uri(args.store, None)
+    readonly = args.exec_cmd in {"list", "show"}
+    orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs, create=not readonly)
+
+    if args.exec_cmd == "list":
+        handles = asyncio.run(orch.list_executions(status=args.status, kind=args.kind, limit=args.limit))
+        if args.json:
+            print(json.dumps([h.to_dict() for h in handles], indent=2))
+        else:
+            for h in handles:
+                print(f"{h.execution_id}\t{h.kind}\t{h.topology}\t{h.status}\t{h.external_ref or '-'}")
+        return 0
+
+    if args.exec_cmd == "show":
+        handle = asyncio.run(orch.status(args.execution_id))
+        if args.json:
+            print(json.dumps(handle.to_dict(), indent=2))
+        else:
+            print(
+                f"{handle.execution_id} ({handle.kind}, {handle.topology}) status={handle.status} "
+                f"runs={len(handle.run_ids)}"
+            )
+        return 0
+
+    if args.exec_cmd == "cancel":
+        handle = asyncio.run(orch.cancel(args.execution_id))
+        if args.json:
+            print(json.dumps(handle.to_dict(), indent=2))
+        else:
+            print(f"{handle.execution_id}: {handle.status}")
+        return 0
+
+    reconciled = asyncio.run(orch.reconcile())
+    if args.json:
+        print(json.dumps([h.to_dict() for h in reconciled], indent=2))
+    else:
+        print(f"reconciled {len(reconciled)} execution(s)")
+    return 0
 
 
 def cmd_lint(args) -> int:
@@ -825,12 +1098,13 @@ def _infer_judge_kind(args) -> str:
 
 
 def cmd_judge(args) -> int:
-    """Execute the provr judge subcommand across code, rubric, reference, agentic and Elo modes."""
+    """Execute the provr judge subcommand through LocalProcessOrchestrator across all judge modes."""
+    import asyncio
+
     from provevi import ProveviError, SqliteStore
 
-    from .executors import AgenticJudge, EloJudge, ReferenceJudge
-    from .spec import AgentSpec
-    from .sweep import run_judge_pass_sync
+    from .orchestrator import ExecutionPlan, RuntimeConfig
+    from .spec import RunSettings
 
     store_uri = _resolve_store_uri(args.store)
     if not store_uri:
@@ -856,6 +1130,52 @@ def cmd_judge(args) -> int:
     kind = _infer_judge_kind(args)
     if kind != "elo" and not args.metric:
         raise ProveviError(f"provr judge --kind {kind} requires --metric")
+
+    first_row = store.run(target_runs[0]) or {}
+    settings = RunSettings(
+        org=str(first_row.get("org") or "default"),
+        domain=str(first_row.get("domain") or "eval"),
+        env=str(first_row.get("env") or "dev"),
+        actor=args.actor,
+        store=store_uri,
+    )
+    orch = _open_cli_orchestrator(getattr(args, "executions_db", None), store_uri, args.runs)
+    plan = ExecutionPlan(
+        kind="judge_pass",
+        run_settings=settings,
+        runtime_config=RuntimeConfig(topology="in_process"),
+        requested_by=args.actor,
+    )
+
+    async def _tracked_judge() -> int:
+        """Submit judge execution into LocalProcessOrchestrator and propagate errors cleanly."""
+        exc_box: list[BaseException] = []
+
+        async def _body() -> dict[str, Any]:
+            """Run judge pass and return target run IDs for handle tracking."""
+            try:
+                await _execute_judge_pass(args, store, target_runs, kind)
+            except BaseException as exc:
+                exc_box.append(exc)
+                raise
+            return {"run_ids": list(target_runs)}
+
+        handle = await orch.submit(plan, callable_fn=_body)
+        await orch.wait(handle)
+        if exc_box:
+            raise exc_box[0]
+        return 0
+
+    return asyncio.run(_tracked_judge())
+
+
+async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kind: str) -> None:
+    """Run one validated judge pass asynchronously and print its JSON output."""
+    from provevi import ProveviError
+
+    from .executors import AgenticJudge, EloJudge, ReferenceJudge
+    from .spec import AgentSpec
+    from .sweep import run_judge_pass
 
     def _make_llm_spec(
         name: str,
@@ -909,7 +1229,7 @@ def cmd_judge(args) -> int:
 
             comparator = _len_cmp
 
-        res = EloJudge(
+        res = await EloJudge(
             store,
             run_ids=target_runs,
             metric_name=question_key,
@@ -919,7 +1239,7 @@ def cmd_judge(args) -> int:
             catalog=catalog,
             runs_root=args.runs,
             actor=args.actor,
-        ).execute_sync()
+        ).execute()
         print(
             json.dumps(
                 {
@@ -932,7 +1252,7 @@ def cmd_judge(args) -> int:
                 indent=2,
             )
         )
-        return 0
+        return
 
     if kind == "reference":
         ref_sources = sum(x is not None for x in (args.answers_prefix, args.reference_uri, args.reference_text))
@@ -974,7 +1294,7 @@ def cmd_judge(args) -> int:
                     cached_files=cached_files,
                 )
                 recorded.extend(
-                    ReferenceJudge(
+                    await ReferenceJudge(
                         store,
                         run_ids=[rid],
                         metric_name=args.metric,
@@ -986,10 +1306,10 @@ def cmd_judge(args) -> int:
                         actor=args.actor,
                         scale_min=args.scale_min,
                         scale_max=args.scale_max,
-                    ).execute_sync()
+                    ).execute()
                 )
         else:
-            recorded = ReferenceJudge(
+            recorded = await ReferenceJudge(
                 store,
                 run_ids=target_runs,
                 metric_name=args.metric,
@@ -1002,14 +1322,14 @@ def cmd_judge(args) -> int:
                 actor=args.actor,
                 scale_min=args.scale_min,
                 scale_max=args.scale_max,
-            ).execute_sync()
+            ).execute()
         print(
             json.dumps(
                 {"kind": "reference", "metric": args.metric, "count": len(recorded), "assessments": recorded},
                 indent=2,
             )
         )
-        return 0
+        return
 
     if kind == "agentic":
         if not args.model:
@@ -1023,7 +1343,7 @@ def cmd_judge(args) -> int:
             default_backend="pydantic-ai" if tools else "litellm",
         )
         catalog = Catalog.open(args.config, tenant=args.tenant)
-        recorded = AgenticJudge(
+        recorded = await AgenticJudge(
             store,
             run_ids=target_runs,
             metric_name=args.metric,
@@ -1035,14 +1355,14 @@ def cmd_judge(args) -> int:
             actor=args.actor,
             scale_min=args.scale_min,
             scale_max=args.scale_max,
-        ).execute_sync()
+        ).execute()
         print(
             json.dumps(
                 {"kind": "agentic", "metric": args.metric, "count": len(recorded), "assessments": recorded},
                 indent=2,
             )
         )
-        return 0
+        return
 
     if kind == "code":
         code_modes = sum(x is not None for x in (args.contains, args.regex, args.code_file))
@@ -1086,7 +1406,7 @@ def cmd_judge(args) -> int:
                 catalog=catalog,
             )
 
-        recorded = run_judge_pass_sync(
+        recorded = await run_judge_pass(
             store,
             run_ids=target_runs,
             metric_name=args.metric,
@@ -1099,7 +1419,7 @@ def cmd_judge(args) -> int:
             scale_max=args.scale_max,
         )
         print(json.dumps({"metric": args.metric, "count": len(recorded), "assessments": recorded}, indent=2))
-        return 0
+        return
 
     # kind == "rubric"
     if not args.model:
@@ -1110,7 +1430,7 @@ def cmd_judge(args) -> int:
         "Return concise JSON with keys score and rationale.",
     )
     catalog = Catalog.open(args.config, tenant=args.tenant)
-    recorded = run_judge_pass_sync(
+    recorded = await run_judge_pass(
         store,
         run_ids=target_runs,
         metric_name=args.metric,
@@ -1123,7 +1443,7 @@ def cmd_judge(args) -> int:
         scale_max=args.scale_max,
     )
     print(json.dumps({"metric": args.metric, "count": len(recorded), "assessments": recorded}, indent=2))
-    return 0
+    return
 
 
 def cmd_show(args) -> int:
@@ -1196,6 +1516,15 @@ def main(
         action="store_true",
         help="validate the run file and resolve pins through the catalog without executing the LLM",
     )
+    r.add_argument(
+        "--executions-db",
+        help="path to the sibling executions.db registry (default PROVEVI_EXECUTIONS_DB or beside store)",
+    )
+    r.add_argument(
+        "--isolated",
+        action="store_true",
+        help="execute the run in an isolated subprocess worker with a clean allowlisted environment",
+    )
     r.set_defaults(fn=cmd_run)
 
     # sweep
@@ -1218,7 +1547,54 @@ def main(
         action="store_true",
         help="execute every cell even when a matching completed run exists in the store",
     )
+    sw.add_argument(
+        "--max-parallel",
+        type=int,
+        default=1,
+        help="maximum concurrent cells per topological wavefront (default 1)",
+    )
+    sw.add_argument(
+        "--executions-db",
+        help="path to the sibling executions.db registry (default PROVEVI_EXECUTIONS_DB or beside store)",
+    )
+    sw.add_argument(
+        "--isolated",
+        action="store_true",
+        help="execute the sweep in an isolated subprocess worker with a clean allowlisted environment",
+    )
     sw.set_defaults(fn=cmd_sweep)
+
+    # executions list|show|cancel|reconcile
+    ex = sub.add_parser("executions", help="list, inspect, cancel or reconcile orchestrator executions")
+    ex_sub = ex.add_subparsers(dest="exec_cmd", required=True)
+    ex_ls = ex_sub.add_parser("list", help="list executions recorded in executions.db")
+    _add_store_runs_overrides(ex_ls)
+    ex_ls.add_argument("--executions-db", help="path to executions.db")
+    ex_ls.add_argument("--status", choices=["queued", "running", "completed", "failed", "cancelled"])
+    ex_ls.add_argument("--kind", choices=["single_run", "dag_sweep", "judge_pass"])
+    ex_ls.add_argument("--limit", type=int, default=100)
+    ex_ls.add_argument("--json", action="store_true", help="output JSON")
+    ex_ls.set_defaults(fn=cmd_executions)
+
+    ex_sh = ex_sub.add_parser("show", help="show one execution handle by ID")
+    ex_sh.add_argument("execution_id", metavar="EXEC_ID")
+    _add_store_runs_overrides(ex_sh)
+    ex_sh.add_argument("--executions-db", help="path to executions.db")
+    ex_sh.add_argument("--json", action="store_true", help="output JSON")
+    ex_sh.set_defaults(fn=cmd_executions)
+
+    ex_ca = ex_sub.add_parser("cancel", help="cancel a running or queued execution")
+    ex_ca.add_argument("execution_id", metavar="EXEC_ID")
+    _add_store_runs_overrides(ex_ca)
+    ex_ca.add_argument("--executions-db", help="path to executions.db")
+    ex_ca.add_argument("--json", action="store_true", help="output JSON")
+    ex_ca.set_defaults(fn=cmd_executions)
+
+    ex_rc = ex_sub.add_parser("reconcile", help="mark orphaned running local_process executions as failed")
+    _add_store_runs_overrides(ex_rc)
+    ex_rc.add_argument("--executions-db", help="path to executions.db")
+    ex_rc.add_argument("--json", action="store_true", help="output JSON")
+    ex_rc.set_defaults(fn=cmd_executions)
 
     # lint
     lt = sub.add_parser("lint", help="validate a sweep file's syntax, DAG and optional catalog references")
@@ -1354,6 +1730,10 @@ def main(
     jd.add_argument("--actor", default="judge@local", help="actor recorded on judge runs and assessments")
     jd.add_argument("--scale-min", type=float, default=0.0, help="lower bound of numeric score scale (default 0.0)")
     jd.add_argument("--scale-max", type=float, default=1.0, help="upper bound of numeric score scale (default 1.0)")
+    jd.add_argument(
+        "--executions-db",
+        help="path to the sibling executions.db registry (default PROVEVI_EXECUTIONS_DB or beside store)",
+    )
     jd.set_defaults(fn=cmd_judge)
 
     # show & verify
