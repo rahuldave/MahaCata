@@ -70,6 +70,10 @@ class SweepQuestion:
             raise RunFileError(f"sweep question id {self.id!r} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}")
         if not isinstance(self.prompt, str) or not self.prompt.strip():
             raise RunFileError(f"sweep question {self.id!r} must have a non-empty prompt")
+        if self.instructions is not None and not isinstance(self.instructions, str):
+            raise RunFileError(f"sweep question {self.id!r}: instructions must be a string")
+        if self.mock_response is not None and not isinstance(self.mock_response, str):
+            raise RunFileError(f"sweep question {self.id!r}: mock_response must be a string")
         if self.output_schema is not None and not isinstance(self.output_schema, dict):
             raise RunFileError(f"sweep question {self.id!r}: output_schema must be a mapping")
 
@@ -268,7 +272,7 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
         }
         unknown = set(raw) - allowed_keys
         if unknown:
-            raise RunFileError(f"{where}: setups[{idx}] has unknown keys {sorted(unknown)}")
+            raise RunFileError(f"{where}: setups[{idx}] has unknown keys {sorted(unknown, key=repr)}")
         base_name = raw.get("name")
         agent_uri = raw.get("agent")
         if agent_uri is not None:
@@ -356,7 +360,7 @@ def _parse_question_entries(raw_questions: Any, where: str) -> tuple[SweepQuesti
             raise RunFileError(f"{where}: questions[{idx}] must be a mapping")
         unknown = set(raw) - allowed_keys
         if unknown:
-            raise RunFileError(f"{where}: questions[{idx}] has unknown keys {sorted(unknown)}")
+            raise RunFileError(f"{where}: questions[{idx}] has unknown keys {sorted(unknown, key=repr)}")
         raw_inputs = raw.get("inputs") or []
         if not isinstance(raw_inputs, list):
             raise RunFileError(f"{where}: questions[{idx}].inputs must be a list")
@@ -409,7 +413,7 @@ class SweepSpec:
         allowed = {"run", "setups", "models", "questions", "app", "project", "experiment", "telemetry", "skip_existing"}
         unknown = set(doc) - allowed
         if unknown:
-            raise RunFileError(f"{where}: unknown sections {sorted(unknown)}")
+            raise RunFileError(f"{where}: unknown sections {sorted(unknown, key=repr)}")
         run_sec = doc.get("run") or {}
         if not isinstance(run_sec, dict):
             raise RunFileError(f"{where}: run must be a mapping")
@@ -513,7 +517,7 @@ def lint_sweep_spec(
 
     try:
         spec = SweepSpec.from_dict(doc, where="sweep")
-    except RunFileError as exc:
+    except (RunFileError, ValueError, TypeError) as exc:
         return LintResult(ok=False, issues=(LintIssue("error", "$", str(exc)),))
 
     if catalog is not None:

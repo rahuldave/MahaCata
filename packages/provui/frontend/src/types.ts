@@ -1144,9 +1144,29 @@ export interface LintIssue {
   message: string;
 }
 
+export interface EvalSweepDagNode {
+  id: string;
+  kind: "root" | "dependent" | "standalone";
+  depends_on: string[];
+  inputs: string[];
+}
+
+export interface EvalSweepDagEdge {
+  from: string;
+  to: string;
+}
+
+export interface EvalSweepDag {
+  nodes: EvalSweepDagNode[];
+  edges: EvalSweepDagEdge[];
+  order: string[];
+  mermaid: string;
+}
+
 export interface LintResultResponse {
   ok: boolean;
   issues: LintIssue[];
+  dag?: EvalSweepDag | null;
   grant_id: string;
 }
 
@@ -1159,6 +1179,7 @@ export interface EvalConfigResponse {
   experiment_doc: Record<string, unknown> | null;
   sweep_yaml: string;
   sweep_doc: Record<string, unknown> | null;
+  dag?: EvalSweepDag | null;
   grant_id: string;
 }
 

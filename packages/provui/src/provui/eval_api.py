@@ -21,8 +21,9 @@ from provcat import NotFound, StoreError, UriError, parse
 from provevi import LEVELS, Experiment, ProveviError, SqliteStore, read_bundle_file, read_project
 from provevi.evals import cohens_kappa, compute_elo, numeric_score, parse_assessment_value, percentile
 from provevi.sqlite import connect as sqlite_connect
-from provrun import ProvrunError, SweepSpec, lint_sweep_spec
+from provrun import ProvrunError, SweepSpec, build_sweep_dag, format_sweep_dag_mermaid, lint_sweep_spec
 from provrun.access import Grant
+from provrun.executors import _child_slug
 from provrun.spec import RunSettings, load_yaml
 
 from .broker import ActionRequest, PermissionBroker
@@ -277,6 +278,59 @@ def _broker_resources_for_ref(raw_uri: str) -> list[str]:
         folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "profile.yaml")
         return list(dict.fromkeys([folder, file_base]))
     return [canon]
+
+
+def _build_sweep_dag_payload(
+    source: str | dict[str, Any] | None,
+    *,
+    default_actor: str | None = None,
+) -> dict[str, Any] | None:
+    """Return structured DAG nodes, edges, order and Mermaid source when source parses as a SweepSpec."""
+    if not source:
+        return None
+    if isinstance(source, str):
+        try:
+            doc = load_yaml(source)
+        except Exception:
+            return None
+    else:
+        doc = source
+    if not isinstance(doc, dict):
+        return None
+    doc_copy = dict(doc)
+    if default_actor and isinstance(doc_copy.get("run"), dict):
+        run_copy = dict(doc_copy["run"])
+        run_copy.setdefault("actor", default_actor)
+        doc_copy["run"] = run_copy
+    try:
+        spec = SweepSpec.from_dict(doc_copy, where="<sweep>")
+    except (ProvrunError, ValueError, TypeError):
+        return None
+    dag = build_sweep_dag(spec)
+    dag["mermaid"] = format_sweep_dag_mermaid(spec)
+    return dag
+
+
+def _matches_question_filter(
+    filter_q: str,
+    run_id: str,
+    q_key: str,
+    allowed_prompt_match: str | None,
+) -> bool:
+    """Match a question filter against q_key, prompt text or a dotted child run ID's slugified node ID."""
+    if filter_q == q_key:
+        return True
+    if allowed_prompt_match is not None and filter_q == allowed_prompt_match:
+        return True
+    parts = run_id.split(".")
+    if len(parts) == 3 and parts[0] and parts[1] and parts[2]:
+        q_slug = _child_slug(filter_q)
+        budget = 128 - len(parts[0]) - 2
+        max_n = min(55, max(1, budget - len(parts[1]) - 9))
+        expected = q_slug[:max_n].rstrip("-_") or "n"
+        if q_key == expected:
+            return True
+    return False
 
 
 def _authorize_and_lint_sweep(
@@ -2339,7 +2393,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
 
             # Apply multi-axis filters (never match redacted prompt bodies when evidence.bodies is denied).
             allowed_prompt_match = (prompt_text or "").strip() if can_bodies else None
-            if clean_q and clean_q != q_key and (allowed_prompt_match is None or clean_q != allowed_prompt_match):
+            if clean_q and not _matches_question_filter(clean_q, rid, q_key, allowed_prompt_match):
                 continue
             if clean_model and model_name != clean_model:
                 continue
@@ -2575,7 +2629,8 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 doc_copy["run"] = run_copy
             source = doc_copy
         result = _authorize_and_lint_sweep(request, principal, cat, source)
-        return {**result.to_dict(), "grant_id": grant.id}
+        dag = _build_sweep_dag_payload(source, default_actor=principal.actor)
+        return {**result.to_dict(), "dag": dag, "grant_id": grant.id}
 
     def _validate_scoped_asset_uri(raw_uri: str, *, allowed_schemes: frozenset[str] = _SCOPED_ASSET_SCHEMES) -> str:
         """Validate and canonicalize a prompt://, skill://, or answer:// file URI (no selector, no '..')."""
@@ -2650,8 +2705,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             try:
                 raw_exp = cat.read(exp_file_uri)
                 exp_yaml = raw_exp.decode("utf-8", errors="replace")
-                loaded = load_yaml(exp_yaml)
-                exp_parsed = loaded if isinstance(loaded, dict) else None
+                try:
+                    loaded = load_yaml(exp_yaml)
+                    exp_parsed = loaded if isinstance(loaded, dict) else None
+                except (yaml.YAMLError, TypeError):
+                    exp_parsed = None
                 pinned = str(cat.pin(exp_file_uri))
             except (NotFound, StoreError):
                 exp_yaml = ""
@@ -2660,8 +2718,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             try:
                 raw_sw = cat.read(sweep_file_uri)
                 sweep_yaml = raw_sw.decode("utf-8", errors="replace")
-                loaded_sw = load_yaml(sweep_yaml)
-                sweep_parsed = loaded_sw if isinstance(loaded_sw, dict) else None
+                try:
+                    loaded_sw = load_yaml(sweep_yaml)
+                    sweep_parsed = loaded_sw if isinstance(loaded_sw, dict) else None
+                except (yaml.YAMLError, TypeError):
+                    sweep_parsed = None
             except (NotFound, StoreError):
                 sweep_yaml = ""
         return {
@@ -2673,6 +2734,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             "experiment_doc": exp_parsed,
             "sweep_yaml": sweep_yaml,
             "sweep_doc": sweep_parsed,
+            "dag": _build_sweep_dag_payload(sweep_parsed, default_actor=principal.actor),
             "grant_id": grant.id,
         }
 
