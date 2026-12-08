@@ -237,9 +237,9 @@ A record with another key is refused, and so is a single text where a list belon
 
 New work registers top-level workspaces under provcat's `projects` configuration section with URIs such as `project://acme/risk/prod/revenue-assistant`. `provevi.projects` provides `ProjectManifest`, `ProjectRecord`, `list_projects`, `read_project`, `write_project` and `delete_project`, and reads legacy `apps` entries for backward compatibility.
 
-In SQLite Schema v6, `provevi_runs`, `provevi_experiments` and `provevi_experiment_versions` store `project_uri` and `project_sha256`. A separate `provevi_apps` table stores user-facing API-driven app instantiations linked 1-to-many under `project_uri`, with `profile_uri`, `profile_pin`, `surfaces`, `entrypoints` and `status`. `SqliteStore` provides `upsert_app`, `apps`, `app`, `delete_app` and `runs_of_project`.
+In SQLite Schema v6, `provevi_runs`, `provevi_experiments` and `provevi_experiment_versions` store `project_uri` and `project_sha256`. A separate `provevi_apps` table stores user-facing API-driven app instantiations linked 1-to-many under `project_uri` with 5-segment `app://org/team/env/project/app_name` URIs, `profile_uri`, `profile_pin`, `surfaces`, `entrypoints` and `status` (`draft`, `active`, `paused`, `retired`). `SqliteStore` provides `upsert_app`, `apps` (with optional `project_uri`, `status` and `profile_uri` filters), `app`, `delete_app`, `runs_of_project`, `runs_of_profile`, `runs_of_model` and `model_usage`.
 
-Governance and runtime profiles live in the catalog under `profile://org/domain/env/name` as inheritable YAML files. `provevi.profiles` provides `resolve_profile`, `read_profile` and `write_profile`, merging parent and child layers, tracking field origins and reporting control-loosening warnings.
+Governance and runtime profiles live in the catalog under `profile://org/domain/env/name` as inheritable YAML files. `provevi.profiles` provides `resolve_profile`, `read_profile`, `read_profile_chain` and `write_profile`, merging multi-hop parent and child layers, tracking field origins and accumulating control-loosening warnings across every hop.
 
 ## Check a telemetry policy
 

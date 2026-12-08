@@ -316,6 +316,12 @@ def read_project(
             if _safe_canon(raw_uri) == canon:
                 manifest = ProjectManifest.from_dict(raw_manifest, canon)
                 return ProjectRecord(canon, manifest.digest(), manifest, tenant=_project_owner(raw, canon))
+    if canon.startswith("project://"):
+        legacy_alt = f"app://{canon.removeprefix('project://')}"
+        for raw_uri, raw_manifest in (loaded.get("apps") or {}).items():
+            if _safe_canon(raw_uri) == legacy_alt:
+                manifest = ProjectManifest.from_dict(raw_manifest, legacy_alt)
+                return ProjectRecord(legacy_alt, manifest.digest(), manifest, tenant=_project_owner(raw, legacy_alt))
     raise ProveviError(f"no project {canon} in catalog configuration")
 
 

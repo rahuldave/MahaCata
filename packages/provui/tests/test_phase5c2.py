@@ -246,7 +246,7 @@ def test_web_guard_projects_apps_and_profiles():
     ]
     assert resolve_web_route_requirements("/profiles") == [("catalog.read", "*")]
     assert resolve_web_route_requirements("/profiles/acme/risk/dev/strict/profile.yaml") == [
-        ("catalog.read", "profile://acme/risk/dev/strict/profile.yaml")
+        ("catalog.read", "profile://acme/risk/dev/strict")
     ]
 
 

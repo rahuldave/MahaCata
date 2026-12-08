@@ -28,6 +28,28 @@ export interface RouteState {
   evalExperiment: string;
   evalRunId: string | null;
   evalFilters: EvalFilters;
+  modelUri: string | null;
+  modelTab: string;
+  modelAt: string;
+  modelProvider: string;
+  modelEnv: string;
+  agentUri: string | null;
+  agentTab: string;
+  agentAt: string;
+  agentIndexTab: "catalog" | "observed";
+  observedAgentName: string | null;
+  agentDiffLeft: string;
+  agentDiffRight: string;
+  profileUri: string | null;
+  profileTab: string;
+  profileAt: string;
+  profileStatus: string;
+  profileLevel: string;
+  userAppUri: string | null;
+  userAppTab: string;
+  userAppProject: string;
+  userAppStatus: string;
+  userAppSurface: string;
 }
 
 export interface BreadcrumbItem {
@@ -42,6 +64,10 @@ const VALID_RUN_TABS = new Set(["overview", "events", "spans", "access", "io", "
 const VALID_AUDIT_TABS = new Set(["runs", "jobs", "agents"]);
 const VALID_SYSTEMS_TABS = new Set(["all", "stores", "schemes", "entries", "stages", "files", "policies"]);
 const VALID_APP_KINDS = new Set(["agent", "eval", "workflow", "service"]);
+const VALID_MODEL_TABS = new Set(["overview", "yaml", "runs", "permissions"]);
+const VALID_AGENT_TABS = new Set(["overview", "graph", "yaml", "runs", "permissions"]);
+const VALID_PROFILE_TABS = new Set(["overview", "inheritance", "yaml", "bindings", "permissions"]);
+const VALID_USER_APP_TABS = new Set(["overview", "profile", "runs", "permissions"]);
 
 export function safeDecode(seg: string): string {
   try {
@@ -105,15 +131,83 @@ export function appsListPath(kind?: string): string {
   return "/projects";
 }
 
+export function modelUriToPath(uri: string, opts?: { tab?: string; at?: string }): string {
+  const [basePart, qsPart] = uri.split("?", 2);
+  const clean = basePart.replace(/^model:\/\//, "").replace(/^\/+|\/+$/g, "");
+  if (!clean) return "/models";
+  const segs = clean.split("/");
+  if (segs.length >= 2 && segs[segs.length - 1].toLowerCase() === "model.yaml") segs.pop();
+  const params = new URLSearchParams();
+  const atFromUri = qsPart && qsPart.startsWith("at=") ? qsPart.slice(3) : "";
+  const at = opts?.at ?? atFromUri;
+  if (at) params.set("at", at);
+  const tab = (opts?.tab ?? "").trim().toLowerCase();
+  if (tab && tab !== "overview" && VALID_MODEL_TABS.has(tab)) params.set("tab", tab);
+  const qs = params.toString();
+  return `/models/${segs.map(canonicalSegment).join("/")}${qs ? `?${qs}` : ""}`;
+}
+
+export function agentUriToPath(uri: string, opts?: { tab?: string; at?: string }): string {
+  const [basePart, qsPart] = uri.split("?", 2);
+  const clean = basePart.replace(/^agent:\/\//, "").replace(/^\/+|\/+$/g, "");
+  if (!clean) return "/agents";
+  const segs = clean.split("/");
+  if (segs.length >= 2 && segs[segs.length - 1].toLowerCase() === "agent.yaml") segs.pop();
+  const params = new URLSearchParams();
+  const atFromUri = qsPart && qsPart.startsWith("at=") ? qsPart.slice(3) : "";
+  const at = opts?.at ?? atFromUri;
+  if (at) params.set("at", at);
+  const tab = (opts?.tab ?? "").trim().toLowerCase();
+  if (tab && tab !== "overview" && VALID_AGENT_TABS.has(tab)) params.set("tab", tab);
+  const qs = params.toString();
+  return `/agents/${segs.map(canonicalSegment).join("/")}${qs ? `?${qs}` : ""}`;
+}
+
+export function observedAgentPath(name: string, opts?: { left?: string; right?: string }): string {
+  const clean = name.replace(/^agent:\/\//, "").replace(/^\/+|\/+$/g, "");
+  if (!clean) return "/agents?tab=observed";
+  const params = new URLSearchParams();
+  if (opts?.left) params.set("left", opts.left);
+  if (opts?.right) params.set("right", opts.right);
+  const qs = params.toString();
+  return `/agents/observed/${clean.split("/").map(canonicalSegment).join("/")}${qs ? `?${qs}` : ""}`;
+}
+
+export function profileUriToPath(uri: string, opts?: { tab?: string; at?: string }): string {
+  const [basePart, qsPart] = uri.split("?", 2);
+  const clean = basePart.replace(/^profile:\/\//, "").replace(/^\/+|\/+$/g, "");
+  if (!clean) return "/profiles";
+  const segs = clean.split("/");
+  if (segs.length >= 2 && segs[segs.length - 1].toLowerCase() === "profile.yaml") segs.pop();
+  const params = new URLSearchParams();
+  const atFromUri = qsPart && qsPart.startsWith("at=") ? qsPart.slice(3) : "";
+  const at = opts?.at ?? atFromUri;
+  if (at) params.set("at", at);
+  const tab = (opts?.tab ?? "").trim().toLowerCase();
+  if (tab && tab !== "overview" && VALID_PROFILE_TABS.has(tab)) params.set("tab", tab);
+  const qs = params.toString();
+  return `/profiles/${segs.map(canonicalSegment).join("/")}${qs ? `?${qs}` : ""}`;
+}
+
+export function userAppUriToPath(uri: string, tab?: string): string {
+  const clean = uri.split("?", 1)[0].replace(/^app:\/\//, "").replace(/^\/+|\/+$/g, "");
+  if (!clean) return "/apps";
+  const base = `/apps/${clean.split("/").map(canonicalSegment).join("/")}`;
+  const normTab = (tab ?? "").trim().toLowerCase();
+  if (!normTab || normTab === "overview" || !VALID_USER_APP_TABS.has(normTab)) return base;
+  return `${base}/${encodeURIComponent(normTab)}`;
+}
+
 export function appUriToPath(uri: string, tab?: string, subpath?: string): string {
-  const isLegacyApp = uri.trim().startsWith("app://");
-  const prefix = isLegacyApp ? "/apps" : "/projects";
   const clean = uri
     .split("?", 1)[0]
     .replace(/^(project|app):\/\//, "")
     .replace(/^\/+|\/+$/g, "");
-  if (!clean) return prefix;
-  const base = `${prefix}/${clean.split("/").map(canonicalSegment).join("/")}`;
+  const segs = clean ? clean.split("/").filter(Boolean) : [];
+  const isFiveSegUserApp = uri.trim().startsWith("app://") && segs.length >= 5;
+  const prefix = isFiveSegUserApp ? "/apps" : "/projects";
+  if (segs.length === 0) return prefix;
+  const base = `${prefix}/${segs.map(canonicalSegment).join("/")}`;
   const normTab = (tab ?? "").trim().toLowerCase();
   if (!normTab || normTab === "overview") return base;
   return `${base}/${encodeURIComponent(normTab)}${encodeSubpath(subpath)}`;
@@ -278,26 +372,84 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     if (v) evalFilters[k] = v;
   }
 
-  if (head === "projects" || head === "apps") {
+  let modelUri: string | null = null;
+  let modelTab = "overview";
+  const modelAt = params.get("at") ?? "";
+  const modelProvider = params.get("provider") ?? "";
+  const modelEnv = params.get("env") ?? "";
+
+  let agentUri: string | null = null;
+  let agentTab = "overview";
+  const agentAt = params.get("at") ?? "";
+  let agentIndexTab: "catalog" | "observed" = (params.get("tab") ?? "").toLowerCase() === "observed" ? "observed" : "catalog";
+  let observedAgentName: string | null = null;
+  const agentDiffLeft = params.get("left") ?? "";
+  const agentDiffRight = params.get("right") ?? "";
+
+  let profileUri: string | null = null;
+  let profileTab = "overview";
+  const profileAt = params.get("at") ?? "";
+  const profileStatus = params.get("status") ?? "";
+  const profileLevel = params.get("level") ?? "";
+
+  let userAppUri: string | null = null;
+  let userAppTab = "overview";
+  const userAppProject = params.get("project") ?? "";
+  const userAppStatus = params.get("status") ?? "";
+  const userAppSurface = params.get("surface") ?? "";
+
+  if (head === "projects") {
     section = "projects";
-    const isFiveSegUserApp =
-      head === "apps" && parts.length >= 6 && !VALID_APP_TABS.has(parts[5].toLowerCase()) && parts[5].toLowerCase() !== "runs";
-    if (isFiveSegUserApp) {
+    if (parts.length >= 5) {
       appUri = `project://${parts.slice(1, 5).map(encodeUriSegment).join("/")}`;
-      appTab = "apps";
-      appAssetSubpath = parts.slice(5).join("/");
-    } else {
-      const uriScheme = head === "apps" ? "app" : "project";
-      if (parts.length >= 5) {
-        appUri = `${uriScheme}://${parts.slice(1, 5).map(encodeUriSegment).join("/")}`;
-        const rest = parts.slice(5);
-        const tabFromQuery = canonicalSegments(params.get("tab") ?? "");
-        const rawTab = (rest[0] ?? tabFromQuery[0] ?? "overview").toLowerCase();
-        appTab = VALID_APP_TABS.has(rawTab) ? rawTab : "overview";
-        appAssetSubpath = rest.length > 0 ? rest.slice(1).join("/") : tabFromQuery.slice(1).join("/");
-      } else if (parts.length > 1) {
-        appUri = `${uriScheme}://${parts.slice(1).map(encodeUriSegment).join("/")}`;
+      const rest = parts.slice(5);
+      const tabFromQuery = canonicalSegments(params.get("tab") ?? "");
+      const rawTab = (rest[0] ?? tabFromQuery[0] ?? "overview").toLowerCase();
+      appTab = VALID_APP_TABS.has(rawTab) ? rawTab : "overview";
+      appAssetSubpath = rest.length > 0 ? rest.slice(1).join("/") : tabFromQuery.slice(1).join("/");
+    } else if (parts.length > 1) {
+      appUri = `project://${parts.slice(1).map(encodeUriSegment).join("/")}`;
+    }
+  } else if (head === "apps") {
+    section = "apps";
+    if (parts.length >= 6) {
+      userAppUri = `app://${parts.slice(1, 6).map(encodeUriSegment).join("/")}`;
+      const rawTab = (parts[6] ?? params.get("tab") ?? "overview").toLowerCase();
+      userAppTab = VALID_USER_APP_TABS.has(rawTab) ? rawTab : "overview";
+    } else if (parts.length > 1) {
+      userAppUri = `app://${parts.slice(1).map(encodeUriSegment).join("/")}`;
+    }
+  } else if (head === "models") {
+    section = "models";
+    if (parts.length > 1) {
+      const mSegs = parts.slice(1);
+      if (mSegs.length >= 2 && mSegs[mSegs.length - 1].toLowerCase() === "model.yaml") mSegs.pop();
+      modelUri = `model://${mSegs.map(encodeUriSegment).join("/")}`;
+      const rawTab = (params.get("tab") ?? "overview").toLowerCase();
+      modelTab = VALID_MODEL_TABS.has(rawTab) ? rawTab : "overview";
+    }
+  } else if (head === "agents") {
+    section = "agents";
+    if (parts.length >= 2 && parts[1].toLowerCase() === "observed") {
+      agentIndexTab = "observed";
+      if (parts.length >= 3) {
+        observedAgentName = parts.slice(2).join("/");
       }
+    } else if (parts.length > 1) {
+      const aSegs = parts.slice(1);
+      if (aSegs.length >= 2 && aSegs[aSegs.length - 1].toLowerCase() === "agent.yaml") aSegs.pop();
+      agentUri = `agent://${aSegs.map(encodeUriSegment).join("/")}`;
+      const rawTab = (params.get("tab") ?? "overview").toLowerCase();
+      agentTab = VALID_AGENT_TABS.has(rawTab) ? rawTab : "overview";
+    }
+  } else if (head === "profiles") {
+    section = "profiles";
+    if (parts.length > 1) {
+      const pSegs = parts.slice(1);
+      if (pSegs.length >= 2 && pSegs[pSegs.length - 1].toLowerCase() === "profile.yaml") pSegs.pop();
+      profileUri = `profile://${pSegs.map(encodeUriSegment).join("/")}`;
+      const rawTab = (params.get("tab") ?? "overview").toLowerCase();
+      profileTab = VALID_PROFILE_TABS.has(rawTab) ? rawTab : "overview";
     }
   } else if (head === "experiments") {
     section = "experiments";
@@ -344,14 +496,7 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
         evalRunId = null;
       }
     }
-  } else if (
-    head === "models" ||
-    head === "agents" ||
-    head === "prompts" ||
-    head === "skills" ||
-    head === "answers" ||
-    head === "profiles"
-  ) {
+  } else if (head === "prompts" || head === "skills" || head === "answers") {
     section = "data";
     const scheme = head.slice(0, -1);
     const rawDataTab = (params.get("tab") ?? "overview").toLowerCase();
@@ -418,6 +563,28 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     evalExperiment,
     evalRunId,
     evalFilters,
+    modelUri,
+    modelTab,
+    modelAt,
+    modelProvider,
+    modelEnv,
+    agentUri,
+    agentTab,
+    agentAt,
+    agentIndexTab,
+    observedAgentName,
+    agentDiffLeft,
+    agentDiffRight,
+    profileUri,
+    profileTab,
+    profileAt,
+    profileStatus,
+    profileLevel,
+    userAppUri,
+    userAppTab,
+    userAppProject,
+    userAppStatus,
+    userAppSurface,
   };
 }
 
@@ -436,6 +603,91 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
 
   if (route.section === "dashboard") {
     return [{ label: "Dashboard" }];
+  }
+
+  if (route.section === "apps") {
+    if (!route.userAppUri) {
+      crumbs.push({ label: "Apps" });
+      return crumbs;
+    }
+    crumbs.push({ label: "Apps", path: "/apps" });
+    const segs = route.userAppUri.replace(/^app:\/\//, "").split("/").map(safeDecode);
+    if (segs.length >= 5) {
+      const projUri = `project://${segs.slice(0, 4).map(encodeUriSegment).join("/")}`;
+      crumbs.push({ label: segs[3], path: appUriToPath(projUri) });
+      if (route.userAppTab !== "overview") {
+        crumbs.push({ label: segs[4], path: userAppUriToPath(route.userAppUri) });
+        crumbs.push({ label: route.userAppTab });
+      } else {
+        crumbs.push({ label: segs[4] });
+      }
+    } else {
+      crumbs.push({ label: segs[segs.length - 1] || route.userAppUri });
+    }
+    return crumbs;
+  }
+
+  if (route.section === "models") {
+    if (!route.modelUri) {
+      crumbs.push({ label: "Models" });
+      return crumbs;
+    }
+    crumbs.push({ label: "Models", path: "/models" });
+    const segs = route.modelUri.replace(/^model:\/\//, "").split("/").map(safeDecode);
+    const name = segs[segs.length - 1] || route.modelUri;
+    const scope = segs.slice(0, -1).join(" / ");
+    if (scope) crumbs.push({ label: scope });
+    if (route.modelTab !== "overview") {
+      crumbs.push({ label: name, path: modelUriToPath(route.modelUri, { at: route.modelAt }) });
+      crumbs.push({ label: route.modelTab });
+    } else {
+      crumbs.push({ label: name });
+    }
+    return crumbs;
+  }
+
+  if (route.section === "agents") {
+    if (route.observedAgentName) {
+      crumbs.push({ label: "Agents", path: "/agents?tab=observed" });
+      crumbs.push({ label: "observed", path: "/agents?tab=observed" });
+      crumbs.push({ label: route.observedAgentName });
+      return crumbs;
+    }
+    if (!route.agentUri) {
+      crumbs.push({ label: "Agents" });
+      return crumbs;
+    }
+    crumbs.push({ label: "Agents", path: "/agents" });
+    const segs = route.agentUri.replace(/^agent:\/\//, "").split("/").map(safeDecode);
+    const name = segs[segs.length - 1] || route.agentUri;
+    const scope = segs.slice(0, -1).join(" / ");
+    if (scope) crumbs.push({ label: scope });
+    if (route.agentTab !== "overview") {
+      crumbs.push({ label: name, path: agentUriToPath(route.agentUri, { at: route.agentAt }) });
+      crumbs.push({ label: route.agentTab });
+    } else {
+      crumbs.push({ label: name });
+    }
+    return crumbs;
+  }
+
+  if (route.section === "profiles") {
+    if (!route.profileUri) {
+      crumbs.push({ label: "Profiles" });
+      return crumbs;
+    }
+    crumbs.push({ label: "Profiles", path: "/profiles" });
+    const segs = route.profileUri.replace(/^profile:\/\//, "").split("/").map(safeDecode);
+    const name = segs[segs.length - 1] || route.profileUri;
+    const scope = segs.slice(0, -1).join(" / ");
+    if (scope) crumbs.push({ label: scope });
+    if (route.profileTab !== "overview") {
+      crumbs.push({ label: name, path: profileUriToPath(route.profileUri, { at: route.profileAt }) });
+      crumbs.push({ label: route.profileTab });
+    } else {
+      crumbs.push({ label: name });
+    }
+    return crumbs;
   }
 
   if (route.section === "projects") {

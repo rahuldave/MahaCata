@@ -1,17 +1,35 @@
 export type Role = "researcher" | "user" | "systems" | "compliance" | "executive";
 
-export type SectionId = "dashboard" | "projects" | "experiments" | "evaluations" | "data" | "audit" | "systems";
+export type SectionId =
+  | "dashboard"
+  | "projects"
+  | "apps"
+  | "experiments"
+  | "evaluations"
+  | "data"
+  | "audit"
+  | "systems"
+  | "models"
+  | "agents"
+  | "profiles";
 
 export const ROLES: readonly Role[] = ["researcher", "user", "systems", "compliance", "executive"];
 
 export const SECTIONS: readonly { id: SectionId; label: string; path: string }[] = [
   { id: "dashboard", label: "Dashboard", path: "/" },
   { id: "projects", label: "Projects", path: "/projects" },
+  { id: "apps", label: "Apps", path: "/apps" },
   { id: "experiments", label: "Experiments", path: "/experiments" },
   { id: "evaluations", label: "Evaluations", path: "/evaluations" },
   { id: "data", label: "Data", path: "/data" },
   { id: "audit", label: "Audit & Runs", path: "/audit" },
   { id: "systems", label: "Systems", path: "/systems" },
+];
+
+export const REGISTRY_SECTIONS: readonly { id: SectionId; label: string; path: string }[] = [
+  { id: "models", label: "Models", path: "/models" },
+  { id: "agents", label: "Agents", path: "/agents" },
+  { id: "profiles", label: "Profiles", path: "/profiles" },
 ];
 
 export interface Principal {
@@ -1192,5 +1210,301 @@ export interface JudgeProgressionRow {
 
 export interface JudgeProgressionResponse {
   progression: JudgeProgressionRow[];
+  grant_id: string;
+}
+
+export interface RegistryPermissionsMatrix {
+  resource: string;
+  broker: string;
+  read_only: boolean;
+  effective: PermissionSummary[];
+}
+
+export interface RegistryRunRow {
+  run_id: string;
+  status: string;
+  actor: string;
+  org: string;
+  domain: string;
+  env: string;
+  mode: string;
+  agent_id: string | null;
+  spec_sha256: string | null;
+  experiment_id: string | null;
+  experiment_pin: string | null;
+  project_uri?: string | null;
+  app_uri?: string | null;
+  profile_pin?: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export interface ModelSummaryItem {
+  uri: string;
+  name: string;
+  store: string;
+  driver: string;
+  read_only: boolean;
+  valid: boolean;
+  error: string | null;
+  provider: string | null;
+  pinned_model_id: string | null;
+  backend: string | null;
+  endpoint_kind: string | null;
+  credential_ref: string | null;
+  pricing_usd_per_1m: Record<string, number>;
+  allowed_envs: string[];
+  data_classification_max: string | null;
+  sha256: string | null;
+  run_count: number;
+  exact_run_count: number;
+  pinned_id_run_count: number;
+  cost_usd: number;
+}
+
+export interface ModelsListResponse {
+  models: ModelSummaryItem[];
+  roots: CatalogRoot[];
+  truncated: boolean;
+  grant_id: string;
+}
+
+export interface ModelEndpointSpec {
+  kind: string;
+  base_url: string | null;
+  region: string | null;
+  deployment_name: string | null;
+  api_version: string | null;
+  credential_ref: string | null;
+}
+
+export interface ModelManifestDetail {
+  uri: string;
+  provider: string;
+  pinned_model_id: string;
+  backend: string;
+  endpoint: ModelEndpointSpec;
+  limits: Record<string, number>;
+  pricing_usd_per_1m: Record<string, number>;
+  policy: {
+    allowed_envs: string[];
+    data_classification_max: string | null;
+  };
+  allowed_envs: string[];
+  data_classification_max: string | null;
+  pinned_uri: string;
+  sha256: string;
+}
+
+export interface ModelUsageSummary {
+  run_count: number;
+  call_count: number;
+  cost_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+}
+
+export interface ModelShowResponse {
+  uri: string;
+  pinned: string;
+  sha256: string;
+  valid: boolean;
+  error: string | null;
+  model: ModelManifestDetail | null;
+  raw_yaml: string;
+  commits: CatalogCommit[];
+  writable: boolean;
+  capabilities: Record<string, boolean>;
+  permissions: RegistryPermissionsMatrix;
+  runs: {
+    exact_uri: RegistryRunRow[];
+    pinned_model_id: RegistryRunRow[];
+  };
+  usage: ModelUsageSummary;
+  grant_id: string;
+}
+
+export interface AgentManifestSummary {
+  uri: string;
+  name: string;
+  store: string;
+  driver: string;
+  read_only: boolean;
+  valid: boolean;
+  error: string | null;
+  model: string | null;
+  system_prompt: string | null;
+  skills_count: number;
+  skills: string[];
+  tools: string[];
+  limits: Record<string, unknown>;
+  has_output_schema: boolean;
+  sha256: string | null;
+}
+
+export interface AgentManifestsListResponse {
+  agents: AgentManifestSummary[];
+  roots: CatalogRoot[];
+  truncated: boolean;
+  grant_id: string;
+}
+
+export interface AgentManifestDetail {
+  uri: string;
+  model: string;
+  system_prompt: string | null;
+  skills: string[];
+  tools: string[];
+  output_schema: Record<string, unknown> | null;
+  limits: Record<string, unknown>;
+  pinned_uri: string;
+  sha256: string;
+}
+
+export interface AgentDependencyNode {
+  kind: "model" | "prompt" | "skill";
+  status: "pinned" | "unpinned" | "literal" | "missing" | "redacted";
+  uri?: string;
+  canonical_uri?: string;
+  value?: string;
+}
+
+export interface AgentManifestShowResponse {
+  uri: string;
+  pinned: string;
+  sha256: string;
+  valid: boolean;
+  error: string | null;
+  agent: AgentManifestDetail | null;
+  raw_yaml: string;
+  commits: CatalogCommit[];
+  dependencies: AgentDependencyNode[];
+  runs: RegistryRunRow[];
+  writable: boolean;
+  capabilities: Record<string, boolean>;
+  permissions: RegistryPermissionsMatrix;
+  grant_id: string;
+}
+
+export interface AgentDiffSide {
+  spec_sha256: string;
+  first_run: string | null;
+  created_at: string | null;
+  spec: Record<string, unknown>;
+  bodies_redacted: boolean;
+  run_count: number;
+  recent_runs: string[];
+}
+
+export interface AgentDiffField {
+  field: string;
+  tier: "spec" | "body";
+  left: unknown;
+  right: unknown;
+  changed: boolean | null;
+  redacted: boolean;
+}
+
+export interface AgentDiffResponse {
+  agent: string;
+  left: AgentDiffSide;
+  right: AgentDiffSide;
+  fields: AgentDiffField[];
+  bodies_redacted: boolean;
+  grant_id: string;
+}
+
+export interface ProfileSummaryItem {
+  uri: string;
+  name: string;
+  display_name: string;
+  parent_uri: string | null;
+  store: string;
+  driver: string;
+  read_only: boolean;
+  lifecycle_status: string | null;
+  parent: string | null;
+  override_policy: string | null;
+  default_level: string | null;
+  bound_apps_count: number;
+  valid: boolean;
+  error: string | null;
+}
+
+export interface ProfilesListResponse {
+  profiles: ProfileSummaryItem[];
+  roots: CatalogRoot[];
+  truncated: boolean;
+  grant_id: string;
+}
+
+export interface ProfileChainNode {
+  uri: string;
+  pinned_uri: string;
+  sha256: string;
+  doc: Record<string, unknown>;
+}
+
+export interface ProfileResolution {
+  resolved: Record<string, unknown>;
+  field_origins: Record<string, "inherited" | "overridden" | "added">;
+  warnings: string[];
+  sha256: string;
+  parent_uri: string | null;
+}
+
+export interface BoundAppRecord extends ProjectAppRecord {
+  latest_pin?: string | null;
+  pin_drift?: boolean;
+}
+
+export interface ProfileShowResponse {
+  uri: string;
+  raw_doc: Record<string, unknown>;
+  raw_yaml: string;
+  chain: ProfileChainNode[];
+  resolution: ProfileResolution;
+  commits: CatalogCommit[];
+  latest_pin: string | null;
+  bound_apps: BoundAppRecord[];
+  runs: RegistryRunRow[];
+  writable: boolean;
+  capabilities: Record<string, boolean>;
+  permissions: RegistryPermissionsMatrix;
+  grant_id: string;
+}
+
+export interface ProfilePreviewResponse {
+  valid: boolean;
+  error: string | null;
+  resolved: Record<string, unknown> | null;
+  field_origins: Record<string, "inherited" | "overridden" | "added">;
+  warnings: string[];
+  chain: ProfileChainNode[];
+  grant_id: string;
+}
+
+export interface BoundProfileSummary {
+  uri: string;
+  status: "resolved" | "redacted" | "error";
+  profile_pin?: string | null;
+  latest_pin?: string | null;
+  pin_drift?: boolean;
+  resolution?: ProfileResolution;
+  warnings?: string[];
+  chain?: ProfileChainNode[];
+  error?: string;
+}
+
+export interface ProjectAppShowResponse {
+  app: ProjectAppRecord;
+  project: ProjectRecord | null;
+  profile: BoundProfileSummary | null;
+  runs: RegistryRunRow[];
+  permissions: {
+    app: RegistryPermissionsMatrix;
+    project: RegistryPermissionsMatrix;
+  };
   grant_id: string;
 }

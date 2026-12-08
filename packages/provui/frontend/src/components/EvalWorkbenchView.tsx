@@ -9,6 +9,7 @@ import {
   enqueueEvalJudge,
   enqueueEvalMlflowBatch,
   enqueueEvalSweep,
+  fetchAgentManifests,
   fetchEvalAssessments,
   fetchEvalConfig,
   fetchEvalLeaderboard,
@@ -16,6 +17,7 @@ import {
   fetchEvalRuns,
   fetchExperiments,
   fetchJudgeProgression,
+  fetchModels,
   fetchSavedFilters,
   lintEvalSweep,
   saveEvalConfig,
@@ -23,6 +25,7 @@ import {
   streamSse,
 } from "../api";
 import type {
+  AgentManifestSummary,
   EvalAssessment,
   EvalAssessmentsResponse,
   EvalConfigResponse,
@@ -35,6 +38,7 @@ import type {
   JudgeProgressionRow,
   LintResultResponse,
   LiveFeedItem,
+  ModelSummaryItem,
   SavedFilterRecord,
 } from "../types";
 import { appUriToPath, evalWorkbenchPath, runPath } from "../urlState";
@@ -162,6 +166,7 @@ export function EvalWorkbenchView({
   initialRunId,
   initialFilters,
   defaultOrg,
+  defaultActor,
   mlflowConfigured,
   searchQuery,
   onNavigate,
@@ -215,6 +220,19 @@ export function EvalWorkbenchView({
   // Config editor state (Phase 5C-2)
   const [configData, setConfigData] = useState<EvalConfigResponse | null>(null);
   const [configMode, setConfigMode] = useState<"structured" | "yaml">("structured");
+  const [configSubTab, setConfigSubTab] = useState<"experiment" | "sweep">(
+    initialAssetSubpath?.toLowerCase() === "sweep" ? "sweep" : "experiment",
+  );
+  const [registryModels, setRegistryModels] = useState<ModelSummaryItem[]>([]);
+  const [registryAgents, setRegistryAgents] = useState<AgentManifestSummary[]>([]);
+  const [pickedAgentUri, setPickedAgentUri] = useState("");
+  const [pickedModelUri, setPickedModelUri] = useState("");
+  const [newSetupName, setNewSetupName] = useState("candidate-1");
+  const [newQuestionId, setNewQuestionId] = useState("q1");
+  const [newQuestionPrompt, setNewQuestionPrompt] = useState("");
+  const [newQuestionDependsOn, setNewQuestionDependsOn] = useState("");
+  const [newQuestionInput, setNewQuestionInput] = useState("");
+  const [runningCfgSweep, setRunningCfgSweep] = useState(false);
   const [cfgExpYaml, setCfgExpYaml] = useState<string>("");
   const [cfgSweepYaml, setCfgSweepYaml] = useState<string>("");
   const [cfgMessage, setCfgMessage] = useState<string>("update experiment config");
@@ -300,9 +318,20 @@ export function EvalWorkbenchView({
           setConfigData(null);
           return;
         }
-        const cfg = await fetchEvalConfig(exp);
+        const [cfg, modsRes, agsRes] = await Promise.all([
+          fetchEvalConfig(exp),
+          fetchModels().catch(() => ({ models: [] as ModelSummaryItem[], roots: [], truncated: false, grant_id: "" })),
+          fetchAgentManifests().catch(() => ({
+            agents: [] as AgentManifestSummary[],
+            roots: [],
+            truncated: false,
+            grant_id: "",
+          })),
+        ]);
         if (seq !== loadSeqRef.current) return;
         setConfigData(cfg);
+        setRegistryModels(modsRes.models);
+        setRegistryAgents(agsRes.agents);
         setCfgExpYaml(cfg.experiment_yaml);
         setCfgSweepYaml(cfg.sweep_yaml);
         const doc = cfg.experiment_doc ?? {};
@@ -322,6 +351,13 @@ export function EvalWorkbenchView({
             const preset = loadedSaved.find((f) => f.name === filters.saved_filter);
             if (preset) {
               effectiveFilters = { ...preset.filters, ...filters };
+              const needsSync = Object.keys(preset.filters).some((k) => {
+                const key = k as keyof EvalFilters;
+                return effectiveFilters[key] !== filters[key];
+              });
+              if (needsSync) {
+                setFilters(effectiveFilters);
+              }
             }
           }
         }
@@ -432,8 +468,88 @@ export function EvalWorkbenchView({
     onNavigate(evalWorkbenchPath(selectedExp, tab, tab === "runs" ? filters : undefined, null));
   };
 
+  useEffect(() => {
+    setConfigSubTab(initialAssetSubpath?.toLowerCase() === "sweep" ? "sweep" : "experiment");
+  }, [initialAssetSubpath]);
+
+  const switchConfigSubTab = (sub: "experiment" | "sweep") => {
+    setConfigSubTab(sub);
+    if (selectedExp) {
+      onNavigate(evalWorkbenchPath(selectedExp, "config", undefined, null, sub));
+    }
+  };
+
+  const appendRegistrySetupToSweep = () => {
+    const name = newSetupName.trim() || "candidate";
+    const lines: string[] = [`  - name: ${JSON.stringify(name)}`];
+    if (pickedAgentUri) {
+      lines.push(`    agent: ${JSON.stringify(pickedAgentUri)}`);
+    } else {
+      lines.push(`    backend: "litellm"`);
+    }
+    if (pickedModelUri) {
+      lines.push(`    model: ${JSON.stringify(pickedModelUri)}`);
+    } else if (!pickedAgentUri) {
+      lines.push(`    model: "openai/gpt-4o-mini"`);
+    }
+    const block = lines.join("\n");
+    if (!cfgSweepYaml.trim()) {
+      setCfgSweepYaml(
+        `run:\n  org: ${JSON.stringify(defaultOrg)}\n  domain: "eval"\n  env: "dev"\n  actor: ${JSON.stringify(defaultActor)}\nexperiment: ${JSON.stringify(selectedExp)}\nsetups:\n${block}\nquestions:\n  - id: "q1"\n    prompt: "Summarize the staged filing."\n`,
+      );
+      return;
+    }
+    if (/^setups:\s*$/m.test(cfgSweepYaml)) {
+      setCfgSweepYaml(cfgSweepYaml.replace(/^setups:\s*$/m, `setups:\n${block}`));
+    } else {
+      setCfgSweepYaml(`${cfgSweepYaml.trimEnd()}\nsetups:\n${block}\n`);
+    }
+  };
+
+  const appendQuestionToSweep = () => {
+    const qid = newQuestionId.trim() || "q1";
+    const qPrompt = newQuestionPrompt.trim() || "Answer the evaluation prompt.";
+    const deps = newQuestionDependsOn
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const lines: string[] = [`  - id: ${JSON.stringify(qid)}`, `    prompt: ${JSON.stringify(qPrompt)}`];
+    if (deps.length > 0) {
+      lines.push(`    depends_on: [${deps.map((d) => JSON.stringify(d)).join(", ")}]`);
+    }
+    if (newQuestionInput.trim()) {
+      lines.push(`    inputs: [${JSON.stringify(newQuestionInput.trim())}]`);
+    }
+    const block = lines.join("\n");
+    if (/^questions:\s*$/m.test(cfgSweepYaml)) {
+      setCfgSweepYaml(cfgSweepYaml.replace(/^questions:\s*$/m, `questions:\n${block}`));
+    } else {
+      setCfgSweepYaml(`${cfgSweepYaml.trimEnd()}\nquestions:\n${block}\n`);
+    }
+    setNewQuestionPrompt("");
+  };
+
+  const handleRunConfigSweep = async () => {
+    if (!cfgSweepYaml.trim()) return;
+    setRunningCfgSweep(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await enqueueEvalSweep({ sweep_yaml: cfgSweepYaml });
+      setNotice(`Enqueued sweep job ${res.job.job_id}.`);
+      switchTab("jobs");
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setRunningCfgSweep(false);
+    }
+  };
+
   const updateFilter = (key: keyof EvalFilters, value: string) => {
     const next: EvalFilters = { ...filters };
+    if (key !== "saved_filter") {
+      delete next.saved_filter;
+    }
     if (value) {
       next[key] = value;
     } else {
@@ -537,7 +653,7 @@ export function EvalWorkbenchView({
     setLintResult(null);
     try {
       let expYamlToSave = cfgExpYaml;
-      if (configMode === "structured") {
+      if (configSubTab === "experiment" && configMode === "structured") {
         const metricsList = cfgMetrics
           .split(",")
           .map((s) => s.trim())
@@ -565,9 +681,9 @@ export function EvalWorkbenchView({
       }
       const res = await saveEvalConfig({
         experiment: selectedExp,
-        experiment_yaml: expYamlToSave.trim() ? expYamlToSave : undefined,
-        sweep_yaml: cfgSweepYaml.trim() ? cfgSweepYaml : undefined,
-        message: cfgMessage.trim() || "update experiment config",
+        experiment_yaml: configSubTab === "experiment" && expYamlToSave.trim() ? expYamlToSave : undefined,
+        sweep_yaml: configSubTab === "sweep" && cfgSweepYaml.trim() ? cfgSweepYaml : undefined,
+        message: cfgMessage.trim() || `update ${configSubTab} config`,
       });
       if (res.lint) setLintResult(res.lint);
       setNotice(`Committed config -> ${res.pinned}`);
@@ -1090,41 +1206,87 @@ export function EvalWorkbenchView({
         </div>
       )}
 
-      {/* TAB 1B: Experiment Config & Sweep YAML Dual-Mode Editor */}
+      {/* TAB 1B: Split Experiment Config (/config/experiment) & provrun Sweep (/config/sweep) */}
       {activeTab === "config" && (
         <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
           {!selectedExp ? (
             <p className="text-slate-400">Select an experiment above to inspect or edit its configuration.</p>
           ) : (
             <>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => switchConfigSubTab("experiment")}
+                    className={`rounded-lg px-3 py-1.5 font-medium ${
+                      configSubTab === "experiment"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-700 text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    Experiment (experiment.yaml)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => switchConfigSubTab("sweep")}
+                    className={`rounded-lg px-3 py-1.5 font-medium ${
+                      configSubTab === "sweep"
+                        ? "bg-indigo-600 text-white"
+                        : "border border-slate-700 text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    Sweep (provrun sweep.yaml)
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500">Jump to:</span>
+                  {(["judges", "prompts", "skills", "answers"] as const).map((target) => (
+                    <button
+                      key={target}
+                      type="button"
+                      onClick={() => switchTab(target)}
+                      className="rounded border border-slate-700 bg-slate-950 px-2 py-1 capitalize text-slate-300 hover:border-indigo-500 hover:text-white"
+                    >
+                      {target}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-white">Experiment Config &amp; Sweep Editor</h2>
+                  <h2 className="text-sm font-semibold text-white">
+                    {configSubTab === "experiment" ? "Experiment Metadata (experiment.yaml)" : "provrun Sweep & Question DAG (sweep.yaml)"}
+                  </h2>
                   <p className="mt-0.5 font-mono text-[11px] text-slate-400">
                     {configData?.pinned || selectedExp}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setConfigMode("structured")}
-                    className={`rounded-lg px-2.5 py-1 font-medium ${
-                      configMode === "structured"
-                        ? "bg-indigo-600 text-white"
-                        : "border border-slate-700 text-slate-300"
-                    }`}
-                  >
-                    Structured
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfigMode("yaml")}
-                    className={`rounded-lg px-2.5 py-1 font-medium ${
-                      configMode === "yaml" ? "bg-indigo-600 text-white" : "border border-slate-700 text-slate-300"
-                    }`}
-                  >
-                    Raw YAML
-                  </button>
+                  {configSubTab === "experiment" && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setConfigMode("structured")}
+                        className={`rounded-lg px-2.5 py-1 font-medium ${
+                          configMode === "structured"
+                            ? "bg-indigo-600 text-white"
+                            : "border border-slate-700 text-slate-300"
+                        }`}
+                      >
+                        Structured
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfigMode("yaml")}
+                        className={`rounded-lg px-2.5 py-1 font-medium ${
+                          configMode === "yaml" ? "bg-indigo-600 text-white" : "border border-slate-700 text-slate-300"
+                        }`}
+                      >
+                        Raw YAML
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => void loadTabData()}
@@ -1132,18 +1294,30 @@ export function EvalWorkbenchView({
                   >
                     Reload
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (!cfgSweepYaml.trim()) return;
-                      void lintEvalSweep({ sweep_yaml: cfgSweepYaml })
-                        .then(setLintResult)
-                        .catch(handleApiError);
-                    }}
-                    className="rounded-lg border border-indigo-700 px-2.5 py-1 text-indigo-200 hover:bg-indigo-950"
-                  >
-                    Lint Sweep
-                  </button>
+                  {configSubTab === "sweep" && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!cfgSweepYaml.trim()) return;
+                          void lintEvalSweep({ sweep_yaml: cfgSweepYaml })
+                            .then(setLintResult)
+                            .catch(handleApiError);
+                        }}
+                        className="rounded-lg border border-indigo-700 px-2.5 py-1 text-indigo-200 hover:bg-indigo-950"
+                      >
+                        Lint Sweep
+                      </button>
+                      <button
+                        type="button"
+                        disabled={runningCfgSweep || !cfgSweepYaml.trim()}
+                        onClick={() => void handleRunConfigSweep()}
+                        className="rounded-lg bg-indigo-600 px-3 py-1 font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                      >
+                        {runningCfgSweep ? "Starting..." : "Run Sweep"}
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1164,69 +1338,158 @@ export function EvalWorkbenchView({
                 </div>
               )}
 
-              {configMode === "structured" ? (
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <label className="space-y-1">
-                    <span className="text-slate-400">Kind</span>
-                    <input
-                      value={cfgKind}
-                      onChange={(e) => setCfgKind(e.target.value)}
-                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-slate-400">Compatibility Type</span>
-                    <input
-                      value={cfgType}
-                      onChange={(e) => setCfgType(e.target.value)}
-                      placeholder="e.g. qa, extraction"
-                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
-                    />
-                  </label>
-                  <label className="space-y-1 sm:col-span-2">
-                    <span className="text-slate-400">Description</span>
-                    <input
-                      value={cfgDesc}
-                      onChange={(e) => setCfgDesc(e.target.value)}
-                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-slate-400">Metrics (comma-separated)</span>
-                    <input
-                      value={cfgMetrics}
-                      onChange={(e) => setCfgMetrics(e.target.value)}
-                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
-                    />
-                  </label>
-                  <label className="space-y-1">
-                    <span className="text-slate-400">Input URIs (one per line)</span>
-                    <textarea
-                      rows={3}
-                      value={cfgInputs}
-                      onChange={(e) => setCfgInputs(e.target.value)}
-                      className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
-                    />
-                  </label>
-                </div>
-              ) : (
-                <div className="grid gap-4 lg:grid-cols-2">
-                  <label className="space-y-1">
+              {configSubTab === "experiment" ? (
+                configMode === "structured" ? (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="text-slate-400">Kind</span>
+                      <input
+                        value={cfgKind}
+                        onChange={(e) => setCfgKind(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-slate-400">Compatibility Type</span>
+                      <input
+                        value={cfgType}
+                        onChange={(e) => setCfgType(e.target.value)}
+                        placeholder="e.g. qa, extraction"
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+                      />
+                    </label>
+                    <label className="space-y-1 sm:col-span-2">
+                      <span className="text-slate-400">Description</span>
+                      <input
+                        value={cfgDesc}
+                        onChange={(e) => setCfgDesc(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-slate-400">Metrics (comma-separated)</span>
+                      <input
+                        value={cfgMetrics}
+                        onChange={(e) => setCfgMetrics(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-slate-400">Input URIs (one per line)</span>
+                      <textarea
+                        rows={3}
+                        value={cfgInputs}
+                        onChange={(e) => setCfgInputs(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <label className="block space-y-1">
                     <span className="font-mono text-slate-400">experiment.yaml</span>
                     <textarea
-                      rows={12}
+                      rows={14}
                       value={cfgExpYaml}
                       onChange={(e) => setCfgExpYaml(e.target.value)}
                       className="w-full rounded border border-slate-700 bg-slate-950 p-3 font-mono text-slate-100"
                     />
                   </label>
-                  <label className="space-y-1">
-                    <span className="font-mono text-slate-400">sweep.yaml (optional)</span>
+                )
+              ) : (
+                <div className="space-y-4">
+                  <div className="grid gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3 lg:grid-cols-2">
+                    <div className="space-y-2">
+                      <p className="font-semibold text-slate-200">Add Setup from Catalog Registry</p>
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        <input
+                          value={newSetupName}
+                          onChange={(e) => setNewSetupName(e.target.value)}
+                          placeholder="Setup name"
+                          className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white"
+                        />
+                        <select
+                          aria-label="Pick Agent manifest"
+                          value={pickedAgentUri}
+                          onChange={(e) => setPickedAgentUri(e.target.value)}
+                          className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-slate-200"
+                        >
+                          <option value="">Agent (optional)</option>
+                          {registryAgents.map((a) => (
+                            <option key={a.uri} value={a.uri}>
+                              {a.name} ({a.uri})
+                            </option>
+                          ))}
+                        </select>
+                        <select
+                          aria-label="Pick Model manifest"
+                          value={pickedModelUri}
+                          onChange={(e) => setPickedModelUri(e.target.value)}
+                          className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 text-slate-200"
+                        >
+                          <option value="">Model override (optional)</option>
+                          {registryModels.map((m) => (
+                            <option key={m.uri} value={m.uri}>
+                              {m.name} ({m.provider ?? "?"})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={appendRegistrySetupToSweep}
+                        className="rounded border border-indigo-700 bg-indigo-950/60 px-3 py-1 text-indigo-200 hover:bg-indigo-900"
+                      >
+                        + Insert Setup into sweep.yaml
+                      </button>
+                    </div>
+
+                    <div className="space-y-2">
+                      <p className="font-semibold text-slate-200">Add Question DAG Node</p>
+                      <div className="grid gap-2 sm:grid-cols-3">
+                        <input
+                          value={newQuestionId}
+                          onChange={(e) => setNewQuestionId(e.target.value)}
+                          placeholder="Question ID (q2)"
+                          className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white"
+                        />
+                        <input
+                          value={newQuestionDependsOn}
+                          onChange={(e) => setNewQuestionDependsOn(e.target.value)}
+                          placeholder="depends_on (q1)"
+                          className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white"
+                        />
+                        <input
+                          value={newQuestionInput}
+                          onChange={(e) => setNewQuestionInput(e.target.value)}
+                          placeholder="Input URI (optional)"
+                          className="rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white"
+                        />
+                      </div>
+                      <div className="flex gap-2">
+                        <input
+                          value={newQuestionPrompt}
+                          onChange={(e) => setNewQuestionPrompt(e.target.value)}
+                          placeholder="Question prompt or prompt:// URI"
+                          className="flex-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={appendQuestionToSweep}
+                          className="rounded border border-indigo-700 bg-indigo-950/60 px-3 py-1 text-indigo-200 hover:bg-indigo-900"
+                        >
+                          + Add Node
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <label className="block space-y-1">
+                    <span className="font-mono text-slate-400">sweep.yaml</span>
                     <textarea
-                      rows={12}
+                      rows={16}
                       value={cfgSweepYaml}
                       onChange={(e) => setCfgSweepYaml(e.target.value)}
-                      placeholder="Optional sweep specification YAML..."
+                      placeholder="Declarative provrun sweep specification (setups with agent:// or model://, questions DAG)..."
                       className="w-full rounded border border-slate-700 bg-slate-950 p-3 font-mono text-slate-100"
                     />
                   </label>
@@ -1241,7 +1504,7 @@ export function EvalWorkbenchView({
                   className="min-w-56 flex-1 rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
                 />
                 <button
-                  type="button"
+                  type="submit"
                   disabled={savingConfig || !configData?.writable}
                   onClick={() => void handleSaveEvalConfig()}
                   className="rounded-lg bg-emerald-600 px-4 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"

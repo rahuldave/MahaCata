@@ -1,5 +1,9 @@
 import type {
   AgentDetailResponse,
+  AgentDiffResponse,
+  AgentManifestDetail,
+  AgentManifestShowResponse,
+  AgentManifestsListResponse,
   AgentsListResponse,
   AppRecord,
   AppRunsResponse,
@@ -44,7 +48,14 @@ import type {
   LineageResponse,
   LintResultResponse,
   LiveFeedItem,
+  ModelManifestDetail,
+  ModelShowResponse,
+  ModelsListResponse,
+  ProfilePreviewResponse,
+  ProfileShowResponse,
+  ProfilesListResponse,
   ProjectAppRecord,
+  ProjectAppShowResponse,
   ProjectAppsListResponse,
   ProjectRecord,
   ProjectShowResponse,
@@ -649,9 +660,122 @@ export function fetchProjectRuns(uri: string): Promise<AppRunsResponse> {
   return requestJson<AppRunsResponse>(`/api/v1/projects/runs?uri=${encodeURIComponent(uri)}`);
 }
 
-export function fetchProjectApps(projectUri?: string): Promise<ProjectAppsListResponse> {
-  const qs = projectUri ? `?project_uri=${encodeURIComponent(projectUri)}` : "";
-  return requestJson<ProjectAppsListResponse>(`/api/v1/projects/apps${qs}`);
+export function fetchProjectApps(projectUri?: string, status?: string): Promise<ProjectAppsListResponse> {
+  const params = new URLSearchParams();
+  if (projectUri) params.set("project_uri", projectUri);
+  if (status) params.set("status", status);
+  const qs = params.toString();
+  return requestJson<ProjectAppsListResponse>(qs ? `/api/v1/projects/apps?${qs}` : "/api/v1/projects/apps");
+}
+
+export function showProjectApp(uri: string): Promise<ProjectAppShowResponse> {
+  return requestJson<ProjectAppShowResponse>(`/api/v1/projects/apps/show?uri=${encodeURIComponent(uri)}`);
+}
+
+export function fetchModels(filters?: {
+  provider?: string;
+  env?: string;
+  q?: string;
+}): Promise<ModelsListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.provider) params.set("provider", filters.provider);
+  if (filters?.env) params.set("env", filters.env);
+  if (filters?.q) params.set("q", filters.q);
+  const qs = params.toString();
+  return requestJson<ModelsListResponse>(qs ? `/api/v1/models?${qs}` : "/api/v1/models");
+}
+
+export function showModel(uri: string): Promise<ModelShowResponse> {
+  return requestJson<ModelShowResponse>(`/api/v1/models/show?uri=${encodeURIComponent(uri)}`);
+}
+
+export function saveModel(payload: {
+  uri: string;
+  spec?: Record<string, unknown>;
+  yaml?: string;
+  message?: string;
+}): Promise<{ uri: string; pinned: string; sha256: string; model: ModelManifestDetail; grant_id: string }> {
+  return requestJson<{ uri: string; pinned: string; sha256: string; model: ModelManifestDetail; grant_id: string }>(
+    "/api/v1/models",
+    { method: "POST", body: JSON.stringify(payload) },
+  );
+}
+
+export function fetchAgentManifests(q?: string): Promise<AgentManifestsListResponse> {
+  const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+  return requestJson<AgentManifestsListResponse>(`/api/v1/agents/manifests${qs}`);
+}
+
+export function showAgentManifest(uri: string): Promise<AgentManifestShowResponse> {
+  return requestJson<AgentManifestShowResponse>(`/api/v1/agents/manifests/show?uri=${encodeURIComponent(uri)}`);
+}
+
+export function saveAgentManifest(payload: {
+  uri: string;
+  spec?: Record<string, unknown>;
+  yaml?: string;
+  message?: string;
+}): Promise<{
+  uri: string;
+  pinned: string;
+  sha256: string;
+  agent: AgentManifestDetail;
+  warnings: string[];
+  grant_id: string;
+}> {
+  return requestJson<{
+    uri: string;
+    pinned: string;
+    sha256: string;
+    agent: AgentManifestDetail;
+    warnings: string[];
+    grant_id: string;
+  }>("/api/v1/agents/manifests", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function diffAgentVersions(name: string, leftSha: string, rightSha: string): Promise<AgentDiffResponse> {
+  const params = new URLSearchParams({ name, left_sha: leftSha, right_sha: rightSha });
+  return requestJson<AgentDiffResponse>(`/api/v1/agents/diff?${params.toString()}`);
+}
+
+export function fetchProfiles(filters?: {
+  status?: string;
+  level?: string;
+  q?: string;
+}): Promise<ProfilesListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.status) params.set("status", filters.status);
+  if (filters?.level) params.set("level", filters.level);
+  if (filters?.q) params.set("q", filters.q);
+  const qs = params.toString();
+  return requestJson<ProfilesListResponse>(qs ? `/api/v1/profiles?${qs}` : "/api/v1/profiles");
+}
+
+export function showProfile(uri: string): Promise<ProfileShowResponse> {
+  return requestJson<ProfileShowResponse>(`/api/v1/profiles/show?uri=${encodeURIComponent(uri)}`);
+}
+
+export function previewProfile(payload: {
+  uri: string;
+  spec?: Record<string, unknown>;
+  yaml?: string;
+}): Promise<ProfilePreviewResponse> {
+  return requestJson<ProfilePreviewResponse>("/api/v1/profiles/preview", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function saveProfile(payload: {
+  uri: string;
+  spec?: Record<string, unknown>;
+  yaml?: string;
+  message?: string;
+}): Promise<{ uri: string; pinned: string; sha256: string; grant_id: string }> {
+  return requestJson<{ uri: string; pinned: string; sha256: string; grant_id: string }>("/api/v1/profiles", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }
 
 export function upsertProjectApp(payload: {

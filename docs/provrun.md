@@ -137,7 +137,8 @@ On macOS `/tmp` is a link to `/private/tmp`, and `find_run` gives the real path.
 | `find_run(run, root, ids_only=False)` | The absolute folder of a run, from its ID or its path. A run ID under `root` comes before a folder in the working directory. With `ids_only=True`, only a run ID is taken, so a name from a user cannot reach another folder. A missing run raises `RunNotFound`. |
 | `read_events(folder)` | The events in the evidence folder of a run, as `provr show` prints them. |
 | `run_agent(agent, catalog=..., org=..., ...)` | Runs an agent spec with the run settings given one by one. `AgentSpec` accepts optional `output_schema` and records offline `cost_usd`, `saved_cache_cost_usd`, `cached_tokens` and `reasoning_tokens` in `model_called` events. |
-| `run_sweep(spec, catalog=..., store=...)` | Executes a cartesian setups and `depends_on` question DAG sweep with provenance-native idempotent gap-fill. `run_sweep_sync` wraps it for synchronous callers. |
+| `run_sweep(spec, catalog=..., store=...)` | Executes a cartesian setups (inline or registered `agent://` manifests) and `depends_on` question DAG sweep with provenance-native idempotent gap-fill. `run_sweep_sync` wraps it for synchronous callers. |
+| `parse_model_manifest` / `parse_agent_manifest` / `write_model` / `write_agent` | Parses, validates and commits versioned `model://` and `agent://` YAML manifests without requiring an active run environment. |
 | `run_judge_pass(store, run_ids=..., ...)` | Scores a batch of runs with a deterministic Python evaluator or an LLM judge run and writes rows to `provevi_assessments`. |
 
 `run_file` can run inside a server's event loop, such as FastAPI's, and several runs can go at once. A run does its slow plain-Python steps in threads, so the server goes on answering other requests while they run. These steps do the following:

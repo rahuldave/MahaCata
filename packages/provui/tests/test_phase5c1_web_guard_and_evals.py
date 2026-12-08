@@ -54,9 +54,16 @@ class SelectiveDenyBroker(AllowAllBroker):
 def test_web_route_requirement_mapping_and_coverage() -> None:
     verify_web_route_coverage()
     assert resolve_web_route_requirements("/") == [("dashboard.read", "*")]
-    assert resolve_web_route_requirements("/apps") == [("run.read", "*")]
-    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/overview") == [
-        ("catalog.read", "app://acme/risk/prod/rev")
+    assert resolve_web_route_requirements("/apps") == [("catalog.read", "*")]
+    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/portal") == [
+        ("catalog.read", "project://acme/risk/prod/rev"),
+        ("catalog.read", "app://acme/risk/prod/rev/portal"),
+    ]
+    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/portal/runs") == [
+        ("catalog.read", "project://acme/risk/prod/rev"),
+        ("catalog.read", "app://acme/risk/prod/rev/portal"),
+        ("run.read", "project://acme/risk/prod/rev"),
+        ("run.read", "app://acme/risk/prod/rev/portal"),
     ]
     assert resolve_web_route_requirements("/experiments") == [("run.read", "*")]
     assert resolve_web_route_requirements("/experiments/acme/risk/dev/credit/qa/runs") == [
@@ -1178,25 +1185,25 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
 @pytest.mark.anyio
 async def test_scoped_asset_and_deep_link_web_guard(tmp_path: Path) -> None:
     """Verify app- and experiment-scoped prompts/skills/answers and rooted /data deep links."""
-    # App-scoped prompts, skills, answers (path + subpath + query param)
-    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/prompts") == [
-        ("catalog.read", "app://acme/risk/prod/rev"),
+    # Project-scoped prompts, skills, answers (path + subpath + query param)
+    assert resolve_web_route_requirements("/projects/acme/risk/prod/rev/prompts") == [
+        ("catalog.read", "project://acme/risk/prod/rev"),
         ("catalog.read", "prompt://acme/risk/prod/rev"),
     ]
-    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/prompts/system") == [
-        ("catalog.read", "app://acme/risk/prod/rev"),
+    assert resolve_web_route_requirements("/projects/acme/risk/prod/rev/prompts/system") == [
+        ("catalog.read", "project://acme/risk/prod/rev"),
         ("catalog.read", "prompt://acme/risk/prod/rev/system"),
     ]
-    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/skills/verify") == [
-        ("catalog.read", "app://acme/risk/prod/rev"),
+    assert resolve_web_route_requirements("/projects/acme/risk/prod/rev/skills/verify") == [
+        ("catalog.read", "project://acme/risk/prod/rev"),
         ("catalog.read", "skill://acme/risk/prod/rev/verify"),
     ]
-    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev/answers") == [
-        ("catalog.read", "app://acme/risk/prod/rev"),
+    assert resolve_web_route_requirements("/projects/acme/risk/prod/rev/answers") == [
+        ("catalog.read", "project://acme/risk/prod/rev"),
         ("catalog.read", "answer://acme/risk/prod/rev"),
     ]
-    assert resolve_web_route_requirements("/apps/acme/risk/prod/rev", {"tab": "prompts/user"}) == [
-        ("catalog.read", "app://acme/risk/prod/rev"),
+    assert resolve_web_route_requirements("/projects/acme/risk/prod/rev", {"tab": "prompts/user"}) == [
+        ("catalog.read", "project://acme/risk/prod/rev"),
         ("catalog.read", "prompt://acme/risk/prod/rev/user"),
     ]
 
@@ -1316,13 +1323,13 @@ async def test_scoped_asset_and_deep_link_web_guard(tmp_path: Path) -> None:
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.post("/auth/login", json={"username": "alice", "password": "secret"})).status_code == 200
-        # App overview permitted, app-scoped prompts denied
-        assert (await client.get("/apps/acme/risk/prod/rev", headers={"Accept": "text/html"})).status_code == 200
+        # Project overview permitted, project-scoped prompts denied
+        assert (await client.get("/projects/acme/risk/prod/rev", headers={"Accept": "text/html"})).status_code == 200
         assert (
-            await client.get("/apps/acme/risk/prod/rev/prompts", headers={"Accept": "text/html"})
+            await client.get("/projects/acme/risk/prod/rev/prompts", headers={"Accept": "text/html"})
         ).status_code == 403
         assert (
-            await client.get("/apps/acme/risk/prod/rev/prompts/system", headers={"Accept": "text/html"})
+            await client.get("/projects/acme/risk/prod/rev/prompts/system", headers={"Accept": "text/html"})
         ).status_code == 403
         assert (await client.get("/apps/acme/risk/prod/rev/skills", headers={"Accept": "text/html"})).status_code == 200
         # Experiment overview permitted, experiment-scoped skills denied
@@ -1341,7 +1348,7 @@ async def test_scoped_asset_and_deep_link_web_guard(tmp_path: Path) -> None:
         ).status_code == 403
         # Double percent-encoded dot segments and %253F must NOT double-decode (R2-MF-1)
         assert (
-            await client.get("/apps/acme/risk/prod/rev/prompts/%252e%252e/skills", headers={"Accept": "text/html"})
+            await client.get("/projects/acme/risk/prod/rev/prompts/%252e%252e/skills", headers={"Accept": "text/html"})
         ).status_code == 403
         assert (await client.get("/systems/%252e%252e/apps", headers={"Accept": "text/html"})).status_code == 403
         assert (

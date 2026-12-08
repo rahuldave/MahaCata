@@ -33,7 +33,16 @@ from .executors import (
     make_child_run_id,
 )
 from .live import LiveRun, start_run
-from .models import AgentManifest, ModelEndpoint, ModelManifest, ModelResolver
+from .models import (
+    AgentManifest,
+    ModelEndpoint,
+    ModelManifest,
+    ModelResolver,
+    parse_agent_manifest,
+    parse_model_manifest,
+    write_agent,
+    write_model,
+)
 from .outputs import Artifact, Outputter
 from .resolve import ProvcatResolver, Resolver, Snapshot
 from .runner import RunOutcome, run_agent, run_file, run_file_sync
@@ -110,6 +119,8 @@ __all__ = [
     "lint_sweep_spec",
     "lookup_model_prices",
     "make_child_run_id",
+    "parse_agent_manifest",
+    "parse_model_manifest",
     "read_events",
     "run_agent",
     "run_file",
@@ -120,4 +131,6 @@ __all__ = [
     "run_sweep_sync",
     "start_run",
     "topological_questions",
+    "write_agent",
+    "write_model",
 ]

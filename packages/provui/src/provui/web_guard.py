@@ -247,30 +247,28 @@ def resolve_web_route_requirements(
         return [("run.read", "*")]
 
     if head == "apps":
-        if len(segs) >= 6 and segs[5].lower() not in (_SCOPED_ASSET_TABS | {"overview", "runs"}):
-            return [
-                ("catalog.read", f"project://{_encode_path(segs[1:5])}"),
-                ("catalog.read", f"app://{_encode_path(segs[1:6])}"),
+        if len(segs) >= 6:
+            proj_uri = f"project://{_encode_path(segs[1:5])}"
+            app_uri = f"app://{_encode_path(segs[1:6])}"
+            tab = segs[6].lower() if len(segs) >= 7 else str(q.get("tab") or "").strip().lower()
+            checks: list[tuple[str, str]] = [
+                ("catalog.read", proj_uri),
+                ("catalog.read", app_uri),
             ]
-        if len(segs) >= 5:
-            app_core = _encode_path(segs[1:5])
-            app_uri = f"app://{app_core}"
-            rest = segs[5:]
-            if rest:
-                app_tab: str | None = rest[0].lower()
-                app_subpath = _encode_path(rest[1:])
-            else:
-                app_tab, app_subpath = _split_tab_and_subpath(str(q.get("tab") or ""))
-            if app_tab in _SCOPED_ASSET_TABS:
-                return [("catalog.read", app_uri), _scoped_asset_check(app_tab, app_core, app_subpath)]
-            return [("catalog.read", app_uri)]
+            if tab == "runs":
+                checks.append(("run.read", proj_uri))
+                checks.append(("run.read", app_uri))
+            return checks
         if len(segs) >= 2:
             return [("catalog.read", f"app://{_encode_path(segs[1:])}")]
-        return [("run.read", "*")]
+        return [("catalog.read", "*")]
 
     if head == "profiles":
         if len(segs) >= 2:
-            return [("catalog.read", f"profile://{_encode_path(segs[1:])}")]
+            prof_segs = segs[1:]
+            if len(prof_segs) >= 2 and prof_segs[-1].lower() == "profile.yaml":
+                prof_segs = prof_segs[:-1]
+            return [("catalog.read", f"profile://{_encode_path(prof_segs)}")]
         return [("catalog.read", "*")]
 
     if head == "experiments":
@@ -337,12 +335,24 @@ def resolve_web_route_requirements(
 
     if head == "models":
         if len(segs) >= 2:
-            return [("catalog.read", f"model://{_encode_path(segs[1:6])}")]
+            model_segs = segs[1:]
+            if len(model_segs) >= 2 and model_segs[-1].lower() == "model.yaml":
+                model_segs = model_segs[:-1]
+            return [("catalog.read", f"model://{_encode_path(model_segs)}")]
         return [("catalog.read", "*")]
 
     if head == "agents":
         if len(segs) >= 2:
-            return [("catalog.read", f"agent://{_encode_path(segs[1:5])}")]
+            if segs[1].lower() == "observed":
+                if len(segs) >= 3:
+                    return [("run.read", f"agent://{_encode_path(segs[2:])}")]
+                return [("run.read", "*")]
+            agent_segs = segs[1:]
+            if len(agent_segs) >= 2 and agent_segs[-1].lower() == "agent.yaml":
+                agent_segs = agent_segs[:-1]
+            return [("catalog.read", f"agent://{_encode_path(agent_segs)}")]
+        if str(q.get("tab") or "").strip().lower() == "observed":
+            return [("run.read", "*")]
         return [("catalog.read", "*")]
 
     if head in ("prompts", "skills", "answers"):

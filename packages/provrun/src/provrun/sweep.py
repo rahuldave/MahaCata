@@ -74,29 +74,41 @@ class SweepQuestion:
 
 @dataclass(frozen=True)
 class SweepSetup:
-    """One agent configuration (backend, model, prompt instructions and settings) in a sweep."""
+    """One agent configuration (registered ``agent://`` URI or inline backend/model/prompt) in a sweep."""
 
     name: str  # Agent class name recorded in provevi_agents
-    backend: str  # "litellm" or "pydantic-ai"
-    model: str  # Model identifier as understood by backend
-    instructions: str = ""  # System instructions
-    tools: tuple[str, ...] = ()  # Allowed tool names
+    backend: str = ""  # "litellm" or "pydantic-ai"; optional when agent is set
+    model: str = ""  # Model identifier or model:// URI; optional when agent is set
+    instructions: str = ""  # System instructions (overrides agent.yaml system_prompt when non-empty)
+    tools: tuple[str, ...] = ()  # Allowed tool names (overrides agent.yaml tools when non-empty)
     settings: dict[str, Any] = field(default_factory=dict)  # Non-secret model settings
-    limits: dict[str, Any] = field(default_factory=dict)  # Execution limits
+    limits: dict[str, Any] = field(default_factory=dict)  # Execution limits (merged over agent.yaml limits)
     stream: bool = False  # Whether to stream responses
     output_schema: dict[str, Any] | None = None  # Optional default JSON Schema for outputs
+    agent: str | None = None  # Optional cataloged agent:// URI (with optional ?at=commit:...)
+    skills: tuple[str, ...] = ()  # Optional skill:// folder URIs (overrides agent.yaml skills when non-empty)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _ID_RE.fullmatch(self.name):
             raise RunFileError(f"sweep setup name {self.name!r} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}")
+        if self.agent is not None:
+            if not isinstance(self.agent, str) or not self.agent.startswith("agent://"):
+                raise RunFileError(f"sweep setup {self.name!r}: agent must be an agent:// URI")
+            check_uri(self.agent, f"sweep setup {self.name!r}: agent")
+            check_backend = self.backend or "litellm"
+            check_model = self.model or "agent-manifest"
+        else:
+            check_backend = self.backend
+            check_model = self.model
         # Validate via AgentSpec so credential-like settings are refused up front.
         try:
             AgentSpec(
                 name=self.name,
-                backend=self.backend,
-                model=self.model,
+                backend=check_backend,
+                model=check_model,
                 prompt="check",
                 instructions=self.instructions,
+                skills=list(self.skills),
                 tools=list(self.tools),
                 settings=dict(self.settings),
                 limits=dict(self.limits),
@@ -157,10 +169,12 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
             raise RunFileError(f"{where}: setups[{idx}] must be a mapping")
         allowed_keys = {
             "name",
+            "agent",
             "backend",
             "model",
             "models",
             "instructions",
+            "skills",
             "tools",
             "settings",
             "limits",
@@ -171,28 +185,47 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
         if unknown:
             raise RunFileError(f"{where}: setups[{idx}] has unknown keys {sorted(unknown)}")
         base_name = raw.get("name")
+        agent_uri = raw.get("agent")
+        if agent_uri is not None:
+            if not isinstance(agent_uri, str) or not agent_uri.strip():
+                raise RunFileError(f"{where}: setups[{idx}].agent must be an agent:// URI")
+            agent_uri = agent_uri.strip()
         backend = raw.get("backend")
         if not isinstance(base_name, str) or not base_name.strip():
             raise RunFileError(f"{where}: setups[{idx}] requires a string name")
-        if not isinstance(backend, str) or not backend.strip():
-            raise RunFileError(f"{where}: setups[{idx}] requires a string backend")
+        if agent_uri is None:
+            if not isinstance(backend, str) or not backend.strip():
+                raise RunFileError(f"{where}: setups[{idx}] requires a string backend")
+        else:
+            if backend is not None and (not isinstance(backend, str) or not backend.strip()):
+                raise RunFileError(f"{where}: setups[{idx}].backend must be a non-empty string when provided")
+            backend = backend.strip() if isinstance(backend, str) else ""
 
         if "models" in raw and "model" in raw:
             raise RunFileError(f"{where}: setups[{idx}] cannot set both model and models")
         if "models" in raw:
             models_raw = raw["models"]
-            if not isinstance(models_raw, list) or not models_raw or not all(isinstance(m, str) for m in models_raw):
-                raise RunFileError(f"{where}: setups[{idx}].models must be a non-empty list of strings")
+            if (
+                not isinstance(models_raw, list)
+                or not models_raw
+                or not all(isinstance(m, str) and m.strip() for m in models_raw)
+            ):
+                raise RunFileError(f"{where}: setups[{idx}].models must be a non-empty list of strings without blanks")
             models = list(models_raw)
         elif "model" in raw:
             if not isinstance(raw["model"], str) or not raw["model"].strip():
                 raise RunFileError(f"{where}: setups[{idx}].model must be a non-empty string")
             models = [raw["model"]]
+        elif agent_uri is not None:
+            models = [""]
         elif top_models:
             models = list(top_models)
         else:
-            raise RunFileError(f"{where}: setups[{idx}] must specify model or models")
+            raise RunFileError(f"{where}: setups[{idx}] must specify model, models, or agent")
 
+        skills_raw = raw.get("skills", [])
+        if not isinstance(skills_raw, list) or not all(isinstance(s, str) for s in skills_raw):
+            raise RunFileError(f"{where}: setups[{idx}].skills must be a list of strings")
         tools_raw = raw.get("tools", [])
         if not isinstance(tools_raw, list) or not all(isinstance(t, str) for t in tools_raw):
             raise RunFileError(f"{where}: setups[{idx}].tools must be a list of strings")
@@ -220,6 +253,8 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
                     limits=dict(limits_raw),
                     stream=stream_val,
                     output_schema=raw.get("output_schema"),
+                    agent=agent_uri,
+                    skills=tuple(skills_raw),
                 )
             )
     return tuple(expanded)
@@ -415,20 +450,69 @@ def lint_sweep_spec(
             except Exception as exc:
                 issues.append(LintIssue("error", "project", f"cannot resolve {spec.project}: {exc}"))
         for idx, setup in enumerate(spec.setups):
-            if setup.model.startswith("model://"):
-                try:
-                    mres.resolve_model(catalog, setup.model, env=spec.settings.env, mode="lenient")
-                except Exception as exc:
-                    issues.append(LintIssue("error", f"setups[{idx}].model", str(exc)))
-            elif "model" in getattr(catalog.resolver, "specs", {}):
-                issues.append(
-                    LintIssue(
-                        "warning",
-                        f"setups[{idx}].model",
-                        f"bare model {setup.model!r} is unregistered; strict mode requires model://",
+            ag_manifest = None
+            if setup.agent:
+                if "?" not in setup.agent and spec.settings.env != "dev":
+                    issues.append(
+                        LintIssue(
+                            "warning",
+                            f"setups[{idx}].agent",
+                            f"unpinned agent URI {setup.agent!r} uses a moving branch; pin with ?at=commit:...",
+                        )
                     )
+                try:
+                    ag_manifest = mres.resolve_agent(
+                        catalog,
+                        setup.agent,
+                        env=spec.settings.env,
+                        mode="lenient",
+                        validate_model=not bool(setup.model),
+                    )
+                except Exception as exc:
+                    issues.append(LintIssue("error", f"setups[{idx}].agent", str(exc)))
+            eff_model = setup.model or (ag_manifest.model if ag_manifest is not None else "")
+            if eff_model:
+                if eff_model.startswith("model://"):
+                    if setup.model or ag_manifest is None:
+                        try:
+                            mres.resolve_model(catalog, eff_model, env=spec.settings.env, mode="lenient")
+                        except Exception as exc:
+                            issues.append(LintIssue("error", f"setups[{idx}].model", str(exc)))
+                elif "model" in getattr(catalog.resolver, "specs", {}):
+                    issues.append(
+                        LintIssue(
+                            "warning",
+                            f"setups[{idx}].model",
+                            f"bare model {eff_model!r} is unregistered; strict mode requires model://",
+                        )
+                    )
+            eff_instr = setup.instructions or (ag_manifest.system_prompt if ag_manifest is not None else "")
+            if eff_instr and eff_instr.startswith("prompt://"):
+                instr_path = (
+                    f"setups[{idx}].instructions" if setup.instructions else f"setups[{idx}].agent.system_prompt"
                 )
+                try:
+                    mres.resolve_prompt(catalog, eff_instr, mode="lenient")
+                except Exception as exc:
+                    issues.append(LintIssue("error", instr_path, str(exc)))
+            eff_skills = setup.skills if setup.skills else (ag_manifest.skills if ag_manifest is not None else ())
+            skills_prefix = f"setups[{idx}].skills" if setup.skills else f"setups[{idx}].agent.skills"
+            for sk_idx, sk in enumerate(eff_skills):
+                try:
+                    catalog.resolve(sk)
+                except ProvcatError as exc:
+                    issues.append(LintIssue("error", f"{skills_prefix}[{sk_idx}]", str(exc)))
         for idx, q in enumerate(spec.questions):
+            if q.prompt.startswith("prompt://"):
+                try:
+                    mres.resolve_prompt(catalog, q.prompt, mode="lenient")
+                except Exception as exc:
+                    issues.append(LintIssue("error", f"questions[{idx}].prompt", str(exc)))
+            if q.instructions and q.instructions.startswith("prompt://"):
+                try:
+                    mres.resolve_prompt(catalog, q.instructions, mode="lenient")
+                except Exception as exc:
+                    issues.append(LintIssue("error", f"questions[{idx}].instructions", str(exc)))
             for inp_idx, inp in enumerate(q.inputs):
                 try:
                     catalog.resolve(inp.uri)
@@ -515,6 +599,8 @@ def _find_existing_cell_run(
     env: str | None = None,
     agent_spec: AgentSpec | None = None,
     project: str | None = None,
+    expected_agent_pinned: str | None = None,
+    expected_agent_sha: str | None = None,
 ) -> dict[str, Any] | None:
     """Find an already-completed sealed matching run in store for provenance-native gap-fill."""
 
@@ -652,6 +738,11 @@ def _find_existing_cell_run(
                 if expected_instr_pin is not None and (
                     ev_data.get("instructions_pinned") != expected_instr_pin
                     or ev_data.get("instructions_sha256") != expected_instr_sha
+                ):
+                    break
+                if expected_agent_pinned is not None and (
+                    ev_data.get("agent_pinned") != expected_agent_pinned
+                    or ev_data.get("agent_sha256") != expected_agent_sha
                 ):
                     break
                 matched_created = True

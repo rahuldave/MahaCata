@@ -269,6 +269,86 @@ def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | No
         _assert_uri_confined(cat, uri)
 
 
+def _manifest_folder_and_file_uris(raw_uri: str, filename: str) -> tuple[str, str, str]:
+    """Return ``(folder_uri, file_uri_with_sel, file_uri_selectorless)`` for a manifest folder or file URI."""
+    from provcat import UriError, parse
+
+    cleaned = raw_uri.strip()
+    try:
+        parsed = parse(cleaned)
+    except UriError:
+        base = cleaned.split("?", 1)[0].rstrip("/")
+        return base, f"{base}/{filename}", f"{base}/{filename}"
+    sel_less = str(parsed.with_selector(None)).rstrip("/")
+    if parsed.segments and parsed.segments[-1].lower() == filename.lower():
+        folder = sel_less[: -(len(parsed.segments[-1]) + 1)]
+    else:
+        folder = sel_less
+    file_base = f"{folder}/{filename}"
+    if parsed.selector is not None:
+        _, _, qs = cleaned.partition("?")
+        file_with_sel = f"{file_base}?{qs}" if qs else file_base
+    else:
+        file_with_sel = file_base
+    return folder, file_with_sel, file_base
+
+
+def _expand_agent_manifest_uris(
+    cat: Catalog,
+    agent_uri: str,
+    *,
+    has_model_override: bool = False,
+    has_instr_override: bool = False,
+    has_skills_override: bool = False,
+) -> list[str]:
+    """Read a confined agent.yaml manifest (resolving stage pins and file entries) and return active transitive URIs."""
+    from provcat import parse
+    from provrun import parse_agent_manifest
+
+    clean_ref = agent_uri.strip()
+    folder_uri, file_with_sel, file_base = _manifest_folder_and_file_uris(clean_ref, "agent.yaml")
+    _assert_uri_confined(cat, clean_ref)
+    _assert_uri_confined(cat, folder_uri)
+    _assert_uri_confined(cat, file_with_sel)
+    _assert_uri_confined(cat, file_base)
+    fs = cat.fs(register=False)
+    try:
+        pinned = fs.pin(clean_ref)
+    except AccessDenied as exc:
+        raise ProvuiError(str(exc)) from None
+    except (FileNotFoundError, NotFound, ResolveError, StoreError, UriError, ConfigError):
+        return []
+    _assert_uri_confined(cat, pinned)
+    try:
+        if fs.isdir(pinned):
+            target_uri = str(parse(pinned).child("agent.yaml"))
+            _assert_uri_confined(cat, target_uri)
+        else:
+            target_uri = pinned
+        with fs.open(target_uri, "rb") as fh:
+            raw = fh.read()
+        manifest = parse_agent_manifest(raw, uri=folder_uri)
+    except ProvuiError:
+        raise
+    except AccessDenied as exc:
+        raise ProvuiError(str(exc)) from None
+    except Exception:
+        return []
+    transitive: list[str] = []
+    if not has_model_override and "://" in manifest.model:
+        transitive.append(manifest.model)
+        if manifest.model.startswith("model://"):
+            mf, mfile_sel, mfile_base = _manifest_folder_and_file_uris(manifest.model, "model.yaml")
+            transitive.extend([mf, mfile_sel, mfile_base])
+    if not has_instr_override and manifest.system_prompt and "://" in manifest.system_prompt:
+        transitive.append(manifest.system_prompt)
+    if not has_skills_override:
+        for sk in manifest.skills:
+            if "://" in sk:
+                transitive.append(sk)
+    return list(dict.fromkeys(transitive))
+
+
 def _assert_sweep_confined(
     cat: Catalog,
     spec: SweepSpec,
@@ -295,8 +375,23 @@ def _assert_sweep_confined(
         if owner_uri and "://" in owner_uri:
             uris.append(owner_uri)
     for setup in spec.setups:
+        if setup.agent and "://" in setup.agent:
+            af, afile_sel, afile_base = _manifest_folder_and_file_uris(setup.agent, "agent.yaml")
+            uris.extend([setup.agent, af, afile_sel, afile_base])
+            uris.extend(
+                _expand_agent_manifest_uris(
+                    cat,
+                    setup.agent,
+                    has_model_override=bool(setup.model),
+                    has_instr_override=bool(setup.instructions),
+                    has_skills_override=bool(setup.skills),
+                )
+            )
         if "://" in setup.model:
             uris.append(setup.model)
+            if setup.model.startswith("model://"):
+                mf, mfile_sel, mfile_base = _manifest_folder_and_file_uris(setup.model, "model.yaml")
+                uris.extend([mf, mfile_sel, mfile_base])
         if setup.instructions and "://" in setup.instructions:
             uris.append(setup.instructions)
         uris.extend(getattr(setup, "skills", ()))
@@ -313,7 +408,7 @@ def _assert_sweep_confined(
         exp_yaml = f"{exp_base.rstrip('/')}/experiment.yaml"
         uris.append(f"{exp_yaml}?{exp_qs}" if exp_qs else exp_yaml)
         uris.append(f"{exp_yaml}?at=commit:0000000")
-    for uri in uris:
+    for uri in dict.fromkeys(uris):
         _assert_uri_confined(cat, uri)
 
 

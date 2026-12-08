@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
 
+import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
@@ -36,6 +37,7 @@ from provcat.resolver import TemplateResolver
 from provcat.stores import DEFAULT_STORES, Store, make_store
 from provcat.uri import _SAFE, _SCHEME, parse, parse_selector
 from provevi import (
+    APP_STATUSES,
     AppManifest,
     ProjectManifest,
     ProveviError,
@@ -46,12 +48,22 @@ from provevi import (
     list_projects as list_config_projects,
     read_app,
     read_profile,
+    read_profile_chain,
     read_project,
+    resolve_profile,
     write_app,
     write_profile,
     write_project,
 )
+from provrun import (
+    RunSettingError,
+    parse_agent_manifest,
+    parse_model_manifest,
+    write_agent,
+    write_model,
+)
 from provrun.access import Grant
+from provrun.spec import load_yaml
 
 from .broker import ActionRequest, PermissionBroker
 from .errors import AccessForbiddenError
@@ -72,8 +84,11 @@ _SECRET_TOKENS = ("secret", "token", "password", "passwd", "key", "auth", "crede
 _MAX_PREVIEW_BYTES = 262_144
 _DEFAULT_PREVIEW_BYTES = 65_536
 _MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+_MAX_MANIFEST_BYTES = 512 * 1024
+_MAX_MANIFEST_SCAN = 500
 _MAX_APPS_SCAN = 200
 _MAX_APPS_VISITS = 500
+_RESERVED_APP_NAMES = frozenset({"overview", "apps", "runs", "profile", "prompts", "skills", "answers", "permissions"})
 _INTERPOLATION_RE = re.compile(r"\$\{")
 _PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 _APP_SEGMENT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
@@ -369,19 +384,85 @@ def _assert_safe_store(cat: Catalog, uri: str) -> tuple[Any, Store]:
     return res, store
 
 
+def _open_safe_catalog(request: Request, principal: Principal, *, tenant: str | None = None) -> tuple[Catalog, Any]:
+    """Open a Catalog with every unrooted file:// store replaced by _BlockedFileStore."""
+    from .worker import _BlockedFileStore, _is_unrooted_file
+
+    cat, loaded_view = _open_catalog(request, principal, tenant=tenant)
+    for name, st in list(cat.stores.items()):
+        if _is_unrooted_file(st):
+            cat.stores[name] = _BlockedFileStore(name, {})
+    return cat, loaded_view
+
+
+def _local_store_roots(cat: Catalog | None = None, source: ConfigSource | None = None) -> list[str]:
+    """Collect rooted LocalStore host paths so _domain_errors() can scrub them from error text."""
+    roots: set[str] = set()
+    if cat is not None:
+        for st in cat.stores.values():
+            raw_root = getattr(st, "options", {}).get("root") if getattr(st, "driver", None) == "file" else None
+            if isinstance(raw_root, str) and raw_root.strip():
+                roots.add(raw_root)
+                try:
+                    roots.add(str(Path(raw_root).expanduser().resolve()))
+                except OSError:  # pragma: no cover - defensive path resolution
+                    pass
+    if source is not None:
+        try:
+            raw_cfg = source.raw()
+        except Exception:
+            raw_cfg = {}
+        for container in _all_containers(raw_cfg if isinstance(raw_cfg, Mapping) else {}):
+            for st_spec in (container.get("stores") or {}).values():
+                if isinstance(st_spec, Mapping) and st_spec.get("driver") == "file":
+                    raw_root = st_spec.get("root")
+                    if isinstance(raw_root, str) and raw_root.strip():
+                        roots.add(raw_root)
+                        try:
+                            roots.add(str(Path(raw_root).expanduser().resolve()))
+                        except OSError:  # pragma: no cover - defensive path resolution
+                            pass
+    return sorted(roots, key=len, reverse=True)
+
+
+def _scrub_local_roots(message: str, roots: list[str]) -> str:
+    """Replace any rooted LocalStore filesystem paths in message with <store-root>."""
+    cleaned = message
+    for root in roots:
+        if root:
+            cleaned = cleaned.replace(root, "<store-root>")
+    return cleaned
+
+
 @contextmanager
-def _domain_errors() -> Iterator[None]:
-    """Translate provcat, provevi and directory errors into HTTPException."""
+def _domain_errors(
+    *,
+    cat: Catalog | None = None,
+    source: ConfigSource | None = None,
+) -> Iterator[None]:
+    """Translate provcat, provevi, provrun and directory errors into HTTPException, scrubbing local roots."""
     try:
         yield
     except NotFound as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from None
+        roots = _local_store_roots(cat=cat, source=source)
+        raise HTTPException(status_code=404, detail=_scrub_local_roots(str(exc), roots)) from None
     except AccessDenied as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from None
+        roots = _local_store_roots(cat=cat, source=source)
+        raise HTTPException(status_code=403, detail=_scrub_local_roots(str(exc), roots)) from None
     except OfflineMiss as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from None
-    except (IsADirectoryError, UriError, ConfigError, ResolveError, StoreError, ProveviError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from None
+        roots = _local_store_roots(cat=cat, source=source)
+        raise HTTPException(status_code=503, detail=_scrub_local_roots(str(exc), roots)) from None
+    except (
+        IsADirectoryError,
+        UriError,
+        ConfigError,
+        ResolveError,
+        StoreError,
+        ProveviError,
+        RunSettingError,
+    ) as exc:
+        roots = _local_store_roots(cat=cat, source=source)
+        raise HTTPException(status_code=400, detail=_scrub_local_roots(str(exc), roots)) from None
 
 
 def _store_boundary(store: Store) -> str:
@@ -575,12 +656,187 @@ class ProjectAppWritePayload(BaseModel):
     status: str = "draft"
 
 
-class ProfileWritePayload(BaseModel):
-    """Request body for POST /api/v1/profiles."""
+class ModelWritePayload(BaseModel):
+    """Request body for POST /api/v1/models (structured spec or raw model.yaml)."""
 
     uri: str
-    spec: dict[str, Any]
+    spec: dict[str, Any] | None = None
+    yaml_text: str | None = Field(default=None, alias="yaml")
+    message: str = "commit model"
+
+    model_config = {"populate_by_name": True}
+
+
+class AgentManifestWritePayload(BaseModel):
+    """Request body for POST /api/v1/agents/manifests (structured spec or raw agent.yaml)."""
+
+    uri: str
+    spec: dict[str, Any] | None = None
+    yaml_text: str | None = Field(default=None, alias="yaml")
+    message: str = "commit agent"
+
+    model_config = {"populate_by_name": True}
+
+
+class ProfileWritePayload(BaseModel):
+    """Request body for POST /api/v1/profiles (structured spec or raw profile.yaml)."""
+
+    uri: str
+    spec: dict[str, Any] | None = None
+    yaml_text: str | None = Field(default=None, alias="yaml")
     message: str = "update profile"
+
+    model_config = {"populate_by_name": True}
+
+
+class ProfilePreviewPayload(BaseModel):
+    """Request body for POST /api/v1/profiles/preview (dry-run inheritance preview)."""
+
+    uri: str
+    spec: dict[str, Any] | None = None
+    yaml_text: str | None = Field(default=None, alias="yaml")
+
+    model_config = {"populate_by_name": True}
+
+
+def _extract_manifest_doc(spec: dict[str, Any] | None, yaml_text: str | None, label: str) -> dict[str, Any]:
+    """Extract and validate a manifest mapping from JSON spec or raw YAML (<= 512 KiB, no ${...})."""
+    if spec is not None and yaml_text is not None:
+        raise HTTPException(status_code=400, detail=f"{label}: provide either spec or yaml, not both")
+    if yaml_text is not None:
+        if len(yaml_text.encode("utf-8")) > _MAX_MANIFEST_BYTES:
+            raise HTTPException(status_code=400, detail=f"{label}: YAML payload exceeds 512 KiB limit")
+        _reject_interpolations(yaml_text, label)
+        try:
+            parsed = load_yaml(yaml_text)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"{label}: invalid YAML: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail=f"{label}: YAML document must be a mapping")
+        _reject_interpolations(parsed, label)
+        return parsed
+    if spec is not None:
+        raw_bytes = json.dumps(spec, default=str).encode("utf-8")
+        if len(raw_bytes) > _MAX_MANIFEST_BYTES:
+            raise HTTPException(status_code=400, detail=f"{label}: spec payload exceeds 512 KiB limit")
+        _reject_interpolations(spec, label)
+        return dict(spec)
+    raise HTTPException(status_code=400, detail=f"{label}: either spec or yaml is required")
+
+
+def _parse_manifest_uri(
+    raw_uri: str,
+    *,
+    scheme: str,
+    filename: str,
+    allow_selector: bool,
+) -> tuple[str, str, str, Any]:
+    """Parse a model://, agent:// or profile:// URI into (folder_uri, file_uri_with_sel, file_base, parsed_folder)."""
+    cleaned = raw_uri.strip()
+    if "#" in cleaned:
+        raise HTTPException(status_code=400, detail=f"{scheme} URI must not contain a fragment")
+    if not allow_selector and "?" in cleaned:
+        raise HTTPException(status_code=400, detail=f"{scheme} URI must not carry a ?at= selector")
+    try:
+        parsed = parse(cleaned)
+    except UriError as exc:
+        raise HTTPException(status_code=400, detail=f"invalid {scheme}:// URI: {exc}") from None
+    if parsed.scheme != scheme:
+        raise HTTPException(status_code=400, detail=f"URI must start with {scheme}://")
+    if not parsed.authority or not parsed.segments:
+        raise HTTPException(status_code=400, detail=f"{scheme}:// URI must include an org and path segments")
+    base_str = str(parsed.with_selector(None)).rstrip("/")
+    last_seg = parsed.segments[-1]
+    if last_seg.lower().endswith((".yaml", ".yml")):
+        if last_seg != filename:
+            raise HTTPException(status_code=400, detail=f"{scheme}:// URI must name the folder or {filename}")
+        folder_uri = base_str[: -(len(filename) + 1)]
+        parsed_folder = parse(folder_uri)
+        if not parsed_folder.authority or not parsed_folder.segments:
+            raise HTTPException(status_code=400, detail=f"{scheme}:// URI must include an org and path segments")
+    else:
+        folder_uri = base_str
+        parsed_folder = parsed.with_selector(None)
+    file_base = f"{folder_uri}/{filename}"
+    if parsed.selector is not None:
+        _, _, qs = cleaned.partition("?")
+        file_with_sel = f"{file_base}?{qs}" if qs else file_base
+    else:
+        file_with_sel = file_base
+    return folder_uri, file_with_sel, file_base, parsed_folder
+
+
+def _selectorless_manifest_resource(raw: str | None, scheme: str, filename: str) -> str:
+    """Normalize a query/body manifest URI into a selectorless folder resource for @require."""
+    if not isinstance(raw, str) or not raw.strip():
+        return f"{scheme}://*"
+    cleaned = raw.strip().split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    try:
+        parsed = parse(cleaned)
+        base = str(parsed.with_selector(None)).rstrip("/")
+        if parsed.segments and parsed.segments[-1].lower() == filename.lower():
+            base = base[: -(len(parsed.segments[-1]) + 1)]
+        return base or f"{scheme}://*"
+    except UriError:
+        return _canonical_uri_str(cleaned)
+
+
+def _manifest_query_resource(scheme: str, filename: str):
+    """Build a @require resource extractor for GET manifest show routes."""
+
+    def _extract(request: Request) -> str:
+        """Extract the selectorless manifest folder URI from the query string."""
+        return _selectorless_manifest_resource(request.query_params.get("uri"), scheme, filename)
+
+    return _extract
+
+
+def _manifest_body_resource(scheme: str, filename: str):
+    """Build a @require resource extractor for POST manifest write/preview routes."""
+
+    async def _extract(request: Request) -> str:
+        """Extract the selectorless manifest folder URI from the JSON request body."""
+        body = await _read_json_body(request)
+        raw = body.get("uri") if isinstance(body.get("uri"), str) else None
+        return _selectorless_manifest_resource(raw, scheme, filename)
+
+    return _extract
+
+
+def _dep_broker_resources(raw_ref: str, *, manifest_file: str | None) -> tuple[str, list[str]]:
+    """Return ``(selectorless_canonical_uri, broker_resources_to_check)`` normalizing trailing manifest filenames."""
+    p = parse(raw_ref)
+    sel_less = str(p.with_selector(None)).rstrip("/")
+    if not manifest_file:
+        return sel_less, [sel_less]
+    if p.segments and p.segments[-1].lower() == manifest_file.lower():
+        folder = sel_less[: -(len(p.segments[-1]) + 1)]
+    else:
+        folder = sel_less
+    file_base = f"{folder}/{manifest_file}"
+    return folder, list(dict.fromkeys([folder, file_base]))
+
+
+async def _models_list_resource(request: Request) -> str:
+    """Extract tenant or org-scoped model:// resource for GET /api/v1/models."""
+    raw_tenant = request.query_params.get("tenant")
+    if raw_tenant and _APP_SEGMENT_RE.fullmatch(raw_tenant.strip()):
+        return f"model://{raw_tenant.strip()}/*"
+    principal: Principal | None = getattr(request.state, "principal", None)
+    if principal is not None and isinstance(principal.org, str) and _APP_SEGMENT_RE.fullmatch(principal.org):
+        return f"model://{principal.org}/*"
+    return "model://*"
+
+
+async def _agents_list_resource(request: Request) -> str:
+    """Extract tenant or org-scoped agent:// resource for GET /api/v1/agents/manifests."""
+    raw_tenant = request.query_params.get("tenant")
+    if raw_tenant and _APP_SEGMENT_RE.fullmatch(raw_tenant.strip()):
+        return f"agent://{raw_tenant.strip()}/*"
+    principal: Principal | None = getattr(request.state, "principal", None)
+    if principal is not None and isinstance(principal.org, str) and _APP_SEGMENT_RE.fullmatch(principal.org):
+        return f"agent://{principal.org}/*"
+    return "agent://*"
 
 
 async def _project_query_resource(request: Request) -> str:
@@ -863,6 +1119,259 @@ def _discover_catalog_items(
     sorted_items = sorted(items.values(), key=lambda x: (x["scheme"], x["uri"]))
     sorted_roots = sorted(roots.values(), key=lambda x: (x["scheme"], x["uri"]))
     return sorted_items, sorted_roots, truncated
+
+
+def _discover_manifest_folders(
+    cat: Catalog,
+    loaded_view: Mapping[str, Any],
+    scheme: str,
+    filename: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Bounded recursive discovery of folders containing ``filename`` under ``scheme://``."""
+    fs = cat.fs(register=False)
+    items: dict[str, dict[str, Any]] = {}
+    roots: dict[str, dict[str, Any]] = {}
+    truncated = False
+    candidate_roots: list[tuple[str, str]] = []
+
+    def _record_folder(folder_uri: str, parent_uri: str | None) -> None:
+        """Record one discovered manifest folder URI if within the scan cap."""
+        nonlocal truncated
+        if len(items) >= _MAX_MANIFEST_SCAN:
+            truncated = True
+            return
+        try:
+            parsed = parse(folder_uri)
+            canon_folder = str(parsed.without_selector()).rstrip("/")
+            if parsed.scheme != scheme or not parsed.authority or not parsed.segments:
+                return
+            if canon_folder in items:
+                return
+            file_uri = f"{canon_folder}/{filename}"
+            res, store = _assert_safe_store(cat, file_uri)
+        except (HTTPException, NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+            return
+        items[canon_folder] = {
+            "uri": canon_folder,
+            "file_uri": file_uri,
+            "scheme": scheme,
+            "name": parsed.segments[-1],
+            "parent_uri": parent_uri,
+            "physical": str(res.physical),
+            "store": store.name,
+            "driver": store.driver,
+            "read_only": _is_read_only_store(store),
+        }
+
+    # 1. Explicit entries matching scheme
+    for entry_key in sorted((loaded_view.get("entries") or {}).keys()):
+        try:
+            parsed_entry = parse(entry_key)
+        except UriError:
+            continue
+        if parsed_entry.scheme != scheme:
+            continue
+        canon_entry = str(parsed_entry.without_selector()).rstrip("/")
+        if canon_entry.endswith(f"/{filename}"):
+            _record_folder(canon_entry[: -(len(filename) + 1)], None)
+        else:
+            candidate_roots.append((canon_entry, "entry"))
+
+    # 2. Logical scheme roots descended to len(parts) respecting tenant
+    spec = (loaded_view.get("schemes") or {}).get(scheme)
+    if isinstance(spec, Mapping):
+        parts = list(spec.get("parts") or [])
+        static_root = _scheme_static_root(spec)
+        store = cat.stores.get(parse(static_root).scheme) if static_root is not None else None
+        if parts and static_root is not None and store is not None and not _is_unrooted_file_store(store):
+            depth = len(parts)
+            tenant_part = spec.get("tenant")
+            stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
+            visits = 0
+            while stack and visits < _MAX_APPS_VISITS:
+                visits += 1
+                cur_uri, collected = stack.pop()
+                if len(collected) == depth:
+                    candidate_roots.append((_encode_logical_uri(scheme, collected), "scheme"))
+                    continue
+                try:
+                    children = cat.list(cur_uri)
+                except (NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
+                    continue
+                part_name = parts[len(collected)]
+                for child in children:
+                    if not child.uri.segments:
+                        continue
+                    seg = child.uri.segments[-1]
+                    if seg == ".provcat":
+                        continue
+                    if cat.tenant is not None and tenant_part == part_name and seg != cat.tenant:
+                        continue
+                    next_parts = (*collected, seg)
+                    if len(next_parts) < depth and child.kind != "folder":
+                        continue
+                    stack.append((str(child.uri), next_parts))
+            if stack:
+                truncated = True
+
+    # 3. Recursively find manifest files beneath each discovered root using CatalogFS.find()
+    seen_roots: set[str] = set()
+    for root_uri, source_kind in candidate_roots:
+        if root_uri in seen_roots:
+            continue
+        seen_roots.add(root_uri)
+        roots.setdefault(
+            root_uri,
+            {
+                "uri": root_uri,
+                "scheme": scheme,
+                "label": root_uri.split("://", 1)[1],
+                "kind": "folder",
+                "source": source_kind,
+            },
+        )
+        if len(items) >= _MAX_MANIFEST_SCAN:
+            truncated = True
+            break
+        try:
+            _assert_safe_store(cat, root_uri)
+            found_paths = fs.find(root_uri, maxdepth=8)
+        except (
+            HTTPException,
+            FileNotFoundError,
+            OSError,
+            NotFound,
+            StoreError,
+            UriError,
+            ResolveError,
+            OfflineMiss,
+            AccessDenied,
+            ConfigError,
+        ):
+            continue
+        for raw_path in sorted(found_paths):
+            if "/.provcat/" in raw_path or raw_path.endswith("/.provcat"):
+                continue
+            clean_path = raw_path.split("?", 1)[0].rstrip("/")
+            if clean_path.endswith(f"/{filename}"):
+                folder_uri = clean_path[: -(len(filename) + 1)]
+                _record_folder(folder_uri, root_uri)
+                if len(items) >= _MAX_MANIFEST_SCAN:
+                    truncated = True
+                    break
+
+    sorted_items = sorted(items.values(), key=lambda x: x["uri"])
+    sorted_roots = sorted(roots.values(), key=lambda x: x["uri"])
+    return sorted_items, sorted_roots, truncated
+
+
+def _list_commits_if_supported(cat: Catalog, store: Store, folder_uri: str, *, limit: int = 25) -> list[dict[str, Any]]:
+    """Return folder commits when the backing store supports log(), else []."""
+    if not _store_capabilities(store)["supports_log"]:
+        return []
+    try:
+        return [c.as_dict() for c in cat.log(folder_uri, limit=limit)]
+    except (NotFound, StoreError, UriError, OfflineMiss, ResolveError):
+        return []
+
+
+def _can_read_run_id(broker: PermissionBroker, principal: Principal, store: SqliteStore, run_id: str) -> bool:
+    """Check PermissionBroker run.read across a run's canonical URI and owning experiment/project/app."""
+    row = store.run(run_id)
+    resources: list[str] = [run_id, f"run://{run_id}"]
+    if row is not None:
+        if row.get("org") and row.get("domain") and row.get("env"):
+            resources.append(f"run://{row['org']}/{row['domain']}/{row['env']}/{run_id}")
+        exp_id = row.get("experiment_id")
+        if isinstance(exp_id, str) and exp_id.strip():
+            resources.append(f"experiment://{exp_id.strip().lstrip('/')}")
+        for key in ("project_uri", "app_uri"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                resources.append(val.split("?", 1)[0].rstrip("/"))
+    return all(
+        broker.decide_action(ActionRequest(principal=principal, action="run.read", resource=res)).granted
+        for res in dict.fromkeys(resources)
+    )
+
+
+def _sanitized_run_summary(store: SqliteStore, run_id: str) -> dict[str, Any] | None:
+    """Return a non-secret run summary dict from SQLite without host folder paths."""
+    row = store.run(run_id)
+    if row is None:
+        return None
+    return {
+        "run_id": row["run_id"],
+        "status": row["status"],
+        "actor": row["actor"],
+        "org": row["org"],
+        "domain": row["domain"],
+        "env": row["env"],
+        "mode": row["mode"],
+        "agent_id": row["agent_id"],
+        "spec_sha256": row["spec_sha256"],
+        "experiment_id": row["experiment_id"],
+        "experiment_pin": row["experiment_pin"],
+        "project_uri": row.get("project_uri"),
+        "app_uri": row.get("app_uri"),
+        "profile_pin": row.get("profile_pin"),
+        "started_at": row["started_at"],
+        "ended_at": row["ended_at"],
+    }
+
+
+def _permissions_matrix(broker: PermissionBroker, resource: str, *, read_only: bool) -> dict[str, Any]:
+    """Build a PermissionBroker effective-permissions block for registry detail views."""
+    return {
+        "resource": resource,
+        "broker": broker.name,
+        "read_only": read_only,
+        "effective": [entry.as_dict() for entry in broker.effective_permissions(resource, ROLES, read_only=read_only)],
+    }
+
+
+def _model_manifest_to_dict(manifest: Any) -> dict[str, Any]:
+    """Serialize a provrun.models.ModelManifest to a JSON-friendly dictionary."""
+    ep = manifest.endpoint
+    return {
+        "uri": manifest.uri,
+        "provider": manifest.provider,
+        "pinned_model_id": manifest.pinned_model_id,
+        "backend": manifest.backend,
+        "endpoint": {
+            "kind": ep.kind,
+            "base_url": ep.base_url,
+            "region": ep.region,
+            "deployment_name": ep.deployment_name,
+            "api_version": ep.api_version,
+            "credential_ref": ep.credential_ref,
+        },
+        "limits": dict(manifest.limits),
+        "pricing_usd_per_1m": dict(manifest.pricing_usd_per_1m),
+        "policy": {
+            "allowed_envs": list(manifest.allowed_envs),
+            "data_classification_max": manifest.data_classification_max,
+        },
+        "allowed_envs": list(manifest.allowed_envs),
+        "data_classification_max": manifest.data_classification_max,
+        "pinned_uri": manifest.pinned_uri,
+        "sha256": manifest.sha256,
+    }
+
+
+def _agent_manifest_to_dict(manifest: Any) -> dict[str, Any]:
+    """Serialize a provrun.models.AgentManifest to a JSON-friendly dictionary."""
+    return {
+        "uri": manifest.uri,
+        "model": manifest.model,
+        "system_prompt": manifest.system_prompt,
+        "skills": list(manifest.skills),
+        "tools": list(manifest.tools),
+        "output_schema": manifest.output_schema,
+        "limits": dict(manifest.limits),
+        "pinned_uri": manifest.pinned_uri,
+        "sha256": manifest.sha256,
+    }
 
 
 def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog, apps and lineage endpoints
@@ -1643,17 +2152,25 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         request: Request,
         uri: str = Query(..., min_length=1),
         tenant: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """Inspect one cataloged project (or legacy app) from provcat configuration."""
         source: ConfigSource = request.app.state.catalog_source
-        with _domain_errors():
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors(source=source):
             try:
                 rec = read_project(source, uri, tenant=tenant)
             except ProveviError as exc:
                 if "no project " in str(exc):
                     raise HTTPException(status_code=404, detail=str(exc)) from None
                 raise
+        if rec.uri != _canonical_uri_str(uri):
+            alt_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=rec.uri)
+            )
+            if not alt_grant.granted:
+                raise AccessForbiddenError(alt_grant)
         return {"project": rec.as_dict(), "commits": [], "grant_id": grant.id}
 
     @router.post("/projects")
@@ -1810,6 +2327,148 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         ]
         return {"configured": True, "apps": allowed, "grant_id": grant.id}
 
+    @router.get("/projects/apps/show")
+    @require("catalog.read", resource=_query_uri_resource)
+    async def show_project_app(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one user-facing provevi_apps record, its bound profile (or inline redaction) and runs."""
+        from provevi.profiles import _split_profile_folder_and_file
+
+        canon_app = _strict_selectorless_uri(uri, schemes=("app",), label="uri")
+        parsed_app = parse(canon_app)
+        if len(parsed_app.segments) != 4:
+            raise HTTPException(
+                status_code=400,
+                detail=f"app_uri must have 5 segments (app://org/team/env/project/app_name): {canon_app!r}",
+            )
+        if parsed_app.segments[-1] in _RESERVED_APP_NAMES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"app_name {parsed_app.segments[-1]!r} is a reserved tab name",
+            )
+        derived_proj = f"project://{parsed_app.authority}/{'/'.join(parsed_app.segments[:3])}"
+        broker: PermissionBroker = request.app.state.broker
+        for res_uri in (canon_app, derived_proj):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=503, detail="evidence store is not configured")
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            row = store.app(canon_app)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"no app {canon_app!r} in evidence store")
+        actual_proj = _canonical_uri_str(str(row["project_uri"]))
+        if actual_proj != derived_proj:
+            chk_actual = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=actual_proj)
+            )
+            if not chk_actual.granted:
+                raise AccessForbiddenError(chk_actual)
+
+        project_summary: dict[str, Any] | None = None
+        try:
+            proj_rec = read_project(source, actual_proj)
+        except (ProveviError, UriError, ConfigError):
+            proj_rec = None
+        if proj_rec is not None:
+            if proj_rec.uri != actual_proj:
+                alt_proj_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.read", resource=proj_rec.uri)
+                )
+                if not alt_proj_grant.granted:
+                    raise AccessForbiddenError(alt_proj_grant)
+            project_summary = proj_rec.as_dict()
+
+        runs_out: list[dict[str, Any]] = []
+        with _domain_errors(source=source):
+            for rid in reversed(store.runs_of_app(canon_app)):
+                if _can_read_run_id(broker, principal, store, rid):
+                    item = _sanitized_run_summary(store, rid)
+                    if item is not None:
+                        runs_out.append(item)
+
+        profile_block: dict[str, Any] | None = None
+        bound_prof_uri = row.get("profile_uri")
+        if isinstance(bound_prof_uri, str) and bound_prof_uri.strip():
+            prof_folder = bound_prof_uri.split("?", 1)[0].rstrip("/")
+            prof_file = f"{prof_folder}/profile.yaml"
+            prof_allowed = all(
+                broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=r)).granted
+                for r in (prof_folder, prof_file)
+            )
+            if not prof_allowed:
+                profile_block = {"uri": prof_folder, "status": "redacted"}
+            else:
+                try:
+                    cat, _ = _open_safe_catalog(request, principal)
+
+                    def _auth_bound_node(node_uri: str) -> None:
+                        """Authorize every ancestor before resolving physical store."""
+                        nf, nfile = _split_profile_folder_and_file(node_uri)
+                        nfile_base = f"{nf}/profile.yaml"
+                        for res_u in (nf, nfile_base):
+                            ng = broker.decide_action(
+                                ActionRequest(principal=principal, action="catalog.read", resource=res_u)
+                            )
+                            if not ng.granted:
+                                raise AccessForbiddenError(ng)
+                        _assert_safe_store(cat, nf)
+                        _assert_safe_store(cat, nfile)
+
+                    target_read = row.get("profile_pin") or prof_folder
+                    chain_res = read_profile_chain(cat, target_read, on_visit=_auth_bound_node)
+                    latest_pin: str | None = None
+                    try:
+                        _, prof_store = _assert_safe_store(cat, prof_folder)
+                        commits = _list_commits_if_supported(cat, prof_store, prof_folder, limit=1)
+                        if commits and commits[0].get("id"):
+                            latest_pin = f"{prof_folder}?at=commit:{commits[0]['id']}"
+                        else:
+                            latest_pin = cat.fs(register=False).pin(prof_folder)
+                    except Exception:
+                        latest_pin = None
+                    pinned_val = row.get("profile_pin")
+                    pin_drift = bool(pinned_val and latest_pin and pinned_val != latest_pin)
+                    profile_block = {
+                        "uri": prof_folder,
+                        "status": "resolved",
+                        "profile_pin": pinned_val,
+                        "latest_pin": latest_pin,
+                        "pin_drift": pin_drift,
+                        "resolution": chain_res.resolution.as_dict(),
+                        "warnings": list(chain_res.resolution.warnings),
+                        "chain": [n.as_dict() for n in chain_res.chain],
+                    }
+                except AccessForbiddenError:
+                    profile_block = {"uri": prof_folder, "status": "redacted"}
+                except (HTTPException, ProveviError, UriError, ResolveError, StoreError, NotFound, ConfigError) as exc:
+                    detail_msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                    profile_block = {
+                        "uri": prof_folder,
+                        "status": "error",
+                        "error": _scrub_local_roots(str(detail_msg), _local_store_roots(source=source)),
+                    }
+
+        return {
+            "app": row,
+            "project": project_summary,
+            "profile": profile_block,
+            "runs": runs_out,
+            "permissions": {
+                "app": _permissions_matrix(broker, canon_app, read_only=False),
+                "project": _permissions_matrix(broker, actual_proj, read_only=not _is_writable_source(source)),
+            },
+            "grant_id": grant.id,
+        }
+
     @router.post("/projects/apps")
     @require("catalog.write", resource=_project_app_body_resource)
     async def upsert_project_app(
@@ -1823,6 +2482,21 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if ro_store is None:
             raise HTTPException(status_code=503, detail="evidence store is not configured")
         canon_app = _strict_selectorless_uri(payload.app_uri, schemes=("app",), label="app_uri")
+        parsed_app = parse(canon_app)
+        if len(parsed_app.segments) != 4:
+            raise HTTPException(
+                status_code=400,
+                detail=f"app_uri must have 5 segments (app://org/team/env/project/app_name): {canon_app!r}",
+            )
+        if parsed_app.segments[-1] in _RESERVED_APP_NAMES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"app_name {parsed_app.segments[-1]!r} is a reserved tab name",
+            )
+        if payload.status not in APP_STATUSES:
+            raise HTTPException(
+                status_code=400, detail=f"status must be one of {', '.join(APP_STATUSES)}, got {payload.status!r}"
+            )
         canon_proj = _strict_selectorless_uri(payload.project_uri, schemes=("project", "app"), label="project_uri")
         broker: PermissionBroker = request.app.state.broker
         app_grant = broker.decide_action(ActionRequest(principal=principal, action="catalog.write", resource=canon_app))
@@ -1860,8 +2534,8 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             if not pin_grant.granted:
                 raise AccessForbiddenError(pin_grant)
             clean_profile_pin = str(parsed_pin)
-        w_store = SqliteStore(ro_store.path, create=True)
-        with _domain_errors():
+        with _domain_errors(source=request.app.state.catalog_source):
+            w_store = SqliteStore(ro_store.path, create=True)
             record = w_store.upsert_app(
                 app_uri=canon_app,
                 project_uri=canon_proj,
@@ -1889,47 +2563,152 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if ro_store is None:
             raise HTTPException(status_code=503, detail="evidence store is not configured")
         canon_app = _strict_selectorless_uri(uri, schemes=("app",), label="uri")
+        parsed_app = parse(canon_app)
         broker: PermissionBroker = request.app.state.broker
-        app_grant = broker.decide_action(
-            ActionRequest(principal=principal, action="catalog.delete", resource=canon_app)
-        )
-        if not app_grant.granted:
-            raise AccessForbiddenError(app_grant)
-        existing = ro_store.app(canon_app)
+        pre_checks = [canon_app]
+        if len(parsed_app.segments) == 4:
+            pre_checks.append(f"project://{parsed_app.authority}/{'/'.join(parsed_app.segments[:3])}")
+        for res_u in pre_checks:
+            del_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.delete", resource=res_u)
+            )
+            if not del_grant.granted:
+                raise AccessForbiddenError(del_grant)
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            existing = ro_store.app(canon_app)
         if existing is None:
             raise HTTPException(status_code=404, detail=f"no app {canon_app!r} in evidence store")
-        proj_grant = broker.decide_action(
-            ActionRequest(
-                principal=principal, action="catalog.delete", resource=_canonical_uri_str(existing["project_uri"])
+        actual_proj = _canonical_uri_str(existing["project_uri"])
+        if actual_proj not in pre_checks:
+            proj_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.delete", resource=actual_proj)
             )
-        )
-        if not proj_grant.granted:
-            raise AccessForbiddenError(proj_grant)
-        w_store = SqliteStore(ro_store.path, create=True)
-        with _domain_errors():
+            if not proj_grant.granted:
+                raise AccessForbiddenError(proj_grant)
+        with _domain_errors(source=source):
+            w_store = SqliteStore(ro_store.path, create=True)
             w_store.delete_app(canon_app)
         return {"deleted": existing["app_uri"], "grant_id": grant.id}
 
-    @router.get("/profiles")
-    @require("catalog.read", resource=_profiles_list_resource)
-    async def list_profiles_route(
+    @router.get("/models")
+    @require("catalog.read", resource=_models_list_resource)
+    async def list_models_route(
         request: Request,
+        provider: str | None = Query(default=None),
+        env: str | None = Query(default=None),
+        q: str | None = Query(default=None),
         tenant: str | None = Query(default=None),
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """List discovered cataloged profile:// YAML files filtered by PermissionBroker."""
+        """List registered model:// manifests with pricing, policy and broker-filtered usage stats."""
         broker: PermissionBroker = request.app.state.broker
-        with _domain_errors():
-            cat, loaded_view = _open_catalog(request, principal, tenant=tenant)
-            items, roots, truncated = _discover_catalog_items(cat, loaded_view, "profile")
-        allowed_items = [
-            item
-            for item in items
-            if broker.decide_action(
-                ActionRequest(principal=principal, action="catalog.read", resource=item["uri"])
-            ).granted
-        ]
+        store: SqliteStore | None = request.app.state.evidence_store
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            cat, loaded_view = _open_safe_catalog(request, principal, tenant=tenant)
+            folders, roots, truncated = _discover_manifest_folders(cat, loaded_view, "model", "model.yaml")
+
+        fs = cat.fs(register=False)
+        prov_filter = provider.strip().lower() if isinstance(provider, str) and provider.strip() else None
+        env_filter = env.strip().lower() if isinstance(env, str) and env.strip() else None
+        q_filter = q.strip().lower() if isinstance(q, str) and q.strip() else None
+        out_models: list[dict[str, Any]] = []
+
+        for item in folders:
+            folder_uri = item["uri"]
+            file_uri = item["file_uri"]
+            if not all(
+                broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=r)).granted
+                for r in (folder_uri, file_uri)
+            ):
+                continue
+            entry: dict[str, Any] = {
+                "uri": folder_uri,
+                "name": item["name"],
+                "store": item["store"],
+                "driver": item["driver"],
+                "read_only": item["read_only"],
+                "valid": False,
+                "error": None,
+                "provider": None,
+                "pinned_model_id": None,
+                "backend": None,
+                "endpoint_kind": None,
+                "credential_ref": None,
+                "pricing_usd_per_1m": {},
+                "allowed_envs": [],
+                "data_classification_max": None,
+                "sha256": None,
+                "run_count": 0,
+                "exact_run_count": 0,
+                "pinned_id_run_count": 0,
+                "cost_usd": 0.0,
+            }
+            try:
+                _assert_safe_store(cat, file_uri)
+                with fs.open(file_uri, "rb") as fh:
+                    raw = fh.read()
+                manifest = parse_model_manifest(raw, uri=folder_uri)
+                entry.update(
+                    {
+                        "valid": True,
+                        "provider": manifest.provider,
+                        "pinned_model_id": manifest.pinned_model_id,
+                        "backend": manifest.backend,
+                        "endpoint_kind": manifest.endpoint.kind,
+                        "credential_ref": manifest.endpoint.credential_ref,
+                        "pricing_usd_per_1m": dict(manifest.pricing_usd_per_1m),
+                        "allowed_envs": list(manifest.allowed_envs),
+                        "data_classification_max": manifest.data_classification_max,
+                        "sha256": manifest.sha256,
+                    }
+                )
+            except Exception as exc:
+                entry["error"] = _scrub_local_roots(str(exc), _local_store_roots(cat=cat, source=source))
+
+            if store is not None:
+                parsed_f = parse(folder_uri)
+                m_org = parsed_f.authority
+                m_env = parsed_f.segments[1] if len(parsed_f.segments) >= 2 else None
+                run_groups = store.runs_of_model(
+                    folder_uri,
+                    pinned_model_id=entry["pinned_model_id"],
+                    org=m_org,
+                    env=m_env,
+                )
+                exact_ok = [rid for rid in run_groups["exact_uri"] if _can_read_run_id(broker, principal, store, rid)]
+                pinned_ok = [
+                    rid for rid in run_groups["pinned_model_id"] if _can_read_run_id(broker, principal, store, rid)
+                ]
+                usage = store.model_usage([*exact_ok, *pinned_ok])
+                entry["exact_run_count"] = len(exact_ok)
+                entry["pinned_id_run_count"] = len(pinned_ok)
+                entry["run_count"] = len(exact_ok) + len(pinned_ok)
+                entry["cost_usd"] = usage["cost_usd"]
+
+            if prov_filter and (str(entry.get("provider") or "").lower() != prov_filter):
+                continue
+            if env_filter:
+                envs_lower = [e.lower() for e in entry.get("allowed_envs") or []]
+                if envs_lower and env_filter not in envs_lower:
+                    continue
+            if q_filter:
+                hay = " ".join(
+                    str(v or "")
+                    for v in (
+                        entry["uri"],
+                        entry["provider"],
+                        entry["pinned_model_id"],
+                        entry["backend"],
+                        entry["endpoint_kind"],
+                    )
+                ).lower()
+                if q_filter not in hay:
+                    continue
+            out_models.append(entry)
+
         allowed_roots = [
             root
             for root in roots
@@ -1937,74 +2716,881 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 ActionRequest(principal=principal, action="catalog.read", resource=root["uri"])
             ).granted
         ]
-        return {"profiles": allowed_items, "roots": allowed_roots, "truncated": truncated, "grant_id": grant.id}
+        return {
+            "models": out_models,
+            "roots": allowed_roots,
+            "truncated": truncated,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/models/show")
+    @require("catalog.read", resource=_manifest_query_resource("model", "model.yaml"))
+    async def show_model_route(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one model:// manifest, commit history, permissions and broker-filtered lineage runs."""
+        folder_uri, file_with_sel, file_base, parsed_folder = _parse_manifest_uri(
+            uri, scheme="model", filename="model.yaml", allow_selector=True
+        )
+        broker: PermissionBroker = request.app.state.broker
+        for res_uri in (folder_uri, file_base):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            cat, _ = _open_safe_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
+            _, folder_store = _assert_safe_store(cat, folder_uri)
+            _, file_store = _assert_safe_store(cat, file_with_sel)
+            fs = cat.fs(register=False)
+            try:
+                with fs.open(file_with_sel, "rb") as fh:
+                    raw_bytes = fh.read()
+            except (FileNotFoundError, NotFound) as exc:
+                raise HTTPException(
+                    status_code=404,
+                    detail=_scrub_local_roots(
+                        f"no model manifest at {folder_uri}: {exc}", _local_store_roots(cat=cat, source=source)
+                    ),
+                ) from None
+            try:
+                pinned_uri = fs.pin(file_with_sel)
+            except Exception:
+                pinned_uri = file_with_sel
+
+        raw_yaml = raw_bytes.decode("utf-8", errors="replace")
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        model_dict: dict[str, Any] | None = None
+        valid = True
+        parse_error: str | None = None
+        pinned_model_id: str | None = None
+        try:
+            manifest = parse_model_manifest(raw_bytes, uri=folder_uri, pinned_uri=pinned_uri)
+            model_dict = _model_manifest_to_dict(manifest)
+            pinned_model_id = manifest.pinned_model_id
+        except RunSettingError as exc:
+            valid = False
+            parse_error = str(exc)
+
+        commits = _list_commits_if_supported(cat, folder_store, folder_uri)
+        caps = _store_capabilities(file_store)
+        writable = not caps["read_only"]
+
+        exact_runs: list[dict[str, Any]] = []
+        pinned_id_runs: list[dict[str, Any]] = []
+        usage: dict[str, Any] = {
+            "run_count": 0,
+            "call_count": 0,
+            "cost_usd": 0.0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cached_tokens": 0,
+        }
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is not None:
+            m_org = parsed_folder.authority
+            m_env = parsed_folder.segments[1] if len(parsed_folder.segments) >= 2 else None
+            with _domain_errors(cat=cat, source=source):
+                run_groups = store.runs_of_model(folder_uri, pinned_model_id=pinned_model_id, org=m_org, env=m_env)
+                exact_ok = [rid for rid in run_groups["exact_uri"] if _can_read_run_id(broker, principal, store, rid)]
+                pinned_ok = [
+                    rid for rid in run_groups["pinned_model_id"] if _can_read_run_id(broker, principal, store, rid)
+                ]
+                usage = store.model_usage([*exact_ok, *pinned_ok])
+                for rid in reversed(exact_ok):
+                    row_s = _sanitized_run_summary(store, rid)
+                    if row_s is not None:
+                        exact_runs.append(row_s)
+                for rid in reversed(pinned_ok):
+                    row_s = _sanitized_run_summary(store, rid)
+                    if row_s is not None:
+                        pinned_id_runs.append(row_s)
+
+        return {
+            "uri": folder_uri,
+            "pinned": pinned_uri,
+            "sha256": digest,
+            "valid": valid,
+            "error": parse_error,
+            "model": model_dict,
+            "raw_yaml": raw_yaml,
+            "commits": commits,
+            "writable": writable,
+            "capabilities": caps,
+            "permissions": _permissions_matrix(broker, folder_uri, read_only=not writable),
+            "runs": {"exact_uri": exact_runs, "pinned_model_id": pinned_id_runs},
+            "usage": usage,
+            "grant_id": grant.id,
+        }
+
+    @router.post("/models")
+    @require("catalog.write", resource=_manifest_body_resource("model", "model.yaml"))
+    async def write_model_route(
+        payload: ModelWritePayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Validate, write and commit a model:// manifest via write_model()."""
+        folder_uri, _, file_base, _ = _parse_manifest_uri(
+            payload.uri, scheme="model", filename="model.yaml", allow_selector=False
+        )
+        broker: PermissionBroker = request.app.state.broker
+        for res_uri in (folder_uri, file_base):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.write", resource=res_uri))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+        doc = _extract_manifest_doc(payload.spec, payload.yaml_text, "model")
+
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            cat, _ = _open_safe_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
+            _, folder_store = _assert_safe_store(cat, folder_uri)
+            if _is_read_only_store(folder_store):
+                raise HTTPException(
+                    status_code=400, detail=f"store {folder_store.name} ({folder_store.driver}) is read-only"
+                )
+            _, file_store = _assert_safe_store(cat, file_base)
+            if _is_read_only_store(file_store):
+                raise HTTPException(
+                    status_code=400, detail=f"store {file_store.name} ({file_store.driver}) is read-only"
+                )
+            pinned, digest = write_model(cat, folder_uri, doc, message=payload.message)
+            with cat.fs(register=False).open(file_base, "rb") as fh:
+                saved = parse_model_manifest(fh.read(), uri=folder_uri, pinned_uri=pinned)
+        return {
+            "uri": folder_uri,
+            "pinned": pinned,
+            "sha256": digest,
+            "model": _model_manifest_to_dict(saved),
+            "grant_id": grant.id,
+        }
+
+    @router.get("/agents/manifests")
+    @require("catalog.read", resource=_agents_list_resource)
+    async def list_agent_manifests_route(
+        request: Request,
+        q: str | None = Query(default=None),
+        tenant: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List registered agent:// manifests filtered per item by PermissionBroker."""
+        broker: PermissionBroker = request.app.state.broker
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            cat, loaded_view = _open_safe_catalog(request, principal, tenant=tenant)
+            folders, roots, truncated = _discover_manifest_folders(cat, loaded_view, "agent", "agent.yaml")
+
+        fs = cat.fs(register=False)
+        q_filter = q.strip().lower() if isinstance(q, str) and q.strip() else None
+        out_agents: list[dict[str, Any]] = []
+
+        for item in folders:
+            folder_uri = item["uri"]
+            file_uri = item["file_uri"]
+            if not all(
+                broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=r)).granted
+                for r in (folder_uri, file_uri)
+            ):
+                continue
+            entry: dict[str, Any] = {
+                "uri": folder_uri,
+                "name": item["name"],
+                "store": item["store"],
+                "driver": item["driver"],
+                "read_only": item["read_only"],
+                "valid": False,
+                "error": None,
+                "model": None,
+                "system_prompt": None,
+                "skills_count": 0,
+                "skills": [],
+                "tools": [],
+                "limits": {},
+                "has_output_schema": False,
+                "sha256": None,
+            }
+            try:
+                _assert_safe_store(cat, file_uri)
+                with fs.open(file_uri, "rb") as fh:
+                    raw = fh.read()
+                manifest = parse_agent_manifest(raw, uri=folder_uri)
+                entry.update(
+                    {
+                        "valid": True,
+                        "model": manifest.model,
+                        "system_prompt": manifest.system_prompt,
+                        "skills_count": len(manifest.skills),
+                        "skills": list(manifest.skills),
+                        "tools": list(manifest.tools),
+                        "limits": dict(manifest.limits),
+                        "has_output_schema": manifest.output_schema is not None,
+                        "sha256": manifest.sha256,
+                    }
+                )
+            except Exception as exc:
+                entry["error"] = _scrub_local_roots(str(exc), _local_store_roots(cat=cat, source=source))
+
+            if q_filter:
+                hay = " ".join(
+                    str(v or "") for v in (entry["uri"], entry["model"], " ".join(entry.get("tools") or []))
+                ).lower()
+                if q_filter not in hay:
+                    continue
+            out_agents.append(entry)
+
+        allowed_roots = [
+            root
+            for root in roots
+            if broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=root["uri"])
+            ).granted
+        ]
+        return {
+            "agents": out_agents,
+            "roots": allowed_roots,
+            "truncated": truncated,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/agents/manifests/show")
+    @require("catalog.read", resource=_manifest_query_resource("agent", "agent.yaml"))
+    async def show_agent_manifest_route(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one agent:// manifest, its dependency graph (with inline redaction) and lineage runs."""
+        folder_uri, file_with_sel, file_base, parsed_folder = _parse_manifest_uri(
+            uri, scheme="agent", filename="agent.yaml", allow_selector=True
+        )
+        broker: PermissionBroker = request.app.state.broker
+        for res_uri in (folder_uri, file_base):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            cat, _ = _open_safe_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
+            _, folder_store = _assert_safe_store(cat, folder_uri)
+            _, file_store = _assert_safe_store(cat, file_with_sel)
+            fs = cat.fs(register=False)
+            try:
+                with fs.open(file_with_sel, "rb") as fh:
+                    raw_bytes = fh.read()
+            except (FileNotFoundError, NotFound) as exc:
+                raise HTTPException(
+                    status_code=404,
+                    detail=_scrub_local_roots(
+                        f"no agent manifest at {folder_uri}: {exc}", _local_store_roots(cat=cat, source=source)
+                    ),
+                ) from None
+            try:
+                pinned_uri = fs.pin(file_with_sel)
+            except Exception:
+                pinned_uri = file_with_sel
+
+        raw_yaml = raw_bytes.decode("utf-8", errors="replace")
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        agent_dict: dict[str, Any] | None = None
+        valid = True
+        parse_error: str | None = None
+        dependencies: list[dict[str, Any]] = []
+
+        def _inspect_dep(
+            raw_ref: str, *, kind: str, expected_scheme: str, manifest_file: str | None = None
+        ) -> dict[str, Any]:
+            """Build one dependency node with broker-first inline redaction or literal status."""
+            if not raw_ref.startswith(f"{expected_scheme}://"):
+                return {"value": raw_ref, "kind": kind, "status": "literal"}
+            try:
+                p = parse(raw_ref)
+                canon_dep, check_resources = _dep_broker_resources(raw_ref, manifest_file=manifest_file)
+            except UriError:
+                return {"uri": raw_ref, "kind": kind, "status": "missing"}
+            if not all(
+                broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=r)).granted
+                for r in check_resources
+            ):
+                return {"uri": canon_dep, "kind": kind, "status": "redacted"}
+            try:
+                _assert_safe_store(cat, raw_ref)
+                if manifest_file and fs.isdir(raw_ref):
+                    target_check = str(p.child(manifest_file))
+                    _assert_safe_store(cat, target_check)
+                    if not fs.exists(target_check):
+                        return {"uri": raw_ref, "canonical_uri": canon_dep, "kind": kind, "status": "missing"}
+                elif not fs.exists(raw_ref):
+                    return {"uri": raw_ref, "canonical_uri": canon_dep, "kind": kind, "status": "missing"}
+            except Exception:
+                return {"uri": raw_ref, "canonical_uri": canon_dep, "kind": kind, "status": "missing"}
+            return {
+                "uri": raw_ref,
+                "canonical_uri": canon_dep,
+                "kind": kind,
+                "status": "pinned" if p.selector is not None else "unpinned",
+            }
+
+        try:
+            manifest = parse_agent_manifest(raw_bytes, uri=folder_uri, pinned_uri=pinned_uri)
+            agent_dict = _agent_manifest_to_dict(manifest)
+            dependencies.append(
+                _inspect_dep(manifest.model, kind="model", expected_scheme="model", manifest_file="model.yaml")
+            )
+            if manifest.system_prompt:
+                dependencies.append(_inspect_dep(manifest.system_prompt, kind="prompt", expected_scheme="prompt"))
+            for sk in manifest.skills:
+                dependencies.append(_inspect_dep(sk, kind="skill", expected_scheme="skill"))
+        except RunSettingError as exc:
+            valid = False
+            parse_error = str(exc)
+
+        commits = _list_commits_if_supported(cat, folder_store, folder_uri)
+        caps = _store_capabilities(file_store)
+        writable = not caps["read_only"]
+
+        runs_out: list[dict[str, Any]] = []
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is not None:
+            class_id = f"{parsed_folder.authority}/{'/'.join(parsed_folder.segments)}"
+            matched_rids: set[str] = set()
+            with _domain_errors(cat=cat, source=source):
+                matched_rids.update(store.runs_of_agent(class_id))
+                for ev_row in store._query("SELECT run_id, data FROM provevi_events WHERE type = 'run_created'"):
+                    try:
+                        ev_data = json.loads(ev_row["data"]) if isinstance(ev_row["data"], str) else {}
+                    except ValueError:
+                        continue
+                    if isinstance(ev_data, dict):
+                        au = ev_data.get("agent_uri")
+                        ap = ev_data.get("agent_pinned")
+                        if (isinstance(au, str) and au.split("?", 1)[0].rstrip("/") == folder_uri) or (
+                            isinstance(ap, str) and ap.split("?", 1)[0].rstrip("/") == folder_uri
+                        ):
+                            matched_rids.add(str(ev_row["run_id"]))
+                for rid in sorted(matched_rids, reverse=True):
+                    if _can_read_run_id(broker, principal, store, rid):
+                        row_s = _sanitized_run_summary(store, rid)
+                        if row_s is not None:
+                            runs_out.append(row_s)
+
+        return {
+            "uri": folder_uri,
+            "pinned": pinned_uri,
+            "sha256": digest,
+            "valid": valid,
+            "error": parse_error,
+            "agent": agent_dict,
+            "raw_yaml": raw_yaml,
+            "commits": commits,
+            "dependencies": dependencies,
+            "runs": runs_out,
+            "writable": writable,
+            "capabilities": caps,
+            "permissions": _permissions_matrix(broker, folder_uri, read_only=not writable),
+            "grant_id": grant.id,
+        }
+
+    @router.post("/agents/manifests")
+    @require("catalog.write", resource=_manifest_body_resource("agent", "agent.yaml"))
+    async def write_agent_manifest_route(
+        payload: AgentManifestWritePayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Validate, authorize linked URIs, write and commit an agent:// manifest via write_agent()."""
+        folder_uri, _, file_base, parsed_folder = _parse_manifest_uri(
+            payload.uri, scheme="agent", filename="agent.yaml", allow_selector=False
+        )
+        if parsed_folder.authority == "observed":
+            raise HTTPException(
+                status_code=400, detail="agent:// URI org 'observed' is reserved for observed SQLite agent routes"
+            )
+        broker: PermissionBroker = request.app.state.broker
+        for res_uri in (folder_uri, file_base):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.write", resource=res_uri))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+        doc = _extract_manifest_doc(payload.spec, payload.yaml_text, "agent")
+
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            preview_bytes = yaml.safe_dump(doc, sort_keys=False, allow_unicode=True).encode("utf-8")
+            parsed_manifest = parse_agent_manifest(preview_bytes, uri=folder_uri)
+
+        # Authorize catalog.read on every referenced model://, prompt:// and skill:// URI before resolving.
+        ref_uris: list[tuple[str, str]] = []
+        if parsed_manifest.model.startswith("model://"):
+            ref_uris.append(("model", parsed_manifest.model))
+        if parsed_manifest.system_prompt and parsed_manifest.system_prompt.startswith("prompt://"):
+            ref_uris.append(("prompt", parsed_manifest.system_prompt))
+        for sk in parsed_manifest.skills:
+            if sk.startswith("skill://"):
+                ref_uris.append(("skill", sk))
+        for ref_kind, raw_ref in ref_uris:
+            try:
+                _, to_check = _dep_broker_resources(
+                    raw_ref, manifest_file="model.yaml" if ref_kind == "model" else None
+                )
+            except UriError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"invalid {ref_kind} reference {raw_ref!r}: {exc}"
+                ) from None
+            for res_u in to_check:
+                rg = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_u))
+                if not rg.granted:
+                    raise AccessForbiddenError(rg)
+
+        with _domain_errors(source=source):
+            cat, _ = _open_safe_catalog(request, principal)
+        warnings: list[str] = []
+        with _domain_errors(cat=cat, source=source):
+            _, folder_store = _assert_safe_store(cat, folder_uri)
+            if _is_read_only_store(folder_store):
+                raise HTTPException(
+                    status_code=400, detail=f"store {folder_store.name} ({folder_store.driver}) is read-only"
+                )
+            _, file_store = _assert_safe_store(cat, file_base)
+            if _is_read_only_store(file_store):
+                raise HTTPException(
+                    status_code=400, detail=f"store {file_store.name} ({file_store.driver}) is read-only"
+                )
+            fs = cat.fs(register=False)
+            for ref_kind, raw_ref in ref_uris:
+                _assert_safe_store(cat, raw_ref)
+                p_ref = parse(raw_ref)
+                if p_ref.selector is None:
+                    warnings.append(f"{ref_kind} reference {raw_ref} is unpinned; pin with ?at=commit:...")
+                try:
+                    if not fs.exists(raw_ref):
+                        warnings.append(f"{ref_kind} reference {raw_ref} does not currently exist in the catalog")
+                except Exception:
+                    warnings.append(f"could not verify {ref_kind} reference {raw_ref}")
+            pinned, digest = write_agent(cat, folder_uri, doc, message=payload.message)
+            with fs.open(file_base, "rb") as fh:
+                saved = parse_agent_manifest(fh.read(), uri=folder_uri, pinned_uri=pinned)
+        return {
+            "uri": folder_uri,
+            "pinned": pinned,
+            "sha256": digest,
+            "agent": _agent_manifest_to_dict(saved),
+            "warnings": warnings,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/profiles")
+    @require("catalog.read", resource=_profiles_list_resource)
+    async def list_profiles_route(
+        request: Request,
+        status: str | None = Query(default=None),
+        level: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        tenant: str | None = Query(default=None),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List discovered cataloged profile:// manifests with metadata and broker-filtered bound app counts."""
+        broker: PermissionBroker = request.app.state.broker
+        store: SqliteStore | None = request.app.state.evidence_store
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            cat, loaded_view = _open_safe_catalog(request, principal, tenant=tenant)
+            folders, roots, truncated = _discover_manifest_folders(cat, loaded_view, "profile", "profile.yaml")
+
+        fs = cat.fs(register=False)
+        status_filter = status.strip().lower() if isinstance(status, str) and status.strip() else None
+        level_filter = level.strip().upper() if isinstance(level, str) and level.strip() else None
+        q_filter = q.strip().lower() if isinstance(q, str) and q.strip() else None
+        out_profiles: list[dict[str, Any]] = []
+
+        for item in folders:
+            folder_uri = item["uri"]
+            file_uri = item["file_uri"]
+            checks = [folder_uri, file_uri]
+            if item.get("parent_uri"):
+                checks.append(str(item["parent_uri"]))
+            if not all(
+                broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=r)).granted
+                for r in checks
+            ):
+                continue
+            entry: dict[str, Any] = {
+                "uri": folder_uri,
+                "name": item["name"],
+                "display_name": item["name"],
+                "parent_uri": item.get("parent_uri"),
+                "store": item["store"],
+                "driver": item["driver"],
+                "read_only": item["read_only"],
+                "lifecycle_status": None,
+                "parent": None,
+                "override_policy": None,
+                "default_level": None,
+                "bound_apps_count": 0,
+                "valid": False,
+                "error": None,
+            }
+            try:
+                _assert_safe_store(cat, file_uri)
+                with fs.open(file_uri, "rb") as fh:
+                    raw = fh.read()
+                doc = yaml.safe_load(raw.decode("utf-8"))
+                if not isinstance(doc, Mapping):
+                    raise ProveviError("profile document must be a mapping")
+                meta = doc.get("metadata") if isinstance(doc.get("metadata"), Mapping) else {}
+                inh = doc.get("inheritance") if isinstance(doc.get("inheritance"), Mapping) else {}
+                auth = doc.get("authority") if isinstance(doc.get("authority"), Mapping) else {}
+                entry.update(
+                    {
+                        "valid": True,
+                        "display_name": str(meta.get("display_name") or meta.get("name") or item["name"]),
+                        "lifecycle_status": meta.get("lifecycle_status"),
+                        "parent": inh.get("parent"),
+                        "override_policy": inh.get("override_policy"),
+                        "default_level": auth.get("default_level"),
+                    }
+                )
+            except Exception as exc:
+                entry["error"] = _scrub_local_roots(str(exc), _local_store_roots(cat=cat, source=source))
+
+            if store is not None:
+                bound_rows = store.apps(profile_uri=folder_uri)
+                entry["bound_apps_count"] = sum(
+                    1
+                    for arow in bound_rows
+                    if broker.decide_action(
+                        ActionRequest(
+                            principal=principal, action="catalog.read", resource=_canonical_uri_str(arow["app_uri"])
+                        )
+                    ).granted
+                    and broker.decide_action(
+                        ActionRequest(
+                            principal=principal, action="catalog.read", resource=_canonical_uri_str(arow["project_uri"])
+                        )
+                    ).granted
+                )
+
+            if status_filter and str(entry.get("lifecycle_status") or "").lower() != status_filter:
+                continue
+            if level_filter and str(entry.get("default_level") or "").upper() != level_filter:
+                continue
+            if q_filter:
+                hay = " ".join(
+                    str(v or "")
+                    for v in (
+                        entry["uri"],
+                        entry["display_name"],
+                        entry["lifecycle_status"],
+                        entry["default_level"],
+                        entry["parent"],
+                    )
+                ).lower()
+                if q_filter not in hay:
+                    continue
+            out_profiles.append(entry)
+
+        allowed_roots = [
+            root
+            for root in roots
+            if broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=root["uri"])
+            ).granted
+        ]
+        return {"profiles": out_profiles, "roots": allowed_roots, "truncated": truncated, "grant_id": grant.id}
+
+    @router.get("/profiles/show")
+    @require("catalog.read", resource=_manifest_query_resource("profile", "profile.yaml"))
+    async def show_profile_route(
+        request: Request,
+        uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one profile:// contract, full ancestor chain, field origins, warnings, commits and bindings."""
+        from provevi.profiles import _canonical_profile_uri, _split_profile_folder_and_file
+
+        broker: PermissionBroker = request.app.state.broker
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            canon = _canonical_profile_uri(uri)
+            folder_uri, _ = _split_profile_folder_and_file(canon)
+        file_base = f"{folder_uri}/profile.yaml"
+        for res_uri in (folder_uri, file_base):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+
+        with _domain_errors(source=source):
+            cat, _ = _open_safe_catalog(request, principal)
+
+        def _authorize_profile_node(node_uri: str) -> None:
+            """Check broker catalog.read BEFORE resolving store confinement on every ancestor."""
+            nf, nfile = _split_profile_folder_and_file(node_uri)
+            nfile_base = f"{nf}/profile.yaml"
+            for res_u in (nf, nfile_base):
+                ng = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_u))
+                if not ng.granted:
+                    raise AccessForbiddenError(ng)
+            _assert_safe_store(cat, nf)
+            _assert_safe_store(cat, nfile)
+
+        with _domain_errors(cat=cat, source=source):
+            try:
+                chain_res = read_profile_chain(cat, canon, on_visit=_authorize_profile_node)
+            except ProveviError as exc:
+                if isinstance(exc.__cause__, (FileNotFoundError, NotFound)):
+                    raise HTTPException(
+                        status_code=404,
+                        detail=_scrub_local_roots(str(exc), _local_store_roots(cat=cat, source=source)),
+                    ) from None
+                raise
+            _, folder_store = _assert_safe_store(cat, folder_uri)
+            _, file_store = _assert_safe_store(cat, file_base)
+
+        commits = _list_commits_if_supported(cat, folder_store, folder_uri)
+        caps = _store_capabilities(file_store)
+        writable = not caps["read_only"]
+        latest_pin: str | None = (
+            f"{folder_uri}?at=commit:{commits[0]['id']}" if commits and commits[0].get("id") else None
+        )
+
+        bound_apps: list[dict[str, Any]] = []
+        runs_out: list[dict[str, Any]] = []
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is not None:
+            with _domain_errors(cat=cat, source=source):
+                for arow in store.apps(profile_uri=folder_uri):
+                    if (
+                        broker.decide_action(
+                            ActionRequest(
+                                principal=principal, action="catalog.read", resource=_canonical_uri_str(arow["app_uri"])
+                            )
+                        ).granted
+                        and broker.decide_action(
+                            ActionRequest(
+                                principal=principal,
+                                action="catalog.read",
+                                resource=_canonical_uri_str(arow["project_uri"]),
+                            )
+                        ).granted
+                    ):
+                        pinned_val = arow.get("profile_pin")
+                        bound_apps.append(
+                            {
+                                **arow,
+                                "latest_pin": latest_pin,
+                                "pin_drift": bool(pinned_val and latest_pin and pinned_val != latest_pin),
+                            }
+                        )
+                for rid in reversed(store.runs_of_profile(folder_uri)):
+                    if _can_read_run_id(broker, principal, store, rid):
+                        row_s = _sanitized_run_summary(store, rid)
+                        if row_s is not None:
+                            runs_out.append(row_s)
+
+        return {
+            "uri": folder_uri,
+            "raw_doc": chain_res.raw_doc,
+            "raw_yaml": chain_res.raw_yaml,
+            "chain": [n.as_dict() for n in chain_res.chain],
+            "resolution": chain_res.resolution.as_dict(),
+            "commits": commits,
+            "latest_pin": latest_pin,
+            "bound_apps": bound_apps,
+            "runs": runs_out,
+            "writable": writable,
+            "capabilities": caps,
+            "permissions": _permissions_matrix(broker, folder_uri, read_only=not writable),
+            "grant_id": grant.id,
+        }
+
+    @router.post("/profiles/preview")
+    @require("catalog.read", resource=_manifest_body_resource("profile", "profile.yaml"))
+    async def preview_profile_route(
+        payload: ProfilePreviewPayload,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Dry-run resolve a draft profile:// spec or YAML against its parent chain without writing."""
+        from provevi.profiles import _canonical_profile_uri, _split_profile_folder_and_file, _validate_profile_doc
+
+        broker: PermissionBroker = request.app.state.broker
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            canon = _canonical_profile_uri(payload.uri)
+            folder_uri, _ = _split_profile_folder_and_file(canon)
+        file_base = f"{folder_uri}/profile.yaml"
+        for res_uri in (folder_uri, file_base):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+
+        doc = _extract_manifest_doc(payload.spec, payload.yaml_text, "profile")
+        try:
+            validated = _validate_profile_doc(doc, folder_uri)
+        except ProveviError as exc:
+            return {
+                "valid": False,
+                "error": str(exc),
+                "resolved": None,
+                "field_origins": {},
+                "warnings": [],
+                "chain": [],
+                "grant_id": grant.id,
+            }
+
+        inh = validated.get("inheritance")
+        parent_uri = inh.get("parent") if isinstance(inh, Mapping) else None
+        if parent_uri:
+            p_folder, _ = _split_profile_folder_and_file(_canonical_profile_uri(parent_uri))
+            for res_uri in (p_folder, f"{p_folder}/profile.yaml"):
+                pg = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
+                if not pg.granted:
+                    raise AccessForbiddenError(pg)
+            with _domain_errors(source=source):
+                cat, _ = _open_safe_catalog(request, principal)
+
+            def _auth_preview_node(node_uri: str) -> None:
+                """Check broker catalog.read before resolving store confinement on every ancestor."""
+                nf, nfile = _split_profile_folder_and_file(node_uri)
+                for res_u in (nf, f"{nf}/profile.yaml"):
+                    ng = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_u))
+                    if not ng.granted:
+                        raise AccessForbiddenError(ng)
+                _assert_safe_store(cat, nf)
+                _assert_safe_store(cat, nfile)
+
+            try:
+                parent_chain = read_profile_chain(cat, parent_uri, on_visit=_auth_preview_node, _seen={folder_uri})
+                merged = resolve_profile(validated, parent_chain.resolution.resolved, parent_uri=parent_uri)
+                all_warnings = list(dict.fromkeys([*parent_chain.resolution.warnings, *merged.warnings]))
+            except AccessForbiddenError:
+                raise
+            except (HTTPException, ProveviError, UriError, ResolveError, StoreError, NotFound, ConfigError) as exc:
+                msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                return {
+                    "valid": False,
+                    "error": _scrub_local_roots(str(msg), _local_store_roots(cat=cat, source=source)),
+                    "resolved": None,
+                    "field_origins": {},
+                    "warnings": [],
+                    "chain": [],
+                    "grant_id": grant.id,
+                }
+            return {
+                "valid": True,
+                "error": None,
+                "resolved": merged.resolved,
+                "field_origins": merged.field_origins,
+                "warnings": all_warnings,
+                "chain": [n.as_dict() for n in parent_chain.chain],
+                "grant_id": grant.id,
+            }
+
+        res = resolve_profile(validated, None, parent_uri=None)
+        return {
+            "valid": True,
+            "error": None,
+            "resolved": res.resolved,
+            "field_origins": res.field_origins,
+            "warnings": list(res.warnings),
+            "chain": [],
+            "grant_id": grant.id,
+        }
 
     @router.get("/profiles/resolve")
-    @require("catalog.read", resource=_query_uri_resource)
+    @require("catalog.read", resource=_manifest_query_resource("profile", "profile.yaml"))
     async def resolve_profile_route(
         request: Request,
         uri: str = Query(..., min_length=1),
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Load and resolve a cataloged profile:// YAML with confinement and broker checks per ancestor."""
-        from provevi.profiles import _split_profile_folder_and_file
-
-        from .worker import _BlockedFileStore, _is_unrooted_file
+        """Load and resolve a cataloged profile:// YAML with broker-first confinement checks per ancestor."""
+        from provevi.profiles import _canonical_profile_uri, _split_profile_folder_and_file
 
         broker: PermissionBroker = request.app.state.broker
-        with _domain_errors():
-            cat, _ = _open_catalog(request, principal)
-            for name, st in list(cat.stores.items()):
-                if _is_unrooted_file(st):
-                    cat.stores[name] = _BlockedFileStore(name, {})
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
+            canon = _canonical_profile_uri(uri)
+            folder_uri, _ = _split_profile_folder_and_file(canon)
+        for res_uri in (folder_uri, f"{folder_uri}/profile.yaml"):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+
+        with _domain_errors(source=source):
+            cat, _ = _open_safe_catalog(request, principal)
 
             def _authorize_profile_node(node_uri: str) -> None:
-                """Verify confinement and selectorless PermissionBroker catalog.read for every profile in the chain."""
-                folder_uri, file_uri = _split_profile_folder_and_file(node_uri)
-                file_base = f"{folder_uri}/profile.yaml"
-                _assert_safe_store(cat, folder_uri)
-                _assert_safe_store(cat, file_uri)
-                for res_uri in (folder_uri, file_base):
+                """Verify selectorless PermissionBroker catalog.read BEFORE store confinement on every ancestor."""
+                nf, nfile = _split_profile_folder_and_file(node_uri)
+                for res_u in (nf, f"{nf}/profile.yaml"):
                     node_grant = broker.decide_action(
-                        ActionRequest(principal=principal, action="catalog.read", resource=res_uri)
+                        ActionRequest(principal=principal, action="catalog.read", resource=res_u)
                     )
                     if not node_grant.granted:
                         raise AccessForbiddenError(node_grant)
+                _assert_safe_store(cat, nf)
+                _assert_safe_store(cat, nfile)
 
-            res = read_profile(cat, uri, on_visit=_authorize_profile_node)
+            with _domain_errors(cat=cat, source=source):
+                res = read_profile(cat, canon, on_visit=_authorize_profile_node)
         return {"profile": res.as_dict(), "grant_id": grant.id}
 
     @router.post("/profiles")
-    @require("catalog.write", resource=_body_uri_resource)
+    @require("catalog.write", resource=_manifest_body_resource("profile", "profile.yaml"))
     async def write_profile_route(
         payload: ProfileWritePayload,
         request: Request,
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Validate, write, and commit a profile:// YAML to the catalog."""
-        from provevi.profiles import _canonical_profile_uri, _split_profile_folder_and_file
+        """Validate (including strict parent override_policy), write and commit a profile:// YAML."""
+        from provevi.profiles import _canonical_profile_uri, _split_profile_folder_and_file, _validate_profile_doc
 
-        from .worker import _BlockedFileStore, _is_unrooted_file
-
-        _reject_interpolations(payload.spec, "profile")
         broker: PermissionBroker = request.app.state.broker
-        with _domain_errors():
+        source: ConfigSource = request.app.state.catalog_source
+        with _domain_errors(source=source):
             canon = _canonical_profile_uri(payload.uri)
             if "?" in canon:
                 raise HTTPException(status_code=400, detail="profile URI must not carry a ?at= selector")
             folder_uri, file_uri = _split_profile_folder_and_file(canon)
-            for res_uri in (folder_uri, file_uri):
-                write_grant = broker.decide_action(
-                    ActionRequest(principal=principal, action="catalog.write", resource=res_uri)
-                )
-                if not write_grant.granted:
-                    raise AccessForbiddenError(write_grant)
-            cat, _ = _open_catalog(request, principal)
-            for name, st in list(cat.stores.items()):
-                if _is_unrooted_file(st):
-                    cat.stores[name] = _BlockedFileStore(name, {})
+        for res_uri in (folder_uri, file_uri):
+            write_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.write", resource=res_uri)
+            )
+            if not write_grant.granted:
+                raise AccessForbiddenError(write_grant)
+
+        doc = _extract_manifest_doc(payload.spec, payload.yaml_text, "profile")
+        with _domain_errors(source=source):
+            validated = _validate_profile_doc(doc, folder_uri)
+
+        inh = validated.get("inheritance")
+        parent_uri = inh.get("parent") if isinstance(inh, Mapping) else None
+        if parent_uri:
+            p_folder, _ = _split_profile_folder_and_file(_canonical_profile_uri(parent_uri))
+            for res_uri in (p_folder, f"{p_folder}/profile.yaml"):
+                pg = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
+                if not pg.granted:
+                    raise AccessForbiddenError(pg)
+
+        with _domain_errors(source=source):
+            cat, _ = _open_safe_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, folder_uri)
             if _is_read_only_store(store):
                 raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
@@ -2013,7 +3599,24 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 raise HTTPException(
                     status_code=400, detail=f"store {file_store.name} ({file_store.driver}) is read-only"
                 )
-            pinned, sha256 = write_profile(cat, folder_uri, payload.spec, message=payload.message)
+            if parent_uri:
+
+                def _auth_parent_node(node_uri: str) -> None:
+                    """Check broker catalog.read before resolving store confinement on every ancestor."""
+                    nf, nfile = _split_profile_folder_and_file(node_uri)
+                    for res_u in (nf, f"{nf}/profile.yaml"):
+                        ng = broker.decide_action(
+                            ActionRequest(principal=principal, action="catalog.read", resource=res_u)
+                        )
+                        if not ng.granted:
+                            raise AccessForbiddenError(ng)
+                    _assert_safe_store(cat, nf)
+                    _assert_safe_store(cat, nfile)
+
+                parent_chain = read_profile_chain(cat, parent_uri, on_visit=_auth_parent_node, _seen={folder_uri})
+                # Enforce parent's override_policy (e.g. strict) before writing.
+                resolve_profile(validated, parent_chain.resolution.resolved, parent_uri=parent_uri)
+            pinned, sha256 = write_profile(cat, folder_uri, validated, message=payload.message)
         return {"uri": folder_uri, "pinned": pinned, "sha256": sha256, "grant_id": grant.id}
 
     @router.get("/evidence/lineage")

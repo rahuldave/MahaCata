@@ -320,6 +320,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                     {
                         "pin": ver["pin"],
                         "sha256": ver["sha256"],
+                        "project": ver.get("project") or ver.get("app"),
                         "app": ver.get("app"),
                         "type": ver.get("type"),
                         "first_run": ver.get("first_run"),
@@ -344,6 +345,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
             "experiment": {
                 "id": detail["id"],
                 "uri": detail["uri"],
+                "project": detail.get("project") or detail.get("app"),
                 "app": detail.get("app"),
                 "type": detail.get("type"),
                 "first_run": detail.get("first_run"),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import json
+import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -99,18 +100,119 @@ def _validate_job_id(job_id: str) -> str:
     return job_id
 
 
+_HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
+_SECRET_KEY_TOKENS = ("secret", "token", "password", "passwd", "key", "auth", "credential", "sas", "cookie")
+_AGENT_SPEC_BASE_FIELDS = ("backend", "model", "mode", "tools", "limits")
+_AGENT_SPEC_BODY_FIELDS = ("instructions", "settings", "output_schema", "stream")
+
+
+def _sanitize_body_value(value: Any) -> Any:
+    """Recursively redact secret-like keys from run_created spec settings."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if any(tok in str(k).lower() for tok in _SECRET_KEY_TOKENS):
+                out[k] = "***"
+            else:
+                out[k] = _sanitize_body_value(v)
+        return out
+    if isinstance(value, list):
+        return [_sanitize_body_value(item) for item in value]
+    return value
+
+
 def _validate_agent_name(name: str) -> str:
     """Validate an agent class identifier against path traversal or control characters."""
-    clean = name.strip().strip("/")
+    raw = name.strip()
+    if raw.startswith("agent://"):
+        raw = raw[len("agent://") :]
+    clean = raw.strip("/")
     if not clean or ".." in clean or any(ord(ch) < 32 for ch in clean):
         raise HTTPException(status_code=400, detail=f"invalid agent name: {name!r}")
     return clean
 
 
+def _clean_observed_agent_name(raw: str) -> str | None:
+    """Strip whitespace, optional agent:// prefix and slashes; return None when invalid."""
+    text = raw.strip()
+    if text.startswith("agent://"):
+        text = text[len("agent://") :]
+    clean = text.strip("/")
+    if not clean or ".." in clean or any(ord(ch) < 32 for ch in clean):
+        return None
+    return clean
+
+
 def _agent_name_resource(request: Request) -> str:
     """Canonicalize the path parameter for GET /api/v1/agents/{name:path} broker checks."""
-    raw = str(request.path_params.get("name", "*"))
-    return raw.strip().strip("/") or "*"
+    clean = _clean_observed_agent_name(str(request.path_params.get("name", "")))
+    return clean if clean is not None else "*"
+
+
+def _agent_diff_resource(request: Request) -> str:
+    """Canonicalize the name query parameter for GET /api/v1/agents/diff broker checks."""
+    clean = _clean_observed_agent_name(str(request.query_params.get("name", "")))
+    return f"agent://{clean}" if clean is not None else "agent://*"
+
+
+def _observed_agent_broker_resources(clean_name: str) -> tuple[str, str]:
+    """Return both canonical agent://{name} and legacy bare {name} resources for broker checks."""
+    return (f"agent://{clean_name}", clean_name)
+
+
+def _can_read_run(broker: PermissionBroker, principal: Principal, store: SqliteStore, run_id: str, action: str) -> bool:
+    """Check PermissionBroker action on a run's canonical URI and owning experiment/project/app."""
+    row = store.run(run_id)
+    resources: list[str] = [run_id, f"run://{run_id}"]
+    if row is not None:
+        if row.get("org") and row.get("domain") and row.get("env"):
+            resources.append(f"run://{row['org']}/{row['domain']}/{row['env']}/{run_id}")
+        exp_id = row.get("experiment_id")
+        if isinstance(exp_id, str) and exp_id.strip():
+            resources.append(f"experiment://{exp_id.strip().lstrip('/')}")
+        for key in ("project_uri", "app_uri"):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                resources.append(val.split("?", 1)[0].rstrip("/"))
+    return all(
+        broker.decide_action(ActionRequest(principal=principal, action=action, resource=res)).granted
+        for res in dict.fromkeys(resources)
+    )
+
+
+def _match_agent_version(versions: list[dict[str, Any]], raw_sha: str, label: str) -> dict[str, Any]:
+    """Match an exact spec_sha256 or unique >= 8 hex character prefix against agent versions."""
+    cleaned = raw_sha.strip().lower()
+    if not _HEX_PREFIX_RE.fullmatch(cleaned):
+        raise HTTPException(status_code=400, detail=f"{label} must be 8 to 64 hex characters")
+    exact = [v for v in versions if str(v.get("spec_sha256") or "").lower() == cleaned]
+    if exact:
+        return exact[0]
+    matches = [v for v in versions if str(v.get("spec_sha256") or "").lower().startswith(cleaned)]
+    if not matches:
+        raise HTTPException(status_code=404, detail=f"{label} {raw_sha!r} not found for agent")
+    if len(matches) > 1:
+        raise HTTPException(status_code=400, detail=f"{label} prefix {raw_sha!r} matches multiple versions")
+    return matches[0]
+
+
+def _load_run_created_spec(store: SqliteStore, run_id: str | None) -> dict[str, Any]:
+    """Extract the spec mapping from a run's run_created event in SQLite."""
+    if not run_id:
+        return {}
+    try:
+        rec = store.read_run(run_id)
+    except ProveviError:
+        return {}
+    for line in rec.lines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "run_created":
+            spec = (ev.get("data") or {}).get("spec")
+            return spec if isinstance(spec, dict) else {}
+    return {}
 
 
 def _parse_last_event_id(header_val: str | None, query_after: int) -> int:
@@ -878,25 +980,60 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
     @require("run.read", resource="*")
     async def list_agents(
         request: Request,
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """List recorded agent classes with version counts and run counts from SQLite."""
+        """List recorded agent classes with version counts and broker-filtered run counts from SQLite."""
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             return {"configured": False, "agents": [], "grant_id": grant.id}
+        broker: PermissionBroker = request.app.state.broker
         with _domain_errors():
-            agents = store.agents()
-        return {"configured": True, "agents": agents, "grant_id": grant.id}
+            raw_agents = store.agents()
+            filtered: list[dict[str, Any]] = []
+            for row in raw_agents:
+                clean_id = _clean_observed_agent_name(str(row.get("id") or ""))
+                agent_resources = _observed_agent_broker_resources(clean_id) if clean_id else ("agent://*",)
+                if not all(
+                    broker.decide_action(ActionRequest(principal=principal, action="run.read", resource=r)).granted
+                    for r in agent_resources
+                ):
+                    continue
+                detail = store.agent(str(row["id"]))
+                allowed_runs = 0
+                if detail is not None:
+                    for ver in detail.get("versions") or []:
+                        allowed_runs += sum(
+                            1
+                            for rid in (ver.get("runs") or [])
+                            if _can_read_run(broker, principal, store, str(rid), "run.read")
+                        )
+                first_run = row.get("first_run")
+                safe_first = (
+                    first_run
+                    if isinstance(first_run, str) and _can_read_run(broker, principal, store, first_run, "run.read")
+                    else None
+                )
+                filtered.append({**row, "first_run": safe_first, "runs": allowed_runs})
+        return {"configured": True, "agents": filtered, "grant_id": grant.id}
 
-    @router.get("/agents/{name:path}")
-    @require("run.read", resource=_agent_name_resource)
-    async def show_agent(
-        name: str,
+    @router.get("/agents/diff")
+    @require("run.read", resource=_agent_diff_resource)
+    async def diff_agent_versions(
         request: Request,
+        name: str = Query(..., min_length=1),
+        left_sha: str = Query(..., min_length=8),
+        right_sha: str = Query(..., min_length=8),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Inspect one agent class and its recorded spec versions from SQLite."""
+        """Compare two observed spec_sha256 versions of an agent class, gating body fields on evidence.bodies."""
         safe_name = _validate_agent_name(name)
+        broker: PermissionBroker = request.app.state.broker
+        for res_u in _observed_agent_broker_resources(safe_name):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="run.read", resource=res_u))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
@@ -904,7 +1041,140 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             agent = store.agent(safe_name)
         if agent is None:
             raise HTTPException(status_code=404, detail=f"no agent {safe_name} in evidence store")
-        return {"agent": agent, "grant_id": grant.id}
+        versions = list(agent.get("versions") or [])
+        left_ver = _match_agent_version(versions, left_sha, "left_sha")
+        right_ver = _match_agent_version(versions, right_sha, "right_sha")
+
+        def _build_side(ver: dict[str, Any]) -> dict[str, Any]:
+            """Assemble base spec fields, evidence.bodies-gated fields and broker-filtered runs for one version."""
+            base_settings = ver.get("settings") if isinstance(ver.get("settings"), dict) else {}
+            spec_view: dict[str, Any] = {k: base_settings.get(k) for k in _AGENT_SPEC_BASE_FIELDS}
+            first_run = ver.get("first_run")
+            bodies_allowed = (
+                isinstance(first_run, str)
+                and bool(first_run)
+                and _can_read_run(broker, principal, store, first_run, "run.read")
+                and _can_read_run(broker, principal, store, first_run, "evidence.bodies")
+            )
+            if bodies_allowed:
+                full_spec = _load_run_created_spec(store, first_run)
+                for k in _AGENT_SPEC_BODY_FIELDS:
+                    val = full_spec.get(k)
+                    spec_view[k] = _sanitize_body_value(val) if k == "settings" else val
+            allowed_runs = [
+                str(rid)
+                for rid in (ver.get("runs") or [])
+                if _can_read_run(broker, principal, store, str(rid), "run.read")
+            ]
+            return {
+                "spec_sha256": ver["spec_sha256"],
+                "first_run": first_run if (isinstance(first_run, str) and first_run in allowed_runs) else None,
+                "created_at": ver.get("created_at"),
+                "spec": spec_view,
+                "bodies_redacted": not bodies_allowed,
+                "run_count": len(allowed_runs),
+                "recent_runs": list(reversed(allowed_runs[-10:])),
+            }
+
+        left_side = _build_side(left_ver)
+        right_side = _build_side(right_ver)
+        diff_fields: list[dict[str, Any]] = []
+        for field_name in _AGENT_SPEC_BASE_FIELDS:
+            lv = left_side["spec"].get(field_name)
+            rv = right_side["spec"].get(field_name)
+            diff_fields.append(
+                {
+                    "field": field_name,
+                    "tier": "spec",
+                    "left": lv,
+                    "right": rv,
+                    "changed": lv != rv,
+                    "redacted": False,
+                }
+            )
+        any_bodies_redacted = left_side["bodies_redacted"] or right_side["bodies_redacted"]
+        for field_name in _AGENT_SPEC_BODY_FIELDS:
+            if any_bodies_redacted:
+                diff_fields.append(
+                    {
+                        "field": field_name,
+                        "tier": "body",
+                        "left": None,
+                        "right": None,
+                        "changed": None,
+                        "redacted": True,
+                    }
+                )
+            else:
+                lv = left_side["spec"].get(field_name)
+                rv = right_side["spec"].get(field_name)
+                diff_fields.append(
+                    {
+                        "field": field_name,
+                        "tier": "body",
+                        "left": lv,
+                        "right": rv,
+                        "changed": lv != rv,
+                        "redacted": False,
+                    }
+                )
+        return {
+            "agent": safe_name,
+            "left": left_side,
+            "right": right_side,
+            "fields": diff_fields,
+            "bodies_redacted": any_bodies_redacted,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/agents/{name:path}")
+    @require("run.read", resource=_agent_name_resource)
+    async def show_agent(
+        name: str,
+        request: Request,
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one agent class and its recorded spec versions with broker-filtered runs."""
+        safe_name = _validate_agent_name(name)
+        broker: PermissionBroker = request.app.state.broker
+        for res_u in _observed_agent_broker_resources(safe_name):
+            chk = broker.decide_action(ActionRequest(principal=principal, action="run.read", resource=res_u))
+            if not chk.granted:
+                raise AccessForbiddenError(chk)
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        with _domain_errors():
+            agent = store.agent(safe_name)
+        if agent is None:
+            raise HTTPException(status_code=404, detail=f"no agent {safe_name} in evidence store")
+        versions_out: list[dict[str, Any]] = []
+        for ver in agent.get("versions") or []:
+            allowed_runs = [
+                str(rid)
+                for rid in (ver.get("runs") or [])
+                if _can_read_run(broker, principal, store, str(rid), "run.read")
+            ]
+            first_run = ver.get("first_run")
+            versions_out.append(
+                {
+                    **ver,
+                    "first_run": first_run if (isinstance(first_run, str) and first_run in allowed_runs) else None,
+                    "runs": allowed_runs,
+                }
+            )
+        first_overall = agent.get("first_run")
+        agent_out = {
+            **agent,
+            "first_run": (
+                first_overall
+                if isinstance(first_overall, str) and _can_read_run(broker, principal, store, first_overall, "run.read")
+                else None
+            ),
+            "versions": versions_out,
+        }
+        return {"agent": agent_out, "grant_id": grant.id}
 
     @router.post("/tours/{tour_id}/run")
     @require("tour.run", resource=from_path("tour_id"))

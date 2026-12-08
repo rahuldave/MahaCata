@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, fetchDashboard, fetchExperiments, fetchProjects, fetchRuns, fetchSystemHealth } from "../api";
 import {
+  REGISTRY_SECTIONS,
   ROLES,
   SECTIONS,
   type DashboardSummary,
@@ -12,13 +13,17 @@ import {
   type SystemHealth,
 } from "../types";
 import { buildBreadcrumbs, type RouteState } from "../urlState";
+import { AgentsView } from "./AgentsView";
 import { AppsView } from "./AppsView";
 import { Breadcrumbs } from "./Breadcrumbs";
 import { DataView } from "./DataView";
 import { EvalWorkbenchView } from "./EvalWorkbenchView";
 import { ExperimentsView } from "./ExperimentsView";
+import { ModelsView } from "./ModelsView";
+import { ProfilesView } from "./ProfilesView";
 import { RunsView } from "./RunsView";
 import { SystemsView } from "./SystemsView";
+import { UserAppsView } from "./UserAppsView";
 
 interface AppShellProps {
   session: SessionResponse;
@@ -153,6 +158,30 @@ export function AppShell({
             })}
           </ul>
 
+          <div className="mt-6 border-t border-slate-800 pt-4">
+            <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Registries</p>
+            <ul className="mt-2 space-y-1">
+              {REGISTRY_SECTIONS.map((item) => {
+                const active = route.section === item.id;
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(item.path)}
+                      className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition ${
+                        active
+                          ? "bg-indigo-600/20 font-semibold text-indigo-300 ring-1 ring-indigo-500/40"
+                          : "text-slate-300 hover:bg-slate-800/70 hover:text-white"
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+
           {/* Dynamic experiment type shortcuts populated straight from the evidence DB (e.g. tutorial, tour) */}
           {(expsSummary?.types.length ?? 0) > 0 && (
             <div className="mt-6 border-t border-slate-800 pt-4">
@@ -263,6 +292,65 @@ export function AppShell({
               initialKindFilter={route.appsKindFilter}
               defaultOrg={session.principal.org}
               defaultActor={session.principal.actor}
+              searchQuery={route.q}
+              onNavigate={onNavigate}
+              onAuthExpired={onAuthExpired}
+            />
+          )}
+
+          {route.section === "apps" && (
+            <UserAppsView
+              appUri={route.userAppUri}
+              initialTab={route.userAppTab}
+              initialProject={route.userAppProject}
+              initialStatus={route.userAppStatus}
+              initialSurface={route.userAppSurface}
+              defaultOrg={session.principal.org}
+              searchQuery={route.q}
+              onNavigate={onNavigate}
+              onAuthExpired={onAuthExpired}
+            />
+          )}
+
+          {route.section === "models" && (
+            <ModelsView
+              modelUri={route.modelUri}
+              initialTab={route.modelTab}
+              versionAt={route.modelAt}
+              initialProvider={route.modelProvider}
+              initialEnv={route.modelEnv}
+              defaultOrg={session.principal.org}
+              searchQuery={route.q}
+              onNavigate={onNavigate}
+              onAuthExpired={onAuthExpired}
+            />
+          )}
+
+          {route.section === "agents" && (
+            <AgentsView
+              agentUri={route.agentUri}
+              initialTab={route.agentTab}
+              versionAt={route.agentAt}
+              indexTab={route.agentIndexTab}
+              observedAgentName={route.observedAgentName}
+              diffLeft={route.agentDiffLeft}
+              diffRight={route.agentDiffRight}
+              defaultOrg={session.principal.org}
+              defaultActor={session.principal.actor}
+              searchQuery={route.q}
+              onNavigate={onNavigate}
+              onAuthExpired={onAuthExpired}
+            />
+          )}
+
+          {route.section === "profiles" && (
+            <ProfilesView
+              profileUri={route.profileUri}
+              initialTab={route.profileTab}
+              versionAt={route.profileAt}
+              initialStatus={route.profileStatus}
+              initialLevel={route.profileLevel}
+              defaultOrg={session.principal.org}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}

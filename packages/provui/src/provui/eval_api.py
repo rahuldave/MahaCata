@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -30,8 +31,10 @@ from .catalog_api import (
     _canonical_uri_str,
     _domain_errors,
     _is_read_only_store,
+    _local_store_roots,
     _open_catalog,
     _read_json_body,
+    _scrub_local_roots,
     _store_capabilities,
 )
 from .errors import AccessForbiddenError, ProvuiError
@@ -46,7 +49,9 @@ from .worker import (
     _BlockedFileStore,
     _assert_sweep_confined,
     _assert_uri_confined,
+    _expand_agent_manifest_uris,
     _is_unrooted_file,
+    _manifest_folder_and_file_uris,
     _scrub_paths,
     _validate_safe_regex,
 )
@@ -225,7 +230,7 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
         for setup_item in raw_setups:
             if not isinstance(setup_item, dict):
                 continue
-            for k in ("model", "instructions"):
+            for k in ("agent", "model", "instructions"):
                 v = setup_item.get(k)
                 if isinstance(v, str) and "://" in v:
                     referenced.append(v)
@@ -258,13 +263,25 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
     return referenced
 
 
+def _broker_resources_for_ref(raw_uri: str) -> list[str]:
+    """Expand a logical URI into its selectorless folder and manifest file resources when model:// or agent://."""
+    canon = _canon_no_sel(raw_uri)
+    if canon.startswith("model://"):
+        folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "model.yaml")
+        return list(dict.fromkeys([folder, file_base]))
+    if canon.startswith("agent://"):
+        folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "agent.yaml")
+        return list(dict.fromkeys([folder, file_base]))
+    return [canon]
+
+
 def _authorize_and_lint_sweep(
     request: Request,
     principal: Principal,
     cat: Any,
     source: str | dict[str, Any],
 ) -> Any:
-    """Block unrooted file stores, check broker + confinement on all sweep URIs, then lint."""
+    """Block unrooted file stores, check broker + confinement on all direct and transitive sweep URIs, then lint."""
     if cat is not None:
         for name, st in list(cat.stores.items()):
             if _is_unrooted_file(st):
@@ -277,25 +294,82 @@ def _authorize_and_lint_sweep(
                 parsed_doc = None
         if isinstance(parsed_doc, dict):
             broker: PermissionBroker = request.app.state.broker
-            for raw_uri in _extract_sweep_referenced_uris(parsed_doc):
+
+            def _check_broker_read(raw_u: str) -> None:
+                """Check broker catalog.read on raw_u."""
+                for res_u in _broker_resources_for_ref(raw_u):
+                    d_grant = broker.decide_action(
+                        ActionRequest(principal=principal, action="catalog.read", resource=res_u)
+                    )
+                    if d_grant.decision != "grant":
+                        raise HTTPException(
+                            status_code=403,
+                            detail={
+                                "message": d_grant.reason or "access denied",
+                                "grant_id": d_grant.id,
+                                "policy": d_grant.policy,
+                            },
+                        )
+
+            def _check_confined(raw_u: str) -> None:
+                """Check store confinement on raw_u after broker authorization."""
                 try:
-                    _assert_uri_confined(cat, raw_uri)
+                    _assert_uri_confined(cat, raw_u)
                 except ProvuiError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from None
-                canon_uri = _canon_no_sel(raw_uri)
-                d_grant = broker.decide_action(
-                    ActionRequest(principal=principal, action="catalog.read", resource=canon_uri)
-                )
-                if d_grant.decision != "grant":
-                    raise HTTPException(
-                        status_code=403,
-                        detail={
-                            "message": d_grant.reason or "access denied",
-                            "grant_id": d_grant.id,
-                            "policy": d_grant.policy,
-                        },
-                    )
-    return lint_sweep_spec(source, catalog=cat)
+
+            direct_uris = _extract_sweep_referenced_uris(parsed_doc)
+            for raw_uri in direct_uris:
+                _check_broker_read(raw_uri)
+            for raw_uri in direct_uris:
+                _check_confined(raw_uri)
+            raw_setups = parsed_doc.get("setups")
+            if isinstance(raw_setups, (list, tuple)):
+                transitive_all: list[str] = []
+                for setup_item in raw_setups:
+                    if not isinstance(setup_item, dict):
+                        continue
+                    ag_ref = setup_item.get("agent")
+                    if isinstance(ag_ref, str) and ag_ref.strip().startswith("agent://"):
+                        ag_clean = ag_ref.strip()
+                        raw_m = setup_item.get("model")
+                        raw_ms = setup_item.get("models")
+                        has_model_override = (isinstance(raw_m, str) and bool(raw_m.strip())) or (
+                            isinstance(raw_ms, (list, tuple))
+                            and bool(raw_ms)
+                            and all(isinstance(m, str) and bool(m.strip()) for m in raw_ms)
+                        )
+                        raw_instr = setup_item.get("instructions")
+                        has_instr_override = isinstance(raw_instr, str) and bool(raw_instr.strip())
+                        raw_sk = setup_item.get("skills")
+                        has_skills_override = isinstance(raw_sk, (list, tuple)) and any(
+                            isinstance(s, str) and bool(s.strip()) for s in raw_sk
+                        )
+                        try:
+                            transitive_all.extend(
+                                _expand_agent_manifest_uris(
+                                    cat,
+                                    ag_clean,
+                                    has_model_override=has_model_override,
+                                    has_instr_override=has_instr_override,
+                                    has_skills_override=has_skills_override,
+                                )
+                            )
+                        except ProvuiError as exc:
+                            raise HTTPException(status_code=400, detail=str(exc)) from None
+                dedup_transitive = list(dict.fromkeys(transitive_all))
+                for t_uri in dedup_transitive:
+                    _check_broker_read(t_uri)
+                for t_uri in dedup_transitive:
+                    _check_confined(t_uri)
+    res = lint_sweep_spec(source, catalog=cat)
+    roots = _local_store_roots(cat=cat, source=request.app.state.catalog_source)
+    if not roots or not res.issues:
+        return res
+    return dataclasses.replace(
+        res,
+        issues=tuple(dataclasses.replace(i, message=_scrub_local_roots(i.message, roots)) for i in res.issues),
+    )
 
 
 def _clean_opt(raw: str | None) -> str | None:
@@ -319,15 +393,37 @@ def _normalize_exp_uri(raw: str) -> str:
 
 
 def _normalize_app_uri(raw: str) -> str:
-    """Normalize an app URI to canonical app://org/team/env/name without selectors or trailing slashes."""
+    """Normalize a project:// or app:// URI without selectors or trailing slashes."""
     stripped = raw.strip()
     if _BAD_URI_CHARS_RE.search(stripped):
-        raise HTTPException(status_code=400, detail="invalid app URI")
+        raise HTTPException(status_code=400, detail="invalid app or project URI")
     base = stripped.split("?", 1)[0].split("#", 1)[0]
-    core = base.removeprefix("app://").strip("/")
+    if base.startswith("project://"):
+        scheme = "project"
+        core = base.removeprefix("project://").strip("/")
+    else:
+        scheme = "app"
+        core = base.removeprefix("app://").strip("/")
     if not core or "://" in core or ":" in core:
-        raise HTTPException(status_code=400, detail="invalid app URI")
-    return _canonical_uri_str(f"app://{core}")
+        raise HTTPException(status_code=400, detail="invalid app or project URI")
+    return _canonical_uri_str(f"{scheme}://{core}")
+
+
+def _agreement_label(val: Any) -> str:
+    """Normalize booleans, numbers and strings so equivalent ratings match (e.g. 1 and 1.0)."""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return f"{float(val):g}"
+    text = str(val).strip()
+    low = text.lower()
+    if low in ("true", "false"):
+        return low
+    try:
+        num = float(text)
+    except ValueError:
+        return low
+    return f"{num:g}" if math.isfinite(num) else low
 
 
 def _clean_app_uri(raw: str | None) -> str | None:
@@ -617,7 +713,11 @@ def _filtered_summary(
         if _can_eval_target(request, principal, action=action, store=store, run_ids=[r["run_id"]])
     ]
     if len(allowed_rows) == len(scoped_rows) and "?" not in (experiment or ""):
-        return store.summary(org=org, domain=domain, env=env, app=app, experiment=experiment, actor=actor)
+        proj_arg = app if isinstance(app, str) and app.startswith("project://") else None
+        app_arg = app if isinstance(app, str) and not app.startswith("project://") else None
+        return store.summary(
+            org=org, domain=domain, env=env, project=proj_arg, app=app_arg, experiment=experiment, actor=actor
+        )
 
     allowed_ids = {r["run_id"] for r in allowed_rows}
     if not allowed_ids:
@@ -1143,6 +1243,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         org: str | None = Query(default=None),
         domain: str | None = Query(default=None),
         env: str | None = Query(default=None),
+        project: str | None = Query(default=None),
         app: str | None = Query(default=None),
         experiment: str | None = Query(default=None),
         actor: str | None = Query(default=None),
@@ -1152,8 +1253,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         """Return filtered run counts, tokens, USD cost, latency percentiles and agreement."""
         store = _require_evidence(request)
         exp_canon, exp_lookup = _clean_exp_query(experiment)
-        clean_app = _clean_app_uri(app)
-        _authorize_eval_target(request, principal, action="run.read", store=store, experiment=exp_canon, app=clean_app)
+        clean_owner = _clean_app_uri(project or app)
+        _authorize_eval_target(
+            request, principal, action="run.read", store=store, experiment=exp_canon, app=clean_owner
+        )
         summ = _filtered_summary(
             request,
             principal,
@@ -1161,7 +1264,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             org=_clean_opt(org),
             domain=_clean_opt(domain),
             env=_clean_opt(env),
-            app=clean_app,
+            app=clean_owner,
             experiment=exp_lookup,
             actor=_clean_opt(actor),
             action="run.read",
@@ -1175,6 +1278,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         org: str | None = Query(default=None),
         domain: str | None = Query(default=None),
         env: str | None = Query(default=None),
+        project: str | None = Query(default=None),
         app: str | None = Query(default=None),
         experiment: str | None = Query(default=None),
         group_by: str = Query(default="agent"),
@@ -1189,8 +1293,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         clean_org = _clean_opt(org)
         clean_domain = _clean_opt(domain)
         clean_env = _clean_opt(env)
-        clean_app = _clean_app_uri(app)
-        _authorize_eval_target(request, principal, action="run.read", store=store, experiment=exp_canon, app=clean_app)
+        clean_owner = _clean_app_uri(project or app)
+        _authorize_eval_target(
+            request, principal, action="run.read", store=store, experiment=exp_canon, app=clean_owner
+        )
 
         summ = _filtered_summary(
             request,
@@ -1199,7 +1305,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             org=clean_org,
             domain=clean_domain,
             env=clean_env,
-            app=clean_app,
+            app=clean_owner,
             experiment=exp_lookup,
             action="run.read",
         )
@@ -1215,7 +1321,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
 
         # Map each (experiment_id, agent_id) group to representative recent run IDs for Evidence click-through.
         sample_runs: dict[tuple[str | None, str | None], list[str]] = {}
-        app_run_set = set(store.runs_of_app(clean_app)) if clean_app else None
+        app_run_set = (
+            set(store.runs_of_project(clean_owner))
+            if clean_owner and clean_owner.startswith("project://")
+            else (set(store.runs_of_app(clean_owner)) if clean_owner else None)
+        )
         candidate_ids = store.runs_of_experiment(exp_lookup) if exp_lookup else store.list_runs()
         for rid in reversed(candidate_ids):
             if app_run_set is not None and rid not in app_run_set:
@@ -1628,7 +1738,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             raise HTTPException(status_code=400, detail=f"sweep exceeds maximum of {_MAX_SWEEP_CELLS} cells")
 
         # Enforce unrooted file:// confinement and PermissionBroker checks synchronously.
-        with _domain_errors():
+        with _domain_errors(source=request.app.state.catalog_source):
             cat, _ = _open_catalog(request, principal)
         for name, st in list(cat.stores.items()):
             if _is_unrooted_file(st):
@@ -1637,28 +1747,19 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         for owner_uri in (spec.project, spec.app):
             if not owner_uri:
                 continue
-            try:
-                _assert_uri_confined(cat, owner_uri)
-            except ProvuiError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
             canon_owner = _canon_no_sel(owner_uri)
             _broker_check(request, principal, action="catalog.read", resource=canon_owner)
             _broker_check(request, principal, action="run.create", resource=canon_owner)
         primary_owner = spec.project or spec.app
         if primary_owner and spec.experiment is None:
             try:
+                _assert_uri_confined(cat, primary_owner)
+            except ProvuiError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            try:
                 inherited_exp = read_project(cat, primary_owner).project.default_experiment
             except (ProveviError, UriError, ProvcatConfigError, StoreError, NotFound):
                 inherited_exp = None
-        try:
-            _assert_sweep_confined(
-                cat,
-                spec,
-                bundle_scheme_override=payload.bundle_scheme,
-                inherited_exp=inherited_exp,
-            )
-        except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         eff_exp_canon, _ = _clean_exp_query(spec.experiment or inherited_exp)
         if eff_exp_canon:
@@ -1676,22 +1777,54 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         for q in spec.questions:
             for inp in q.inputs:
                 _broker_check(request, principal, action="run.create", resource=_canon_no_sel(inp.uri))
-        sweep_assets: list[str] = []
+        direct_assets: list[str] = []
         for setup in spec.setups:
+            if setup.agent and "://" in setup.agent:
+                direct_assets.append(setup.agent)
             if "://" in setup.model:
-                sweep_assets.append(setup.model)
+                direct_assets.append(setup.model)
             if setup.instructions and "://" in setup.instructions:
-                sweep_assets.append(setup.instructions)
-            sweep_assets.extend(getattr(setup, "skills", ()))
+                direct_assets.append(setup.instructions)
+            direct_assets.extend(getattr(setup, "skills", ()))
         for q in spec.questions:
             if "://" in q.prompt:
-                sweep_assets.append(q.prompt)
+                direct_assets.append(q.prompt)
             if q.instructions and "://" in q.instructions:
-                sweep_assets.append(q.instructions)
-        for asset_uri in sweep_assets:
-            canon_asset = _canon_no_sel(asset_uri)
-            _broker_check(request, principal, action="catalog.read", resource=canon_asset)
-            _broker_check(request, principal, action="run.create", resource=canon_asset)
+                direct_assets.append(q.instructions)
+        for asset_uri in dict.fromkeys(direct_assets):
+            for res_u in _broker_resources_for_ref(asset_uri):
+                _broker_check(request, principal, action="catalog.read", resource=res_u)
+                _broker_check(request, principal, action="run.create", resource=res_u)
+
+        transitive_assets: list[str] = []
+        for setup in spec.setups:
+            if setup.agent and "://" in setup.agent:
+                try:
+                    transitive_assets.extend(
+                        _expand_agent_manifest_uris(
+                            cat,
+                            setup.agent,
+                            has_model_override=bool(setup.model.strip()),
+                            has_instr_override=bool(setup.instructions and setup.instructions.strip()),
+                            has_skills_override=bool(setup.skills),
+                        )
+                    )
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+        for t_uri in dict.fromkeys(transitive_assets):
+            for res_u in _broker_resources_for_ref(t_uri):
+                _broker_check(request, principal, action="catalog.read", resource=res_u)
+                _broker_check(request, principal, action="run.create", resource=res_u)
+
+        try:
+            _assert_sweep_confined(
+                cat,
+                spec,
+                bundle_scheme_override=payload.bundle_scheme,
+                inherited_exp=inherited_exp,
+            )
+        except ProvuiError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         try:
             rec = sup.enqueue_sweep(
@@ -1771,7 +1904,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             u for u in (clean_model, clean_instructions, clean_ref_uri) if isinstance(u, str) and "://" in u
         ]
         if judge_assets:
-            with _domain_errors():
+            with _domain_errors(source=request.app.state.catalog_source):
                 j_cat, _ = _open_catalog(request, principal)
             for name, st in list(j_cat.stores.items()):
                 if _is_unrooted_file(st):
@@ -1907,6 +2040,8 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
     @require("run.read", resource="*")
     async def list_eval_runs(
         request: Request,
+        project: str | None = Query(default=None),
+        app: str | None = Query(default=None),
         experiment: str | None = Query(default=None),
         question: str | None = Query(default=None),
         model: str | None = Query(default=None),
@@ -1926,7 +2061,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
 
         store = _require_evidence(request)
         exp_canon, exp_lookup = _clean_exp_query(experiment)
-        _authorize_eval_target(request, principal, action="run.read", store=store, experiment=exp_canon)
+        clean_owner = _clean_app_uri(project or app)
+        _authorize_eval_target(
+            request, principal, action="run.read", store=store, experiment=exp_canon, app=clean_owner
+        )
 
         clean_q = _clean_opt(question)
         clean_model = _clean_opt(model)
@@ -1945,6 +2083,13 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         broker: PermissionBroker = request.app.state.broker
 
         candidate_ids = store.runs_of_experiment(exp_lookup) if exp_lookup else store.list_runs()
+        if clean_owner is not None:
+            owner_ids = (
+                set(store.runs_of_project(clean_owner))
+                if clean_owner.startswith("project://")
+                else set(store.runs_of_app(clean_owner))
+            )
+            candidate_ids = [rid for rid in candidate_ids if rid in owner_ids]
         raw_votes = store.pairwise_votes(experiment=exp_canon)
         allowed_votes: list[dict[str, Any]] = []
         votes_by_run: dict[str, list[dict[str, Any]]] = {}
@@ -2429,8 +2574,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         _broker_check(request, principal, action="catalog.read", resource=exp_canon)
         _, sep, qs = exp_lookup.partition("?")
         sel_suffix = f"?{qs}" if sep and qs else ""
-        with _domain_errors():
+        source = request.app.state.catalog_source
+        with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, exp_canon)
             exp_file_uri = f"{exp_canon}/experiment.yaml{sel_suffix}"
             sweep_file_uri = f"{exp_canon}/sweep.yaml{sel_suffix}"
@@ -2481,8 +2628,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         _broker_check(request, principal, action="catalog.write", resource=exp_canon)
         if payload.experiment_yaml is None and payload.sweep_yaml is None:
             raise HTTPException(status_code=400, detail="provide experiment_yaml and/or sweep_yaml")
-        with _domain_errors():
+        source = request.app.state.catalog_source
+        with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, exp_canon)
             if _is_read_only_store(store):
                 raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
@@ -2557,8 +2706,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             raise HTTPException(status_code=400, detail="asset URI must use prompt://, skill:// or answer://")
         canon = str(parsed.with_selector(None))
         _broker_check(request, principal, action="catalog.read", resource=canon)
-        with _domain_errors():
+        source = request.app.state.catalog_source
+        with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, clean)
             raw = cat.read(clean)
             if len(raw) > _MAX_ASSET_WRITE_BYTES:
@@ -2595,8 +2746,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if len(parsed.segments) > 1
             else canon
         )
-        with _domain_errors():
+        source = request.app.state.catalog_source
+        with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, canon)
             if _is_read_only_store(store):
                 raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
@@ -2626,8 +2779,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         _broker_check(request, principal, action="catalog.write", resource=canon)
         sup: JobSupervisor | None = request.app.state.job_supervisor
         runs_root = sup.runs_root if sup is not None else None
-        with _domain_errors():
+        source = request.app.state.catalog_source
+        with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, cstore = _assert_safe_store(cat, canon)
             if _is_read_only_store(cstore):
                 raise HTTPException(status_code=400, detail=f"store {cstore.name} ({cstore.driver}) is read-only")
@@ -2670,8 +2825,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         _broker_check(request, principal, action="catalog.read", resource=exp_canon)
         folder = f"{exp_canon}/saved_filters"
         items: list[dict[str, Any]] = []
-        with _domain_errors():
+        source = request.app.state.catalog_source
+        with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, folder)
             try:
                 entries = cat.list(folder)
@@ -2733,8 +2890,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             "filters": dict(payload.filters),
         }
         raw = yaml.safe_dump(doc, sort_keys=True).encode("utf-8")
-        with _domain_errors():
+        source = request.app.state.catalog_source
+        with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, f_uri)
             if _is_read_only_store(store):
                 raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
@@ -2762,8 +2921,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             raise HTTPException(status_code=400, detail="invalid saved filter name")
         _broker_check(request, principal, action="catalog.delete", resource=exp_canon)
         f_uri = f"{exp_canon}/saved_filters/{clean_name}.yaml"
-        with _domain_errors():
+        source = request.app.state.catalog_source
+        with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
+        with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, f_uri)
             if _is_read_only_store(store):
                 raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
@@ -2808,7 +2969,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             m_name = str(a["name"])
             val = a["value"]
             if a["source"] == "human" and val is not None:
-                human_labels[(rid, m_name)] = str(val).strip().lower()
+                human_labels[(rid, m_name)] = _agreement_label(val)
 
         for a in all_asmts:
             rid = str(a["target_id"])
@@ -2840,7 +3001,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if ns is not None:
                 b["_scores"].append(ns)
             if (rid, m_name) in human_labels and a["value"] is not None:
-                b["_pairs"].append((human_labels[(rid, m_name)], str(a["value"]).strip().lower()))
+                b["_pairs"].append((human_labels[(rid, m_name)], _agreement_label(a["value"])))
 
         rows_out: list[dict[str, Any]] = []
         for b in buckets.values():

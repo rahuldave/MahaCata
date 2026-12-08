@@ -23,7 +23,16 @@ from provevi import (
     write_profile,
     write_project,
 )
-from provrun import AgentSpec, InputSpec, SweepSpec, run_agent, run_judge_pass_sync, run_sweep_sync
+from provrun import (
+    AgentSpec,
+    InputSpec,
+    SweepSpec,
+    run_agent,
+    run_judge_pass_sync,
+    run_sweep_sync,
+    write_agent,
+    write_model,
+)
 
 from .errors import ProvuiError
 from .tours import list_tours, tour_app_uri, tour_to_app_manifest
@@ -103,7 +112,9 @@ def seed_demo(
         exp_bucket = f"{org}-demo-exps"
         run_bucket = f"{org}-demo-runs"
         profile_bucket = f"{org}-demo-profiles"
-        for bucket in (data_bucket, exp_bucket, run_bucket, profile_bucket):
+        model_bucket = f"{org}-demo-models"
+        agent_bucket = f"{org}-demo-agents"
+        for bucket in (data_bucket, exp_bucket, run_bucket, profile_bucket, model_bucket, agent_bucket):
             _ensure_versioned_bucket(s3, bucket)
 
         cache_root = root / "cache"
@@ -149,7 +160,21 @@ def seed_demo(
                 "profile": {
                     "parts": ["org", "domain", "env"],
                     "rest": "path",
-                    "target": f"s3-demo://{profile_bucket}/{{ref}}/{{domain}}/{{env}}/{{path}}",
+                    "target": f"s3-demo://{profile_bucket}/{{ref}}/{{org}}/{{domain}}/{{env}}/{{path}}",
+                    "ref": "main",
+                    "tenant": "org",
+                },
+                "model": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": f"s3-demo://{model_bucket}/{{ref}}/{{org}}/{{domain}}/{{env}}/{{path}}",
+                    "ref": "main",
+                    "tenant": "org",
+                },
+                "agent": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": f"s3-demo://{agent_bucket}/{{ref}}/{{org}}/{{domain}}/{{env}}/{{path}}",
                     "ref": "main",
                     "tenant": "org",
                 },
@@ -240,7 +265,7 @@ def seed_demo(
             },
             message="Seed enterprise base profile",
         )
-        write_profile(
+        child_profile_pin, _ = write_profile(
             cat,
             child_profile_uri,
             {
@@ -254,6 +279,54 @@ def seed_demo(
             message="Seed revenue portal child profile",
         )
         profiles_created = [base_profile_uri, child_profile_uri]
+
+        # 1c. Commit sample model:// and agent:// catalog manifests.
+        gpt_model_uri = f"model://{org}/eval/{env}/openai/gpt-4o-mini"
+        claude_model_uri = f"model://{org}/eval/{env}/anthropic/claude-haiku-4-5"
+        gpt_model_pin, _ = write_model(
+            cat,
+            gpt_model_uri,
+            {
+                "provider": "openai",
+                "pinned_model_id": "gpt-4o-mini-2024-07-18",
+                "backend": "litellm",
+                "endpoint": {"kind": "direct", "credential_ref": "env:OPENAI_API_KEY"},
+                "limits": {"max_context_tokens": 128000, "max_output_tokens": 16384},
+                "pricing_usd_per_1m": {"input": 0.15, "cached_input": 0.075, "output": 0.60},
+                "policy": {"allowed_envs": [env, "staging"], "data_classification_max": "confidential"},
+            },
+            message="Seed OpenAI GPT-4o mini model manifest",
+        )
+        write_model(
+            cat,
+            claude_model_uri,
+            {
+                "provider": "anthropic",
+                "pinned_model_id": "claude-haiku-4-5-20251001",
+                "backend": "litellm",
+                "endpoint": {"kind": "direct", "credential_ref": "env:ANTHROPIC_API_KEY"},
+                "limits": {"max_context_tokens": 200000, "max_output_tokens": 8192},
+                "pricing_usd_per_1m": {"input": 1.0, "cached_input": 0.1, "output": 5.0},
+                "policy": {"allowed_envs": [env, "staging", "prod"], "data_classification_max": "restricted"},
+            },
+            message="Seed Anthropic Claude Haiku 4.5 model manifest",
+        )
+        models_created = [gpt_model_uri, claude_model_uri]
+
+        analyst_agent_uri = f"agent://{org}/risk/{env}/revenue-analyst"
+        write_agent(
+            cat,
+            analyst_agent_uri,
+            {
+                "model": gpt_model_pin,
+                "system_prompt": "Summarize quarterly financial filings concisely with exact citations.",
+                "skills": [],
+                "tools": ["read_filing"],
+                "limits": {"max_turns": 6, "max_tokens": 4096},
+            },
+            message="Seed revenue-analyst agent manifest",
+        )
+        agents_created = [analyst_agent_uri]
 
         # 2. Register config-backed projects and legacy apps (primary project + revenue-assistant + built-in tours).
         credit_project_uri = f"project://{org}/risk/{env}/credit-qa"
@@ -404,6 +477,20 @@ def seed_demo(
 
         # 4. Run real provrun executions into fresh SQLite store and verify every single one.
         store = SqliteStore(db_path)
+        portal_app_uri = f"app://{org}/risk/{env}/credit-qa/portal"
+        store.upsert_app(
+            app_uri=portal_app_uri,
+            project_uri=credit_project_uri,
+            name="Credit Q&A Portal",
+            description="Draft analyst workbench serving credit-qa answers.",
+            owner="risk-ml@example.com",
+            profile_uri=child_profile_uri,
+            profile_pin=child_profile_pin,
+            surfaces=["react_app", "api"],
+            entrypoints=["POST /api/v1/runs"],
+            status="draft",
+        )
+        user_apps_created = [portal_app_uri]
         v1_report_pinned = f"{report_uri}?at={report_v1_pin.split('?at=', 1)[1]}"
 
         run_plan: list[dict[str, Any]] = [
@@ -749,7 +836,10 @@ def seed_demo(
             "cache_root": str(cache_root),
             "apps": apps_registered,
             "projects": projects_registered,
+            "user_apps": user_apps_created,
             "profiles": profiles_created,
+            "models": models_created,
+            "agents": agents_created,
             "experiments": experiments_created,
             "runs": run_ids,
             "verified_count": len(run_ids),
