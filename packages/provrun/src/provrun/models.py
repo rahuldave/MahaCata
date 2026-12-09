@@ -45,7 +45,7 @@ _MAX_SCHEME_VISITS = 2000
 _VALID_PROVIDERS = frozenset({"anthropic", "openai", "azure-foundry", "aws-bedrock", "gcp-vertex", "local"})
 _VALID_BACKENDS = frozenset({"litellm", "pydantic-ai"})
 _VALID_ENDPOINT_KINDS = frozenset({"direct", "azure_foundry", "bedrock", "vertex", "openai_compatible"})
-_VALID_CRED_PREFIXES = ("env:", "vault:", "role:")
+_VALID_CRED_PREFIXES = ("env:", "local-vault:", "azure-kv:", "vault:", "role:", "auth-file:")
 
 
 def _check_base_url(raw: Any, where: str) -> str | None:
@@ -74,7 +74,7 @@ def _check_opt_str(raw: Any, field_name: str, where: str) -> str | None:
 
 
 def _check_credential_ref(ref: Any, where: str) -> str | None:
-    """Reject raw secrets in credential_ref; allow only env:, vault:, role:, or None."""
+    """Reject raw secrets in credential_ref; allow only supported reference schemes or None."""
     if ref is None:
         return None
     if not isinstance(ref, str) or not ref.strip():
@@ -82,7 +82,8 @@ def _check_credential_ref(ref: Any, where: str) -> str | None:
     text = ref.strip()
     if not text.startswith(_VALID_CRED_PREFIXES) or len(text.split(":", 1)[1].strip()) == 0:
         raise RunSettingError(
-            f"{where}: credential_ref {text!r} must use env:<VAR>, vault:<KEY> or role:<ARN> (never a raw secret)"
+            f"{where}: credential_ref {text!r} must use env:, local-vault:, azure-kv:, vault:, role: "
+            "or auth-file: (never a raw secret)"
         )
     return text
 

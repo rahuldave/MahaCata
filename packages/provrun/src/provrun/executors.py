@@ -25,12 +25,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from provcat import Catalog, NotFound, ProvcatError
+from provcat import Catalog, NotFound, ProvcatError, parse as parse_uri
 from provevi import EvidenceStore, ProveviError, SqliteStore, open_store, read_bundle_file
 from provevi.sqlite import spec_sha256
 
 from .access import RunScope, StubBroker
 from .context import RunContext, default_runs_root, evidence_mode, new_run_id
+from .errors import RunSettingError
 from .resolve import ProvcatResolver
 from .runner import (
     _RUN_ID,
@@ -182,8 +183,12 @@ class DagRunExecutor(RunExecutor):
         project: str | None = None,  # Optional project:// URI override
         profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on sweep runs
         skip_existing: bool | None = None,  # Override spec.skip_existing when not None
+        max_parallel: int = 1,  # Maximum concurrent cells per topological wavefront (>= 1)
+        stage_all_outputs: bool = False,  # When True, stage every upstream /output/ file beyond response.txt
         on_cell: Callable[[Any], None] | None = None,  # Optional callback after each cell
     ) -> None:
+        if max_parallel < 1:
+            raise RunSettingError(f"max_parallel must be >= 1; got {max_parallel!r}")
         self.spec = spec
         self.catalog = catalog
         self.runs_root = runs_root
@@ -195,22 +200,27 @@ class DagRunExecutor(RunExecutor):
         self.project = project
         self.profile_pin = profile_pin
         self.skip_existing = skip_existing
+        self.max_parallel = max_parallel
+        self.stage_all_outputs = stage_all_outputs
         self.on_cell = on_cell
 
     async def execute(self) -> Any:  # SweepResult with coordinator dag_run_id and per-cell results
-        """Open a DAG coordinator run, execute topological cells as child runs, and seal the coordinator."""
+        """Open a DAG coordinator run, execute topological wavefront cells as child runs, and seal the coordinator."""
         from .sweep import (
             SweepCellResult,
             SweepResult,
             _find_existing_cell_run,
+            _parse_dep_ref,
             _resolve_run_folder,
             _run_cost_usd,
             _safe_response_path,
             topological_questions,
+            wavefront_questions,
         )
 
         spec = self.spec
         ordered_questions = topological_questions(spec.questions)
+        waves = wavefront_questions(spec.questions)
         eff_catalog = self.catalog if self.catalog is not None else Catalog.open()
         eff_store = (
             self.store if self.store is not None else (open_store(spec.settings.store) if spec.settings.store else None)
@@ -303,6 +313,7 @@ class DagRunExecutor(RunExecutor):
             from .models import ModelResolver
 
             mres = ModelResolver()
+            resolved_setups: list[dict[str, Any]] = []
             for setup in spec.setups:
                 resolved_agent = None
                 if setup.agent:
@@ -343,211 +354,359 @@ class DagRunExecutor(RunExecutor):
                     else (resolved_agent.output_schema if resolved_agent is not None else None)
                 )
                 agent_id = f"{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/{setup.name}"
-                for question in ordered_questions:
-                    dep_inputs: list[InputSpec] = []
-                    dep_allow: list[str] = []
-                    dep_run_ids: list[str] = []
-                    dep_error: str | None = None
+                resolved_setups.append(
+                    {
+                        "setup": setup,
+                        "resolved_agent": resolved_agent,
+                        "eff_model": eff_model,
+                        "eff_backend": eff_backend,
+                        "eff_setup_instructions": eff_setup_instructions,
+                        "eff_tools": eff_tools,
+                        "eff_skills": eff_skills,
+                        "eff_limits": eff_limits,
+                        "eff_output_schema": eff_output_schema,
+                        "agent_id": agent_id,
+                    }
+                )
 
-                    for dep_id in question.depends_on:
-                        upstream = by_setup_q.get((setup.name, dep_id))
-                        if upstream is None or upstream.status != "completed" or upstream.run_id is None:
-                            dep_error = f"upstream question {dep_id!r} did not complete"
-                            break
-                        dep_run_ids.append(upstream.run_id)
-                        if upstream.pinned_bundle:
-                            base, sep, qs = upstream.pinned_bundle.partition("?")
-                            if eff_bundle and upstream.run_id and not base.startswith(f"{eff_bundle}://"):
-                                base = (
-                                    f"{eff_bundle}://{spec.settings.org}/{spec.settings.domain}"
-                                    f"/{spec.settings.env}/{upstream.run_id}"
-                                )
-                            uri = f"{base.rstrip('/')}/output/response.txt{sep}{qs}"
-                            dep_inputs.append(InputSpec(uri=uri, name=f"{dep_id}_response.txt"))
-                            dep_allow.append(uri)
-                        elif upstream.output_path and spec.settings.env == "dev":
-                            uri = f"file://{upstream.output_path}"
-                            dep_inputs.append(InputSpec(uri=uri, name=f"{dep_id}_response.txt"))
-                            dep_allow.append(uri)
+            def _local_output_relpaths(out_path_str: str | None) -> list[str]:
+                """Return sorted relative file paths under local upstream output/ folder."""
+                if not out_path_str:
+                    return []
+                out_dir = Path(out_path_str).parent
+                if not out_dir.is_dir():
+                    return []
+                rels: list[str] = []
+                for p in sorted(out_dir.rglob("*")):
+                    if p.is_file() and not p.is_symlink():
+                        rels.append(p.relative_to(out_dir).as_posix())
+                return rels
+
+            def _pinned_output_relpaths(
+                base_uri: str, selector: Any, local_out_path: str | None
+            ) -> list[tuple[str, ...]]:
+                """List all output relative segment tuples from a pinned catalog bundle."""
+                root_uri = parse_uri(base_uri).child("output")
+                found: list[tuple[str, ...]] = []
+
+                def _walk(cur_uri: Any, rel_parts: tuple[str, ...]) -> None:
+                    """Recursively enumerate catalog entries under output/ using percent-encoded Uri.child()."""
+                    target = str(cur_uri.with_selector(selector)) if selector is not None else str(cur_uri)
+                    entries = eff_catalog.list(target)
+                    for entry in entries:
+                        name = entry.uri.segments[-1] if entry.uri.segments else ""
+                        if not name:
+                            continue
+                        next_parts = (*rel_parts, name)
+                        if entry.kind == "folder":
+                            _walk(cur_uri.child(name), next_parts)
                         else:
-                            dep_error = (
-                                f"upstream question {dep_id!r} has no committed bundle URI for depends_on staging"
+                            found.append(next_parts)
+
+                try:
+                    _walk(root_uri, ())
+                except NotFound:
+                    return [tuple(p.split("/")) for p in _local_output_relpaths(local_out_path)]
+                return sorted(set(found))
+
+            def _unique_staged_name(candidate: str, used: set[str], seed: str) -> str:
+                """Return a collision-free single-segment staged input name."""
+                safe = candidate.replace("/", "__").replace("\\", "__")
+                if safe not in used:
+                    used.add(safe)
+                    return safe
+                digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+                stem, dot, ext = safe.rpartition(".")
+                unique = f"{stem}_{digest}.{ext}" if dot and stem else f"{safe}_{digest}"
+                counter = 1
+                while unique in used:  # pragma: no cover - hash collision guard
+                    unique = f"{safe}_{digest}_{counter}"
+                    counter += 1
+                used.add(unique)
+                return unique
+
+            async def _execute_cell(sctx: dict[str, Any], question: Any) -> tuple[Any, int, int, int, int, int, float]:
+                """Execute or reuse one (setup, question) cell after its wavefront dependencies complete."""
+                setup = sctx["setup"]
+                resolved_agent = sctx["resolved_agent"]
+                eff_model = sctx["eff_model"]
+                eff_backend = sctx["eff_backend"]
+                eff_setup_instructions = sctx["eff_setup_instructions"]
+                eff_tools = sctx["eff_tools"]
+                eff_skills = sctx["eff_skills"]
+                eff_limits = sctx["eff_limits"]
+                eff_output_schema = sctx["eff_output_schema"]
+                agent_id = sctx["agent_id"]
+
+                dep_inputs: list[InputSpec] = []
+                dep_allow: list[str] = []
+                dep_run_ids: list[str] = []
+                dep_error: str | None = None
+                used_names: set[str] = {input_name(inp.uri, inp.name) for inp in question.inputs}
+
+                for dep_raw in question.depends_on:
+                    dep_setup_opt, dep_qid = _parse_dep_ref(dep_raw)
+                    dep_setup = dep_setup_opt if dep_setup_opt is not None else setup.name
+                    dep_label = f"{dep_setup}_{dep_qid}" if dep_setup_opt is not None else dep_qid
+                    upstream = by_setup_q.get((dep_setup, dep_qid))
+                    if upstream is None or upstream.status != "completed" or upstream.run_id is None:
+                        dep_error = f"upstream question {dep_raw!r} did not complete"
+                        break
+                    dep_run_ids.append(upstream.run_id)
+                    if upstream.pinned_bundle:
+                        parsed_pin = parse_uri(upstream.pinned_bundle)
+                        base = str(parsed_pin.without_selector())
+                        if eff_bundle and upstream.run_id and not base.startswith(f"{eff_bundle}://"):
+                            base = (
+                                f"{eff_bundle}://{spec.settings.org}/{spec.settings.domain}"
+                                f"/{spec.settings.env}/{upstream.run_id}"
                             )
-                            break
+                        output_root = parse_uri(base).child("output")
 
-                    if dep_error is not None:
-                        cell = SweepCellResult(
-                            setup=setup.name,
-                            model=eff_model,
-                            question=question.id,
-                            status="skipped_dependency",
-                            run_id=None,
-                            parent_run=dag_run_id,
-                            depends_on_runs=tuple(dep_run_ids),
-                            error=dep_error,
-                        )
-                        cells.append(cell)
-                        by_setup_q[(setup.name, question.id)] = cell
-                        skipped_dep += 1
-                        if self.on_cell is not None:
-                            self.on_cell(cell)
-                        continue
-
-                    all_inputs = [*question.inputs, *dep_inputs]
-                    eff_settings = dict(setup.settings)
-                    if question.mock_response is not None and eff_backend == "litellm" and not eff_tools:
-                        eff_settings["mock_response"] = question.mock_response
-
-                    agent_spec = AgentSpec(
-                        name=setup.name,
-                        backend=eff_backend,
-                        model=eff_model,
-                        prompt=question.prompt,
-                        instructions=(
-                            question.instructions if question.instructions is not None else eff_setup_instructions
-                        ),
-                        inputs=all_inputs,
-                        skills=eff_skills,
-                        tools=eff_tools,
-                        settings=eff_settings,
-                        limits=eff_limits,
-                        stream=setup.stream,
-                        output_schema=(
-                            question.output_schema if question.output_schema is not None else eff_output_schema
-                        ),
-                    )
-
-                    # Provenance-native cross-sweep gap-fill keyed on current pinned asset/input/skill revisions.
-                    reused: dict[str, Any] | None = None
-                    if eff_skip and isinstance(eff_store, SqliteStore):
-                        expected_inputs = tuple(
-                            [
-                                *((inp.uri, f"/input/{input_name(inp.uri, inp.name)}") for inp in all_inputs),
-                                *((sk, f"/skills/{input_name(sk, None)}") for sk in eff_skills),
-                            ]
-                        )
-                        gap_project = (
-                            project_record.uri
-                            if project_record is not None and project_record.uri.startswith("project://")
-                            else raw_project
-                        )
-                        gap_app = (
-                            app_instance_uri
-                            if app_instance_uri is not None
-                            else (
-                                project_record.uri
-                                if project_record is not None and project_record.uri.startswith("app://")
-                                else raw_app
+                        def _pinned_child_uri(parts: tuple[str, ...]) -> str:
+                            """Build a properly percent-encoded pinned child URI under output/."""
+                            u = output_root
+                            for seg in parts:
+                                u = u.child(seg)
+                            return (
+                                str(u.with_selector(parsed_pin.selector)) if parsed_pin.selector is not None else str(u)
                             )
-                        )
-                        reused = _find_existing_cell_run(
-                            eff_store,
-                            agent_id=agent_id,
-                            spec_hash=spec_sha256(agent_spec.to_dict()),
-                            experiment=eff_exp,
-                            app=gap_app,
-                            project=gap_project,
-                            profile_pin=eff_profile_pin,
-                            mode=resolved_mode,
-                            bundle_scheme=eff_bundle,
-                            parent_run=None,
-                            prompt=question.prompt,
-                            expected_inputs=expected_inputs,
-                            catalog=eff_catalog,
-                            env=spec.settings.env,
-                            agent_spec=agent_spec,
-                            expected_agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
-                            expected_agent_sha=resolved_agent.sha256 if resolved_agent is not None else None,
-                        )
 
-                    if reused is not None:
-                        rid = reused["run_id"]
-                        rfolder = (
-                            _resolve_run_folder(eff_store, rid, eff_root, confine_to_root=explicit_root)
-                            if isinstance(eff_store, SqliteStore)
-                            else None
-                        )
-                        resp_path = _safe_response_path(rfolder)
-                        c_usd = _run_cost_usd(eff_store, rid)
-                        if c_usd is not None:
-                            total_cost += c_usd
-                        cell = SweepCellResult(
-                            setup=setup.name,
-                            model=eff_model,
-                            question=question.id,
-                            status="completed",
-                            run_id=rid,
-                            skipped=True,
-                            parent_run=reused.get("parent_run"),
-                            depends_on_runs=tuple(reused.get("depends_on_runs") or dep_run_ids),
-                            pinned_bundle=reused.get("pinned_bundle"),
-                            output_path=str(resp_path) if resp_path is not None else None,
-                            cost_usd=c_usd,
-                        )
-                        cells.append(cell)
-                        by_setup_q[(setup.name, question.id)] = cell
-                        skipped += 1
-                        completed += 1
-                        if self.on_cell is not None:
-                            self.on_cell(cell)
-                        continue
+                        if self.stage_all_outputs:
+                            try:
+                                rel_tuples = _pinned_output_relpaths(base, parsed_pin.selector, upstream.output_path)
+                            except ProvcatError as exc:
+                                dep_error = f"failed to list pinned outputs for upstream question {dep_raw!r}: {exc}"
+                                break
+                            if ("response.txt",) in rel_tuples:
+                                uri = _pinned_child_uri(("response.txt",))
+                                st_name = _unique_staged_name(
+                                    f"{dep_label}_response.txt", used_names, f"{dep_setup}:{dep_qid}:response.txt"
+                                )
+                                dep_inputs.append(InputSpec(uri=uri, name=st_name))
+                                dep_allow.append(uri)
+                            for parts in rel_tuples:
+                                if parts == ("response.txt",):
+                                    continue
+                                rel_str = "/".join(parts)
+                                extra_uri = _pinned_child_uri(parts)
+                                st_name = _unique_staged_name(
+                                    f"{dep_label}__{rel_str}", used_names, f"{dep_setup}:{dep_qid}:{rel_str}"
+                                )
+                                dep_inputs.append(InputSpec(uri=extra_uri, name=st_name))
+                                dep_allow.append(extra_uri)
+                        else:
+                            uri = _pinned_child_uri(("response.txt",))
+                            st_name = _unique_staged_name(
+                                f"{dep_label}_response.txt", used_names, f"{dep_setup}:{dep_qid}:response.txt"
+                            )
+                            dep_inputs.append(InputSpec(uri=uri, name=st_name))
+                            dep_allow.append(uri)
+                    elif upstream.output_path and spec.settings.env == "dev":
+                        out_path = Path(upstream.output_path)
+                        if not self.stage_all_outputs or out_path.is_file():
+                            uri = out_path.as_uri()
+                            st_name = _unique_staged_name(
+                                f"{dep_label}_response.txt", used_names, f"{dep_setup}:{dep_qid}:response.txt"
+                            )
+                            dep_inputs.append(InputSpec(uri=uri, name=st_name))
+                            dep_allow.append(uri)
+                        if self.stage_all_outputs:
+                            out_dir = out_path.parent
+                            for rel in _local_output_relpaths(upstream.output_path):
+                                if rel == "response.txt":
+                                    continue
+                                extra_uri = (out_dir / rel).as_uri()
+                                st_name = _unique_staged_name(
+                                    f"{dep_label}__{rel}", used_names, f"{dep_setup}:{dep_qid}:{rel}"
+                                )
+                                dep_inputs.append(InputSpec(uri=extra_uri, name=st_name))
+                                dep_allow.append(extra_uri)
+                    else:
+                        dep_error = f"upstream question {dep_raw!r} has no committed bundle URI for depends_on staging"
+                        break
 
-                    allow_list = list(spec.settings.allow) + dep_allow
-                    child_run_id = make_child_run_id(dag_run_id, setup.name, question.id)
-                    outcome = await SingleRunExecutor(
-                        agent_spec,
-                        catalog=eff_catalog,
-                        runs_root=eff_root,
-                        org=spec.settings.org,
-                        domain=spec.settings.domain,
-                        env=spec.settings.env,
-                        actor=spec.settings.actor,
-                        mode=eff_mode,
-                        bundle_scheme=eff_bundle,
-                        store=eff_store,
-                        policy=self.policy,
-                        telemetry=spec.telemetry,
-                        experiment=spec.experiment,
-                        app=raw_app,
-                        project=raw_project,
-                        profile_pin=eff_profile_pin,
-                        allow=allow_list,
-                        parent_run=dag_run_id,
-                        run_id=child_run_id,
-                        depends_on_runs=dep_run_ids or None,
-                        agent_uri=resolved_agent.uri if resolved_agent is not None else None,
-                        agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
-                        agent_sha256=resolved_agent.sha256 if resolved_agent is not None else None,
-                    ).execute()
-                    executed += 1
-                    resp_path = _safe_response_path(outcome.folder)
-                    c_usd = _run_cost_usd(eff_store, outcome.run_id)
-                    if c_usd is not None:
-                        total_cost += c_usd
+                if dep_error is not None:
                     cell = SweepCellResult(
                         setup=setup.name,
                         model=eff_model,
                         question=question.id,
-                        status=outcome.status,
-                        run_id=outcome.run_id,
-                        skipped=False,
+                        status="skipped_dependency",
+                        run_id=None,
                         parent_run=dag_run_id,
                         depends_on_runs=tuple(dep_run_ids),
-                        pinned_bundle=outcome.bundle.pinned,
+                        error=dep_error,
+                    )
+                    return cell, 0, 0, 0, 0, 1, 0.0
+
+                all_inputs = [*question.inputs, *dep_inputs]
+                eff_settings = dict(setup.settings)
+                if question.mock_response is not None and eff_backend == "litellm" and not eff_tools:
+                    eff_settings["mock_response"] = question.mock_response
+
+                agent_spec = AgentSpec(
+                    name=setup.name,
+                    backend=eff_backend,
+                    model=eff_model,
+                    prompt=question.prompt,
+                    instructions=(
+                        question.instructions if question.instructions is not None else eff_setup_instructions
+                    ),
+                    inputs=all_inputs,
+                    skills=eff_skills,
+                    tools=eff_tools,
+                    settings=eff_settings,
+                    limits=eff_limits,
+                    stream=setup.stream,
+                    output_schema=(question.output_schema if question.output_schema is not None else eff_output_schema),
+                )
+
+                # Provenance-native cross-sweep gap-fill keyed on current pinned asset/input/skill revisions.
+                reused: dict[str, Any] | None = None
+                if eff_skip and isinstance(eff_store, SqliteStore):
+                    expected_inputs = tuple(
+                        [
+                            *((inp.uri, f"/input/{input_name(inp.uri, inp.name)}") for inp in all_inputs),
+                            *((sk, f"/skills/{input_name(sk, None)}") for sk in eff_skills),
+                        ]
+                    )
+                    gap_project = (
+                        project_record.uri
+                        if project_record is not None and project_record.uri.startswith("project://")
+                        else raw_project
+                    )
+                    gap_app = (
+                        app_instance_uri
+                        if app_instance_uri is not None
+                        else (
+                            project_record.uri
+                            if project_record is not None and project_record.uri.startswith("app://")
+                            else raw_app
+                        )
+                    )
+                    reused = _find_existing_cell_run(
+                        eff_store,
+                        agent_id=agent_id,
+                        spec_hash=spec_sha256(agent_spec.to_dict()),
+                        experiment=eff_exp,
+                        app=gap_app,
+                        project=gap_project,
+                        profile_pin=eff_profile_pin,
+                        mode=resolved_mode,
+                        bundle_scheme=eff_bundle,
+                        parent_run=None,
+                        prompt=question.prompt,
+                        expected_inputs=expected_inputs,
+                        catalog=eff_catalog,
+                        env=spec.settings.env,
+                        agent_spec=agent_spec,
+                        expected_agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
+                        expected_agent_sha=resolved_agent.sha256 if resolved_agent is not None else None,
+                    )
+
+                if reused is not None:
+                    rid = reused["run_id"]
+                    rfolder = (
+                        _resolve_run_folder(eff_store, rid, eff_root, confine_to_root=explicit_root)
+                        if isinstance(eff_store, SqliteStore)
+                        else None
+                    )
+                    resp_path = _safe_response_path(rfolder)
+                    c_usd = _run_cost_usd(eff_store, rid)
+                    cell = SweepCellResult(
+                        setup=setup.name,
+                        model=eff_model,
+                        question=question.id,
+                        status="completed",
+                        run_id=rid,
+                        skipped=True,
+                        parent_run=reused.get("parent_run"),
+                        depends_on_runs=tuple(reused.get("depends_on_runs") or dep_run_ids),
+                        pinned_bundle=reused.get("pinned_bundle"),
                         output_path=str(resp_path) if resp_path is not None else None,
                         cost_usd=c_usd,
-                        error=(
-                            f"{outcome.error.__class__.__name__}: {outcome.error}"
-                            if outcome.error is not None
-                            else None
-                        ),
                     )
+                    return cell, 0, 1, 1, 0, 0, float(c_usd or 0.0)
+
+                allow_list = list(spec.settings.allow) + dep_allow
+                child_run_id = make_child_run_id(dag_run_id, setup.name, question.id)
+                outcome = await SingleRunExecutor(
+                    agent_spec,
+                    catalog=eff_catalog,
+                    runs_root=eff_root,
+                    org=spec.settings.org,
+                    domain=spec.settings.domain,
+                    env=spec.settings.env,
+                    actor=spec.settings.actor,
+                    mode=eff_mode,
+                    bundle_scheme=eff_bundle,
+                    store=eff_store,
+                    policy=self.policy,
+                    telemetry=spec.telemetry,
+                    experiment=spec.experiment,
+                    app=raw_app,
+                    project=raw_project,
+                    profile_pin=eff_profile_pin,
+                    allow=allow_list,
+                    parent_run=dag_run_id,
+                    run_id=child_run_id,
+                    depends_on_runs=dep_run_ids or None,
+                    agent_uri=resolved_agent.uri if resolved_agent is not None else None,
+                    agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
+                    agent_sha256=resolved_agent.sha256 if resolved_agent is not None else None,
+                ).execute()
+                resp_path = _safe_response_path(outcome.folder)
+                c_usd = _run_cost_usd(eff_store, outcome.run_id)
+                cell = SweepCellResult(
+                    setup=setup.name,
+                    model=eff_model,
+                    question=question.id,
+                    status=outcome.status,
+                    run_id=outcome.run_id,
+                    skipped=False,
+                    parent_run=dag_run_id,
+                    depends_on_runs=tuple(dep_run_ids),
+                    pinned_bundle=outcome.bundle.pinned,
+                    output_path=str(resp_path) if resp_path is not None else None,
+                    cost_usd=c_usd,
+                    error=(
+                        f"{outcome.error.__class__.__name__}: {outcome.error}" if outcome.error is not None else None
+                    ),
+                )
+                comp_inc = 1 if outcome.status == "completed" else 0
+                fail_inc = 0 if outcome.status == "completed" else 1
+                return cell, 1, 0, comp_inc, fail_inc, 0, float(c_usd or 0.0)
+
+            for wave in waves:
+                wave_pairs = [(sctx, q) for sctx in resolved_setups for q in wave]
+                if self.max_parallel <= 1:
+                    wave_results = [await _execute_cell(sctx, q) for sctx, q in wave_pairs]
+                else:
+                    sem = asyncio.Semaphore(self.max_parallel)
+
+                    async def _guarded(sctx: dict[str, Any], q: Any) -> tuple[Any, int, int, int, int, int, float]:
+                        """Bound concurrent cells inside one wavefront with semaphore."""
+                        async with sem:
+                            return await _execute_cell(sctx, q)
+
+                    tasks = [asyncio.create_task(_guarded(sctx, q)) for sctx, q in wave_pairs]
+                    try:
+                        wave_results = list(await asyncio.gather(*tasks))
+                    except BaseException:
+                        for task in tasks:
+                            if not task.done():
+                                task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        raise
+                for cell, ex_i, sk_i, cp_i, fl_i, sd_i, cost_i in wave_results:
                     cells.append(cell)
-                    by_setup_q[(setup.name, question.id)] = cell
-                    if outcome.status == "completed":
-                        completed += 1
-                    else:
-                        failed += 1
+                    by_setup_q[(cell.setup, cell.question)] = cell
+                    executed += ex_i
+                    skipped += sk_i
+                    completed += cp_i
+                    failed += fl_i
+                    skipped_dep += sd_i
+                    total_cost += cost_i
                     if self.on_cell is not None:
                         self.on_cell(cell)
         except BaseException as exc:

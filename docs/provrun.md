@@ -66,8 +66,9 @@ To call another model, change `model` in the run file, and set the key of its pr
 
 | Command | What it does |
 |---|---|
-| `provr run RUNFILE` | Runs the agent in a run file, or validates and prints resolved pins with `--dry-run`, as JSON. |
-| `provr sweep SWEEPFILE` | Runs a cartesian setups, models and `depends_on` question DAG sweep, reusing matching completed runs in SQLite by default. |
+| `provr run RUNFILE` | Runs the agent in a run file through `LocalProcessOrchestrator`, or validates and prints resolved pins with `--dry-run`, as JSON. |
+| `provr sweep SWEEPFILE` | Runs a cartesian setups, models and `depends_on` question DAG sweep through `LocalProcessOrchestrator`, reusing matching completed runs in SQLite by default. |
+| `provr executions list\|show\|cancel\|reconcile` | Lists, inspects, cancels or reconciles execution handles persisted in sibling `executions.db`. |
 | `provr lint SWEEPFILE` | Validates a sweep file's YAML syntax, question DAG and optional catalog references without calling any model (`--config`, `--tenant`, `--json`). |
 | `provr dag SWEEPFILE` | Renders a sweep file's question dependency graph as Mermaid (default), numbered text or JSON (`--format mermaid\|text\|json`). |
 | `provr rerun-spec RUN_ID` | Reconstructs a validated runnable `run.yaml` (or JSON with `--json`) from a recorded leaf run's `run_created` event and staged inputs. |
@@ -99,12 +100,16 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | `--parent-run RUN_ID` | The run that started this one. It must be in the same evidence store, and `run_created` records it. |
 | `--mock-response TEXT` | Injects `mock_response` into the agent's `settings` for offline deterministic runs without editing the run file. |
 | `--dry-run` | Validates the run file, backend, model, `prompt://` assets, inputs, skills, project, app, experiment and profile pins through the catalog without running the model or making a run folder, and prints the resolved summary as JSON. |
+| `--executions-db PATH` | Path to the sibling `executions.db` registry. Defaults to `PROVEVI_EXECUTIONS_DB`, alongside the SQLite evidence store, or under the runs root. |
+| `--isolated` | Runs the execution in an isolated subprocess worker with an allowlisted environment that strips ambient credentials. |
 
-`provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--project`, `--app`, `--profile-pin` and `--no-skip-existing` after the sweep file. `--profile-pin` is recorded on both the coordinator run and every cell run. A 5-segment `--app` URI auto-resolves its parent project the same way as `provr run`. The command prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
+`provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--project`, `--app`, `--profile-pin`, `--no-skip-existing`, `--max-parallel N`, `--executions-db PATH` and `--isolated` after the sweep file. `--max-parallel` bounds concurrent cells inside each topological wavefront (default `1`). `--profile-pin` is recorded on both the coordinator run and every cell run. A 5-segment `--app` URI auto-resolves its parent project the same way as `provr run`. The command prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
+
+`provr executions list`, `show EXEC_ID`, `cancel EXEC_ID` and `reconcile` inspect and manage handles recorded in `executions.db`. Each subcommand accepts `--executions-db`, `--store`, `--runs` and `--json`. `list` also accepts `--status`, `--kind` and `--limit`. `reconcile` marks active local handles whose process ID has exited as `failed`.
 
 `provr lint` checks YAML syntax and DAG acyclicity on disk, and checks catalog references when `--config` or `--tenant` is passed. It exits 0 when no errors are found and 1 otherwise. `provr rerun-spec` refuses `run_kind="dag"` coordinator runs and validates the emitted `run.yaml` through `RunFile.from_dict()`. In `dev`, reconstructed inputs keep their pinned URIs when recorded, while other environments keep logical URIs.
 
-`provr judge` requires a SQLite store (from `--store`, `PROVEVI_STORE` or `PROVUI_EVIDENCE_DB`) and at least one target `RUN` or `--experiment URI`. Pass `--kind` (`code`, `rubric`, `reference`, `agentic` or `elo`), or omit it to infer the kind from the evaluator flags. All non-`elo` kinds require `--metric NAME`, and all kinds accept `--rubric`, `--actor`, `--scale-min`, `--scale-max`, `--backend`, `--instructions`, `--mock-response`, `--config` and `--tenant`.
+`provr judge` requires a SQLite store (from `--store`, `PROVEVI_STORE` or `PROVUI_EVIDENCE_DB`) and at least one target `RUN` or `--experiment URI`. Pass `--kind` (`code`, `rubric`, `reference`, `agentic` or `elo`), or omit it to infer the kind from the evaluator flags. All non-`elo` kinds require `--metric NAME`, and all kinds accept `--rubric`, `--actor`, `--scale-min`, `--scale-max`, `--backend`, `--instructions`, `--mock-response`, `--config`, `--tenant` and `--executions-db`. Each judge pass is recorded as a `judge_pass` handle in `executions.db`.
 
 - **`code`:** takes one of `--contains SUBSTRING`, `--regex PATTERN` or `--code-file PATH`. A `--code-file` Python file defines either `judge(...)` (receiving only the keyword parameters its signature accepts from response, question, file, context, reference_answer, trace, eval_criteria and config) or `evaluate(text, row)`. With `--code-file`, optional `--reference-text`, `--reference-uri` or `--answers-prefix` loads the reference answer.
 - **`rubric`:** grades each run against `--rubric` using `--model`.
@@ -299,12 +304,28 @@ A run file has two required sections, and four optional ones:
 | `output_schema` | Optional JSON Schema mapping for structured output on `litellm`. LiteLLM passes `response_format` when unset and records `output_schema_valid` after validating the parsed JSON against the schema. |
 | `skills` | Optional list of `skill://` catalog URIs staged read-only at `/skills/<name>`. |
 
+### Orchestrator and SecretsManager
+
+`Orchestrator` in `provrun.orchestrator` is the shared control plane for submitting, tracking, streaming, cancelling and reconciling executions. `LocalProcessOrchestrator` implements two local topologies:
+
+- `in_process` runs an async callable in the current event loop and records its lifecycle in the sibling SQLite registry (`executions.db`).
+- `subprocess` serializes an `ExecutionPlan` payload and spawns `python -m provrun.orchestrator_worker` in a clean process group with an allowlisted environment. Ambient host secrets such as `OPENAI_API_KEY` are stripped unless leased explicitly through `RuntimeConfig.credential_refs` or listed in `RuntimeConfig.env_allowlist`.
+
+Mutable execution state (`ExecutionHandle` rows and NDJSON event logs) lives in `executions.db`, separate from immutable `provevi` evidence (`evidence.db`). `default_executions_db()` resolves `PROVEVI_EXECUTIONS_DB`, then places `executions.db` beside `PROVEVI_STORE`, and otherwise falls back to the runs root.
+
+`SecretsManager` in `provrun.secrets` resolves credential references strictly on the host into time-bounded `SecretLease` handles whose `repr()` and `redacted_dict()` never expose secret values. Supported schemes are `env:`, `local-vault:`, `azure-kv:`, `vault:`, `role:` and `auth-file:`:
+
+- `LocalEnvSecretsManager` resolves `env:<VAR>` from the host environment and validates `auth-file:<HOST_PATH>[->/container/path]` read-only mounts under explicit `allowed_auth_roots`. `LocalProcessOrchestrator` refuses `auth-file:` mount leases because only container orchestrators bind-mount paths.
+- `LocalEncryptedSecretsManager` stores and decrypts `local-vault:<KEY>` secrets in an atomic `0600` file protected with `scrypt` and Encrypt-then-MAC (`HMAC-SHA256`).
+- `AzureKeyVaultSecretsManager` provides the `azure-kv:<VAULT>/<SECRET>` seam backed by Azure Key Vault or an injected client factory.
+- `ChainedSecretsManager` and `default_secrets_manager()` route references across configured backends in order.
+
 ### Executors and catalog asset URIs
 
 Every `provrun` execution flows through a `RunExecutor` subclass in `provrun.executors`:
 
 - `SingleRunExecutor` executes one agent run and records `run_kind="agent"`.
-- `DagRunExecutor` opens one coordinator run (`run_kind="dag"`) and executes each child node with a dot-free child run ID `<parent>.<setup_slug>.<node_slug>` and explicit `depends_on_runs` edges.
+- `DagRunExecutor` opens one coordinator run (`run_kind="dag"`), groups questions into topological wavefronts (`wavefront_questions()`), bounds concurrent cells per wavefront with `max_parallel`, supports cross-setup `depends_on` references (`setup_name:question_id`) and can stage every upstream `/output/` artifact when `stage_all_outputs=True`.
 - `JudgeExecutor` (`CodeJudge`, `RubricJudge`, `ReferenceJudge`, `AgenticJudge` and `EloJudge`) scores target runs or pairwise matches and writes structured assessments or Elo votes to `provevi`.
 
 `ModelResolver` in `provrun.models` resolves `model://`, `agent://`, `prompt://` and `skill://` URIs from the catalog, applies offline pricing overrides and stages read-only `/skills` assets. `lint_sweep_spec()` validates a sweep YAML spec before execution without calling any model.

@@ -1,0 +1,518 @@
+"""Host-side SecretsManager abstraction for resolving credential references without ambient secrets.
+
+Secrets are resolved strictly on the host into time-bounded `SecretLease` objects whose
+`repr()` and `redacted_dict()` never expose raw secret values. Supported schemes are
+`env:`, `local-vault:`, `azure-kv:`, `vault:`, `role:` and `auth-file:`.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets as std_secrets
+import tempfile
+import uuid
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from .errors import ProvrunError
+
+__all__ = [
+    "AzureKeyVaultSecretsManager",
+    "ChainedSecretsManager",
+    "LocalEncryptedSecretsManager",
+    "LocalEnvSecretsManager",
+    "SecretError",
+    "SecretLease",
+    "SecretsManager",
+    "VALID_CREDENTIAL_SCHEMES",
+    "default_secrets_manager",
+    "parse_credential_ref",
+]
+
+VALID_CREDENTIAL_SCHEMES: frozenset[str] = frozenset({"env", "local-vault", "azure-kv", "vault", "role", "auth-file"})
+_VAULT_VERSION = 1
+_AZURE_VAULT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{1,22}[A-Za-z0-9]$")
+_AZURE_SECRET_RE = re.compile(r"^[A-Za-z0-9-]+$")
+
+
+class SecretError(ProvrunError):
+    """Raised when a credential reference is invalid, missing or cannot be decrypted."""
+
+
+def parse_credential_ref(
+    ref: str,  # Credential reference string such as env:OPENAI_API_KEY or local-vault:openai
+) -> tuple[str, str]:  # (scheme, target) pair with whitespace trimmed
+    """Parse and validate a `scheme:target` credential reference."""
+    if not isinstance(ref, str) or ":" not in ref:
+        raise SecretError(f"invalid credential reference {ref!r}; expected <scheme>:<target>")
+    scheme, target = ref.split(":", 1)
+    scheme = scheme.strip().lower()
+    target = target.strip()
+    if scheme not in VALID_CREDENTIAL_SCHEMES or not target:
+        allowed = ", ".join(sorted(VALID_CREDENTIAL_SCHEMES))
+        raise SecretError(f"unsupported credential reference {ref!r}; scheme must be one of {allowed}")
+    return scheme, target
+
+
+def _lease_expiry(ttl_seconds: int) -> str:
+    """Compute an ISO-8601 UTC expiry timestamp ttl_seconds from now."""
+    if ttl_seconds < 1:
+        raise SecretError(f"ttl_seconds must be >= 1; got {ttl_seconds!r}")
+    return (datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@dataclass(frozen=True)
+class SecretLease:
+    """Time-bounded, redacted handle carrying resolved host credentials or read-only auth mounts."""
+
+    ref: str  # Original credential_ref URI (never contains raw secret values)
+    scheme: str  # Scheme portion of ref (env, local-vault, azure-kv, auth-file, ...)
+    env_vars: Mapping[str, str] = field(default_factory=dict)  # Resolved env variables to inject
+    mount_paths: tuple[tuple[Path, str], ...] = ()  # Read-only (host_path, container_target) mounts
+    expires_at: str | None = None  # ISO-8601 UTC expiry timestamp
+    backend: str = ""  # Name of the SecretsManager that issued this lease
+    lease_id: str = field(default_factory=lambda: f"lease-{uuid.uuid4().hex[:12]}")  # Unique lease identifier
+    metadata: Mapping[str, Any] = field(default_factory=dict)  # Non-secret audit metadata
+
+    def __repr__(self) -> str:
+        """Return a safe representation that never exposes secret values."""
+        keys = sorted(self.env_vars)
+        targets = [t for _, t in self.mount_paths]
+        return (
+            f"SecretLease(lease_id={self.lease_id!r}, ref={self.ref!r}, backend={self.backend!r}, "
+            f"env_keys={keys!r}, mount_targets={targets!r}, expires_at={self.expires_at!r})"
+        )
+
+    def redacted_dict(self) -> dict[str, Any]:  # JSON-safe audit summary without secret values
+        """Return a JSON-safe audit summary without any secret values."""
+        return {
+            "lease_id": self.lease_id,
+            "ref": self.ref,
+            "scheme": self.scheme,
+            "backend": self.backend,
+            "env_keys": sorted(self.env_vars),
+            "mount_targets": [target for _, target in self.mount_paths],
+            "expires_at": self.expires_at,
+            "metadata": dict(self.metadata),
+        }
+
+
+class SecretsManager(ABC):
+    """Abstract host-side manager that resolves credential references into SecretLease objects."""
+
+    name: str = "secrets"
+
+    @abstractmethod
+    def supports(
+        self,
+        ref: str,  # Credential reference string to check
+    ) -> bool:  # True when this manager handles the reference scheme
+        """Return True when this manager can resolve ref."""
+
+    @abstractmethod
+    def resolve(
+        self,
+        ref: str,  # Credential reference URI (for example env:OPENAI_API_KEY)
+        *,
+        target_env: str | None = None,  # Optional environment variable name to bind the secret under
+        ttl_seconds: int = 900,  # Lease lifetime in seconds
+    ) -> SecretLease:  # Time-bounded SecretLease carrying env_vars or mount_paths
+        """Resolve ref into a time-bounded SecretLease or raise SecretError."""
+
+    def revoke(
+        self,
+        lease: SecretLease,  # Lease previously returned by resolve()
+    ) -> None:  # Nothing
+        """Revoke a lease when backed by dynamic credentials (no-op for static leases)."""
+
+
+class LocalEnvSecretsManager(SecretsManager):
+    """Resolve `env:<VAR>` from a host environment mapping and `auth-file:<PATH>` as a read-only mount."""
+
+    name = "local_env"
+
+    def __init__(
+        self,
+        environ: Mapping[str, str] | None = None,  # Optional environment mapping; None reads os.environ
+        *,
+        allowed_auth_roots: Sequence[Path] | None = None,  # Optional allowed host roots for auth-file: mounts
+    ) -> None:
+        self._environ = environ
+        self._allowed_auth_roots = tuple(Path(p).expanduser().resolve() for p in (allowed_auth_roots or ()))
+
+    def supports(
+        self,
+        ref: str,  # Credential reference string to check
+    ) -> bool:  # True for env: and auth-file: references
+        """Return True for `env:` and `auth-file:` credential references."""
+        try:
+            scheme, _ = parse_credential_ref(ref)
+        except SecretError:
+            return False
+        return scheme in {"env", "auth-file"}
+
+    def resolve(
+        self,
+        ref: str,  # Credential reference string (env:<VAR> or auth-file:<PATH>)
+        *,
+        target_env: str | None = None,  # Optional env variable name overriding the default target
+        ttl_seconds: int = 900,  # Lease lifetime in seconds
+    ) -> SecretLease:  # Time-bounded SecretLease carrying env_vars or read-only mount_paths
+        """Resolve an `env:` variable or validate a host `auth-file:` path for read-only mounting."""
+        scheme, target = parse_credential_ref(ref)
+        expires = _lease_expiry(ttl_seconds)
+        if scheme == "env":
+            env = os.environ if self._environ is None else self._environ
+            val = env.get(target)
+            if not val:
+                raise SecretError(f"environment variable {target!r} for {ref!r} is not set or empty")
+            env_key = target_env.strip() if isinstance(target_env, str) and target_env.strip() else target
+            return SecretLease(
+                ref=ref,
+                scheme=scheme,
+                env_vars={env_key: val},
+                expires_at=expires,
+                backend=self.name,
+            )
+        if scheme == "auth-file":
+            host_spec, _, container_target = target.partition("->")
+            host_spec = host_spec.strip()
+            if not host_spec:
+                raise SecretError(f"auth-file path for {ref!r} is empty")
+            if not self._allowed_auth_roots:
+                raise SecretError(
+                    f"auth-file resolution for {ref!r} requires explicit allowed_auth_roots on LocalEnvSecretsManager"
+                )
+            host_path = Path(host_spec).expanduser().resolve()
+            if not host_path.is_file():
+                raise SecretError(f"auth-file path for {ref!r} does not exist or is not a regular file")
+            if not any(host_path.is_relative_to(root) for root in self._allowed_auth_roots):
+                raise SecretError(f"auth-file path for {ref!r} is outside allowed_auth_roots")
+            mount_target = container_target.strip() or f"/run/secrets/{host_path.name}"
+            if (
+                not mount_target.startswith("/")
+                or "\\" in mount_target
+                or any(ord(ch) < 32 for ch in mount_target)
+                or ".." in PurePosixPath(mount_target).parts
+            ):
+                raise SecretError(
+                    f"auth-file container target {mount_target!r} must be a normalized absolute POSIX path without '..'"
+                )
+            return SecretLease(
+                ref=ref,
+                scheme=scheme,
+                mount_paths=((host_path, mount_target),),
+                expires_at=expires,
+                backend=self.name,
+                metadata={"read_only": True},
+            )
+        raise SecretError(f"{self.name} does not support {ref!r}")
+
+
+def _derive_keys(passphrase: str, salt: bytes) -> tuple[bytes, bytes]:
+    """Derive independent 32-byte encryption and MAC keys from passphrase and salt using scrypt."""
+    raw = hashlib.scrypt(passphrase.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=64)
+    return raw[:32], raw[32:]
+
+
+def _ctr_xor(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    """Apply a SHA-256 counter-mode keystream XOR to data."""
+    out = bytearray(len(data))
+    counter = 0
+    pos = 0
+    while pos < len(data):
+        block = hashlib.sha256(key + nonce + counter.to_bytes(8, "big")).digest()
+        chunk = data[pos : pos + len(block)]
+        for idx, b in enumerate(chunk):
+            out[pos + idx] = b ^ block[idx]
+        pos += len(chunk)
+        counter += 1
+    return bytes(out)
+
+
+class LocalEncryptedSecretsManager(SecretsManager):
+    """Encrypted local file vault resolving `local-vault:<KEY>` with scrypt and Encrypt-then-MAC."""
+
+    name = "local_encrypted"
+
+    def __init__(
+        self,
+        vault_path: str | Path,  # Path to the encrypted JSON vault file (saved with 0600 permissions)
+        passphrase: str,  # Master passphrase used to derive encryption and authentication keys
+    ) -> None:
+        if not isinstance(passphrase, str) or not passphrase:
+            raise SecretError("vault passphrase must be a non-empty string")
+        self.vault_path = Path(vault_path).expanduser().resolve()
+        self._passphrase = passphrase
+
+    def supports(
+        self,
+        ref: str,  # Credential reference string to check
+    ) -> bool:  # True for local-vault: references
+        """Return True for `local-vault:` credential references."""
+        try:
+            scheme, _ = parse_credential_ref(ref)
+        except SecretError:
+            return False
+        return scheme == "local-vault"
+
+    def _read_all(self) -> dict[str, str]:
+        """Decrypt and return all secrets stored in vault_path, or {} if the vault does not exist yet."""
+        if not self.vault_path.exists():
+            return {}
+        try:
+            envelope = json.loads(self.vault_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SecretError(f"cannot read encrypted vault: {exc}") from exc
+        if not isinstance(envelope, dict) or envelope.get("v") != _VAULT_VERSION:
+            raise SecretError("encrypted vault has an unsupported format or version")
+        try:
+            salt = base64.b64decode(envelope["salt"])
+            nonce = base64.b64decode(envelope["nonce"])
+            ciphertext = base64.b64decode(envelope["ciphertext"])
+            mac = base64.b64decode(envelope["mac"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SecretError("encrypted vault is missing required cryptographic fields") from exc
+        enc_key, mac_key = _derive_keys(self._passphrase, salt)
+        expected_mac = hmac.new(mac_key, salt + nonce + ciphertext, hashlib.sha256).digest()
+        if not hmac.compare_digest(expected_mac, mac):
+            raise SecretError("encrypted vault authentication failed (wrong passphrase or tampered file)")
+        plaintext = _ctr_xor(enc_key, nonce, ciphertext)
+        try:
+            data = json.loads(plaintext.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:  # pragma: no cover - post-MAC corruption guard
+            raise SecretError("encrypted vault payload is corrupt") from exc
+        if not isinstance(data, dict):  # pragma: no cover - post-MAC type guard
+            raise SecretError("encrypted vault payload must be a mapping")
+        return {str(k): str(v) for k, v in data.items()}
+
+    def _write_all(self, data: Mapping[str, str]) -> None:
+        """Encrypt data with a fresh salt and nonce and atomically write vault_path with 0600 mode."""
+        self.vault_path.parent.mkdir(parents=True, exist_ok=True)
+        salt = std_secrets.token_bytes(16)
+        nonce = std_secrets.token_bytes(16)
+        enc_key, mac_key = _derive_keys(self._passphrase, salt)
+        plaintext = json.dumps(dict(data), sort_keys=True).encode("utf-8")
+        ciphertext = _ctr_xor(enc_key, nonce, plaintext)
+        mac = hmac.new(mac_key, salt + nonce + ciphertext, hashlib.sha256).digest()
+        envelope = {
+            "v": _VAULT_VERSION,
+            "salt": base64.b64encode(salt).decode("ascii"),
+            "nonce": base64.b64encode(nonce).decode("ascii"),
+            "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+            "mac": base64.b64encode(mac).decode("ascii"),
+        }
+        fd, tmp_name = tempfile.mkstemp(prefix=".vault-", dir=str(self.vault_path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(envelope, fh, indent=2, sort_keys=True)
+            os.replace(tmp_path, self.vault_path)
+            os.chmod(self.vault_path, 0o600)
+        except BaseException:  # pragma: no cover - atomic write cleanup guard
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def set_secret(
+        self,
+        key: str,  # Secret key name (stored under local-vault:<key>)
+        value: str,  # Secret value to encrypt at rest
+    ) -> None:  # Nothing
+        """Store or update one secret in the local encrypted vault."""
+        clean_key = key.strip()
+        if not clean_key or not isinstance(value, str) or not value:
+            raise SecretError("secret key and value must be non-empty strings")
+        data = self._read_all()
+        data[clean_key] = value
+        self._write_all(data)
+
+    def delete_secret(
+        self,
+        key: str,  # Secret key name to remove
+    ) -> bool:  # True if the key existed and was removed
+        """Remove one secret key from the local encrypted vault."""
+        data = self._read_all()
+        if key not in data:
+            return False
+        del data[key]
+        self._write_all(data)
+        return True
+
+    def list_keys(self) -> list[str]:  # Sorted secret key names (never values)
+        """Return the sorted list of secret key names stored in the vault."""
+        return sorted(self._read_all())
+
+    def resolve(
+        self,
+        ref: str,  # Credential reference shaped local-vault:<KEY>
+        *,
+        target_env: str | None = None,  # Optional env variable name overriding the default target
+        ttl_seconds: int = 900,  # Lease lifetime in seconds
+    ) -> SecretLease:  # Time-bounded SecretLease carrying decrypted secret env var
+        """Decrypt and lease one `local-vault:<KEY>` secret."""
+        scheme, target = parse_credential_ref(ref)
+        if scheme != "local-vault":
+            raise SecretError(f"{self.name} does not support {ref!r}")
+        data = self._read_all()
+        if target not in data:
+            raise SecretError(f"secret {target!r} was not found in local encrypted vault")
+        env_key = (
+            target_env.strip()
+            if isinstance(target_env, str) and target_env.strip()
+            else target.upper().replace("/", "_").replace("-", "_")
+        )
+        return SecretLease(
+            ref=ref,
+            scheme=scheme,
+            env_vars={env_key: data[target]},
+            expires_at=_lease_expiry(ttl_seconds),
+            backend=self.name,
+        )
+
+
+class AzureKeyVaultSecretsManager(SecretsManager):
+    """Azure Key Vault seam resolving `azure-kv:<VAULT_NAME>/<SECRET_NAME>` references."""
+
+    name = "azure_key_vault"
+
+    def __init__(
+        self,
+        *,
+        client_factory: Callable[[str], Any] | None = None,  # Optional factory taking vault_url -> SecretClient
+    ) -> None:
+        self._client_factory = client_factory
+        self._clients: dict[str, Any] = {}
+
+    def supports(
+        self,
+        ref: str,  # Credential reference string to check
+    ) -> bool:  # True for azure-kv: references
+        """Return True for `azure-kv:` credential references."""
+        try:
+            scheme, _ = parse_credential_ref(ref)
+        except SecretError:
+            return False
+        return scheme == "azure-kv"
+
+    def _client_for(self, vault_name: str) -> Any:
+        """Return or construct a Key Vault SecretClient for vault_name."""
+        vault_url = f"https://{vault_name}.vault.azure.net"
+        if vault_url in self._clients:
+            return self._clients[vault_url]
+        if self._client_factory is not None:
+            client = self._client_factory(vault_url)
+        else:  # pragma: no cover - optional azure-keyvault-secrets SDK import
+            try:
+                from azure.identity import DefaultAzureCredential
+                from azure.keyvault.secrets import SecretClient
+            except ImportError as exc:
+                raise SecretError(
+                    "azure-keyvault-secrets and azure-identity are required to resolve azure-kv: references"
+                ) from exc
+            client = SecretClient(vault_url=vault_url, credential=DefaultAzureCredential())
+        self._clients[vault_url] = client
+        return client
+
+    def resolve(
+        self,
+        ref: str,  # Credential reference shaped azure-kv:<VAULT>/<SECRET>
+        *,
+        target_env: str | None = None,  # Optional env variable name overriding the default target
+        ttl_seconds: int = 900,  # Lease lifetime in seconds
+    ) -> SecretLease:  # Time-bounded SecretLease carrying fetched Key Vault secret
+        """Resolve an `azure-kv:<VAULT>/<SECRET>` reference into a SecretLease."""
+        scheme, target = parse_credential_ref(ref)
+        if scheme != "azure-kv":
+            raise SecretError(f"{self.name} does not support {ref!r}")
+        vault_name, sep, secret_name = target.partition("/")
+        vault_name = vault_name.strip()
+        secret_name = secret_name.strip()
+        if not sep or not vault_name or not secret_name:
+            raise SecretError(f"invalid azure-kv reference {ref!r}; expected azure-kv:<vault>/<secret>")
+        if not _AZURE_VAULT_RE.match(vault_name):
+            raise SecretError(f"invalid Azure Key Vault name {vault_name!r}; must be 3-24 alphanumeric/hyphen chars")
+        if not _AZURE_SECRET_RE.match(secret_name):
+            raise SecretError(f"invalid Azure Key Vault secret name {secret_name!r}; must match [A-Za-z0-9-]+")
+        client = self._client_for(vault_name)
+        try:
+            secret_obj = client.get_secret(secret_name)
+            val = getattr(secret_obj, "value", None)
+        except Exception as exc:
+            raise SecretError(f"failed to fetch {ref!r} from Azure Key Vault: {exc}") from exc
+        if not isinstance(val, str) or not val:
+            raise SecretError(f"Azure Key Vault secret {ref!r} is empty")
+        env_key = (
+            target_env.strip()
+            if isinstance(target_env, str) and target_env.strip()
+            else secret_name.upper().replace("-", "_")
+        )
+        return SecretLease(
+            ref=ref,
+            scheme=scheme,
+            env_vars={env_key: val},
+            expires_at=_lease_expiry(ttl_seconds),
+            backend=self.name,
+            metadata={"vault": vault_name},
+        )
+
+
+class ChainedSecretsManager(SecretsManager):
+    """Route credential references across an ordered chain of SecretsManager backends."""
+
+    name = "chained"
+
+    def __init__(
+        self,
+        managers: Sequence[SecretsManager],  # Ordered SecretsManager instances consulted in sequence
+    ) -> None:
+        self.managers = tuple(managers)
+
+    def supports(
+        self,
+        ref: str,  # Credential reference string to check
+    ) -> bool:  # True when any manager in the chain supports ref
+        """Return True if any manager in the chain supports ref."""
+        return any(m.supports(ref) for m in self.managers)
+
+    def resolve(
+        self,
+        ref: str,  # Credential reference string to route across the chain
+        *,
+        target_env: str | None = None,  # Optional env variable name overriding the default target
+        ttl_seconds: int = 900,  # Lease lifetime in seconds
+    ) -> SecretLease:  # Time-bounded SecretLease issued by the first matching manager
+        """Resolve ref using the first supporting manager in the chain."""
+        parse_credential_ref(ref)
+        for mgr in self.managers:
+            if mgr.supports(ref):
+                return mgr.resolve(ref, target_env=target_env, ttl_seconds=ttl_seconds)
+        raise SecretError(f"no configured SecretsManager supports {ref!r}")
+
+
+def default_secrets_manager(
+    *,
+    vault_path: str | Path | None = None,  # Optional path to a local encrypted vault file
+    passphrase: str | None = None,  # Master passphrase for local encrypted vault (or PROVRUN_VAULT_PASSPHRASE)
+    environ: Mapping[str, str] | None = None,  # Optional environment mapping override
+    allowed_auth_roots: Sequence[Path] | None = None,  # Optional allowed host roots for auth-file: mounts
+    azure_client_factory: Callable[[str], Any] | None = None,  # Optional Azure Key Vault client factory
+) -> ChainedSecretsManager:  # Configured ChainedSecretsManager covering local env, vault and Azure seam
+    """Build the default host-side ChainedSecretsManager from explicit args or environment settings."""
+    env = os.environ if environ is None else environ
+    managers: list[SecretsManager] = [LocalEnvSecretsManager(environ=env, allowed_auth_roots=allowed_auth_roots)]
+    eff_vault = vault_path or env.get("PROVRUN_VAULT_PATH")
+    eff_pass = passphrase or env.get("PROVRUN_VAULT_PASSPHRASE")
+    if eff_vault and eff_pass:
+        managers.append(LocalEncryptedSecretsManager(eff_vault, eff_pass))
+    managers.append(AzureKeyVaultSecretsManager(client_factory=azure_client_factory))
+    return ChainedSecretsManager(managers)

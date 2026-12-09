@@ -22,6 +22,7 @@ between stat and download. ObjectStore in objects.py holds the rest.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from ..errors import NotFound, StoreError, UriError
@@ -48,6 +49,7 @@ class S3Store(ObjectStore):
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self._client = None
+        self._client_lock = threading.Lock()
 
     def _make_client(self):
         """Create a boto3 S3 client from store options."""
@@ -89,7 +91,9 @@ class S3Store(ObjectStore):
 
         try:
             if self._client is None:
-                self._client = self._make_client()
+                with self._client_lock:
+                    if self._client is None:
+                        self._client = self._make_client()
             return getattr(self._client, method)(**kw)
         except ClientError as e:
             code = str(e.response.get("Error", {}).get("Code", ""))
