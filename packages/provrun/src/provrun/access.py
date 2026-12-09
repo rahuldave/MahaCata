@@ -36,6 +36,7 @@ The stub's rules:
 
 from __future__ import annotations
 
+import re
 import secrets
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
@@ -43,17 +44,34 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from provcat import parse
+from provcat import UriError, parse
+from provevi import ProfilePolicy, ProveviError
+from provevi.profiles import _check_model_uri_preread
 
 from .errors import ProvrunError
+from .secrets import SecretError, SecretLease, SecretsManager
 
 if TYPE_CHECKING:
     from .context import RunContext
 
-__all__ = ["AccessDenied", "Broker", "Grant", "RunScope", "StubBroker"]
+__all__ = [
+    "AccessDenied",
+    "Broker",
+    "GRANTED_BY_RESOURCE_BROKER",
+    "Grant",
+    "RESOURCE_SCHEMES",
+    "ResourceBroker",
+    "RunScope",
+    "StubBroker",
+]
 
 MODES = ("mounted_snapshot", "pinned_read", "mounted_readwrite", "retrieval", "api")
 GRANTED_BY_STUB = ("mounted_snapshot", "pinned_read")
+GRANTED_BY_RESOURCE_BROKER = ("mounted_snapshot", "pinned_read", "retrieval", "api")
+RESOURCE_SCHEMES: frozenset[str] = frozenset(
+    {"profile", "project", "app", "experiment", "agent", "model", "prompt", "skill", "mcp"}
+)
+_COMMIT_HEX = re.compile(r"[0-9a-f]{7,64}")
 
 
 class AccessDenied(ProvrunError):
@@ -80,6 +98,8 @@ class Grant:
     reason: str  # Why the broker decided so
     expires_at: str | None  # When a grant ends, as an ISO 8601 time; None for a deny, or a grant with no end
     policy: str  # The policy that decided, such as "stub"
+    lease_id: str | None = None  # Optional redacted SecretLease ID when a host secret was leased
+    lease_ref: str | None = None  # Optional credential_ref URI (never contains raw secret values)
 
     @property
     def granted(self) -> bool:
@@ -90,7 +110,7 @@ class Grant:
         self,
     ) -> dict:  # The grant's ID, mode, decision, reason, expiry and policy, under the names the evidence uses
         "The grant as the data of an access_granted or access_denied event, with every field but the URI."
-        return {
+        data: dict[str, object] = {
             "grant_id": self.id,
             "mode": self.mode,
             "decision": self.decision,
@@ -98,6 +118,11 @@ class Grant:
             "expires_at": self.expires_at,
             "policy": self.policy,
         }
+        if self.lease_id is not None:
+            data["lease_id"] = self.lease_id
+        if self.lease_ref is not None:
+            data["lease_ref"] = self.lease_ref
+        return data
 
 
 @dataclass(frozen=True)
@@ -288,3 +313,198 @@ class StubBroker(Broker):
         if u.segments[1] != ctx.env:
             return answer(False, f"the URI is in environment {u.segments[1]}, and the run is in {ctx.env}")
         return answer(True, "in the allow list; org and environment match")
+
+
+class ResourceBroker(Broker):
+    """Profile-aware broker authorizing catalog URIs, MCP endpoints, tools and model credentials before reads."""
+
+    def __init__(
+        self,
+        allow: Iterable[str] = (),  # URIs and folder prefixes (ending in /) allowed for this run
+        *,
+        physical_schemes: Iterable[str] = (),  # Catalog store schemes such as catalog.stores.keys()
+        profile: ProfilePolicy | None = None,  # Optional compiled ProfilePolicy enforced on every decision
+        secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager for model/MCP credential_ref
+        ttl: timedelta = timedelta(hours=1),  # Grant lifetime
+    ) -> None:
+        self.allow = [a for a in allow]
+        self.physical = set(physical_schemes)
+        self.profile = profile
+        self.secrets_manager = secrets_manager
+        self.ttl = ttl
+
+    def _allowed(self, plain: str) -> bool:
+        """Return True when plain matches a selectorless entry or folder prefix in the allow list."""
+        for entry in self.allow:
+            try:
+                parsed = parse(entry)
+            except UriError:
+                continue
+            if parsed.selector is not None:
+                continue
+            entry_plain = str(parsed) + ("/" if entry.endswith("/") else "")
+            if entry_plain.endswith("/") and plain.startswith(entry_plain):
+                return True
+            if plain == entry_plain:
+                return True
+        return False
+
+    def _make_grant(
+        self,
+        uri: str,
+        mode: str,
+        ok: bool,
+        reason: str,
+        *,
+        lease_id: str | None = None,
+        lease_ref: str | None = None,
+    ) -> Grant:
+        """Construct a Grant or deny record under policy resource_broker."""
+        expires = (datetime.now(UTC) + self.ttl).isoformat(timespec="seconds") if ok else None
+        return Grant(
+            f"grant-{secrets.token_hex(6)}",
+            uri,
+            mode,
+            "grant" if ok else "deny",
+            reason,
+            expires,
+            "resource_broker",
+            lease_id=lease_id,
+            lease_ref=lease_ref,
+        )
+
+    def decide(
+        self,
+        ctx: RunContext | RunScope,  # RunContext or RunScope providing org and env
+        uri: str,  # Resource URI to authorize before reading
+        mode: str,  # Requested access mode
+        purpose: str,  # Caller purpose label such as model, prompt, profile, input or mcp
+    ) -> Grant:  # Grant or deny decision under policy resource_broker
+        """Authorize uri against mode, ProfilePolicy, allow list and org/env boundaries."""
+        if mode not in GRANTED_BY_RESOURCE_BROKER:
+            return self._make_grant(
+                uri, mode, False, f"ResourceBroker grants only {', '.join(GRANTED_BY_RESOURCE_BROKER)}, not {mode}"
+            )
+        try:
+            u = parse(uri)
+        except UriError as exc:
+            return self._make_grant(uri, mode, False, f"invalid URI: {exc}")
+
+        if self.profile is not None:
+            try:
+                self.profile.check_uri_scheme(u.scheme, mcp_server=u.authority if u.scheme == "mcp" else None)
+                if u.scheme == "model":
+                    _check_model_uri_preread(self.profile, uri)
+            except ProveviError as exc:
+                return self._make_grant(uri, mode, False, str(exc))
+
+        if u.scheme == "mcp" and mode not in {"api", "retrieval"}:
+            return self._make_grant(uri, mode, False, f"mcp:// URIs require mode 'api' or 'retrieval', not {mode}")
+
+        if u.selector is not None:
+            is_immutable_pin = (
+                u.selector.kind == "commit" and _COMMIT_HEX.fullmatch(u.selector.value) is not None
+            ) or (u.selector.kind == "version" and bool(u.selector.value))
+            exact_match = any("?at=" in entry and parse(entry) == u for entry in self.allow if _is_valid_uri(entry))
+            if not exact_match and not (is_immutable_pin and self._allowed(str(u.without_selector()))):
+                return self._make_grant(
+                    uri,
+                    mode,
+                    False,
+                    f"the selector ?at={u.selector} is not in the allow list",
+                )
+        elif not self._allowed(str(u.without_selector())):
+            return self._make_grant(uri, mode, False, "the URI is not in the allow list of the run")
+
+        if u.scheme in self.physical:
+            if ctx.env != "dev":
+                return self._make_grant(
+                    uri,
+                    mode,
+                    False,
+                    f"physical {u.scheme} URI is allowed only in dev, not {ctx.env}",
+                )
+            return self._make_grant(uri, mode, True, "allowed by resource broker (physical URI in dev)")
+
+        if u.scheme == "mcp":
+            return self._make_grant(uri, mode, True, "allowed by resource broker (mcp endpoint)")
+
+        if len(u.segments) < 2:
+            return self._make_grant(uri, mode, False, "logical URI must have form scheme://org/domain/env/...")
+        if u.authority != ctx.org:
+            return self._make_grant(uri, mode, False, f"URI org {u.authority!r} does not match run org {ctx.org!r}")
+        if u.segments[1] != ctx.env:
+            return self._make_grant(uri, mode, False, f"URI env {u.segments[1]!r} does not match run env {ctx.env!r}")
+        return self._make_grant(uri, mode, True, "allowed by resource broker")
+
+    def authorize_tool(
+        self,
+        ctx: RunContext | RunScope,  # RunContext or RunScope requesting tool usage
+        tool_name: str,  # Tool name to check against ProfilePolicy
+    ) -> Grant:  # Grant or deny decision for tool://<tool_name>
+        """Authorize a named tool against ProfilePolicy without raising."""
+        uri = f"tool://{tool_name}"
+        if self.profile is not None:
+            try:
+                self.profile.check_tool(tool_name)
+            except ProveviError as exc:
+                return self._make_grant(uri, "api", False, str(exc))
+        return self._make_grant(uri, "api", True, "tool allowed by resource broker")
+
+    def authorize_model(
+        self,
+        ctx: RunContext | RunScope,  # RunContext or RunScope requesting model access
+        model_ref: str,  # Model identifier or model:// catalog URI
+        *,
+        backend: str | None = None,  # Optional backend name to validate against ProfilePolicy
+        credential_ref: str | None = None,  # Optional credential_ref resolved via host SecretsManager
+        resolved_model_id: str | None = None,  # Optional resolved backend model ID for model:// manifests
+        pinned_model_uri: str | None = None,  # Optional pinned model:// URI returned by ModelResolver
+    ) -> tuple[Grant, SecretLease | None]:  # (Grant, optional SecretLease when credential_ref was leased)
+        """Authorize a model (and optional backend and credential_ref) before invoking it."""
+        uri = model_ref if "://" in model_ref else f"model-id://{model_ref}"
+        if self.profile is not None:
+            try:
+                if backend is not None:
+                    self.profile.check_backend(backend)
+                self.profile.check_model(
+                    model_ref, resolved_model_id=resolved_model_id, pinned_model_uri=pinned_model_uri
+                )
+            except ProveviError as exc:
+                return self._make_grant(uri, "pinned_read", False, str(exc)), None
+
+        if model_ref.startswith("model://"):
+            uri_grant = self.decide(ctx, model_ref, "pinned_read", "model")
+            if not uri_grant.granted:
+                return uri_grant, None
+
+        if credential_ref is not None:
+            if self.secrets_manager is None:
+                return self._make_grant(
+                    uri, "pinned_read", False, "no SecretsManager configured for credential_ref"
+                ), None
+            try:
+                lease = self.secrets_manager.resolve(credential_ref)
+            except SecretError as exc:
+                return self._make_grant(uri, "pinned_read", False, f"credential resolution failed: {exc}"), None
+            return (
+                self._make_grant(
+                    uri,
+                    "pinned_read",
+                    True,
+                    "model and credential lease authorized",
+                    lease_id=lease.lease_id,
+                    lease_ref=lease.ref,
+                ),
+                lease,
+            )
+        return self._make_grant(uri, "pinned_read", True, "model allowed by resource broker"), None
+
+
+def _is_valid_uri(raw: str) -> bool:
+    """Return True when raw parses as a valid provcat URI."""
+    try:
+        parse(raw)
+        return True
+    except UriError:
+        return False

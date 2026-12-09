@@ -85,7 +85,8 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 "profile": {
                     "parts": ["org", "domain", "env"],
                     "rest": "path",
-                    "target": "local:///profiles/{org}/{domain}/{env}/{path}",
+                    "target": "s3://exps/{ref}/profiles/{org}/{domain}/{env}/{path}",
+                    "ref": "main",
                     "tenant": "org",
                 },
                 "run": {
@@ -111,7 +112,14 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         cat.put("prompt://acme/finance/dev/sys.txt", b"You are a precise financial analyst.")
         cat.put("prompt://acme/finance/dev/q_rev.txt", b"Extract Q4 revenue from /input/acme_report.txt.")
         cat.put("skill://acme/finance/dev/verify-math/SKILL.md", b"# Verify Math\nDouble-check totals.\n")
-        cat.put("profile://acme/finance/dev/standard/profile.yaml", b"authority:\n  default_level: L1\n")
+        from provevi import write_profile
+
+        prof_pin_uri, _ = write_profile(
+            cat,
+            "profile://acme/finance/dev/standard",
+            {"authority": {"default_level": "L1_DRAFT"}},
+            message="init profile",
+        )
 
         proj_uri = "project://acme/finance/dev/finqa"
         exp_uri = "experiment://acme/finance/dev/finqa/baseline"
@@ -140,6 +148,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             "project": proj_uri,
             "experiment": exp_uri,
             "legacy_app": legacy_app_uri,
+            "profile_pin": prof_pin_uri,
         }
 
 
@@ -307,7 +316,7 @@ def test_five_segment_app_without_project_and_legacy_four_segment(
 
 def test_profile_pin_mock_response_and_dry_run(workspace: dict, capsys: pytest.CaptureFixture[str]) -> None:
     """Verify --profile-pin end-to-end (YAML + run + sweep), --mock-response, and --dry-run."""
-    prof_pin = "profile://acme/finance/dev/standard?at=commit:abc1234"
+    prof_pin = workspace["profile_pin"]
 
     # RunSettings validates profile_pin scheme
     with pytest.raises(RunFileError, match="profile_pin must start with profile://"):
@@ -641,7 +650,7 @@ def test_lint_and_dag_subcommands(workspace: dict, capsys: pytest.CaptureFixture
 
 def test_rerun_spec_sqlite_file_store_and_reexecute(workspace: dict, capsys: pytest.CaptureFixture[str]) -> None:
     """provr rerun-spec emits valid run.yaml from SQLite or FileStore that re-executes via provr run."""
-    prof_pin = "profile://acme/finance/dev/standard?at=commit:abc1234"
+    prof_pin = workspace["profile_pin"]
     rf = _write_run_yaml(
         workspace["tmp"] / "orig.yaml",
         project=workspace["project"],

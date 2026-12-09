@@ -239,7 +239,7 @@ New work registers top-level workspaces under provcat's `projects` configuration
 
 In SQLite Schema v6, `provevi_runs`, `provevi_experiments` and `provevi_experiment_versions` store `project_uri` and `project_sha256`. A separate `provevi_apps` table stores user-facing API-driven app instantiations linked 1-to-many under `project_uri` with 5-segment `app://org/team/env/project/app_name` URIs, `profile_uri`, `profile_pin`, `surfaces`, `entrypoints` and `status` (`draft`, `active`, `paused`, `retired`). `SqliteStore` provides `upsert_app`, `apps` (with optional `project_uri`, `status` and `profile_uri` filters), `app`, `delete_app`, `runs_of_project`, `runs_of_profile`, `runs_of_model` and `model_usage`.
 
-Governance and runtime profiles live in the catalog under `profile://org/domain/env/name` as inheritable YAML files. `provevi.profiles` provides `resolve_profile`, `read_profile`, `read_profile_chain` and `write_profile`, merging multi-hop parent and child layers, tracking field origins and accumulating control-loosening warnings across every hop.
+Governance and runtime profiles live in the catalog under `profile://org/domain/env/name` as inheritable YAML files. `provevi.profiles` provides `resolve_profile`, `read_profile`, `read_profile_chain`, `write_profile` and `compile_profile_policy`. Resolution merges nested mappings recursively, records dotted `field_origins` and flags control loosening across sandbox, data, execution, tool and access rules. `ProfilePolicy` enforces `network_mode`, runtime isolation, allowed or denied models, backends, tools, URI schemes, MCP servers and agent limits.
 
 ## Check a telemetry policy
 

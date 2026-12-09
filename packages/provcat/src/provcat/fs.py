@@ -30,12 +30,15 @@ that the hooks do not see, so do not use them over a catalog.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-__all__ = ["CatalogFileSystem", "CatalogTransaction"]
+__all__ = ["CatalogFileSystem", "CatalogTransaction", "SyncResult"]
 
 try:
     from fsspec import AbstractFileSystem
@@ -45,13 +48,24 @@ try:
 except ImportError as e:  # pragma: no cover - depends on the install
     raise ImportError("catalog.fs() needs fsspec: install provcat[fs]") from e
 
-from .cache import META, find_twins
+from .cache import META, _clone, _freeze, _thaw, find_twins, tree_digest
 from .errors import ConfigError, NotFound, ResolveError, StoreError, UriError
 from .stores import Entry
 from .uri import Selector, Uri, parse
 
 if TYPE_CHECKING:
     from .catalog import Catalog
+
+
+@dataclass(frozen=True)
+class SyncResult:
+    """Result of syncing one catalog URI into a verified read-only local tree."""
+
+    uri: str  # Original catalog URI that was synced
+    pinned: str  # Pinned immutable URI returned by Catalog.snapshot
+    path: Path  # Local destination file or directory made read-only
+    digest: str  # Verified SHA-256 tree digest of the synced bytes
+    kind: str  # Either "file" or "folder"
 
 
 def _name(u: Uri) -> str:
@@ -781,3 +795,60 @@ class CatalogFileSystem(AbstractFileSystem):
     ) -> str:  # The version that the store gives, or fsspec's own key when it gives none
         """A key that changes when the file changes."""
         return self.info(path).get("version") or super().ukey(path)
+
+    def sync_readonly(
+        self,
+        rpath: str | Uri,  # Catalog URI of a file or folder to sync
+        lpath: str | Path,  # Non-existent local destination path for the read-only copy
+    ) -> SyncResult:  # Pinned URI, local path, verified SHA-256 tree digest and kind
+        """Sync a catalog file or folder to a read-only local path and verify its SHA-256 digest."""
+        raw = self._strip_protocol(str(rpath))
+        if _is_glob(raw):
+            raise UriError(f"{rpath}: glob patterns are not allowed in sync_readonly")
+        u = parse(raw)
+        dst = Path(lpath)
+        if dst.is_symlink():
+            raise UriError(f"{dst}: symlinks are not allowed as sync targets")
+        if dst.exists():
+            raise FileExistsError(f"{dst}: sync target already exists")
+        try:
+            snap = self.catalog.snapshot(u)
+        except NotFound as e:
+            raise _missing(e) from e
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(dir=dst.parent, prefix=".sync-"))
+        tmp_target = tmp_dir / "payload"
+        claimed_dir = False
+        try:
+            _clone(snap.path, tmp_target)
+            actual_digest = tree_digest(tmp_target)
+            if actual_digest != snap.digest:
+                raise StoreError(f"{dst}: synced copy digest {actual_digest} does not match snapshot {snap.digest}")
+            if tmp_target.is_dir():
+                _freeze(tmp_target, top=False)
+                tmp_target.chmod(0o755)
+                os.mkdir(dst)
+                claimed_dir = True
+                os.rename(tmp_target, dst)
+                claimed_dir = False
+                dst.chmod(0o555)
+            else:
+                _freeze(tmp_target, top=True)
+                os.link(tmp_target, dst)
+                tmp_target.unlink()
+        except BaseException:
+            if claimed_dir:
+                with contextlib.suppress(OSError):
+                    dst.rmdir()
+            raise
+        finally:
+            if tmp_target.exists() or tmp_target.is_symlink():
+                _thaw(tmp_target)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        return SyncResult(
+            uri=str(snap.uri),
+            pinned=str(snap.pinned),
+            path=dst,
+            digest=actual_digest,
+            kind=snap.kind,
+        )

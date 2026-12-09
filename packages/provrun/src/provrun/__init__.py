@@ -14,7 +14,15 @@ A program that shows a run as it goes, such as a web server, starts it with
 Every error that provrun raises on purpose is a ``ProvrunError``.
 """
 
-from .access import AccessDenied, Broker, Grant, StubBroker
+from .access import (
+    GRANTED_BY_RESOURCE_BROKER,
+    RESOURCE_SCHEMES,
+    AccessDenied,
+    Broker,
+    Grant,
+    ResourceBroker,
+    StubBroker,
+)
 from .backends import Backend
 from .context import RunContext, current_run, default_runs_root, find_run
 from .cost import BUNDLED_MODEL_PRICES, estimate_call_cost, extract_usage_details, lookup_model_prices
@@ -79,7 +87,7 @@ from .secrets import (
     parse_credential_ref,
 )
 from .spec import AgentSpec, InputSpec, RunFile, RunSettings
-from .stagers import InProcessStager, InputCheckError, Stager
+from .stagers import InProcessStager, InputCheckError, LocalBindStager, Stager
 from .sweep import (
     LintIssue,
     LintResult,
@@ -122,6 +130,7 @@ __all__ = [
     "ExecutionOutcome",
     "ExecutionPlan",
     "ExecutionStore",
+    "GRANTED_BY_RESOURCE_BROKER",
     "Grant",
     "InProcessStager",
     "InputCheckError",
@@ -130,6 +139,7 @@ __all__ = [
     "LintIssue",
     "LintResult",
     "LiveRun",
+    "LocalBindStager",
     "LocalEncryptedSecretsManager",
     "LocalEnvSecretsManager",
     "LocalProcessOrchestrator",
@@ -140,8 +150,10 @@ __all__ = [
     "Outputter",
     "ProvcatResolver",
     "ProvrunError",
+    "RESOURCE_SCHEMES",
     "ReferenceJudge",
     "Resolver",
+    "ResourceBroker",
     "RubricJudge",
     "RunContext",
     "RunExecutor",

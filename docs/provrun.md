@@ -10,10 +10,10 @@ provrun runs agents and model calls on data that provcat resolves, and records t
 |---|---|
 | run | One execution of one agent or one model call, with one run ID. |
 | agent spec | The portable description of an agent: model, instructions, prompt, inputs and tools. |
-| broker | The part that decides whether a run may use a URI. provrun has a stub broker now. |
+| broker | The part that decides whether a run may use a URI, tool or model. provrun provides `StubBroker` and profile-aware `ResourceBroker`. |
 | grant | The answer of the broker to one request. |
 | snapshot | A read-only copy of one pinned version of a file or a folder, in a folder named by its SHA-256. |
-| stager | The part that makes the snapshots visible to the agent. |
+| stager | The part that makes staged input and skill snapshots visible read-only to the agent (`LocalBindStager` and `InProcessStager`). |
 | backend | The part that runs an agent spec, for example a LiteLLM call or a PydanticAI agent. |
 | evidence event | One line in the evidence of a run, for example `model_called`. |
 | bundle | The evidence and the outputs of a run. |
@@ -319,6 +319,14 @@ Mutable execution state (`ExecutionHandle` rows and NDJSON event logs) lives in 
 - `LocalEncryptedSecretsManager` stores and decrypts `local-vault:<KEY>` secrets in an atomic `0600` file protected with `scrypt` and Encrypt-then-MAC (`HMAC-SHA256`).
 - `AzureKeyVaultSecretsManager` provides the `azure-kv:<VAULT>/<SECRET>` seam backed by Azure Key Vault or an injected client factory.
 - `ChainedSecretsManager` and `default_secrets_manager()` route references across configured backends in order.
+
+### ResourceBroker, ProfilePolicy and LocalBindStager
+
+`ResourceBroker` in `provrun.access` authorizes catalog URIs (`profile://`, `project://`, `app://`, `experiment://`, `agent://`, `model://`, `prompt://`, `skill://`, `mcp://` and data inputs), tools and model credentials before catalog reads occur. When `run_agent()` receives a `profile` (`ProfilePolicy`), a `profile_pin` or a `secrets_manager`, it defaults to `ResourceBroker`. A denied pre-open resource fails the run with `access_denied` without reading that asset from the catalog.
+
+When a resolved `model://` manifest declares `endpoint.credential_ref` and a `SecretsManager` is configured, `ResourceBroker.authorize_model()` leases the credential host-side, records only redacted `lease_id` and `lease_ref` fields on the `Grant`, and `run_agent()` revokes the lease when the run finishes. `ExecutionPlan(profile=...)` enforces `ProfilePolicy.check_runtime()` and `ambient_credentials_allowed` in `LocalProcessOrchestrator.submit()`.
+
+`LocalBindStager` in `provrun.stagers` (with `InProcessStager` as its compatibility subclass) stages both `/input` and `/skills` snapshots read-only (`0555` directories), exposes `mount_specs(run)` returning `(host_path, container_path, read_only)` bind mounts for container runtimes, and checks both staged inputs and staged skills in `verify_inputs()`.
 
 ### Executors and catalog asset URIs
 
@@ -706,7 +714,7 @@ If the store for bundles is `file`, which has no commits, provrun writes the bun
 
 | Limit | What to do |
 |---|---|
-| The broker is a stub. It reads no profile and checks no identity. | Use it only for development. |
+| `StubBroker` checks only an allow list and environment. | Pass a `ProfilePolicy`, `profile_pin`, `secrets_manager` or `ResourceBroker` for profile-enforced authorization. |
 | The stub tells a commit from a branch by its look: 7 to 64 hex digits in lower case. GitHub takes a branch name where a commit goes. So a branch named like a commit ID, such as `deadbeef`, passes as a commit. An experiment in GitHub at `?at=commit:deadbeef` then reads that branch with no `allow` entry. lakeFS refuses a `commit:` selector, and Hugging Face checks that the commit it finds starts with the value. The run still records the commit that it read. | Do not name a branch with hex digits only. A real broker should ask the store whether the name is a commit. |
 | Snapshots and staged inputs are read-only, so `rm -rf` cannot delete them. | Run `chmod -R u+w` on the folder first. |
 | Snapshots are never deleted. | Delete old folders under `<cache>/.provcat/snapshots` when no run uses them. |

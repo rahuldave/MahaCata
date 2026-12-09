@@ -265,6 +265,7 @@ with fsspec.open("code://octocat/Hello-World/master/README", "rb") as f:
 | fsspec wrappers put at close. | Text mode and compression close the file even when a `with` block fails, so the partial file is put. Inside `with fs.transaction(commit_folder=..., message=...):`, writes land only when the block ends without an error, and `txn.committed_uri` gives the pinned folder commit URI. |
 | Pinning and commits stay portable. | `fs.pin(uri)` returns a portable logical URI with `?at=commit:...` or `?at=version:...`. `fs.commit(folder_uri, message)` commits staged writes and returns the pinned folder URI. |
 | Recursive transfers guard the store. | `fs.get`, `fs.put`, `fs.copy` and `fs.rm` support `recursive=True`. `fs.rm` refuses pinned URIs. `fs.put` refuses symlinks, invalid keys and case-colliding twins. |
+| Read-only tree sync verifies bytes. | `fs.sync_readonly(rpath, lpath)` snapshots a file or folder through the catalog, copies it read-only (`0444` files, `0555` folders), verifies the SHA-256 tree digest and returns a `SyncResult`. It rejects globs, existing targets and symlinks. |
 | Listing preserves selectors and hides internals. | `fs.ls`, `fs.find` and `fs.walk` normalize trailing slashes, keep `?at=...` selectors on returned URIs and hide `.provcat/` metadata paths. |
 | A local file is not fixed. | `file://` pins a URI to itself, so a change to the file during a read shows. A read never goes past the size at open. |
 | A folder cannot be opened. | `open_file` on a folder raises `IsADirectoryError`. Use `fs.ls` or `fs.find`. |
