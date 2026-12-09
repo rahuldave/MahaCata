@@ -15,12 +15,11 @@ from moto.server import ThreadedMotoServer
 
 from provcat import Catalog, YamlConfig
 from provevi import SqliteStore
-from provrun import SweepSpec
+from provrun import ExecutionHandle, ExecutionStore, SweepSpec, new_execution_id
 from provrun.access import Grant
 from provui import (
     ActionRequest,
     AllowAllBroker,
-    JobStore,
     JobSupervisor,
     PasswordFileAuthProvider,
     PermissionBroker,
@@ -68,14 +67,14 @@ class _DenyActionBroker(AllowAllBroker):
         return super().decide_action(req)
 
 
-def _wait_job(store: JobStore, job_id: str, timeout: float = 20.0) -> Any:
+def _wait_job(store: ExecutionStore, execution_id: str, timeout: float = 20.0) -> Any:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        rec = store.get(job_id)
-        if rec is not None and rec.status in {"completed", "failed", "cancelled", "error"}:
+        rec = store.get(execution_id)
+        if rec is not None and rec.status in {"completed", "failed", "cancelled"}:
             return rec
         time.sleep(0.05)
-    raise AssertionError(f"job {job_id} did not reach terminal state within {timeout}s")
+    raise AssertionError(f"execution {execution_id} did not reach terminal state within {timeout}s")
 
 
 def _auth_client(
@@ -85,7 +84,7 @@ def _auth_client(
     cache_root: Path | None,
     evidence_db: Path | None,
     runs_root: Path | None,
-    jobs_db: Path | None = None,
+    executions_db: Path | None = None,
     mlflow_uri: str | None = None,
     mlflow_level: str = "usage",
     broker: PermissionBroker | None = None,
@@ -104,10 +103,10 @@ def _auth_client(
         )
     provider = PasswordFileAuthProvider(users_file=users_file, session_secret="phase5b-test-secret-key")
     sup: JobSupervisor | None = None
-    if jobs_db is not None and runs_root is not None:
+    if executions_db is not None and runs_root is not None:
         sup = JobSupervisor(
-            JobStore(jobs_db),
-            work_dir=jobs_db.parent / "jobs",
+            ExecutionStore(executions_db),
+            work_dir=executions_db.parent / "jobs",
             max_concurrent_jobs=2,
             catalog_config=str(catalog_path) if catalog_path else None,
             catalog_cache=cache_root,
@@ -169,7 +168,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
         db_path = wb_dir / "evidence.db"
         runs_root = wb_dir / "runs"
         cache_root = wb_dir / "cache"
-        jobs_db = wb_dir / "jobs.db"
+        executions_db = wb_dir / "executions.db"
         mlflow_uri = f"sqlite:///{wb_dir / 'mlflow.db'}"
 
         client, sup = _auth_client(
@@ -178,7 +177,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             cache_root=cache_root,
             evidence_db=db_path,
             runs_root=runs_root,
-            jobs_db=jobs_db,
+            executions_db=executions_db,
             mlflow_uri=mlflow_uri,
             mlflow_level="usage",
         )
@@ -464,11 +463,11 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             )
             sw_resp = client.post("/api/v1/evals/sweeps", json={"sweep_yaml": sweep_yaml, "skip_existing": False})
             assert sw_resp.status_code == 202
-            sw_job = _wait_job(sup.store, sw_resp.json()["job"]["job_id"])
-            assert sw_job.status == "completed" and sw_job.result_json is not None
-            sw_result = json.loads(sw_job.result_json)
+            sw_job = _wait_job(sup.execution_store, sw_resp.json()["execution"]["execution_id"])
+            assert sw_job.status == "completed" and sw_job.result is not None
+            sw_result = sw_job.result
             assert sw_result["completed"] == 2 and sw_result["executed"] == 2
-            sw_stream = Path(sw_job.stream_path).read_text(encoding="utf-8")
+            sw_stream = Path(sw_job.event_log_path).read_text(encoding="utf-8")
             assert '"type": "cell"' in sw_stream and '"type": "done"' in sw_stream
             # Verify actor was forced to authenticated principal!
             ro_ev = SqliteStore(db_path, create=False)
@@ -598,9 +597,9 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                 },
             )
             assert jd_resp.status_code == 202
-            jd_job = _wait_job(sup.store, jd_resp.json()["job"]["job_id"])
-            assert jd_job.status == "completed" and json.loads(jd_job.result_json)["count"] == 1
-            assert '"type": "assessment"' in Path(jd_job.stream_path).read_text(encoding="utf-8")
+            jd_job = _wait_job(sup.execution_store, jd_resp.json()["execution"]["execution_id"])
+            assert jd_job.status == "completed" and jd_job.result["count"] == 1
+            assert '"type": "assessment"' in Path(jd_job.event_log_path).read_text(encoding="utf-8")
 
             jd_regex = client.post(
                 "/api/v1/evals/judges",
@@ -612,7 +611,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                 },
             )
             assert jd_regex.status_code == 202
-            assert _wait_job(sup.store, jd_regex.json()["job"]["job_id"]).status == "completed"
+            assert _wait_job(sup.execution_store, jd_regex.json()["execution"]["execution_id"]).status == "completed"
 
             jd_llm = client.post(
                 "/api/v1/evals/judges",
@@ -625,9 +624,9 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                 },
             )
             assert jd_llm.status_code == 202
-            assert _wait_job(sup.store, jd_llm.json()["job"]["job_id"]).status == "completed"
+            assert _wait_job(sup.execution_store, jd_llm.json()["execution"]["execution_id"]).status == "completed"
 
-            # 8. Out-of-process worker job: kind=mlflow_copy via POST /api/v1/evals/mlflow-batch
+            # 8. Out-of-process worker execution: kind=mlflow_copy via POST /api/v1/evals/mlflow-batch
             assert (
                 client.post(
                     "/api/v1/evals/mlflow-batch",
@@ -647,12 +646,12 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                 "/api/v1/evals/mlflow-batch",
                 json={"experiment": f"{wb_exp}/", "level": "usage"},
             )
-            assert ml_resp.status_code == 202 and ml_resp.json()["job"]["experiment_uri"] == wb_exp
-            ml_job = _wait_job(sup.store, ml_resp.json()["job"]["job_id"], timeout=30.0)
+            assert ml_resp.status_code == 202 and ml_resp.json()["execution"]["experiment_uri"] == wb_exp
+            ml_job = _wait_job(sup.execution_store, ml_resp.json()["execution"]["execution_id"], timeout=30.0)
             assert ml_job.status == "completed"
-            ml_res = json.loads(ml_job.result_json)
+            ml_res = ml_job.result
             assert ml_res["copied"] == 8 and ml_res["failed"] == 0 and ml_res["tracking_uri"] == "sqlite:///mlflow.db"
-            assert '"type": "mlflow_copy"' in Path(ml_job.stream_path).read_text(encoding="utf-8")
+            assert '"type": "mlflow_copy"' in Path(ml_job.event_log_path).read_text(encoding="utf-8")
 
             # Also record one span assessment so we can test span-owned DELETE broker enforcement below.
             from provevi.sqlite import connect as _ev_connect
@@ -703,7 +702,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             cache_root=cache_root,
             evidence_db=db_path,
             runs_root=runs_root,
-            jobs_db=tmp_path / "noml_jobs.db",
+            executions_db=tmp_path / "noml_executions.db",
             mlflow_uri=None,
             broker=_DenyActionBroker(deny_resource=wb_exp),
         )
@@ -896,7 +895,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             cache_root=cache_root,
             evidence_db=db_path,
             runs_root=runs_root,
-            jobs_db=tmp_path / "baredeny_jobs.db",
+            executions_db=tmp_path / "baredeny_executions.db",
             mlflow_uri=mlflow_uri,
             mlflow_level="bodies",
             broker=_DenyActionBroker(deny_resource=sample_rid),
@@ -962,7 +961,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                 },
             )
             assert sw_allow.status_code == 202
-            _wait_job(sup_bare_deny.store, sw_allow.json()["job"]["job_id"])
+            _wait_job(sup_bare_deny.execution_store, sw_allow.json()["execution"]["execution_id"])
             assert (
                 client_bare_deny.post(
                     "/api/v1/evals/judges",
@@ -989,7 +988,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             cache_root=cache_root,
             evidence_db=db_path,
             runs_root=runs_root,
-            jobs_db=tmp_path / "appdeny_jobs.db",
+            executions_db=tmp_path / "appdeny_executions.db",
             broker=_DenyActionBroker(deny_resource=wb_app),
         )
         assert sup_app_deny is not None
@@ -1012,7 +1011,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             cache_root=cache_root,
             evidence_db=db_path,
             runs_root=runs_root,
-            jobs_db=tmp_path / "denyexp_ml_jobs.db",
+            executions_db=tmp_path / "denyexp_ml_executions.db",
             mlflow_uri=mlflow_uri,
             mlflow_level="bodies",
             broker=_DenyActionBroker(deny_resource=wb_exp),
@@ -1037,7 +1036,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             cache_root=cache_root,
             evidence_db=db_path,
             runs_root=runs_root,
-            jobs_db=tmp_path / "nobodies_jobs.db",
+            executions_db=tmp_path / "nobodies_executions.db",
             mlflow_uri=mlflow_uri,
             mlflow_level="bodies",
             broker=_DenyActionBroker(deny_action="evidence.bodies"),
@@ -1087,7 +1086,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             cache_root=cache_root,
             evidence_db=db_path,
             runs_root=runs_root,
-            jobs_db=tmp_path / "norun_jobs.db",
+            executions_db=tmp_path / "norun_executions.db",
             broker=_DenyActionBroker(deny_action="run.create"),
         )
         assert sup_norun is not None
@@ -1131,30 +1130,28 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
 
 def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Cover JobSupervisor validation guards and worker error/cancellation branches directly."""
-    jobs_db = tmp_path / "edge_jobs.db"
+    executions_db = tmp_path / "edge_executions.db"
     ev_db = tmp_path / "edge_ev.db"
     runs_root = tmp_path / "runs"
     SqliteStore(ev_db)
 
-    sup_no_ev = JobSupervisor(JobStore(jobs_db), work_dir=tmp_path / "w1", runs_root=runs_root, evidence_db=None)
-    with pytest.raises(ProvuiError, match="evidence database"):
+    sup_no_ev = JobSupervisor(
+        ExecutionStore(executions_db), work_dir=tmp_path / "w1", runs_root=runs_root, evidence_db=None
+    )
+    with pytest.raises(ProvuiError, match="evidence_db"):
         sup_no_ev.enqueue_sweep(actor="a@example.com", sweep_dict={}, dispatch_now=False)
-    with pytest.raises(ProvuiError, match="evidence database"):
+    with pytest.raises(ProvuiError, match="evidence_db"):
         sup_no_ev.enqueue_judge(actor="a@example.com", run_ids=["r1"], metric_name="m", dispatch_now=False)
-    with pytest.raises(ProvuiError, match="evidence database"):
+    with pytest.raises(ProvuiError, match="evidence_db"):
         sup_no_ev.enqueue_mlflow_copy(
             actor="a@example.com", run_ids=["r1"], tracking_uri="sqlite:///x.db", dispatch_now=False
         )
 
-    sup = JobSupervisor(JobStore(jobs_db), work_dir=tmp_path / "w2", runs_root=runs_root, evidence_db=ev_db)
-    with pytest.raises(ProvuiError, match="target run_id"):
+    sup = JobSupervisor(ExecutionStore(executions_db), work_dir=tmp_path / "w2", runs_root=runs_root, evidence_db=ev_db)
+    with pytest.raises(ProvuiError, match="at least one run_id"):
         sup.enqueue_judge(actor="a@example.com", run_ids=[], metric_name="m", dispatch_now=False)
-    with pytest.raises(ProvuiError, match="unsupported judge mode"):
-        sup.enqueue_judge(actor="a@example.com", run_ids=["r1"], metric_name="m", mode="bad", dispatch_now=False)
-    with pytest.raises(ProvuiError, match="target run_id"):
+    with pytest.raises(ProvuiError, match="at least one run_id"):
         sup.enqueue_mlflow_copy(actor="a@example.com", run_ids=[], tracking_uri="sqlite:///x.db", dispatch_now=False)
-    with pytest.raises(ProvuiError, match="tracking URI"):
-        sup.enqueue_mlflow_copy(actor="a@example.com", run_ids=["r1"], tracking_uri="", dispatch_now=False)
 
     # _assert_sweep_confined catches unrooted bundle_scheme & experiment
     cat = Catalog(
@@ -1174,13 +1171,27 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         _assert_sweep_confined(cat, spec_bad)
 
     # Direct worker error branches via CLI entry point (store override, unrooted input, bad regex, missing model).
+    _kind_map = {"sweep": "dag_sweep", "judge": "judge_pass", "mlflow_copy": "mlflow_copy"}
+
     def _make_job(kind: str, payload: dict[str, Any]) -> tuple[str, Path, Path]:
-        rec = sup.store.create_job(kind, actor="a@example.com")
-        jdir = sup._job_dir(rec.job_id)
+        eid = new_execution_id()
+        jdir = sup._exec_dir(eid)
         sp = jdir / "spec.json"
         sp.write_text(json.dumps(payload), encoding="utf-8")
         st = jdir / "stream.jsonl"
-        return rec.job_id, sp, st
+        sup.execution_store.upsert(
+            ExecutionHandle(
+                execution_id=eid,
+                kind=_kind_map.get(kind, kind),
+                orchestrator_name=sup.orchestrator.name,
+                topology="subprocess",
+                status="running",
+                requested_by="a@example.com",
+                event_log_path=str(st),
+                metadata={"source": "provui"},
+            )
+        )
+        return eid, sp, st
 
     jid1, sp1, st1 = _make_job(
         "sweep",
@@ -1202,9 +1213,9 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         worker_main(
             [
                 "sweep",
-                "--jobs-db",
-                str(jobs_db),
-                "--job-id",
+                "--executions-db",
+                str(executions_db),
+                "--execution-id",
                 jid1,
                 "--spec-file",
                 str(sp1),
@@ -1218,7 +1229,7 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         )
         == 1
     )
-    assert sup.store.get(jid1).status == "failed"
+    assert sup.execution_store.get(jid1).status == "failed"
 
     jid2, sp2, st2 = _make_job(
         "sweep",
@@ -1234,9 +1245,9 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         worker_main(
             [
                 "sweep",
-                "--jobs-db",
-                str(jobs_db),
-                "--job-id",
+                "--executions-db",
+                str(executions_db),
+                "--execution-id",
                 jid2,
                 "--spec-file",
                 str(sp2),
@@ -1251,9 +1262,10 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         == 1
     )
 
-    # Judge invalid metric_name, invalid regex, ReDoS regex, missing LLM model, invalid backend, missing run ID.
+    # Judge invalid metric_name, unsupported mode, bad/ReDoS regex, missing LLM model, bad backend, missing run ID.
     for payload in [
         {"run_ids": ["r1"], "metric_name": "../bad", "mode": "contains", "contains": "x"},
+        {"run_ids": ["r1"], "metric_name": "m", "mode": "bad"},
         {"run_ids": ["r1"], "metric_name": "m", "mode": "regex", "regex": "["},
         {"run_ids": ["r1"], "metric_name": "m", "mode": "regex", "regex": "(a+)+$"},
         {"run_ids": ["r1"], "metric_name": "m", "mode": "llm", "model": ""},
@@ -1265,9 +1277,9 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
             worker_main(
                 [
                     "judge",
-                    "--jobs-db",
-                    str(jobs_db),
-                    "--job-id",
+                    "--executions-db",
+                    str(executions_db),
+                    "--execution-id",
                     jid,
                     "--spec-file",
                     str(sp),
@@ -1281,7 +1293,7 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
             )
             == 1
         )
-        assert str(tmp_path) not in (sup.store.get(jid).error_message or "")
+        assert str(tmp_path) not in (sup.execution_store.get(jid).error or "")
 
     # MLflow copy missing run fails cleanly without leaking tracking_uri
     jid_ml, sp_ml, st_ml = _make_job(
@@ -1296,9 +1308,9 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         worker_main(
             [
                 "mlflow_copy",
-                "--jobs-db",
-                str(jobs_db),
-                "--job-id",
+                "--executions-db",
+                str(executions_db),
+                "--execution-id",
                 jid_ml,
                 "--spec-file",
                 str(sp_ml),
@@ -1312,8 +1324,8 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         )
         == 1
     )
-    ml_rec = sup.store.get(jid_ml)
-    assert ml_rec.status == "failed" and str(tmp_path) not in (ml_rec.result_json or "")
+    ml_rec = sup.execution_store.get(jid_ml)
+    assert ml_rec.status == "failed" and str(tmp_path) not in json.dumps(ml_rec.result or {})
 
     # Sweep coroutine exception + CancelledError paths
     jid_exc, sp_exc, st_exc = _make_job(
@@ -1331,9 +1343,9 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         worker_main(
             [
                 "sweep",
-                "--jobs-db",
-                str(jobs_db),
-                "--job-id",
+                "--executions-db",
+                str(executions_db),
+                "--execution-id",
                 jid_exc,
                 "--spec-file",
                 str(sp_exc),
@@ -1367,8 +1379,8 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
             },
         )
         ns1 = argparse.Namespace(
-            jobs_db=str(jobs_db),
-            job_id=jid_c1,
+            executions_db=str(executions_db),
+            execution_id=jid_c1,
             spec_file=str(sp_c1),
             stream_file=str(st_c1),
             runs_root=str(runs_root),
@@ -1385,8 +1397,8 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
             {"run_ids": ["r1"], "metric_name": "m", "mode": "contains", "contains": "x"},
         )
         ns2 = argparse.Namespace(
-            jobs_db=str(jobs_db),
-            job_id=jid_c2,
+            executions_db=str(executions_db),
+            execution_id=jid_c2,
             spec_file=str(sp_c2),
             stream_file=str(st_c2),
             runs_root=str(runs_root),
@@ -1428,7 +1440,7 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
     assert "SecretPass" not in _redact_mlflow_tracking_uri("http://user:SecretPass@ml.example.com:5000/api")
     assert _redact_mlflow_tracking_uri("sqlite:///relative/mlflow.db") == "sqlite:///mlflow.db"
 
-    # Sweep cell failure error scrubbing in both stream.jsonl and result_json!
+    # Sweep cell failure error scrubbing in both stream.jsonl and result!
     jid_cell_fail, sp_cf, st_cf = _make_job(
         "sweep",
         {
@@ -1443,9 +1455,9 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         worker_main(
             [
                 "sweep",
-                "--jobs-db",
-                str(jobs_db),
-                "--job-id",
+                "--executions-db",
+                str(executions_db),
+                "--execution-id",
                 jid_cell_fail,
                 "--spec-file",
                 str(sp_cf),
@@ -1460,7 +1472,7 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         == 1
     )
     assert str(tmp_path) not in st_cf.read_text(encoding="utf-8")
-    assert str(tmp_path) not in (sup.store.get(jid_cell_fail).result_json or "")
+    assert str(tmp_path) not in json.dumps(sup.execution_store.get(jid_cell_fail).result or {})
 
     # Trigger _handle_term inside _execute_mlflow_copy_job
     jid_c3, sp_c3, st_c3 = _make_job(
@@ -1468,8 +1480,8 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         {"run_ids": ["r1", "r2"], "tracking_uri": f"sqlite:///{tmp_path / 'c_ml.db'}", "level": "usage"},
     )
     ns3 = argparse.Namespace(
-        jobs_db=str(jobs_db),
-        job_id=jid_c3,
+        executions_db=str(executions_db),
+        execution_id=jid_c3,
         spec_file=str(sp_c3),
         stream_file=str(st_c3),
         runs_root=str(runs_root),
@@ -1655,8 +1667,8 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
     ):
         jid_j, sp_j, st_j = _make_job("judge", {"run_ids": [ok_rid], "actor": "alice@acme.example", **mode_kw})
         ns_j = argparse.Namespace(
-            jobs_db=str(jobs_db),
-            job_id=jid_j,
+            executions_db=str(executions_db),
+            execution_id=jid_j,
             spec_file=str(sp_j),
             stream_file=str(st_j),
             runs_root=str(runs_root),
@@ -1677,8 +1689,8 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         },
     )
     ns_ml = argparse.Namespace(
-        jobs_db=str(jobs_db),
-        job_id=jid_ml,
+        executions_db=str(executions_db),
+        execution_id=jid_ml,
         spec_file=str(sp_ml),
         stream_file=str(st_ml),
         runs_root=str(runs_root),

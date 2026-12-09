@@ -16,7 +16,7 @@ import yaml
 
 from provcat import Catalog, EmptyConfig, Entry, NotFound, Store, Uri, YamlConfig, parse
 from provevi import Experiment, SqliteStore, write_profile
-from provrun import AgentSpec, RunFile, run_agent
+from provrun import AgentSpec, ExecutionStore, RunFile, run_agent
 from provrun.access import Grant
 from provui import (
     ActionRequest,
@@ -42,7 +42,7 @@ from provui.catalog_api import (
 )
 from provui.cli import _resolve_repo_root
 from provui.cli import main as provu_main
-from provui.jobs import JobStore, JobSupervisor
+from provui.jobs import JobSupervisor
 from provui.noun_api import _resolve_principal_tenant
 from provui.worker import _execute_run_job, _execute_sweep_job
 
@@ -612,9 +612,9 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
     _ = write_profile
 
     store = SqliteStore(tmp_path / "evidence.db", create=True)
-    job_store = JobStore(tmp_path / "jobs.db")
+    exec_store = ExecutionStore(tmp_path / "executions.db")
     sup = JobSupervisor(
-        job_store,
+        exec_store,
         work_dir=tmp_path / "work",
         catalog_config=str(cfg_path),
         catalog_cache=tmp_path / "cache",
@@ -646,8 +646,8 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
         run_payload["dry_run"] = False
         r_enq = await client.post("/api/v1/runs", json=run_payload, headers=headers)
         assert r_enq.status_code == 202
-        job_id = r_enq.json()["job_id"]
-        spec_path = tmp_path / "work" / job_id / "spec.json"
+        exec_id = r_enq.json()["execution_id"]
+        spec_path = tmp_path / "work" / exec_id / "spec.json"
         spec_doc = json.loads(spec_path.read_text(encoding="utf-8"))
         assert spec_doc["profile_pin"] == pin_uri
 
@@ -666,8 +666,8 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
         }
         r_sw = await client.post("/api/v1/evals/sweeps", json=sweep_payload, headers=headers)
         assert r_sw.status_code == 202
-        sw_job_id = r_sw.json()["job"]["job_id"]
-        sw_spec_path = tmp_path / "work" / sw_job_id / "spec.json"
+        sw_exec_id = r_sw.json()["execution"]["execution_id"]
+        sw_spec_path = tmp_path / "work" / sw_exec_id / "spec.json"
         sw_spec_doc = json.loads(sw_spec_path.read_text(encoding="utf-8"))
         assert sw_spec_doc["profile_pin"] == pin_uri
 
@@ -698,10 +698,10 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr("provui.worker.start_run", _fake_start_run)
     run_args = SimpleNamespace(
-        job_id=job_id,
-        jobs_db=str(tmp_path / "jobs.db"),
+        execution_id=exec_id,
+        executions_db=str(tmp_path / "executions.db"),
         spec_file=str(spec_path),
-        stream_file=str(tmp_path / "work" / job_id / "stream.jsonl"),
+        stream_file=str(tmp_path / "work" / exec_id / "stream.jsonl"),
         catalog_config=str(cfg_path),
         catalog_cache=str(tmp_path / "cache"),
         evidence_db=str(tmp_path / "evidence.db"),
@@ -725,10 +725,10 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr("provui.worker.run_sweep", _fake_run_sweep_with_pin)
     sw_args = SimpleNamespace(
-        job_id=sw_job_id,
-        jobs_db=str(tmp_path / "jobs.db"),
+        execution_id=sw_exec_id,
+        executions_db=str(tmp_path / "executions.db"),
         spec_file=str(sw_spec_path),
-        stream_file=str(tmp_path / "work" / sw_job_id / "stream.jsonl"),
+        stream_file=str(tmp_path / "work" / sw_exec_id / "stream.jsonl"),
         catalog_config=str(cfg_path),
         catalog_cache=str(tmp_path / "cache"),
         evidence_db=str(tmp_path / "evidence.db"),
@@ -739,7 +739,7 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
     assert captured_sweep_kw.get("profile_pin") == pin_uri
 
     # And when run_sweep does NOT accept profile_pin, _execute_sweep_job still succeeds cleanly.
-    sw_job_2 = sup.enqueue_sweep(
+    sw_exec_2 = sup.enqueue_sweep(
         actor="alice@acme.com",
         sweep_dict=sw_spec_doc["sweep"],
         profile_pin=pin_uri,
@@ -765,10 +765,10 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr("provui.worker.run_sweep", _fake_run_sweep_no_pin)
     sw_args_2 = SimpleNamespace(
-        job_id=sw_job_2.job_id,
-        jobs_db=str(tmp_path / "jobs.db"),
-        spec_file=str(tmp_path / "work" / sw_job_2.job_id / "spec.json"),
-        stream_file=str(tmp_path / "work" / sw_job_2.job_id / "stream.jsonl"),
+        execution_id=sw_exec_2.execution_id,
+        executions_db=str(tmp_path / "executions.db"),
+        spec_file=str(tmp_path / "work" / sw_exec_2.execution_id / "spec.json"),
+        stream_file=str(tmp_path / "work" / sw_exec_2.execution_id / "stream.jsonl"),
         catalog_config=str(cfg_path),
         catalog_cache=str(tmp_path / "cache"),
         evidence_db=str(tmp_path / "evidence.db"),
@@ -1351,7 +1351,7 @@ async def test_profile_pin_conflict_rejected_and_profile_yaml_acl(
     source = YamlConfig(cfg_path)
     store = SqliteStore(tmp_path / "evidence.db", create=True)
     sup = JobSupervisor(
-        JobStore(tmp_path / "jobs.db"),
+        ExecutionStore(tmp_path / "executions.db"),
         work_dir=tmp_path / "work",
         catalog_config=str(cfg_path),
         catalog_cache=tmp_path / "cache",
@@ -1644,7 +1644,7 @@ async def test_profile_pin_validation_unrooted_and_saved_filters_provcat(
     source = YamlConfig(cfg_path)
     store = SqliteStore(tmp_path / "evidence.db", create=True)
     sup = JobSupervisor(
-        JobStore(tmp_path / "jobs.db"),
+        ExecutionStore(tmp_path / "executions.db"),
         work_dir=tmp_path / "work",
         catalog_config=str(cfg_path),
         catalog_cache=tmp_path / "cache",

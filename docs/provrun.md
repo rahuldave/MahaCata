@@ -83,7 +83,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | Option | Meaning |
 |---|---|
 | `--runs FOLDER` | The runs root. The default is `PROVRUN_RUNS`, or else `$XDG_DATA_HOME/provrun/runs`, or else `~/.local/share/provrun/runs`. |
-| `--store URI` | The evidence store, `file` or `sqlite:///path`. Resolution order is `--store`, the run or sweep file's `store` (for `run` and `sweep`), `PROVEVI_STORE`, and then `PROVUI_EVIDENCE_DB` (a plain path becomes `sqlite:///<path>`). Without any of these, provrun uses the `file` store. |
+| `--store URI` | The evidence store, `file` or `sqlite:///path`. Resolution order is `--store`, the run or sweep file's `store` (for `run` and `sweep`), and then `PROVEVI_STORE`. Without any of these, provrun uses the `file` store. |
 
 `provr run` also takes these options, after the run file:
 
@@ -109,7 +109,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 
 `provr lint` checks YAML syntax and DAG acyclicity on disk, and checks catalog references when `--config` or `--tenant` is passed. It exits 0 when no errors are found and 1 otherwise. `provr rerun-spec` refuses `run_kind="dag"` coordinator runs and validates the emitted `run.yaml` through `RunFile.from_dict()`. In `dev`, reconstructed inputs keep their pinned URIs when recorded, while other environments keep logical URIs.
 
-`provr judge` requires a SQLite store (from `--store`, `PROVEVI_STORE` or `PROVUI_EVIDENCE_DB`) and at least one target `RUN` or `--experiment URI`. Pass `--kind` (`code`, `rubric`, `reference`, `agentic` or `elo`), or omit it to infer the kind from the evaluator flags. All non-`elo` kinds require `--metric NAME`, and all kinds accept `--rubric`, `--actor`, `--scale-min`, `--scale-max`, `--backend`, `--instructions`, `--mock-response`, `--config`, `--tenant` and `--executions-db`. Each judge pass is recorded as a `judge_pass` handle in `executions.db`.
+`provr judge` requires a SQLite store (from `--store` or `PROVEVI_STORE`) and at least one target `RUN` or `--experiment URI`. Pass `--kind` (`code`, `rubric`, `reference`, `agentic` or `elo`), or omit it to infer the kind from the evaluator flags. All non-`elo` kinds require `--metric NAME`, and all kinds accept `--rubric`, `--actor`, `--scale-min`, `--scale-max`, `--backend`, `--instructions`, `--mock-response`, `--config`, `--tenant` and `--executions-db`. Each judge pass is recorded as a `judge_pass` handle in `executions.db`.
 
 - **`code`:** takes one of `--contains SUBSTRING`, `--regex PATTERN` or `--code-file PATH`. A `--code-file` Python file defines either `judge(...)` (receiving only the keyword parameters its signature accepts from response, question, file, context, reference_answer, trace, eval_criteria and config) or `evaluate(text, row)`. With `--code-file`, optional `--reference-text`, `--reference-uri` or `--answers-prefix` loads the reference answer.
 - **`rubric`:** grades each run against `--rubric` using `--model`.
@@ -319,6 +319,8 @@ Mutable execution state (`ExecutionHandle` rows and NDJSON event logs) lives in 
 - `LocalEncryptedSecretsManager` stores and decrypts `local-vault:<KEY>` secrets in an atomic `0600` file protected with `scrypt` and Encrypt-then-MAC (`HMAC-SHA256`).
 - `AzureKeyVaultSecretsManager` provides the `azure-kv:<VAULT>/<SECRET>` seam backed by Azure Key Vault or an injected client factory.
 - `ChainedSecretsManager` and `default_secrets_manager()` route references across configured backends in order.
+
+**Environment and credential notes.** Existing run files, sweep files, tutorials and ported examples (`examples/financial_analysis/` and `examples/custom_executors/`) run unchanged under default in-process execution. Set `PROVEVI_STORE` (or `--store`) for shared SQLite evidence. `provr` reads `PROVEVI_EXECUTIONS_DB` (or `--executions-db`), and `provui` reads `PROVUI_EXECUTIONS_DB` with fallback to `PROVEVI_EXECUTIONS_DB`, so both share one `executions.db` beside `evidence.db`. Under `--isolated` subprocess execution or profiles with `ambient_credentials_allowed: false`, ambient provider keys are stripped, so declare `endpoint.credential_ref` (such as `env:OPENAI_API_KEY` or `local-vault:openai_key`) on `model://` manifests or `RuntimeConfig.credential_refs` for host-side `SecretsManager` leasing.
 
 ### ResourceBroker, ProfilePolicy and LocalBindStager
 

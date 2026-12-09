@@ -56,9 +56,9 @@ def test_cli_to_gui_autovisibility_end_to_end(
     evidence_db = tmp_path / "evidence.db"
     runs_root = tmp_path / "runs"
     runs_root.mkdir()
-    # Set ONLY PROVUI_EVIDENCE_DB to verify automatic CLI -> GUI store alignment without --store.
-    monkeypatch.delenv("PROVEVI_STORE", raising=False)
-    monkeypatch.setenv("PROVUI_EVIDENCE_DB", str(evidence_db))
+    # Set ONLY core PROVEVI_STORE to verify automatic CLI -> GUI store alignment without --store.
+    monkeypatch.delenv("PROVUI_EVIDENCE_DB", raising=False)
+    monkeypatch.setenv("PROVEVI_STORE", f"sqlite:///{evidence_db}")
 
     users_file = tmp_path / "users.yaml"
     rec = add_user(

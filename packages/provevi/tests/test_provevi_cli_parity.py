@@ -285,7 +285,7 @@ def _write_sealed_run(
 
 
 def test_store_env_fallback_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
-    """Verify --store > PROVEVI_STORE > PROVUI_EVIDENCE_DB > FileStore precedence."""
+    """Verify --store > PROVEVI_STORE > FileStore precedence (ignoring web-only PROVUI_EVIDENCE_DB)."""
     runs_dir = tmp_path / "runs"
     db_a = tmp_path / "a.db"
     db_b = tmp_path / "b.db"
@@ -295,35 +295,25 @@ def test_store_env_fallback_precedence(tmp_path: Path, monkeypatch: pytest.Monke
     _write_sealed_run(store_b, runs_dir, "run-20261208T000002Z-bbbbbbbb")
 
     monkeypatch.delenv("PROVEVI_STORE", raising=False)
-    monkeypatch.delenv("PROVUI_EVIDENCE_DB", raising=False)
+    monkeypatch.setenv("PROVUI_EVIDENCE_DB", str(db_b))
 
-    # Neither env var set -> falls back to FileStore under --runs (sees both folders).
+    # Core provevi ignores web-only PROVUI_EVIDENCE_DB and falls back to FileStore under --runs.
     assert main(["--runs", str(runs_dir), "runs"]) == 0
     assert sorted(capsys.readouterr().out.split()) == [
         "run-20261208T000001Z-aaaaaaaa",
         "run-20261208T000002Z-bbbbbbbb",
     ]
 
-    # PROVUI_EVIDENCE_DB as plain filesystem path -> auto-converted to sqlite:///<path>.
-    monkeypatch.setenv("PROVUI_EVIDENCE_DB", str(db_b))
-    assert main(["--runs", str(runs_dir), "runs"]) == 0
-    assert capsys.readouterr().out.split() == ["run-20261208T000002Z-bbbbbbbb"]
-
-    # PROVUI_EVIDENCE_DB with sqlite:/// prefix also works.
-    monkeypatch.setenv("PROVUI_EVIDENCE_DB", f"sqlite:///{db_b}")
-    assert main(["--runs", str(runs_dir), "runs"]) == 0
-    assert capsys.readouterr().out.split() == ["run-20261208T000002Z-bbbbbbbb"]
-
-    # PROVEVI_STORE takes precedence over PROVUI_EVIDENCE_DB.
+    # PROVEVI_STORE selects SQLite store directly.
     monkeypatch.setenv("PROVEVI_STORE", f"sqlite:///{db_a}")
     assert main(["--runs", str(runs_dir), "runs"]) == 0
     assert capsys.readouterr().out.split() == ["run-20261208T000001Z-aaaaaaaa"]
 
-    # Explicit --store file overrides both env vars.
+    # Explicit --store file overrides PROVEVI_STORE.
     assert main(["--runs", str(runs_dir), "--store", "file", "runs"]) == 0
     assert len(capsys.readouterr().out.split()) == 2
 
-    # Writable commands (assess add) also pick up PROVEVI_STORE / PROVUI_EVIDENCE_DB automatically.
+    # Writable commands (assess add) also pick up PROVEVI_STORE automatically.
     assert main(["assess", "add", "run-20261208T000001Z-aaaaaaaa", "--name", "ok", "--value", "1"]) == 0
     assert "ok=1" in capsys.readouterr().out
 

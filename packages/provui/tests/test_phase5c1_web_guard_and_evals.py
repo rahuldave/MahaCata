@@ -12,7 +12,16 @@ from moto.server import ThreadedMotoServer
 
 from provcat import Catalog, YamlConfig
 from provevi import SqliteStore
-from provrun import AgentSpec, CodeJudge, DagRunExecutor, RubricJudge, SweepSpec
+from provrun import (
+    AgentSpec,
+    CodeJudge,
+    DagRunExecutor,
+    ExecutionHandle,
+    ExecutionStore,
+    RubricJudge,
+    SweepSpec,
+    new_execution_id,
+)
 from provrun.access import Grant
 from provui.app import create_app
 from provui.auth import PasswordFileAuthProvider, add_user
@@ -501,10 +510,10 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                     ("evidence.export", "run-20990101T000000Z-eeeeeeee"),
                 ]
             )
-            from provui.jobs import JobStore, JobSupervisor
+            from provui.jobs import JobSupervisor
 
             r2_sup = JobSupervisor(
-                store=JobStore(tmp_path / "r2_jobs.db"),
+                ExecutionStore(tmp_path / "r2_executions.db"),
                 work_dir=tmp_path / "r2_work",
                 evidence_db=db_path,
                 runs_root=runs_root,
@@ -935,7 +944,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             cfg_file2 = tmp_path / "provcat2.yaml"
             cfg_file2.write_text(yaml.safe_dump(exp_cfg_doc), encoding="utf-8")
             sup2 = JobSupervisor(
-                store=JobStore(tmp_path / "cov_jobs.db"),
+                ExecutionStore(tmp_path / "cov_executions.db"),
                 work_dir=tmp_path / "cov_work",
                 evidence_db=db_path,
                 runs_root=runs_root,
@@ -1067,7 +1076,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             unr_file = tmp_path / "unr.yaml"
             unr_file.write_text(yaml.safe_dump(unr_doc), encoding="utf-8")
             unr_sup = JobSupervisor(
-                store=JobStore(tmp_path / "unr_jobs.db"),
+                ExecutionStore(tmp_path / "unr_executions.db"),
                 work_dir=tmp_path / "unr_work",
                 evidence_db=db_path,
                 runs_root=runs_root,
@@ -1149,8 +1158,18 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                     }
                 ),
             )
-            jstore_w = JobStore(tmp_path / "w_jobs.db")
-            jrec = jstore_w.create_job(kind="judge", actor="a@b.c")
+            exec_store_w = ExecutionStore(tmp_path / "w_executions.db")
+            eid_w = new_execution_id()
+            exec_store_w.upsert(
+                ExecutionHandle(
+                    execution_id=eid_w,
+                    kind="judge_pass",
+                    orchestrator_name="local_process",
+                    topology="subprocess",
+                    status="queued",
+                    requested_by="a@b.c",
+                )
+            )
             spec_p = tmp_path / "w_spec.json"
             spec_p.write_text(
                 json.dumps(
@@ -1167,8 +1186,8 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             )
             rc_w = await _execute_judge_job(
                 argparse.Namespace(
-                    job_id=jrec.job_id,
-                    jobs_db=str(tmp_path / "w_jobs.db"),
+                    execution_id=eid_w,
+                    executions_db=str(tmp_path / "w_executions.db"),
                     stream_file=str(tmp_path / "w_stream.jsonl"),
                     spec_file=str(spec_p),
                     evidence_db=str(db_path),

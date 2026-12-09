@@ -193,9 +193,9 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
         help="provevi SQLite evidence database path (overrides PROVUI_EVIDENCE_DB).",
     )
     serve_cmd.add_argument(
-        "--jobs-db",
+        "--executions-db",
         default=None,
-        help="SQLite jobs queue database path (overrides PROVUI_JOBS_DB).",
+        help="Shared provrun executions SQLite database path (overrides PROVEVI_EXECUTIONS_DB / PROVUI_EXECUTIONS_DB).",
     )
     serve_cmd.add_argument(
         "--runs-root",
@@ -267,8 +267,9 @@ def _run_serve(args: argparse.Namespace) -> int:
         env["PROVUI_CATALOG_CACHE"] = args.catalog_cache
     if args.evidence_db:
         env["PROVUI_EVIDENCE_DB"] = args.evidence_db
-    if args.jobs_db:
-        env["PROVUI_JOBS_DB"] = args.jobs_db
+    if args.executions_db:
+        env["PROVEVI_EXECUTIONS_DB"] = args.executions_db
+        env["PROVUI_EXECUTIONS_DB"] = args.executions_db
     if args.runs_root:
         env["PROVUI_RUNS_ROOT"] = args.runs_root
     if args.max_concurrent_jobs is not None:

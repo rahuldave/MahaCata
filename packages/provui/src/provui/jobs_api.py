@@ -6,7 +6,7 @@ import asyncio
 import difflib
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,7 @@ from provevi import (
 )
 from provevi.projects import _canonical_project_uri
 from provevi.telemetry import TelemetryPolicy
-from provrun import RunFile, RunFileError
+from provrun import ExecutionHandle, ProvrunError, RunFile, RunFileError
 from provrun.access import Grant
 from provrun.spec import RunSettings, load_yaml
 
@@ -46,7 +46,16 @@ from .catalog_api import (
 from .errors import AccessForbiddenError, ProvuiError
 from .guard import api_router, current_grant, current_principal, from_path, require
 from .identity import Principal
-from .jobs import JOB_KINDS, JOB_STATUSES, TERMINAL_STATUSES, JobSupervisor, _JOB_ID_RE
+from .jobs import (
+    EXECUTION_KINDS,
+    EXECUTION_STATUSES,
+    TERMINAL_EXECUTION_STATUSES,
+    JobSupervisor,
+    _EXEC_ID_RE,
+    _redact_value,
+    _safe_execution_log_path,
+    execution_to_public_dict,
+)
 from .noun_api import _normalize_exp_uri, _validate_run_id
 from .tours import get_tour
 from .worker import (
@@ -101,11 +110,11 @@ class RunTourPayload(BaseModel):
     app_uri: str | None = None
 
 
-def _validate_job_id(job_id: str) -> str:
-    """Validate that job_id matches the generated job-<hex> format."""
-    if not _JOB_ID_RE.fullmatch(job_id):
-        raise HTTPException(status_code=400, detail=f"invalid job ID: {job_id!r}")
-    return job_id
+def _validate_execution_id(execution_id: str) -> str:
+    """Validate that execution_id matches exec-<YYYYMMDDTHHMMSSZ>-<hex8>."""
+    if not _EXEC_ID_RE.fullmatch(execution_id):
+        raise HTTPException(status_code=400, detail=f"invalid execution ID: {execution_id!r}")
+    return execution_id
 
 
 _HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
@@ -166,6 +175,132 @@ def _agent_diff_resource(request: Request) -> str:
 def _observed_agent_broker_resources(clean_name: str) -> tuple[str, str]:
     """Return both canonical agent://{name} and legacy bare {name} resources for broker checks."""
     return (f"agent://{clean_name}", clean_name)
+
+
+def _normalize_resource_uri(raw: str | None, *, default_scheme: str | None = None) -> str | None:
+    """Strip selectors and trailing slashes from a catalog or run URI for broker checks."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    cleaned = raw.strip().split("?", 1)[0].rstrip("/")
+    if not cleaned:
+        return None
+    if default_scheme and "://" not in cleaned:
+        cleaned = f"{default_scheme}://{cleaned.lstrip('/')}"
+    return cleaned
+
+
+def _execution_resources_and_scope(
+    store: SqliteStore | None,
+    *,
+    execution_id: str,
+    run_ids: Iterable[str] = (),
+    metadata: Mapping[str, Any] | None = None,
+    app_uri: str | None = None,
+    experiment_uri: str | None = None,
+    project_uri: str | None = None,
+    parent_run: str | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Collect canonical broker resources and org/domain/env scope for one job or execution."""
+    resources: list[str] = []
+    scope: dict[str, str] = {}
+
+    def _add(res: str | None) -> None:
+        """Append a unique non-empty broker resource string."""
+        if res and res not in resources:
+            resources.append(res)
+
+    _add(execution_id)
+    meta = metadata if isinstance(metadata, Mapping) else {}
+    params = meta.get("params") if isinstance(meta.get("params"), Mapping) else {}
+    for src in (meta, params):
+        for key in ("org", "domain", "env"):
+            val = src.get(key)
+            if key not in scope and isinstance(val, str) and val.strip():
+                scope[key] = val.strip()
+
+    for uri in (app_uri, meta.get("app_uri")):
+        _add(_normalize_resource_uri(uri if isinstance(uri, str) else None))
+    for uri in (experiment_uri, meta.get("experiment_uri")):
+        _add(_normalize_resource_uri(uri if isinstance(uri, str) else None, default_scheme="experiment"))
+    for uri in (project_uri, meta.get("project_uri")):
+        _add(_normalize_resource_uri(uri if isinstance(uri, str) else None))
+
+    all_rids: list[str] = []
+    for rid in (*run_ids, parent_run, meta.get("parent_run")):
+        if isinstance(rid, str) and rid.strip() and rid.strip() not in all_rids:
+            all_rids.append(rid.strip())
+
+    for rid in all_rids:
+        _add(rid)
+        _add(f"run://{rid}")
+        row = store.run(rid) if store is not None else None
+        if row is not None:
+            org, domain, env = row.get("org"), row.get("domain"), row.get("env")
+            if org and domain and env:
+                _add(f"run://{org}/{domain}/{env}/{rid}")
+                scope.setdefault("org", str(org))
+                scope.setdefault("domain", str(domain))
+                scope.setdefault("env", str(env))
+            exp_id = row.get("experiment_id")
+            if isinstance(exp_id, str) and exp_id.strip():
+                _add(_normalize_resource_uri(exp_id, default_scheme="experiment"))
+            for key in ("project_uri", "app_uri"):
+                val = row.get(key)
+                if isinstance(val, str) and val.strip():
+                    _add(_normalize_resource_uri(val))
+    return resources, scope
+
+
+def _check_execution_access(
+    broker: PermissionBroker,
+    principal: Principal,
+    store: SqliteStore | None,
+    *,
+    action: str,
+    execution_id: str,
+    run_ids: Iterable[str] = (),
+    metadata: Mapping[str, Any] | None = None,
+    app_uri: str | None = None,
+    experiment_uri: str | None = None,
+    project_uri: str | None = None,
+    parent_run: str | None = None,
+) -> Grant | None:
+    """Return the first denying Grant for an execution or job, or None when every resource grants."""
+    resources, scope = _execution_resources_and_scope(
+        store,
+        execution_id=execution_id,
+        run_ids=run_ids,
+        metadata=metadata,
+        app_uri=app_uri,
+        experiment_uri=experiment_uri,
+        project_uri=project_uri,
+        parent_run=parent_run,
+    )
+    for res in resources:
+        grant = broker.decide_action(ActionRequest(principal=principal, action=action, resource=res, scope=scope))
+        if not grant.granted:
+            return grant
+    return None
+
+
+def _check_handle_access(
+    broker: PermissionBroker,
+    principal: Principal,
+    store: SqliteStore | None,
+    handle: ExecutionHandle,
+    *,
+    action: str,
+) -> Grant | None:
+    """Evaluate PermissionBroker access across an ExecutionHandle's ID, run_ids, URIs and scope."""
+    return _check_execution_access(
+        broker,
+        principal,
+        store,
+        action=action,
+        execution_id=handle.execution_id,
+        run_ids=handle.run_ids,
+        metadata=handle.metadata,
+    )
 
 
 def _can_read_run(broker: PermissionBroker, principal: Principal, store: SqliteStore, run_id: str, action: str) -> bool:
@@ -291,17 +426,44 @@ def _diff_exp_resource(request: Request) -> str:
     return _canonical_uri_str(clean)
 
 
-def _redact_text(text: str, roots: tuple[Path, ...]) -> str:
-    """Replace server filesystem roots inside streamed log lines with <work>."""
-    ordered = sorted(
-        {str(r.resolve()) for r in roots} | {str(r) for r in roots},
-        key=len,
-        reverse=True,
-    )
-    out = text
-    for root in ordered:
-        out = out.replace(root, "<work>")
-    return out
+_SAFE_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {"n", "type", "time", "execution_id", "kind", "topology", "status", "run_id", "run_ids", "exit_code"}
+)
+_USAGE_STRIP_KEYS: frozenset[str] = frozenset(
+    {"payload", "full_data", "args", "prompt", "response", "messages", "content", "input", "output", "body", "data"}
+)
+_USAGE_SUMMARY_TYPES: frozenset[str] = frozenset({"log", "cell", "assessment", "mlflow_copy"})
+_MAX_SSE_READ_CHUNK = 65536
+
+
+def _strip_usage_keys(value: Any) -> Any:
+    """Recursively omit body-level keys from live progress items at visibility level usage."""
+    if isinstance(value, Mapping):
+        return {k: _strip_usage_keys(v) for k, v in value.items() if str(k).lower() not in _USAGE_STRIP_KEYS}
+    if isinstance(value, list):
+        return [_strip_usage_keys(v) for v in value]
+    return value
+
+
+def _safe_int(value: Any, *, default: int = 0) -> int:
+    """Parse an integer excluding booleans, returning default on malformed input."""
+    if isinstance(value, bool) or value is None:
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _valid_event_n(value: Any) -> int | None:
+    """Return value only when it is a non-boolean integer suitable for SSE event IDs."""
+    if type(value) is int:
+        return value
+    return None
 
 
 def _filter_live_item(item: dict[str, Any], level: str | None) -> dict[str, Any] | None:
@@ -314,7 +476,7 @@ def _filter_live_item(item: dict[str, Any], level: str | None) -> dict[str, Any]
     if kind == "event":
         ev = EvidenceEvent(
             run_id=str(item.get("run_id") or ""),
-            seq=int(item.get("seq") or 0),
+            seq=_safe_int(item.get("seq"), default=0),
             time=str(item.get("time") or ""),
             type=str(item.get("event") or ""),
             component=str(item.get("component") or ""),
@@ -325,28 +487,35 @@ def _filter_live_item(item: dict[str, Any], level: str | None) -> dict[str, Any]
         cut = shown_at(ev, level)
         if cut is None:  # pragma: no cover - validated LEVELS only
             return None
-        if "n" in item:
-            return {"n": item["n"], **cut}
+        ev_n = _valid_event_n(item.get("n"))
+        if ev_n is not None:
+            return {"n": ev_n, **cut}
         return cut
-    return item
+    if level == "usage" and kind in _USAGE_SUMMARY_TYPES:
+        stripped = _strip_usage_keys(item)
+        return stripped if isinstance(stripped, dict) else None
+    return {k: v for k, v in item.items() if k in _SAFE_ENVELOPE_KEYS}
 
 
 def _sse_frame(item: dict[str, Any]) -> str:
     """Format one numbered feed item as an SSE frame."""
-    head = f"id: {item['n']}\n" if "n" in item else ""
+    ev_n = _valid_event_n(item.get("n"))
+    head = f"id: {ev_n}\n" if ev_n is not None else ""
     return f"{head}data: {json.dumps(item)}\n\n"
 
 
-async def _tail_jsonl_sse(
+async def _tail_execution_sse(
     request: Request,
     supervisor: JobSupervisor,
-    job_id: str,
+    execution_id: str,
     *,
     after: int,
     level: str | None = None,
 ) -> AsyncIterator[str]:
-    """Incrementally stream newline-terminated JSONL items from a job as SSE frames."""
+    """Stream NDJSON execution events from ExecutionStore handle.event_log_path as SSE frames."""
     last_n = after
+    seq_n = 0
+    log_roots = supervisor.allowed_log_roots()
     redact_roots = supervisor.redact_roots()
     byte_offset = 0
     pending = ""
@@ -355,50 +524,58 @@ async def _tail_jsonl_sse(
     while True:
         if await request.is_disconnected():
             return
-        rec = supervisor.store.get(job_id)
-        if rec is None:
+        handle = supervisor.get_execution(execution_id)
+        if handle is None:
             return
-        if rec.stream_path:
-            spath = Path(rec.stream_path)
-            if spath.is_file():
-                with spath.open("r", encoding="utf-8", errors="replace") as handle:
-                    handle.seek(byte_offset)
-                    chunk = handle.read()
-                    byte_offset = handle.tell()
-                if chunk:
-                    pending += chunk
-                    while "\n" in pending:
-                        raw, pending = pending.split("\n", 1)
-                        raw = raw.strip()
-                        if not raw:
-                            continue
-                        try:
-                            item = json.loads(raw)
-                        except ValueError:
-                            continue
-                        if not isinstance(item, dict):
-                            continue
-                        if item.get("type") == "log" and isinstance(item.get("text"), str):
-                            item = {**item, "text": _redact_text(item["text"], redact_roots)}
-                        filtered = _filter_live_item(item, level)
-                        if filtered is None:
-                            continue
-                        n = filtered.get("n")
-                        if isinstance(n, int) and n <= last_n:
-                            if filtered.get("type") == "done":
-                                done_seen = True
-                            continue
-                        if isinstance(n, int):
-                            last_n = n
-                        yield _sse_frame(filtered)
+        more_data = False
+        spath = _safe_execution_log_path(handle.event_log_path, log_roots)
+        if spath is not None:
+            with spath.open("r", encoding="utf-8", errors="replace") as handle_fp:
+                handle_fp.seek(byte_offset)
+                chunk = handle_fp.read(_MAX_SSE_READ_CHUNK)
+                byte_offset = handle_fp.tell()
+            more_data = len(chunk) == _MAX_SSE_READ_CHUNK
+            if chunk:
+                pending += chunk
+                while "\n" in pending:
+                    raw, pending = pending.split("\n", 1)
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        item = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if not isinstance(item, dict):
+                        continue
+                    seq_n += 1
+                    ev_n = _valid_event_n(item.get("n"))
+                    if ev_n is None:
+                        item = {**item, "n": seq_n}
+                    if item.get("type") not in {"event", "text"}:
+                        item = _redact_value(item, redact_roots)
+                    filtered = _filter_live_item(item, level)
+                    if filtered is None:
+                        continue
+                    n = _valid_event_n(filtered.get("n"))
+                    if n is not None and n <= last_n:
                         if filtered.get("type") == "done":
-                            return
+                            done_seen = True
+                        continue
+                    if n is not None:
+                        last_n = n
+                    yield _sse_frame(filtered)
+                    if filtered.get("type") == "done":
+                        return
         if done_seen:
             return
-        if rec.status in TERMINAL_STATUSES:
-            synth: dict[str, Any] = {"n": last_n + 1, "type": "done", "status": rec.status}
-            if rec.run_id is not None:
-                synth["run_id"] = rec.run_id
+        if more_data:
+            await asyncio.sleep(0)
+            continue
+        if handle.status in TERMINAL_EXECUTION_STATUSES:
+            synth: dict[str, Any] = {"n": last_n + 1, "type": "done", "status": handle.status}
+            if handle.run_ids:
+                synth["run_id"] = handle.run_ids[0]
             yield _sse_frame(synth)
             return
         await asyncio.sleep(0.05)
@@ -541,107 +718,173 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
     """Build the guarded /api/v1 router for jobs, runs launch/SSE, experiment authoring, agents and tours."""
     router = api_router(tags=["jobs"])
 
-    @router.get("/jobs")
+    @router.get("/executions")
     @require("run.read", resource="*")
-    async def list_jobs(
+    async def list_executions(
         request: Request,
         status: str | None = Query(default=None),
         kind: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """List queued, active and finished out-of-process jobs."""
+        """List unified web and CLI executions from the shared provrun ExecutionStore."""
         sup: JobSupervisor | None = getattr(request.app.state, "job_supervisor", None)
         if sup is None:
             return {
                 "configured": False,
+                "orchestrator": None,
                 "max_concurrent_jobs": 0,
                 "running_count": 0,
-                "jobs": [],
+                "executions": [],
                 "grant_id": grant.id,
             }
-        if status and status not in JOB_STATUSES:
-            raise HTTPException(status_code=400, detail=f"unknown status {status!r}")
-        if kind and kind not in JOB_KINDS:
-            raise HTTPException(status_code=400, detail=f"unknown job kind {kind!r}")
-        jobs = sup.store.list_jobs(status=status, kind=kind, limit=limit)
+        clean_status = status.strip() if isinstance(status, str) else None
+        clean_kind = kind.strip() if isinstance(kind, str) else None
+        if clean_status == "":
+            clean_status = None
+        if clean_kind == "":
+            clean_kind = None
+        if clean_status is not None and clean_status not in EXECUTION_STATUSES:
+            raise HTTPException(status_code=400, detail=f"unknown execution status {status!r}")
+        if clean_kind is not None and clean_kind not in EXECUTION_KINDS:
+            raise HTTPException(status_code=400, detail=f"unknown execution kind {kind!r}")
+        broker: PermissionBroker = request.app.state.broker
+        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        roots = sup.redact_roots()
+        handles = sup.list_executions(status=clean_status, kind=clean_kind, limit=min(limit * 4, 1000))
+        visible = [
+            execution_to_public_dict(h, redact_roots=roots)
+            for h in handles
+            if _check_handle_access(broker, principal, ev_store, h, action="run.read") is None
+        ][:limit]
         return {
             "configured": True,
+            "orchestrator": sup.orchestrator.name,
             "max_concurrent_jobs": sup.max_concurrent_jobs,
-            "running_count": sup.store.count_running(),
-            "jobs": [j.to_public_dict() for j in jobs],
+            "running_count": sup.execution_store.count_running(),
+            "executions": visible,
             "grant_id": grant.id,
         }
 
-    @router.get("/jobs/{job_id}")
-    @require("run.read", resource=from_path("job_id"))
-    async def show_job(
-        job_id: str,
+    @router.post("/executions/reconcile")
+    @require("run.cancel", resource="*")
+    async def reconcile_executions(
         request: Request,
-        tail_lines: int = Query(default=200, ge=1, le=1000),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Inspect one job's status, parameters, result and sanitized log tail."""
-        safe_id = _validate_job_id(job_id)
+        """Reconcile orphaned web and CLI executions whose processes have exited."""
         sup = _require_supervisor(request)
-        rec = sup.store.get(safe_id)
-        if rec is None:
-            raise HTTPException(status_code=404, detail=f"no job {safe_id}")
-        log_tail = sup.store.tail_log(safe_id, max_lines=tail_lines, redact_roots=sup.redact_roots())
+        broker: PermissionBroker = request.app.state.broker
+        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        roots = sup.redact_roots()
+
+        def _allow_exec(handle: ExecutionHandle) -> bool:
+            """Check per-execution run.cancel authorization before reconciling a handle."""
+            return _check_handle_access(broker, principal, ev_store, handle, action="run.cancel") is None
+
+        reconciled_execs = await asyncio.to_thread(sup.reconcile, allow_execution=_allow_exec)
         return {
-            "job": rec.to_public_dict(),
+            "reconciled_executions": [execution_to_public_dict(h, redact_roots=roots) for h in reconciled_execs],
+            "grant_id": grant.id,
+        }
+
+    @router.get("/executions/{execution_id}")
+    @require("run.read", resource=from_path("execution_id"))
+    async def show_execution(
+        execution_id: str,
+        request: Request,
+        tail_lines: int = Query(default=200, ge=1, le=1000),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """Inspect one execution handle (web or CLI) and its redacted log tail."""
+        safe_id = _validate_execution_id(execution_id)
+        sup = _require_supervisor(request)
+        handle = sup.get_execution(safe_id)
+        if handle is None:
+            raise HTTPException(status_code=404, detail=f"no execution {safe_id}")
+        broker: PermissionBroker = request.app.state.broker
+        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        denied = _check_handle_access(broker, principal, ev_store, handle, action="run.read")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
+        log_tail = sup.tail_log(safe_id, max_lines=tail_lines)
+        return {
+            "execution": execution_to_public_dict(handle, redact_roots=sup.redact_roots()),
             "log_tail": log_tail,
             "grant_id": grant.id,
         }
 
-    @router.get("/jobs/{job_id}/events")
-    @require("evidence.read", resource=from_path("job_id"))
-    async def job_events(
-        job_id: str,
+    @router.get("/executions/{execution_id}/events")
+    @require("evidence.read", resource=from_path("execution_id"))
+    async def execution_events(
+        execution_id: str,
         request: Request,
         after: int = Query(default=0, ge=0),
         level: str = Query(default="usage"),
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
         principal: Principal = Depends(current_principal),
     ) -> StreamingResponse:
-        """Stream live or completed job events as SSE with Last-Event-ID reconnect support."""
-        safe_id = _validate_job_id(job_id)
+        """Stream live or completed events for a web or CLI execution as SSE."""
+        safe_id = _validate_execution_id(execution_id)
         if level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        broker: PermissionBroker = request.app.state.broker
+        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
         if level == "bodies":
-            broker: PermissionBroker = request.app.state.broker
             b_grant = broker.decide_action(
                 ActionRequest(principal=principal, action="evidence.bodies", resource=safe_id)
             )
             if not b_grant.granted:
                 raise AccessForbiddenError(b_grant)
         sup = _require_supervisor(request)
-        rec = sup.store.get(safe_id)
-        if rec is None:
-            raise HTTPException(status_code=404, detail=f"no job {safe_id}")
+        handle = sup.get_execution(safe_id)
+        if handle is None:
+            raise HTTPException(status_code=404, detail=f"no execution {safe_id}")
+        denied = _check_handle_access(broker, principal, ev_store, handle, action="evidence.read")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
+        if level == "bodies":
+            b_denied = _check_handle_access(broker, principal, ev_store, handle, action="evidence.bodies")
+            if b_denied is not None:
+                raise AccessForbiddenError(b_denied)
         start_after = _parse_last_event_id(last_event_id, after)
         return StreamingResponse(
-            _tail_jsonl_sse(request, sup, safe_id, after=start_after, level=level),
+            _tail_execution_sse(request, sup, safe_id, after=start_after, level=level),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    @router.delete("/jobs/{job_id}")
-    @require("run.cancel", resource=from_path("job_id"))
-    async def cancel_job(
-        job_id: str,
+    @router.delete("/executions/{execution_id}")
+    @require("run.cancel", resource=from_path("execution_id"))
+    async def cancel_execution(
+        execution_id: str,
         request: Request,
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Cancel a queued or running worker job via SIGTERM with SIGKILL fallback."""
-        safe_id = _validate_job_id(job_id)
+        """Cancel a web or CLI execution via the shared Orchestrator."""
+        safe_id = _validate_execution_id(execution_id)
         sup = _require_supervisor(request)
-        updated = await asyncio.to_thread(sup.cancel, safe_id)
-        if updated is None:
-            raise HTTPException(status_code=404, detail=f"no job {safe_id}")
+        existing = sup.get_execution(safe_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"no execution {safe_id}")
+        broker: PermissionBroker = request.app.state.broker
+        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        denied = _check_handle_access(broker, principal, ev_store, existing, action="run.cancel")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
+        try:
+            handle = await sup.cancel_execution(safe_id)
+        except ProvrunError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        if handle is None:  # pragma: no cover - handle existed immediately above
+            raise HTTPException(status_code=404, detail=f"no execution {safe_id}")
         return {
             "cancelled": True,
-            "job": updated.to_public_dict(),
+            "execution": execution_to_public_dict(handle, redact_roots=sup.redact_roots()),
             "grant_id": grant.id,
         }
 
@@ -789,6 +1032,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             rec = sup.enqueue_run(
                 actor=principal.actor,
                 run_file_dict=rf_dict,
+                project_uri=rf.project,
                 app_uri=rf.app,
                 experiment_uri=rf.experiment or inherited_exp,
                 parent_run=parent_run,
@@ -801,9 +1045,9 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         return JSONResponse(
             status_code=202,
             content={
-                "job_id": rec.job_id,
+                "execution_id": rec.execution_id,
                 "status": rec.status,
-                "job": rec.to_public_dict(),
+                "execution": execution_to_public_dict(rec, redact_roots=sup.redact_roots()),
                 "grant_id": grant.id,
             },
         )
@@ -813,20 +1057,29 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
     async def cancel_run(
         run_id: str,
         request: Request,
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Cancel the active out-of-process worker job associated with run_id."""
+        """Cancel the active web or CLI execution associated with run_id."""
         safe_id = _validate_run_id(run_id)
         sup = _require_supervisor(request)
-        job = sup.store.find_by_run_id(safe_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail=f"no job recorded for run {safe_id}")
-        updated = await asyncio.to_thread(sup.cancel, job.job_id)
+        existing = sup.find_by_run_id(safe_id, kinds=("single_run", "dag_sweep"))
+        if existing is None:
+            raise HTTPException(status_code=404, detail=f"no execution recorded for run {safe_id}")
+        broker: PermissionBroker = request.app.state.broker
+        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        denied = _check_handle_access(broker, principal, ev_store, existing, action="run.cancel")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
+        try:
+            updated = await sup.cancel_execution(existing.execution_id)
+        except ProvrunError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
         assert updated is not None
         return {
             "cancelled": True,
             "run_id": safe_id,
-            "job": updated.to_public_dict(),
+            "execution": execution_to_public_dict(updated, redact_roots=sup.redact_roots()),
             "grant_id": grant.id,
         }
 
@@ -840,12 +1093,13 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
         principal: Principal = Depends(current_principal),
     ) -> StreamingResponse:
-        """Stream live SSE events for an active run or replay a sealed run via provevi.live.replay."""
+        """Stream live SSE events for an active web or CLI run or replay a sealed run via provevi.live.replay."""
         safe_id = _validate_run_id(run_id)
         if level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        broker: PermissionBroker = request.app.state.broker
+        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
         if level == "bodies":
-            broker: PermissionBroker = request.app.state.broker
             b_grant = broker.decide_action(
                 ActionRequest(principal=principal, action="evidence.bodies", resource=safe_id)
             )
@@ -855,10 +1109,17 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
 
         sup: JobSupervisor | None = getattr(request.app.state, "job_supervisor", None)
         if sup is not None:
-            active_job = sup.store.find_by_run_id(safe_id)
-            if active_job is not None and active_job.status not in TERMINAL_STATUSES:
+            active_exec = sup.find_by_run_id(safe_id, kinds=("single_run", "dag_sweep"))
+            if active_exec is not None and active_exec.status not in TERMINAL_EXECUTION_STATUSES:
+                denied = _check_handle_access(broker, principal, ev_store, active_exec, action="evidence.read")
+                if denied is not None:
+                    raise AccessForbiddenError(denied)
+                if level == "bodies":
+                    b_denied = _check_handle_access(broker, principal, ev_store, active_exec, action="evidence.bodies")
+                    if b_denied is not None:
+                        raise AccessForbiddenError(b_denied)
                 return StreamingResponse(
-                    _tail_jsonl_sse(request, sup, active_job.job_id, after=start_after, level=level),
+                    _tail_execution_sse(request, sup, active_exec.execution_id, after=start_after, level=level),
                     media_type="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                 )
@@ -868,6 +1129,17 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             raise HTTPException(status_code=404, detail="no evidence database configured")
         if store.run(safe_id) is None:
             raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+        denied_r = _check_execution_access(
+            broker, principal, store, action="evidence.read", execution_id=safe_id, run_ids=(safe_id,)
+        )
+        if denied_r is not None:
+            raise AccessForbiddenError(denied_r)
+        if level == "bodies":
+            denied_b = _check_execution_access(
+                broker, principal, store, action="evidence.bodies", execution_id=safe_id, run_ids=(safe_id,)
+            )
+            if denied_b is not None:
+                raise AccessForbiddenError(denied_b)
         try:
             feed_iter = replay(store, safe_id, level)
         except ProveviError as exc:
@@ -1309,10 +1581,10 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         return JSONResponse(
             status_code=202,
             content={
-                "job_id": rec.job_id,
+                "execution_id": rec.execution_id,
                 "tour_id": tour_id,
                 "status": rec.status,
-                "job": rec.to_public_dict(),
+                "execution": execution_to_public_dict(rec, redact_roots=sup.redact_roots()),
                 "grant_id": grant.id,
             },
         )

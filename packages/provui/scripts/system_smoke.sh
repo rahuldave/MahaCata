@@ -66,7 +66,7 @@ uv run provu serve \
   --catalog-writable \
   --catalog-cache "$WORK_DIR/demo/cache" \
   --evidence-db "$WORK_DIR/demo/evidence.db" \
-  --jobs-db "$WORK_DIR/demo/jobs.db" \
+  --executions-db "$WORK_DIR/demo/executions.db" \
   --runs-root "$WORK_DIR/demo/runs" \
   --repo-root "$REPO_ROOT" \
   --frontend-dist "$REPO_ROOT/packages/provui/frontend/dist" \
@@ -96,7 +96,7 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
     me = c.get("/auth/me", headers=hdrs)
     assert me.status_code == 200 and me.json()["principal"]["org"] == "acme"
     health = c.get("/api/v1/system/health", headers=hdrs).json()
-    assert health["phase"] == 5 and health["jobs_configured"] is True
+    assert health["phase"] == 5 and health["executions_configured"] is True
 
     # 2. Catalog, Apps, Experiments & Diff
     assert c.get("/api/v1/catalog/config", headers=hdrs).status_code == 200
@@ -137,15 +137,15 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
     assert c.post("/api/v1/runs", json={**payload, "dry_run": True}, headers=hdrs).status_code == 200
     launch = c.post("/api/v1/runs", json={**payload, "dry_run": False}, headers=hdrs)
     assert launch.status_code == 202, launch.text
-    jid = launch.json()["job_id"]
+    eid = launch.json()["execution_id"]
     for _ in range(80):
-        job = c.get(f"/api/v1/jobs/{jid}", headers=hdrs).json()["job"]
-        if job["status"] in {"completed", "failed", "error", "cancelled"}:
+        ex = c.get(f"/api/v1/executions/{eid}", headers=hdrs).json()["execution"]
+        if ex["status"] in {"completed", "failed", "cancelled"}:
             break
         time.sleep(0.25)
-    assert job["status"] == "completed" and job["run_id"], job
-    rid = job["run_id"]
-    sse = c.get(f"/api/v1/jobs/{jid}/events", headers=hdrs)
+    assert ex["status"] == "completed" and ex["run_id"], ex
+    rid = ex["run_id"]
+    sse = c.get(f"/api/v1/executions/{eid}/events", headers=hdrs)
     assert sse.status_code == 200 and '"type": "done"' in sse.text
     assert c.get(f"/api/v1/runs/{rid}/rerun-spec", headers=hdrs).status_code == 200
     assert len(c.get("/api/v1/agents", headers=hdrs).json()["agents"]) >= 1
@@ -192,10 +192,10 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
         headers=hdrs,
     )
     assert jd.status_code == 202, jd.text
-    jd_id = jd.json()["job"]["job_id"]
+    jd_id = jd.json()["execution"]["execution_id"]
     for _ in range(80):
-        jj = c.get(f"/api/v1/jobs/{jd_id}", headers=hdrs).json()["job"]
-        if jj["status"] in {"completed", "failed", "error", "cancelled"}:
+        jj = c.get(f"/api/v1/executions/{jd_id}", headers=hdrs).json()["execution"]
+        if jj["status"] in {"completed", "failed", "cancelled"}:
             break
         time.sleep(0.25)
     assert jj["status"] == "completed", jj
@@ -217,11 +217,11 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
 
     # 6. Real repository walkthrough tour execution
     tr = c.post("/api/v1/tours/provcat-tutorial/run", json={"online": False}, headers=hdrs)
-    assert tr.status_code == 202 and tr.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
-    tjid = tr.json()["job_id"]
+    assert tr.status_code == 202 and tr.json()["execution"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+    teid = tr.json()["execution_id"]
     for _ in range(120):
-        tj = c.get(f"/api/v1/jobs/{tjid}", headers=hdrs).json()["job"]
-        if tj["status"] in {"completed", "failed", "error", "cancelled"}:
+        tj = c.get(f"/api/v1/executions/{teid}", headers=hdrs).json()["execution"]
+        if tj["status"] in {"completed", "failed", "cancelled"}:
             break
         time.sleep(0.5)
     assert tj["status"] == "completed" and tj["exit_code"] == 0, tj

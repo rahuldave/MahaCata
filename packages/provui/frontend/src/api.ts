@@ -41,9 +41,9 @@ import type {
   ExperimentDetailResponse,
   ExperimentDiffResponse,
   ExperimentsListResponse,
-  JobDetailResponse,
-  JobRecord,
-  JobsListResponse,
+  ExecutionDetailResponse,
+  ExecutionRecord,
+  ExecutionsListResponse,
   JudgeProgressionResponse,
   LineageResponse,
   LintResultResponse,
@@ -342,21 +342,29 @@ export function fetchEvidenceLineage(uri: string): Promise<LineageResponse> {
   return requestJson<LineageResponse>(`/api/v1/evidence/lineage?${params.toString()}`);
 }
 
-export function fetchJobs(filters?: { status?: string; kind?: string; limit?: number }): Promise<JobsListResponse> {
+export function fetchExecutions(filters?: {
+  status?: string;
+  kind?: string;
+  limit?: number;
+}): Promise<ExecutionsListResponse> {
   const params = new URLSearchParams();
   if (filters?.status) params.set("status", filters.status);
   if (filters?.kind) params.set("kind", filters.kind);
   if (filters?.limit) params.set("limit", String(filters.limit));
   const qs = params.toString() ? `?${params.toString()}` : "";
-  return requestJson<JobsListResponse>(`/api/v1/jobs${qs}`);
+  return requestJson<ExecutionsListResponse>(`/api/v1/executions${qs}`);
 }
 
-export function showJob(jobId: string, tailLines = 200): Promise<JobDetailResponse> {
-  return requestJson<JobDetailResponse>(`/api/v1/jobs/${encodeURIComponent(jobId)}?tail_lines=${tailLines}`);
+export function showExecution(executionId: string, tailLines = 200): Promise<ExecutionDetailResponse> {
+  return requestJson<ExecutionDetailResponse>(
+    `/api/v1/executions/${encodeURIComponent(executionId)}?tail_lines=${tailLines}`,
+  );
 }
 
-export function cancelJob(jobId: string): Promise<{ cancelled: boolean; job: JobRecord; grant_id: string }> {
-  return requestJson(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { method: "DELETE" });
+export function cancelExecution(
+  executionId: string,
+): Promise<{ cancelled: boolean; execution: ExecutionRecord; grant_id: string }> {
+  return requestJson(`/api/v1/executions/${encodeURIComponent(executionId)}`, { method: "DELETE" });
 }
 
 export function createRun(payload: CreateRunPayload): Promise<CreateRunResponse> {
@@ -366,7 +374,9 @@ export function createRun(payload: CreateRunPayload): Promise<CreateRunResponse>
   });
 }
 
-export function cancelRun(runId: string): Promise<{ cancelled: boolean; run_id: string; job: JobRecord; grant_id: string }> {
+export function cancelRun(
+  runId: string,
+): Promise<{ cancelled: boolean; run_id: string; execution: ExecutionRecord; grant_id: string }> {
   return requestJson(`/api/v1/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
 }
 
@@ -536,8 +546,8 @@ export function enqueueEvalSweep(payload: {
   sweep_yaml?: string;
   sweep?: Record<string, unknown>;
   skip_existing?: boolean;
-}): Promise<{ job: JobRecord; grant_id: string }> {
-  return requestJson<{ job: JobRecord; grant_id: string }>("/api/v1/evals/sweeps", {
+}): Promise<{ execution: ExecutionRecord; grant_id: string }> {
+  return requestJson<{ execution: ExecutionRecord; grant_id: string }>("/api/v1/evals/sweeps", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -558,8 +568,8 @@ export function enqueueEvalJudge(payload: {
   reference_text?: string;
   tools?: string[];
   stage_candidate_bundle?: boolean;
-}): Promise<{ job: JobRecord; grant_id: string }> {
-  return requestJson<{ job: JobRecord; grant_id: string }>("/api/v1/evals/judges", {
+}): Promise<{ execution: ExecutionRecord; grant_id: string }> {
+  return requestJson<{ execution: ExecutionRecord; grant_id: string }>("/api/v1/evals/judges", {
     method: "POST",
     body: JSON.stringify(payload),
   });
@@ -569,8 +579,8 @@ export function enqueueEvalMlflowBatch(payload: {
   experiment?: string;
   run_ids?: string[];
   level?: "names" | "usage" | "bodies";
-}): Promise<{ job: JobRecord; grant_id: string }> {
-  return requestJson<{ job: JobRecord; grant_id: string }>("/api/v1/evals/mlflow-batch", {
+}): Promise<{ execution: ExecutionRecord; grant_id: string }> {
+  return requestJson<{ execution: ExecutionRecord; grant_id: string }>("/api/v1/evals/mlflow-batch", {
     method: "POST",
     body: JSON.stringify(payload),
   });

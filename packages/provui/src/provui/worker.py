@@ -42,8 +42,10 @@ from provrun import (
     start_run,
 )
 
+from provrun.orchestrator import ExecutionStore, _utc_now
+
 from .errors import ProvuiError
-from .jobs import JobStore, _append_done_if_missing
+from .jobs import _append_done_if_missing
 from .tours import get_tour
 
 __all__ = ["main"]
@@ -431,9 +433,37 @@ def _open_worker_catalog(catalog_config: str | None, catalog_cache: Path | None)
     return cat
 
 
+def _finish_execution(
+    exec_store: ExecutionStore,
+    execution_id: str,
+    *,
+    stream_path: Path,
+    status: str,
+    exit_code: int | None = None,
+    run_ids: tuple[str, ...] | list[str] | None = None,
+    result: Any = None,
+    error_message: str | None = None,
+) -> None:
+    """Atomically finalize an execution in executions.db before sealing its event stream."""
+    kwargs: dict[str, Any] = {
+        "finished_at": _utc_now(),
+        "exit_code": exit_code,
+        "error": error_message,
+    }
+    if run_ids is not None:
+        kwargs["run_ids"] = tuple(run_ids)
+    if result is not None:
+        kwargs["result"] = result
+    updated, transitioned = exec_store.transition_status(execution_id, status, **kwargs)
+    if transitioned:
+        first_rid = updated.run_ids[0] if updated is not None and updated.run_ids else None
+        _append_done_if_missing(stream_path, status=status, run_id=first_rid, exit_code=exit_code)
+
+
 async def _execute_run_job(args: argparse.Namespace) -> int:
     """Run one validated RunFile inside this isolated worker and stream LiveFeed items to JSONL."""
-    job_store = JobStore(Path(args.jobs_db))
+    exec_store = ExecutionStore(Path(args.executions_db))
+    eid = args.execution_id
     stream_path = Path(args.stream_file)
     stream_path.parent.mkdir(parents=True, exist_ok=True)
     spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
@@ -445,11 +475,12 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         settings["mock_response"] = mock_response
         agent_doc["settings"] = settings
         run_file_doc["agent"] = agent_doc
-    rf = RunFile.from_dict(run_file_doc, where=f"job:{args.job_id}")
+    rf = RunFile.from_dict(run_file_doc, where=f"execution:{eid}")
     if rf.settings.store is not None:
-        _append_done_if_missing(stream_path, status="failed")
-        job_store.finish(
-            args.job_id,
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
             status="failed",
             exit_code=1,
             error_message="run.store cannot be overridden in worker jobs",
@@ -474,8 +505,14 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         if profile_pin:
             _assert_uri_confined(catalog, profile_pin)
     except ProvuiError as exc:
-        _append_done_if_missing(stream_path, status="failed")
-        job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
+            status="failed",
+            exit_code=1,
+            error_message=str(exc),
+        )
         return 1
     evidence_store = SqliteStore(Path(args.evidence_db), create=True) if args.evidence_db else None
 
@@ -506,7 +543,9 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         async for item in live.follow():
             if recorded_run_id is None and live.feed.run_id:
                 recorded_run_id = live.feed.run_id
-                job_store.update_run_id(args.job_id, recorded_run_id)
+                exec_store.attach_run_id(eid, recorded_run_id)
+            if item.get("type") == "done":
+                continue
             stream_handle.write(json.dumps(item) + "\n")
             stream_handle.flush()
 
@@ -514,23 +553,25 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         outcome = await live.result()
     except asyncio.CancelledError:
         rid = recorded_run_id or live.feed.run_id
-        _append_done_if_missing(stream_path, status="cancelled", run_id=rid)
-        job_store.finish(
-            args.job_id,
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
             status="cancelled",
             exit_code=143,
-            run_id=rid,
+            run_ids=(rid,) if rid else None,
             error_message="cancelled by user",
         )
         return 143
-    except Exception as exc:  # pragma: no cover - surfaced in job record
+    except Exception as exc:  # pragma: no cover - surfaced in execution record
         rid = recorded_run_id or live.feed.run_id
-        _append_done_if_missing(stream_path, status="failed", run_id=rid)
-        job_store.finish(
-            args.job_id,
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
             status="failed",
             exit_code=1,
-            run_id=rid,
+            run_ids=(rid,) if rid else None,
             error_message=f"{exc.__class__.__name__}: {exc}",
         )
         return 1
@@ -543,12 +584,13 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         "pinned": outcome.bundle.pinned,
         "error": f"{outcome.error.__class__.__name__}: {outcome.error}" if outcome.error else None,
     }
-    _append_done_if_missing(stream_path, status=final_status, run_id=outcome.run_id)
-    job_store.finish(
-        args.job_id,
+    _finish_execution(
+        exec_store,
+        eid,
+        stream_path=stream_path,
         status=final_status,
         exit_code=0 if final_status == "completed" else 1,
-        run_id=outcome.run_id,
+        run_ids=(outcome.run_id,),
         result=result_summary,
         error_message=result_summary["error"],
     )
@@ -564,7 +606,8 @@ def _free_loopback_port() -> int:
 
 def _execute_tour_job(args: argparse.Namespace) -> int:
     """Execute one allowlisted tutorial or tour shell script in an isolated scratch directory."""
-    job_store = JobStore(Path(args.jobs_db))
+    exec_store = ExecutionStore(Path(args.executions_db))
+    eid = args.execution_id
     stream_path = Path(args.stream_file)
     log_path = Path(args.log_file)
     repo_root = Path(args.repo_root).resolve()
@@ -573,20 +616,46 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
 
     entry = get_tour(args.tour_id)
     if entry is None:
-        _append_done_if_missing(stream_path, status="error", exit_code=2)
-        job_store.finish(args.job_id, status="error", exit_code=2, error_message=f"unknown tour {args.tour_id!r}")
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
+            status="failed",
+            exit_code=2,
+            error_message=f"unknown tour {args.tour_id!r}",
+        )
         return 2
     script_path = (repo_root / entry.script).resolve()
     if not script_path.is_relative_to(repo_root) or not script_path.is_file():
-        _append_done_if_missing(stream_path, status="error", exit_code=2)
-        job_store.finish(args.job_id, status="error", exit_code=2, error_message="tour script not found")
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
+            status="failed",
+            exit_code=2,
+            error_message="tour script not found",
+        )
         return 2
 
     cmd = ["bash", str(script_path)]
     if args.online and entry.supports_online:
         cmd.append("--online")
 
-    child_env = dict(os.environ)
+    tour_strip_env = frozenset(
+        {
+            "PROVEVI_STORE",
+            "PROVEVI_EXECUTIONS_DB",
+            "PROVUI_EXECUTIONS_DB",
+            "PROVUI_EVIDENCE_DB",
+            "PROVUI_CATALOG_CONFIG",
+            "PROVUI_CATALOG_CACHE",
+            "PROVUI_RUNS_ROOT",
+            "PROVCAT_CONFIG",
+            "PROVCAT_CACHE",
+            "PROVRUN_RUNS",
+        }
+    )
+    child_env = {k: v for k, v in os.environ.items() if k not in tour_strip_env}
     child_env["TOUR_DIR"] = str(scratch_dir / "run")
     child_env["TOUR_S3_PORT"] = str(_free_loopback_port())
     child_env["TOUR_OTLP_PORT"] = str(_free_loopback_port())
@@ -635,9 +704,10 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
     else:
         status = "failed"
         err_msg = f"tour exited with code {rc}"
-    _append_done_if_missing(stream_path, status=status, exit_code=rc)
-    job_store.finish(
-        args.job_id,
+    _finish_execution(
+        exec_store,
+        eid,
+        stream_path=stream_path,
         status=status,
         exit_code=rc,
         result={"tour_id": entry.id, "online": bool(args.online), "exit_code": rc},
@@ -648,15 +718,17 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
 
 async def _execute_sweep_job(args: argparse.Namespace) -> int:
     """Run one validated SweepSpec inside this isolated worker and stream per-cell JSONL progress."""
-    job_store = JobStore(Path(args.jobs_db))
+    exec_store = ExecutionStore(Path(args.executions_db))
+    eid = args.execution_id
     stream_path = Path(args.stream_file)
     stream_path.parent.mkdir(parents=True, exist_ok=True)
     spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
-    spec = SweepSpec.from_dict(dict(spec_doc["sweep"]), where=f"job:{args.job_id}")
+    spec = SweepSpec.from_dict(dict(spec_doc["sweep"]), where=f"execution:{eid}")
     if spec.settings.store is not None:
-        _append_done_if_missing(stream_path, status="failed")
-        job_store.finish(
-            args.job_id,
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
             status="failed",
             exit_code=1,
             error_message="run.store cannot be overridden in worker sweep jobs",
@@ -684,8 +756,14 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         if profile_pin:
             _assert_uri_confined(catalog, profile_pin)
     except ProvuiError as exc:
-        _append_done_if_missing(stream_path, status="failed")
-        job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
+            status="failed",
+            exit_code=1,
+            error_message=str(exc),
+        )
         return 1
 
     evidence_store = SqliteStore(Path(args.evidence_db), create=True)
@@ -697,8 +775,8 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         args.catalog_config,
         Path(args.catalog_config).parent if args.catalog_config else None,
         args.catalog_cache,
-        args.jobs_db,
-        Path(args.jobs_db).parent,
+        args.executions_db,
+        Path(args.executions_db).parent,
     )
     loop = asyncio.get_running_loop()
     seq = 0
@@ -743,14 +821,21 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
     try:
         res = await task
     except asyncio.CancelledError:
-        _append_done_if_missing(stream_path, status="cancelled", exit_code=143)
-        job_store.finish(args.job_id, status="cancelled", exit_code=143, error_message="cancelled by user")
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
+            status="cancelled",
+            exit_code=143,
+            error_message="cancelled by user",
+        )
         return 143
     except Exception as exc:
-        _append_done_if_missing(stream_path, status="failed", exit_code=1)
         safe_msg = _scrub_paths(f"{exc.__class__.__name__}: {exc}", *worker_paths)
-        job_store.finish(
-            args.job_id,
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
             status="failed",
             exit_code=1,
             error_message=safe_msg,
@@ -760,17 +845,23 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
     ok = not cancelled and res.failed == 0 and res.skipped_dependency == 0
     final_status = "cancelled" if cancelled else ("completed" if ok else "failed")
     err_msg = None if ok else f"sweep finished with {res.failed} failed and {res.skipped_dependency} skipped_dependency"
-    first_rid = next((c.run_id for c in res.cells if c.run_id), None)
+    sweep_run_ids: list[str] = []
+    if getattr(res, "dag_run_id", None):
+        sweep_run_ids.append(str(res.dag_run_id))
+    for c in res.cells:
+        if c.run_id and c.run_id not in sweep_run_ids:
+            sweep_run_ids.append(c.run_id)
     res_doc = res.to_dict()
     for cell_entry in res_doc.get("cells", []):
         if isinstance(cell_entry.get("error"), str):
             cell_entry["error"] = _scrub_paths(cell_entry["error"], *worker_paths)
-    _append_done_if_missing(stream_path, status=final_status, run_id=first_rid, exit_code=0 if ok else 1)
-    job_store.finish(
-        args.job_id,
+    _finish_execution(
+        exec_store,
+        eid,
+        stream_path=stream_path,
         status=final_status,
         exit_code=0 if ok else 1,
-        run_id=first_rid,
+        run_ids=tuple(sweep_run_ids) if sweep_run_ids else None,
         result=res_doc,
         error_message=err_msg,
     )
@@ -779,7 +870,8 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
 
 async def _execute_judge_job(args: argparse.Namespace) -> int:
     """Run one deterministic or LLM judge pass inside this isolated worker and stream progress."""
-    job_store = JobStore(Path(args.jobs_db))
+    exec_store = ExecutionStore(Path(args.executions_db))
+    eid = args.execution_id
     stream_path = Path(args.stream_file)
     stream_path.parent.mkdir(parents=True, exist_ok=True)
     spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
@@ -796,8 +888,14 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
     judge_spec = None
     catalog = None
     if not _METRIC_NAME_RE.fullmatch(metric_name):
-        _append_done_if_missing(stream_path, status="failed", exit_code=1)
-        job_store.finish(args.job_id, status="failed", exit_code=1, error_message="invalid metric_name")
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
+            status="failed",
+            exit_code=1,
+            error_message="invalid metric_name",
+        )
         return 1
 
     def _build_llm_judge_spec(
@@ -845,8 +943,14 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
         try:
             compiled = _validate_safe_regex(raw_pat)
         except ProvuiError as exc:
-            _append_done_if_missing(stream_path, status="failed", exit_code=1)
-            job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+            _finish_execution(
+                exec_store,
+                eid,
+                stream_path=stream_path,
+                status="failed",
+                exit_code=1,
+                error_message=str(exc),
+            )
             return 1
 
         def evaluator(text: str, _row: dict[str, Any]) -> tuple[float, str]:
@@ -860,8 +964,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             "Return concise JSON with keys score and rationale.",
         )
         if err is not None:
-            _append_done_if_missing(stream_path, status="failed", exit_code=1)
-            job_store.finish(args.job_id, status="failed", exit_code=1, error_message=err)
+            _finish_execution(exec_store, eid, stream_path=stream_path, status="failed", exit_code=1, error_message=err)
             return 1
     elif mode == "reference":
         ref_uri = spec_doc.get("reference_uri")
@@ -870,8 +973,14 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             try:
                 _assert_uri_confined(catalog, ref_uri.strip())
             except ProvuiError as exc:
-                _append_done_if_missing(stream_path, status="failed", exit_code=1)
-                job_store.finish(args.job_id, status="failed", exit_code=1, error_message=str(exc))
+                _finish_execution(
+                    exec_store,
+                    eid,
+                    stream_path=stream_path,
+                    status="failed",
+                    exit_code=1,
+                    error_message=str(exc),
+                )
                 return 1
         if str(spec_doc.get("model") or "").strip():
             judge_spec, catalog, err = _build_llm_judge_spec(
@@ -879,8 +988,9 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
                 "Return concise JSON with keys score and rationale.",
             )
             if err is not None:
-                _append_done_if_missing(stream_path, status="failed", exit_code=1)
-                job_store.finish(args.job_id, status="failed", exit_code=1, error_message=err)
+                _finish_execution(
+                    exec_store, eid, stream_path=stream_path, status="failed", exit_code=1, error_message=err
+                )
                 return 1
     elif mode == "agentic":
         tools_list = [str(t) for t in (spec_doc.get("tools") or [])]
@@ -890,8 +1000,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             tools=tools_list,
         )
         if err is not None:
-            _append_done_if_missing(stream_path, status="failed", exit_code=1)
-            job_store.finish(args.job_id, status="failed", exit_code=1, error_message=err)
+            _finish_execution(exec_store, eid, stream_path=stream_path, status="failed", exit_code=1, error_message=err)
             return 1
     elif mode == "elo":
         if str(spec_doc.get("model") or "").strip():
@@ -900,12 +1009,19 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
                 'Return concise JSON: {"winner": "a" | "b" | "tie", "rationale": "..."}.',
             )
             if err is not None:
-                _append_done_if_missing(stream_path, status="failed", exit_code=1)
-                job_store.finish(args.job_id, status="failed", exit_code=1, error_message=err)
+                _finish_execution(
+                    exec_store, eid, stream_path=stream_path, status="failed", exit_code=1, error_message=err
+                )
                 return 1
     else:
-        _append_done_if_missing(stream_path, status="failed", exit_code=1)
-        job_store.finish(args.job_id, status="failed", exit_code=1, error_message=f"unsupported judge mode {mode!r}")
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
+            status="failed",
+            exit_code=1,
+            error_message=f"unsupported judge mode {mode!r}",
+        )
         return 1
 
     seq = 0
@@ -1017,11 +1133,16 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
     try:
         recorded = await task
     except asyncio.CancelledError:
-        _append_done_if_missing(stream_path, status="cancelled", exit_code=143)
-        job_store.finish(args.job_id, status="cancelled", exit_code=143, error_message="cancelled by user")
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
+            status="cancelled",
+            exit_code=143,
+            error_message="cancelled by user",
+        )
         return 143
     except Exception as exc:
-        _append_done_if_missing(stream_path, status="failed", exit_code=1)
         safe_msg = _scrub_paths(
             f"{exc.__class__.__name__}: {exc}",
             args.evidence_db,
@@ -1029,11 +1150,13 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             args.runs_root,
             args.catalog_config,
             args.catalog_cache,
-            args.jobs_db,
-            Path(args.jobs_db).parent,
+            args.executions_db,
+            Path(args.executions_db).parent,
         )
-        job_store.finish(
-            args.job_id,
+        _finish_execution(
+            exec_store,
+            eid,
+            stream_path=stream_path,
             status="failed",
             exit_code=1,
             error_message=safe_msg,
@@ -1041,7 +1164,6 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
         return 1
 
     final_status = "cancelled" if cancelled else "completed"
-    _append_done_if_missing(stream_path, status=final_status, exit_code=0 if not cancelled else 143)
     if isinstance(recorded, dict):
         result_doc: dict[str, Any] = {
             "metric": metric_name,
@@ -1051,8 +1173,10 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
         }
     else:
         result_doc = {"metric": metric_name, "count": len(recorded), "assessment_ids": [a["id"] for a in recorded]}
-    job_store.finish(
-        args.job_id,
+    _finish_execution(
+        exec_store,
+        eid,
+        stream_path=stream_path,
         status=final_status,
         exit_code=0 if not cancelled else 143,
         result=result_doc,
@@ -1065,7 +1189,8 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
     from urllib.parse import urlsplit
 
     os.environ.setdefault("MLFLOW_LOGGING_LEVEL", "WARNING")
-    job_store = JobStore(Path(args.jobs_db))
+    exec_store = ExecutionStore(Path(args.executions_db))
+    eid = args.execution_id
     stream_path = Path(args.stream_file)
     stream_path.parent.mkdir(parents=True, exist_ok=True)
     spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
@@ -1139,8 +1264,8 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
                 evidence_store.path.parent,
                 runs_root,
                 runs_root.parent,
-                args.jobs_db,
-                Path(args.jobs_db).parent,
+                args.executions_db,
+                Path(args.executions_db).parent,
             ]
             if parts.scheme == "sqlite" and parts.path:
                 ml_path = Path("/" + parts.path.lstrip("/"))
@@ -1170,9 +1295,10 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
         status = "failed"
         rc = 1
         err_msg = f"{failed_count} of {len(run_ids)} runs failed MLflow copy"
-    _append_done_if_missing(stream_path, status=status, exit_code=rc)
-    job_store.finish(
-        args.job_id,
+    _finish_execution(
+        exec_store,
+        eid,
+        stream_path=stream_path,
         status=status,
         exit_code=rc,
         result={
@@ -1191,12 +1317,12 @@ def main(
     argv: list[str] | None = None,  # Command-line arguments; None reads sys.argv[1:]
 ) -> int:  # Worker exit code (0 completed, 1 failed, 2 config error, 143 cancelled)
     """CLI entry point invoked by JobSupervisor via ``python -m provui.worker``."""
-    parser = argparse.ArgumentParser(prog="provui.worker", description="Isolated worker for provui jobs.")
+    parser = argparse.ArgumentParser(prog="provui.worker", description="Isolated worker for provui executions.")
     sub = parser.add_subparsers(dest="mode", required=True)
 
     run_p = sub.add_parser("run")
-    run_p.add_argument("--jobs-db", required=True)
-    run_p.add_argument("--job-id", required=True)
+    run_p.add_argument("--executions-db", required=True)
+    run_p.add_argument("--execution-id", required=True)
     run_p.add_argument("--spec-file", required=True)
     run_p.add_argument("--stream-file", required=True)
     run_p.add_argument("--runs-root", required=True)
@@ -1205,8 +1331,8 @@ def main(
     run_p.add_argument("--catalog-cache", default=None)
 
     tour_p = sub.add_parser("tour")
-    tour_p.add_argument("--jobs-db", required=True)
-    tour_p.add_argument("--job-id", required=True)
+    tour_p.add_argument("--executions-db", required=True)
+    tour_p.add_argument("--execution-id", required=True)
     tour_p.add_argument("--tour-id", required=True)
     tour_p.add_argument("--repo-root", required=True)
     tour_p.add_argument("--stream-file", required=True)
@@ -1216,8 +1342,8 @@ def main(
 
     for sub_name in ("sweep", "judge", "mlflow_copy"):
         ep = sub.add_parser(sub_name)
-        ep.add_argument("--jobs-db", required=True)
-        ep.add_argument("--job-id", required=True)
+        ep.add_argument("--executions-db", required=True)
+        ep.add_argument("--execution-id", required=True)
         ep.add_argument("--spec-file", required=True)
         ep.add_argument("--stream-file", required=True)
         ep.add_argument("--runs-root", required=True)

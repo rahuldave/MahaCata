@@ -49,6 +49,27 @@ The existing codebase provides four strong foundations. Those foundations are im
 
 ## Section 3: Proposed architecture centered on `Orchestrator`
 
+### Core-first single-store invariant (no shadow DBs, no legacy shims)
+
+The Python APIs and CLIs (`provc`, `prove`, `provr`) are sacrosanct. `provui` (`provu`) is a thin web add-on over them, not a parallel system with its own database or domain logic. Because the system is still under active design, no backward-compatibility shims or duplicate stores are kept.
+
+Every piece of durable state has exactly one owning package and store:
+
+| Store | Owner | Purpose |
+|---|---|---|
+| `provcat.yaml` / `etcd://` and `LocalCache` | `provcat` (`provc`) | Catalog config (`stores`, `schemes`, `entries`, `stages`, `projects`), cache, and committed manifests (`model://`, `agent://`, `profile://`, `prompt://`, `experiment://`, `mcp://`, `answer://`, `saved_filters`) |
+| `evidence.db` and `<runs_root>/<run_id>/` | `provevi` (`prove`) | Immutable hash-chained run evidence, payloads, assessments, pairwise votes, and 5-segment user-facing `provevi_apps` |
+| `executions.db` and `<work_dir>/<execution_id>/` | `provrun` (`provr`) | Single mutable execution registry (`provrun_executions`), worker event logs, and outputs for both CLI and web runs |
+| Encrypted secrets vault (`PROVRUN_VAULT_PATH`) | `provrun` (`provr`) | Host-side encrypted `local-vault:` credentials |
+| Users file (`PROVUI_USERS_FILE`) | `provui` (`provu`) | Web-only login credentials and session signing |
+
+Four consequences follow directly from this rule:
+
+1. **Delete `jobs.db` and `/api/v1/jobs*`.** `provui` keeps no `provui_jobs` table, no `JobStore`, no `PROVUI_JOBS_DB`, and no `job-*` IDs. Both `provr` and `provui` submit, list, stream, cancel, and reconcile executions in `executions.db` (`PROVEVI_EXECUTIONS_DB`, defaulting to sibling `executions.db` beside `evidence.db`). The web frontend and HTTP API expose only `/api/v1/executions*`.
+2. **Core packages never read `PROVUI_*` variables.** `provevi` and `provrun` read `PROVEVI_STORE` and `PROVEVI_EXECUTIONS_DB` only. `provui` reads those same core variables (with `provu serve --store` and `--executions-db` overrides).
+3. **One execution schema, one SSE streamer, and one redactor.** `ExecutionStore` defines one ID format (`exec-<YYYYMMDDTHHMMSSZ>-<hex8>`), one status enum (`queued`, `running`, `completed`, `failed`, `cancelled`, with no `"error"` alias), and one kind enum (`single_run`, `dag_sweep`, `judge_pass`, `mlflow_copy`, `tour`). All web and CLI runs flow through one serializer (`execution_to_public_dict`), one path redactor, one safe-file confinement check, and one SSE streamer (`_tail_execution_sse`, shared by `/api/v1/executions/{id}/events` and `/api/v1/runs/{run_id}/events`).
+4. **Core owns domain helpers; web delegates.** Logic that `provui` previously copied from CLIs (`rerun-spec` reconstruction, manifest discovery, trace waterfalls, Elo and summary rollups, saved-filter CRUD, and duplicate run-verify endpoints) moves into core `provrun`/`provevi`/`provcat` helpers called directly by `provui`. Legacy 4-segment `apps:` config fallbacks, `InProcessStager`, `EvidenceRecorder.payloads`, and runtime `inspect.signature` version shims are retired rather than maintained.
+
 ### Layered control plane and caller-of-record boundary
 
 `provrun` remains the host-side caller of record for provenance, access grants, and `SqliteStore`. Every execution surface (`provr` CLI, Python callers, and `provui`) submits an `ExecutionPlan` to an `Orchestrator`.
@@ -117,9 +138,16 @@ class Orchestrator(ABC):
     async def reconcile(self) -> list[ExecutionHandle]: ...
 ```
 
-### Shared execution registry (`ExecutionStore`)
+### Shared single-store execution registry (`ExecutionStore`)
 
-Today `provui` stores active jobs in `provui_jobs` inside `jobs.db`, invisible to `provr`. Moving a lightweight `ExecutionStore` (SQLite table, either in `evidence.db` or a sibling `executions.db`) into `provrun` lets every `Orchestrator` persist `ExecutionHandle` state (`execution_id`, `orchestrator_name`, `topology`, `external_ref`, `status`, `event_log_path`, `started_at`, `finished_at`). Both `provr` CLI and `provui` then see the exact same running, completed, and cancellable executions.
+`provrun.orchestrator.ExecutionStore` (`executions.db`, table `provrun_executions`) is the sole execution store for the entire monorepo. It replaces `provui`'s `jobs.db` completely so `provr` CLI runs and `provui` web runs share one atomic row per execution.
+
+To eliminate dual-store races and support bounded web queues cleanly, `ExecutionStore` provides four core guarantees:
+
+1. **Single table, full lifecycle fields.** Each row stores `execution_id`, `kind`, `orchestrator_name`, `topology`, `status`, `run_ids_json`, `external_ref`, `requested_by`, `event_log_path`, `log_path`, `started_at`, `finished_at`, `exit_code`, `result_json`, `error`, `metadata_json`, and `updated_at`.
+2. **Atomic queue claim (`claim_next_queued`).** Inside a SQLite `BEGIN IMMEDIATE` transaction, `ExecutionStore` checks the active `running` count against `max_concurrent` and atomically transitions the oldest `queued` row to `running`. If the CLI cancels a queued row first, `claim_next_queued` skips it and no worker ever spawns.
+3. **Atomic transition result (`transition_status`).** Status updates run inside `BEGIN IMMEDIATE`, refuse to overwrite any terminal row (`completed`, `failed`, `cancelled`), and return `(handle, transitioned: bool)`. Reconcile loops and cancel handlers append NDJSON failure or completion events only when `transitioned` is `True`, preventing corrupted logs on finished runs.
+4. **Orchestrator-owned concurrency and process control.** `LocalProcessOrchestrator(store, max_concurrent=...)` owns subprocess spawning, PID-start-tick verification, `SIGTERM` to `SIGKILL` escalation, and crash reconciliation for both CLI and web runs. `provui` becomes a thin HTTP and RBAC adapter that builds `ExecutionPlan` requests and delegates every action to `Orchestrator`.
 
 ### Three `Orchestrator` implementations over time
 
@@ -157,9 +185,9 @@ Prior evaluation workbench designs grouped DAG questions into topological depend
 1. Introduce `ExecutionPlan`, `ExecutionHandle`, `ExecutionStore` (`executions.db`), `Orchestrator`, and `LocalProcessOrchestrator` in `provrun`.
 2. Introduce `SecretsManager` (`LocalEnvSecretsManager` and `LocalEncryptedSecretsManager`, with `AzureKeyVaultSecretsManager` seam) wired into `ResourceBroker` and `ModelEndpoint.credential_ref`, replacing ad-hoc environment variable lookups for provider keys and subscription-auth CLIs.
 3. Refactor `run_file()`, `SingleRunExecutor`, `DagRunExecutor`, `JudgeExecutor`, and `provr` CLI to submit through `LocalProcessOrchestrator`, generalizing `DagRunExecutor` to support wavefront scheduling (`max_parallel`), cross-setup `depends_on`, and full `/output/` artifact handoff.
-4. Refactor `provui.jobs.JobSupervisor` into a thin web-layer adapter over `provrun`'s `Orchestrator` and `ExecutionStore` (removing duplicate `/proc/{pid}` and env-forwarding logic and making CLI runs visible and cancellable in `provui`).
+4. **Phase 0C single-store cutover in `provui`.** Delete `jobs.db`, `JobStore`, `JobRecord`, `PROVUI_JOBS_DB`, and the duplicate `/api/v1/jobs*` endpoints. Move bounded queue dispatch (`claim_next_queued`, `max_concurrent`) and atomic `transition_status` into `provrun`'s `ExecutionStore` and `LocalProcessOrchestrator`. Point `provui` (backend and frontend `api.ts`) directly at `Orchestrator`, `executions.db`, and `/api/v1/executions*` with one unified serializer, path redactor, and SSE streamer. Remove `PROVUI_EVIDENCE_DB` fallbacks from core `provevi` and `provrun`.
 5. Implement recursive profile merge, `ProfilePolicy` enforcement, broker-before-read `ResourceBroker`, and unified `CatalogFileSystem.sync_readonly()` plus `LocalBindStager` (covering both inputs and skills).
-6. **Backward compatibility and example verification gate.** Every existing tour and every ported example (including `examples/financial_analysis/` and `examples/custom_executors/`) must continue running end to end through `LocalProcessOrchestrator` and `SecretsManager` with explicit migration notes for environment-variable handling (`PROVEVI_STORE`, `PROVEVI_EXECUTIONS_DB`, and `ModelEndpoint.credential_ref`).
+6. **Example verification gate and compat-trap cleanup.** Verify every existing tour and ported example (`examples/financial_analysis/` and `examples/custom_executors/`) runs end to end through `LocalProcessOrchestrator`, `ExecutionStore`, and `SecretsManager`. Track remaining audited compat-trap cleanups (shared core `build_rerun_spec`, unified manifest discovery, single run-verify route, core trace/Elo/filter helpers, retiring legacy 4-segment `apps:` config fallbacks, `InProcessStager`, `EvidenceRecorder.payloads`, and `inspect.signature` shims) across Phase 0C and Stage (d).
 
 ### Phase 1: Local Docker single container (whole flow)
 
@@ -204,7 +232,7 @@ Prior evaluation workbench designs grouped DAG questions into topological depend
 
 ### Settled decisions
 
-1. **`ExecutionStore` location (Q1: Option B).** Store active orchestration state in a sibling SQLite file (`executions.db`, auto-derived next to `evidence.db` or configured via `PROVEVI_EXECUTIONS_DB`), replacing `provui`'s `jobs.db` and keeping mutable orchestration state separate from immutable evidence.
+1. **Single execution store and core-first rule (Q1, Option B).** `executions.db` (`provrun.orchestrator.ExecutionStore`, auto-derived beside `evidence.db` or set via `PROVEVI_EXECUTIONS_DB`) is the sole execution store for both `provr` and `provui`. `jobs.db`, `JobStore`, and `/api/v1/jobs*` are deleted with no backward-compatibility mirror. Core APIs and CLIs are sacrosanct; `provui` is a thin web add-on over them and never introduces duplicate stores or copies of core domain logic.
 2. **Phase 0 CLI execution mode (Q2).** `provr run` and `provr sweep` run `in_process` by default while registering a live `ExecutionHandle` (with PID and signal cancellation) in `ExecutionStore`. Subprocess isolation is reserved for `--isolated` and `provui` web jobs.
 3. **Phase 2 Compose control (Q4).** `LocalDockerOrchestrator` drives DAG wavefronts from the host (preserving per-node gap-fill and mid-DAG hash verification) while applying Compose labels and exporting a reference `compose.yaml` artifact.
 4. **Phase 1 container image protocol (Q5).** Ship the standardized `provrun-runner` image (`provrun.container_entrypoint` for `litellm` and `pydantic-ai` specs) first in Phase 1, and add the custom `:8088` `POST /responses` image adapter right after.

@@ -42,7 +42,7 @@ from .errors import AccessForbiddenError, ProvuiError
 from .evidence_api import _LEVEL_ORDER, _redact_mlflow_tracking_uri
 from .guard import api_router, current_grant, current_principal, from_path, require
 from .identity import Principal
-from .jobs import JobSupervisor
+from .jobs import JobSupervisor, execution_to_public_dict
 from .noun_api import _sanitize_run_row, _validate_run_id
 from .worker import (
     _ALLOWED_JUDGE_BACKENDS,
@@ -1954,7 +1954,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             )
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"job": rec.to_public_dict(), "grant_id": grant.id}
+        return {"execution": execution_to_public_dict(rec, redact_roots=sup.redact_roots()), "grant_id": grant.id}
 
     @router.post("/judges", status_code=202)
     @require("eval.write", resource="*")
@@ -2089,7 +2089,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             )
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"job": rec.to_public_dict(), "grant_id": grant.id}
+        return {"execution": execution_to_public_dict(rec, redact_roots=sup.redact_roots()), "grant_id": grant.id}
 
     @router.post("/mlflow-batch", status_code=202)
     @require("evidence.export", resource="*")
@@ -2149,7 +2149,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             )
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"job": rec.to_public_dict(), "grant_id": grant.id}
+        return {"execution": execution_to_public_dict(rec, redact_roots=sup.redact_roots()), "grant_id": grant.id}
 
     @router.get("/runs")
     @require("run.read", resource="*")

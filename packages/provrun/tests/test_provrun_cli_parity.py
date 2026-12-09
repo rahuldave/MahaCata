@@ -179,18 +179,18 @@ def _write_run_yaml(path: Path, **overrides) -> Path:
 def test_store_uri_env_fallback_and_auto_visibility(
     workspace: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Verify _resolve_store_uri precedence and automatic SQLite persistence via env vars."""
+    """Verify _resolve_store_uri precedence and automatic SQLite persistence via PROVEVI_STORE."""
     assert _resolve_store_uri(None, None) is None
+    # Core provrun ignores web-only PROVUI_EVIDENCE_DB.
     monkeypatch.setenv("PROVUI_EVIDENCE_DB", str(workspace["db"]))
-    assert _resolve_store_uri(None, None) == f"sqlite:///{workspace['db']}"
+    assert _resolve_store_uri(None, None) is None
     assert _resolve_store_uri(None, "sqlite:///from_yaml.db") == "sqlite:///from_yaml.db"
     assert _resolve_store_uri("sqlite:///explicit.db", "sqlite:///from_yaml.db") == "sqlite:///explicit.db"
 
-    monkeypatch.setenv("PROVEVI_STORE", "sqlite:///from_provevi.db")
-    assert _resolve_store_uri(None, None) == "sqlite:///from_provevi.db"
-    monkeypatch.delenv("PROVEVI_STORE")
+    monkeypatch.setenv("PROVEVI_STORE", f"sqlite:///{workspace['db']}")
+    assert _resolve_store_uri(None, None) == f"sqlite:///{workspace['db']}"
 
-    # provr run without --store automatically writes to PROVUI_EVIDENCE_DB
+    # provr run without --store automatically writes to PROVEVI_STORE
     rf = _write_run_yaml(workspace["tmp"] / "env_run.yaml")
     rc = provr_main(["--runs", str(workspace["runs"]), "run", str(rf), "--config", str(workspace["cfg"])])
     assert rc == 0
@@ -199,13 +199,13 @@ def test_store_uri_env_fallback_and_auto_visibility(
     store = SqliteStore(workspace["db"], create=False)
     assert store.run(rid) is not None
 
-    # provr judge without --store uses PROVUI_EVIDENCE_DB automatically
+    # provr judge without --store uses PROVEVI_STORE automatically
     rc_j = provr_main(["--runs", str(workspace["runs"]), "judge", rid, "--metric", "has_rev", "--contains", "42.5M"])
     assert rc_j == 0
     j_out = json.loads(capsys.readouterr().out)
     assert j_out["count"] == 1 and j_out["assessments"][0]["value"] == 1.0
 
-    # provr rerun-spec without --store reads from PROVUI_EVIDENCE_DB automatically
+    # provr rerun-spec without --store reads from PROVEVI_STORE automatically
     rc_rr = provr_main(["--runs", str(workspace["runs"]), "rerun-spec", rid, "--json"])
     assert rc_rr == 0
     rr_out = json.loads(capsys.readouterr().out)
@@ -1509,12 +1509,12 @@ def test_cli_dry_run_lint_and_manifest_edge_cases(
     from provrun.cli import _dry_run_preflight
     from provrun.spec import InputSpec
 
-    # _resolve_store_uri preserves explicit URI forms in PROVUI_EVIDENCE_DB
-    monkeypatch.setenv("PROVUI_EVIDENCE_DB", "sqlite:///already.db")
+    # _resolve_store_uri preserves explicit URI forms in PROVEVI_STORE
+    monkeypatch.setenv("PROVEVI_STORE", "sqlite:///already.db")
     assert _resolve_store_uri(None, None) == "sqlite:///already.db"
-    monkeypatch.setenv("PROVUI_EVIDENCE_DB", "file")
+    monkeypatch.setenv("PROVEVI_STORE", "file")
     assert _resolve_store_uri(None, None) == "file"
-    monkeypatch.delenv("PROVUI_EVIDENCE_DB")
+    monkeypatch.delenv("PROVEVI_STORE")
 
     cat = workspace["cat"]
     cfg = str(workspace["cfg"])
@@ -2520,3 +2520,13 @@ def test_runner_and_sweep_edge_cases(workspace: dict) -> None:
     assert _find_existing_cell_run(store, app=reg_app, **common_kw) is None
     assert _find_existing_cell_run(store, app="app://acme/finance/dev/finqa/unreg", **common_kw) is None
     assert _find_existing_cell_run(store, app="not a valid uri", **common_kw) is None
+
+
+def test_provr_judge_requires_store_without_env(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """provr judge fails clearly when neither --store nor PROVEVI_STORE is set."""
+    monkeypatch.delenv("PROVEVI_STORE", raising=False)
+    rc = provr_main(["judge", "run-123", "--metric", "accuracy", "--contains", "ok"])
+    assert rc == 1
+    assert "PROVEVI_STORE" in capsys.readouterr().err

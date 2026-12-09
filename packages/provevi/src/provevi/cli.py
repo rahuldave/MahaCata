@@ -103,7 +103,7 @@ def _add_store_override(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--store",
         default=argparse.SUPPRESS,
-        help="the evidence store: file or sqlite:///path (overrides PROVEVI_STORE / PROVUI_EVIDENCE_DB)",
+        help="the evidence store: file or sqlite:///path (overrides PROVEVI_STORE)",
     )
 
 
@@ -784,8 +784,7 @@ def main(
     ap.add_argument(
         "--store",
         default=None,
-        help="the evidence store: file (the default) or sqlite:///path "
-        "(falls back to PROVEVI_STORE, then PROVUI_EVIDENCE_DB)",
+        help="the evidence store: file (the default) or sqlite:///path (falls back to PROVEVI_STORE)",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, cancelJob, fetchAgents, fetchJobs, fetchRuns, showAgent } from "../api";
-import type { AgentDetailResponse, AgentsListResponse, JobsListResponse, RunsListResponse } from "../types";
+import { ApiError, cancelExecution, fetchAgents, fetchExecutions, fetchRuns, showAgent } from "../api";
+import type { AgentDetailResponse, AgentsListResponse, ExecutionsListResponse, RunsListResponse } from "../types";
 import { appUriToPath, auditPath, expUriToPath, runPath } from "../urlState";
 import { EvidenceWorkspace } from "./EvidenceWorkspace";
 import { LiveFeedPanel } from "./LiveFeedPanel";
@@ -45,7 +45,7 @@ export function RunsView({
 }: RunsViewProps) {
   const [listData, setListData] = useState<RunsListResponse | null>(null);
   const [auditTab, setAuditTab] = useState<AuditTab>(() => normalizeAuditTab(initialAuditTab));
-  const [jobsData, setJobsData] = useState<JobsListResponse | null>(null);
+  const [jobsData, setJobsData] = useState<ExecutionsListResponse | null>(null);
   const [agentsData, setAgentsData] = useState<AgentsListResponse | null>(null);
   const [selectedAgent, setSelectedAgent] = useState<AgentDetailResponse | null>(null);
   const [streamJobId, setStreamJobId] = useState<string | null>(null);
@@ -73,7 +73,7 @@ export function RunsView({
   );
 
   const loadJobs = useCallback(() => {
-    fetchJobs().then(setJobsData).catch(handleApiError);
+    fetchExecutions().then(setJobsData).catch(handleApiError);
   }, [handleApiError]);
 
   useEffect(() => {
@@ -108,7 +108,7 @@ export function RunsView({
   async function handleCancelJob(jobId: string) {
     setError(null);
     try {
-      await cancelJob(jobId);
+      await cancelExecution(jobId);
       loadJobs();
     } catch (err) {
       handleApiError(err);
@@ -189,7 +189,7 @@ export function RunsView({
         {(
           [
             ["runs", `Runs (${visibleRuns.length})`],
-            ["jobs", `Jobs Queue (${jobsData?.jobs.length ?? 0})`],
+            ["jobs", `Executions (${jobsData?.executions.length ?? 0})`],
             ["agents", `Agents (${agentsData?.agents.length ?? 0})`],
           ] as const
         ).map(([id, label]) => (
@@ -247,8 +247,8 @@ export function RunsView({
           </div>
           {streamJobId && (
             <LiveFeedPanel
-              title={`Job ${streamJobId}`}
-              streamUrl={`/api/v1/jobs/${encodeURIComponent(streamJobId)}/events`}
+              title={`Execution ${streamJobId}`}
+              streamUrl={`/api/v1/executions/${encodeURIComponent(streamJobId)}/events`}
               jobId={streamJobId}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}
@@ -270,9 +270,9 @@ export function RunsView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {(jobsData?.jobs ?? []).map((j) => (
-                  <tr key={j.job_id}>
-                    <td className="py-2 pr-3 font-mono text-slate-200">{j.job_id}</td>
+                {(jobsData?.executions ?? []).map((j) => (
+                  <tr key={j.execution_id}>
+                    <td className="py-2 pr-3 font-mono text-slate-200">{j.execution_id}</td>
                     <td className="px-2 py-2 font-mono text-indigo-300">{j.kind}</td>
                     <td className="px-2 py-2">
                       <span
@@ -300,13 +300,13 @@ export function RunsView({
                         <span className="text-slate-500">—</span>
                       )}
                     </td>
-                    <td className="px-2 py-2 text-slate-300">{j.actor}</td>
-                    <td className="px-2 py-2 font-mono text-[11px] text-slate-400">{j.created_at}</td>
+                    <td className="px-2 py-2 text-slate-300">{j.requested_by}</td>
+                    <td className="px-2 py-2 font-mono text-[11px] text-slate-400">{j.started_at ?? "—"}</td>
                     <td className="px-2 py-2">
                       <div className="flex gap-2">
                         <button
                           type="button"
-                          onClick={() => setStreamJobId(j.job_id)}
+                          onClick={() => setStreamJobId(j.execution_id)}
                           className="rounded border border-slate-700 px-2 py-0.5 text-[11px] text-indigo-300 hover:border-indigo-500"
                         >
                           Stream
@@ -314,7 +314,7 @@ export function RunsView({
                         {(j.status === "queued" || j.status === "running") && (
                           <button
                             type="button"
-                            onClick={() => void handleCancelJob(j.job_id)}
+                            onClick={() => void handleCancelJob(j.execution_id)}
                             className="rounded border border-rose-800 px-2 py-0.5 text-[11px] text-rose-300 hover:bg-rose-950"
                           >
                             Cancel
@@ -324,7 +324,7 @@ export function RunsView({
                     </td>
                   </tr>
                 ))}
-                {(jobsData?.jobs ?? []).length === 0 && (
+                {(jobsData?.executions ?? []).length === 0 && (
                   <tr>
                     <td colSpan={7} className="py-6 text-center text-slate-500">
                       No jobs enqueued yet. Launch a run or walkthrough to see live worker execution.

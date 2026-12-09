@@ -554,34 +554,38 @@ export interface LineageResponse {
   grant_id: string;
 }
 
-export interface JobRecord {
-  job_id: string;
+export interface ExecutionRecord {
+  execution_id: string;
   kind: string;
+  orchestrator_name: string;
+  topology: string;
   status: string;
-  actor: string;
+  run_id: string | null;
+  run_ids: string[];
+  requested_by: string;
   app_uri: string | null;
   experiment_uri: string | null;
-  run_id: string | null;
   parent_run: string | null;
-  params: Record<string, unknown>;
-  created_at: string;
   started_at: string | null;
-  completed_at: string | null;
-  result: Record<string, unknown> | null;
-  error_message: string | null;
+  finished_at: string | null;
   exit_code: number | null;
+  result: Record<string, unknown> | null;
+  error: string | null;
+  source: string;
+  metadata: Record<string, unknown>;
 }
 
-export interface JobsListResponse {
+export interface ExecutionsListResponse {
   configured: boolean;
+  orchestrator: string | null;
   max_concurrent_jobs: number;
   running_count: number;
-  jobs: JobRecord[];
+  executions: ExecutionRecord[];
   grant_id: string;
 }
 
-export interface JobDetailResponse {
-  job: JobRecord;
+export interface ExecutionDetailResponse {
+  execution: ExecutionRecord;
   log_tail: string[];
   grant_id: string;
 }
@@ -601,9 +605,9 @@ export interface CreateRunPayload {
 }
 
 export interface CreateRunResponse {
-  job_id?: string;
+  execution_id?: string;
   status?: string;
-  job?: JobRecord;
+  execution?: ExecutionRecord;
   dry_run?: boolean;
   run_file?: Record<string, unknown>;
   parent_run?: string | null;
@@ -692,10 +696,10 @@ export interface AgentDetailResponse {
 }
 
 export interface RunTourResponse {
-  job_id: string;
+  execution_id: string;
   tour_id: string;
   status: string;
-  job: JobRecord;
+  execution: ExecutionRecord;
   grant_id: string;
 }
 

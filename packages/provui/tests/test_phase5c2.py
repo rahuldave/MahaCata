@@ -22,12 +22,12 @@ from provevi import (
     write_experiment,
     write_project,
 )
-from provrun import RunFile, run_file_sync
+from provrun import ExecutionHandle, ExecutionStore, RunFile, new_execution_id, run_file_sync
 from provrun.access import Grant
 from provui.app import create_app
 from provui.auth import PasswordFileAuthProvider, add_user
 from provui.broker import ActionRequest, AllowAllBroker
-from provui.jobs import JobStore, JobSupervisor
+from provui.jobs import JobSupervisor
 from provui.web_guard import resolve_web_route_requirements, verify_web_route_coverage
 
 SECRET = "phase5c2-test-session-secret-0123456789"
@@ -65,17 +65,17 @@ def _login_client(app) -> TestClient:
     return client
 
 
-def _wait_job(client: TestClient, job_id: str, timeout: float = 15.0) -> dict:
-    """Poll GET /api/v1/jobs/{job_id} until terminal status."""
+def _wait_execution(client: TestClient, execution_id: str, timeout: float = 15.0) -> dict:
+    """Poll GET /api/v1/executions/{execution_id} until terminal status."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        r = client.get(f"/api/v1/jobs/{job_id}")
+        r = client.get(f"/api/v1/executions/{execution_id}")
         assert r.status_code == 200
-        job = r.json()["job"]
-        if job["status"] in ("completed", "failed", "cancelled", "error"):
-            return job
+        execution = r.json()["execution"]
+        if execution["status"] in ("completed", "failed", "cancelled"):
+            return execution
         time.sleep(0.1)
-    raise AssertionError(f"job {job_id} did not finish within {timeout}s")
+    raise AssertionError(f"execution {execution_id} did not finish within {timeout}s")
 
 
 @pytest.fixture
@@ -99,7 +99,7 @@ def env5c2(monkeypatch, tmp_path: Path):
     runs_root = tmp_path / "runs"
     runs_root.mkdir(parents=True, exist_ok=True)
     db_path = tmp_path / "evidence.db"
-    jobs_db = tmp_path / "jobs.db"
+    executions_db = tmp_path / "executions.db"
 
     with mock_aws():
         s3 = boto3.client("s3")
@@ -216,7 +216,7 @@ def env5c2(monkeypatch, tmp_path: Path):
             "cfg_path": cfg_path,
             "source": source,
             "db_path": db_path,
-            "jobs_db": jobs_db,
+            "executions_db": executions_db,
             "runs_root": runs_root,
             "proj_uri": proj_uri,
             "exp_uri": exp_uri,
@@ -367,7 +367,7 @@ def test_eval_config_assets_answers_saved_filters_progression_and_judges(env5c2)
     auth = PasswordFileAuthProvider(users_file=env5c2["users_file"], session_secret=SECRET)
     ro_store = SqliteStore(env5c2["db_path"], create=False)
     sup = JobSupervisor(
-        JobStore(env5c2["jobs_db"]),
+        ExecutionStore(env5c2["executions_db"]),
         work_dir=env5c2["tmp_path"] / "jobs",
         catalog_config=str(env5c2["cfg_path"]),
         catalog_cache=env5c2["tmp_path"] / "cache",
@@ -514,8 +514,8 @@ def test_eval_config_assets_answers_saved_filters_progression_and_judges(env5c2)
             },
         )
         assert ref_enq.status_code == 202, ref_enq.text
-        ref_job = _wait_job(client, ref_enq.json()["job"]["job_id"])
-        assert ref_job["status"] == "completed", ref_job
+        ref_exec = _wait_execution(client, ref_enq.json()["execution"]["execution_id"])
+        assert ref_exec["status"] == "completed", ref_exec
 
         # Elo judge job (deterministic comparator when no model given).
         elo_enq = client.post(
@@ -527,9 +527,9 @@ def test_eval_config_assets_answers_saved_filters_progression_and_judges(env5c2)
             },
         )
         assert elo_enq.status_code == 202, elo_enq.text
-        elo_job = _wait_job(client, elo_enq.json()["job"]["job_id"])
-        assert elo_job["status"] == "completed", elo_job
-        assert elo_job["result"]["count"] == 1
+        elo_exec = _wait_execution(client, elo_enq.json()["execution"]["execution_id"])
+        assert elo_exec["status"] == "completed", elo_exec
+        assert elo_exec["result"]["count"] == 1
 
         # Agentic judge job (litellm mock with staged bundle).
         ag_enq = client.post(
@@ -544,8 +544,8 @@ def test_eval_config_assets_answers_saved_filters_progression_and_judges(env5c2)
             },
         )
         assert ag_enq.status_code == 202, ag_enq.text
-        ag_job = _wait_job(client, ag_enq.json()["job"]["job_id"])
-        assert ag_job["status"] == "completed", ag_job
+        ag_exec = _wait_execution(client, ag_enq.json()["execution"]["execution_id"])
+        assert ag_exec["status"] == "completed", ag_exec
     finally:
         sup.shutdown()
 
@@ -658,7 +658,7 @@ def test_phase5c2_adversarial_regressions(env5c2):
             return super().decide_action(req)
 
     sup = JobSupervisor(
-        JobStore(env5c2["jobs_db"]),
+        ExecutionStore(env5c2["executions_db"]),
         work_dir=env5c2["tmp_path"] / "jobs2",
         catalog_config=str(env5c2["cfg_path"]),
         catalog_cache=env5c2["tmp_path"] / "cache",
@@ -846,7 +846,7 @@ def test_phase5c2_r2_adversarial_regressions(env5c2, tmp_path: Path):
     tour_script.parent.mkdir(parents=True, exist_ok=True)
     tour_script.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
     sup = JobSupervisor(
-        JobStore(env5c2["tmp_path"] / "jobs_r2.db"),
+        ExecutionStore(env5c2["tmp_path"] / "executions_r2.db"),
         work_dir=env5c2["tmp_path"] / "job_logs_r2",
         catalog_config=str(env5c2["cfg_path"]),
         catalog_cache=env5c2["tmp_path"] / "cache",
@@ -920,11 +920,11 @@ def test_phase5c2_r2_adversarial_regressions(env5c2, tmp_path: Path):
             json={"online": False, "app_uri": "project://acme/tours/dev/provcat-tutorial"},
         )
         assert r_tour_proj.status_code == 202, r_tour_proj.text
-        assert r_tour_proj.json()["job"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
+        assert r_tour_proj.json()["execution"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
         # Omitted owner discovers registered project:// tour via list_projects()
         r_tour_auto = client.post("/api/v1/tours/provcat-tutorial/run", json={"online": False})
         assert r_tour_auto.status_code == 202, r_tour_auto.text
-        assert r_tour_auto.json()["job"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
+        assert r_tour_auto.json()["execution"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
 
         # MF-4 (R2): POST /api/v1/experiments persists project and GET /api/v1/experiments/diff diffs project
         exp_diff_uri = "experiment://acme/risk/dev/credit-qa/diff-proj"
@@ -1266,7 +1266,7 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
     env5c2["source"].save(raw_cfg)
 
     sup = JobSupervisor(
-        JobStore(tmp_path / "cov_jobs.db"),
+        ExecutionStore(tmp_path / "cov_executions.db"),
         work_dir=tmp_path / "cov_work",
         catalog_config=str(env5c2["cfg_path"]),
         catalog_cache=env5c2["tmp_path"] / "cache",
@@ -1673,7 +1673,7 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
         sup.shutdown()
 
     # 4. worker.py:_execute_judge_job branches (reference, agentic, elo, unknown mode)
-    j_store = JobStore(tmp_path / "w_jobs.db")
+    exec_store = ExecutionStore(tmp_path / "w_executions.db")
     r_a, r_b = env5c2["run_ids"][0], env5c2["run_ids"][1]
     ans_uri = "answer://acme/risk/dev/credit-qa/baseline/ref_w.txt"
     ans_path = (
@@ -1683,13 +1683,23 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
     ans_path.write_text("Revenue was 45 million.", encoding="utf-8")
 
     def _run_worker_judge(spec_dict: dict) -> int:
-        rec = j_store.create_job(kind="judge", actor="alice", command="worker")
-        sp = tmp_path / f"{rec.job_id}.json"
+        eid = new_execution_id()
+        exec_store.upsert(
+            ExecutionHandle(
+                execution_id=eid,
+                kind="judge_pass",
+                orchestrator_name="local_process",
+                topology="subprocess",
+                status="queued",
+                requested_by="alice",
+            )
+        )
+        sp = tmp_path / f"{eid}.json"
         sp.write_text(json.dumps(spec_dict), encoding="utf-8")
         ns = argparse.Namespace(
-            job_id=rec.job_id,
-            jobs_db=str(tmp_path / "w_jobs.db"),
-            stream_file=str(tmp_path / f"{rec.job_id}.jsonl"),
+            execution_id=eid,
+            executions_db=str(tmp_path / "w_executions.db"),
+            stream_file=str(tmp_path / f"{eid}.jsonl"),
             spec_file=str(sp),
             evidence_db=str(env5c2["db_path"]),
             catalog_config=str(env5c2["cfg_path"]),

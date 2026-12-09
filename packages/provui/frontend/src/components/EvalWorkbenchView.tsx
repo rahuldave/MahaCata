@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ApiError,
-  cancelJob,
+  cancelExecution,
   createEvalAssessment,
   createEvalPairwise,
   deleteEvalAssessment,
@@ -35,7 +35,7 @@ import type {
   EvalRunsResponse,
   EvalSweepDag,
   ExperimentSummary,
-  JobRecord,
+  ExecutionRecord,
   JudgeProgressionRow,
   LintResultResponse,
   LiveFeedItem,
@@ -185,7 +185,7 @@ export function EvalWorkbenchView({
   // Sweep launcher state
   const [sweepYaml, setSweepYaml] = useState<string>(() => defaultSweepYaml(defaultOrg, initialExperiment));
   const [skipExisting, setSkipExisting] = useState<boolean>(true);
-  const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
+  const [activeJob, setActiveJob] = useState<ExecutionRecord | null>(null);
   const [jobEvents, setJobEvents] = useState<LiveFeedItem[]>([]);
   const [jobRunning, setJobRunning] = useState(false);
   const sseAbortRef = useRef<AbortController | null>(null);
@@ -414,7 +414,7 @@ export function EvalWorkbenchView({
   }, [activeTab, selectedRunId, runsData?.runs, selectedExp, filters, onNavigate]);
 
   const followJobStream = useCallback(
-    (job: JobRecord, onFinished?: () => void) => {
+    (job: ExecutionRecord, onFinished?: () => void) => {
       sseAbortRef.current?.abort();
       const ctrl = new AbortController();
       sseAbortRef.current = ctrl;
@@ -429,15 +429,15 @@ export function EvalWorkbenchView({
         onFinished?.();
       };
       void streamSse(
-        `/api/v1/jobs/${encodeURIComponent(job.job_id)}/events`,
+        `/api/v1/executions/${encodeURIComponent(job.execution_id)}/events`,
         {
           onItem: (item) => {
             setJobEvents((prev) => [...prev, item]);
             if (item.type === "done") {
-              const finalStatus = (item.status as JobRecord["status"]) ?? "completed";
+              const finalStatus = (item.status as ExecutionRecord["status"]) ?? "completed";
               setActiveJob((prev) => (prev ? { ...prev, status: finalStatus } : prev));
-              if (finalStatus === "failed" || finalStatus === "error") {
-                setError(`Job ${job.job_id} finished with status: ${finalStatus}`);
+              if (finalStatus === "failed") {
+                setError(`Execution ${job.execution_id} finished with status: ${finalStatus}`);
               }
               finishOnce();
             }
@@ -531,7 +531,7 @@ export function EvalWorkbenchView({
     setNotice(null);
     try {
       const res = await enqueueEvalSweep({ sweep_yaml: cfgSweepYaml });
-      setNotice(`Enqueued sweep job ${res.job.job_id}.`);
+      setNotice(`Enqueued sweep execution ${res.execution.execution_id}.`);
       switchTab("jobs");
     } catch (err) {
       handleApiError(err);
@@ -585,8 +585,8 @@ export function EvalWorkbenchView({
     setNotice(null);
     try {
       const res = await enqueueEvalSweep({ sweep_yaml: sweepYaml, skip_existing: skipExisting });
-      setNotice(`Enqueued sweep job ${res.job.job_id}`);
-      followJobStream(res.job);
+      setNotice(`Enqueued sweep execution ${res.execution.execution_id}`);
+      followJobStream(res.execution);
     } catch (err) {
       handleApiError(err);
     }
@@ -595,10 +595,10 @@ export function EvalWorkbenchView({
   const handleCancelActiveJob = async () => {
     if (!activeJob) return;
     try {
-      const res = await cancelJob(activeJob.job_id);
-      setActiveJob(res.job);
+      const res = await cancelExecution(activeJob.execution_id);
+      setActiveJob(res.execution);
       setJobRunning(false);
-      setNotice(`Cancelled job ${res.job.job_id}`);
+      setNotice(`Cancelled execution ${res.execution.execution_id}`);
     } catch (err) {
       handleApiError(err);
     }
@@ -755,8 +755,8 @@ export function EvalWorkbenchView({
           judgeMode === "reference" && !judgeRefUri.trim() && judgeRefText.trim() ? judgeRefText.trim() : undefined,
         tools: judgeMode === "agentic" ? toolsList : undefined,
       });
-      setNotice(`Enqueued judge job ${res.job.job_id}`);
-      followJobStream(res.job, () => void loadTabData());
+      setNotice(`Enqueued judge execution ${res.execution.execution_id}`);
+      followJobStream(res.execution, () => void loadTabData());
     } catch (err) {
       handleApiError(err);
     }
@@ -774,8 +774,8 @@ export function EvalWorkbenchView({
         run_ids: runIds,
         level: "usage",
       });
-      setNotice(`Enqueued MLflow batch copy job ${res.job.job_id}`);
-      followJobStream(res.job);
+      setNotice(`Enqueued MLflow batch copy execution ${res.execution.execution_id}`);
+      followJobStream(res.execution);
     } catch (err) {
       handleApiError(err);
     }
@@ -945,7 +945,7 @@ export function EvalWorkbenchView({
               <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-indigo-300">
                 {activeJob.status}
               </span>
-              <span className="font-mono text-[11px] text-slate-400">{activeJob.job_id}</span>
+              <span className="font-mono text-[11px] text-slate-400">{activeJob.execution_id}</span>
             </div>
             <div className="flex items-center gap-2">
               {jobRunning && (
