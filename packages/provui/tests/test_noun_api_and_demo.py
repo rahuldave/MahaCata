@@ -1,4 +1,4 @@
-"""Tests for Stage 3 noun APIs (apps/runs, experiments, compare, runs, verify) and seed_demo."""
+"""Tests for Stage 3 noun APIs (projects/runs, experiments, compare, runs, verify) and seed_demo."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from provui import PasswordFileAuthProvider, add_user, create_app, seed_demo
 from provui.broker import ActionRequest, AllowAllBroker
 from provui.cli import main as provu_main
 from provui.errors import ProvuiError
-from provui.noun_api import _app_uri_resource, _compatibility_basis, _exp_uri_resource, _load_sanitized_runs
+from provui.noun_api import _compatibility_basis, _exp_uri_resource, _load_sanitized_runs, _project_uri_resource
 
 
 def _make_auth(tmp_path: Path) -> tuple[PasswordFileAuthProvider, dict[str, str]]:
@@ -62,8 +62,8 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
         (demo_dir / "evidence.db-shm").write_bytes(b"")
         summary = seed_demo(demo_dir, s3_endpoint=endpoint, org="acme", env="dev")
         assert summary["verified_count"] == 7
-        assert len(summary["apps"]) == 8
-        assert len(summary["projects"]) == 1
+        assert "apps" not in summary
+        assert len(summary["projects"]) == 9
         assert len(summary["profiles"]) == 2
         assert len(summary["experiments"]) == 7
 
@@ -92,10 +92,17 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=unconfigured_app), base_url="http://test"
             ) as uclient:
-                r_app_runs = await uclient.get(
-                    "/api/v1/apps/runs?uri=app://acme/risk/dev/revenue-assistant", headers=headers
+                r_proj_runs = await uclient.get(
+                    "/api/v1/projects/runs?uri=project://acme/risk/dev/revenue-assistant", headers=headers
                 )
-                assert r_app_runs.status_code == 200 and r_app_runs.json()["configured"] is False
+                assert r_proj_runs.status_code == 200 and r_proj_runs.json()["configured"] is False
+                # Retired legacy /api/v1/apps* routes return 404.
+                assert (
+                    await uclient.get(
+                        "/api/v1/apps/runs?uri=project://acme/risk/dev/revenue-assistant", headers=headers
+                    )
+                ).status_code == 404
+                assert (await uclient.get("/api/v1/apps", headers=headers)).status_code == 404
                 r_exps = await uclient.get("/api/v1/experiments", headers=headers)
                 assert r_exps.status_code == 200 and r_exps.json()["configured"] is False
                 assert (
@@ -111,6 +118,8 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 r_runs = await uclient.get("/api/v1/runs", headers=headers)
                 assert r_runs.status_code == 200 and r_runs.json()["configured"] is False
                 assert (await uclient.get("/api/v1/runs/run-001", headers=headers)).status_code == 404
+                assert (await uclient.post("/api/v1/evidence/runs/run-001/verify", headers=headers)).status_code == 404
+                # Retired duplicate /api/v1/runs/{run_id}/verify returns 404.
                 assert (await uclient.post("/api/v1/runs/run-001/verify", headers=headers)).status_code == 404
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -136,12 +145,12 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 assert "data" in item_schemes
                 assert not (item_schemes & {"app", "experiment", "run"})
 
-                # GET /api/v1/apps/runs returns experiments and runs without leaking folder paths.
-                app_runs = await client.get(
-                    "/api/v1/apps/runs?uri=app://acme/risk/dev/revenue-assistant", headers=headers
+                # GET /api/v1/projects/runs returns experiments and runs without leaking folder paths.
+                proj_runs = await client.get(
+                    "/api/v1/projects/runs?uri=project://acme/risk/dev/revenue-assistant", headers=headers
                 )
-                assert app_runs.status_code == 200
-                ar_body = app_runs.json()
+                assert proj_runs.status_code == 200
+                ar_body = proj_runs.json()
                 assert ar_body["configured"] is True
                 assert len(ar_body["experiments"]) == 2
                 assert len(ar_body["runs"]) == 3
@@ -160,11 +169,11 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 assert exps_tut.status_code == 200
                 assert len(exps_tut.json()["experiments"]) == 2
 
-                exps_app = await client.get(
-                    "/api/v1/experiments?app=app://acme/risk/dev/revenue-assistant", headers=headers
+                exps_proj = await client.get(
+                    "/api/v1/experiments?project=project://acme/risk/dev/revenue-assistant", headers=headers
                 )
-                assert exps_app.status_code == 200
-                assert len(exps_app.json()["experiments"]) == 2
+                assert exps_proj.status_code == 200
+                assert len(exps_proj.json()["experiments"]) == 2
 
                 # GET /api/v1/experiments/show returns live manifest, versions, runs and comparable experiments.
                 base_uri = "experiment://acme/risk/dev/revenue/baseline"
@@ -174,7 +183,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 show_exp = await client.get(f"/api/v1/experiments/show?uri={base_uri}", headers=headers)
                 assert show_exp.status_code == 200
                 se_body = show_exp.json()
-                assert se_body["experiment"]["app"] == "app://acme/risk/dev/revenue-assistant"
+                assert se_body["experiment"]["project"] == "project://acme/risk/dev/revenue-assistant"
                 assert se_body["experiment"]["type"] == "revenue-qa"
                 assert se_body["experiment"]["manifest"]["kind"] == "agent-eval"
                 assert len(se_body["versions"]) == 1
@@ -196,7 +205,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                         "/api/v1/experiments/show", params={"uri": "experiment://acme/bad#frag"}, headers=headers
                     )
                 ).status_code == 400
-                assert (await client.get("/api/v1/apps/runs?uri=not-an-app", headers=headers)).status_code == 400
+                assert (await client.get("/api/v1/projects/runs?uri=not-a-project", headers=headers)).status_code == 400
 
                 # GET /api/v1/experiments/compare enforces compatibility across apps and types.
                 cmp_app_type = await client.get(
@@ -233,13 +242,13 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 all_runs = await client.get("/api/v1/runs", headers=headers)
                 assert all_runs.status_code == 200 and all_runs.json()["total"] == 7
                 filtered_runs = await client.get(
-                    f"/api/v1/runs?app=app://acme/risk/dev/revenue-assistant&experiment={base_uri}"
+                    f"/api/v1/runs?project=project://acme/risk/dev/revenue-assistant&experiment={base_uri}"
                     "&agent=acme/risk/dev/revenue-agent&status=completed&limit=10",
                     headers=headers,
                 )
                 assert filtered_runs.status_code == 200 and len(filtered_runs.json()["runs"]) == 2
 
-                # GET /api/v1/runs/{run_id} and POST /api/v1/runs/{run_id}/verify.
+                # GET /api/v1/runs/{run_id} and POST /api/v1/evidence/runs/{run_id}/verify.
                 first_run_id = summary["runs"][0]
                 run_det = await client.get(f"/api/v1/runs/{first_run_id}", headers=headers)
                 assert run_det.status_code == 200
@@ -250,12 +259,17 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 assert len(rd_body["access"]) >= 1
                 assert len(rd_body["events"]) >= 2
 
-                verified = await client.post(f"/api/v1/runs/{first_run_id}/verify", headers=headers)
+                verified = await client.post(f"/api/v1/evidence/runs/{first_run_id}/verify", headers=headers)
                 assert verified.status_code == 200
                 v_body = verified.json()
                 assert v_body["ok"] is True and v_body["problems"] == []
                 assert v_body["experiment"] is not None
-                assert v_body["pinned"] is not None and "bundle" not in v_body
+                assert v_body["pinned"] is not None and v_body["bundle"] is None
+                # Legacy duplicate verify route is retired (405 under SPA GET fallback, 404 without SPA).
+                assert (await client.post(f"/api/v1/runs/{first_run_id}/verify", headers=headers)).status_code in {
+                    404,
+                    405,
+                }
 
                 # Corrupt event line in SQLite still renders run detail cleanly (no 500).
                 orig_read_run = store.read_run
@@ -276,13 +290,15 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 # Bad run ID and missing run ID errors.
                 assert (await client.get("/api/v1/runs/bad..id", headers=headers)).status_code == 400
                 assert (await client.get("/api/v1/runs/run-missing", headers=headers)).status_code == 404
-                assert (await client.post("/api/v1/runs/bad..id/verify", headers=headers)).status_code == 400
-                assert (await client.post("/api/v1/runs/run-missing/verify", headers=headers)).status_code == 404
+                assert (await client.post("/api/v1/evidence/runs/bad..id/verify", headers=headers)).status_code == 400
+                assert (
+                    await client.post("/api/v1/evidence/runs/run-missing/verify", headers=headers)
+                ).status_code == 404
 
                 # Tampered run folder (missing events.jsonl) sanitizes all host paths from problems.
                 second_run_id = summary["runs"][1]
                 (Path(summary["runs_root"]) / second_run_id / "evidence" / "events.jsonl").unlink()
-                tampered_v = await client.post(f"/api/v1/runs/{second_run_id}/verify", headers=headers)
+                tampered_v = await client.post(f"/api/v1/evidence/runs/{second_run_id}/verify", headers=headers)
                 assert tampered_v.status_code == 200
                 tv_body = tampered_v.json()
                 assert tv_body["ok"] is False and tv_body["problems"]
@@ -296,7 +312,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 third_ev = Path(summary["runs_root"]) / third_run_id / "evidence"
                 shutil.rmtree(third_ev)
                 third_ev.symlink_to(demo_dir)
-                symlink_v = await client.post(f"/api/v1/runs/{third_run_id}/verify", headers=headers)
+                symlink_v = await client.post(f"/api/v1/evidence/runs/{third_run_id}/verify", headers=headers)
                 assert symlink_v.status_code == 200
                 assert symlink_v.json()["ok"] is False
                 assert symlink_v.json()["pinned"] is None
@@ -309,23 +325,23 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
 
                 # Unavailable run folder on verify returns ok=False safely without leaking host path.
                 shutil.rmtree(Path(summary["runs_root"]) / first_run_id / "evidence")
-                missing_folder_v = await client.post(f"/api/v1/runs/{first_run_id}/verify", headers=headers)
+                missing_folder_v = await client.post(f"/api/v1/evidence/runs/{first_run_id}/verify", headers=headers)
                 assert missing_folder_v.status_code == 200
                 assert missing_folder_v.json()["ok"] is False
-                assert missing_folder_v.json()["pinned"] is None and "bundle" not in missing_folder_v.json()
+                assert missing_folder_v.json()["pinned"] is None and missing_folder_v.json()["bundle"] is None
                 assert "unavailable" in missing_folder_v.json()["problems"][0]
 
                 # Mismatched run_folder name and missing recorded folder return ok=False safely.
                 monkeypatch.setattr(store, "run_folder", lambda _rid: demo_dir)
-                mismatch_v = await client.post(f"/api/v1/runs/{first_run_id}/verify", headers=headers)
+                mismatch_v = await client.post(f"/api/v1/evidence/runs/{first_run_id}/verify", headers=headers)
                 assert mismatch_v.status_code == 200 and mismatch_v.json()["ok"] is False
                 monkeypatch.setattr(store, "run_folder", lambda _rid: None)
-                no_folder_v = await client.post(f"/api/v1/runs/{first_run_id}/verify", headers=headers)
+                no_folder_v = await client.post(f"/api/v1/evidence/runs/{first_run_id}/verify", headers=headers)
                 assert no_folder_v.status_code == 200 and no_folder_v.json()["ok"] is False
 
-            # RBAC / PermissionBroker enforcement on canonicalized app/experiment URIs & compare.
+            # RBAC / PermissionBroker enforcement on canonicalized project/experiment URIs & compare.
             denied_resources = {
-                "app://acme/risk/dev/revenue-assistant",
+                "project://acme/risk/dev/revenue-assistant",
                 "experiment://acme/risk/dev/revenue/baseline",
             }
 
@@ -353,9 +369,11 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=guarded_app), base_url="http://test"
             ) as gclient:
-                # Trailing slash on app URI cannot bypass exact deny rule.
+                # Trailing slash on project URI cannot bypass exact deny rule.
                 assert (
-                    await gclient.get("/api/v1/apps/runs?uri=app://acme/risk/dev/revenue-assistant/", headers=headers)
+                    await gclient.get(
+                        "/api/v1/projects/runs?uri=project://acme/risk/dev/revenue-assistant/", headers=headers
+                    )
                 ).status_code == 403
                 # Bare ID, trailing slash, and ?at= selector cannot bypass exact experiment deny rule.
                 for bypass_uri in (
@@ -390,7 +408,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
             def __init__(self, qp: dict[str, str]) -> None:
                 self.query_params = qp
 
-        assert _app_uri_resource(_DummyReq({})) == "*"
+        assert _project_uri_resource(_DummyReq({})) == "*"
         assert _exp_uri_resource(_DummyReq({})) == "*"
         assert _exp_uri_resource(_DummyReq({"uri": "   "})) == "*"
 

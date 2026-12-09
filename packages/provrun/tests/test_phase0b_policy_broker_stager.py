@@ -928,10 +928,10 @@ def test_r1_adversarial_regressions_phase0b(tmp_path: Path, monkeypatch: pytest.
     assert out_branch_deny.status == "failed" and isinstance(out_branch_deny.error, AccessDenied)
     assert "selector" in str(out_branch_deny.error)
 
-    # MF-7a: 2-arg subclass of InProcessStager still works cleanly (no TypeError on skills= kwarg).
-    from provrun import InProcessStager
+    # MF-7a: 2-arg subclass of LocalBindStager still works cleanly (no TypeError on skills= kwarg).
+    from provrun import LocalBindStager
 
-    class LegacyTwoArgInProcess(InProcessStager):
+    class LegacyTwoArgStager(LocalBindStager):
         def stage(self, ctx, inputs):  # type: ignore[override]
             return super().stage(ctx, inputs)
 
@@ -952,7 +952,7 @@ def test_r1_adversarial_regressions_phase0b(tmp_path: Path, monkeypatch: pytest.
             env="dev",
             actor="alice",
             runs_root=runs_dir,
-            stager=LegacyTwoArgInProcess(),
+            stager=LegacyTwoArgStager(),
         )
     )
     assert out_legacy.status == "completed", out_legacy.error

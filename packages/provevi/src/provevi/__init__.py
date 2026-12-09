@@ -19,7 +19,6 @@ An ``Experiment`` is a catalog object that runs name; ``write_experiment``
 and ``read_experiment`` write it and read it at a pin, through provcat.
 """
 
-from .apps import APP_KINDS, AppManifest, AppRecord, delete_app, list_apps, read_app, write_app
 from .profiles import (
     AUTHORITY_LEVELS,
     NETWORK_MODES,
@@ -48,9 +47,12 @@ from .evals import (
     PAIRWISE_WINNERS,
     cohens_kappa,
     compute_elo,
+    elo_ratings_from_votes,
     numeric_score,
     parse_assessment_value,
     percentile,
+    run_model_name,
+    summarize_eval_runs,
 )
 from .checks import (
     ENDINGS,
@@ -69,11 +71,15 @@ from .checks import (
 from .errors import CannotReadBack, EvidenceError, ProveviError, RunNotFound
 from .events import CONFIDENCE, EvidenceEvent, canonical, now, sha256_bytes
 from .experiments import (
+    FILTER_NAME_RE,
     KINDS,
     Experiment,
     PinnedExperiment,
+    delete_saved_filter,
     experiments_compatible,
+    list_saved_filters,
     read_experiment,
+    save_filter_preset,
     write_experiment,
 )
 from .live import answer_of, payload_of, replay, shown_at
@@ -91,6 +97,7 @@ from .telemetry import (
     TelemetryPolicy,
     attributes_for,
     blocked_data,
+    build_span_waterfall,
     distribution_of,
     normal_endpoint,
     otlp_traces_target,
@@ -161,12 +168,10 @@ __all__ = [
     "verify_outputs",
     "verify_run",
     "verify_store_copy",
-    "APP_KINDS",
     "APP_STATUSES",
     "ASSESSMENT_SOURCES",
     "AUTHORITY_LEVELS",
-    "AppManifest",
-    "AppRecord",
+    "FILTER_NAME_RE",
     "NETWORK_MODES",
     "OVERRIDE_POLICIES",
     "PAIRWISE_WINNERS",
@@ -177,22 +182,25 @@ __all__ = [
     "ProfileResolution",
     "ProjectManifest",
     "ProjectRecord",
+    "build_span_waterfall",
     "cohens_kappa",
     "compile_profile_policy",
     "compute_elo",
-    "delete_app",
     "delete_project",
-    "list_apps",
+    "delete_saved_filter",
+    "elo_ratings_from_votes",
     "list_projects",
+    "list_saved_filters",
     "numeric_score",
     "parse_assessment_value",
     "percentile",
-    "read_app",
     "read_profile",
     "read_profile_chain",
     "read_project",
     "resolve_profile",
-    "write_app",
+    "run_model_name",
+    "save_filter_preset",
+    "summarize_eval_runs",
     "write_profile",
     "write_project",
     "KINDS",

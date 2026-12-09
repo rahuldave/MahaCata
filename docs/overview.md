@@ -13,8 +13,9 @@ This page tells the story of one piece of work first. Then it draws the path of 
 | logical URI | A name that code uses, such as `data://acme/demo/dev/reports/report.txt`. It does not say where the data is. provcat's configuration turns it into a physical URI. |
 | physical URI | An address in one store, such as `local-s3://data/main/acme/demo/dev/reports/report.txt`. |
 | pinned URI | A URI with a fixed version, such as a physical URI that ends in `?at=version:ff132f17-...`. |
-| application | A named program, agent suite or workflow registered in provcat's `apps` configuration (YAML or etcd). It can name a `default_experiment`, `canary_experiments` and eval `experiments`. |
-| experiment | A versioned folder in the catalog (`experiment://org/team/env/project/name`) holding `experiment.yaml`. It can stand alone or belong to an application, and can carry a freeform `type` tag for run comparison. |
+| project | A named agent suite, eval harness or workflow registered in provcat's `projects` configuration (YAML or etcd) at `project://org/team/env/name`. It can name a `default_experiment`, `canary_experiments` and eval `experiments`. |
+| app | A 5-segment user-facing instantiation (`app://org/team/env/project/app_name`) registered in `provevi_apps` and linked to its owning project. |
+| experiment | A versioned folder in the catalog (`experiment://org/team/env/project/name`) holding `experiment.yaml`. It can stand alone or belong to a project, and can carry a freeform `type` tag for run comparison. |
 | cache | The folder where provcat keeps the files that it fetched. |
 | snapshot | A read-only copy of one pinned version, in a folder named by the SHA-256 of its content. |
 | evidence | The events of a run, each holding the SHA-256 of the one before, and the payloads they name, such as the prompt. |

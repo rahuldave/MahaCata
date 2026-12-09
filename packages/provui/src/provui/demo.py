@@ -14,12 +14,10 @@ import yaml
 
 from provcat import Catalog, YamlConfig
 from provevi import (
-    AppManifest,
     Experiment,
     ProjectManifest,
     SqliteStore,
     verify_run,
-    write_app,
     write_experiment,
     write_profile,
     write_project,
@@ -36,7 +34,7 @@ from provrun import (
 )
 
 from .errors import ProvuiError
-from .tours import list_tours, tour_app_uri, tour_to_app_manifest
+from .tours import list_tours, tour_project_uri, tour_to_project_manifest
 
 __all__ = ["seed_demo"]
 
@@ -375,7 +373,7 @@ def seed_demo(
         )
         agents_created = [analyst_agent_uri]
 
-        # 2. Register config-backed projects and legacy apps (primary project + revenue-assistant + built-in tours).
+        # 2. Register config-backed projects (credit-qa + revenue-assistant + built-in tours).
         credit_project_uri = f"project://{org}/risk/{env}/credit-qa"
         credit_exp_uri = f"experiment://{org}/risk/{env}/credit-qa/baseline"
         projects_registered: list[str] = []
@@ -395,16 +393,15 @@ def seed_demo(
         )
         projects_registered.append(credit_project_uri)
 
-        rev_app_uri = f"app://{org}/risk/{env}/revenue-assistant"
+        rev_project_uri = f"project://{org}/risk/{env}/revenue-assistant"
         base_exp_uri = f"experiment://{org}/risk/{env}/revenue/baseline"
         canary_exp_uri = f"experiment://{org}/risk/{env}/revenue/canary-v2"
         eval_exp_uri = f"experiment://{org}/risk/{env}/revenue/offline-eval"
 
-        apps_registered: list[str] = []
-        write_app(
+        write_project(
             cat,
-            rev_app_uri,
-            AppManifest(
+            rev_project_uri,
+            ProjectManifest(
                 kind="agent",
                 description="Revenue Q&A assistant over quarterly filings.",
                 owner="risk-ml@example.com",
@@ -416,21 +413,21 @@ def seed_demo(
                 supports_online=False,
             ),
         )
-        apps_registered.append(rev_app_uri)
+        projects_registered.append(rev_project_uri)
 
         tour_exp_links: list[tuple[str, str, str, str]] = []
         for entry in list_tours():
-            t_uri = tour_app_uri(entry, org=org, team="tours", env=env)
-            base_manifest = tour_to_app_manifest(entry, owner=org)
+            t_uri = tour_project_uri(entry, org=org, team="tours", env=env)
+            base_manifest = tour_to_project_manifest(entry, owner=org)
             default_exp: str | None = None
             if entry.id in _TOUR_EXPERIMENTS:
                 exp_tail, exp_type, exp_desc = _TOUR_EXPERIMENTS[entry.id]
                 default_exp = f"experiment://{org}/tours/{env}/{exp_tail}"
                 tour_exp_links.append((t_uri, default_exp, exp_type, exp_desc))
-            write_app(
+            write_project(
                 cat,
                 t_uri,
-                AppManifest(
+                ProjectManifest(
                     kind=base_manifest.kind,
                     description=base_manifest.description,
                     owner=base_manifest.owner,
@@ -442,7 +439,7 @@ def seed_demo(
                     supports_online=base_manifest.supports_online,
                 ),
             )
-            apps_registered.append(t_uri)
+            projects_registered.append(t_uri)
 
         # 3. Commit real experiment.yaml manifests (project, baseline, canary, standalone, tutorial/tour).
         experiments_created: list[str] = []
@@ -469,7 +466,7 @@ def seed_demo(
                 description="Steady-state baseline revenue Q&A prompt.",
                 inputs=(report_uri,),
                 metrics=("accuracy", "citation_match"),
-                app=rev_app_uri,
+                project=rev_project_uri,
                 type="revenue-qa",
             ),
             "Baseline revenue experiment v1",
@@ -484,7 +481,7 @@ def seed_demo(
                 description="Canary v2 prompt with explicit restatement check.",
                 inputs=(report_uri,),
                 metrics=("accuracy", "citation_match"),
-                app=rev_app_uri,
+                project=rev_project_uri,
                 type="revenue-qa",
             ),
             "Canary v2 revenue experiment",
@@ -496,17 +493,17 @@ def seed_demo(
             eval_exp_uri,
             Experiment(
                 kind="agent-eval",
-                description="Standalone offline revenue benchmark (no owning app, shared type).",
+                description="Standalone offline revenue benchmark (no owning project, shared type).",
                 inputs=(eval_uri, report_uri),
                 metrics=("accuracy",),
-                app=None,
+                project=None,
                 type="revenue-qa",
             ),
             "Standalone offline revenue eval",
         )
         experiments_created.append(eval_exp_uri)
 
-        for t_app_uri, t_exp_uri, t_type, t_desc in tour_exp_links:
+        for t_proj_uri, t_exp_uri, t_type, t_desc in tour_exp_links:
             write_experiment(
                 cat,
                 t_exp_uri,
@@ -515,10 +512,10 @@ def seed_demo(
                     description=t_desc,
                     inputs=(report_uri,),
                     metrics=("verified",),
-                    app=t_app_uri,
+                    project=t_proj_uri,
                     type=t_type,
                 ),
-                f"Seed {t_type} experiment for {t_app_uri}",
+                f"Seed {t_type} experiment for {t_proj_uri}",
             )
             experiments_created.append(t_exp_uri)
 
@@ -541,44 +538,44 @@ def seed_demo(
         v1_report_pinned = f"{report_uri}?at={report_v1_pin.split('?at=', 1)[1]}"
 
         run_plan: list[dict[str, Any]] = [
-            # Baseline app run 1 (inherits default_experiment automatically, pinned to v1 report).
+            # Baseline project run 1 (inherits default_experiment automatically, pinned to v1 report).
             {
                 "name": "revenue-agent",
                 "domain": "risk",
-                "app": rev_app_uri,
+                "project": rev_project_uri,
                 "experiment": None,
                 "inputs": [v1_report_pinned],
                 "allow": [v1_report_pinned],
                 "prompt": "Summarize Q4 2025 revenue.",
                 "mock": "Q4 2025 revenue was 42 million with an 18% operating margin.",
             },
-            # Baseline app run 2 (inherits default_experiment automatically, latest restated report).
+            # Baseline project run 2 (inherits default_experiment automatically, latest restated report).
             {
                 "name": "revenue-agent",
                 "domain": "risk",
-                "app": rev_app_uri,
+                "project": rev_project_uri,
                 "experiment": None,
                 "inputs": [report_uri],
                 "allow": [],
                 "prompt": "Summarize Q4 2025 revenue after restatement.",
                 "mock": "After restatement, Q4 2025 revenue was 45 million (19% margin).",
             },
-            # Canary deploy run (explicit canary experiment under same app).
+            # Canary deploy run (explicit canary experiment under same project).
             {
                 "name": "revenue-agent-v2",
                 "domain": "risk",
-                "app": rev_app_uri,
+                "project": rev_project_uri,
                 "experiment": canary_exp_uri,
                 "inputs": [report_uri],
                 "allow": [],
                 "prompt": "Summarize restated Q4 2025 revenue and cite exact figures.",
                 "mock": "Restated Q4 2025 revenue: $45M; operating margin: 19% (per revenue-q4.txt).",
             },
-            # Standalone experiment run (no app, same type=revenue-qa for cross-experiment comparison).
+            # Standalone experiment run (no project, same type=revenue-qa for cross-experiment comparison).
             {
                 "name": "revenue-eval-harness",
                 "domain": "risk",
-                "app": None,
+                "project": None,
                 "experiment": eval_exp_uri,
                 "inputs": [eval_uri, report_uri],
                 "allow": [],
@@ -587,14 +584,14 @@ def seed_demo(
             },
         ]
 
-        # Add real tutorial and tour runs (inheriting each tour app's default_experiment).
-        for t_app_uri, _t_exp_uri, t_type, t_desc in tour_exp_links:
-            slug = t_app_uri.rsplit("/", 1)[-1]
+        # Add real tutorial and tour runs (inheriting each tour project's default_experiment).
+        for t_proj_uri, _t_exp_uri, t_type, t_desc in tour_exp_links:
+            slug = t_proj_uri.rsplit("/", 1)[-1]
             run_plan.append(
                 {
                     "name": f"{slug}-runner",
                     "domain": "tours",
-                    "app": t_app_uri,
+                    "project": t_proj_uri,
                     "experiment": None,
                     "inputs": [report_uri],
                     "allow": [],
@@ -625,7 +622,7 @@ def seed_demo(
                     actor="demo@example.com",
                     mode="lenient",
                     store=store,
-                    app=item["app"],
+                    project=item["project"],
                     experiment=item["experiment"],
                     allow=item["allow"],
                     bundle_scheme="run",
@@ -641,16 +638,16 @@ def seed_demo(
         assessments_created = 0
         pairwise_created = 0
         if profile == "workbench":
-            wb_app_uri = f"app://{org}/eval/{env}/filing-workbench"
+            wb_project_uri = f"project://{org}/eval/{env}/filing-workbench"
             wb_exp_uri = f"experiment://{org}/eval/{env}/filing/dag-benchmark"
             alt_org = "beacon" if org == "acme" else f"{org}-labs"
             alt_exp_uri = f"experiment://{alt_org}/eval/{env}/filing/cross-org-check"
             rubric_uri = f"rubric://{org}/eval/{env}/accuracy.md"
 
-            write_app(
+            write_project(
                 cat,
-                wb_app_uri,
-                AppManifest(
+                wb_project_uri,
+                ProjectManifest(
                     kind="agent",
                     description="Multi-model filing extraction and verification benchmark workbench.",
                     owner="alice@acme.example",
@@ -666,7 +663,7 @@ def seed_demo(
                     supports_online=False,
                 ),
             )
-            apps_registered.append(wb_app_uri)
+            projects_registered.append(wb_project_uri)
 
             write_experiment(
                 cat,
@@ -676,7 +673,7 @@ def seed_demo(
                     description="Two-step depends_on DAG sweep comparing three models on Q4 filing extraction.",
                     inputs=(report_uri, rubric_uri),
                     metrics=("accuracy", "grounded", "contains_45m"),
-                    app=wb_app_uri,
+                    project=wb_project_uri,
                     type="filing-dag",
                 ),
                 "Seed Phase 5 workbench DAG benchmark",
@@ -699,7 +696,7 @@ def seed_demo(
                     description="Secondary synthetic org experiment for cross-org executive rollups.",
                     inputs=(alt_report_uri,),
                     metrics=("accuracy",),
-                    app=None,
+                    project=None,
                     type="filing-dag",
                 ),
                 "Seed secondary org benchmark",
@@ -716,7 +713,7 @@ def seed_demo(
                         "actor": "alice@acme.example",
                         "bundle_scheme": "run",
                     },
-                    "app": wb_app_uri,
+                    "project": wb_project_uri,
                     "experiment": wb_exp_uri,
                     "setups": [
                         {
@@ -1236,7 +1233,6 @@ def seed_demo(
             "evidence_db": str(db_path),
             "runs_root": str(runs_root),
             "cache_root": str(cache_root),
-            "apps": apps_registered,
             "projects": projects_registered,
             "user_apps": user_apps_created,
             "profiles": profiles_created,

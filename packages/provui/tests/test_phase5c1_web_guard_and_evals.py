@@ -504,7 +504,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                     ("run.read", "experiment://acme/eval/dev/proj/denied"),
                     ("evidence.read", "experiment://acme/eval/dev/proj/denied-ev"),
                     ("catalog.read", "model://acme/eval/dev/openai/secret-model"),
-                    ("catalog.read", "app://acme/eval/dev/secret-app"),
+                    ("catalog.read", "project://acme/eval/dev/secret-proj"),
                     ("evidence.bodies", secret_rid),
                     ("eval.write", "run-20990101T000000Z-eeeeeeee"),
                     ("evidence.export", "run-20990101T000000Z-eeeeeeee"),
@@ -686,13 +686,13 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                     )
                 ).status_code == 403
 
-                # MF-R3-4: denied catalog.read on app:// blocks /api/v1/runs and /api/v1/evals/sweeps before read_app
+                # MF-R3-4: denied catalog.read on project:// blocks /runs and /evals/sweeps before read_project
                 assert (
                     await r2c.post(
                         "/api/v1/runs",
                         json={
                             "run": {"org": "acme", "domain": "eval", "env": "dev"},
-                            "app": "app://acme/eval/dev/secret-app",
+                            "project": "project://acme/eval/dev/secret-proj",
                             "agent": {
                                 "name": "a1",
                                 "backend": "litellm",
@@ -709,7 +709,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                         json={
                             "sweep": {
                                 "run": {"org": "acme", "domain": "eval", "env": "dev"},
-                                "app": "app://acme/eval/dev/secret-app",
+                                "project": "project://acme/eval/dev/secret-proj",
                                 "setups": [{"name": "s", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
                                 "questions": [{"id": "q1", "prompt": "hi"}],
                             }
@@ -814,8 +814,8 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                 },
             }
             exp_uri2 = "experiment://acme/eval/dev/proj/cov"
-            app_uri2 = "app://acme/eval/dev/covapp"
-            exp_cfg_doc["apps"] = {app_uri2: {"kind": "agent", "description": "d", "default_experiment": exp_uri2}}
+            proj_uri2 = "project://acme/eval/dev/covproj"
+            exp_cfg_doc["projects"] = {proj_uri2: {"kind": "agent", "description": "d", "default_experiment": exp_uri2}}
             cat2 = Catalog(exp_cfg_doc, cache_root=tmp_path / "cache2")
             fs2 = cat2.fs(register=False)
             write_experiment(
@@ -841,7 +841,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                 domain="eval",
                 env="dev",
                 actor="alice@example.com",
-                app=app_uri2,
+                project=proj_uri2,
                 experiment=exp_uri2,
                 store=store,
                 runs_root=runs_root,
@@ -938,7 +938,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             tw.seal({"run_id": "run-20261207T000001Z-cafebabe", "complete": True})
             ro_store_3 = SqliteStore(db_path, create=False)
             wg_reqs = resolve_web_route_requirements(f"/runs/{cov_run.run_id}", store=ro_store_3)
-            assert ("evidence.read", exp_uri2) in wg_reqs and ("evidence.read", app_uri2) in wg_reqs
+            assert ("evidence.read", exp_uri2) in wg_reqs and ("evidence.read", proj_uri2) in wg_reqs
 
             # Update cfg_file with extra schemes + unrooted file store to test confinement branches
             cfg_file2 = tmp_path / "provcat2.yaml"
@@ -1069,7 +1069,11 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             unr_doc = {
                 "stores": {"rawfile": {"driver": "file"}},
                 "schemes": {
-                    "app": {"parts": ["org", "domain", "env"], "rest": "path", "target": "rawfile:///apps/{path}"},
+                    "project": {
+                        "parts": ["org", "domain", "env"],
+                        "rest": "path",
+                        "target": "rawfile:///projects/{path}",
+                    },
                     "model": {"parts": ["org", "domain", "env"], "rest": "path", "target": "rawfile:///models/{path}"},
                 },
             }
@@ -1100,7 +1104,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                         "/api/v1/runs",
                         json={
                             "run": {"org": "acme", "domain": "eval", "env": "dev"},
-                            "app": "app://acme/eval/dev/bad",
+                            "project": "project://acme/eval/dev/bad",
                             "agent": {"name": "a", "backend": "litellm", "model": "openai/gpt-4o-mini", "prompt": "hi"},
                             "dry_run": True,
                         },
@@ -1112,7 +1116,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                         json={
                             "sweep": {
                                 "run": {"org": "acme", "domain": "eval", "env": "dev"},
-                                "app": "app://acme/eval/dev/bad",
+                                "project": "project://acme/eval/dev/bad",
                                 "setups": [{"name": "s", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
                                 "questions": [{"id": "q1", "prompt": "hi"}],
                             }

@@ -43,6 +43,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Collection, Mapping
@@ -53,7 +54,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from .errors import ProveviError
-from .events import sha256_bytes
+from .events import EvidenceEvent, sha256_bytes
 
 __all__ = [
     "BLOCKED",
@@ -67,6 +68,7 @@ __all__ = [
     "TelemetryPolicy",
     "attributes_for",
     "blocked_data",
+    "build_span_waterfall",
     "distribution_of",
     "load_yaml",
     "normal_endpoint",
@@ -1123,3 +1125,145 @@ def otlp_traces_target(
         ).strip().lower() == "true"
         url = ("http://" if insecure else "https://") + url
     return protocol, url
+
+
+def _wf_parse_iso_ms(ts: Any) -> float | None:
+    """Parse an ISO-8601 timestamp string into epoch milliseconds, or None."""
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp() * 1000.0
+    except ValueError:
+        return None
+
+
+def _wf_is_num(val: Any) -> bool:
+    """Return True when val is a finite int or float excluding booleans."""
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _wf_is_int(val: Any) -> bool:
+    """Return True when val is an int excluding booleans."""
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def build_span_waterfall(
+    events: list[EvidenceEvent],  # Chronological EvidenceEvent list for one run
+    *,
+    has_bodies: bool = False,  # When False, filter event fields through shown_at(..., "usage")
+) -> tuple[list[dict[str, Any]], float]:  # Tuple of (ordered span dicts with depth/offset/duration, total_duration_ms)
+    """Build a normalized span waterfall tree from run evidence events."""
+    from .live import shown_at
+
+    by_id: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    for ev in events:
+        if has_bodies:
+            data = ev.data if isinstance(ev.data, dict) else {}
+            component: str | None = ev.component
+        else:
+            filtered = shown_at(ev, "usage") or {}
+            data = filtered.get("data") if isinstance(filtered.get("data"), dict) else {}
+            component = filtered.get("component") if isinstance(filtered.get("component"), str) else None
+
+        span_id = data.get("span_id")
+        if not isinstance(span_id, str) or not span_id:
+            continue
+        parent_id = data.get("parent_span_id") if isinstance(data.get("parent_span_id"), str) else None
+        trace_id = data.get("trace_id") if isinstance(data.get("trace_id"), str) else None
+
+        if ev.type in ("run_completed", "run_failed", "run_cancelled") and span_id in by_id:
+            end_ms = _wf_parse_iso_ms(ev.time)
+            if end_ms is not None:
+                by_id[span_id]["_end_ms"] = end_ms
+            by_id[span_id]["status"] = ev.type.removeprefix("run_")
+            continue
+
+        if ev.type == "span_recorded":
+            st_ns = data.get("start_time")
+            et_ns = data.get("end_time")
+            start_ms = float(st_ns) / 1_000_000.0 if _wf_is_num(st_ns) else _wf_parse_iso_ms(ev.time)
+            end_ms = float(et_ns) / 1_000_000.0 if _wf_is_num(et_ns) else start_ms
+            name = str(data.get("name") or "span")
+            library = str(data.get("library") or component or "")
+        else:
+            start_ms = _wf_parse_iso_ms(data.get("started_at")) or _wf_parse_iso_ms(ev.time)
+            end_ms = _wf_parse_iso_ms(ev.time) or start_ms
+            name = ev.type
+            library = component or ""
+
+        entry: dict[str, Any] = {
+            "span_id": span_id,
+            "parent_span_id": parent_id,
+            "trace_id": trace_id,
+            "seq": ev.seq,
+            "name": name,
+            "type": ev.type,
+            "component": component,
+            "library": library,
+            "model": data.get("model") if isinstance(data.get("model"), str) else None,
+            "tool": data.get("tool") if isinstance(data.get("tool"), str) else None,
+            "status": str(data.get("status") or data.get("finish_reason") or "ok"),
+            "input_tokens": data.get("input_tokens") if _wf_is_int(data.get("input_tokens")) else None,
+            "output_tokens": data.get("output_tokens") if _wf_is_int(data.get("output_tokens")) else None,
+            "first_token_ms": data.get("first_token_ms") if _wf_is_num(data.get("first_token_ms")) else None,
+            "_start_ms": start_ms,
+            "_end_ms": end_ms,
+        }
+        if span_id not in by_id:
+            order.append(span_id)
+        by_id[span_id] = entry
+
+    if not order:
+        return [], 0.0
+
+    starts = [by_id[sid]["_start_ms"] for sid in order if by_id[sid]["_start_ms"] is not None]
+    ends = [by_id[sid]["_end_ms"] for sid in order if by_id[sid]["_end_ms"] is not None]
+    min_ms = min(starts) if starts else 0.0
+    max_ms = max(ends) if ends else min_ms
+    total_ms = max(0.0, round(max_ms - min_ms, 2))
+
+    def _depth(sid: str) -> int:
+        """Compute parent-chain nesting depth for span sid without looping on cycles."""
+        seen: set[str] = {sid}
+        d = 0
+        cur = by_id[sid].get("parent_span_id")
+        while isinstance(cur, str) and cur in by_id and cur not in seen:
+            seen.add(cur)
+            d += 1
+            cur = by_id[cur].get("parent_span_id")
+        return d
+
+    spans_out: list[dict[str, Any]] = []
+    for sid in order:
+        item = by_id[sid]
+        s_ms = item["_start_ms"]
+        e_ms = item["_end_ms"]
+        offset = max(0.0, round(s_ms - min_ms, 2)) if s_ms is not None else 0.0
+        duration = max(0.0, round(e_ms - s_ms, 2)) if (s_ms is not None and e_ms is not None) else 0.0
+        spans_out.append(
+            {
+                "span_id": item["span_id"],
+                "parent_span_id": item["parent_span_id"],
+                "trace_id": item["trace_id"],
+                "seq": item["seq"],
+                "name": item["name"],
+                "type": item["type"],
+                "component": item["component"],
+                "library": item["library"],
+                "model": item["model"],
+                "tool": item["tool"],
+                "status": item["status"],
+                "input_tokens": item["input_tokens"],
+                "output_tokens": item["output_tokens"],
+                "first_token_ms": item["first_token_ms"],
+                "depth": _depth(sid),
+                "offset_ms": offset,
+                "duration_ms": duration,
+            }
+        )
+    return spans_out, total_ms

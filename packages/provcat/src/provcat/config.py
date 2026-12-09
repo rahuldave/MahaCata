@@ -7,11 +7,11 @@ A configuration is a dict with up to eight sections:
 - `stages`: stage pointers, `{logical-uri: {stage-name: "kind:value"}}`.
 - `entries`: rules for one logical name or prefix, `{logical-uri: {target: ..., ref: ...}}`
   (see resolver.py).
-- `apps`: cataloged application records, `{app-uri: {kind: ..., description: ..., ...}}`.
+- `projects`: cataloged project records, `{project-uri: {kind: ..., description: ..., ...}}`.
 - `cache`: `{root: <folder>}`.
-- `tenants`: `{name: {stores: ..., stages: ..., entries: ..., apps: ..., cache: ...}}`, the part of
+- `tenants`: `{name: {stores: ..., stages: ..., entries: ..., projects: ..., cache: ...}}`, the part of
   each tenant. The schemes are shared.
-- `admin`: `{stores: ..., stages: ..., entries: ..., apps: ..., cache: ...}`, the part that only the
+- `admin`: `{stores: ..., stages: ..., entries: ..., projects: ..., cache: ...}`, the part that only the
   admin sees, such as a store with keys that read every tenant's data.
 
 The view of one tenant, which `ConfigSource.load(tenant)` gives, is the shared
@@ -68,8 +68,8 @@ __all__ = [
     "config_delete_impact",
 ]
 
-SECTIONS = ("stores", "schemes", "stages", "entries", "projects", "apps", "cache", "tenants", "admin")
-TENANT_SECTIONS = ("stores", "stages", "entries", "projects", "apps", "cache")
+SECTIONS = ("stores", "schemes", "stages", "entries", "projects", "cache", "tenants", "admin")
+TENANT_SECTIONS = ("stores", "stages", "entries", "projects", "cache")
 DEFAULT_FILE = "provcat.yaml"
 TENANT_NAME = re.compile(r"[a-z0-9]{1,20}")  # as the org in the example schemes
 
@@ -107,7 +107,7 @@ def _check_named_uris(
     label: str,
     tenant: str | None = None,
 ) -> None:
-    """Validate a projects or legacy apps configuration section's URI keys, mappings and tenant ownership."""
+    """Validate a projects configuration section's URI keys, mappings and tenant ownership."""
     from .errors import UriError
     from .uri import parse
 
@@ -137,11 +137,6 @@ def _check_named_uris(
                 raise ConfigError(f"{where}: the {label} {key!r} must not contain ${{...}} values")
 
 
-def _check_apps(apps: dict, where: str, tenant: str | None = None) -> None:
-    """Validate a legacy apps configuration section."""
-    _check_named_uris(apps, where, scheme="app", label="app", tenant=tenant)
-
-
 def _check_projects(projects: dict, where: str, tenant: str | None = None) -> None:
     """Validate a projects configuration section."""
     _check_named_uris(projects, where, scheme="project", label="project", tenant=tenant)
@@ -160,8 +155,6 @@ def check(cfg: object, where: str) -> dict:
             raise ConfigError(f"{where}: section {key!r} must be a mapping")
     if "projects" in cfg:
         _check_projects(cfg["projects"], f"{where}: projects")
-    if "apps" in cfg:
-        _check_apps(cfg["apps"], f"{where}: apps")
     parts = [(f"tenants.{n}", p) for n, p in cfg.get("tenants", {}).items()]
     for name in cfg.get("tenants", {}):
         if not isinstance(name, str) or not TENANT_NAME.fullmatch(name):
@@ -180,8 +173,6 @@ def check(cfg: object, where: str) -> dict:
                 raise ConfigError(f"{where}: {label}.{key} must be a mapping")
         if "projects" in part:
             _check_projects(part["projects"], f"{where}: {label}.projects")
-        if "apps" in part:
-            _check_apps(part["apps"], f"{where}: {label}.apps")
     return cfg
 
 
@@ -241,8 +232,6 @@ def _check_part(cfg: dict, name: str, part: dict, where: str) -> None:
             )
     if "projects" in part:
         _check_projects(part["projects"], f"{where}: tenants.{name}", tenant=name)
-    if "apps" in part:
-        _check_apps(part["apps"], f"{where}: tenants.{name}", tenant=name)
 
 
 class View(dict):
@@ -258,9 +247,9 @@ class View(dict):
 
 
 def _name(section: str, key: str) -> str:
-    """The form in which two names are the same: a stage, entry, project or app key as the resolver
+    """The form in which two names are the same: a stage, entry or project key as the resolver
     reads it, so a trailing "/" or a percent-encoding is not a new name."""
-    if section not in ("stages", "entries", "projects", "apps"):
+    if section not in ("stages", "entries", "projects"):
         return key
     from .errors import UriError
     from .uri import parse
@@ -288,7 +277,7 @@ def view(cfg: dict, tenant: str | None = None, where: str = "config") -> View:
     for label, part in parts:
         if label != "admin":
             _check_part(cfg, label.split(".", 1)[1], part, where)
-        for section in ("stores", "stages", "entries", "projects", "apps"):
+        for section in ("stores", "stages", "entries", "projects"):
             mine = out.setdefault(section, {})
             names = {_name(section, k) for k in mine}
             for key, value in part.get(section, {}).items():

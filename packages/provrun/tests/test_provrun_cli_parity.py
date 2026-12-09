@@ -96,12 +96,6 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                     "tenant": "org",
                 },
             },
-            "apps": {
-                "app://acme/finance/dev/legacy-finqa": {
-                    "kind": "agent",
-                    "description": "Legacy 4-seg app project",
-                },
-            },
             "cache": {"root": str(tmp_path / "cache")},
         }
         cfg_path.write_text(yaml.safe_dump(cfg_doc, sort_keys=False), encoding="utf-8")
@@ -134,7 +128,12 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             proj_uri,
             ProjectManifest(kind="agent", description="Finance QA project", default_experiment=exp_uri),
         )
-        legacy_app_uri = "app://acme/finance/dev/legacy-finqa"
+        other_proj_uri = "project://acme/finance/dev/other-finqa"
+        write_project(
+            cat,
+            other_proj_uri,
+            ProjectManifest(kind="agent", description="Secondary finance project"),
+        )
 
         db_path = tmp_path / "evidence.db"
         runs_dir = tmp_path / "runs"
@@ -147,7 +146,7 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             "runs": runs_dir,
             "project": proj_uri,
             "experiment": exp_uri,
-            "legacy_app": legacy_app_uri,
+            "other_project": other_proj_uri,
             "profile_pin": prof_pin_uri,
         }
 
@@ -291,7 +290,7 @@ def test_five_segment_app_without_project_and_legacy_four_segment(
     assert rc_bad == 1
     assert "cannot read the project" in capsys.readouterr().err
 
-    # 4. Legacy 4-segment app://org/team/env/name continues to work identically
+    # 4. Legacy 4-segment app://org/team/env/name is rejected cleanly
     rc_leg = provr_main(
         [
             "--runs",
@@ -303,15 +302,11 @@ def test_five_segment_app_without_project_and_legacy_four_segment(
             "--config",
             str(workspace["cfg"]),
             "--app",
-            workspace["legacy_app"],
+            "app://acme/finance/dev/legacy-finqa",
         ]
     )
-    assert rc_leg == 0
-    rid_leg = json.loads(capsys.readouterr().out)["run_id"]
-    row_leg = store_rw.run(rid_leg)
-    assert row_leg is not None
-    assert row_leg["project_uri"] == workspace["legacy_app"]
-    assert row_leg["app_uri"] == workspace["legacy_app"]
+    assert rc_leg == 1
+    assert "5-segment app://" in capsys.readouterr().err
 
 
 def test_profile_pin_mock_response_and_dry_run(workspace: dict, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1571,9 +1566,9 @@ def test_cli_dry_run_lint_and_manifest_edge_cases(
             profile_pin=None,
         )
 
-    # _dry_run_preflight: experiment owned by project conflicts with legacy app
+    # _dry_run_preflight: experiment owned by project conflicts with another project
     rf_exp_conflict = replace(rf, experiment=workspace["experiment"])
-    with pytest.raises(RunSettingError, match="belongs to app"):
+    with pytest.raises(RunSettingError, match="belongs to project"):
         _dry_run_preflight(
             rf_exp_conflict,
             catalog=cat,
@@ -1581,8 +1576,8 @@ def test_cli_dry_run_lint_and_manifest_edge_cases(
             store_uri=None,
             mode=None,
             bundle_scheme=None,
-            app=workspace["legacy_app"],
-            project=None,
+            app=None,
+            project=workspace["other_project"],
             profile_pin=None,
         )
 
@@ -1811,7 +1806,7 @@ def test_rerun_spec_edge_cases(workspace: dict, capsys: pytest.CaptureFixture[st
                     "org": "acme",
                     "domain": "finance",
                     "env": "dev",
-                    "project": "app://acme/finance/dev/legacy-finqa",
+                    "project": "project://acme/finance/dev/finqa",
                     "experiment": "acme/finance/dev/finqa/baseline",
                     "spec": base_spec,
                 },
@@ -1823,12 +1818,12 @@ def test_rerun_spec_edge_cases(workspace: dict, capsys: pytest.CaptureFixture[st
     assert provr_main(["rerun-spec", "run-20260101T000000Z-aaaa0003", "--runs", str(fs_runs), "--json"]) == 0
     rr3 = json.loads(capsys.readouterr().out)["run_file"]
     assert rr3["run"]["bundle_scheme"] == "run"
-    assert rr3["app"] == "app://acme/finance/dev/legacy-finqa"
+    assert rr3["project"] == "project://acme/finance/dev/finqa"
     assert rr3["experiment"] == "experiment://acme/finance/dev/finqa/baseline"
     assert rr3["agent"]["output_schema"]["type"] == "object"
     assert len(rr3["agent"]["inputs"]) == 2
 
-    # 6. FileStore legacy d["app"] branch and d["app_instance"]-only branch
+    # 6. FileStore d["app_instance"]-only branch
     _make_ev_folder(
         "run-20260101T000000Z-aaaa0004",
         [
@@ -1839,14 +1834,14 @@ def test_rerun_spec_edge_cases(workspace: dict, capsys: pytest.CaptureFixture[st
                     "org": "acme",
                     "domain": "finance",
                     "env": "dev",
-                    "app": "app://acme/finance/dev/legacy-finqa",
+                    "app_instance": "app://acme/finance/dev/finqa/portal",
                     "spec": {**base_spec, "inputs": []},
                 },
             )
         ],
     )
     assert provr_main(["rerun-spec", "run-20260101T000000Z-aaaa0004", "--runs", str(fs_runs), "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["run_file"]["app"] == "app://acme/finance/dev/legacy-finqa"
+    assert json.loads(capsys.readouterr().out)["run_file"]["app"] == "app://acme/finance/dev/finqa/portal"
 
     _make_ev_folder(
         "run-20260101T000000Z-aaaa0005",
@@ -2315,10 +2310,10 @@ def test_models_discovery_and_read_edge_cases(workspace: dict, monkeypatch: pyte
     from types import SimpleNamespace
 
     from provcat import ProvcatError, parse
+    from provcat.discover import _scheme_static_root
     from provrun import RunSettingError
     from provrun.models import (
         _discover_manifest_folders,
-        _scheme_static_root,
         list_agents,
         list_models,
         read_agent,
@@ -2328,15 +2323,15 @@ def test_models_discovery_and_read_edge_cases(workspace: dict, monkeypatch: pyte
     )
 
     # 1. _scheme_static_root branches
-    assert (
-        _scheme_static_root(SimpleNamespace(parts=("org",), target="s3://bucket/{ref}/models/{org}/{path}", ref="main"))
-        == "s3://bucket/main/models"
+    assert _scheme_static_root("s3://bucket/{ref}/models/{org}/{path}", default_ref="main", rest_name="path") == (
+        "s3://bucket/main/models",
+        ["org"],
     )
-    assert _scheme_static_root(SimpleNamespace(parts=("org",), target="local:///static/no_placeholder")) is None
-    assert _scheme_static_root(SimpleNamespace(parts=("org",), target="{sch}://host/{org}/{path}")) is None
-    assert _scheme_static_root(SimpleNamespace(parts=("org",), target="s3://{bucket}/{org}/{path}")) is None
-    assert _scheme_static_root(SimpleNamespace(parts=("org",), target="local:///prefix/bad-{org}/{path}")) is None
-    assert _scheme_static_root(SimpleNamespace(parts=("org",), target="123://host/{org}/{path}")) is None
+    assert _scheme_static_root("local:///static/no_placeholder") == ("local:///static/no_placeholder", [])
+    assert _scheme_static_root("{sch}://host/{org}/{path}") == (None, [])
+    assert _scheme_static_root("s3://{bucket}/{org}/{path}") == (None, [])
+    assert _scheme_static_root("local:///prefix/bad-{org}/{path}") == (None, [])
+    assert _scheme_static_root("123://host/{org}/{path}") == (None, [])
 
     # 2. read_model / read_agent invalid prefix & pin failure
     cat = workspace["cat"]

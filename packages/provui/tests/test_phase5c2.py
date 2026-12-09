@@ -865,12 +865,12 @@ def test_phase5c2_r2_adversarial_regressions(env5c2, tmp_path: Path):
         )
         client = _login_client(app)
 
-        # MF-1 (R2): rerun-spec emits project:, not app:
+        # MF-1 (R2): rerun-spec emits project: and 5-segment user-facing app:
         r_rerun = client.get(f"/api/v1/runs/{run_id}/rerun-spec")
         assert r_rerun.status_code == 200, r_rerun.text
         rf_doc = r_rerun.json()["run_file"]
         assert rf_doc["project"] == proj_uri
-        assert "app" not in rf_doc
+        assert rf_doc["app"] == "app://acme/risk/dev/credit-qa/portal"
 
         # MF-2 (R2): unauthorized profile_pin with profile_uri=None is rejected with 403
         r_pin_deny = client.post(
@@ -917,7 +917,7 @@ def test_phase5c2_r2_adversarial_regressions(env5c2, tmp_path: Path):
         assert r_reg_tours.status_code == 200, r_reg_tours.text
         r_tour_proj = client.post(
             "/api/v1/tours/provcat-tutorial/run",
-            json={"online": False, "app_uri": "project://acme/tours/dev/provcat-tutorial"},
+            json={"online": False, "project_uri": "project://acme/tours/dev/provcat-tutorial"},
         )
         assert r_tour_proj.status_code == 202, r_tour_proj.text
         assert r_tour_proj.json()["execution"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
@@ -964,18 +964,17 @@ def test_phase5c2_r2_adversarial_regressions(env5c2, tmp_path: Path):
         assert diff_fields["project"]["left"] == proj_uri
         assert diff_fields["project"]["right"] == "project://acme/risk/dev/other-proj"
 
-        # Conflicting project + app rejected with 400
-        r_conflict = client.post(
+        # Legacy 4-segment app:// as Experiment.project is rejected with 400
+        r_bad_proj = client.post(
             "/api/v1/experiments",
             json={
                 "uri": exp_diff_uri,
                 "kind": "agent-eval",
                 "description": "bad",
-                "project": proj_uri,
-                "app": "app://acme/risk/dev/other",
+                "project": "app://acme/risk/dev/other",
             },
         )
-        assert r_conflict.status_code == 400
+        assert r_bad_proj.status_code == 400
 
         # MF-3 (R2): unrooted file:// entry overrides on child paths are blocked
         raw_cfg = env5c2["source"].raw()
@@ -1309,8 +1308,7 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
             client.post(
                 "/api/v1/tours/provcat-tutorial/run",
                 json={
-                    "project_uri": "project://acme/tours/dev/provcat-tutorial",
-                    "app_uri": "app://acme/tours/dev/other",
+                    "project_uri": "app://acme/tours/dev/other",
                 },
             ).status_code
             == 400

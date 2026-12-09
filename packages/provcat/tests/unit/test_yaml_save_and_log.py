@@ -64,22 +64,22 @@ def test_yaml_config_save_atomic_backup_and_validation(tmp_path: Path, monkeypat
     assert leftovers == []
 
 
-def test_apps_config_section_validation_and_tenants(tmp_path: Path) -> None:
-    cfg_path = tmp_path / "apps-provcat.yaml"
+def test_projects_config_section_validation_and_tenants(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "projects-provcat.yaml"
     source = YamlConfig(cfg_path, writable=True)
     cfg = {
-        "apps": {
-            "app://shared/tours/dev/provcat": {"kind": "workflow", "description": "Catalog tour"},
+        "projects": {
+            "project://shared/tours/dev/provcat": {"kind": "workflow", "description": "Catalog tour"},
         },
         "admin": {
-            "apps": {
-                "app://ops/admin/prod/monitor": {"kind": "service", "description": "Ops monitor"},
+            "projects": {
+                "project://ops/admin/prod/monitor": {"kind": "service", "description": "Ops monitor"},
             }
         },
         "tenants": {
             "acme": {
-                "apps": {
-                    "app://acme/risk/prod/revenue": {
+                "projects": {
+                    "project://acme/risk/prod/revenue": {
                         "kind": "agent",
                         "description": "Revenue assistant",
                         "supports_online": True,
@@ -87,57 +87,66 @@ def test_apps_config_section_validation_and_tenants(tmp_path: Path) -> None:
                 }
             },
             "globex": {
-                "apps": {
-                    "app://globex/ml/dev/scorer": {"kind": "eval", "description": "Scorer"},
+                "projects": {
+                    "project://globex/ml/dev/scorer": {"kind": "eval", "description": "Scorer"},
                 }
             },
         },
     }
     source.save(cfg)
 
-    # Tenant view sees shared + its own apps only; admin view sees all apps.
+    # Tenant view sees shared + its own projects only; admin view sees all projects.
     acme_cat = Catalog.open(source, tenant="acme", cache_root=tmp_path / "cache")
     assert acme_cat.config_source is source
-    assert set(acme_cat.config["apps"]) == {"app://shared/tours/dev/provcat", "app://acme/risk/prod/revenue"}
+    assert set(acme_cat.config["projects"]) == {
+        "project://shared/tours/dev/provcat",
+        "project://acme/risk/prod/revenue",
+    }
 
     admin_cat = Catalog.open(source, cache_root=tmp_path / "cache")
-    assert set(admin_cat.config["apps"]) == {
-        "app://shared/tours/dev/provcat",
-        "app://ops/admin/prod/monitor",
-        "app://acme/risk/prod/revenue",
-        "app://globex/ml/dev/scorer",
+    assert set(admin_cat.config["projects"]) == {
+        "project://shared/tours/dev/provcat",
+        "project://ops/admin/prod/monitor",
+        "project://acme/risk/prod/revenue",
+        "project://globex/ml/dev/scorer",
     }
+
+    # Legacy apps section is rejected outright.
+    with pytest.raises(ConfigError, match="unknown section 'apps'"):
+        source.save({"apps": {"app://acme/risk/prod/revenue": {"kind": "agent"}}})
+    with pytest.raises(ConfigError, match="unknown section 'apps'"):
+        source.save({"tenants": {"acme": {"apps": {"app://acme/risk/prod/revenue": {"kind": "agent"}}}}})
 
     # Validation errors.
     for bad, match in [
-        ({"apps": {"data://acme/x": {"kind": "agent"}}}, "must start with app://"),
-        ({"apps": {"app://acme/a/../b": {"kind": "agent"}}}, "invalid app URI"),
-        ({"apps": {"app://acme/x?at=branch:main": {"kind": "agent"}}}, "must not carry a \\?at= selector"),
-        ({"apps": {"app://acme": {"kind": "agent"}}}, "must include an org and name"),
-        ({"apps": {"app://acme/x": "not-a-dict"}}, "must be a mapping"),
+        ({"projects": {"data://acme/x": {"kind": "agent"}}}, "must start with project://"),
+        ({"projects": {"project://acme/a/../b": {"kind": "agent"}}}, "invalid project URI"),
+        ({"projects": {"project://acme/x?at=branch:main": {"kind": "agent"}}}, "must not carry a \\?at= selector"),
+        ({"projects": {"project://acme": {"kind": "agent"}}}, "must include an org and name"),
+        ({"projects": {"project://acme/x": "not-a-dict"}}, "must be a mapping"),
         (
-            {"tenants": {"acme": {"apps": {"app://globex/x/dev/a": {"kind": "agent"}}}}},
+            {"tenants": {"acme": {"projects": {"project://globex/x/dev/a": {"kind": "agent"}}}}},
             "is not a URI of acme",
         ),
         (
-            {"tenants": {"acme": {"apps": {"app://acme/x/dev/a": {"nested": ["${oc.env:HOME}"]}}}}},
+            {"tenants": {"acme": {"projects": {"project://acme/x/dev/a": {"nested": ["${oc.env:HOME}"]}}}}},
             "must not contain",
         ),
         (
             {
-                "apps": {"app://acme/x/dev/a": {"kind": "agent"}},
-                "tenants": {"acme": {"apps": {"app://acme/x/dev/a/": {"kind": "agent"}}}},
+                "projects": {"project://acme/x/dev/a": {"kind": "agent"}},
+                "tenants": {"acme": {"projects": {"project://acme/x/dev/a/": {"kind": "agent"}}}},
             },
             "is also named elsewhere",
         ),
         (
             {
-                "apps": {
-                    "app://shared/x/dev/a": {"kind": "agent"},
-                    "app://shared/x/dev/a/": {"kind": "agent"},
+                "projects": {
+                    "project://shared/x/dev/a": {"kind": "agent"},
+                    "project://shared/x/dev/a/": {"kind": "agent"},
                 },
             },
-            "duplicate app URI",
+            "duplicate project URI",
         ),
     ]:
         with pytest.raises(ConfigError, match=match):

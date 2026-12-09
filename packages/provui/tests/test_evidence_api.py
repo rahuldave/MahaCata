@@ -13,7 +13,7 @@ import pytest
 from moto.server import ThreadedMotoServer
 
 from provcat import EmptyConfig, YamlConfig
-from provevi import EvidenceEvent, ProveviError, SqliteStore
+from provevi import EvidenceEvent, ProveviError, SqliteStore, build_span_waterfall
 from provevi.events import sha256_bytes
 from provrun import ExecutionStore
 from provrun.access import Grant
@@ -30,7 +30,6 @@ from provui.broker import ActionRequest, AllowAllBroker
 from provui.cli import main as provu_main
 from provui.evidence_api import (
     _build_mlflow_policy,
-    _build_span_waterfall,
     _content_disposition_attachment,
     _decode_utf8_preview,
     _event_output_rel_path,
@@ -169,7 +168,7 @@ def test_evidence_helpers_and_mlflow_config(tmp_path: Path, monkeypatch: pytest.
     assert _safe_output_file(no_out_dir, "ok.txt") is None
 
     # Span waterfall handles empty events, library span_recorded, bodies vs usage gating & bool guard
-    assert _build_span_waterfall([], has_bodies=True) == ([], 0.0)
+    assert build_span_waterfall([], has_bodies=True) == ([], 0.0)
     ev_root = EvidenceEvent(
         run_id="r1",
         seq=0,
@@ -247,12 +246,12 @@ def test_evidence_helpers_and_mlflow_config(tmp_path: Path, monkeypatch: pytest.
         confidence="observed",
         data={"trace_id": "t1", "span_id": "s0"},
     )
-    spans_bodies, total_ms = _build_span_waterfall([ev_root, ev_no_span, ev_prob, ev_lib, ev_end], has_bodies=True)
+    spans_bodies, total_ms = build_span_waterfall([ev_root, ev_no_span, ev_prob, ev_lib, ev_end], has_bodies=True)
     assert len(spans_bodies) == 2 and spans_bodies[0]["depth"] == 0 and spans_bodies[1]["depth"] == 1
     assert spans_bodies[0]["status"] == "completed" and total_ms >= 900.0
     assert spans_bodies[1]["name"] == "https://secret.example/prompt-leak"
 
-    spans_usage, _ = _build_span_waterfall([ev_root, ev_no_span, ev_prob, ev_lib, ev_end], has_bodies=False)
+    spans_usage, _ = build_span_waterfall([ev_root, ev_no_span, ev_prob, ev_lib, ev_end], has_bodies=False)
     assert spans_usage[1]["name"] == "span"
     assert spans_usage[1]["component"] is None
 
@@ -397,15 +396,15 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 health = (await client.get("/api/v1/system/health", headers=headers)).json()
                 assert health["phase"] == 5 and health["mlflow_configured"] is True
 
-                # 2. Tour explicit app_uri & non-hardcoded fallback branches.
+                # 2. Tour explicit project_uri & non-hardcoded fallback branches.
                 t_explicit = await client.post(
                     "/api/v1/tours/provcat-tutorial/run",
-                    json={"online": False, "app_uri": "app://acme/custom/dev/my-walk"},
+                    json={"online": False, "project_uri": "project://acme/custom/dev/my-walk"},
                     headers=headers,
                 )
                 assert t_explicit.status_code == 202
                 tour_exec_id = t_explicit.json()["execution"]["execution_id"]
-                assert t_explicit.json()["execution"]["app_uri"] == "app://acme/custom/dev/my-walk"
+                assert t_explicit.json()["execution"]["app_uri"] == "project://acme/custom/dev/my-walk"
 
                 # 3. GET /api/v1/evidence/runs/{run_id} returns all 7 tabs.
                 ws = await client.get(f"/api/v1/evidence/runs/{target_run}", headers=headers)
@@ -617,7 +616,7 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 # and returns ok=False cleanly when no pinned_bundle is available.
                 assert _safe_run_folder(ev_store, "run-missing") is None
                 with monkeypatch.context() as mp:
-                    mp.setattr("provui.evidence_api._safe_run_folder", lambda _s, _r: None)
+                    mp.setattr(ev_store, "run_folder", lambda _r: None)
                     v_cat = await client.post(f"/api/v1/evidence/runs/{target_run}/verify", headers=headers)
                     assert v_cat.status_code == 200 and v_cat.json()["ok"] is True
                     orig_run = ev_store.run
@@ -711,11 +710,13 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                         headers=headers,
                     )
                 ).status_code == 403
+                # Retired legacy /api/v1/runs/{run_id}/verify returns 404.
+                assert (await gc.post(f"/api/v1/runs/{target_run}/verify", headers=headers)).status_code == 404
                 # Tour with empty catalog falls back to principal.org instead of hardcoded mahacata
                 t_fb = await gc.post("/api/v1/tours/provcat-tutorial/run", headers=headers)
                 assert (
                     t_fb.status_code == 202
-                    and t_fb.json()["execution"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+                    and t_fb.json()["execution"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
                 )
                 # Tour when _open_catalog fails still falls back cleanly
                 with monkeypatch.context() as mp:
@@ -723,7 +724,7 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                     t_fb2 = await gc.post("/api/v1/tours/provcat-tutorial/run", headers=headers)
                     assert (
                         t_fb2.status_code == 202
-                        and t_fb2.json()["execution"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+                        and t_fb2.json()["execution"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
                     )
 
             # Unconfigured evidence store on app WITH mlflow configured still returns 404 on /mlflow

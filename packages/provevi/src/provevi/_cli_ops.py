@@ -17,7 +17,6 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import yaml
 
@@ -25,7 +24,16 @@ from .checks import bundle_pin, read_bundle_file, read_events, verify
 from .errors import EvidenceError, ProveviError, RunNotFound
 from .evals import cohens_kappa, numeric_score
 from .events import EvidenceEvent, sha256_bytes
-from .experiments import Experiment, experiments_compatible, read_experiment, write_experiment
+from .experiments import (
+    FILTER_NAME_RE,
+    Experiment,
+    delete_saved_filter,
+    experiments_compatible,
+    list_saved_filters,
+    read_experiment,
+    save_filter_preset,
+    write_experiment,
+)
 from .live import replay
 from .profiles import read_profile, read_profile_chain, write_profile
 from .projects import ProjectManifest, delete_project, list_projects, read_project, write_project
@@ -33,15 +41,8 @@ from .runs import find_run
 from .store import EvidenceStore, FileStore, open_store, resolve_store_uri
 from .telemetry import LEVELS, TelemetryPolicy
 
-#: Valid saved-filter preset name pattern (matches provui Eval Workbench).
-FILTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-
-_PLACEHOLDER_RE = re.compile(r"^\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_SAFE_URI_CHARS = "-._~"
-_MAX_DISCOVER_ITEMS = 500
-_MAX_DISCOVER_VISITS = 4000
 
 _TRACE_EVENTS = frozenset(
     {
@@ -150,73 +151,6 @@ def _commit_if_supported(cat: Any, folder_uri: str, message: str, *, fallback_ur
         return fallback_uri
 
 
-def _scheme_static_root(spec: Mapping[str, Any]) -> tuple[str | None, list[str]]:
-    """Return ``(static_physical_root, remaining_placeholder_names)`` for a scheme template."""
-    from provcat import UriError, parse
-
-    parts = list(spec.get("parts") or [])
-    target = str(spec.get("target") or "").split("?", 1)[0]
-    default_ref = spec.get("ref")
-    if parts and target and "{ref}" in target and isinstance(default_ref, str) and "{" not in default_ref:
-        target = target.replace("{ref}", default_ref)
-    if "://" not in target or "{" not in target:
-        return None, []
-    scheme_part, rest = target.split("://", 1)
-    if "{" in scheme_part or "}" in scheme_part:
-        return None, []
-    authority, sep, path_part = rest.partition("/")
-    if not sep or "{" in authority or "}" in authority:
-        return None, []
-    prefix_segs: list[str] = []
-    placeholders: list[str] = []
-    in_placeholders = False
-    for seg in path_part.split("/"):
-        if not seg:
-            continue
-        if not in_placeholders:
-            if "{" in seg or "}" in seg:
-                m = _PLACEHOLDER_RE.fullmatch(seg)
-                if not m:
-                    return None, []
-                in_placeholders = True
-                placeholders.append(m.group(1))
-            else:
-                prefix_segs.append(seg)
-        else:
-            m = _PLACEHOLDER_RE.fullmatch(seg)
-            if m:
-                placeholders.append(m.group(1))
-    if not authority:
-        static_root = f"{scheme_part}:///{'/'.join(prefix_segs)}" if prefix_segs else f"{scheme_part}://"
-    else:
-        static_root = (
-            f"{scheme_part}://{authority}/{'/'.join(prefix_segs)}" if prefix_segs else f"{scheme_part}://{authority}"
-        )
-    try:
-        parse(static_root)
-    except UriError:
-        return None, []
-    rest_name = spec.get("rest")
-    non_rest = [p for p in placeholders if p != rest_name]
-    return static_root, non_rest
-
-
-def _encode_logical_uri(scheme: str, segments: tuple[str, ...]) -> str:
-    """Build a canonical logical ``scheme://authority/seg/...`` URI from segments."""
-    encoded = [quote(s, safe=_SAFE_URI_CHARS) for s in segments]
-    if len(encoded) == 1:
-        return f"{scheme}://{encoded[0]}"
-    return f"{scheme}://{encoded[0]}/{'/'.join(encoded[1:])}"
-
-
-def _matches_prefix(uri: str, prefix: str | None) -> bool:
-    """Return True when ``uri`` matches ``prefix`` by whole URI path segments."""
-    if not prefix:
-        return True
-    clean = prefix.split("?", 1)[0].rstrip("/")
-    return uri == clean or uri.startswith(clean + "/")
-
-
 def discover_manifest_folders(
     cat: Any,
     scheme: str,
@@ -225,111 +159,9 @@ def discover_manifest_folders(
     prefix: str | None = None,
 ) -> list[str]:
     """Discover logical folder URIs under ``scheme://`` containing ``filename``."""
-    from provcat import ProvcatError, parse
+    from provcat import discover_manifest_folders as _cat_discover
 
-    fs = cat.fs(register=False)
-    loaded_view = cat.config or {}
-    found: set[str] = set()
-    candidate_roots: list[str] = []
-
-    def _record(folder_uri: str) -> None:
-        """Validate and record one manifest folder URI if it matches the prefix."""
-        if len(found) >= _MAX_DISCOVER_ITEMS:
-            return
-        try:
-            parsed = parse(folder_uri)
-            canon = str(parsed.without_selector()).rstrip("/")
-        except ProvcatError:
-            return
-        if parsed.scheme != scheme or not parsed.authority or not parsed.segments:
-            return
-        if not _matches_prefix(canon, prefix):
-            return
-        found.add(canon)
-
-    # 1. Explicit entries matching scheme
-    for entry_key in sorted((loaded_view.get("entries") or {}).keys()):
-        try:
-            parsed_entry = parse(entry_key)
-        except ProvcatError:
-            continue
-        if parsed_entry.scheme != scheme:
-            continue
-        canon_entry = str(parsed_entry.without_selector()).rstrip("/")
-        if canon_entry.endswith(f"/{filename}"):
-            _record(canon_entry[: -(len(filename) + 1)])
-        else:
-            candidate_roots.append(canon_entry)
-
-    # 2. Prefix itself as a candidate root when it targets the same scheme
-    if prefix:
-        try:
-            parsed_pref = parse(prefix)
-            if parsed_pref.scheme == scheme and parsed_pref.authority:
-                candidate_roots.append(str(parsed_pref.without_selector()).rstrip("/"))
-        except ProvcatError:
-            pass
-
-    # 3. Logical scheme static root traversal
-    spec = (loaded_view.get("schemes") or {}).get(scheme)
-    if isinstance(spec, Mapping):
-        parts = list(spec.get("parts") or [])
-        static_root, placeholders = _scheme_static_root(spec)
-        if parts and static_root is not None:
-            depth = len(placeholders) if placeholders else len(parts)
-            part_names = placeholders if placeholders else parts
-            tenant_part = spec.get("tenant")
-            stack: list[tuple[str, tuple[str, ...]]] = [(static_root, ())]
-            visits = 0
-            while stack and visits < _MAX_DISCOVER_VISITS and len(found) < _MAX_DISCOVER_ITEMS:
-                visits += 1
-                cur_uri, collected = stack.pop()
-                if len(collected) == depth:
-                    if part_names == parts:
-                        candidate_roots.append(_encode_logical_uri(scheme, collected))
-                    else:
-                        # Map captured placeholders back to part order when subset matches.
-                        by_name = dict(zip(part_names, collected))
-                        if all(p in by_name for p in parts):
-                            ordered = tuple(by_name[p] for p in parts)
-                            candidate_roots.append(_encode_logical_uri(scheme, ordered))
-                    continue
-                try:
-                    children = cat.list(cur_uri)
-                except (ProvcatError, OSError):
-                    continue
-                part_name = part_names[len(collected)]
-                for child in children:
-                    if not child.uri.segments:
-                        continue
-                    seg = child.uri.segments[-1]
-                    if seg == ".provcat":
-                        continue
-                    if cat.tenant is not None and tenant_part == part_name and seg != cat.tenant:
-                        continue
-                    next_parts = (*collected, seg)
-                    if len(next_parts) < depth and child.kind != "folder":
-                        continue
-                    stack.append((str(child.uri), next_parts))
-
-    # 4. Scan candidate roots via CatalogFS.find()
-    seen_roots: set[str] = set()
-    for root_uri in candidate_roots:
-        if root_uri in seen_roots or len(found) >= _MAX_DISCOVER_ITEMS:
-            continue
-        seen_roots.add(root_uri)
-        try:
-            paths = fs.find(root_uri, maxdepth=8)
-        except (ProvcatError, FileNotFoundError, OSError):
-            continue
-        for raw_path in sorted(paths):
-            if "/.provcat/" in raw_path or raw_path.endswith("/.provcat"):
-                continue
-            clean = raw_path.split("?", 1)[0].rstrip("/")
-            if clean.endswith(f"/{filename}"):
-                _record(clean[: -(len(filename) + 1)])
-
-    return sorted(found)
+    return _cat_discover(cat, scheme, filename, prefix=prefix)
 
 
 # ---------------------------------------------------------------------------
@@ -1739,42 +1571,9 @@ def _validate_filter_name(name: str) -> str:
 
 def cmd_filter_list(args: Any) -> int:
     """List saved filter YAML presets under ``<experiment>/saved_filters/`` in provcat."""
-    from provcat import NotFound, StoreError
-
     exp_canon = _canonical_experiment_uri(args.experiment)
     cat = open_cli_catalog(args.config, args.tenant, writable=False)
-    folder = f"{exp_canon}/saved_filters"
-    try:
-        entries = cat.list(folder)
-    except (NotFound, StoreError):
-        entries = []
-
-    items: list[dict[str, Any]] = []
-    for entry in entries:
-        if entry.kind != "file" or not entry.uri.segments:
-            continue
-        fname = entry.uri.segments[-1]
-        if not fname.endswith(".yaml"):
-            continue
-        stem = fname[:-5]
-        if not FILTER_NAME_RE.fullmatch(stem):
-            continue
-        f_uri = f"{folder}/{fname}"
-        try:
-            doc = yaml.safe_load(cat.read(f_uri).decode("utf-8", errors="replace"))
-        except Exception:
-            continue
-        if isinstance(doc, dict):
-            items.append(
-                {
-                    "name": stem,
-                    "uri": f_uri,
-                    "description": str(doc.get("description") or ""),
-                    "filters": doc.get("filters") if isinstance(doc.get("filters"), dict) else {},
-                    "created_by": doc.get("created_by"),
-                }
-            )
-    items.sort(key=lambda x: x["name"])
+    items, _warnings = list_saved_filters(cat, exp_canon)
     if args.json:
         print(json.dumps({"experiment": exp_canon, "saved_filters": items}, indent=2))
         return 0
@@ -1818,20 +1617,18 @@ def cmd_filter_save(args: Any) -> int:
             raise ProveviError("--filters must be a JSON/YAML mapping")
         filters = dict(loaded)
 
-    doc = {
-        "name": name,
-        "description": description.strip(),
-        "created_by": created_by,
-        "filters": filters,
-    }
-    raw = yaml.safe_dump(doc, sort_keys=True, allow_unicode=True).encode("utf-8")
-    f_uri = f"{exp_canon}/saved_filters/{name}.yaml"
     cat = open_cli_catalog(args.config, args.tenant, writable=False)
-    cat.put(f_uri, raw)
-    msg = args.message or f"save filter {name}"
-    pinned = _commit_if_supported(cat, exp_canon, msg, fallback_uri=f_uri)
+    saved_filter, pinned = save_filter_preset(
+        cat,
+        exp_canon,
+        name,
+        filters=filters,
+        description=description,
+        created_by=created_by,
+        message=args.message,
+    )
     if args.json:
-        print(json.dumps({"saved_filter": {**doc, "uri": f_uri}, "pinned": pinned}, indent=2))
+        print(json.dumps({"saved_filter": saved_filter, "pinned": pinned}, indent=2))
         return 0
     print(f"saved {name} -> {pinned}")
     return 0
@@ -1841,11 +1638,8 @@ def cmd_filter_delete(args: Any) -> int:
     """Delete one saved filter preset from ``<experiment>/saved_filters/<name>.yaml``."""
     exp_canon = _canonical_experiment_uri(args.experiment)
     name = _validate_filter_name(args.name)
-    f_uri = f"{exp_canon}/saved_filters/{name}.yaml"
     cat = open_cli_catalog(args.config, args.tenant, writable=False)
-    cat.delete(f_uri)
-    msg = args.message or f"delete saved filter {name}"
-    pinned = _commit_if_supported(cat, exp_canon, msg, fallback_uri=exp_canon)
+    f_uri, pinned = delete_saved_filter(cat, exp_canon, name, message=args.message)
     if args.json:
         print(json.dumps({"deleted": name, "uri": f_uri, "pinned": pinned}, indent=2))
         return 0

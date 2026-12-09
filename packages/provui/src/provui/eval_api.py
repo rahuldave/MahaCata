@@ -18,13 +18,31 @@ from urllib.parse import unquote
 
 from provcat import ConfigError as ProvcatConfigError
 from provcat import NotFound, StoreError, UriError, parse
-from provevi import LEVELS, Experiment, ProveviError, SqliteStore, read_bundle_file, read_project
-from provevi.evals import cohens_kappa, compute_elo, numeric_score, parse_assessment_value, percentile
+from provevi import (
+    FILTER_NAME_RE,
+    LEVELS,
+    Experiment,
+    ProveviError,
+    SqliteStore,
+    delete_saved_filter,
+    list_saved_filters as provevi_list_saved_filters,
+    read_bundle_file,
+    read_project,
+    save_filter_preset as provevi_save_filter_preset,
+)
+from provevi.evals import (
+    cohens_kappa,
+    elo_ratings_from_votes,
+    numeric_score,
+    parse_assessment_value,
+    run_model_name as _run_model_name,
+    summarize_eval_runs,
+)
 from provevi.sqlite import connect as sqlite_connect
 from provrun import ProvrunError, SweepSpec, build_sweep_dag, format_sweep_dag_mermaid, lint_sweep_spec
 from provrun.access import Grant
 from provrun.executors import _child_slug
-from provrun.spec import RunSettings, load_yaml
+from provrun.spec import load_yaml
 
 from .broker import ActionRequest, PermissionBroker
 from .catalog_api import (
@@ -53,6 +71,7 @@ from .worker import (
     _expand_agent_manifest_uris,
     _is_unrooted_file,
     _manifest_folder_and_file_uris,
+    _resolve_owner_project_uri,
     _scrub_paths,
     _validate_safe_regex,
 )
@@ -664,28 +683,6 @@ def _can_eval_target(
     return True
 
 
-def _run_model_name(store: SqliteStore, run_id: str) -> str:
-    """Return the model name from run_created or model_called events for run_id."""
-    try:
-        for line in store.read_run(run_id).lines():
-            try:
-                ev = json.loads(line)
-            except ValueError:  # pragma: no cover - corrupt event line guard
-                continue
-            data = ev.get("data") or {}
-            if ev.get("type") == "run_created":
-                spec_model = (data.get("spec") or {}).get("model")
-                if isinstance(spec_model, str) and spec_model:
-                    return spec_model
-            elif ev.get("type") == "model_called":
-                m = data.get("model")
-                if isinstance(m, str) and m:
-                    return m
-    except ProveviError:  # pragma: no cover - defensive read fallback
-        pass
-    return "unknown"
-
-
 def _filtered_elo(
     request: Request,
     principal: Principal,
@@ -711,23 +708,7 @@ def _filtered_elo(
     ]
     if len(permitted) == len(votes):
         return store.elo_ratings(experiment=experiment, group_by=group_by)
-    matches: list[dict[str, str]] = []
-    model_cache: dict[str, str] = {}
-
-    def _player(rid: str) -> str:
-        """Resolve the Elo player identifier for one run ID."""
-        if group_by == "run":
-            return rid
-        if group_by == "model":
-            if rid not in model_cache:
-                model_cache[rid] = _run_model_name(store, rid)
-            return model_cache[rid]
-        row = store.run(rid)
-        return str((row or {}).get("agent_id") or rid)
-
-    for v in permitted:
-        matches.append({"player_a": _player(v["run_a"]), "player_b": _player(v["run_b"]), "winner": v["winner"]})
-    return compute_elo(matches)
+    return elo_ratings_from_votes(store, permitted, group_by=group_by)
 
 
 def _filtered_summary(
@@ -744,9 +725,12 @@ def _filtered_summary(
     action: str = "run.read",
 ) -> dict[str, Any]:
     """Compute run summary strictly over runs permitted by PermissionBroker."""
-    from datetime import datetime, timezone
-
-    app_set = set(store.runs_of_app(app)) if app else None
+    if app and app.startswith("project://"):
+        app_set: set[str] | None = set(store.runs_of_project(app))
+    elif app:
+        app_set = set(store.runs_of_app(app))
+    else:
+        app_set = None
     cand_ids = store.runs_of_experiment(experiment) if experiment else store.list_runs()
     scoped_rows: list[dict[str, Any]] = []
     for rid in cand_ids:
@@ -776,203 +760,7 @@ def _filtered_summary(
         return store.summary(
             org=org, domain=domain, env=env, project=proj_arg, app=app_arg, experiment=experiment, actor=actor
         )
-
-    allowed_ids = {r["run_id"] for r in allowed_rows}
-    if not allowed_ids:
-        return {
-            "total_runs": 0,
-            "status_counts": {},
-            "tokens": {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0},
-            "cost": {"total_cost_usd": 0.0, "saved_cache_cost_usd": 0.0},
-            "latency_ms": {"p50": None, "p95": None, "mean": None, "count": 0},
-            "by_group": [],
-            "agreement": {},
-        }
-
-    def _finite_bound(raw: Any, default: float) -> float:
-        """Return a finite numeric scale bound excluding booleans."""
-        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
-            return float(raw)
-        return default
-
-    def _agreement_label(val: Any) -> str:
-        """Normalize an assessment value to a categorical label for Cohen's kappa."""
-        if isinstance(val, bool):
-            return "true" if val else "false"
-        if isinstance(val, (int, float)):
-            return f"{float(val):g}"
-        text = str(val).strip()
-        low = text.lower()
-        return low if low in ("true", "false") else text
-
-    # Aggregate strictly over allowed_rows so denied runs/experiments contribute zero metrics or labels.
-    scores_by_run: dict[str, dict[str, list[float]]] = {}
-    human_labels: dict[tuple[str, str], str] = {}
-    judge_labels: dict[tuple[str, str], str] = {}
-    for a in store.assessments(target_kind="run", experiment=experiment):
-        tid = str(a["target_id"])
-        if tid not in allowed_ids:
-            continue
-        val = a["value"]
-        meta = a.get("metadata") or {}
-        s_min = _finite_bound(meta.get("scale_min"), 0.0)
-        s_max = _finite_bound(meta.get("scale_max"), 1.0)
-        num = numeric_score(val, scale_min=s_min, scale_max=s_max)
-        if num is not None:
-            scores_by_run.setdefault(tid, {}).setdefault(a["name"], []).append(num)
-        if val is not None:
-            lbl = _agreement_label(val)
-            if a["source"] == "human":
-                human_labels[(tid, a["name"])] = lbl
-            elif a["source"] == "judge":
-                judge_labels[(tid, a["name"])] = lbl
-
-    status_counts: dict[str, int] = {}
-    all_lat: list[float] = []
-    tot_tok = {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "reasoning_tokens": 0}
-    tot_cost = 0.0
-    tot_saved = 0.0
-    groups: dict[tuple[str | None, str | None, str], dict[str, Any]] = {}
-    for r in allowed_rows:
-        rid = r["run_id"]
-        st = str(r.get("status") or "unknown")
-        status_counts[st] = status_counts.get(st, 0) + 1
-        model_name = _run_model_name(store, rid)
-        in_t = out_t = cache_t = reas_t = 0
-        c_usd = s_usd = 0.0
-        for line in store.read_run(rid).lines():
-            try:
-                ev = json.loads(line)
-            except ValueError:  # pragma: no cover - corrupt event line guard
-                continue
-            if ev.get("type") == "model_called":
-                d = ev.get("data") or {}
-                for k, tgt in (
-                    ("input_tokens", "in"),
-                    ("output_tokens", "out"),
-                    ("cached_tokens", "cache"),
-                    ("reasoning_tokens", "reas"),
-                ):
-                    v = d.get(k)
-                    if isinstance(v, int) and not isinstance(v, bool):
-                        if tgt == "in":
-                            in_t += v
-                        elif tgt == "out":
-                            out_t += v
-                        elif tgt == "cache":
-                            cache_t += v
-                        else:
-                            reas_t += v
-                cv = d.get("cost_usd")
-                if isinstance(cv, (int, float)) and not isinstance(cv, bool) and math.isfinite(cv):
-                    c_usd += float(cv)
-                sv = d.get("saved_cache_cost_usd")
-                if isinstance(sv, (int, float)) and not isinstance(sv, bool) and math.isfinite(sv):
-                    s_usd += float(sv)
-        tot_tok["input_tokens"] += in_t
-        tot_tok["output_tokens"] += out_t
-        tot_tok["cached_tokens"] += cache_t
-        tot_tok["reasoning_tokens"] += reas_t
-        tot_cost += c_usd
-        tot_saved += s_usd
-        dur: float | None = None
-        if r.get("started_at") and r.get("ended_at"):
-            try:
-                t0 = datetime.fromisoformat(str(r["started_at"]).replace("Z", "+00:00"))
-                t1 = datetime.fromisoformat(str(r["ended_at"]).replace("Z", "+00:00"))
-                t0 = t0 if t0.tzinfo else t0.replace(tzinfo=timezone.utc)
-                t1 = t1 if t1.tzinfo else t1.replace(tzinfo=timezone.utc)
-                dur = max(0.0, (t1 - t0).total_seconds() * 1000.0)
-                all_lat.append(dur)
-            except ValueError:  # pragma: no cover - malformed timestamp guard
-                pass
-        gkey = (r.get("experiment_id"), r.get("agent_id"), model_name)
-        grp = groups.setdefault(
-            gkey,
-            {
-                "experiment_id": r.get("experiment_id"),
-                "agent_id": r.get("agent_id"),
-                "model": model_name,
-                "runs": 0,
-                "completed": 0,
-                "failed": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cached_tokens": 0,
-                "reasoning_tokens": 0,
-                "cost_usd": 0.0,
-                "saved_cache_cost_usd": 0.0,
-                "_lat": [],
-                "_scores": {},
-            },
-        )
-        grp["runs"] += 1
-        if st == "completed":
-            grp["completed"] += 1
-        elif st in ("failed", "cancelled", "incomplete"):
-            grp["failed"] += 1
-        grp["input_tokens"] += in_t
-        grp["output_tokens"] += out_t
-        grp["cached_tokens"] += cache_t
-        grp["reasoning_tokens"] += reas_t
-        grp["cost_usd"] += c_usd
-        grp["saved_cache_cost_usd"] += s_usd
-        if dur is not None:
-            grp["_lat"].append(dur)
-        for m_name, vals in scores_by_run.get(rid, {}).items():
-            grp["_scores"].setdefault(m_name, []).extend(vals)
-
-    by_group: list[dict[str, Any]] = []
-    for grp in groups.values():
-        means = {k: round(sum(v) / len(v), 4) for k, v in sorted(grp["_scores"].items()) if v}
-        comp = round(sum(means.values()) / len(means), 4) if means else None
-        by_group.append(
-            {
-                "experiment_id": grp["experiment_id"],
-                "agent_id": grp["agent_id"],
-                "model": grp["model"],
-                "runs": grp["runs"],
-                "completed": grp["completed"],
-                "failed": grp["failed"],
-                "input_tokens": grp["input_tokens"],
-                "output_tokens": grp["output_tokens"],
-                "cached_tokens": grp["cached_tokens"],
-                "reasoning_tokens": grp["reasoning_tokens"],
-                "cost_usd": round(grp["cost_usd"], 8),
-                "saved_cache_cost_usd": round(grp["saved_cache_cost_usd"], 8),
-                "latency_p50_ms": percentile(grp["_lat"], 50.0),
-                "latency_p95_ms": percentile(grp["_lat"], 95.0),
-                "scores": means,
-                "composite_score": comp,
-            }
-        )
-    by_group.sort(
-        key=lambda x: (
-            -(x["composite_score"] if x["composite_score"] is not None else -1.0),
-            x["cost_usd"],
-            x["experiment_id"] or "",
-            x["agent_id"] or "",
-        )
-    )
-    pairs_by_metric: dict[str, list[tuple[str, str]]] = {}
-    for key, h_lbl in human_labels.items():
-        if key in judge_labels:
-            pairs_by_metric.setdefault(key[1], []).append((h_lbl, judge_labels[key]))
-    agreement = {m: cohens_kappa(ps) for m, ps in sorted(pairs_by_metric.items()) if ps}
-    return {
-        "total_runs": len(allowed_rows),
-        "status_counts": status_counts,
-        "tokens": tot_tok,
-        "cost": {"total_cost_usd": round(tot_cost, 8), "saved_cache_cost_usd": round(tot_saved, 8)},
-        "latency_ms": {
-            "p50": percentile(all_lat, 50.0),
-            "p95": percentile(all_lat, 95.0),
-            "mean": round(sum(all_lat) / len(all_lat), 3) if all_lat else None,
-            "count": len(all_lat),
-        },
-        "by_group": by_group,
-        "agreement": agreement,
-    }
+    return summarize_eval_runs(store, allowed_rows, experiment=experiment)
 
 
 def _try_open_catalog(request: Request, principal: Principal) -> Any:
@@ -1826,7 +1614,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if eff_profile_pin is not None and canon_pin != eff_profile_pin:
                 raise HTTPException(status_code=400, detail="conflicting profile_pin values")
             eff_profile_pin = canon_pin
-        if eff_profile_pin is not None and "profile_pin" in getattr(RunSettings, "KEYS", ()):
+        if eff_profile_pin is not None:
             run_copy["profile_pin"] = eff_profile_pin
         else:
             run_copy.pop("profile_pin", None)
@@ -1847,20 +1635,23 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if _is_unrooted_file(st):
                 cat.stores[name] = _BlockedFileStore(name, {})
         inherited_exp: str | None = None
-        for owner_uri in (spec.project, spec.app):
-            if not owner_uri:
-                continue
+        for owner_uri in dict.fromkeys(u for u in (spec.project, spec.app) if u):
             canon_owner = _canon_no_sel(owner_uri)
             _broker_check(request, principal, action="catalog.read", resource=canon_owner)
             _broker_check(request, principal, action="run.create", resource=canon_owner)
-        primary_owner = spec.project or spec.app
-        if primary_owner and spec.experiment is None:
+        derived_project = _resolve_owner_project_uri(spec.project, spec.app, store)
+        if derived_project and derived_project != spec.project:
+            canon_derived = _canon_no_sel(derived_project)
+            _broker_check(request, principal, action="catalog.read", resource=canon_derived)
+            _broker_check(request, principal, action="run.create", resource=canon_derived)
+        for owner_uri in dict.fromkeys(u for u in (spec.project, spec.app, derived_project) if u):
             try:
-                _assert_uri_confined(cat, primary_owner)
+                _assert_uri_confined(cat, owner_uri)
             except ProvuiError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if derived_project and spec.experiment is None:
             try:
-                inherited_exp = read_project(cat, primary_owner).project.default_experiment
+                inherited_exp = read_project(cat, derived_project).project.default_experiment
             except (ProveviError, UriError, ProvcatConfigError, StoreError, NotFound):
                 inherited_exp = None
 
@@ -2947,52 +2738,16 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         exp_canon = _normalize_exp_uri(experiment)
         _broker_check(request, principal, action="catalog.read", resource=exp_canon)
         folder = f"{exp_canon}/saved_filters"
-        items: list[dict[str, Any]] = []
-        warnings: list[str] = []
         source = request.app.state.catalog_source
         with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
         with _domain_errors(cat=cat, source=source):
             _, store = _assert_safe_store(cat, folder)
-            try:
-                entries = cat.list(folder)
-            except (NotFound, StoreError):
-                entries = []
-            for entry in entries:
-                if entry.kind != "file" or not entry.uri.segments:
-                    continue
-                fname = entry.uri.segments[-1]
-                if fname == ".provcat":
-                    continue
-                if not fname.endswith(".yaml"):
-                    warnings.append(f"skipped {fname}: expected a .yaml file")
-                    continue
-                stem = fname[:-5]
-                if not _FILTER_NAME_RE.fullmatch(stem):
-                    warnings.append(
-                        f"skipped {fname}: filter name {stem!r} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}"
-                    )
-                    continue
-                f_uri = f"{folder}/{fname}"
-                try:
-                    _assert_safe_store(cat, f_uri)
-                    doc = load_yaml(cat.read(f_uri).decode("utf-8", errors="replace"))
-                except Exception as exc:
-                    warnings.append(f"skipped {fname}: failed to read or parse YAML ({type(exc).__name__})")
-                    continue
-                if isinstance(doc, dict):
-                    items.append(
-                        {
-                            "name": stem,
-                            "uri": f_uri,
-                            "description": str(doc.get("description") or ""),
-                            "filters": doc.get("filters") if isinstance(doc.get("filters"), dict) else {},
-                            "created_by": doc.get("created_by"),
-                        }
-                    )
-                else:
-                    warnings.append(f"skipped {fname}: YAML root must be a mapping")
-        items.sort(key=lambda x: x["name"])
+            items, warnings = provevi_list_saved_filters(
+                cat,
+                exp_canon,
+                safe_check=lambda uri: _assert_safe_store(cat, uri),
+            )
         return {
             "experiment": exp_canon,
             "writable": not _is_read_only_store(store),
@@ -3012,18 +2767,10 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         """Write and commit one saved filter YAML preset under experiment://.../saved_filters/<name>.yaml."""
         exp_canon = _normalize_exp_uri(payload.experiment)
         name = payload.name.strip()
-        if not _FILTER_NAME_RE.fullmatch(name):
+        if not FILTER_NAME_RE.fullmatch(name):
             raise HTTPException(status_code=400, detail="saved filter name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
         _broker_check(request, principal, action="catalog.write", resource=exp_canon)
-        folder = f"{exp_canon}/saved_filters"
-        f_uri = f"{folder}/{name}.yaml"
-        doc = {
-            "name": name,
-            "description": payload.description.strip(),
-            "created_by": principal.actor,
-            "filters": dict(payload.filters),
-        }
-        raw = yaml.safe_dump(doc, sort_keys=True).encode("utf-8")
+        f_uri = f"{exp_canon}/saved_filters/{name}.yaml"
         source = request.app.state.catalog_source
         with _domain_errors(source=source):
             cat, _ = _open_confined_catalog(request, principal)
@@ -3031,10 +2778,18 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             _, store = _assert_safe_store(cat, f_uri)
             if _is_read_only_store(store):
                 raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
-            cat.put(f_uri, raw)
-            pinned = _commit_if_supported(cat, exp_canon, payload.message or f"save filter {name}", fallback_uri=f_uri)
+            saved_filter, pinned = provevi_save_filter_preset(
+                cat,
+                exp_canon,
+                name,
+                filters=payload.filters,
+                description=payload.description,
+                created_by=principal.actor,
+                message=payload.message,
+                safe_check=lambda uri: _assert_safe_store(cat, uri),
+            )
         return {
-            "saved_filter": {**doc, "uri": f_uri},
+            "saved_filter": saved_filter,
             "pinned": pinned,
             "grant_id": grant.id,
         }
@@ -3051,7 +2806,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         """Delete one saved filter preset from experiment://.../saved_filters/<name>.yaml."""
         exp_canon = _normalize_exp_uri(experiment)
         clean_name = name.strip()
-        if not _FILTER_NAME_RE.fullmatch(clean_name):
+        if not FILTER_NAME_RE.fullmatch(clean_name):
             raise HTTPException(status_code=400, detail="invalid saved filter name")
         _broker_check(request, principal, action="catalog.delete", resource=exp_canon)
         f_uri = f"{exp_canon}/saved_filters/{clean_name}.yaml"
@@ -3062,9 +2817,13 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             _, store = _assert_safe_store(cat, f_uri)
             if _is_read_only_store(store):
                 raise HTTPException(status_code=400, detail=f"store {store.name} ({store.driver}) is read-only")
-            cat.delete(f_uri)
-            pinned = _commit_if_supported(cat, exp_canon, f"delete saved filter {clean_name}", fallback_uri=exp_canon)
-        return {"deleted": clean_name, "uri": f_uri, "pinned": pinned, "grant_id": grant.id}
+            deleted_uri, pinned = delete_saved_filter(
+                cat,
+                exp_canon,
+                clean_name,
+                safe_check=lambda uri: _assert_safe_store(cat, uri),
+            )
+        return {"deleted": clean_name, "uri": deleted_uri, "pinned": pinned, "grant_id": grant.id}
 
     @router.get("/judges/progression")
     @require("evidence.read", resource=_eval_exp_query_resource)

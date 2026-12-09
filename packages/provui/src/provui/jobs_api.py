@@ -7,7 +7,6 @@ import difflib
 import json
 import re
 from collections.abc import AsyncIterator, Iterable, Mapping
-from pathlib import Path
 from typing import Any
 
 import yaml
@@ -32,7 +31,7 @@ from provevi.projects import _canonical_project_uri
 from provevi.telemetry import TelemetryPolicy
 from provrun import ExecutionHandle, ProvrunError, RunFile, RunFileError
 from provrun.access import Grant
-from provrun.spec import RunSettings, load_yaml
+from provrun.spec import load_yaml
 
 from .broker import ActionRequest, PermissionBroker
 from .catalog_api import (
@@ -64,6 +63,7 @@ from .worker import (
     _assert_uri_confined,
     _is_unrooted_file,
     _manifest_folder_and_file_uris,
+    _resolve_owner_project_uri,
 )
 
 __all__ = ["jobs_api_router"]
@@ -595,9 +595,8 @@ def _run_file_to_dict(rf: RunFile) -> dict[str, Any]:
         run_section["bundle_scheme"] = rf.settings.bundle_scheme
     if rf.settings.store:
         run_section["store"] = rf.settings.store
-    settings_profile_pin = getattr(rf.settings, "profile_pin", None)
-    if settings_profile_pin and "profile_pin" in getattr(RunSettings, "KEYS", ()):
-        run_section["profile_pin"] = settings_profile_pin
+    if rf.settings.profile_pin:
+        run_section["profile_pin"] = rf.settings.profile_pin
     out: dict[str, Any] = {
         "run": run_section,
         "agent": rf.agent.to_dict(),
@@ -642,7 +641,6 @@ def _reconcile_profile_pins(*raw_values: Any) -> str | None:
 
 def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal) -> tuple[RunFile, str | None]:
     """Parse guided fields or raw YAML into a validated RunFile bound to principal.actor plus optional profile_pin."""
-    supports_pin = "profile_pin" in getattr(RunSettings, "KEYS", ())
     eff_pin: str | None = None
     try:
         if payload.yaml_text is not None:
@@ -656,7 +654,7 @@ def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal
                     doc.get("profile_pin"),
                 )
                 doc.pop("profile_pin", None)
-                if eff_pin is not None and supports_pin:
+                if eff_pin is not None:
                     raw_run["profile_pin"] = eff_pin
                 else:
                     raw_run.pop("profile_pin", None)
@@ -671,7 +669,7 @@ def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal
                 raise HTTPException(status_code=400, detail="provide either 'yaml' or both 'run' and 'agent' sections")
             raw_run = dict(payload.run)
             eff_pin = _reconcile_profile_pins(payload.profile_pin, raw_run.get("profile_pin"))
-            if eff_pin is not None and supports_pin:
+            if eff_pin is not None:
                 raw_run["profile_pin"] = eff_pin
             else:
                 raw_run.pop("profile_pin", None)
@@ -686,7 +684,7 @@ def _build_and_validate_run_file(payload: CreateRunPayload, principal: Principal
                 doc["telemetry"] = dict(payload.telemetry)
         # Always bind actor to the authenticated principal and enforce the reconciled profile_pin.
         final_run = {**dict(doc["run"]), "actor": principal.actor}
-        if eff_pin is not None and supports_pin:
+        if eff_pin is not None:
             final_run["profile_pin"] = eff_pin
         else:
             final_run.pop("profile_pin", None)
@@ -932,13 +930,8 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     cat.stores[name] = _BlockedFileStore(name, {})
 
             inherited_exp: str | None = None
-            for owner_uri in (rf.project, rf.app):
-                if not owner_uri:
-                    continue
-                try:
-                    _assert_uri_confined(cat, owner_uri)
-                except ProvuiError as exc:
-                    raise HTTPException(status_code=403, detail=str(exc)) from None
+            ev_store: SqliteStore | None = request.app.state.evidence_store
+            for owner_uri in dict.fromkeys(u for u in (rf.project, rf.app) if u):
                 canon_owner = _canonical_uri_str(owner_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(
                     owner_uri
                 )
@@ -948,12 +941,27 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     )
                     if not owner_grant.granted:
                         raise AccessForbiddenError(owner_grant)
-            primary_owner = rf.project or rf.app
-            if primary_owner and rf.experiment is None:
+            derived_project = _resolve_owner_project_uri(rf.project, rf.app, ev_store)
+            if derived_project and derived_project != rf.project:
+                canon_derived = _canonical_uri_str(derived_project).split("?", 1)[0].rstrip("/") or _canonical_uri_str(
+                    derived_project
+                )
+                for owner_action in ("catalog.read", "run.create"):
+                    owner_grant = broker.decide_action(
+                        ActionRequest(principal=principal, action=owner_action, resource=canon_derived)
+                    )
+                    if not owner_grant.granted:
+                        raise AccessForbiddenError(owner_grant)
+            for owner_uri in dict.fromkeys(u for u in (rf.project, rf.app, derived_project) if u):
+                try:
+                    _assert_uri_confined(cat, owner_uri)
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from None
+            if derived_project and rf.experiment is None:
                 from provevi import read_project
 
                 try:
-                    proj_rec = read_project(cat, primary_owner)
+                    proj_rec = read_project(cat, derived_project)
                     inherited_exp = proj_rec.project.default_experiment
                 except (ProveviError, UriError, ConfigError, StoreError, NotFound):
                     inherited_exp = None
@@ -1174,65 +1182,17 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         with _domain_errors():
+            from provrun.spec import build_rerun_spec
+
             row = store.run(safe_id)
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
-            inputs = store.inputs(safe_id)
-            # Recover full original AgentSpec (prompt, instructions, settings, stream, tools) from run_created.
-            spec_dict: dict[str, Any] = {}
-            record = store.read_run(safe_id)
-            for line in record.lines():
-                try:
-                    ev = EvidenceEvent.from_line(line)
-                except (ValueError, TypeError):
-                    continue
-                if ev.type == "run_created" and isinstance(ev.data.get("spec"), dict):
-                    spec_dict = dict(ev.data["spec"])
-                    break
-            params = row.get("params") or {}
-            run_env = row.get("env") or "dev"
-            rerun_inputs: list[dict[str, Any]] = []
-            for inp in inputs:
-                # StubBroker allows physical pinned URIs in dev; non-dev runs require logical URIs.
-                chosen_uri = (inp.get("pinned") or inp["uri"]) if run_env == "dev" else inp["uri"]
-                entry: dict[str, Any] = {"uri": chosen_uri}
-                if inp.get("agent_path"):
-                    entry["name"] = Path(inp["agent_path"]).name
-                rerun_inputs.append(entry)
-            agent_section: dict[str, Any] = {
-                "name": spec_dict.get("name") or params.get("agent") or "agent",
-                "backend": spec_dict.get("backend") or params.get("backend") or "litellm",
-                "model": spec_dict.get("model") or params.get("model") or "gpt-4o-mini",
-                "prompt": spec_dict.get("prompt") or "",
-                "instructions": spec_dict.get("instructions") or "",
-                "inputs": rerun_inputs,
-                "tools": list(spec_dict.get("tools") or []),
-                "settings": dict(spec_dict.get("settings") or {}),
-                "limits": dict(spec_dict.get("limits") or {}),
-                "stream": bool(spec_dict.get("stream", False)),
-            }
-            run_section: dict[str, Any] = {
-                "org": row.get("org") or principal.org,
-                "domain": row.get("domain") or "default",
-                "env": run_env,
-                "actor": principal.actor,
-            }
-            bundle_uri = row.get("bundle_uri")
-            if isinstance(bundle_uri, str) and "://" in bundle_uri:
-                run_section["bundle_scheme"] = bundle_uri.split("://", 1)[0]
-            run_file_doc: dict[str, Any] = {"run": run_section, "agent": agent_section}
-            proj_uri = row.get("project_uri")
-            if isinstance(proj_uri, str) and proj_uri.startswith("project://"):
-                run_file_doc["project"] = proj_uri
-            elif isinstance(proj_uri, str) and proj_uri.startswith("app://"):
-                run_file_doc["app"] = proj_uri
-            elif isinstance(row.get("app_uri"), str) and row["app_uri"].startswith("app://"):
-                run_file_doc["app"] = row["app_uri"]
-            if row.get("experiment_pin"):
-                run_file_doc["experiment"] = row["experiment_pin"]
-            elif row.get("experiment_id"):
-                exp_id = str(row["experiment_id"])
-                run_file_doc["experiment"] = exp_id if exp_id.startswith("experiment://") else f"experiment://{exp_id}"
+            run_file_doc = build_rerun_spec(
+                store,
+                safe_id,
+                actor_override=principal.actor,
+                org_fallback=principal.org or "default",
+            )
         return {
             "run_id": safe_id,
             "parent_run": safe_id,
@@ -1250,11 +1210,13 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """Create or update an experiment.yaml version in provcat and return its commit pin."""
+        if payload.app is not None and payload.app.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="experiments belong to project:// URIs; use 'project' instead of legacy 'app'",
+            )
         canon_uri = _normalize_exp_uri(payload.uri)
         clean_proj = (payload.project or "").strip() or None
-        clean_app = (payload.app or "").strip() or None
-        if clean_proj and clean_app and clean_proj != clean_app:
-            raise HTTPException(status_code=400, detail="provide either project or app, not conflicting values")
         with _domain_errors():
             exp = Experiment(
                 kind=payload.kind,
@@ -1262,7 +1224,6 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 inputs=tuple(payload.inputs),
                 metrics=tuple(payload.metrics),
                 project=clean_proj,
-                app=clean_app,
                 type=payload.type or None,
             )
             cat, _ = _open_catalog(request, principal)
@@ -1547,13 +1508,16 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         """Enqueue an isolated out-of-process job for one allowlisted MahaCata tutorial or tour."""
         sup = _require_supervisor(request)
         body = payload or RunTourPayload()
-        resolved_app_uri: str | None = None
-        raw_owner = (body.project_uri or "").strip() or (body.app_uri or "").strip() or None
-        if body.project_uri and body.app_uri and body.project_uri.strip() != body.app_uri.strip():
-            raise HTTPException(status_code=400, detail="provide either project_uri or app_uri, not conflicting values")
+        if body.app_uri is not None and body.app_uri.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="use project_uri (project://...) instead of legacy app_uri",
+            )
+        resolved_project_uri: str | None = None
+        raw_owner = (body.project_uri or "").strip() or None
         if raw_owner:
             with _domain_errors():
-                resolved_app_uri = _canonical_project_uri(raw_owner, allow_legacy_app=True)
+                resolved_project_uri = _canonical_project_uri(raw_owner)
         else:
             entry = get_tour(tour_id)
             if entry is not None:
@@ -1562,18 +1526,18 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     matches = [p.uri for p in list_projects(cat) if p.project.entrypoint == entry.script]
                     if matches:
                         org = _default_tour_org(principal)
-                        prefixes = (f"project://{org}/", f"app://{org}/")
-                        resolved_app_uri = next((u for u in matches if u.startswith(prefixes)), matches[0])
+                        prefix = f"project://{org}/"
+                        resolved_project_uri = next((u for u in matches if u.startswith(prefix)), matches[0])
                 except (ProveviError, UriError, ConfigError, StoreError, NotFound):
-                    resolved_app_uri = None
-            if resolved_app_uri is None:
-                resolved_app_uri = f"app://{_default_tour_org(principal)}/tours/dev/{tour_id}"
+                    resolved_project_uri = None
+            if resolved_project_uri is None:
+                resolved_project_uri = f"project://{_default_tour_org(principal)}/tours/dev/{tour_id}"
         try:
             rec = sup.enqueue_tour(
                 actor=principal.actor,
                 tour_id=tour_id,
                 online=body.online,
-                app_uri=resolved_app_uri,
+                app_uri=resolved_project_uri,
             )
         except ProvuiError as exc:
             status_code = 404 if "unknown tour" in str(exc) else 400

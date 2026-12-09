@@ -5,10 +5,7 @@ import type {
   AgentManifestShowResponse,
   AgentManifestsListResponse,
   AgentsListResponse,
-  AppRecord,
   AppRunsResponse,
-  AppShowResponse,
-  AppsListResponse,
   CatalogCatResponse,
   CatalogConfigResponse,
   CatalogItemsResponse,
@@ -60,13 +57,11 @@ import type {
   ProjectRecord,
   ProjectShowResponse,
   ProjectsListResponse,
-  RegisterTourAppsResponse,
   RegisterTourProjectsResponse,
   RerunSpecResponse,
   Role,
   RunDetailResponse,
   RunTourResponse,
-  RunVerifyResponse,
   RunsListResponse,
   SavedFilterRecord,
   SavedFiltersResponse,
@@ -238,62 +233,9 @@ export function mergeCatalogUri(payload: {
   });
 }
 
-export function fetchApps(prefix?: string): Promise<AppsListResponse> {
-  const qs = prefix ? `?prefix=${encodeURIComponent(prefix)}` : "";
-  return requestJson<AppsListResponse>(`/api/v1/apps${qs}`);
-}
-
-export function showApp(uri: string): Promise<AppShowResponse> {
-  const params = new URLSearchParams({ uri });
-  return requestJson<AppShowResponse>(`/api/v1/apps/show?${params.toString()}`);
-}
-
-export function fetchAppRuns(uri: string): Promise<AppRunsResponse> {
-  const params = new URLSearchParams({ uri });
-  return requestJson<AppRunsResponse>(`/api/v1/apps/runs?${params.toString()}`);
-}
-
-export function upsertApp(payload: {
-  uri: string;
-  kind: string;
-  description: string;
-  owner: string;
-  default_experiment?: string | null;
-  canary_experiments?: string[];
-  experiments: string[];
-  agents: string[];
-  entrypoint: string;
-  supports_online: boolean;
-}): Promise<{ app: AppRecord; grant_id: string }> {
-  const params = new URLSearchParams({ uri: payload.uri });
-  return requestJson(`/api/v1/apps?${params.toString()}`, {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-}
-
-export function deleteApp(uri: string): Promise<{ deleted: string; grant_id: string }> {
-  const params = new URLSearchParams({ uri });
-  return requestJson(`/api/v1/apps?${params.toString()}`, {
-    method: "DELETE",
-  });
-}
-
-export function registerTourApps(payload?: {
-  org?: string;
-  team?: string;
-  env?: string;
-  tour_ids?: string[];
-}): Promise<RegisterTourAppsResponse> {
-  return requestJson<RegisterTourAppsResponse>("/api/v1/apps/tours", {
-    method: "POST",
-    body: JSON.stringify(payload ?? {}),
-  });
-}
-
-export function fetchExperiments(filters?: { app?: string; type?: string }): Promise<ExperimentsListResponse> {
+export function fetchExperiments(filters?: { project?: string; type?: string }): Promise<ExperimentsListResponse> {
   const params = new URLSearchParams();
-  if (filters?.app) params.set("app", filters.app);
+  if (filters?.project) params.set("project", filters.project);
   if (filters?.type) params.set("type", filters.type);
   const qs = params.toString() ? `?${params.toString()}` : "";
   return requestJson<ExperimentsListResponse>(`/api/v1/experiments${qs}`);
@@ -329,12 +271,6 @@ export function fetchRuns(filters?: {
 
 export function showRun(runId: string): Promise<RunDetailResponse> {
   return requestJson<RunDetailResponse>(`/api/v1/runs/${encodeURIComponent(runId)}`);
-}
-
-export function verifyRunById(runId: string): Promise<RunVerifyResponse> {
-  return requestJson<RunVerifyResponse>(`/api/v1/runs/${encodeURIComponent(runId)}/verify`, {
-    method: "POST",
-  });
 }
 
 export function fetchEvidenceLineage(uri: string): Promise<LineageResponse> {
@@ -415,10 +351,10 @@ export function showAgent(name: string): Promise<AgentDetailResponse> {
   return requestJson<AgentDetailResponse>(`/api/v1/agents/${encoded}`);
 }
 
-export function runTour(tourId: string, online = false, appUri?: string): Promise<RunTourResponse> {
+export function runTour(tourId: string, online = false, projectUri?: string): Promise<RunTourResponse> {
   return requestJson<RunTourResponse>(`/api/v1/tours/${encodeURIComponent(tourId)}/run`, {
     method: "POST",
-    body: JSON.stringify({ online, ...(appUri ? { app_uri: appUri } : {}) }),
+    body: JSON.stringify({ online, ...(projectUri ? { project_uri: projectUri } : {}) }),
   });
 }
 

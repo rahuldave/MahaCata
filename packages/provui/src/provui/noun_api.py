@@ -1,12 +1,9 @@
-"""Guarded API endpoints for Apps, Experiments, Runs and Verification in provui."""
+"""Guarded API endpoints for Projects, Experiments and Runs in provui."""
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import json
 import re
-import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -22,24 +19,20 @@ from provevi import (
     SqliteStore,
     read_experiment,
     shown_at,
-    verify_run,
 )
-from provevi.apps import _canonical_app_uri
 from provevi.projects import _canonical_project_uri
 from provrun.access import Grant
 
 from .broker import ActionRequest, PermissionBroker
 from .catalog_api import (
-    _assert_safe_store,
     _canonical_uri_str,
     _discover_manifest_folders,
     _domain_errors,
     _open_safe_catalog,
 )
-from .errors import AccessForbiddenError, ProvuiError
+from .errors import AccessForbiddenError
 from .guard import api_router, current_grant, current_principal, from_path, require
 from .identity import Principal
-from .worker import _assert_uri_confined, _manifest_folder_and_file_uris
 
 __all__ = ["noun_api_router"]
 
@@ -116,24 +109,28 @@ def _normalize_exp_uri(uri: str) -> str:
     return str(parsed)
 
 
-def _app_uri_resource(request: Request) -> str:
-    """Extract and canonicalize an app:// URI query parameter for @require broker checks."""
-    raw = request.query_params.get("uri")
-    if not raw or not raw.strip():
-        return "*"
+def _canonical_app_instance_uri(uri: str) -> str:
+    """Validate and canonicalize a 5-segment user-facing ``app://`` URI with no selector."""
+    if not isinstance(uri, str) or not uri.startswith("app://"):
+        raise ProveviError(f"{uri!r} is not an app URI, which starts with app://")
     try:
-        return _canonical_app_uri(raw)
-    except ProveviError:
-        return _canonical_uri_str(raw.strip())
+        parsed = parse(uri)
+    except UriError as exc:
+        raise ProveviError(f"{uri!r} is not a valid app URI: {exc}") from exc
+    if parsed.selector is not None:
+        raise ProveviError(f"{uri}: app URIs must not carry a ?at= selector")
+    if not parsed.authority or len(parsed.segments) != 4:
+        raise ProveviError(f"{uri}: an app URI must be app://org/team/env/project/app_name")
+    return str(parsed)
 
 
 def _project_uri_resource(request: Request) -> str:
-    """Extract and canonicalize a project:// (or legacy app://) URI query parameter for @require."""
+    """Extract and canonicalize a project:// URI query parameter for @require."""
     raw = request.query_params.get("uri")
     if not raw or not raw.strip():
         return "*"
     try:
-        return _canonical_project_uri(raw, allow_legacy_app=True)
+        return _canonical_project_uri(raw)
     except ProveviError:
         return _canonical_uri_str(raw.strip())
 
@@ -243,9 +240,9 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         uri: str = Query(..., min_length=1),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """List experiments and runs belonging to one cataloged project (or legacy app)."""
+        """List experiments and runs belonging to one cataloged project."""
         with _domain_errors():
-            canon = _canonical_project_uri(uri, allow_legacy_app=True)
+            canon = _canonical_project_uri(uri)
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             return {
@@ -258,37 +255,6 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         with _domain_errors():
             exps = store.experiments(project=canon)
             run_ids = store.runs_of_project(canon)
-            runs = _load_sanitized_runs(store, reversed(run_ids))
-        return {
-            "uri": canon,
-            "configured": True,
-            "experiments": exps,
-            "runs": runs,
-            "grant_id": grant.id,
-        }
-
-    @router.get("/apps/runs")
-    @require("run.read", resource=_app_uri_resource)
-    async def app_runs(
-        request: Request,
-        uri: str = Query(..., min_length=1),
-        grant: Grant = Depends(current_grant),
-    ) -> dict[str, Any]:
-        """List experiments and runs belonging to one cataloged application."""
-        with _domain_errors():
-            canon = _canonical_app_uri(uri)
-        store: SqliteStore | None = request.app.state.evidence_store
-        if store is None:
-            return {
-                "uri": canon,
-                "configured": False,
-                "experiments": [],
-                "runs": [],
-                "grant_id": grant.id,
-            }
-        with _domain_errors():
-            exps = store.experiments(app=canon)
-            run_ids = store.runs_of_app(canon)
             runs = _load_sanitized_runs(store, reversed(run_ids))
         return {
             "uri": canon,
@@ -322,9 +288,13 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 "grant_id": grant.id,
             }
         broker: PermissionBroker = request.app.state.broker
+        if app is not None and app.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="use ?project=project://... instead of legacy ?app=",
+            )
         with _domain_errors():
-            raw_owner = project or app
-            canon_owner = _canonical_project_uri(raw_owner, allow_legacy_app=True) if raw_owner else None
+            canon_owner = _canonical_project_uri(project) if project else None
             by_uri: dict[str, dict[str, Any]] = {}
             if store is not None:
                 for row in store.experiments():
@@ -385,22 +355,17 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                             by_uri[canon_u].setdefault("description", exp_obj.description)
                             by_uri[canon_u].setdefault("kind", exp_obj.kind)
                             continue
-                        raw_proj = exp_obj.project or exp_obj.app
+                        raw_proj = exp_obj.project
                         clean_proj = (
                             raw_proj.split("?", 1)[0].rstrip("/")
                             if isinstance(raw_proj, str) and raw_proj.strip()
                             else None
                         )
-                        clean_app = (
-                            exp_obj.app.split("?", 1)[0].rstrip("/")
-                            if isinstance(exp_obj.app, str) and exp_obj.app.strip()
-                            else clean_proj
-                        )
                         by_uri[canon_u] = {
                             "id": canon_u.removeprefix(_SAFE_EXP_PREFIX),
                             "uri": canon_u,
                             "project": clean_proj,
-                            "app": clean_app,
+                            "app": clean_proj,
                             "type": exp_obj.type,
                             "description": exp_obj.description,
                             "kind": exp_obj.kind,
@@ -466,15 +431,11 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
             if loaded_cat is None:
                 raise HTTPException(status_code=404, detail=f"no experiment {canon_uri} in evidence store")
             exp_obj, pinned_pin, pinned_sha256 = loaded_cat
-            raw_proj = exp_obj.project or exp_obj.app
+            raw_proj = exp_obj.project
             clean_proj = (
                 raw_proj.split("?", 1)[0].rstrip("/") if isinstance(raw_proj, str) and raw_proj.strip() else None
             )
-            clean_app = (
-                exp_obj.app.split("?", 1)[0].rstrip("/")
-                if isinstance(exp_obj.app, str) and exp_obj.app.strip()
-                else clean_proj
-            )
+            clean_app = clean_proj
             comparable_cat: list[dict[str, Any]] = []
             if store is not None:
                 with _domain_errors():
@@ -646,11 +607,9 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         with _domain_errors():
             candidate_sets: list[set[str]] = []
             if project:
-                candidate_sets.append(
-                    set(store.runs_of_project(_canonical_project_uri(project, allow_legacy_app=True)))
-                )
+                candidate_sets.append(set(store.runs_of_project(_canonical_project_uri(project))))
             if app:
-                candidate_sets.append(set(store.runs_of_app(_canonical_app_uri(app))))
+                candidate_sets.append(set(store.runs_of_app(_canonical_app_instance_uri(app))))
             if experiment:
                 candidate_sets.append(set(store.runs_of_experiment(_normalize_exp_uri(experiment))))
             if agent:
@@ -725,134 +684,5 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
             "events": events_out,
             "grant_id": grant.id,
         }
-
-    @router.post("/runs/{run_id}/verify")
-    @require("evidence.verify", resource=from_path("run_id"))
-    async def verify_one_run(
-        run_id: str,
-        request: Request,
-        principal: Principal = Depends(current_principal),
-        grant: Grant = Depends(current_grant),
-    ) -> dict[str, Any]:
-        """Verify a run's evidence chain, outputs, bundle and pinned experiment."""
-        safe_id = _validate_run_id(run_id)
-        store: SqliteStore | None = request.app.state.evidence_store
-        if store is None:
-            raise HTTPException(status_code=404, detail="no evidence database configured")
-        with _domain_errors():
-            row = store.run(safe_id)
-            if row is None:
-                raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
-            raw_folder = store.run_folder(safe_id)
-            if raw_folder is not None and (
-                raw_folder.name != safe_id or raw_folder.is_symlink() or (raw_folder / "evidence").is_symlink()
-            ):
-                return {
-                    "run_id": safe_id,
-                    "ok": False,
-                    "problems": ["run folder is unavailable on this server"],
-                    "pinned": None,
-                    "experiment": None,
-                    "grant_id": grant.id,
-                }
-            run_folder = raw_folder if (raw_folder is not None and (raw_folder / "evidence").is_dir()) else None
-            catalog_source = getattr(request.app.state, "catalog_source", None)
-            has_catalog = catalog_source is not None and not isinstance(catalog_source, EmptyConfig)
-            raw_pinned = row.get("pinned_bundle")
-            effective_pinned = raw_pinned.strip() if isinstance(raw_pinned, str) and raw_pinned.strip() else None
-            if effective_pinned is None and run_folder is not None:
-                bundle_json = run_folder / "bundle.json"
-                if bundle_json.is_file() and not bundle_json.is_symlink():
-                    try:
-                        bdata = json.loads(bundle_json.read_text(encoding="utf-8"))
-                        if isinstance(bdata, dict) and isinstance(bdata.get("pinned"), str) and bdata["pinned"].strip():
-                            effective_pinned = bdata["pinned"].strip()
-                    except (OSError, ValueError):
-                        pass
-            raw_bundle_uri = row.get("bundle_uri")
-            effective_bundle_uri = (
-                raw_bundle_uri.strip() if isinstance(raw_bundle_uri, str) and raw_bundle_uri.strip() else None
-            )
-            raw_exp_pin = row.get("experiment_pin")
-            effective_exp_pin = raw_exp_pin.strip() if isinstance(raw_exp_pin, str) and raw_exp_pin.strip() else None
-            if run_folder is None and not (effective_pinned and has_catalog):
-                return {
-                    "run_id": safe_id,
-                    "ok": False,
-                    "problems": ["run folder is unavailable on this server"],
-                    "pinned": None,
-                    "experiment": None,
-                    "grant_id": grant.id,
-                }
-
-            broker: PermissionBroker = request.app.state.broker
-            catalog_uris: list[tuple[str, bool]] = []
-            if effective_pinned:
-                catalog_uris.append((effective_pinned, False))
-            if effective_exp_pin:
-                catalog_uris.append((effective_exp_pin, True))
-
-            if has_catalog and catalog_uris:
-                for uri, is_exp in catalog_uris:
-                    full_res = _canonical_uri_str(uri)
-                    base_res = _canonical_uri_str(uri.split("?", 1)[0].rstrip("/"))
-                    check_resources = [full_res, base_res]
-                    if not is_exp and effective_bundle_uri:
-                        check_resources.append(_canonical_uri_str(effective_bundle_uri))
-                        check_resources.append(_canonical_uri_str(effective_bundle_uri.split("?", 1)[0].rstrip("/")))
-                    if is_exp:
-                        exp_folder, _, exp_file_base = _manifest_folder_and_file_uris(uri, "experiment.yaml")
-                        check_resources.extend((exp_folder, exp_file_base))
-                    for res in dict.fromkeys(check_resources):
-                        cat_grant = broker.decide_action(
-                            ActionRequest(principal=principal, action="catalog.read", resource=res)
-                        )
-                        if not cat_grant.granted:
-                            raise AccessForbiddenError(cat_grant)
-
-            cat_tenant = _resolve_principal_tenant(catalog_source, principal)
-            if has_catalog and catalog_uris:
-                cat_check, _ = _open_safe_catalog(request, principal, tenant=cat_tenant)
-                for uri, is_exp in catalog_uris:
-                    if is_exp:
-                        exp_folder, exp_file_sel, exp_file_base = _manifest_folder_and_file_uris(uri, "experiment.yaml")
-                        check_items = tuple(dict.fromkeys((uri, exp_folder, exp_file_sel, exp_file_base)))
-                    else:
-                        u_base, u_sep, u_qs = uri.partition("?")
-                        suffix = f"{u_sep}{u_qs}" if u_sep else ""
-                        check_items = (
-                            uri,
-                            f"{u_base.rstrip('/')}/evidence/events.jsonl{suffix}",
-                            f"{u_base.rstrip('/')}/manifest.json{suffix}",
-                        )
-                    for uri_item in check_items:
-                        try:
-                            _assert_uri_confined(cat_check, uri_item)
-                        except ProvuiError as exc:
-                            raise HTTPException(status_code=403, detail=str(exc)) from None
-                        _assert_safe_store(cat_check, uri_item)
-
-            def _cat_opener():
-                """Open the configured catalog for the current principal with unrooted file stores blocked."""
-                cat, _ = _open_safe_catalog(request, principal, tenant=cat_tenant)
-                return cat
-
-            with contextlib.ExitStack() as stack:
-                if run_folder is not None:
-                    verify_target = run_folder
-                else:
-                    tmpdir = stack.enter_context(tempfile.TemporaryDirectory(prefix="provui-verify-"))
-                    verify_target = Path(tmpdir) / safe_id
-                result = verify_run(verify_target, catalog=_cat_opener, store=store)
-                out = result.to_dict()
-                out["problems"] = _sanitize_problems(
-                    out["problems"],
-                    run_folder=verify_target,
-                    store_path=store.path,
-                    catalog_source=getattr(request.app.state, "catalog_source", None),
-                    catalog_cache=getattr(request.app.state, "catalog_cache", None),
-                )
-        out["grant_id"] = grant.id
-        return out
 
     return router

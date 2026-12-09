@@ -228,6 +228,8 @@ def cmd_experiments(args) -> int:
         rows = [] if isinstance(store, FileStore) else store.experiments(app=args.app, exp_type=args.type)
         by_uri: dict[str, dict[str, Any]] = {r["uri"]: dict(r) for r in rows}
         cat = open_cli_catalog(args.config, args.tenant, writable=False)
+        from provcat import ProvcatError
+
         from .experiments import read_experiment
 
         canon_app_filter = args.app.split("?", 1)[0].rstrip("/") if args.app else None
@@ -236,10 +238,10 @@ def cmd_experiments(args) -> int:
                 continue
             try:
                 pinned = read_experiment(cat, folder_uri)
-                exp_owner = pinned.experiment.project or pinned.experiment.app
+                exp_owner = pinned.experiment.project
                 exp_type = pinned.experiment.type
                 versions = 1
-            except ProveviError:
+            except (ProveviError, ProvcatError):
                 exp_owner = None
                 exp_type = None
                 versions = 0

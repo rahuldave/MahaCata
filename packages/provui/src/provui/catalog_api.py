@@ -31,6 +31,7 @@ from provcat import (
     StoreError,
     UriError,
     YamlConfig,
+    discover_manifest_folders_detailed,
 )
 from provcat.config import view as config_view
 from provcat.hooks import AccessDenied
@@ -39,20 +40,15 @@ from provcat.stores import DEFAULT_STORES, Store, make_store
 from provcat.uri import _SAFE, _SCHEME, parse, parse_selector
 from provevi import (
     APP_STATUSES,
-    AppManifest,
     ProjectManifest,
     ProveviError,
     SqliteStore,
-    delete_app,
     delete_project,
-    list_apps as list_config_apps,
     list_projects as list_config_projects,
-    read_app,
     read_profile,
     read_profile_chain,
     read_project,
     resolve_profile,
-    write_app,
     write_profile,
     write_project,
 )
@@ -73,9 +69,7 @@ from .identity import ROLES, Principal
 from .tours import (
     get_tour,
     list_tours,
-    tour_app_uri,
     tour_project_uri,
-    tour_to_app_manifest,
     tour_to_project_manifest,
 )
 
@@ -293,26 +287,6 @@ def _default_tour_org(principal: Principal | None) -> str:
     if principal is not None and isinstance(principal.org, str) and _APP_SEGMENT_RE.fullmatch(principal.org):
         return principal.org
     return "mahacata"
-
-
-async def _register_tours_resource(request: Request) -> str:
-    """Extract the target app:// scope from a POST /apps/tours JSON body."""
-    body = await _read_json_body(request)
-    principal: Principal | None = getattr(request.state, "principal", None)
-    org = body.get("org") if isinstance(body.get("org"), str) and body["org"] else _default_tour_org(principal)
-    team = body.get("team") if isinstance(body.get("team"), str) and body["team"] else "tours"
-    env = body.get("env") if isinstance(body.get("env"), str) and body["env"] else "dev"
-    if not all(_APP_SEGMENT_RE.fullmatch(seg) for seg in (org, team, env)):
-        return "app://*"
-    tour_ids = body.get("tour_ids")
-    if (
-        isinstance(tour_ids, list)
-        and len(tour_ids) == 1
-        and isinstance(tour_ids[0], str)
-        and _APP_SEGMENT_RE.fullmatch(tour_ids[0])
-    ):
-        return f"app://{org}/{team}/{env}/{tour_ids[0]}"
-    return f"app://{org}/{team}/{env}/*"
 
 
 def _delete_element_resource(request: Request) -> str:
@@ -616,8 +590,8 @@ class MergePayload(BaseModel):
     strategy: str | None = None
 
 
-class AppWritePayload(BaseModel):
-    """Request body for POST /api/v1/apps."""
+class ProjectWritePayload(BaseModel):
+    """Request body for POST /api/v1/projects."""
 
     uri: str
     kind: str
@@ -632,8 +606,8 @@ class AppWritePayload(BaseModel):
     tenant: str | None = None
 
 
-class RegisterTourAppsPayload(BaseModel):
-    """Request body for POST /api/v1/apps/tours and POST /api/v1/projects/tours."""
+class RegisterTourProjectsPayload(BaseModel):
+    """Request body for POST /api/v1/projects/tours."""
 
     org: str | None = None
     team: str = "tours"
@@ -1467,56 +1441,8 @@ def _discover_manifest_folders(
     warnings: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Bounded recursive discovery of folders containing ``filename`` under ``scheme://``."""
-    fs = cat.fs(register=False)
-    items: dict[str, dict[str, Any]] = {}
-    roots: dict[str, dict[str, Any]] = {}
+    extra_roots: list[tuple[str, str]] = []
     truncated = False
-    candidate_roots: list[tuple[str, str]] = []
-
-    def _record_folder(folder_uri: str, parent_uri: str | None) -> None:
-        """Record one discovered manifest folder URI if within the scan cap."""
-        nonlocal truncated
-        if len(items) >= _MAX_MANIFEST_SCAN:
-            truncated = True
-            return
-        try:
-            parsed = parse(folder_uri)
-            canon_folder = str(parsed.without_selector()).rstrip("/")
-            if parsed.scheme != scheme or not parsed.authority or not parsed.segments:
-                return
-            if canon_folder in items:
-                return
-            file_uri = f"{canon_folder}/{filename}"
-            res, store = _assert_safe_store(cat, file_uri)
-        except (HTTPException, NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
-            return
-        items[canon_folder] = {
-            "uri": canon_folder,
-            "file_uri": file_uri,
-            "scheme": scheme,
-            "name": parsed.segments[-1],
-            "parent_uri": parent_uri,
-            "physical": str(res.physical),
-            "store": store.name,
-            "driver": store.driver,
-            "read_only": _is_read_only_store(store),
-        }
-
-    # 1. Explicit entries matching scheme
-    for entry_key in sorted((loaded_view.get("entries") or {}).keys()):
-        try:
-            parsed_entry = parse(entry_key)
-        except UriError:
-            continue
-        if parsed_entry.scheme != scheme:
-            continue
-        canon_entry = str(parsed_entry.without_selector()).rstrip("/")
-        if canon_entry.endswith(f"/{filename}"):
-            _record_folder(canon_entry[: -(len(filename) + 1)], None)
-        else:
-            candidate_roots.append((canon_entry, "entry"))
-
-    # 2. Logical scheme roots respecting present parts, omitted parts, authority placeholders and tenant
     spec = (loaded_view.get("schemes") or {}).get(scheme)
     if isinstance(spec, Mapping):
         discovered_roots, scheme_trunc, _ = _enumerate_scheme_roots(
@@ -1531,63 +1457,65 @@ def _discover_manifest_folders(
         if scheme_trunc:
             truncated = True
         for root_uri, _ in discovered_roots:
-            if len(candidate_roots) >= _MAX_MANIFEST_SCAN:
+            if len(extra_roots) >= _MAX_MANIFEST_SCAN:
                 truncated = True
                 break
-            candidate_roots.append((root_uri, "scheme"))
+            extra_roots.append((root_uri, "scheme"))
 
-    # 3. Recursively find manifest files beneath each discovered root using CatalogFS.find()
-    seen_roots: set[str] = set()
-    for root_uri, source_kind in candidate_roots:
-        if root_uri in seen_roots:
-            continue
-        if len(seen_roots) >= _MAX_MANIFEST_SCAN:
-            truncated = True
-            break
-        seen_roots.add(root_uri)
-        roots.setdefault(
-            root_uri,
-            {
-                "uri": root_uri,
-                "scheme": scheme,
-                "label": root_uri.split("://", 1)[1],
-                "kind": "folder",
-                "source": source_kind,
-            },
-        )
-        if len(items) >= _MAX_MANIFEST_SCAN:
-            truncated = True
-            break
+    def _safe_guard(uri_to_check: str) -> None:
+        """Enforce store confinement on each discovered root and manifest file URI."""
+        _assert_safe_store(cat, uri_to_check)
+
+    discovery = discover_manifest_folders_detailed(
+        cat,
+        scheme,
+        filename,
+        config_view=loaded_view,
+        extra_roots=extra_roots,
+        safe_check=_safe_guard,
+        max_items=_MAX_MANIFEST_SCAN,
+        max_visits=_MAX_APPS_VISITS,
+    )
+    if discovery.truncated:
+        truncated = True
+
+    root_uris = [r_uri for r_uri, _ in discovery.roots]
+    items: list[dict[str, Any]] = []
+    for canon_folder in discovery.folders:
         try:
-            _assert_safe_store(cat, root_uri)
-            found_paths = fs.find(root_uri, maxdepth=8)
-        except (
-            HTTPException,
-            FileNotFoundError,
-            OSError,
-            NotFound,
-            StoreError,
-            UriError,
-            ResolveError,
-            OfflineMiss,
-            AccessDenied,
-            ConfigError,
-        ):
+            parsed = parse(canon_folder)
+            file_uri = f"{canon_folder}/{filename}"
+            res, store = _assert_safe_store(cat, file_uri)
+        except (HTTPException, NotFound, StoreError, UriError, ResolveError, OfflineMiss, AccessDenied, ConfigError):
             continue
-        for raw_path in sorted(found_paths):
-            if "/.provcat/" in raw_path or raw_path.endswith("/.provcat"):
-                continue
-            clean_path = raw_path.split("?", 1)[0].rstrip("/")
-            if clean_path.endswith(f"/{filename}"):
-                folder_uri = clean_path[: -(len(filename) + 1)]
-                _record_folder(folder_uri, root_uri)
-                if len(items) >= _MAX_MANIFEST_SCAN:
-                    truncated = True
-                    break
-
-    sorted_items = sorted(items.values(), key=lambda x: x["uri"])
-    sorted_roots = sorted(roots.values(), key=lambda x: x["uri"])
-    return sorted_items, sorted_roots, truncated
+        parent_uri = next(
+            (r for r in root_uris if canon_folder == r or canon_folder.startswith(r + "/")),
+            None,
+        )
+        items.append(
+            {
+                "uri": canon_folder,
+                "file_uri": file_uri,
+                "scheme": scheme,
+                "name": parsed.segments[-1] if parsed.segments else parsed.authority,
+                "parent_uri": parent_uri,
+                "physical": str(res.physical),
+                "store": store.name,
+                "driver": store.driver,
+                "read_only": _is_read_only_store(store),
+            }
+        )
+    roots_out = [
+        {
+            "uri": r_uri,
+            "scheme": scheme,
+            "label": r_uri.split("://", 1)[1],
+            "kind": "folder",
+            "source": source_kind,
+        }
+        for r_uri, source_kind in discovery.roots
+    ]
+    return items, roots_out, truncated
 
 
 def _list_commits_if_supported(cat: Catalog, store: Store, folder_uri: str, *, limit: int = 25) -> list[dict[str, Any]]:
@@ -2300,169 +2228,6 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             )
         return {"uri": payload.uri, "pinned": str(merged), "grant_id": grant.id}
 
-    @router.get("/apps")
-    @require("catalog.read", resource="app://*")
-    async def list_apps(
-        request: Request,
-        prefix: str | None = Query(default=None),
-        tenant: str | None = Query(default=None),
-        grant: Grant = Depends(current_grant),
-    ) -> dict[str, Any]:
-        """List cataloged applications registered in provcat configuration (YAML or etcd)."""
-        source: ConfigSource = request.app.state.catalog_source
-        with _domain_errors():
-            records = list_config_apps(source, tenant=tenant, prefix=prefix)
-        return {
-            "configured": True,
-            "writable": _is_writable_source(source),
-            "apps": [rec.as_dict() for rec in records],
-            "errors": [],
-            "grant_id": grant.id,
-        }
-
-    @router.get("/apps/show")
-    @require("catalog.read", resource=_query_uri_resource)
-    async def show_app(
-        request: Request,
-        uri: str = Query(..., min_length=1),
-        tenant: str | None = Query(default=None),
-        grant: Grant = Depends(current_grant),
-    ) -> dict[str, Any]:
-        """Inspect one cataloged application from provcat configuration."""
-        source: ConfigSource = request.app.state.catalog_source
-        with _domain_errors():
-            try:
-                rec = read_app(source, uri, tenant=tenant)
-            except ProveviError as exc:
-                if "no app " in str(exc):
-                    raise HTTPException(status_code=404, detail=str(exc)) from None
-                raise
-        return {"app": rec.as_dict(), "commits": [], "grant_id": grant.id}
-
-    @router.post("/apps")
-    @require("catalog.write", resource=_body_uri_resource)
-    async def upsert_app(
-        payload: AppWritePayload,
-        request: Request,
-        grant: Grant = Depends(current_grant),
-    ) -> dict[str, Any]:
-        """Write or update one application record in provcat configuration (YAML or etcd)."""
-        source: ConfigSource = request.app.state.catalog_source
-        if not _is_writable_source(source):
-            _, label = _source_display(source)
-            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
-        _reject_interpolations(payload.model_dump(), "app")
-        with request.app.state.config_lock, _domain_errors():
-            manifest = AppManifest(
-                kind=payload.kind,
-                description=payload.description,
-                owner=payload.owner,
-                default_experiment=payload.default_experiment or None,
-                canary_experiments=tuple(payload.canary_experiments),
-                experiments=tuple(payload.experiments),
-                agents=tuple(payload.agents),
-                entrypoint=payload.entrypoint,
-                supports_online=payload.supports_online,
-            )
-            written = write_app(source, payload.uri, manifest, tenant=payload.tenant)
-        return {"app": written.as_dict(), "grant_id": grant.id}
-
-    @router.delete("/apps")
-    @require("catalog.delete", resource=_query_uri_resource)
-    async def remove_app(
-        request: Request,
-        uri: str = Query(..., min_length=1),
-        tenant: str | None = Query(default=None),
-        grant: Grant = Depends(current_grant),
-    ) -> dict[str, Any]:
-        """Delete one application record from provcat configuration (YAML or etcd)."""
-        source: ConfigSource = request.app.state.catalog_source
-        if not _is_writable_source(source):
-            _, label = _source_display(source)
-            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
-        with request.app.state.config_lock, _domain_errors():
-            try:
-                deleted = delete_app(source, uri, tenant=tenant)
-            except ProveviError as exc:
-                if "no app " in str(exc):
-                    raise HTTPException(status_code=404, detail=str(exc)) from None
-                raise
-        return {"deleted": deleted, "grant_id": grant.id}
-
-    @router.post("/apps/tours")
-    @require("catalog.write", resource=_register_tours_resource)
-    async def register_tour_apps(
-        request: Request,
-        payload: RegisterTourAppsPayload | None = None,
-        principal: Principal = Depends(current_principal),
-        grant: Grant = Depends(current_grant),
-    ) -> dict[str, Any]:
-        """Register allowlisted MahaCata tutorials and tours in provcat's apps configuration."""
-        source: ConfigSource = request.app.state.catalog_source
-        if not _is_writable_source(source):
-            _, label = _source_display(source)
-            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
-        body = payload or RegisterTourAppsPayload()
-        _reject_interpolations(body.model_dump(), "tours")
-        org = body.org if body.org is not None else _default_tour_org(principal)
-        if body.tour_ids is None:
-            selected = list_tours()
-        else:
-            if not body.tour_ids:
-                raise HTTPException(status_code=400, detail="tour_ids must contain at least one tour identifier")
-            seen_ids: set[str] = set()
-            selected = []
-            for tid in body.tour_ids:
-                if tid in seen_ids:
-                    continue
-                seen_ids.add(tid)
-                entry = get_tour(tid)
-                if entry is None:
-                    raise HTTPException(status_code=404, detail=f"unknown tour: {tid}")
-                selected.append(entry)
-
-        broker: PermissionBroker = request.app.state.broker
-        planned: list[tuple[str, AppManifest]] = []
-        with _domain_errors():
-            for entry in selected:
-                try:
-                    uri = tour_app_uri(entry, org=org, team=body.team, env=body.env)
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from None
-                item_grant = broker.decide_action(
-                    ActionRequest(principal=principal, action="catalog.write", resource=uri)
-                )
-                if not item_grant.granted:
-                    raise AccessForbiddenError(item_grant)
-                manifest = tour_to_app_manifest(entry, owner=principal.actor or "mahacata")
-                _reject_interpolations(manifest.to_dict(), uri)
-                planned.append((uri, manifest))
-
-        with request.app.state.config_lock, _domain_errors():
-            updated = copy.deepcopy(source.raw())
-            registered: list[dict[str, Any]] = []
-            changed = False
-            for uri, manifest in planned:
-                existing_owner = _section_owner(updated, "apps", uri)
-                target_owner = existing_owner if body.tenant is None and existing_owner is not None else body.tenant
-                bucket = _target_bucket(updated, target_owner)
-                apps_map = bucket.setdefault("apps", {})
-                desired = manifest.to_dict()
-                if apps_map.get(uri) != desired:
-                    apps_map[uri] = desired
-                    changed = True
-                registered.append({"uri": uri, "sha256": manifest.digest(), "tenant": target_owner, "app": desired})
-            if changed:
-                _validate_and_save(source, updated)
-        return {
-            "registered": registered,
-            "count": len(registered),
-            "org": org,
-            "team": body.team,
-            "env": body.env,
-            "grant_id": grant.id,
-        }
-
     @router.get("/projects")
     @require("catalog.read", resource=_projects_list_resource)
     async def list_projects_route(
@@ -2520,7 +2285,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
     @router.post("/projects")
     @require("catalog.write", resource=_body_uri_resource)
     async def upsert_project_route(
-        payload: AppWritePayload,
+        payload: ProjectWritePayload,
         request: Request,
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
@@ -2571,7 +2336,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
     @require("catalog.write", resource=_register_project_tours_resource)
     async def register_tour_projects(
         request: Request,
-        payload: RegisterTourAppsPayload | None = None,
+        payload: RegisterTourProjectsPayload | None = None,
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
@@ -2580,7 +2345,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if not _is_writable_source(source):
             _, label = _source_display(source)
             raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
-        body = payload or RegisterTourAppsPayload()
+        body = payload or RegisterTourProjectsPayload()
         _reject_interpolations(body.model_dump(), "tours")
         org = body.org if body.org is not None else _default_tour_org(principal)
         if body.tour_ids is None:

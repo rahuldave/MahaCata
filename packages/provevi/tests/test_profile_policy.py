@@ -104,12 +104,11 @@ def test_extended_control_loosening_warnings() -> None:
         "inheritance": {"override_policy": "additive"},
         "sandbox": {
             "network_mode": "none",
-            "network": {"mode": "none"},
             "read_only_rootfs": True,
             "allow_privileged": False,
             "per_node_isolation": True,
         },
-        "data": {"read_only": True, "max_rows": 100, "db": {"read_only": True, "max_rows": 50}},
+        "data": {"db": {"read_only": True, "max_rows": 50}},
         "execution": {
             "max_timeout": 30,
             "max_request_limit": 10,
@@ -127,12 +126,11 @@ def test_extended_control_loosening_warnings() -> None:
     child = {
         "sandbox": {
             "network_mode": "host",
-            "network": {"mode": "internal"},
             "read_only_rootfs": False,
             "allow_privileged": True,
             "per_node_isolation": False,
         },
-        "data": {"read_only": False, "max_rows": 500, "db": {"read_only": False, "max_rows": None}},
+        "data": {"db": {"read_only": False, "max_rows": None}},
         "execution": {
             "max_timeout": 120,
             "max_request_limit": None,
@@ -151,13 +149,10 @@ def test_extended_control_loosening_warnings() -> None:
     joined = "\n".join(res.warnings)
     for expected in (
         "sandbox.network_mode",
-        "sandbox.network.mode",
         "sandbox.read_only_rootfs",
         "sandbox.allow_privileged",
         "sandbox.per_node_isolation",
-        "data.read_only",
         "data.db.read_only",
-        "data.max_rows",
         "data.db.max_rows",
         "execution.max_timeout",
         "execution.max_request_limit",
@@ -184,7 +179,7 @@ def test_compile_profile_policy_and_enforcement(tmp_path: Path) -> None:
         "metadata": {"name": "base"},
         "sandbox": {
             "required_by_default": True,
-            "network": {"mode": "internal"},
+            "network_mode": "internal",
             "read_only_rootfs": True,
             "allow_privileged": False,
             "per_node_isolation": True,
@@ -235,7 +230,7 @@ def test_compile_profile_policy_and_enforcement(tmp_path: Path) -> None:
     # Also compiles from ProfileResolution and raw Mapping.
     pol_from_res = compile_profile_policy(chain.resolution, profile_pin=child_uri)
     assert pol_from_res.profile_pin == child_uri
-    pol_from_map = compile_profile_policy({"sandbox": {"network": {"mode": "internal"}}, "data": {"max_rows": 10}})
+    pol_from_map = compile_profile_policy({"sandbox": {"network_mode": "internal"}, "data": {"db": {"max_rows": 10}}})
     assert pol_from_map.network_mode == "internal"
     assert pol_from_map.max_rows == 10
 
@@ -304,9 +299,9 @@ def test_compile_profile_policy_and_enforcement(tmp_path: Path) -> None:
     with pytest.raises(ProveviError, match="must be true or false"):
         compile_profile_policy({"sandbox": {"read_only_rootfs": "yes"}})
     with pytest.raises(ProveviError, match="positive integer"):
-        compile_profile_policy({"data": {"max_rows": -1}})
+        compile_profile_policy({"data": {"db": {"max_rows": -1}}})
     with pytest.raises(ProveviError, match="positive integer"):
-        compile_profile_policy({"data": {"max_rows": True}})
+        compile_profile_policy({"data": {"db": {"max_rows": True}}})
     with pytest.raises(ProveviError, match="positive number"):
         compile_profile_policy({"execution": {"max_timeout": 0}})
     with pytest.raises(ProveviError, match="list of non-empty strings"):
@@ -314,25 +309,25 @@ def test_compile_profile_policy_and_enforcement(tmp_path: Path) -> None:
 
 
 def test_r1_alias_bypass_case_schemes_and_model_uri_matching() -> None:
-    """MF-2 and MF-3: alias keys cannot bypass strict/warnings/strictest compilation; schemes and model:// normalize."""
-    # MF-2: strict parent rejects overriding via alias keys
+    """Canonical profile keys enforce strict/additive checks; legacy aliases are ignored; URIs normalize."""
+    # Canonical keys: strict parent rejects overriding canonical keys directly.
     strict_parent = {
         "inheritance": {"override_policy": "strict"},
-        "sandbox": {"network": {"mode": "none"}},
-        "data": {"max_rows": 100, "read_only": True},
+        "sandbox": {"network_mode": "none"},
+        "data": {"db": {"max_rows": 100, "read_only": True}},
     }
-    with pytest.raises(ProveviError, match="via alias sandbox.network_mode"):
+    with pytest.raises(ProveviError, match="sandbox.network_mode"):
         resolve_profile({"sandbox": {"network_mode": "host"}}, strict_parent)
-    with pytest.raises(ProveviError, match="via alias data.db.max_rows"):
+    with pytest.raises(ProveviError, match="data.db.max_rows"):
         resolve_profile({"data": {"db": {"max_rows": 1000}}}, strict_parent)
-    with pytest.raises(ProveviError, match="via alias data.db.read_only"):
+    with pytest.raises(ProveviError, match="data.db.read_only"):
         resolve_profile({"data": {"db": {"read_only": False}}}, strict_parent)
 
-    # MF-2: additive parent warns on cross-alias loosening and compile_profile_policy picks strictest effective value
+    # Canonical keys: additive parent warns on loosening and compile_profile_policy uses canonical keys only.
     add_parent = {
         "inheritance": {"override_policy": "additive"},
-        "sandbox": {"network": {"mode": "none"}},
-        "data": {"max_rows": 100, "read_only": True},
+        "sandbox": {"network_mode": "none"},
+        "data": {"db": {"max_rows": 100, "read_only": True}},
     }
     res = resolve_profile(
         {"sandbox": {"network_mode": "host"}, "data": {"db": {"max_rows": 1000, "read_only": False}}},
@@ -343,9 +338,17 @@ def test_r1_alias_bypass_case_schemes_and_model_uri_matching() -> None:
     assert "data.db.max_rows raised from 100 to 1000" in joined
     assert "data.db.read_only loosened from True to False" in joined
     compiled = compile_profile_policy(res)
-    assert compiled.network_mode == "none"
-    assert compiled.max_rows == 100
-    assert compiled.db_read_only is True
+    assert compiled.network_mode == "host"
+    assert compiled.max_rows == 1000
+    assert compiled.db_read_only is False
+
+    # Retired alias keys are ignored by compile_profile_policy.
+    legacy_only = compile_profile_policy(
+        {"sandbox": {"network": {"mode": "internal"}}, "data": {"max_rows": 10, "read_only": True}}
+    )
+    assert legacy_only.network_mode is None
+    assert legacy_only.max_rows is None
+    assert legacy_only.db_read_only is False
 
     # MF-3: uppercase schemes are normalized both in compile_profile_policy and manual ProfilePolicy
     pol_schemes = compile_profile_policy({"access": {"allowed_schemes": ["DATASET"], "denied_schemes": ["S3"]}})
@@ -411,9 +414,14 @@ def test_r1_alias_bypass_case_schemes_and_model_uri_matching() -> None:
     from provevi.profiles import _canonical_model_folder, _check_model_uri_preread
 
     res_cleared = resolve_profile(
-        {"tools": {"denied_tools": None}},
-        {"inheritance": {"override_policy": "additive"}, "tools": {"denied_tools": ["shell_exec"]}},
+        {"sandbox": {"network_mode": None}, "tools": {"denied_tools": None}},
+        {
+            "inheritance": {"override_policy": "additive"},
+            "sandbox": {"network_mode": "none"},
+            "tools": {"denied_tools": ["shell_exec"]},
+        },
     )
+    assert any("sandbox.network_mode cleared from 'none'" in w for w in res_cleared.warnings)
     assert any("tools.denied_tools denylist cleared" in w for w in res_cleared.warnings)
     assert _canonical_model_folder("openai/gpt-4o-mini") == ("openai/gpt-4o-mini", None)
     assert _canonical_model_folder("model://acme/bad uri\x00?at=commit:123") == (

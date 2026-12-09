@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,12 +16,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
+from provcat import EmptyConfig
 from provevi import (
     LEVELS,
     EvidenceEvent,
     ProveviError,
     SqliteStore,
     TelemetryPolicy,
+    build_span_waterfall,
     read_bundle_file,
     replay,
     shown_at,
@@ -31,12 +35,24 @@ from provevi.telemetry import normal_endpoint
 from provrun.access import Grant
 
 from .broker import ActionRequest, PermissionBroker
-from .catalog_api import _assert_safe_store, _canonical_uri_str, _domain_errors, _open_catalog
+from .catalog_api import (
+    _assert_safe_store,
+    _canonical_uri_str,
+    _domain_errors,
+    _open_catalog,
+    _open_safe_catalog,
+)
 from .errors import AccessForbiddenError, ProvuiError
 from .guard import api_router, current_grant, current_principal, from_path, require
 from .identity import Principal
-from .noun_api import _load_sanitized_runs, _sanitize_problems, _sanitize_run_row, _validate_run_id
-from .worker import _BlockedFileStore, _assert_uri_confined, _is_unrooted_file
+from .noun_api import (
+    _load_sanitized_runs,
+    _resolve_principal_tenant,
+    _sanitize_problems,
+    _sanitize_run_row,
+    _validate_run_id,
+)
+from .worker import _BlockedFileStore, _assert_uri_confined, _is_unrooted_file, _manifest_folder_and_file_uris
 
 __all__ = ["evidence_api_router"]
 
@@ -328,124 +344,6 @@ def _open_confined_catalog(request: Request, principal: Principal) -> Any:
     return cat
 
 
-def _build_span_waterfall(
-    events: list[EvidenceEvent],
-    *,
-    has_bodies: bool,
-) -> tuple[list[dict[str, Any]], float]:
-    """Build a normalized span waterfall tree, filtering fields via shown_at below bodies."""
-    by_id: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
-
-    for ev in events:
-        if has_bodies:
-            data = ev.data if isinstance(ev.data, dict) else {}
-            component: str | None = ev.component
-        else:
-            filtered = shown_at(ev, "usage") or {}
-            data = filtered.get("data") if isinstance(filtered.get("data"), dict) else {}
-            component = filtered.get("component") if isinstance(filtered.get("component"), str) else None
-
-        span_id = data.get("span_id")
-        if not isinstance(span_id, str) or not span_id:
-            continue
-        parent_id = data.get("parent_span_id") if isinstance(data.get("parent_span_id"), str) else None
-        trace_id = data.get("trace_id") if isinstance(data.get("trace_id"), str) else None
-
-        if ev.type in ("run_completed", "run_failed", "run_cancelled") and span_id in by_id:
-            end_ms = _parse_iso_ms(ev.time)
-            if end_ms is not None:
-                by_id[span_id]["_end_ms"] = end_ms
-            by_id[span_id]["status"] = ev.type.removeprefix("run_")
-            continue
-
-        if ev.type == "span_recorded":
-            st_ns = data.get("start_time")
-            et_ns = data.get("end_time")
-            start_ms = float(st_ns) / 1_000_000.0 if _is_num(st_ns) else _parse_iso_ms(ev.time)
-            end_ms = float(et_ns) / 1_000_000.0 if _is_num(et_ns) else start_ms
-            name = str(data.get("name") or "span")
-            library = str(data.get("library") or component or "")
-        else:
-            start_ms = _parse_iso_ms(data.get("started_at")) or _parse_iso_ms(ev.time)
-            end_ms = _parse_iso_ms(ev.time) or start_ms
-            name = ev.type
-            library = component or ""
-
-        entry: dict[str, Any] = {
-            "span_id": span_id,
-            "parent_span_id": parent_id,
-            "trace_id": trace_id,
-            "seq": ev.seq,
-            "name": name,
-            "type": ev.type,
-            "component": component,
-            "library": library,
-            "model": data.get("model") if isinstance(data.get("model"), str) else None,
-            "tool": data.get("tool") if isinstance(data.get("tool"), str) else None,
-            "status": str(data.get("status") or data.get("finish_reason") or "ok"),
-            "input_tokens": data.get("input_tokens") if _is_int(data.get("input_tokens")) else None,
-            "output_tokens": data.get("output_tokens") if _is_int(data.get("output_tokens")) else None,
-            "first_token_ms": data.get("first_token_ms") if _is_num(data.get("first_token_ms")) else None,
-            "_start_ms": start_ms,
-            "_end_ms": end_ms,
-        }
-        if span_id not in by_id:
-            order.append(span_id)
-        by_id[span_id] = entry
-
-    if not order:
-        return [], 0.0
-
-    starts = [by_id[sid]["_start_ms"] for sid in order if by_id[sid]["_start_ms"] is not None]
-    ends = [by_id[sid]["_end_ms"] for sid in order if by_id[sid]["_end_ms"] is not None]
-    min_ms = min(starts) if starts else 0.0
-    max_ms = max(ends) if ends else min_ms
-    total_ms = max(0.0, round(max_ms - min_ms, 2))
-
-    # Build depth via parent links (cycle-safe).
-    def _depth(sid: str) -> int:
-        """Compute parent-chain nesting depth for span sid without looping on cycles."""
-        seen: set[str] = {sid}
-        d = 0
-        cur = by_id[sid].get("parent_span_id")
-        while isinstance(cur, str) and cur in by_id and cur not in seen:
-            seen.add(cur)
-            d += 1
-            cur = by_id[cur].get("parent_span_id")
-        return d
-
-    spans_out: list[dict[str, Any]] = []
-    for sid in order:
-        item = by_id[sid]
-        s_ms = item["_start_ms"]
-        e_ms = item["_end_ms"]
-        offset = max(0.0, round(s_ms - min_ms, 2)) if s_ms is not None else 0.0
-        duration = max(0.0, round(e_ms - s_ms, 2)) if (s_ms is not None and e_ms is not None) else 0.0
-        spans_out.append(
-            {
-                "span_id": item["span_id"],
-                "parent_span_id": item["parent_span_id"],
-                "trace_id": item["trace_id"],
-                "seq": item["seq"],
-                "name": item["name"],
-                "type": item["type"],
-                "component": item["component"],
-                "library": item["library"],
-                "model": item["model"],
-                "tool": item["tool"],
-                "status": item["status"],
-                "input_tokens": item["input_tokens"],
-                "output_tokens": item["output_tokens"],
-                "first_token_ms": item["first_token_ms"],
-                "depth": _depth(sid),
-                "offset_ms": offset,
-                "duration_ms": duration,
-            }
-        )
-    return spans_out, total_ms
-
-
 def _extract_telemetry_governance(
     events: list[EvidenceEvent],
     *,
@@ -692,7 +590,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                     enriched_access.append(item)
             enriched_access.sort(key=lambda item: int(item.get("seq") or 0))
 
-            spans, total_duration_ms = _build_span_waterfall(parsed_events, has_bodies=has_bodies)
+            spans, total_duration_ms = build_span_waterfall(parsed_events, has_bodies=has_bodies)
             telemetry = _extract_telemetry_governance(parsed_events, has_bodies=has_bodies)
 
         mlflow_uri: str | None = getattr(request.app.state, "mlflow_tracking_uri", None)
@@ -875,27 +773,14 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             row = store.run(safe_id)
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
-            if bundle_uri is not None:
-                cat_check, _ = _open_catalog(request, principal)
-                b_base, b_sep, b_qs = bundle_uri.partition("?")
-                suffix = f"{b_sep}{b_qs}" if b_sep else ""
-                check_uris = (
-                    bundle_uri,
-                    f"{b_base.rstrip('/')}/evidence/events.jsonl{suffix}",
-                    f"{b_base.rstrip('/')}/manifest.json{suffix}",
-                )
-                for uri_item in check_uris:
-                    try:
-                        _assert_uri_confined(cat_check, uri_item)
-                    except ProvuiError as exc:
-                        raise HTTPException(status_code=403, detail=str(exc)) from None
-                    _assert_safe_store(cat_check, uri_item)
-
-            run_folder = _safe_run_folder(store, safe_id)
-            effective_pinned = bundle_uri or (
-                row.get("pinned_bundle") if isinstance(row.get("pinned_bundle"), str) else None
-            )
-            if run_folder is None and not effective_pinned:
+            raw_folder = store.run_folder(safe_id)
+            if raw_folder is not None and (
+                raw_folder.name != safe_id
+                or raw_folder.is_symlink()
+                or (raw_folder / "evidence").is_symlink()
+                or (raw_folder / "output").is_symlink()
+                or (raw_folder / "bundle.json").is_symlink()
+            ):
                 return {
                     "run_id": safe_id,
                     "ok": False,
@@ -906,29 +791,114 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                     "require_bundle": body.require_bundle,
                     "grant_id": grant.id,
                 }
-            verify_target = run_folder if run_folder is not None else Path(safe_id)
+            run_folder = raw_folder if (raw_folder is not None and (raw_folder / "evidence").is_dir()) else None
+            catalog_source = getattr(request.app.state, "catalog_source", None)
+            has_catalog = catalog_source is not None and not isinstance(catalog_source, EmptyConfig)
+            raw_pinned = row.get("pinned_bundle")
+            effective_pinned = bundle_uri or (
+                raw_pinned.strip() if isinstance(raw_pinned, str) and raw_pinned.strip() else None
+            )
+            if effective_pinned is None and run_folder is not None:
+                bundle_json = run_folder / "bundle.json"
+                if bundle_json.is_file() and not bundle_json.is_symlink():
+                    try:
+                        bdata = json.loads(bundle_json.read_text(encoding="utf-8"))
+                        if isinstance(bdata, dict) and isinstance(bdata.get("pinned"), str) and bdata["pinned"].strip():
+                            effective_pinned = bdata["pinned"].strip()
+                    except (OSError, ValueError):
+                        pass
+            raw_bundle_uri = row.get("bundle_uri")
+            effective_bundle_uri = (
+                raw_bundle_uri.strip() if isinstance(raw_bundle_uri, str) and raw_bundle_uri.strip() else None
+            )
+            raw_exp_pin = row.get("experiment_pin")
+            effective_exp_pin = raw_exp_pin.strip() if isinstance(raw_exp_pin, str) and raw_exp_pin.strip() else None
+            if run_folder is None and not (effective_pinned and has_catalog):
+                return {
+                    "run_id": safe_id,
+                    "ok": False,
+                    "problems": ["run folder is unavailable on this server"],
+                    "pinned": None,
+                    "experiment": None,
+                    "bundle": bundle_uri,
+                    "require_bundle": body.require_bundle,
+                    "grant_id": grant.id,
+                }
+
+            broker_inst: PermissionBroker = request.app.state.broker
+            catalog_uris: list[tuple[str, bool]] = []
+            if effective_pinned:
+                catalog_uris.append((effective_pinned, False))
+            if effective_exp_pin:
+                catalog_uris.append((effective_exp_pin, True))
+
+            if has_catalog and catalog_uris:
+                for uri, is_exp in catalog_uris:
+                    full_res = _canonical_uri_str(uri)
+                    base_res = _canonical_uri_str(uri.split("?", 1)[0].rstrip("/"))
+                    check_resources = [full_res, base_res]
+                    if not is_exp and effective_bundle_uri:
+                        check_resources.append(_canonical_uri_str(effective_bundle_uri))
+                        check_resources.append(_canonical_uri_str(effective_bundle_uri.split("?", 1)[0].rstrip("/")))
+                    if is_exp:
+                        exp_folder, _, exp_file_base = _manifest_folder_and_file_uris(uri, "experiment.yaml")
+                        check_resources.extend((exp_folder, exp_file_base))
+                    for res in dict.fromkeys(check_resources):
+                        cat_grant = broker_inst.decide_action(
+                            ActionRequest(principal=principal, action="catalog.read", resource=res)
+                        )
+                        if not cat_grant.granted:
+                            raise AccessForbiddenError(cat_grant)
+
+            cat_tenant = _resolve_principal_tenant(catalog_source, principal)
+            if has_catalog and catalog_uris:
+                cat_check, _ = _open_safe_catalog(request, principal, tenant=cat_tenant)
+                for uri, is_exp in catalog_uris:
+                    if is_exp:
+                        exp_folder, exp_file_sel, exp_file_base = _manifest_folder_and_file_uris(uri, "experiment.yaml")
+                        check_items = tuple(dict.fromkeys((uri, exp_folder, exp_file_sel, exp_file_base)))
+                    else:
+                        u_base, u_sep, u_qs = uri.partition("?")
+                        suffix = f"{u_sep}{u_qs}" if u_sep else ""
+                        check_items = (
+                            uri,
+                            f"{u_base.rstrip('/')}/evidence/events.jsonl{suffix}",
+                            f"{u_base.rstrip('/')}/evidence/manifest.json{suffix}",
+                        )
+                    for uri_item in check_items:
+                        try:
+                            _assert_uri_confined(cat_check, uri_item)
+                        except ProvuiError as exc:
+                            raise HTTPException(status_code=403, detail=str(exc)) from None
+                        _assert_safe_store(cat_check, uri_item)
 
             def _cat_opener():
                 """Open the configured catalog with unrooted file:// stores blocked."""
-                return _open_confined_catalog(request, principal)
+                cat, _ = _open_safe_catalog(request, principal, tenant=cat_tenant)
+                return cat
 
-            result = await asyncio.to_thread(
-                verify_run,
-                verify_target,
-                catalog=_cat_opener,
-                bundle=bundle_uri,
-                require_bundle=body.require_bundle,
-                store=store,
-            )
-
-        out = result.to_dict()
-        out["problems"] = _sanitize_problems(
-            out["problems"],
-            run_folder=verify_target,
-            store_path=store.path,
-            catalog_source=getattr(request.app.state, "catalog_source", None),
-            catalog_cache=getattr(request.app.state, "catalog_cache", None),
-        )
+            with contextlib.ExitStack() as stack:
+                if run_folder is not None:
+                    verify_target = run_folder
+                else:
+                    tmpdir = stack.enter_context(tempfile.TemporaryDirectory(prefix="provui-verify-"))
+                    verify_target = Path(tmpdir) / safe_id
+                result = await asyncio.to_thread(
+                    verify_run,
+                    verify_target,
+                    catalog=_cat_opener,
+                    bundle=bundle_uri,
+                    require_bundle=body.require_bundle,
+                    store=store,
+                )
+                out = result.to_dict()
+                out["problems"] = _sanitize_problems(
+                    out["problems"],
+                    run_folder=verify_target,
+                    store_path=store.path,
+                    catalog_source=getattr(request.app.state, "catalog_source", None),
+                    catalog_cache=getattr(request.app.state, "catalog_cache", None),
+                )
         out["bundle"] = bundle_uri
         out["require_bundle"] = body.require_bundle
         out["grant_id"] = grant.id

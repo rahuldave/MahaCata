@@ -8,7 +8,7 @@ from provrun.access import StubBroker
 from provrun.context import RunContext
 from provrun.evidence import read_events
 from provrun.resolve import ProvcatResolver
-from provrun.stagers import InProcessStager, InputCheckError
+from provrun.stagers import InputCheckError, LocalBindStager
 
 
 def staged(tmp_path, catalog, docs):
@@ -24,7 +24,7 @@ def staged(tmp_path, catalog, docs):
         runs_root=tmp_path / "runs",
     )
     snaps = [(u.rsplit("/", 1)[1], c.resolver.snapshot(c, c.broker.request(c, u, "mounted_snapshot"))) for u in uris]
-    stager = InProcessStager()
+    stager = LocalBindStager()
     return c, stager, stager.stage(c, snaps), snaps
 
 
@@ -56,4 +56,4 @@ def test_a_change_to_a_staged_input_is_found_and_does_not_reach_the_snapshot(tmp
 def test_a_repeated_name_is_refused(tmp_path, catalog, docs):
     c, stager, run, snaps = staged(tmp_path, catalog, docs)
     with pytest.raises(ValueError, match="repeated"):
-        InProcessStager().stage(c, [("x", snaps[0][1]), ("x", snaps[0][1])])
+        LocalBindStager().stage(c, [("x", snaps[0][1]), ("x", snaps[0][1])])

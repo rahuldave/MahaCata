@@ -18,8 +18,9 @@ The span receiver comes in Phase 6, and the `postgres` store in Phase 7. Neither
 - **Evidence:** the file `events.jsonl`, the folder `payloads/` and the file `manifest.json`, in `evidence/`.
 - **Store:** an object that keeps the evidence of runs. `FileStore` writes the files in each run folder, as provrun always has. `SqliteStore` also keeps every run in one SQLite file.
 - **Store URI:** the name of a store. `file` is the file store, and `sqlite:///evidence.db` is a SQLite file.
-- **Application:** a runnable program, agent suite or workflow registered in provcat's `apps` configuration (YAML or etcd) at `app://org/team/env/name`.
-- **Experiment:** a versioned folder in the catalog (`experiment://acme/risk/dev/credit/q`) holding `experiment.yaml`. It may belong to an application or stand alone, and may carry a freeform `type` tag for comparing runs.
+- **Project:** a cataloged agent suite, eval harness or workflow registered in provcat's `projects` configuration (YAML or etcd) at `project://org/team/env/name`.
+- **App (user-facing surface):** a 5-segment `app://org/team/env/project/app_name` instantiation stored in `provevi_apps`, linked to its owning project.
+- **Experiment:** a versioned folder in the catalog (`experiment://acme/risk/dev/credit/q`) holding `experiment.yaml`. It may belong to a project or stand alone, and may carry a freeform `type` tag for comparing runs.
 - **Agent class:** an agent's name in the org, domain and environment of its runs, such as `acme/demo/dev/revenue-question`. The store finds it in the runs.
 - **Agent version:** the SHA-256 of an agent's spec, without its `prompt` and its `inputs`, which are the task and not the agent.
 - **Parent run:** the run that started a run, as a workflow starts its steps.
@@ -103,12 +104,12 @@ How the store writes:
 
 | Table or view | What it holds |
 |---|---|
-| `provevi_runs` | One row for each run: its agent class and version, its app and app digest, its experiment and the experiment's pin, its parent run, actor, status, times, mode, folder, last hash, manifest, and where its bundle was committed. |
+| `provevi_runs` | One row for each run: its agent class and version, its project and project digest, its optional 5-segment `app_uri`, its experiment and the experiment's pin, its parent run, actor, status, times, mode, folder, last hash, manifest, and where its bundle was committed. |
 | `provevi_run_params` | The agent, backend, model, mode, tools and limits of a run. |
 | `provevi_agents` | One row for each agent class, with its first run. |
 | `provevi_agent_versions` | One row for each version of an agent class, with the backend, model, tools and limits, and its first run. |
-| `provevi_experiments` | One row for each experiment that a run named, with its optional `app_uri`, `exp_type` and first run. |
-| `provevi_experiment_versions` | One row for each version of an experiment that a run named, with its pin, its file's SHA-256, optional `app_uri`, `exp_type` and first run. |
+| `provevi_experiments` | One row for each experiment that a run named, with its optional `project_uri`, `exp_type` and first run. |
+| `provevi_experiment_versions` | One row for each version of an experiment that a run named, with its pin, its file's SHA-256, optional `project_uri`, `exp_type` and first run. |
 | `provevi_events` | Each event: its line, and its fields as columns, with the trace and span IDs. |
 | `provevi_event_refs` | Each URI that an event names. |
 | `provevi_payloads` | The SHA-256, size and place of each payload. |
@@ -139,9 +140,10 @@ The store answers questions across runs:
 | `runs_reading(uri)` | The runs that staged `uri` as an input, by its URI or by a pinned version of it. |
 | `runs_of_experiment(uri)` | The runs that named an experiment, by its URI or its name. A pinned URI gives the runs of that version. |
 | `runs_of_experiments(uris)` | The runs across multiple compatible experiments, ordered chronologically, after checking `experiments_compatible`. |
-| `runs_of_app(uri)` | The runs that named an application URI (directly or through an experiment version linked to that app). |
-| `experiments(app=None, exp_type=None)` | The experiments that runs named, optionally filtered by application URI or compatibility type, with their numbers of versions and runs. |
-| `comparable_experiments(uri)` | Other experiments in the store that share the same `app` or compatibility `type` as `uri`. |
+| `runs_of_project(uri)` | The runs that belong to a project URI (directly or through an experiment version linked to that project). |
+| `runs_of_app(uri)` | The runs that named a 5-segment user-facing app URI (`provevi_runs.app_uri`). |
+| `experiments(project=None, exp_type=None)` | The experiments that runs named, optionally filtered by project URI or compatibility type, with their numbers of versions and runs. |
+| `comparable_experiments(uri)` | Other experiments in the store that share the same `project` or compatibility `type` as `uri`. |
 | `experiment(uri)` | An experiment, with each version that runs reported and the runs of each. |
 | `runs_of_agent(name, version=None)` | The runs of an agent class, or of one version of it, by its SHA-256 or the start of it. |
 | `agents()` | The agent classes, with their numbers of versions and runs. |
@@ -168,7 +170,7 @@ description: Does a retrieval step raise accuracy on the revenue questions?
 inputs:
   - data+table://acme/risk/dev/evals/revenue
 metrics: [accuracy]
-app: app://acme/risk/dev/revenue-assistant
+project: project://acme/risk/dev/revenue-assistant
 type: revenue-qa
 ```
 
@@ -179,10 +181,9 @@ type: revenue-qa
 | `inputs` | The URIs that every run of the experiment reads, such as an eval set or a dataset. |
 | `metrics` | The names of the scores or metrics that each run reports. |
 | `project` | Optional `project://...` URI of the project this experiment serves. Omit for standalone experiments. |
-| `app` | Legacy alias for `project` accepting `app://...` URIs. |
 | `type` | Optional freeform string used as a compatibility tag. Two experiments with the same `project` or the same `type` have comparable runs (`experiments_compatible(a, b)`). |
 
-A file with another key is refused, and so is a single text where a list belongs. Writing `experiment.yaml` omits unset `app` and `type` fields, so manifests without them keep the same bytes and SHA-256.
+A file with another key is refused, and so is a single text where a list belongs. Writing `experiment.yaml` omits unset `project` and `type` fields, so manifests without them keep minimal bytes and hashes.
 
 `write_experiment(catalog, uri, experiment, message)` writes the file and commits the folder. It returns a `PinnedExperiment`, which holds the URI, the pin and the file's SHA-256. The pin is the URI with `?at=commit:...`. `read_experiment(catalog, uri)` reads the newest version, or the version that the URI's `?at=` names. Both go through the catalog's hooks. A store whose pin names no commit, such as a local folder, is refused.
 
@@ -196,13 +197,13 @@ The hash covers the agent's `settings`, so a changed key in them makes a new ver
 
 The copy in MLflow goes in the experiment that the run names, or else in one named for its agent class.
 
-## Cataloged applications
+## Projects, user-facing apps and profiles
 
-An application is registered in provcat's `apps` configuration section (YAML or etcd) under a logical URI such as `app://acme/risk/prod/revenue-assistant`. Its metadata stays in configuration, not in a data store, and it sits above experiments, agents and runs. [The design](provevi-design.md#an-application) explains how applications connect to default experiments, canary deploys and offline evals.
+Top-level workspaces are registered in provcat's `projects` configuration section (YAML or etcd) under a logical URI such as `project://acme/risk/prod/revenue-assistant`. Its metadata stays in configuration, not in a data store, and it sits above experiments, agents and runs.
 
 ```yaml
-apps:
-  "app://acme/risk/prod/revenue-assistant":
+projects:
+  "project://acme/risk/prod/revenue-assistant":
     kind: agent
     description: Revenue Q&A assistant over quarterly filings.
     owner: risk-ml@example.com
@@ -220,26 +221,20 @@ apps:
 | Key | What it holds |
 |---|---|
 | `kind` | `agent`, `eval`, `workflow` or `service`. |
-| `description` | Short summary of what the application does. It must not be empty. |
+| `description` | Short summary of what the project does. It must not be empty. |
 | `owner` | Optional owning team or email. |
 | `default_experiment` | Optional `experiment://` URI used for steady-state production runs when no explicit experiment is passed. |
 | `canary_experiments` | Optional list of active canary `experiment://` URIs compared against `default_experiment`. |
-| `experiments` | Optional list of eval or research `experiment://` URIs linked to this application. |
-| `agents` | Optional list of agent class names linked to this application. |
-| `entrypoint` | Optional single-line path to a script or run file that launches the application. |
-| `supports_online` | Optional boolean (`true` or `false`) for whether the application accepts an online mode. |
+| `experiments` | Optional list of eval or research `experiment://` URIs linked to this project. |
+| `agents` | Optional list of agent class names linked to this project. |
+| `entrypoint` | Optional single-line path to a script or run file that launches the project. |
+| `supports_online` | Optional boolean (`true` or `false`) for whether the project accepts an online mode. |
 
-A record with another key is refused, and so is a single text where a list belongs.
+A record with another key is refused, and so is a single text where a list belongs. `provevi.projects` provides `ProjectManifest`, `ProjectRecord`, `list_projects`, `read_project`, `write_project` and `delete_project` to read and update the `projects` section through `ConfigSource.save()`.
 
-`list_apps(source)` and `read_app(source, uri)` read validated `AppRecord` objects (holding the URI, canonical SHA-256, tenant scope and `AppManifest`) from a `Catalog`, a `ConfigSource` (`YamlConfig` or `EtcdConfig`) or a config dict. `write_app(source, uri, app, tenant=None)` and `delete_app(source, uri, tenant=None)` update the `apps` section through `ConfigSource.save()`.
+In SQLite Schema v6, `provevi_runs`, `provevi_experiments` and `provevi_experiment_versions` store `project_uri` and `project_sha256`. A separate `provevi_apps` table stores user-facing API-driven app instantiations linked 1-to-many under `project_uri` with 5-segment `app://org/team/env/project/app_name` URIs, `profile_uri`, `profile_pin`, `surfaces`, `entrypoints` and `status` (`draft`, `active`, `paused`, `retired`). `SqliteStore` provides `upsert_app`, `apps` (with optional `project_uri`, `status` and `profile_uri` filters), `app`, `delete_app`, `runs_of_project`, `runs_of_app`, `runs_of_profile`, `runs_of_model` and `model_usage`.
 
-## Projects, user-facing apps and profiles
-
-New work registers top-level workspaces under provcat's `projects` configuration section with URIs such as `project://acme/risk/prod/revenue-assistant`. `provevi.projects` provides `ProjectManifest`, `ProjectRecord`, `list_projects`, `read_project`, `write_project` and `delete_project`, and reads legacy `apps` entries for backward compatibility.
-
-In SQLite Schema v6, `provevi_runs`, `provevi_experiments` and `provevi_experiment_versions` store `project_uri` and `project_sha256`. A separate `provevi_apps` table stores user-facing API-driven app instantiations linked 1-to-many under `project_uri` with 5-segment `app://org/team/env/project/app_name` URIs, `profile_uri`, `profile_pin`, `surfaces`, `entrypoints` and `status` (`draft`, `active`, `paused`, `retired`). `SqliteStore` provides `upsert_app`, `apps` (with optional `project_uri`, `status` and `profile_uri` filters), `app`, `delete_app`, `runs_of_project`, `runs_of_profile`, `runs_of_model` and `model_usage`.
-
-Governance and runtime profiles live in the catalog under `profile://org/domain/env/name` as inheritable YAML files. `provevi.profiles` provides `resolve_profile`, `read_profile`, `read_profile_chain`, `write_profile` and `compile_profile_policy`. Resolution merges nested mappings recursively, records dotted `field_origins` and flags control loosening across sandbox, data, execution, tool and access rules. `ProfilePolicy` enforces `network_mode`, runtime isolation, allowed or denied models, backends, tools, URI schemes, MCP servers and agent limits.
+Governance and runtime profiles live in the catalog under `profile://org/domain/env/name` as inheritable YAML files. `provevi.profiles` provides `resolve_profile`, `read_profile`, `read_profile_chain`, `write_profile` and `compile_profile_policy`. Resolution merges nested mappings recursively, records dotted `field_origins` and flags control loosening across canonical sandbox (`sandbox.network_mode`, `sandbox.read_only_rootfs`), data (`data.db.read_only`, `data.db.max_rows`), execution, tool and access rules. `ProfilePolicy` enforces `network_mode`, runtime isolation, allowed or denied models, backends, tools, URI schemes, MCP servers and agent limits.
 
 ## Check a telemetry policy
 
@@ -516,7 +511,7 @@ The feed is a list of items, each a JSON object with a `type` and `n`, its numbe
 `shown_at(event, level, record=None)` gives the `event` item of one event, or `None` when the level is `None`:
 
 - Below `bodies`, the item keeps only the data under keys that hold names or counts, such as `model`, `status`, `sha256` and `input_tokens`. Any other key stays out. It may hold what a person or a model wrote, such as a note's text, a purpose or a file's name.
-- At `names`, a listed key's value shows if it passes `plain_attribute` with `RUN_MODEL_KEYS`. A run's `parent_run`, `app_sha256` and `experiment_type` are among the listed keys. Its `experiment` and `experiment_pin` show if `plain_experiment` says so. It lets through only an `experiment://` URI of plain parts, with no selector or with `?at=commit:` and a hash. So a URI that names a branch stays out. Its `app` and `experiment_app` show if `plain_app` says so, letting through only an `app://` URI of plain parts with no selector. The component and the actor show if each is a plain name. A library span's attributes are cut as for any destination, and its name shows if `plain_span_name` says so.
+- At `names`, a listed key's value shows if it passes `plain_attribute` with `RUN_MODEL_KEYS`. A run's `parent_run`, `project_sha256` and `experiment_type` are among the listed keys. Its `experiment` and `experiment_pin` show if `plain_experiment` says so. It lets through only an `experiment://` URI of plain parts, with no selector or with `?at=commit:` and a hash. So a URI that names a branch stays out. Its `project`, `experiment_project` and `app_instance` show if `plain_project` or `plain_app` says so, letting through only a `project://` or `app://` URI of plain parts with no selector. The component and the actor show if each is a plain name. A library span's attributes are cut as for any destination, and its name shows if `plain_span_name` says so.
 - `usage` adds the counts and timings, such as token counts, and the usage attributes of a library's span. A mapping among them shows only if each of its keys is a plain name.
 - `bodies` adds all the data, the refs, the component and the actor. With `record`, it adds the payload too.
 

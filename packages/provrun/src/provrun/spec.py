@@ -20,7 +20,7 @@ from provevi.telemetry import load_yaml
 from .context import check_scheme, check_segment
 from .errors import RunFileError, RunSettingError
 
-__all__ = ["AgentSpec", "InputSpec", "RunFile", "RunSettings", "RunSpec", "StagedInput"]
+__all__ = ["AgentSpec", "InputSpec", "RunFile", "RunSettings", "RunSpec", "StagedInput", "build_rerun_spec"]
 
 # A setting with one of these words in its name can carry a credential, for
 # example extra_headers with an API key. The spec goes into the evidence, so
@@ -186,6 +186,8 @@ def _check_named_uri(value: Any, label: str, scheme: str, where: str) -> str:
         raise RunFileError(f"{where}: {label} must not carry a ?at= selector")
     if not parsed.authority or not parsed.segments:
         raise RunFileError(f"{where}: {label} must include an org and name")
+    if scheme == "app" and len(parsed.segments) != 4:
+        raise RunFileError(f"{where}: {label} must be a 5-segment app://org/team/env/project/app_name URI")
     return str(parsed)
 
 
@@ -307,7 +309,7 @@ class RunFile:
     agent: AgentSpec  # The agent section
     telemetry: dict | None = None  # The telemetry section, which narrows the operator's policy
     experiment: str | None = None  # The experiment the run belongs to, experiment://org/team/env/project/name
-    app: str | None = None  # Optional user-facing app:// URI (or legacy project app:// URI)
+    app: str | None = None  # Optional 5-segment user-facing app://org/team/env/project/app_name URI
     project: str | None = None  # Optional cataloged project URI, project://org/team/env/name
 
     @classmethod
@@ -348,3 +350,140 @@ class RunFile:
         when the run starts."""
         run, agent, telemetry, experiment, app, project = _read_run_file(Path(path))
         return cls(RunSettings.from_dict(run, f"{path}: the run section"), agent, telemetry, experiment, app, project)
+
+
+def build_rerun_spec(
+    store: Any,  # Open provevi EvidenceStore (SqliteStore or FileStore)
+    run_id: str,  # Recorded leaf run ID to reconstruct a run file from
+    *,
+    runs_dir: Path | None = None,  # Runs root folder when store is not a SqliteStore
+    actor_override: str | None = None,  # Optional actor string replacing the original run's actor
+    org_fallback: str = "default",  # Fallback org when missing from recorded run_created data
+) -> dict[str, Any]:  # Validated plain run-file mapping ready for RunFile.from_dict or YAML export
+    """Reconstruct a validated ``RunFile`` mapping from a recorded run's ``run_created`` event."""
+    from provevi import EvidenceEvent, ProveviError, SqliteStore, find_run
+    from provevi.store import FolderRecord
+
+    row: dict[str, Any] | None = None
+    staged_inputs: list[dict[str, Any]] = []
+    if isinstance(store, SqliteStore):
+        row = store.run(run_id)
+        if row is None:
+            raise ProveviError(f"no run {run_id!r} in evidence store")
+        if row.get("run_kind") == "dag":
+            raise ProveviError(f"run {run_id!r} is a DAG coordinator run; specify a leaf run ID")
+        record = store.read_run(run_id)
+        staged_inputs = store.inputs(run_id)
+    else:
+        folder = find_run(run_id, runs_dir)
+        ev_dir = folder / "evidence" if (folder / "evidence").is_dir() else folder
+        record = FolderRecord(ev_dir)
+
+    created_ev: EvidenceEvent | None = None
+    event_inputs: list[dict[str, Any]] = []
+    bundle_uri: str | None = row.get("bundle_uri") if row is not None else None
+    for line in record.lines():
+        try:
+            ev = EvidenceEvent.from_line(line)
+        except (ValueError, TypeError):
+            continue
+        if ev.type == "run_created" and created_ev is None:
+            created_ev = ev
+        elif ev.type == "input_staged":
+            if ev.data.get("role") == "skill" or str(ev.data.get("agent_path") or "").startswith("/skills/"):
+                continue
+            refs = list(ev.refs or [])
+            event_inputs.append(
+                {
+                    "uri": refs[0] if len(refs) >= 1 else None,
+                    "pinned": refs[1] if len(refs) >= 2 else None,
+                    "agent_path": ev.data.get("agent_path"),
+                }
+            )
+        elif ev.type in ("run_completed", "run_failed", "bundle_written") and bundle_uri is None:
+            b = ev.data.get("bundle")
+            if isinstance(b, str) and "://" in b:
+                bundle_uri = b
+
+    if created_ev is None:
+        raise ProveviError(f"run {run_id!r} has no run_created event")
+    d = created_ev.data
+    if d.get("run_kind") == "dag":
+        raise ProveviError(f"run {run_id!r} is a DAG coordinator run; specify a leaf run ID")
+    spec_dict = d.get("spec") if isinstance(d.get("spec"), dict) else {}
+    params = (row.get("params") or {}) if row is not None else {}
+    run_env = str(d.get("env") or (row.get("env") if row else None) or "dev")
+
+    raw_inputs = staged_inputs if staged_inputs else event_inputs
+    rerun_inputs: list[dict[str, Any]] = []
+    for inp in raw_inputs:
+        agent_path = str(inp.get("agent_path") or "")
+        if agent_path.startswith("/skills/"):
+            continue
+        logical_uri = inp.get("uri")
+        pinned_uri = inp.get("pinned")
+        chosen_uri = (pinned_uri or logical_uri) if run_env == "dev" else logical_uri
+        if not isinstance(chosen_uri, str) or not chosen_uri:
+            continue
+        entry: dict[str, Any] = {"uri": chosen_uri}
+        if agent_path:
+            entry["name"] = Path(agent_path).name
+        rerun_inputs.append(entry)
+    if not rerun_inputs and isinstance(spec_dict.get("inputs"), list):
+        for orig in spec_dict["inputs"]:
+            if isinstance(orig, dict) and isinstance(orig.get("uri"), str):
+                entry = {"uri": orig["uri"]}
+                if orig.get("name"):
+                    entry["name"] = orig["name"]
+                rerun_inputs.append(entry)
+            elif isinstance(orig, str):
+                rerun_inputs.append({"uri": orig})
+
+    agent_section: dict[str, Any] = {
+        "name": spec_dict.get("name") or d.get("agent") or params.get("agent") or "agent",
+        "backend": spec_dict.get("backend") or d.get("backend") or params.get("backend") or "litellm",
+        "model": spec_dict.get("model") or params.get("model") or "gpt-4o-mini",
+        "prompt": spec_dict.get("prompt") or "",
+        "instructions": spec_dict.get("instructions") or "",
+        "inputs": rerun_inputs,
+        "tools": list(spec_dict.get("tools") or []),
+        "settings": dict(spec_dict.get("settings") or {}),
+        "limits": dict(spec_dict.get("limits") or {}),
+        "stream": bool(spec_dict.get("stream", False)),
+    }
+    if spec_dict.get("skills"):
+        agent_section["skills"] = list(spec_dict["skills"])
+    if spec_dict.get("output_schema") is not None:
+        agent_section["output_schema"] = dict(spec_dict["output_schema"])
+
+    run_section: dict[str, Any] = {
+        "org": str(d.get("org") or (row.get("org") if row else None) or org_fallback),
+        "domain": str(d.get("domain") or (row.get("domain") if row else None) or "default"),
+        "env": run_env,
+        "actor": str(actor_override or created_ev.actor or (row.get("actor") if row else None) or "local"),
+    }
+    if isinstance(bundle_uri, str) and "://" in bundle_uri:
+        scheme = bundle_uri.split("://", 1)[0]
+        if scheme != "file":
+            run_section["bundle_scheme"] = scheme
+    prof_pin = d.get("profile_pin") or (row.get("profile_pin") if row else None)
+    if isinstance(prof_pin, str) and prof_pin.startswith("profile://"):
+        run_section["profile_pin"] = prof_pin
+
+    run_file_doc: dict[str, Any] = {"run": run_section, "agent": agent_section}
+    proj_uri = d.get("project") or (row.get("project_uri") if row else None)
+    app_inst = d.get("app_instance") or (row.get("app_uri") if row else None)
+    if isinstance(proj_uri, str) and proj_uri.startswith("project://"):
+        run_file_doc["project"] = proj_uri
+    if isinstance(app_inst, str) and app_inst.startswith("app://"):
+        run_file_doc["app"] = app_inst
+
+    exp_pin = d.get("experiment_pin") or (row.get("experiment_pin") if row else None)
+    exp_raw = d.get("experiment") or (row.get("experiment_id") if row else None)
+    if isinstance(exp_pin, str) and exp_pin.startswith("experiment://"):
+        run_file_doc["experiment"] = exp_pin
+    elif isinstance(exp_raw, str) and exp_raw:
+        run_file_doc["experiment"] = exp_raw if exp_raw.startswith("experiment://") else f"experiment://{exp_raw}"
+
+    RunFile.from_dict(run_file_doc, where=f"rerun-spec({run_id})")
+    return run_file_doc

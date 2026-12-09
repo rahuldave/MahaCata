@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import inspect
 import json
 import os
 import re
@@ -252,6 +251,32 @@ def _assert_bundle_scheme_confined(cat: Catalog, rf: RunFile) -> None:
     _assert_uri_confined(cat, f"{probe}/evidence/events.jsonl")
 
 
+def _resolve_owner_project_uri(
+    project_uri: str | None,
+    app_uri: str | None,
+    store: SqliteStore | None = None,
+) -> str | None:
+    """Return the owning ``project://`` URI from ``project_uri`` or a 5-segment ``app://`` URI."""
+    if isinstance(project_uri, str) and project_uri.strip():
+        return project_uri.strip()
+    if not isinstance(app_uri, str) or not app_uri.strip():
+        return None
+    from provcat import parse
+
+    try:
+        parsed = parse(app_uri.strip())
+    except UriError:
+        return None
+    if parsed.scheme != "app" or not parsed.authority or len(parsed.segments) != 4:
+        return None
+    canon_app = str(parsed.without_selector()).rstrip("/")
+    if isinstance(store, SqliteStore):
+        app_row = store.app(canon_app)
+        if app_row is not None and isinstance(app_row.get("project_uri"), str) and app_row["project_uri"].strip():
+            return app_row["project_uri"].strip()
+    return f"project://{parsed.authority}/{'/'.join(parsed.segments[:3])}"
+
+
 def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | None = None) -> None:
     """Raise ProvuiError if any URI or bundle_scheme in rf targets an unrooted host file:// store."""
     _assert_bundle_scheme_confined(cat, rf)
@@ -493,14 +518,17 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
     )
 
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+    evidence_store = SqliteStore(Path(args.evidence_db), create=True) if args.evidence_db else None
     inherited_exp: str | None = None
-    owner_uri = rf.project or rf.app
-    if owner_uri and rf.experiment is None:
+    owner_project = _resolve_owner_project_uri(rf.project, rf.app, evidence_store)
+    if owner_project and rf.experiment is None:
         try:
-            inherited_exp = read_project(catalog, owner_uri).project.default_experiment
+            inherited_exp = read_project(catalog, owner_project).project.default_experiment
         except (ProveviError, UriError, ConfigError, StoreError, NotFound):
             inherited_exp = None
     try:
+        if owner_project:
+            _assert_uri_confined(catalog, owner_project)
         _assert_run_file_confined(catalog, rf, inherited_exp=inherited_exp)
         if profile_pin:
             _assert_uri_confined(catalog, profile_pin)
@@ -514,7 +542,6 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
             error_message=str(exc),
         )
         return 1
-    evidence_store = SqliteStore(Path(args.evidence_db), create=True) if args.evidence_db else None
 
     run_kwargs: dict[str, Any] = {
         "catalog": catalog,
@@ -736,17 +763,24 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         return 1
 
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
-    eff_owner = spec_doc.get("project_uri") or spec.project or spec_doc.get("app_uri") or spec.app
+    evidence_store = SqliteStore(Path(args.evidence_db), create=True)
+    owner_project = _resolve_owner_project_uri(
+        spec_doc.get("project_uri") or spec.project,
+        spec_doc.get("app_uri") or spec.app,
+        evidence_store,
+    )
     inherited_exp: str | None = None
-    if eff_owner and spec.experiment is None:
+    if owner_project and spec.experiment is None:
         try:
-            inherited_exp = read_project(catalog, eff_owner).project.default_experiment
+            inherited_exp = read_project(catalog, owner_project).project.default_experiment
         except (ProveviError, UriError, ConfigError, StoreError, NotFound):
             inherited_exp = None
     profile_pin: str | None = (
         spec_doc.get("profile_pin") or getattr(spec.settings, "profile_pin", None) or getattr(spec, "profile_pin", None)
     )
     try:
+        if owner_project:
+            _assert_uri_confined(catalog, owner_project)
         _assert_sweep_confined(
             catalog,
             spec,
@@ -765,8 +799,6 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
             error_message=str(exc),
         )
         return 1
-
-    evidence_store = SqliteStore(Path(args.evidence_db), create=True)
     worker_paths = (
         args.evidence_db,
         Path(args.evidence_db).parent,
@@ -798,15 +830,13 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         "mode": spec_doc.get("mode"),
         "bundle_scheme": spec_doc.get("bundle_scheme"),
         "store": evidence_store,
-        "project": eff_owner if eff_owner and eff_owner.startswith("project://") else None,
-        "app": eff_owner if eff_owner and eff_owner.startswith("app://") else None,
+        "project": owner_project,
+        "app": spec_doc.get("app_uri") or spec.app,
         "skip_existing": spec_doc.get("skip_existing"),
         "on_cell": _emit_cell,
     }
     if profile_pin:
-        sig_params = inspect.signature(run_sweep).parameters
-        if "profile_pin" in sig_params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
-            sweep_kwargs["profile_pin"] = profile_pin
+        sweep_kwargs["profile_pin"] = profile_pin
 
     task = asyncio.create_task(run_sweep(spec, **sweep_kwargs))
     cancelled = False

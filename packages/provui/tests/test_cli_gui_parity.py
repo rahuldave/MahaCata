@@ -417,7 +417,7 @@ def test_cli_to_gui_autovisibility_end_to_end(
             assert r_runs.status_code == 200
             assert any(r["run_id"] == single_run_id for r in r_runs.json()["runs"])
 
-            # Delete local run folder and verify POST /api/v1/runs/{id}/verify STILL succeeds via pinned_bundle!
+            # Delete local run folder and verify /api/v1/evidence/runs/{id}/verify STILL succeeds via pinned_bundle!
             run_dir = runs_root / single_run_id
             for root_p, dirs, files in os.walk(run_dir):
                 os.chmod(root_p, stat.S_IRWXU)
@@ -426,9 +426,10 @@ def test_cli_to_gui_autovisibility_end_to_end(
                 for f in files:
                     os.chmod(Path(root_p) / f, stat.S_IRWXU)
             shutil.rmtree(run_dir)
-            r_verify = client.post(f"/api/v1/runs/{single_run_id}/verify", headers=headers)
+            r_verify = client.post(f"/api/v1/evidence/runs/{single_run_id}/verify", headers=headers)
             assert r_verify.status_code == 200
             assert r_verify.json()["ok"] is True
+            assert client.post(f"/api/v1/runs/{single_run_id}/verify", headers=headers).status_code == 404
 
             # Verify bound run appears on GET /api/v1/profiles/show!
             r_prof_show = client.get("/api/v1/profiles/show", params={"uri": profile_uri}, headers=headers)
