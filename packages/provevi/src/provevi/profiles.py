@@ -24,10 +24,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AUTHORITY_LEVELS",
+    "NETWORK_MODES",
     "OVERRIDE_POLICIES",
     "ProfileChainNode",
     "ProfileChainResult",
+    "ProfilePolicy",
     "ProfileResolution",
+    "compile_profile_policy",
     "read_profile",
     "read_profile_chain",
     "resolve_profile",
@@ -43,6 +46,9 @@ AUTHORITY_LEVELS: tuple[str, ...] = (
     "L4_APPROVED_HIGH_IMPACT_ACTION",
     "L5_AUTONOMOUS_HIGH_IMPACT",
 )
+
+#: Ordered network isolation modes from strictest (none) to loosest (host).
+NETWORK_MODES: tuple[str, ...] = ("none", "internal", "host")
 
 #: Supported inheritance override modes on a base or child profile.
 OVERRIDE_POLICIES: tuple[str, ...] = ("strict", "additive", "replace_allowed")
@@ -113,13 +119,33 @@ def _validate_profile_doc(doc: Any, where: str) -> dict[str, Any]:
     return copy.deepcopy(dict(doc))
 
 
+def _nested_get(doc: Mapping[str, Any], path: tuple[str, ...]) -> tuple[bool, Any]:
+    """Fetch a nested key path from doc, returning (present, value)."""
+    cur: Any = doc
+    for part in path:
+        if not isinstance(cur, Mapping) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
 def _check_control_loosening(
     parent: Mapping[str, Any],
     resolved: Mapping[str, Any],
 ) -> list[str]:
     """Return human-readable warnings for any safety control loosened relative to parent."""
     warnings: list[str] = []
-    for guarded_sec in ("authority", "surfaces", "access", "sandbox", "human_in_loop", "evidence"):
+    for guarded_sec in (
+        "authority",
+        "surfaces",
+        "access",
+        "sandbox",
+        "human_in_loop",
+        "evidence",
+        "data",
+        "execution",
+        "tools",
+    ):
         if isinstance(parent.get(guarded_sec), Mapping) and not isinstance(resolved.get(guarded_sec), Mapping):
             warnings.append(f"{guarded_sec} mapping was replaced or cleared ({resolved.get(guarded_sec)!r})")
     p_auth = parent.get("authority") if isinstance(parent.get("authority"), Mapping) else {}
@@ -132,21 +158,145 @@ def _check_control_loosening(
     elif p_lvl in AUTHORITY_LEVELS and r_lvl is None and isinstance(resolved.get("authority"), Mapping):
         warnings.append(f"authority.default_level cleared from {p_lvl}")
 
-    bool_rules = (
-        ("surfaces", "external_facing_allowed", True),
-        ("access", "ambient_credentials_allowed", True),
-        ("access", "access_broker_required", False),
-        ("sandbox", "required_by_default", False),
-        ("evidence", "bundle_required", False),
+    bool_rules: tuple[tuple[tuple[str, ...], bool], ...] = (
+        (("surfaces", "external_facing_allowed"), True),
+        (("access", "ambient_credentials_allowed"), True),
+        (("access", "access_broker_required"), False),
+        (("sandbox", "required_by_default"), False),
+        (("sandbox", "read_only_rootfs"), False),
+        (("sandbox", "allow_privileged"), True),
+        (("sandbox", "per_node_isolation"), False),
+        (("evidence", "bundle_required"), False),
+        (("data", "read_only"), False),
+        (("data", "db", "read_only"), False),
     )
-    for sec, key, looser_val in bool_rules:
-        p_sec = parent.get(sec) if isinstance(parent.get(sec), Mapping) else {}
-        r_sec = resolved.get(sec) if isinstance(resolved.get(sec), Mapping) else {}
-        if key in p_sec and p_sec[key] != looser_val:
-            if key in r_sec and r_sec[key] == looser_val:
-                warnings.append(f"{sec}.{key} loosened from {p_sec[key]!r} to {r_sec[key]!r}")
-            elif key in r_sec and r_sec[key] is None:
-                warnings.append(f"{sec}.{key} cleared from {p_sec[key]!r}")
+    for path, looser_val in bool_rules:
+        dotted = ".".join(path)
+        p_ok, p_val = _nested_get(parent, path)
+        if not p_ok or p_val == looser_val or p_val is None:
+            continue
+        r_ok, r_val = _nested_get(resolved, path)
+        if not r_ok or r_val is None:
+            if isinstance(resolved.get(path[0]), Mapping):
+                warnings.append(f"{dotted} cleared from {p_val!r}")
+        elif r_val == looser_val:
+            warnings.append(f"{dotted} loosened from {p_val!r} to {r_val!r}")
+
+    for net_path in (("sandbox", "network_mode"), ("sandbox", "network", "mode")):
+        p_ok, p_net = _nested_get(parent, net_path)
+        if p_ok and p_net in NETWORK_MODES:
+            r_ok, r_net = _nested_get(resolved, net_path)
+            dotted = ".".join(net_path)
+            if not r_ok or r_net is None:
+                if isinstance(resolved.get("sandbox"), Mapping):
+                    warnings.append(f"{dotted} cleared from {p_net!r}")
+            elif r_net in NETWORK_MODES and NETWORK_MODES.index(r_net) > NETWORK_MODES.index(p_net):
+                warnings.append(f"{dotted} loosened from {p_net!r} to {r_net!r}")
+    # Also flag cross-alias loosening when child adds an alias key with a looser value.
+    p_net_vals = [
+        v
+        for p in (("sandbox", "network_mode"), ("sandbox", "network", "mode"))
+        if (ok := _nested_get(parent, p))[0] and ok[1] in NETWORK_MODES
+        for v in (ok[1],)
+    ]
+    if p_net_vals:
+        strictest_p_net = min(p_net_vals, key=NETWORK_MODES.index)
+        for alias_path in (("sandbox", "network_mode"), ("sandbox", "network", "mode")):
+            p_had, _ = _nested_get(parent, alias_path)
+            r_ok, r_net = _nested_get(resolved, alias_path)
+            if (
+                not p_had
+                and r_ok
+                and r_net in NETWORK_MODES
+                and NETWORK_MODES.index(r_net) > NETWORK_MODES.index(strictest_p_net)
+            ):
+                warnings.append(f"{'.'.join(alias_path)} loosened from {strictest_p_net!r} to {r_net!r}")
+
+    p_ro_vals = [
+        ok[1]
+        for p in (("data", "read_only"), ("data", "db", "read_only"))
+        if (ok := _nested_get(parent, p))[0] and isinstance(ok[1], bool)
+    ]
+    if True in p_ro_vals:
+        for alias_path in (("data", "read_only"), ("data", "db", "read_only")):
+            p_had, _ = _nested_get(parent, alias_path)
+            r_ok, r_val = _nested_get(resolved, alias_path)
+            if not p_had and r_ok and r_val is False:
+                warnings.append(f"{'.'.join(alias_path)} loosened from True to False")
+
+    cap_paths = (
+        ("data", "max_rows"),
+        ("data", "db", "max_rows"),
+        ("execution", "max_timeout"),
+        ("execution", "max_request_limit"),
+    )
+    for cap_path in cap_paths:
+        p_ok, p_cap = _nested_get(parent, cap_path)
+        if p_ok and isinstance(p_cap, (int, float)) and not isinstance(p_cap, bool):
+            r_ok, r_cap = _nested_get(resolved, cap_path)
+            dotted = ".".join(cap_path)
+            if not r_ok or r_cap is None:
+                if isinstance(resolved.get(cap_path[0]), Mapping):
+                    warnings.append(f"{dotted} cleared from {p_cap!r}")
+            elif isinstance(r_cap, (int, float)) and not isinstance(r_cap, bool) and r_cap > p_cap:
+                warnings.append(f"{dotted} raised from {p_cap!r} to {r_cap!r}")
+    p_row_caps = [
+        ok[1]
+        for p in (("data", "max_rows"), ("data", "db", "max_rows"))
+        if (ok := _nested_get(parent, p))[0] and isinstance(ok[1], (int, float)) and not isinstance(ok[1], bool)
+    ]
+    if p_row_caps:
+        strictest_rows = min(p_row_caps)
+        for alias_path in (("data", "max_rows"), ("data", "db", "max_rows")):
+            p_had, _ = _nested_get(parent, alias_path)
+            r_ok, r_cap = _nested_get(resolved, alias_path)
+            if (
+                not p_had
+                and r_ok
+                and isinstance(r_cap, (int, float))
+                and not isinstance(r_cap, bool)
+                and r_cap > strictest_rows
+            ):
+                warnings.append(f"{'.'.join(alias_path)} raised from {strictest_rows!r} to {r_cap!r}")
+
+    allowlist_paths = (
+        ("tools", "allowed_tools"),
+        ("execution", "allowed_models"),
+        ("execution", "allowed_backends"),
+        ("access", "allowed_schemes"),
+        ("access", "allowed_mcp_servers"),
+    )
+    for list_path in allowlist_paths:
+        p_ok, p_items = _nested_get(parent, list_path)
+        if p_ok and isinstance(p_items, list) and p_items:
+            r_ok, r_items = _nested_get(resolved, list_path)
+            dotted = ".".join(list_path)
+            if not r_ok or not isinstance(r_items, list) or not r_items:
+                if isinstance(resolved.get(list_path[0]), Mapping):
+                    warnings.append(f"{dotted} allowlist cleared from {p_items!r}")
+            else:
+                added = [item for item in r_items if item not in p_items]
+                if added:
+                    warnings.append(f"{dotted} allowlist widened with {added!r}")
+
+    denylist_paths = (
+        ("tools", "denied_tools"),
+        ("execution", "denied_models"),
+        ("access", "denied_schemes"),
+    )
+    for deny_path in denylist_paths:
+        p_ok, p_items = _nested_get(parent, deny_path)
+        if p_ok and isinstance(p_items, list) and p_items:
+            r_ok, r_items = _nested_get(resolved, deny_path)
+            dotted = ".".join(deny_path)
+            if not r_ok or not isinstance(r_items, list):
+                if isinstance(resolved.get(deny_path[0]), Mapping):
+                    warnings.append(f"{dotted} denylist cleared from {p_items!r}")
+            else:
+                removed = [item for item in p_items if item not in r_items]
+                if removed:
+                    warnings.append(f"{dotted} denylist dropped {removed!r}")
+
     return warnings
 
 
@@ -209,23 +359,53 @@ class ProfileResolution:
         }
 
 
+def _record_leaf_origins(prefix: str, value: Any, status: str, origins: dict[str, str]) -> None:
+    """Recursively record dotted leaf paths in field_origins."""
+    if isinstance(value, Mapping) and value:
+        for k, v in value.items():
+            sub = f"{prefix}.{k}" if prefix else str(k)
+            _record_leaf_origins(sub, v, status, origins)
+    elif prefix:
+        origins[prefix] = status
+
+
+def _deep_merge_section(
+    sec: str,
+    prefix: str,
+    p_val: dict[str, Any],
+    c_val: Mapping[str, Any],
+    *,
+    policy: str,
+    origins: dict[str, str],
+) -> None:
+    """Recursively merge child mapping c_val into parent mapping p_val while enforcing strict rules."""
+    for k, v in c_val.items():
+        dotted = f"{prefix}.{k}"
+        if policy == "strict" and sec == "inheritance" and k == "override_policy" and v != "strict":
+            raise ProveviError("strict parent profile forbids weakening inheritance.override_policy")
+        if k in p_val and isinstance(p_val[k], dict) and isinstance(v, Mapping):
+            _deep_merge_section(sec, dotted, p_val[k], v, policy=policy, origins=origins)
+            continue
+        if policy == "strict" and k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
+            raise ProveviError(f"strict parent profile forbids overriding {dotted}")
+        status = "overridden" if k in p_val else "added"
+        p_val[k] = copy.deepcopy(v)
+        _record_leaf_origins(dotted, v, status, origins)
+
+
 def resolve_profile(
     child_doc: Mapping[str, Any],  # Child (or standalone base) profile mapping
     parent_doc: Mapping[str, Any] | None = None,  # Optional parent profile mapping to inherit from
     *,
     parent_uri: str | None = None,  # Optional parent profile URI for metadata
 ) -> ProfileResolution:  # Resolved profile with origins and warnings
-    """Merge a child profile over an optional parent profile and emit a resolution report."""
+    """Recursively merge a child profile over an optional parent profile and emit a resolution report."""
     child = _validate_profile_doc(child_doc, "child profile")
     origins: dict[str, str] = {}
 
     if parent_doc is None:
         for sec, val in child.items():
-            if isinstance(val, Mapping):
-                for k in val:
-                    origins[f"{sec}.{k}"] = "added"
-            else:
-                origins[sec] = "added"
+            _record_leaf_origins(sec, val, "added", origins)
         raw_bytes = yaml.safe_dump(child, sort_keys=False, allow_unicode=True).encode("utf-8")
         return ProfileResolution(
             resolved=child,
@@ -242,36 +422,36 @@ def resolve_profile(
 
     merged = copy.deepcopy(parent)
     for sec, val in parent.items():
-        if isinstance(val, Mapping):
-            for k in val:
-                origins[f"{sec}.{k}"] = "inherited"
-        else:
-            origins[sec] = "inherited"
+        _record_leaf_origins(sec, val, "inherited", origins)
 
     for sec, c_val in child.items():
         if sec not in merged:
             merged[sec] = copy.deepcopy(c_val)
-            if isinstance(c_val, Mapping):
-                for k in c_val:
-                    origins[f"{sec}.{k}"] = "added"
-            else:
-                origins[sec] = "added"
+            _record_leaf_origins(sec, c_val, "added", origins)
             continue
         p_val = merged[sec]
-        if isinstance(p_val, Mapping) and isinstance(c_val, Mapping):
-            for k, v in c_val.items():
-                if policy == "strict":
-                    if sec == "inheritance" and k == "override_policy" and v != "strict":
-                        raise ProveviError("strict parent profile forbids weakening inheritance.override_policy")
-                    if k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
-                        raise ProveviError(f"strict parent profile forbids overriding {sec}.{k}")
-                origins[f"{sec}.{k}"] = "overridden" if k in p_val else "added"
-                merged[sec][k] = copy.deepcopy(v)
+        if isinstance(p_val, dict) and isinstance(c_val, Mapping):
+            _deep_merge_section(sec, sec, p_val, c_val, policy=policy, origins=origins)
         else:
             if policy == "strict" and sec != "metadata" and c_val != p_val:
                 raise ProveviError(f"strict parent profile forbids overriding {sec}")
             merged[sec] = copy.deepcopy(c_val)
             origins[sec] = "overridden"
+
+    if policy == "strict":
+        alias_groups: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+            (("sandbox", "network_mode"), ("sandbox", "network", "mode")),
+            (("data", "read_only"), ("data", "db", "read_only")),
+            (("data", "max_rows"), ("data", "db", "max_rows")),
+        )
+        for path_a, path_b in alias_groups:
+            for p_path, c_path in ((path_a, path_b), (path_b, path_a)):
+                p_ok, p_val_a = _nested_get(parent, p_path)
+                c_ok, c_val_b = _nested_get(child, c_path)
+                if p_ok and c_ok and c_val_b != p_val_a:
+                    raise ProveviError(
+                        f"strict parent profile forbids overriding {'.'.join(p_path)} via alias {'.'.join(c_path)}"
+                    )
 
     warnings = tuple(_check_control_loosening(parent, merged))
     raw_bytes = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True).encode("utf-8")
@@ -281,6 +461,333 @@ def resolve_profile(
         warnings=warnings,
         sha256=sha256_bytes(raw_bytes),
         parent_uri=parent_uri,
+    )
+
+
+def _as_bool_opt(doc: Mapping[str, Any], path: tuple[str, ...], default: bool) -> bool:
+    """Validate an optional boolean field at path or return default."""
+    present, val = _nested_get(doc, path)
+    if not present or val is None:
+        return default
+    if not isinstance(val, bool):
+        raise ProveviError(f"profile {'.'.join(path)} must be true or false, not {val!r}")
+    return val
+
+
+def _as_str_tuple(doc: Mapping[str, Any], path: tuple[str, ...]) -> tuple[str, ...]:
+    """Validate an optional list of non-empty strings at path."""
+    present, val = _nested_get(doc, path)
+    if not present or val is None:
+        return ()
+    if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+        raise ProveviError(f"profile {'.'.join(path)} must be a list of non-empty strings")
+    return tuple(x.strip() for x in val)
+
+
+def _as_pos_int_opt(doc: Mapping[str, Any], path: tuple[str, ...]) -> int | None:
+    """Validate an optional positive integer field at path."""
+    present, val = _nested_get(doc, path)
+    if not present or val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ProveviError(f"profile {'.'.join(path)} must be a positive integer, not {val!r}")
+    return val
+
+
+def _as_pos_float_opt(doc: Mapping[str, Any], path: tuple[str, ...]) -> float | None:
+    """Validate an optional positive number field at path."""
+    present, val = _nested_get(doc, path)
+    if not present or val is None:
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0:
+        raise ProveviError(f"profile {'.'.join(path)} must be a positive number, not {val!r}")
+    return float(val)
+
+
+def _canonical_model_folder(raw: str) -> tuple[str, str | None]:
+    """Return ``(canonical_ref, canonical_selector)`` for model:// URI matching."""
+    text = raw.strip()
+    if not text.startswith("model://"):
+        return text, None
+    from provcat import UriError, parse
+
+    try:
+        parsed = parse(text)
+        base = str(parsed.without_selector()).rstrip("/")
+        sel = str(parsed.selector) if parsed.selector is not None else None
+    except UriError:
+        base_part, sep, query = text.partition("?")
+        base = base_part.rstrip("/")
+        sel = query if sep else None
+    if base.lower().endswith("/model.yaml"):
+        base = base[: -len("/model.yaml")]
+    return base, sel
+
+
+def _model_matches_entry(candidate: str, entry: str) -> bool:
+    """Return True if candidate model ID or model:// URI matches a policy allow/deny entry."""
+    cand = candidate.strip()
+    ent = entry.strip()
+    if cand == ent:
+        return True
+    if not (cand.startswith("model://") and ent.startswith("model://")):
+        return False
+    cand_base, cand_sel = _canonical_model_folder(cand)
+    ent_base, ent_sel = _canonical_model_folder(ent)
+    if cand_base != ent_base:
+        return False
+    return ent_sel is None or cand_sel == ent_sel
+
+
+def _check_model_uri_preread(policy: ProfilePolicy, model_uri: str) -> None:
+    """Fail fast before reading model.yaml if model_uri is denied or outside a URI-only allowlist."""
+    if any(_model_matches_entry(model_uri, denied) for denied in policy.denied_models):
+        raise ProveviError(f"profile policy denies model {model_uri!r}")
+    if policy.allowed_models and all(a.strip().startswith("model://") for a in policy.allowed_models):
+        if not any(_model_matches_entry(model_uri, allowed) for allowed in policy.allowed_models):
+            raise ProveviError(f"profile policy forbids model {model_uri!r}; allowed: {list(policy.allowed_models)}")
+
+
+@dataclass(frozen=True)
+class ProfilePolicy:
+    """Compiled runtime and governance policy enforced by Orchestrator, ResourceBroker and run_agent."""
+
+    network_mode: str | None = None  # Maximum allowed container network mode (none, internal, host)
+    read_only_rootfs: bool = False  # Require read-only container root filesystem
+    allow_privileged: bool = False  # Allow privileged container execution
+    per_node_isolation: bool = False  # Require one container per DAG node instead of shared single_container
+    sandbox_required: bool = False  # Require isolated execution (forbid in_process topology)
+    access_broker_required: bool = False  # Require broker authorization for every resource read
+    ambient_credentials_allowed: bool = True  # Allow ambient host environment credentials
+    bundle_required: bool = False  # Require a committed catalog bundle for runs
+    db_read_only: bool = False  # Enforce read-only database access on MCP/DB endpoints
+    max_rows: int | None = None  # Maximum row limit on database queries
+    allowed_models: tuple[str, ...] = ()  # Non-empty allowlist of model IDs or URIs
+    denied_models: tuple[str, ...] = ()  # Denylist of forbidden model IDs or URIs
+    allowed_tools: tuple[str, ...] = ()  # Non-empty allowlist of permitted tool names
+    denied_tools: tuple[str, ...] = ()  # Denylist of forbidden tool names
+    allowed_backends: tuple[str, ...] = ()  # Non-empty allowlist of permitted backend names
+    allowed_schemes: tuple[str, ...] = ()  # Non-empty allowlist of permitted URI schemes
+    denied_schemes: tuple[str, ...] = ()  # Denylist of forbidden URI schemes
+    allowed_mcp_servers: tuple[str, ...] = ()  # Non-empty allowlist of permitted mcp:// authorities
+    max_timeout: float | None = None  # Maximum allowed agent timeout in seconds
+    max_request_limit: int | None = None  # Maximum allowed agent request_limit
+    profile_pin: str | None = None  # Pinned profile:// URI this policy came from
+    profile_sha256: str | None = None  # Canonical SHA-256 of the resolved profile
+    warnings: tuple[str, ...] = ()  # Accumulated inheritance control-loosening warnings
+
+    def check_network_mode(
+        self,
+        requested_mode: str,  # Requested network mode (none, internal, host)
+    ) -> None:  # Nothing; raises ProveviError when requested_mode widens network_mode
+        """Verify that requested_mode does not exceed this policy's network_mode ceiling."""
+        if requested_mode not in NETWORK_MODES:
+            raise ProveviError(f"network_mode must be one of {NETWORK_MODES}, not {requested_mode!r}")
+        if self.network_mode is not None and NETWORK_MODES.index(requested_mode) > NETWORK_MODES.index(
+            self.network_mode
+        ):
+            raise ProveviError(
+                f"profile policy forbids network_mode {requested_mode!r}; maximum allowed is {self.network_mode!r}"
+            )
+
+    def check_runtime(
+        self,
+        *,
+        topology: str,  # Execution topology (in_process, subprocess, single_container, compose, remote)
+        network_mode: str = "none",  # Requested network mode
+        read_only_rootfs: bool = False,  # Whether container rootfs is mounted read-only
+        privileged: bool = False,  # Whether privileged execution is requested
+        node_count: int = 1,  # Number of DAG nodes in the plan
+    ) -> None:  # Nothing; raises ProveviError on any runtime violation
+        """Enforce sandbox and runtime isolation requirements against an execution plan."""
+        self.check_network_mode(network_mode)
+        if self.sandbox_required and topology == "in_process":
+            raise ProveviError("profile policy requires sandbox isolation and forbids topology 'in_process'")
+        if self.read_only_rootfs and topology in {"single_container", "compose"} and not read_only_rootfs:
+            raise ProveviError("profile policy requires read_only_rootfs=True for container topologies")
+        if privileged and not self.allow_privileged:
+            raise ProveviError("profile policy forbids privileged execution")
+        if self.per_node_isolation and topology == "single_container" and node_count > 1:
+            raise ProveviError(
+                "profile policy requires per_node_isolation and forbids running multiple nodes in 'single_container'"
+            )
+
+    def check_backend(
+        self,
+        backend: str,  # Backend name such as litellm or pydantic-ai
+    ) -> None:  # Nothing; raises ProveviError if backend is not allowed
+        """Verify that backend is permitted by allowed_backends."""
+        if self.allowed_backends and backend not in self.allowed_backends:
+            raise ProveviError(f"profile policy forbids backend {backend!r}; allowed: {list(self.allowed_backends)}")
+
+    def check_model(
+        self,
+        model: str,  # Model string or model:// URI
+        *,
+        resolved_model_id: str | None = None,  # Optional resolved backend model ID for model:// manifests
+        pinned_model_uri: str | None = None,  # Optional pinned model:// URI returned by ModelResolver
+    ) -> None:  # Nothing; raises ProveviError if model is denied or outside allowed_models
+        """Verify that model (and optional resolved ID or pinned URI) is not denied and matches allowed_models."""
+        candidates = [model]
+        if pinned_model_uri is not None:
+            candidates.append(pinned_model_uri)
+        if resolved_model_id is not None:
+            candidates.append(resolved_model_id)
+        for cand in candidates:
+            if any(_model_matches_entry(cand, denied) for denied in self.denied_models):
+                raise ProveviError(f"profile policy denies model {cand!r}")
+        if self.allowed_models:
+            if not any(_model_matches_entry(cand, allowed) for cand in candidates for allowed in self.allowed_models):
+                raise ProveviError(f"profile policy forbids model {model!r}; allowed: {list(self.allowed_models)}")
+
+    def check_tool(
+        self,
+        tool_name: str,  # Tool name declared on an AgentSpec
+    ) -> None:  # Nothing; raises ProveviError if tool_name is denied or outside allowed_tools
+        """Verify that tool_name is permitted by denied_tools and allowed_tools."""
+        if tool_name in self.denied_tools:
+            raise ProveviError(f"profile policy denies tool {tool_name!r}")
+        if self.allowed_tools and tool_name not in self.allowed_tools:
+            raise ProveviError(f"profile policy forbids tool {tool_name!r}; allowed: {list(self.allowed_tools)}")
+
+    def check_uri_scheme(
+        self,
+        scheme: str,  # URI scheme such as data, file, s3 or mcp
+        *,
+        mcp_server: str | None = None,  # Optional mcp:// server authority name
+    ) -> None:  # Nothing; raises ProveviError if scheme or mcp_server is forbidden
+        """Verify that a URI scheme and optional MCP server authority satisfy profile access rules."""
+        clean = scheme.strip().lower()
+        denied = {s.strip().lower() for s in self.denied_schemes}
+        allowed = {s.strip().lower() for s in self.allowed_schemes}
+        if clean in denied:
+            raise ProveviError(f"profile policy denies URI scheme {clean!r}")
+        if allowed and clean not in allowed:
+            raise ProveviError(f"profile policy forbids URI scheme {clean!r}; allowed: {sorted(allowed)}")
+        if clean == "mcp" and self.allowed_mcp_servers:
+            if not mcp_server or mcp_server not in self.allowed_mcp_servers:
+                raise ProveviError(
+                    f"profile policy forbids mcp server {mcp_server!r}; allowed: {list(self.allowed_mcp_servers)}"
+                )
+
+    def check_limits(
+        self,
+        limits: Mapping[str, Any],  # Agent limits mapping (timeout, request_limit, ...)
+    ) -> None:  # Nothing; raises ProveviError when limits exceed profile ceilings
+        """Verify that agent timeout and request_limit stay within profile caps."""
+        timeout = limits.get("timeout")
+        if self.max_timeout is not None and timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or float(timeout) > self.max_timeout:
+                raise ProveviError(
+                    f"agent timeout {timeout!r} exceeds profile execution.max_timeout {self.max_timeout!r}"
+                )
+        req_limit = limits.get("request_limit")
+        if self.max_request_limit is not None and req_limit is not None:
+            if isinstance(req_limit, bool) or not isinstance(req_limit, int) or req_limit > self.max_request_limit:
+                raise ProveviError(
+                    f"agent request_limit {req_limit!r} exceeds profile execution.max_request_limit "
+                    f"{self.max_request_limit!r}"
+                )
+
+    def as_dict(self) -> dict[str, Any]:  # JSON-serializable summary of compiled policy controls
+        """Return a JSON-serializable dictionary representing this compiled ProfilePolicy."""
+        return {
+            "network_mode": self.network_mode,
+            "read_only_rootfs": self.read_only_rootfs,
+            "allow_privileged": self.allow_privileged,
+            "per_node_isolation": self.per_node_isolation,
+            "sandbox_required": self.sandbox_required,
+            "access_broker_required": self.access_broker_required,
+            "ambient_credentials_allowed": self.ambient_credentials_allowed,
+            "bundle_required": self.bundle_required,
+            "db_read_only": self.db_read_only,
+            "max_rows": self.max_rows,
+            "allowed_models": list(self.allowed_models),
+            "denied_models": list(self.denied_models),
+            "allowed_tools": list(self.allowed_tools),
+            "denied_tools": list(self.denied_tools),
+            "allowed_backends": list(self.allowed_backends),
+            "allowed_schemes": list(self.allowed_schemes),
+            "denied_schemes": list(self.denied_schemes),
+            "allowed_mcp_servers": list(self.allowed_mcp_servers),
+            "max_timeout": self.max_timeout,
+            "max_request_limit": self.max_request_limit,
+            "profile_pin": self.profile_pin,
+            "profile_sha256": self.profile_sha256,
+            "warnings": list(self.warnings),
+        }
+
+
+def compile_profile_policy(
+    source: ProfileResolution | ProfileChainResult | Mapping[str, Any],  # Resolved profile or raw profile mapping
+    *,
+    profile_pin: str | None = None,  # Optional pinned profile:// URI recorded on the policy
+) -> ProfilePolicy:  # Validated compiled ProfilePolicy ready for runtime enforcement
+    """Compile a resolved profile document into an enforceable `ProfilePolicy`."""
+    warnings: tuple[str, ...] = ()
+    sha: str | None = None
+    eff_pin = profile_pin
+    if isinstance(source, ProfileChainResult):
+        doc = source.resolution.resolved
+        warnings = source.resolution.warnings
+        sha = source.resolution.sha256
+        if eff_pin is None and source.chain:
+            eff_pin = source.chain[-1].pinned_uri
+    elif isinstance(source, ProfileResolution):
+        doc = source.resolved
+        warnings = source.warnings
+        sha = source.sha256
+    elif isinstance(source, Mapping):
+        res = resolve_profile(source)
+        doc = res.resolved
+        sha = res.sha256
+    else:
+        raise ProveviError(f"cannot compile ProfilePolicy from {type(source).__name__}")
+
+    net_candidates: list[str] = []
+    for net_path in (("sandbox", "network_mode"), ("sandbox", "network", "mode")):
+        present, val = _nested_get(doc, net_path)
+        if present and val is not None:
+            if not isinstance(val, str) or val not in NETWORK_MODES:
+                raise ProveviError(f"profile {'.'.join(net_path)} must be one of {NETWORK_MODES}, not {val!r}")
+            net_candidates.append(val)
+    net_mode = min(net_candidates, key=NETWORK_MODES.index) if net_candidates else None
+
+    db_ro = _as_bool_opt(doc, ("data", "db", "read_only"), False) or _as_bool_opt(doc, ("data", "read_only"), False)
+    db_rows = _as_pos_int_opt(doc, ("data", "db", "max_rows"))
+    top_rows = _as_pos_int_opt(doc, ("data", "max_rows"))
+    if db_rows is not None and top_rows is not None:
+        max_rows: int | None = min(db_rows, top_rows)
+    else:
+        max_rows = db_rows if db_rows is not None else top_rows
+
+    allowed_schemes = tuple(s.lower() for s in _as_str_tuple(doc, ("access", "allowed_schemes")))
+    denied_schemes = tuple(s.lower() for s in _as_str_tuple(doc, ("access", "denied_schemes")))
+
+    return ProfilePolicy(
+        network_mode=net_mode,
+        read_only_rootfs=_as_bool_opt(doc, ("sandbox", "read_only_rootfs"), False),
+        allow_privileged=_as_bool_opt(doc, ("sandbox", "allow_privileged"), False),
+        per_node_isolation=_as_bool_opt(doc, ("sandbox", "per_node_isolation"), False),
+        sandbox_required=_as_bool_opt(doc, ("sandbox", "required_by_default"), False),
+        access_broker_required=_as_bool_opt(doc, ("access", "access_broker_required"), False),
+        ambient_credentials_allowed=_as_bool_opt(doc, ("access", "ambient_credentials_allowed"), True),
+        bundle_required=_as_bool_opt(doc, ("evidence", "bundle_required"), False),
+        db_read_only=db_ro,
+        max_rows=max_rows,
+        allowed_models=_as_str_tuple(doc, ("execution", "allowed_models")),
+        denied_models=_as_str_tuple(doc, ("execution", "denied_models")),
+        allowed_tools=_as_str_tuple(doc, ("tools", "allowed_tools")),
+        denied_tools=_as_str_tuple(doc, ("tools", "denied_tools")),
+        allowed_backends=_as_str_tuple(doc, ("execution", "allowed_backends")),
+        allowed_schemes=allowed_schemes,
+        denied_schemes=denied_schemes,
+        allowed_mcp_servers=_as_str_tuple(doc, ("access", "allowed_mcp_servers")),
+        max_timeout=_as_pos_float_opt(doc, ("execution", "max_timeout")),
+        max_request_limit=_as_pos_int_opt(doc, ("execution", "max_request_limit")),
+        profile_pin=eff_pin,
+        profile_sha256=sha,
+        warnings=warnings,
     )
 
 

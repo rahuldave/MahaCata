@@ -31,16 +31,27 @@ import contextlib
 import functools
 import hashlib
 import re
+import secrets
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
-from provcat import Catalog, ProvcatError
-from provevi import EvidenceStore, default_runs_root
+from provcat import Catalog, ProvcatError, UriError, parse
+from provevi import (
+    EvidenceStore,
+    ProfilePolicy,
+    ProveviError,
+    compile_profile_policy,
+    default_runs_root,
+    read_profile_chain,
+)
+from provevi.profiles import _check_model_uri_preread
 from provevi.telemetry import TelemetryPolicy
 
-from .access import AccessDenied, Broker, Grant, RunScope, StubBroker
+from .access import AccessDenied, Broker, Grant, ResourceBroker, RunScope, StubBroker
 from .backends import Backend, RunResult, load_backend
 from . import otel
 from .context import Bundle, RunContext, check_segment, evidence_mode, new_run_id
@@ -48,8 +59,9 @@ from .errors import RunSettingError
 from .models import ModelResolver
 from .outputs import Artifact, Outputter
 from .resolve import ProvcatResolver, Resolver
-from .spec import AgentSpec, RunFile, StagedInput
-from .stagers import InProcessStager, Stager
+from .secrets import SecretError, SecretLease, SecretsManager
+from .spec import AgentSpec, RunFile
+from .stagers import InProcessStager, LocalBindStager, Stager
 from .telemetry import Telemetry, load_policy
 
 __all__ = ["RunOutcome", "run_agent", "run_file", "run_file_sync"]
@@ -136,6 +148,8 @@ async def run_agent(
     agent_uri: str | None = None,  # Optional logical agent:// manifest URI recorded in run_created
     agent_pinned: str | None = None,  # Optional pinned agent:// manifest URI recorded in run_created
     agent_sha256: str | None = None,  # Optional SHA-256 of the resolved agent.yaml manifest
+    profile: ProfilePolicy | None = None,  # Optional compiled ProfilePolicy enforced before reads and execution
+    secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager for model credential_ref leases
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -195,6 +209,10 @@ async def run_agent(
             parse(profile_pin)
         except UriError as e:
             raise RunSettingError(f"profile_pin is not a valid URI: {e}") from e
+    if profile is not None and not isinstance(profile, ProfilePolicy):
+        raise RunSettingError(f"profile must be a ProfilePolicy; got {type(profile).__name__}")
+    if secrets_manager is not None and not isinstance(secrets_manager, SecretsManager):
+        raise RunSettingError(f"secrets_manager must be a SecretsManager; got {type(secrets_manager).__name__}")
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -237,6 +255,8 @@ async def run_agent(
                 agent_uri=agent_uri,
                 agent_pinned=agent_pinned,
                 agent_sha256=agent_sha256,
+                profile=profile,
+                secrets_manager=secrets_manager,
             )
     finally:
         if tel.routes is not None:
@@ -246,6 +266,182 @@ async def run_agent(
         # The run is sealed, and the user's variables are back.
         outcome.mlflow = await _off_loop(tel.routes.copy, outcome.run_id, store, outcome.folder / "evidence")
     return outcome
+
+
+def _own_resource_uri(uri: str | None) -> list[str]:
+    """Return [uri] for default broker allow-listing when uri is selectorless or immutably pinned."""
+    if uri is None or uri.endswith("/"):
+        return []
+    from provcat import parse
+
+    try:
+        selector = parse(uri).selector
+    except ProvcatError:
+        return []
+    if selector is None:
+        return [uri]
+    if selector.kind == "commit" and _COMMIT_ID.fullmatch(selector.value):
+        return [uri]
+    if selector.kind == "version" and bool(selector.value):
+        return [uri]
+    return []
+
+
+def _decide_early_uri_sync(broker: Broker, scope: RunScope, uri: str, mode: str, purpose: str) -> Grant:
+    """Authorize one pre-open resource URI through broker.decide_early and validate its Grant."""
+    try:
+        grant = broker.decide_early(scope, uri, mode, purpose)
+    except AccessDenied as e:
+        if not isinstance(e.grant, Grant):
+            raise RunSettingError(f"the broker refused the {purpose} with no grant: {e}") from e
+        grant = replace(e.grant, decision="deny", uri=uri, mode=mode)
+    except Exception as e:
+        raise RunSettingError(f"the broker could not decide the {purpose}: {e.__class__.__name__}: {e}") from e
+    if not isinstance(grant, Grant) or (grant.uri, grant.mode) != (uri, mode):
+        raise RunSettingError(f"the broker answered for another request than the {purpose} {uri}: {grant!r}")
+    return grant
+
+
+async def _decide_early_uri(broker: Broker, scope: RunScope, uri: str, mode: str, purpose: str) -> Grant:
+    """Async wrapper running _decide_early_uri_sync off the event loop."""
+    return await _off_loop(_decide_early_uri_sync, broker, scope, uri, mode, purpose)
+
+
+def _check_profile_model(
+    eff_profile: ProfilePolicy,
+    requested_model: str,
+    resolved_model: str | None,
+    *,
+    pinned_model_uri: str | None = None,
+) -> None:
+    """Enforce ProfilePolicy model allow/deny rules against requested URI, pinned URI and backend model ID."""
+    try:
+        eff_profile.check_model(requested_model, resolved_model_id=resolved_model, pinned_model_uri=pinned_model_uri)
+    except ProveviError as e:
+        raise RunSettingError(str(e)) from e
+
+
+class _ProfileBoundBroker(Broker):
+    """Per-run wrapper enforcing ProfilePolicy and SecretsManager ahead of a caller-supplied Broker."""
+
+    def __init__(
+        self,
+        inner: Broker,
+        profile: ProfilePolicy | None,
+        *,
+        secrets_manager: SecretsManager | None = None,
+    ) -> None:
+        self.inner = inner
+        self.profile = profile
+        self._secrets_manager = secrets_manager
+
+    @property
+    def secrets_manager(self) -> SecretsManager | None:
+        """Return the effective SecretsManager for this run."""
+        if self._secrets_manager is not None:
+            return self._secrets_manager
+        return self.inner.secrets_manager if isinstance(self.inner, ResourceBroker) else None
+
+    def _deny(self, uri: str, mode: str, reason: str) -> Grant:
+        """Build a profile_policy deny Grant."""
+        return Grant(f"grant-{secrets.token_hex(6)}", uri, mode, "deny", reason, None, "profile_policy")
+
+    def decide(self, ctx: RunContext | RunScope, uri: str, mode: str, purpose: str) -> Grant:
+        """Enforce ProfilePolicy scheme and model pre-read rules before delegating to inner."""
+        if self.profile is not None:
+            try:
+                u = parse(uri)
+            except UriError as exc:
+                return self._deny(uri, mode, f"invalid URI: {exc}")
+            try:
+                self.profile.check_uri_scheme(u.scheme, mcp_server=u.authority if u.scheme == "mcp" else None)
+                if u.scheme == "model":
+                    _check_model_uri_preread(self.profile, uri)
+            except ProveviError as exc:
+                return self._deny(uri, mode, str(exc))
+        return self.inner.decide(ctx, uri, mode, purpose)
+
+    def authorize_tool(self, ctx: RunContext | RunScope, tool_name: str) -> Grant:
+        """Authorize a named tool against ProfilePolicy and inner broker."""
+        uri = f"tool://{tool_name}"
+        if self.profile is not None:
+            try:
+                self.profile.check_tool(tool_name)
+            except ProveviError as exc:
+                return self._deny(uri, "api", str(exc))
+        if isinstance(self.inner, ResourceBroker):
+            return self.inner.authorize_tool(ctx, tool_name)
+        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
+        return Grant(f"grant-{secrets.token_hex(6)}", uri, "api", "grant", "tool allowed", expires, "profile_policy")
+
+    def authorize_model(
+        self,
+        ctx: RunContext | RunScope,
+        model_ref: str,
+        *,
+        backend: str | None = None,
+        credential_ref: str | None = None,
+        resolved_model_id: str | None = None,
+        pinned_model_uri: str | None = None,
+    ) -> tuple[Grant, SecretLease | None]:
+        """Authorize model access and optional credential_ref lease through ProfilePolicy and SecretsManager."""
+        uri = model_ref if "://" in model_ref else f"model-id://{model_ref}"
+        if self.profile is not None:
+            try:
+                if backend is not None:
+                    self.profile.check_backend(backend)
+                self.profile.check_model(
+                    model_ref, resolved_model_id=resolved_model_id, pinned_model_uri=pinned_model_uri
+                )
+            except ProveviError as exc:
+                return self._deny(uri, "pinned_read", str(exc)), None
+        if isinstance(self.inner, ResourceBroker):
+            if self.inner.secrets_manager is not None or credential_ref is None:
+                return self.inner.authorize_model(
+                    ctx,
+                    model_ref,
+                    backend=backend,
+                    credential_ref=credential_ref,
+                    resolved_model_id=resolved_model_id,
+                    pinned_model_uri=pinned_model_uri,
+                )
+            inner_grant, _ = self.inner.authorize_model(
+                ctx,
+                model_ref,
+                backend=backend,
+                credential_ref=None,
+                resolved_model_id=resolved_model_id,
+                pinned_model_uri=pinned_model_uri,
+            )
+            if not inner_grant.granted:
+                return inner_grant, None
+        if credential_ref is not None:
+            sm = self.secrets_manager
+            if sm is None:
+                return self._deny(uri, "pinned_read", "no SecretsManager configured for credential_ref"), None
+            try:
+                lease = sm.resolve(credential_ref)
+            except SecretError as exc:
+                return self._deny(uri, "pinned_read", f"credential resolution failed: {exc}"), None
+            expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
+            return (
+                Grant(
+                    f"grant-{secrets.token_hex(6)}",
+                    uri,
+                    "pinned_read",
+                    "grant",
+                    "model and credential lease authorized",
+                    expires,
+                    "profile_policy",
+                    lease_id=lease.lease_id,
+                    lease_ref=lease.ref,
+                ),
+                lease,
+            )
+        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
+        return Grant(
+            f"grant-{secrets.token_hex(6)}", uri, "pinned_read", "grant", "model allowed", expires, "profile_policy"
+        ), None
 
 
 async def _run_agent(
@@ -278,8 +474,10 @@ async def _run_agent(
     agent_uri=None,
     agent_pinned=None,
     agent_sha256=None,
+    profile: ProfilePolicy | None = None,
+    secrets_manager: SecretsManager | None = None,
 ) -> RunOutcome:
-    """Validate settings, check lineage, open the run context, and execute run steps."""
+    """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
         try:
             backend = load_backend(agent.backend)
@@ -288,120 +486,368 @@ async def _run_agent(
     for i in agent.inputs:
         if i.mode == "pinned_read":  # the agent sees an input, and pinned_read is a read that it never sees
             raise RunSettingError(f"the input {i.uri} asks for pinned_read, which is only for provrun's own reads")
-    eff_mode = evidence_mode(env, mode)
-    # Resolve registered model:// and prompt:// references through provcat before opening the run.
-    mres = ModelResolver()
-    model_manifest = await _off_loop(
-        functools.partial(mres.resolve_model, catalog, agent.model, env=env, mode=eff_mode)
-    )
-    extra_meta: dict[str, Any] = {}
-    exec_agent = agent
-    custom_prices: dict[str, dict[str, float]] | None = None
-    if model_manifest is not None:
-        resolved_model_str = model_manifest.backend_model_id(agent.backend)
-        custom_prices = model_manifest.custom_price_table(agent.backend)
-        extra_meta["model_uri"] = model_manifest.uri
-        extra_meta["model_pinned"] = model_manifest.pinned_uri
-        extra_meta["model_sha256"] = model_manifest.sha256
-        exec_agent = replace(exec_agent, model=resolved_model_str)
-    if exec_agent.instructions.startswith("prompt://"):
-        instr_text, instr_pin = await _off_loop(
-            functools.partial(mres.resolve_prompt, catalog, exec_agent.instructions, mode=eff_mode)
-        )
-        extra_meta["instructions_pinned"] = instr_pin
-        extra_meta["instructions_sha256"] = hashlib.sha256(instr_text.encode("utf-8")).hexdigest()
-        exec_agent = replace(exec_agent, instructions=instr_text)
-    if exec_agent.prompt.startswith("prompt://"):
-        prompt_text, prompt_pin = await _off_loop(
-            functools.partial(mres.resolve_prompt, catalog, exec_agent.prompt, mode=eff_mode)
-        )
-        extra_meta["prompt_pinned"] = prompt_pin
-        extra_meta["prompt_sha256"] = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
-        exec_agent = replace(exec_agent, prompt=prompt_text)
-    if run_kind != "agent":
-        extra_meta["run_kind"] = run_kind
-    if depends_on_runs:
-        extra_meta["depends_on_runs"] = list(depends_on_runs)
-    if agent_uri:
-        extra_meta["agent_uri"] = agent_uri
-    if agent_pinned:
-        extra_meta["agent_pinned"] = agent_pinned
-    if agent_sha256:
-        extra_meta["agent_sha256"] = agent_sha256
-
-    project_record, app_instance_uri = _resolve_project_and_app(catalog, store, project, app)
-    if experiment is None and project_record is not None and project_record.project.default_experiment is not None:
-        experiment = project_record.project.default_experiment
-    if broker is None:
-        allow = list(allow or []) + [i.uri for i in agent.inputs] + list(agent.skills) + _own_experiment(experiment)
-        broker = StubBroker(allow, physical_schemes=catalog.stores.keys())
     for name, value in (("org", org), ("domain", domain), ("env", env)):
         check_segment(name, value)  # before the broker or the catalog hears of the run
+
+    if profile is not None and profile_pin is not None and profile.profile_pin != profile_pin:
+        raise RunSettingError(f"profile.profile_pin {profile.profile_pin!r} does not match profile_pin {profile_pin!r}")
+
+    eff_mode = evidence_mode(env, mode)
     run_id = run_id if run_id is not None else new_run_id()
     scope = RunScope(run_id, org, domain, env, actor)
-    lineage, grant = await _lineage(
-        catalog,
-        experiment,
-        parent_run,
-        store,
-        runs_root,
-        broker,
-        scope,
-        project_record,
-        app_instance_uri=app_instance_uri,
-        profile_pin=profile_pin,
-    )
-    # The root span of the run: each top-level step is its child, so the run is
-    # one trace. run_created and the event that ends the run record its IDs.
-    with otel.run(run_id, agent.name) as root:
-        ids = otel.ids(root)
-        trace = {k: ids[k] for k in ("trace_id", "span_id") if k in ids}
-        if feed is not None:
-            feed.level = tel.policy.live_level()
-        # Opening makes the folder, opens the store and writes run_created, so
-        # it runs in a thread too. A cancel waits for it, and then seals the run.
-        opened, cancelled = await _in_thread(
-            functools.partial(
-                RunContext.open,
-                org=org,
-                domain=domain,
-                env=env,
-                actor=actor,
-                broker=broker,
-                resolver=resolver or ProvcatResolver(catalog),
-                catalog=catalog,
-                runs_root=runs_root,
-                mode=mode,
-                bundle_scheme=bundle_scheme,
-                store=store,
-                run_id=run_id,
-                trace=trace,
-                data={
-                    "agent": agent.name,
-                    "backend": agent.backend,
-                    "spec": agent.to_dict(),
-                    "telemetry": {**tel.record(), "live": _live(tel, feed)},
-                    **lineage,
-                    **extra_meta,
-                },
-                sinks=[feed] if feed is not None else None,
-            )
+
+    broker_is_default = broker is None
+    if broker is None:
+        use_resource_broker = profile is not None or profile_pin is not None or secrets_manager is not None
+        input_allow = (
+            [u for i in agent.inputs for u in _own_resource_uri(i.uri)]
+            if use_resource_broker
+            else [i.uri for i in agent.inputs]
         )
-        if cancelled and opened.exception() is not None:
-            raise asyncio.CancelledError  # no run was opened, so there is none to seal
-        ctx = opened.result()
-        ctx.telemetry = tel
-        ctx.custom_prices = custom_prices
-        if feed is not None:
-            feed.writer = ctx.recorder.writer
-            ctx.on_text = feed.text
-        tel.attach(ctx.recorder, trace.get("trace_id"))
-        outcome, error = await _steps(ctx, exec_agent, stager, backend, grant, cancelled_opening=cancelled)
-        if error is not None:
-            root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
-    if error is not None and not isinstance(error, Exception):
-        raise error  # a cancel or an interrupt goes on after the run is recorded
-    return outcome
+        skill_allow = (
+            [u for s in agent.skills for u in _own_resource_uri(s)] if use_resource_broker else list(agent.skills)
+        )
+        default_allow = (
+            list(allow or [])
+            + input_allow
+            + skill_allow
+            + _own_experiment(experiment)
+            + _own_resource_uri(profile_pin)
+            + _own_resource_uri(project)
+            + _own_resource_uri(app)
+            + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
+            + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
+            + (_own_resource_uri(agent.prompt) if agent.prompt.startswith("prompt://") else [])
+        )
+        if use_resource_broker:
+            broker = ResourceBroker(
+                default_allow,
+                physical_schemes=catalog.stores.keys(),
+                profile=profile,
+                secrets_manager=secrets_manager,
+            )
+        else:
+            broker = StubBroker(default_allow, physical_schemes=catalog.stores.keys())
+
+    if (
+        isinstance(broker, ResourceBroker)
+        and broker.secrets_manager is not None
+        and secrets_manager is not None
+        and broker.secrets_manager is not secrets_manager
+    ):
+        raise RunSettingError("conflicting secrets_manager passed alongside broker.secrets_manager")
+
+    broker_profile: ProfilePolicy | None = (
+        broker.profile if (not broker_is_default and isinstance(broker, ResourceBroker)) else None
+    )
+    early_grants: list[tuple[Grant, str]] = []
+    early_denied = False
+    active_leases: list[SecretLease] = []
+    extra_meta: dict[str, Any] = {}
+    eff_profile: ProfilePolicy | None = profile
+    if not broker_is_default and (eff_profile is not None or secrets_manager is not None):
+        broker = _ProfileBoundBroker(broker, eff_profile, secrets_manager=secrets_manager)
+
+    try:
+        # 1. Authorize profile:// before reading and compiling the profile chain.
+        if profile_pin is not None:
+            prof_grant = await _decide_early_uri(broker, scope, profile_pin, "pinned_read", "profile")
+            early_grants.append((prof_grant, "profile"))
+            if not prof_grant.granted:
+                early_denied = True
+            else:
+                visited_leaf = False
+
+                def _authorize_profile_hop(canon: str) -> None:
+                    """Authorize each ancestor profile URI through the broker before reading it."""
+                    nonlocal visited_leaf
+                    if not visited_leaf:
+                        visited_leaf = True
+                        return
+                    if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
+                        broker.allow.extend(_own_resource_uri(canon))
+                    hop_grant = _decide_early_uri_sync(broker, scope, canon, "pinned_read", "profile")
+                    early_grants.append((hop_grant, "profile"))
+                    if not hop_grant.granted:
+                        raise AccessDenied(hop_grant)
+
+                try:
+                    chain_res = await _off_loop(
+                        functools.partial(read_profile_chain, catalog, profile_pin, on_visit=_authorize_profile_hop)
+                    )
+                    compiled = compile_profile_policy(chain_res, profile_pin=profile_pin)
+                except AccessDenied:
+                    early_denied = True
+                except (ProveviError, ProvcatError, OSError) as e:
+                    raise RunSettingError(f"cannot read profile {profile_pin}: {e}") from e
+                else:
+                    if eff_profile is None:
+                        eff_profile = compiled
+                    elif eff_profile.profile_sha256 is None or eff_profile != compiled:
+                        raise RunSettingError(f"passed ProfilePolicy does not match catalog profile {profile_pin}")
+
+        # 2. Bind compiled profile to the broker for this run and enforce all active policies (outer + broker.profile).
+        active_policies: list[ProfilePolicy] = []
+        if eff_profile is not None:
+            active_policies.append(eff_profile)
+        if broker_profile is not None and broker_profile not in active_policies:
+            active_policies.append(broker_profile)
+
+        if not early_denied and eff_profile is not None:
+            if broker_is_default and isinstance(broker, ResourceBroker):
+                broker.profile = eff_profile
+            elif not broker_is_default:
+                if isinstance(broker, _ProfileBoundBroker):
+                    broker.profile = eff_profile
+                else:
+                    broker = _ProfileBoundBroker(broker, eff_profile, secrets_manager=secrets_manager)
+            if eff_profile.profile_sha256 is not None:
+                extra_meta["profile_sha256"] = eff_profile.profile_sha256
+        elif not early_denied and broker_profile is not None and broker_profile.profile_sha256 is not None:
+            extra_meta["profile_sha256"] = broker_profile.profile_sha256
+
+        if not early_denied and active_policies:
+            for pol in active_policies:
+                try:
+                    pol.check_backend(agent.backend)
+                    pol.check_limits(agent.limits)
+                except ProveviError as e:
+                    raise RunSettingError(str(e)) from e
+            for tool_name in agent.tools:
+                if isinstance(broker, (ResourceBroker, _ProfileBoundBroker)):
+                    t_grant = broker.authorize_tool(scope, tool_name)
+                    if not t_grant.granted:
+                        early_grants.append((t_grant, "tool"))
+                        early_denied = True
+                        break
+                else:  # pragma: no cover - active_policies always wraps non-ResourceBroker in _ProfileBoundBroker
+                    for pol in active_policies:
+                        try:
+                            pol.check_tool(tool_name)
+                        except ProveviError as e:
+                            raise RunSettingError(str(e)) from e
+            if not early_denied and any(pol.bundle_required for pol in active_policies) and bundle_scheme is None:
+                raise RunSettingError("profile policy requires a catalog bundle_scheme")
+            if not early_denied and not agent.model.startswith("model://"):
+                for pol in active_policies:
+                    _check_profile_model(pol, agent.model, None)
+
+        # 3. Authorize and resolve registered model:// and prompt:// references through provcat.
+        mres = ModelResolver()
+        exec_agent = agent
+        custom_prices: dict[str, dict[str, float]] | None = None
+        if not early_denied and agent.model.startswith("model://"):
+            model_grant = await _decide_early_uri(broker, scope, agent.model, "pinned_read", "model")
+            early_grants.append((model_grant, "model"))
+            if not model_grant.granted:
+                early_denied = True
+            else:
+                model_manifest = await _off_loop(
+                    functools.partial(mres.resolve_model, catalog, agent.model, env=env, mode=eff_mode)
+                )
+                if model_manifest is not None:
+                    resolved_model_str = model_manifest.backend_model_id(agent.backend)
+                    for pol in active_policies:
+                        _check_profile_model(
+                            pol,
+                            agent.model,
+                            resolved_model_str,
+                            pinned_model_uri=model_manifest.pinned_uri,
+                        )
+                    if model_manifest.endpoint.credential_ref is not None and isinstance(
+                        broker, (ResourceBroker, _ProfileBoundBroker)
+                    ):
+                        cred_grant, lease = await _off_loop(
+                            functools.partial(
+                                broker.authorize_model,
+                                scope,
+                                agent.model,
+                                backend=agent.backend,
+                                credential_ref=model_manifest.endpoint.credential_ref,
+                                resolved_model_id=resolved_model_str,
+                                pinned_model_uri=model_manifest.pinned_uri,
+                            )
+                        )
+                        early_grants.append((cred_grant, "model_credential"))
+                        if not cred_grant.granted:
+                            early_denied = True
+                        elif lease is not None:
+                            active_leases.append(lease)
+                    custom_prices = model_manifest.custom_price_table(agent.backend)
+                    extra_meta["model_uri"] = model_manifest.uri
+                    extra_meta["model_pinned"] = model_manifest.pinned_uri
+                    extra_meta["model_sha256"] = model_manifest.sha256
+                    exec_agent = replace(exec_agent, model=resolved_model_str)
+
+        if not early_denied and exec_agent.instructions.startswith("prompt://"):
+            instr_grant = await _decide_early_uri(broker, scope, exec_agent.instructions, "pinned_read", "instructions")
+            early_grants.append((instr_grant, "instructions"))
+            if not instr_grant.granted:
+                early_denied = True
+            else:
+                instr_text, instr_pin = await _off_loop(
+                    functools.partial(mres.resolve_prompt, catalog, exec_agent.instructions, mode=eff_mode)
+                )
+                extra_meta["instructions_pinned"] = instr_pin
+                extra_meta["instructions_sha256"] = hashlib.sha256(instr_text.encode("utf-8")).hexdigest()
+                exec_agent = replace(exec_agent, instructions=instr_text)
+
+        if not early_denied and exec_agent.prompt.startswith("prompt://"):
+            prompt_grant = await _decide_early_uri(broker, scope, exec_agent.prompt, "pinned_read", "prompt")
+            early_grants.append((prompt_grant, "prompt"))
+            if not prompt_grant.granted:
+                early_denied = True
+            else:
+                prompt_text, prompt_pin = await _off_loop(
+                    functools.partial(mres.resolve_prompt, catalog, exec_agent.prompt, mode=eff_mode)
+                )
+                extra_meta["prompt_pinned"] = prompt_pin
+                extra_meta["prompt_sha256"] = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
+                exec_agent = replace(exec_agent, prompt=prompt_text)
+
+        if run_kind != "agent":
+            extra_meta["run_kind"] = run_kind
+        if depends_on_runs:
+            extra_meta["depends_on_runs"] = list(depends_on_runs)
+        if agent_uri:
+            extra_meta["agent_uri"] = agent_uri
+        if agent_pinned:
+            extra_meta["agent_pinned"] = agent_pinned
+        if agent_sha256:
+            extra_meta["agent_sha256"] = agent_sha256
+
+        # 4. Authorize project:// and app:// before reading manifests from catalog.
+        project_record = None
+        app_instance_uri = None
+        if not early_denied and project is not None:
+            proj_grant = await _decide_early_uri(broker, scope, project, "pinned_read", "project")
+            early_grants.append((proj_grant, "project"))
+            if not proj_grant.granted:
+                early_denied = True
+        if not early_denied and app is not None:
+            app_grant = await _decide_early_uri(broker, scope, app, "pinned_read", "app")
+            early_grants.append((app_grant, "app"))
+            if not app_grant.granted:
+                early_denied = True
+        if not early_denied and (project is not None or app is not None):
+
+            def _authorize_derived_project(derived_uri: str) -> None:
+                """Authorize a derived project:// URI through the broker before reading it."""
+                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
+                    broker.allow.extend(_own_resource_uri(derived_uri))
+                d_grant = _decide_early_uri_sync(broker, scope, derived_uri, "pinned_read", "project")
+                early_grants.append((d_grant, "project"))
+                if not d_grant.granted:
+                    raise AccessDenied(d_grant)
+
+            try:
+                project_record, app_instance_uri = await _off_loop(
+                    functools.partial(
+                        _resolve_project_and_app,
+                        catalog,
+                        store,
+                        project,
+                        app,
+                        on_derived_project=_authorize_derived_project,
+                    )
+                )
+            except AccessDenied:
+                early_denied = True
+
+        if not early_denied and experiment is None and project_record is not None:
+            if project_record.project.default_experiment is not None:
+                experiment = project_record.project.default_experiment
+                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
+                    broker.allow.extend(_own_experiment(experiment))
+
+        # 5. Authorize and pin experiment:// and verify parent_run.
+        if early_denied:
+            lineage: dict[str, Any] = {}
+            if profile_pin is not None:
+                lineage["profile_pin"] = profile_pin
+            exp_grant = None
+        else:
+            lineage, exp_grant = await _lineage(
+                catalog,
+                experiment,
+                parent_run,
+                store,
+                runs_root,
+                broker,
+                scope,
+                project_record,
+                app_instance_uri=app_instance_uri,
+                profile_pin=profile_pin,
+            )
+            if exp_grant is not None:
+                early_grants.append((exp_grant, "experiment"))
+
+        # The root span of the run: each top-level step is its child, so the run is
+        # one trace. run_created and the event that ends the run record its IDs.
+        with otel.run(run_id, agent.name) as root:
+            ids = otel.ids(root)
+            trace = {k: ids[k] for k in ("trace_id", "span_id") if k in ids}
+            if feed is not None:
+                feed.level = tel.policy.live_level()
+            # Opening makes the folder, opens the store and writes run_created, so
+            # it runs in a thread too. A cancel waits for it, and then seals the run.
+            opened, cancelled = await _in_thread(
+                functools.partial(
+                    RunContext.open,
+                    org=org,
+                    domain=domain,
+                    env=env,
+                    actor=actor,
+                    broker=broker,
+                    resolver=resolver or ProvcatResolver(catalog),
+                    catalog=catalog,
+                    runs_root=runs_root,
+                    mode=mode,
+                    bundle_scheme=bundle_scheme,
+                    store=store,
+                    run_id=run_id,
+                    trace=trace,
+                    data={
+                        "agent": agent.name,
+                        "backend": agent.backend,
+                        "spec": agent.to_dict(),
+                        "telemetry": {**tel.record(), "live": _live(tel, feed)},
+                        **lineage,
+                        **extra_meta,
+                    },
+                    sinks=[feed] if feed is not None else None,
+                )
+            )
+            if cancelled and opened.exception() is not None:
+                raise asyncio.CancelledError  # no run was opened, so there is none to seal
+            ctx = opened.result()
+            ctx.telemetry = tel
+            ctx.custom_prices = custom_prices
+            if feed is not None:
+                feed.writer = ctx.recorder.writer
+                ctx.on_text = feed.text
+            tel.attach(ctx.recorder, trace.get("trace_id"))
+            outcome, error = await _steps(
+                ctx,
+                exec_agent,
+                stager,
+                backend,
+                early_grants,
+                cancelled_opening=cancelled,
+            )
+            if error is not None:
+                root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
+        if error is not None and not isinstance(error, Exception):
+            raise error  # a cancel or an interrupt goes on after the run is recorded
+        return outcome
+    finally:
+        sm = getattr(broker, "secrets_manager", None)
+        if sm is not None:
+            for lease in active_leases:
+                try:
+                    sm.revoke(lease)
+                except Exception:
+                    pass
 
 
 def _resolve_project_and_app(
@@ -409,6 +855,8 @@ def _resolve_project_and_app(
     store: EvidenceStore | None,
     project: str | None,
     app: str | None,
+    *,
+    on_derived_project: Callable[[str], None] | None = None,
 ) -> tuple[Any, str | None]:
     """Resolve cataloged project record and optional 5-segment user-facing app URI.
 
@@ -477,6 +925,8 @@ def _resolve_project_and_app(
                 derived_project = app_row["project_uri"].strip()
         if derived_project is None:
             derived_project = f"project://{parsed.authority}/{'/'.join(parsed.segments[:3])}"
+        if on_derived_project is not None:
+            on_derived_project(derived_project)
         try:
             project_record = read_project(catalog, derived_project)
         except (ProveviError, ProvcatError) as e:
@@ -646,27 +1096,13 @@ def _snapshots(ctx: RunContext, agent: AgentSpec) -> list:
     return out
 
 
-def _stage_skills(ctx: RunContext, agent: AgentSpec, run: Any) -> None:
-    """Stage skill:// folders read-only under <run_folder>/skills/<name> when declared."""
-    if not agent.skills:
-        return
-    from provcat.cache import copy_readonly, tree_digest
-
-    skills_dir = ctx.folder / "skills"
-    skills_dir.mkdir(parents=True, exist_ok=True)
-    staged: list[StagedInput] = []
+def _skill_snapshots(ctx: RunContext, agent: AgentSpec) -> list:
+    """Request broker grants for all declared agent skills and resolve each into a snapshot."""
+    out = []
     for skill_uri in agent.skills:
         grant = ctx.broker.request(ctx, skill_uri, "mounted_snapshot", purpose=f"{agent.name}:skill")
-        snap = ctx.resolver.snapshot(ctx, grant)
-        name = input_name(skill_uri, None)
-        with ctx.recorder.step("input_staged", "SkillStager", refs=[snap.uri, snap.pinned]) as step:
-            copy_readonly(snap.path, skills_dir / name)
-            digest = tree_digest(skills_dir / name)
-            step.data.update(name=name, sha256=digest, kind=snap.kind, agent_path=f"/skills/{name}", role="skill")
-        staged.append(StagedInput(name, snap.uri, snap.pinned, digest, snap.kind, skills_dir / name, f"/skills/{name}"))
-    skills_dir.chmod(0o555)
-    run.skills = staged
-    run.skills_dir = skills_dir
+        out.append((input_name(skill_uri, None), ctx.resolver.snapshot(ctx, grant)))
+    return out
 
 
 async def _steps(
@@ -674,7 +1110,7 @@ async def _steps(
     agent: AgentSpec,
     stager: Stager | None,
     backend: Backend,
-    grant: Grant | None = None,
+    early_grants: list[tuple[Grant, str]] | None = None,
     *,
     cancelled_opening: bool = False,
 ) -> tuple[RunOutcome, BaseException | None]:
@@ -687,12 +1123,15 @@ async def _steps(
     try:
         if cancelled_opening:  # the cancel came while the run opened; the run is only sealed
             raise asyncio.CancelledError
-        if grant is not None:  # the experiment's, decided before the run opened; a deny fails the run here
-            ctx.broker.record(ctx, grant, purpose="experiment")
+        for grant, purpose in early_grants or ():  # decided before run opened; a deny fails the run here
+            ctx.broker.record(ctx, grant, purpose=purpose)
         # Fetching, staging, checking and sealing block, so each runs in a thread.
         snapshots = await _off_loop(_snapshots, ctx, agent)
+        skill_snapshots = await _off_loop(_skill_snapshots, ctx, agent)
         run = await _off_loop(stager.stage, ctx, snapshots)
-        await _off_loop(_stage_skills, ctx, agent, run)
+        if skill_snapshots:
+            skill_stager = stager if isinstance(stager, LocalBindStager) else LocalBindStager()
+            await _off_loop(skill_stager.stage_skills, ctx, run, skill_snapshots)
         outcome.result = await backend.run(ctx, agent, run)
         if ctx.telemetry is not None:
             await _off_loop(ctx.telemetry.end)  # the full scan; a strict run with a problem fails here

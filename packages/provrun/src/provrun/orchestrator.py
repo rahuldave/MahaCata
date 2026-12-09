@@ -23,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from provevi import ProfilePolicy, ProveviError
+
 from .context import default_runs_root
 from .errors import ProvrunError, RunSettingError
 from .secrets import SecretLease, SecretsManager, default_secrets_manager
@@ -176,6 +178,7 @@ class ExecutionPlan:
     run_settings: RunSettings  # Common org/domain/env/actor/mode/store settings
     execution_id: str = field(default_factory=new_execution_id)  # Stable orchestration ID
     nodes: tuple[DagNodePlan, ...] = ()  # 1 node for single_run, topological nodes for dag_sweep
+    profile: ProfilePolicy | None = None  # Optional compiled governance ProfilePolicy enforced at submit()
     runtime_config: RuntimeConfig = field(default_factory=RuntimeConfig)  # Topology, env allowlist and secrets
     requested_by: str = ""  # Submitting actor or principal
     max_parallel: int = 1  # Maximum concurrent cells per wavefront (>= 1)
@@ -744,6 +747,22 @@ class LocalProcessOrchestrator(Orchestrator):
             raise RunSettingError("in_process topology requires callable_fn")
         if topology == "subprocess" and not plan.payload:
             raise RunSettingError("subprocess topology requires a non-empty plan.payload")
+        if plan.profile is not None:
+            try:
+                plan.profile.check_runtime(
+                    topology=topology,
+                    network_mode=plan.runtime_config.network_mode,
+                    read_only_rootfs=bool(plan.runtime_config.extra.get("read_only_rootfs", False)),
+                    privileged=bool(plan.runtime_config.extra.get("privileged", False)),
+                    node_count=max(1, len(plan.nodes)),
+                )
+            except ProveviError as exc:
+                raise RunSettingError(str(exc)) from exc
+            if not plan.profile.ambient_credentials_allowed and topology == "in_process":
+                raise RunSettingError(
+                    "profile policy forbids ambient credentials with topology 'in_process'; "
+                    "use 'subprocess' or a container topology"
+                )
         leases = self._resolve_leases(plan)
         if any(lease.mount_paths for lease in leases):
             for lease in leases:
@@ -763,6 +782,11 @@ class LocalProcessOrchestrator(Orchestrator):
             "nodes_count": len(plan.nodes),
             "leases": lease_audit,
         }
+        if plan.profile is not None:
+            if plan.profile.profile_pin:
+                base_meta["profile_pin"] = plan.profile.profile_pin
+            if plan.profile.profile_sha256:
+                base_meta["profile_sha256"] = plan.profile.profile_sha256
         if topology == "in_process":
             ticks = _pid_start_ticks(os.getpid())
             if ticks is not None:

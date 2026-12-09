@@ -111,6 +111,8 @@ def _read_manifest_bytes(catalog: Catalog, pinned_uri: str, filename: str) -> by
                 return f.read()
         except (FileNotFoundError, NotFound) as e:
             raise RunSettingError(f"{pinned_uri}: missing {filename}") from e
+    if not u.segments or u.segments[-1] != filename:
+        raise RunSettingError(f"{pinned_uri}: cannot read manifest: file URI must end with {filename!r}")
     try:
         with fs.open(pinned_uri, "rb") as f:
             return f.read()

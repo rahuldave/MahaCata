@@ -17,6 +17,7 @@ from provevi import (
     ProveviError,
     SqliteStore,
     write_experiment,
+    write_profile,
     write_project,
 )
 from provrun import (
@@ -59,6 +60,12 @@ def s3_catalog(monkeypatch, tmp_path: Path):
                             "parts": ["org", "team", "env", "project", "name"],
                             "rest": "path",
                             "target": "s3://exps/{ref}/{org}/{team}/{env}/{project}/{name}/{path}",
+                            "ref": "main",
+                        },
+                        "profile": {
+                            "parts": ["org", "team", "env", "name"],
+                            "rest": "path",
+                            "target": "s3://exps/{ref}/profiles/{org}/{team}/{env}/{name}/{path}",
                             "ref": "main",
                         },
                         "answer": {
@@ -139,12 +146,19 @@ def test_project_run_sweep_lint_and_cli(tmp_path: Path, s3_catalog):
     )
     from provevi import verify_run
 
+    prof_pin, _ = write_profile(
+        cat,
+        "profile://acme/risk/dev/standard",
+        {"authority": {"default_level": "L1_DRAFT"}},
+        message="init profile",
+    )
+
     out = run_file_sync(
         rf,
         catalog=cat,
         runs_root=runs_dir,
         store=store,
-        profile_pin="profile://acme/risk/dev/standard?at=commit:abc1234",
+        profile_pin=prof_pin,
     )
     assert out.status == "completed"
     vr = verify_run(out.folder, catalog=cat, store=store)
@@ -153,7 +167,7 @@ def test_project_run_sweep_lint_and_cli(tmp_path: Path, s3_catalog):
     assert row is not None
     assert row["project_uri"] == proj_uri
     assert row["app_uri"] == "app://acme/risk/dev/revenue-qa/chat-web"
-    assert row["profile_pin"] == "profile://acme/risk/dev/standard?at=commit:abc1234"
+    assert row["profile_pin"] == prof_pin
     assert row["experiment_id"] == "acme/risk/dev/revenue-qa/baseline"
 
     # Error when project does not exist or experiment belongs to a different project.
