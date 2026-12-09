@@ -72,7 +72,7 @@ outcome = run_file_sync(RunFile.load("run.yaml"), catalog=Catalog.open(), store=
 
 A store is a subclass of `EvidenceStore`. Its `open_run(run_id, folder)` returns a `RunWriter`, which appends lines, stores payloads by their SHA-256, and seals the run with its manifest.
 
-`open_store(uri)` gives the store of a store URI, and `resolve_store_uri(uri)` resolves an explicit URI or falls back to `PROVEVI_STORE` and then `PROVUI_EVIDENCE_DB`. A store can also read a run back, with `read_run(run_id)`, which returns a `RunRecord`. The checks read a run through a `RunRecord`.
+`open_store(uri)` gives the store of a store URI, and `resolve_store_uri(uri)` resolves an explicit URI or falls back to `PROVEVI_STORE`. A store can also read a run back, with `read_run(run_id)`, which returns a `RunRecord`. The checks read a run through a `RunRecord`.
 
 Every store must also keep `events.jsonl`, `payloads/` and `manifest.json` in `folder`. provrun commits that folder as the bundle. A store that keeps no `events.jsonl` and `manifest.json` fails the run when it closes, in both modes, because no check could verify the run without them. A seal that fails also fails the run in both modes.
 
@@ -567,7 +567,7 @@ A run that provrun cancelled ends with `run_failed`, whose error is `CancelledEr
 | `prove answer promote RUN ANSWER_URI --config CFG` | Promotes a run's `output/response.txt` to an unpinned `answer://` URI and commits it on stores that support commits (`-m`, `--tenant`, `--json`). |
 | `prove filter list\|save\|delete --experiment URI --config CFG` | Lists, saves (`--file PATH` or `--filters JSON`, `--description`, `--created-by`) and deletes saved filter YAML presets under `<experiment>/saved_filters/` (`-m`, `--tenant`, `--json`). |
 
-**Store resolution.** `--store URI` chooses the store before the command (and after subcommands that accept it), as in `prove --store sqlite:///evidence.db runs`. Without `--store`, `prove` checks `PROVEVI_STORE`, and then `PROVUI_EVIDENCE_DB`. A plain filesystem path in `PROVUI_EVIDENCE_DB` becomes `sqlite:///<path>` unless it already starts with `sqlite:`. When none is set, `prove` uses the `file` store under the runs root.
+**Store resolution.** `--store URI` chooses the store before the command (and after subcommands that accept it), as in `prove --store sqlite:///evidence.db runs`. Without `--store`, `prove` checks `PROVEVI_STORE`. When neither is set, `prove` uses the `file` store under the runs root.
 
 The file store has no index of runs. Filtering `runs`, querying `experiments` or `experiment show` without `--config`, and running `experiment compare`, `agents`, `agent` or `access` need a `sqlite` store. So do `app`, `assess`, `pairwise`, `elo`, `summary`, `leaderboard`, `progression` and batch `mlflow --experiment`.
 

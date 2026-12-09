@@ -38,6 +38,7 @@ from provevi.telemetry import load_yaml
 
 from .context import default_runs_root, evidence_mode
 from .errors import ProvrunError, RunFileError, RunSettingError
+from .orchestrator import EXECUTION_KINDS
 
 __all__ = ["main"]
 
@@ -46,16 +47,10 @@ _NORM_TOKEN_RE = re.compile(r"[^a-z0-9]+")
 
 
 def _resolve_store_uri(explicit: str | None, fallback: str | None = None) -> str | None:
-    """Resolve evidence store URI from CLI flag, manifest setting, PROVEVI_STORE or PROVUI_EVIDENCE_DB."""
+    """Resolve evidence store URI from CLI flag, manifest setting, or PROVEVI_STORE."""
     for candidate in (explicit, fallback, os.environ.get("PROVEVI_STORE")):
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()
-    env_db = os.environ.get("PROVUI_EVIDENCE_DB")
-    if isinstance(env_db, str) and env_db.strip():
-        val = env_db.strip()
-        if val in ("file", "file:") or "://" in val or val.startswith("sqlite:"):
-            return val
-        return f"sqlite:///{val}"
     return None
 
 
@@ -1108,7 +1103,7 @@ def cmd_judge(args) -> int:
 
     store_uri = _resolve_store_uri(args.store)
     if not store_uri:
-        raise ProveviError("provr judge requires --store sqlite:///path (or PROVEVI_STORE / PROVUI_EVIDENCE_DB)")
+        raise ProveviError("provr judge requires --store sqlite:///path (or PROVEVI_STORE)")
     store = provevi.open_store(store_uri, create=True)
     if not isinstance(store, SqliteStore):
         raise ProveviError("provr judge requires a SQLite store (--store sqlite:///path)")
@@ -1571,7 +1566,7 @@ def main(
     _add_store_runs_overrides(ex_ls)
     ex_ls.add_argument("--executions-db", help="path to executions.db")
     ex_ls.add_argument("--status", choices=["queued", "running", "completed", "failed", "cancelled"])
-    ex_ls.add_argument("--kind", choices=["single_run", "dag_sweep", "judge_pass"])
+    ex_ls.add_argument("--kind", choices=list(EXECUTION_KINDS))
     ex_ls.add_argument("--limit", type=int, default=100)
     ex_ls.add_argument("--json", action="store_true", help="output JSON")
     ex_ls.set_defaults(fn=cmd_executions)

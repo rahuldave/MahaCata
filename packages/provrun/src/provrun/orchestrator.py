@@ -17,7 +17,7 @@ import sqlite3
 import sys
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,7 +47,7 @@ __all__ = [
     "new_execution_id",
 ]
 
-EXECUTION_KINDS: tuple[str, ...] = ("single_run", "dag_sweep", "judge_pass")
+EXECUTION_KINDS: tuple[str, ...] = ("single_run", "dag_sweep", "judge_pass", "mlflow_copy", "tour")
 EXECUTION_STATUSES: tuple[str, ...] = ("queued", "running", "completed", "failed", "cancelled")
 TERMINAL_EXECUTION_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 EXECUTION_TOPOLOGIES: tuple[str, ...] = ("in_process", "subprocess", "single_container", "compose", "remote")
@@ -75,6 +75,7 @@ _SAFE_CONFIG_ENV_KEYS: tuple[str, ...] = (
     "PROVRUN_TELEMETRY_POLICY",
 )
 _QUEUED_RECONCILE_GRACE_SECONDS = 5.0
+_UNSET: Any = object()
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS provrun_executions (
@@ -87,8 +88,11 @@ CREATE TABLE IF NOT EXISTS provrun_executions (
     external_ref TEXT,
     requested_by TEXT NOT NULL,
     event_log_path TEXT,
+    log_path TEXT,
     started_at TEXT,
     finished_at TEXT,
+    exit_code INTEGER,
+    result_json TEXT,
     error TEXT,
     metadata_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -204,8 +208,11 @@ class ExecutionHandle:
     external_ref: str | None = None  # Local PID ("pid:123"), container ID or remote job UID
     requested_by: str = ""  # Actor who submitted the execution
     event_log_path: str | None = None  # Path to NDJSON event stream for this execution
+    log_path: str | None = None  # Optional path to worker stdout/stderr log file (server-internal)
     started_at: str | None = None  # ISO-8601 UTC start timestamp
     finished_at: str | None = None  # ISO-8601 UTC completion timestamp
+    exit_code: int | None = None  # Optional subprocess exit status code
+    result: Any = None  # Optional JSON-serializable summary result
     error: str | None = None  # Optional failure or cancellation reason
     metadata: Mapping[str, Any] = field(default_factory=dict)  # Non-secret tracking metadata
 
@@ -221,8 +228,11 @@ class ExecutionHandle:
             "external_ref": self.external_ref,
             "requested_by": self.requested_by,
             "event_log_path": self.event_log_path,
+            "log_path": self.log_path,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "exit_code": self.exit_code,
+            "result": self.result,
             "error": self.error,
             "metadata": dict(self.metadata),
         }
@@ -252,6 +262,14 @@ class ExecutionStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with contextlib.closing(self._connect()) as conn:
                 conn.executescript(_SCHEMA_SQL)
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(provrun_executions)").fetchall()}
+                for col, ddl in (
+                    ("log_path", "TEXT"),
+                    ("exit_code", "INTEGER"),
+                    ("result_json", "TEXT"),
+                ):
+                    if col not in cols:
+                        conn.execute(f"ALTER TABLE provrun_executions ADD COLUMN {col} {ddl}")
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         """Open a SQLite connection with row factory enabled (WAL for writers, read-only URI when requested)."""
@@ -269,6 +287,12 @@ class ExecutionStore:
     @staticmethod
     def _row_to_handle(row: sqlite3.Row) -> ExecutionHandle:
         """Convert one SQLite row into an ExecutionHandle."""
+        keys = row.keys()
+        raw_res = row["result_json"] if "result_json" in keys else None
+        try:
+            parsed_res = json.loads(raw_res) if raw_res else None
+        except ValueError:  # pragma: no cover - corrupt JSON guard
+            parsed_res = None
         return ExecutionHandle(
             execution_id=row["execution_id"],
             kind=row["kind"],
@@ -279,58 +303,87 @@ class ExecutionStore:
             external_ref=row["external_ref"],
             requested_by=row["requested_by"],
             event_log_path=row["event_log_path"],
+            log_path=row["log_path"] if "log_path" in keys else None,
             started_at=row["started_at"],
             finished_at=row["finished_at"],
+            exit_code=row["exit_code"] if "exit_code" in keys else None,
+            result=parsed_res,
             error=row["error"],
             metadata=json.loads(row["metadata_json"] or "{}"),
         )
 
+    _UPSERT_SQL = """
+        INSERT INTO provrun_executions (
+            execution_id, kind, orchestrator_name, topology, status,
+            run_ids_json, external_ref, requested_by, event_log_path, log_path,
+            started_at, finished_at, exit_code, result_json, error, metadata_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(execution_id) DO UPDATE SET
+            kind=excluded.kind,
+            orchestrator_name=excluded.orchestrator_name,
+            topology=excluded.topology,
+            status=excluded.status,
+            run_ids_json=excluded.run_ids_json,
+            external_ref=excluded.external_ref,
+            requested_by=excluded.requested_by,
+            event_log_path=excluded.event_log_path,
+            log_path=excluded.log_path,
+            started_at=excluded.started_at,
+            finished_at=excluded.finished_at,
+            exit_code=excluded.exit_code,
+            result_json=excluded.result_json,
+            error=excluded.error,
+            metadata_json=excluded.metadata_json,
+            updated_at=excluded.updated_at
+    """
+
     def upsert(
         self,
         handle: ExecutionHandle,  # ExecutionHandle to insert or replace
+        *,
+        preserve_terminal: bool = False,  # When True, refuse to overwrite an already-terminal row
     ) -> ExecutionHandle:  # The persisted ExecutionHandle
         """Insert or replace an ExecutionHandle row."""
         now = _utc_now()
+        row_values = (
+            handle.execution_id,
+            handle.kind,
+            handle.orchestrator_name,
+            handle.topology,
+            handle.status,
+            json.dumps(list(handle.run_ids)),
+            handle.external_ref,
+            handle.requested_by,
+            handle.event_log_path,
+            handle.log_path,
+            handle.started_at,
+            handle.finished_at,
+            handle.exit_code,
+            json.dumps(handle.result) if handle.result is not None else None,
+            handle.error,
+            json.dumps(dict(handle.metadata)),
+            now,
+        )
         with contextlib.closing(self._connect()) as conn:
-            conn.execute(
-                """
-                INSERT INTO provrun_executions (
-                    execution_id, kind, orchestrator_name, topology, status,
-                    run_ids_json, external_ref, requested_by, event_log_path,
-                    started_at, finished_at, error, metadata_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(execution_id) DO UPDATE SET
-                    kind=excluded.kind,
-                    orchestrator_name=excluded.orchestrator_name,
-                    topology=excluded.topology,
-                    status=excluded.status,
-                    run_ids_json=excluded.run_ids_json,
-                    external_ref=excluded.external_ref,
-                    requested_by=excluded.requested_by,
-                    event_log_path=excluded.event_log_path,
-                    started_at=excluded.started_at,
-                    finished_at=excluded.finished_at,
-                    error=excluded.error,
-                    metadata_json=excluded.metadata_json,
-                    updated_at=excluded.updated_at
-                """,
-                (
-                    handle.execution_id,
-                    handle.kind,
-                    handle.orchestrator_name,
-                    handle.topology,
-                    handle.status,
-                    json.dumps(list(handle.run_ids)),
-                    handle.external_ref,
-                    handle.requested_by,
-                    handle.event_log_path,
-                    handle.started_at,
-                    handle.finished_at,
-                    handle.error,
-                    json.dumps(dict(handle.metadata)),
-                    now,
-                ),
-            )
+            if preserve_terminal:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                        (handle.execution_id,),
+                    ).fetchone()
+                    if row is not None:
+                        existing = self._row_to_handle(row)
+                        if existing.status in TERMINAL_EXECUTION_STATUSES:
+                            conn.execute("COMMIT")
+                            return existing
+                    conn.execute(self._UPSERT_SQL, row_values)
+                    conn.execute("COMMIT")
+                    return handle
+                except BaseException:  # pragma: no cover - sqlite rollback guard
+                    conn.execute("ROLLBACK")
+                    raise
+            conn.execute(self._UPSERT_SQL, row_values)
             conn.commit()
         return handle
 
@@ -375,21 +428,80 @@ class ExecutionStore:
             ).fetchall()
         return [self._row_to_handle(r) for r in rows]
 
-    def update_status(
+    def list_reconcilable(
+        self,
+        *,
+        limit: int = 500,  # Maximum non-terminal rows returned for crash reconciliation
+    ) -> list[ExecutionHandle]:  # Running rows and non-dispatch-queued rows ordered most-recent first
+        """List running rows plus stale queued rows that are not waiting on bounded queue dispatch."""
+        if not self._create and not self.path.is_file():
+            return []
+        with contextlib.closing(self._connect(readonly=not self._create)) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM provrun_executions
+                WHERE status = 'running'
+                   OR (status = 'queued' AND COALESCE(json_extract(metadata_json, '$.queued_for_dispatch'), 0) = 0)
+                ORDER BY updated_at DESC LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [self._row_to_handle(r) for r in rows]
+
+    def count_running(
+        self,
+        *,
+        orchestrator_name: str | None = None,  # Optional orchestrator_name filter
+    ) -> int:  # Number of currently running executions in the store
+        """Return the number of executions currently in status='running'."""
+        if not self._create and not self.path.is_file():
+            return 0
+        with contextlib.closing(self._connect(readonly=not self._create)) as conn:
+            if orchestrator_name is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM provrun_executions WHERE status = 'running' AND orchestrator_name = ?",
+                    (orchestrator_name,),
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) AS n FROM provrun_executions WHERE status = 'running'").fetchone()
+        return int(row["n"]) if row is not None else 0
+
+    def find_by_run_id(
+        self,
+        run_id: str,  # provevi run_id to search inside run_ids_json
+        *,
+        kinds: Iterable[str] | None = None,  # Optional execution kind filter (e.g. ("single_run", "dag_sweep"))
+    ) -> ExecutionHandle | None:  # Most recent ExecutionHandle linked to run_id, or None
+        """Return the most recent ExecutionHandle whose run_ids include run_id."""
+        if not self._create and not self.path.is_file():
+            return None
+        params: list[Any] = [run_id]
+        kind_clause = ""
+        if kinds is not None:
+            kind_list = list(kinds)
+            if not kind_list:
+                return None
+            placeholders = ", ".join("?" for _ in kind_list)
+            kind_clause = f" AND kind IN ({placeholders})"
+            params.extend(kind_list)
+        with contextlib.closing(self._connect(readonly=not self._create)) as conn:
+            row = conn.execute(
+                f"""
+                SELECT * FROM provrun_executions
+                WHERE EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
+                {kind_clause}
+                ORDER BY updated_at DESC LIMIT 1
+                """,
+                params,
+            ).fetchone()
+        return self._row_to_handle(row) if row is not None else None
+
+    def attach_run_id(
         self,
         execution_id: str,  # Execution ID to update
-        status: str,  # New status value from EXECUTION_STATUSES
-        *,
-        run_ids: tuple[str, ...] | list[str] | None = None,  # Optional updated run IDs
-        external_ref: str | None = None,  # Optional updated external_ref
-        finished_at: str | None = None,  # Optional terminal timestamp
-        error: str | None = None,  # Optional error message
-        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
-        allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
-    ) -> ExecutionHandle | None:  # Updated ExecutionHandle or None when execution_id is unknown
-        """Atomically update status and optional fields inside a single IMMEDIATE transaction."""
-        if status not in EXECUTION_STATUSES:
-            raise RunSettingError(f"invalid execution status {status!r}")
+        run_id: str,  # provevi run_id to append if not already linked
+    ) -> ExecutionHandle | None:  # Updated ExecutionHandle or None when execution_id is absent
+        """Atomically append run_id to an execution's run_ids list."""
         now = _utc_now()
         with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -402,12 +514,143 @@ class ExecutionStore:
                     conn.execute("ROLLBACK")
                     return None
                 cur = self._row_to_handle(row)
-                if not allow_from_terminal and cur.status in TERMINAL_EXECUTION_STATUSES:
+                rids = list(cur.run_ids)
+                if run_id not in rids:
+                    rids.append(run_id)
+                conn.execute(
+                    "UPDATE provrun_executions SET run_ids_json = ?, updated_at = ? WHERE execution_id = ?",
+                    (json.dumps(rids), now, execution_id),
+                )
+                conn.execute("COMMIT")
+                return ExecutionHandle(**{**cur.__dict__, "run_ids": tuple(rids)})
+            except BaseException:  # pragma: no cover - sqlite rollback guard
+                conn.execute("ROLLBACK")
+                raise
+
+    def mark_cancel_requested(
+        self,
+        execution_id: str,  # Execution ID to flag for cancellation
+    ) -> ExecutionHandle | None:  # Latest persisted ExecutionHandle, or None when absent
+        """Atomically record cancel_requested=True in metadata without changing status."""
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None
+                cur = self._row_to_handle(row)
+                if cur.status in TERMINAL_EXECUTION_STATUSES:
                     conn.execute("COMMIT")
                     return cur
                 merged_meta = dict(cur.metadata)
+                merged_meta["cancel_requested"] = True
+                conn.execute(
+                    "UPDATE provrun_executions SET metadata_json = ?, updated_at = ? WHERE execution_id = ?",
+                    (json.dumps(merged_meta), now, execution_id),
+                )
+                conn.execute("COMMIT")
+                return ExecutionHandle(**{**cur.__dict__, "metadata": merged_meta})
+            except BaseException:  # pragma: no cover - sqlite rollback guard
+                conn.execute("ROLLBACK")
+                raise
+
+    def claim_next_queued(
+        self,
+        *,
+        orchestrator_name: str,  # Orchestrator name owning the bounded queue
+        max_concurrent: int,  # Maximum concurrent running rows allowed for this orchestrator
+    ) -> ExecutionHandle | None:  # Claimed ExecutionHandle transitioned to running, or None
+        """Atomically claim the oldest queued dispatchable execution when running count < max_concurrent."""
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM provrun_executions WHERE status = 'running' AND orchestrator_name = ?",
+                    (orchestrator_name,),
+                ).fetchone()
+                if cnt_row is not None and int(cnt_row["n"]) >= max_concurrent:
+                    conn.execute("COMMIT")
+                    return None
+                row = conn.execute(
+                    """
+                    SELECT * FROM provrun_executions
+                    WHERE status = 'queued'
+                      AND orchestrator_name = ?
+                      AND COALESCE(json_extract(metadata_json, '$.queued_for_dispatch'), 0) = 1
+                    ORDER BY started_at ASC, rowid ASC
+                    LIMIT 1
+                    """,
+                    (orchestrator_name,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("COMMIT")
+                    return None
+                cur = self._row_to_handle(row)
+                conn.execute(
+                    """
+                    UPDATE provrun_executions
+                    SET status = 'running', started_at = ?, updated_at = ?
+                    WHERE execution_id = ?
+                    """,
+                    (now, now, cur.execution_id),
+                )
+                conn.execute("COMMIT")
+                return ExecutionHandle(**{**cur.__dict__, "status": "running", "started_at": now})
+            except BaseException:  # pragma: no cover - sqlite rollback guard
+                conn.execute("ROLLBACK")
+                raise
+
+    def transition_status(
+        self,
+        execution_id: str,  # Execution ID to update
+        status: str,  # New status value from EXECUTION_STATUSES
+        *,
+        run_ids: tuple[str, ...] | list[str] | None = None,  # Optional updated run IDs
+        external_ref: str | None = None,  # Optional updated external_ref
+        event_log_path: str | None = None,  # Optional updated event_log_path
+        log_path: str | None = None,  # Optional updated server-internal worker log path
+        started_at: str | None = None,  # Optional updated start timestamp
+        finished_at: str | None = None,  # Optional terminal timestamp
+        exit_code: int | None = None,  # Optional process exit code
+        result: Any = _UNSET,  # Optional JSON-serializable summary result
+        error: str | None = None,  # Optional error message
+        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
+        expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
+        allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+    ) -> tuple[ExecutionHandle | None, bool]:  # (ExecutionHandle or None, True if row was updated)
+        """Atomically update status inside BEGIN IMMEDIATE and report whether a transition occurred."""
+        if status not in EXECUTION_STATUSES:
+            raise RunSettingError(f"invalid execution status {status!r}")
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None, False
+                cur = self._row_to_handle(row)
+                if expected_status is not None:
+                    allowed = {expected_status} if isinstance(expected_status, str) else set(expected_status)
+                    if cur.status not in allowed:
+                        conn.execute("COMMIT")
+                        return cur, False
+                if not allow_from_terminal and cur.status in TERMINAL_EXECUTION_STATUSES:
+                    conn.execute("COMMIT")
+                    return cur, False
+                merged_meta = dict(cur.metadata)
                 if metadata:
                     merged_meta.update(metadata)
+                new_result = cur.result if result is _UNSET else result
                 updated = ExecutionHandle(
                     execution_id=cur.execution_id,
                     kind=cur.kind,
@@ -417,24 +660,33 @@ class ExecutionStore:
                     run_ids=tuple(run_ids) if run_ids is not None else cur.run_ids,
                     external_ref=external_ref if external_ref is not None else cur.external_ref,
                     requested_by=cur.requested_by,
-                    event_log_path=cur.event_log_path,
-                    started_at=cur.started_at,
+                    event_log_path=event_log_path if event_log_path is not None else cur.event_log_path,
+                    log_path=log_path if log_path is not None else cur.log_path,
+                    started_at=started_at if started_at is not None else cur.started_at,
                     finished_at=finished_at if finished_at is not None else cur.finished_at,
+                    exit_code=exit_code if exit_code is not None else cur.exit_code,
+                    result=new_result,
                     error=error if error is not None else cur.error,
                     metadata=merged_meta,
                 )
                 conn.execute(
                     """
                     UPDATE provrun_executions
-                    SET status = ?, run_ids_json = ?, external_ref = ?,
-                        finished_at = ?, error = ?, metadata_json = ?, updated_at = ?
+                    SET status = ?, run_ids_json = ?, external_ref = ?, event_log_path = ?,
+                        log_path = ?, started_at = ?, finished_at = ?, exit_code = ?,
+                        result_json = ?, error = ?, metadata_json = ?, updated_at = ?
                     WHERE execution_id = ?
                     """,
                     (
                         updated.status,
                         json.dumps(list(updated.run_ids)),
                         updated.external_ref,
+                        updated.event_log_path,
+                        updated.log_path,
+                        updated.started_at,
                         updated.finished_at,
+                        updated.exit_code,
+                        json.dumps(updated.result) if updated.result is not None else None,
                         updated.error,
                         json.dumps(dict(updated.metadata)),
                         now,
@@ -442,10 +694,47 @@ class ExecutionStore:
                     ),
                 )
                 conn.execute("COMMIT")
-                return updated
+                return updated, True
             except BaseException:  # pragma: no cover - sqlite rollback guard
                 conn.execute("ROLLBACK")
                 raise
+
+    def update_status(
+        self,
+        execution_id: str,  # Execution ID to update
+        status: str,  # New status value from EXECUTION_STATUSES
+        *,
+        run_ids: tuple[str, ...] | list[str] | None = None,  # Optional updated run IDs
+        external_ref: str | None = None,  # Optional updated external_ref
+        event_log_path: str | None = None,  # Optional updated event_log_path
+        log_path: str | None = None,  # Optional updated server-internal worker log path
+        started_at: str | None = None,  # Optional updated start timestamp
+        finished_at: str | None = None,  # Optional terminal timestamp
+        exit_code: int | None = None,  # Optional process exit code
+        result: Any = _UNSET,  # Optional JSON-serializable summary result
+        error: str | None = None,  # Optional error message
+        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
+        expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
+        allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+    ) -> ExecutionHandle | None:  # Updated ExecutionHandle or None when execution_id is unknown
+        """Atomically update status and optional fields inside a single IMMEDIATE transaction."""
+        updated, _ = self.transition_status(
+            execution_id,
+            status,
+            run_ids=run_ids,
+            external_ref=external_ref,
+            event_log_path=event_log_path,
+            log_path=log_path,
+            started_at=started_at,
+            finished_at=finished_at,
+            exit_code=exit_code,
+            result=result,
+            error=error,
+            metadata=metadata,
+            expected_status=expected_status,
+            allow_from_terminal=allow_from_terminal,
+        )
+        return updated
 
     @staticmethod
     def append_event(
@@ -566,6 +855,8 @@ def _pid_start_ticks(pid: int) -> int | None:
 
 def _is_pid_alive(pid: int) -> bool:
     """Return True if process pid currently exists and is not a zombie."""
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -722,8 +1013,9 @@ class LocalProcessOrchestrator(Orchestrator):
 
     @staticmethod
     def _is_recent_queued(handle: ExecutionHandle) -> bool:
-        """Return True when a queued handle was created within the startup grace window."""
-        if handle.status != "queued" or not handle.started_at:
+        """Return True when a queued or freshly claimed (external_ref=None) handle is within startup grace."""
+        is_startup = handle.status == "queued" or (handle.status == "running" and handle.external_ref is None)
+        if not is_startup or not handle.started_at:
             return False
         try:
             started = datetime.strptime(handle.started_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
@@ -955,7 +1247,8 @@ class LocalProcessOrchestrator(Orchestrator):
         cur = self.store.get(execution_id)
         if cur is not None and cur.status not in TERMINAL_EXECUTION_STATUSES:
             err_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
-            if execution_id in self._cancelling and proc.returncode != 0:
+            cancel_requested = execution_id in self._cancelling or bool((cur.metadata or {}).get("cancel_requested"))
+            if cancel_requested and proc.returncode != 0:
                 final_status = "cancelled"
                 err_val: str | None = "cancelled"
             elif proc.returncode == 0:
@@ -965,7 +1258,16 @@ class LocalProcessOrchestrator(Orchestrator):
                 final_status = "failed"
                 err_val = err_text or f"worker exited with code {proc.returncode}"
             run_ids = _extract_run_ids(self._results.get(execution_id))
-            if cur.event_log_path:
+            updated, transitioned = self.store.transition_status(
+                execution_id,
+                final_status,
+                run_ids=run_ids,
+                finished_at=_utc_now(),
+                exit_code=proc.returncode,
+                error=err_val,
+                metadata={"exit_code": proc.returncode},
+            )
+            if transitioned and cur.event_log_path:
                 self.store.append_event(
                     cur.event_log_path,
                     {
@@ -974,14 +1276,6 @@ class LocalProcessOrchestrator(Orchestrator):
                         "exit_code": proc.returncode,
                     },
                 )
-            updated = self.store.update_status(
-                execution_id,
-                final_status,
-                run_ids=run_ids,
-                finished_at=_utc_now(),
-                error=err_val,
-                metadata={"exit_code": proc.returncode},
-            )
             self._revoke_leases(execution_id)
             assert updated is not None
             return updated
@@ -1096,19 +1390,70 @@ class LocalProcessOrchestrator(Orchestrator):
         if cur.topology == "in_process":
             raise ProvrunError(f"cannot cancel in_process execution {eid!r} from another process")
 
-        # Cross-process cancellation for subprocess handles verified via PID + start ticks.
-        pid = _pid_from_ref(cur.external_ref)
-        if pid is not None and pid != os.getpid() and _is_handle_pid_alive(cur):
+        # Cross-process cancellation: atomically cancel queued rows or mark running rows before signaling.
+        if cur.status == "queued":
+            updated, transitioned = self.store.transition_status(
+                eid,
+                "cancelled",
+                expected_status="queued",
+                finished_at=_utc_now(),
+                error="cancelled",
+            )
+            if transitioned and updated is not None:
+                if updated.event_log_path:
+                    self.store.append_event(
+                        updated.event_log_path,
+                        {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
+                    )
+                self._revoke_leases(eid)
+                return updated
+            if updated is None or updated.status in TERMINAL_EXECUTION_STATUSES:
+                return updated or cur
+            cur = updated
+
+        async def _signal_handle_pid(target: ExecutionHandle) -> int | None:
+            """Send SIGTERM then SIGKILL to a live cross-process subprocess handle PID."""
+            target_pid = _pid_from_ref(target.external_ref)
+            if target_pid is None or target_pid == os.getpid() or not _is_handle_pid_alive(target):
+                return target_pid
             try:
-                os.killpg(pid, signal.SIGTERM)
+                os.killpg(target_pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):
                 try:
-                    os.kill(pid, signal.SIGTERM)
+                    os.kill(target_pid, signal.SIGTERM)
                 except (ProcessLookupError, PermissionError):  # pragma: no cover - race with exit
                     pass
-        if cur.event_log_path:
-            self.store.append_event(cur.event_log_path, {"type": "execution_cancelled", "execution_id": eid})
-        updated = self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 2.0
+            while loop.time() < deadline and _is_handle_pid_alive(target):
+                await asyncio.sleep(0.05)
+            if _is_handle_pid_alive(target):  # pragma: no cover - unresponsive child escalation
+                try:
+                    os.killpg(target_pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    try:
+                        os.kill(target_pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+            return target_pid
+
+        marked = self.store.mark_cancel_requested(eid)
+        if marked is None:  # pragma: no cover - row existed immediately above
+            return cur
+        if marked.status in TERMINAL_EXECUTION_STATUSES:
+            return marked
+        cur = marked
+        pid = await _signal_handle_pid(cur)
+        updated, transitioned = self.store.transition_status(
+            eid, "cancelled", finished_at=_utc_now(), error="cancelled"
+        )
+        if pid is None and updated is not None:
+            await _signal_handle_pid(updated)
+        if transitioned and updated is not None and (updated.event_log_path or cur.event_log_path):
+            self.store.append_event(
+                updated.event_log_path or cur.event_log_path or "",
+                {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
+            )
         self._revoke_leases(eid)
         assert updated is not None
         return updated
@@ -1149,12 +1494,22 @@ class LocalProcessOrchestrator(Orchestrator):
                     result = None
         return ExecutionOutcome(handle=final, result=result, error=final.error)
 
-    async def reconcile(self) -> list[ExecutionHandle]:  # Orphaned handles transitioned to failed
+    async def reconcile(
+        self,
+        *,
+        predicate: Callable[[ExecutionHandle], bool] | None = None,  # Optional per-handle filter
+        skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
+    ) -> list[ExecutionHandle]:  # Orphaned handles transitioned to failed
         """Mark running or stale queued local_process executions whose PID is no longer alive as failed."""
         reconciled: list[ExecutionHandle] = []
-        active = [*self.store.list(status="running", limit=500), *self.store.list(status="queued", limit=500)]
+        skipped = set(skip_ids)
+        active = self.store.list_reconcilable(limit=500)
         for handle in active:
             if handle.orchestrator_name != self.name:
+                continue
+            if handle.execution_id in skipped:
+                continue
+            if predicate is not None and not predicate(handle):
                 continue
             if handle.execution_id in self._tasks and not self._tasks[handle.execution_id].done():
                 continue
@@ -1163,22 +1518,33 @@ class LocalProcessOrchestrator(Orchestrator):
             if self._is_recent_queued(handle):
                 continue
             if not _is_handle_pid_alive(handle):
-                if handle.event_log_path:
-                    self.store.append_event(
-                        handle.event_log_path,
-                        {
-                            "type": "execution_failed",
-                            "execution_id": handle.execution_id,
-                            "error": "reconciled orphaned process",
-                        },
-                    )
-                updated = self.store.update_status(
-                    handle.execution_id,
-                    "failed",
-                    finished_at=_utc_now(),
-                    error="process exited unexpectedly before sealing execution",
+                cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
+                target_status = "cancelled" if cancel_requested else "failed"
+                target_error = (
+                    "cancelled" if cancel_requested else "process exited unexpectedly before sealing execution"
                 )
-                self._revoke_leases(handle.execution_id)
-                if updated is not None and updated.status == "failed":
+                updated, transitioned = self.store.transition_status(
+                    handle.execution_id,
+                    target_status,
+                    finished_at=_utc_now(),
+                    error=target_error,
+                )
+                if transitioned and updated is not None:
+                    if handle.event_log_path:
+                        event_doc = (
+                            {
+                                "type": "execution_cancelled",
+                                "execution_id": handle.execution_id,
+                                "reason": "cancelled",
+                            }
+                            if cancel_requested
+                            else {
+                                "type": "execution_failed",
+                                "execution_id": handle.execution_id,
+                                "error": "reconciled orphaned process",
+                            }
+                        )
+                        self.store.append_event(handle.event_log_path, event_doc)
+                    self._revoke_leases(handle.execution_id)
                     reconciled.append(updated)
         return reconciled

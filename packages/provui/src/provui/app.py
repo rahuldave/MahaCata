@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 from collections.abc import Iterable, Mapping
@@ -17,6 +18,7 @@ from provcat import ConfigError as ProvcatConfigError
 from provcat import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
 from provevi import LEVELS, ProveviError, SqliteStore
 from provrun.access import Grant
+from provrun.orchestrator import ExecutionStore, LocalProcessOrchestrator, default_executions_db
 
 from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
@@ -33,7 +35,7 @@ from .guard import (
     verify_route_guards,
 )
 from .identity import ROLES, Principal
-from .jobs import JobStore, JobSupervisor
+from .jobs import JobSupervisor
 from .jobs_api import jobs_api_router
 from .noun_api import noun_api_router
 from .tours import get_tour, list_tours
@@ -88,7 +90,7 @@ class AppConfig:
     catalog_writable: bool = False  # Opt-in atomic YAML writes when catalog_config is a file
     catalog_cache: Path | None = None  # Optional provcat local cache root
     evidence_db: Path | None = None  # Optional provevi SQLite evidence database path
-    jobs_db: Path | None = None  # Optional SQLite database path for persistent jobs queue
+    executions_db: Path | None = None  # Optional shared provrun ExecutionStore SQLite database path (executions.db)
     runs_root: Path | None = None  # Optional folder where worker run folders are written
     max_concurrent_jobs: int = 2  # Maximum concurrent out-of-process worker subprocesses
     repo_root: Path | None = None  # Optional repository root containing allowlisted tours/*/run.sh
@@ -138,7 +140,11 @@ class AppConfig:
         cat_writable = env.get("PROVUI_CATALOG_WRITABLE", "").strip().lower() in {"1", "true", "yes"}
         cat_cache = env.get("PROVUI_CATALOG_CACHE", "").strip()
         evidence_raw = env.get("PROVUI_EVIDENCE_DB", "").strip()
-        jobs_raw = env.get("PROVUI_JOBS_DB", "").strip()
+        if not evidence_raw:
+            store_env = env.get("PROVEVI_STORE", "").strip()
+            if store_env.startswith("sqlite:///"):
+                evidence_raw = store_env.removeprefix("sqlite:///")
+        exec_raw = env.get("PROVUI_EXECUTIONS_DB", "").strip() or env.get("PROVEVI_EXECUTIONS_DB", "").strip()
         runs_raw = env.get("PROVUI_RUNS_ROOT", "").strip()
         repo_raw = env.get("PROVUI_REPO_ROOT", "").strip()
         mlflow_uri = env.get("PROVUI_MLFLOW_TRACKING_URI", "").strip() or None
@@ -163,7 +169,7 @@ class AppConfig:
             catalog_writable=cat_writable,
             catalog_cache=Path(cat_cache) if cat_cache else None,
             evidence_db=Path(evidence_raw) if evidence_raw else None,
-            jobs_db=Path(jobs_raw) if jobs_raw else None,
+            executions_db=Path(exec_raw) if exec_raw else None,
             runs_root=Path(runs_raw) if runs_raw else None,
             max_concurrent_jobs=jobs_cap,
             repo_root=Path(repo_raw) if repo_raw else None,
@@ -196,6 +202,12 @@ def _core_api_router() -> APIRouter:
             "catalog_writable": bool(getattr(source, "writable", False)) or isinstance(source, EtcdConfig),
             "evidence_configured": request.app.state.evidence_store is not None,
             "jobs_configured": request.app.state.job_supervisor is not None,
+            "executions_configured": request.app.state.job_supervisor is not None,
+            "orchestrator": (
+                request.app.state.job_supervisor.orchestrator.name
+                if request.app.state.job_supervisor is not None
+                else None
+            ),
             "mlflow_configured": bool(request.app.state.mlflow_tracking_uri),
             "principal": principal.as_dict(),
             "grant": {"id": grant.id, "policy": grant.policy, "decision": grant.decision},
@@ -354,22 +366,27 @@ def _detect_repo_root(explicit: Path | None) -> Path | None:
 
 
 def _build_job_supervisor(cfg: AppConfig) -> JobSupervisor | None:
-    """Create a JobSupervisor when jobs_db or evidence_db is configured."""
-    jobs_db = cfg.jobs_db
-    if jobs_db is None and cfg.evidence_db is not None:
-        jobs_db = cfg.evidence_db.parent / "jobs.db"
-    if jobs_db is None:
+    """Create a JobSupervisor backed directly by provrun ExecutionStore and LocalProcessOrchestrator."""
+    exec_db = cfg.executions_db
+    if exec_db is None and cfg.evidence_db is not None:
+        exec_db = default_executions_db(cfg.evidence_db, environ={})
+    if exec_db is None:
         return None
-    runs_root = cfg.runs_root or (cfg.evidence_db.parent / "runs" if cfg.evidence_db else jobs_db.parent / "runs")
+    base_dir = cfg.evidence_db.parent if cfg.evidence_db is not None else exec_db.parent
+    runs_root = cfg.runs_root or (base_dir / "runs")
+    exec_store = ExecutionStore(exec_db)
+    work_dir = exec_store.path.parent / "executions_work"
+    orchestrator = LocalProcessOrchestrator(exec_store, work_dir=work_dir / "cli")
     return JobSupervisor(
-        JobStore(jobs_db),
-        work_dir=jobs_db.parent / "jobs",
+        exec_store,
+        work_dir=work_dir,
         max_concurrent_jobs=cfg.max_concurrent_jobs,
         catalog_config=cfg.catalog_config,
         catalog_cache=cfg.catalog_cache,
         evidence_db=cfg.evidence_db,
         runs_root=runs_root,
         repo_root=_detect_repo_root(cfg.repo_root),
+        orchestrator=orchestrator,
     )
 
 
@@ -401,7 +418,7 @@ def create_app(
         verify_route_guards(application)
         sup: JobSupervisor | None = application.state.job_supervisor
         if sup is not None:
-            sup.reconcile_jobs()
+            await asyncio.to_thread(sup.reconcile)
         try:
             yield
         finally:

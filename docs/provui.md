@@ -123,8 +123,8 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 | `PROVUI_CATALOG_CONFIG` | unset | Path to a `provcat` YAML file or an `etcd://` URL. |
 | `PROVUI_CATALOG_WRITABLE` | `false` | Set `true` to turn on atomic `YamlConfig.save()` edits. |
 | `PROVUI_CATALOG_CACHE` | unset | Local cache directory passed to `provcat`. |
-| `PROVUI_EVIDENCE_DB` | unset | Path to a `provevi` SQLite database for lineage, experiments, runs and worker writes. |
-| `PROVUI_JOBS_DB` | beside `PROVUI_EVIDENCE_DB` | SQLite database path for the persistent out-of-process job queue. |
+| `PROVUI_EVIDENCE_DB` | `PROVEVI_STORE` or unset | Path to a `provevi` SQLite database for lineage, experiments, runs and worker writes. |
+| `PROVUI_EXECUTIONS_DB` | `PROVEVI_EXECUTIONS_DB` or beside `PROVUI_EVIDENCE_DB` | Single shared `provrun` `ExecutionStore` SQLite database (`executions.db`) for both web and `provr` CLI executions. |
 | `PROVUI_RUNS_ROOT` | beside `PROVUI_EVIDENCE_DB` | Folder where worker subprocesses write run directories. |
 | `PROVUI_MAX_CONCURRENT_JOBS` | `2` | Maximum concurrent worker subprocesses (`1` to `32`). |
 | `PROVUI_REPO_ROOT` | auto-detected | Repository root containing allowlisted `tours/*/run.sh` scripts. |
@@ -137,7 +137,7 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 
 - `GET /healthz` returns `{"status": "ok"}` without authentication.
 - `POST /auth/login`, `POST /auth/token`, `POST /auth/logout` and `GET /auth/me` handle session cookies and bearer tokens.
-- `GET /api/v1/system/health` (`policy.read`) returns server status, active providers, catalog source status, job queue status and grant metadata.
+- `GET /api/v1/system/health` (`policy.read`) returns server status, active providers, catalog source status, execution store status (`executions_configured`, `orchestrator`) and grant metadata.
 - `GET /api/v1/dashboard/{role}` (`dashboard.read`) returns view metadata for any stakeholder role in `ROLES`.
 - `GET /api/v1/tours`, `GET /api/v1/tours/{tour_id}` (`tour.read`) and `POST /api/v1/tours/{tour_id}/run` (`tour.run`) list allowlisted repository tutorials and tours and enqueue isolated `kind=tour` jobs with optional `--online` mode.
 
@@ -154,7 +154,7 @@ The command writes `provcat.yaml`, seeds baseline, canary, standalone same-type,
 - `POST /api/v1/apps/tours` (`catalog.write`) registers MahaCata's allowlisted tutorials and tours in provcat's `apps` configuration (`kind: agent` for agent walkthroughs and `kind: workflow` for pure catalog walkthroughs).
 - `GET /api/v1/experiments` (`run.read`) lists experiments from SQLite merged with zero-run `experiment.yaml` folders discovered in the configured catalog (gated by `catalog.read` and `run.read`), with `project`, `app` and `type` filters and distinct `types`, `projects` and `apps`. It works when a catalog is configured even with no evidence database. `POST /api/v1/experiments` (`catalog.write`) commits a new `experiment.yaml` version through `provevi.experiments.write_experiment()`. `GET /api/v1/experiments/show` shows versions, runs, live manifest and comparable experiments, and falls back to reading the catalog manifest for zero-run experiments not yet in SQLite. `GET /api/v1/experiments/diff` compares two pinned versions side by side, and `GET /api/v1/experiments/compare` compares runs across compatible experiments with `SqliteStore.runs_of_experiments()`.
 - `GET /api/v1/agents` and `GET /api/v1/agents/{name}` (`run.read`) list agent classes and inspect recorded spec SHA-256 digests.
-- `GET /api/v1/jobs`, `GET /api/v1/jobs/{job_id}` (`run.read`), `GET /api/v1/jobs/{job_id}/events` (`evidence.read`) and `DELETE /api/v1/jobs/{job_id}` (`run.cancel`) inspect queued and active workers, tail redacted logs, stream SSE events with `Last-Event-ID` and cancel jobs with `SIGTERM` and `SIGKILL`.
+- `GET /api/v1/executions`, `GET /api/v1/executions/{execution_id}` (`run.read`), `GET /api/v1/executions/{execution_id}/events` (`evidence.read`), `DELETE /api/v1/executions/{execution_id}` (`run.cancel`) and `POST /api/v1/executions/reconcile` (`run.cancel`) inspect, tail redacted logs, stream SSE events with `Last-Event-ID`, cancel and reconcile unified web and `provr` CLI executions backed directly by `provrun`'s single `ExecutionStore` (`executions.db`) and `Orchestrator`. Pass `--executions-db` to `provu serve` or set `PROVEVI_EXECUTIONS_DB` (or `PROVUI_EXECUTIONS_DB`) to share one registry across `provr` and `provui`.
 - `GET /api/v1/runs` (`run.read`) lists runs, `POST /api/v1/runs` (`run.create`) validates guided or YAML run specs (with `dry_run=true` pre-flight checks) and enqueues isolated workers, and `DELETE /api/v1/runs/{run_id}` (`run.cancel`) stops active runs.
 - `GET /api/v1/runs/{run_id}` (`evidence.read`), `GET /api/v1/runs/{run_id}/events` (`evidence.read`), `GET /api/v1/runs/{run_id}/rerun-spec` (`run.read`) and `POST /api/v1/runs/{run_id}/verify` (`evidence.verify`) inspect runs, stream live SSE or replay sealed runs with `provevi.live.replay()`, prepare pinned re-runs and verify bundles. When a run's local folder is absent on the server, `POST /api/v1/runs/{run_id}/verify` falls back to verifying directly from the run's committed `pinned_bundle` URI in the catalog.
 - `GET /api/v1/evidence/lineage` (`evidence.read`) queries `SqliteStore.runs_reading()` to list runs that staged a URI or a pinned version of it.

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, cancelJob, streamSse } from "../api";
+import { ApiError, cancelExecution, streamSse } from "../api";
 import type { LiveFeedItem } from "../types";
 import { runPath } from "../urlState";
 
@@ -82,7 +82,7 @@ export function LiveFeedPanel({
     if (!jobId) return;
     setCancelling(true);
     try {
-      await cancelJob(jobId);
+      await cancelExecution(jobId);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Cancel failed.");
     } finally {

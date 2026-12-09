@@ -130,9 +130,9 @@ export function RunLauncher({
       const res = await createRun(buildPayload(dryRun));
       if (dryRun) {
         setPreflight(res);
-      } else if (res.job_id) {
-        setActiveJobId(res.job_id);
-        onJobStarted?.(res.job_id);
+      } else if (res.execution_id) {
+        setActiveJobId(res.execution_id);
+        onJobStarted?.(res.execution_id);
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -368,8 +368,8 @@ export function RunLauncher({
 
       {activeJobId && (
         <LiveFeedPanel
-          title={`Live Job ${activeJobId}`}
-          streamUrl={`/api/v1/jobs/${encodeURIComponent(activeJobId)}/events`}
+          title={`Live Execution ${activeJobId}`}
+          streamUrl={`/api/v1/executions/${encodeURIComponent(activeJobId)}/events`}
           jobId={activeJobId}
           onNavigate={onNavigate}
           onAuthExpired={onAuthExpired}

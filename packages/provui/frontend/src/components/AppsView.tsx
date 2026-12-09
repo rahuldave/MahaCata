@@ -412,8 +412,8 @@ export function AppsView({
     setNotice(null);
     try {
       const res = await runTour(tourId, tourOnline, linkedAppUri);
-      setTourJobId(res.job_id);
-      setNotice(`Enqueued walkthrough job ${res.job_id}.`);
+      setTourJobId(res.execution_id);
+      setNotice(`Enqueued walkthrough execution ${res.execution_id}.`);
     } catch (err) {
       handleApiError(err);
     } finally {
@@ -533,8 +533,8 @@ export function AppsView({
 
             {tourJobId && (
               <LiveFeedPanel
-                title={`Walkthrough Job ${tourJobId}`}
-                streamUrl={`/api/v1/jobs/${encodeURIComponent(tourJobId)}/events`}
+                title={`Walkthrough Execution ${tourJobId}`}
+                streamUrl={`/api/v1/executions/${encodeURIComponent(tourJobId)}/events`}
                 jobId={tourJobId}
                 onNavigate={onNavigate}
                 onAuthExpired={onAuthExpired}

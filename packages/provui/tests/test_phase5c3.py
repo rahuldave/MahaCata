@@ -726,7 +726,8 @@ def test_security_redaction_broker_boundaries_and_path_scrubbing(env5c3: dict[st
 def test_r2_mf2_enqueue_sweep_broker_before_confinement(tmp_path: Path, env5c3: dict[str, Any]) -> None:
     """R2-MF-2: enqueue_sweep enforces PermissionBroker BEFORE unrooted-file confinement checks (403, not 400)."""
     from provcat import YamlConfig
-    from provui.jobs import JobStore, JobSupervisor
+    from provrun import ExecutionStore
+    from provui.jobs import JobSupervisor
 
     unrooted_cfg = tmp_path / "unrooted.yaml"
     unrooted_cfg.write_text(
@@ -769,7 +770,7 @@ def test_r2_mf2_enqueue_sweep_broker_before_confinement(tmp_path: Path, env5c3: 
         ]
     )
     sup = JobSupervisor(
-        JobStore(tmp_path / "jobs.db"),
+        ExecutionStore(tmp_path / "executions.db"),
         work_dir=tmp_path / "jobs",
         catalog_config=str(unrooted_cfg),
         catalog_cache=tmp_path / "cache",
@@ -871,7 +872,7 @@ def test_r2_mf2_enqueue_sweep_broker_before_confinement(tmp_path: Path, env5c3: 
     # 6. Granted agent on confined store referencing DENIED transitive model -> 403 on enqueue_sweep!
     broker_m = _SelectiveDenyBroker([("catalog.read", "model://acme/eval/dev/openai/gpt-4o-mini")])
     sup_m = JobSupervisor(
-        JobStore(tmp_path / "jobs2.db"),
+        ExecutionStore(tmp_path / "executions2.db"),
         work_dir=tmp_path / "jobs2",
         catalog_config=str(env5c3["tmp_path"] / "ws" / "provcat.yaml"),
         catalog_cache=env5c3["tmp_path"] / "ws" / "cache",

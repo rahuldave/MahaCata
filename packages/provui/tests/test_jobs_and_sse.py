@@ -16,11 +16,11 @@ from moto.server import ThreadedMotoServer
 
 from provcat import EmptyConfig, YamlConfig
 from provevi import SqliteStore
+from provrun import ExecutionHandle, ExecutionStore, RunFile, RunSettingError, new_execution_id
 from provrun.access import Grant
 from provui import (
     AppConfig,
     ConfigError,
-    JobStore,
     JobSupervisor,
     PasswordFileAuthProvider,
     ProvuiError,
@@ -33,7 +33,7 @@ from provui import worker as worker_mod
 from provui.app import _detect_repo_root
 from provui.broker import ActionRequest, AllowAllBroker
 from provui.cli import main as provu_main
-from provui.jobs import _append_done_if_missing, _parse_json_or_none, _pid_alive
+from provui.jobs import _append_done_if_missing, _pid_alive, execution_to_public_dict
 from provui.jobs_api import (
     _agent_name_resource,
     _create_run_resource,
@@ -41,9 +41,8 @@ from provui.jobs_api import (
     _experiment_body_resource,
     _filter_live_item,
     _run_file_to_dict,
-    _tail_jsonl_sse,
+    _tail_execution_sse,
 )
-from provrun import RunFile
 
 
 def _make_auth(tmp_path: Path) -> tuple[PasswordFileAuthProvider, dict[str, str], Path]:
@@ -71,20 +70,47 @@ def _parse_sse(text: str) -> list[dict]:
     return items
 
 
-def _wait_terminal(store: JobStore, job_id: str, timeout: float = 20.0):
+def _wait_terminal(store: ExecutionStore, execution_id: str, timeout: float = 20.0) -> ExecutionHandle:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        rec = store.get(job_id)
-        if rec is not None and rec.status in {"completed", "failed", "cancelled", "error"}:
+        rec = store.get(execution_id)
+        if rec is not None and rec.status in {"completed", "failed", "cancelled"}:
             return rec
         time.sleep(0.05)
-    raise AssertionError(f"job {job_id} did not finish within {timeout}s; state={store.get(job_id)}")
+    raise AssertionError(f"execution {execution_id} did not finish within {timeout}s; state={store.get(execution_id)}")
+
+
+def _seed_exec(
+    store: ExecutionStore,
+    *,
+    kind: str = "single_run",
+    status: str = "queued",
+    actor: str = "alice@example.com",
+    orchestrator_name: str = "local_process",
+    external_ref: str | None = None,
+    log_path: Path | None = None,
+    event_log_path: Path | None = None,
+    run_ids: tuple[str, ...] = (),
+    metadata: dict[str, object] | None = None,
+) -> ExecutionHandle:
+    handle = ExecutionHandle(
+        execution_id=new_execution_id(),
+        kind=kind,
+        orchestrator_name=orchestrator_name,
+        topology="subprocess",
+        status=status,
+        run_ids=run_ids,
+        external_ref=external_ref,
+        requested_by=actor,
+        event_log_path=str(event_log_path) if event_log_path is not None else None,
+        log_path=str(log_path) if log_path is not None else None,
+        metadata={"source": "provui", **(metadata or {})},
+    )
+    return store.upsert(handle)
 
 
 def test_job_store_helpers_reconcile_and_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Helper edge cases
-    assert _parse_json_or_none(None) is None
-    assert _parse_json_or_none("{bad") is None
     assert _pid_alive(None) is False
     assert _pid_alive(0) is False
     assert _pid_alive(99999999) is False
@@ -140,58 +166,87 @@ def test_job_store_helpers_reconcile_and_config(tmp_path: Path, monkeypatch: pyt
     ]
     assert len(lines) == 2 and lines[-1]["type"] == "done" and lines[-1]["status"] == "completed"
 
-    # JobStore CRUD and validation
-    store = JobStore(tmp_path / "jobs.db")
-    with pytest.raises(ProvuiError, match="unsupported job kind"):
-        store.create_job("bogus", actor="alice@example.com")
-    with pytest.raises(ProvuiError, match="must be terminal"):
-        store.finish("job-00000000", status="running")
-    assert store.finish("job-00000000", status="completed") is None
-    assert store.tail_log("job-00000000") == []
+    # ExecutionStore + JobSupervisor CRUD, validation, log tailing and reconciliation
+    store = ExecutionStore(tmp_path / "executions.db")
+    missing_eid = "exec-20260101T000000Z-00000000"
+    with pytest.raises(RunSettingError, match="invalid execution status"):
+        store.transition_status(missing_eid, "bogus")
+    assert store.transition_status(missing_eid, "completed") == (None, False)
 
-    rec = store.create_job("run", actor="alice@example.com", params={"x": 1})
-    assert store.list_jobs(status="queued", kind="run", actor="alice@example.com")[0].job_id == rec.job_id
-    log_p = tmp_path / "work" / "worker.log"
-    stream_p = tmp_path / "work" / "stream.jsonl"
+    with pytest.raises(ProvuiError, match="at least 1"):
+        JobSupervisor(store, work_dir=tmp_path / "w", max_concurrent_jobs=0)
+    sup = JobSupervisor(store, work_dir=tmp_path / "w", max_concurrent_jobs=2)
+    assert sup.tail_log(missing_eid) == []
+    with pytest.raises(ProvuiError, match="invalid execution_id"):
+        sup._exec_dir("../escape")
+
+    rec = _seed_exec(
+        store, kind="single_run", status="queued", actor="alice@example.com", metadata={"params": {"x": 1}}
+    )
+    assert sup.list_executions(status="queued", kind="single_run")[0].execution_id == rec.execution_id
+    log_p = tmp_path / "w" / "worker.log"
+    stream_p = tmp_path / "w" / "stream.jsonl"
     log_p.parent.mkdir(parents=True, exist_ok=True)
-    log_p.write_text(f"path {tmp_path / 'work'} line\n" * 40, encoding="utf-8")
-    assert store.mark_running(rec.job_id, pid=99999999, log_path=log_p, stream_path=stream_p, command="cmd") is not None
-    # Marking an already-running job returns None
-    assert store.mark_running(rec.job_id, pid=99999999, log_path=log_p, stream_path=stream_p, command="cmd") is None
+    log_p.write_text(f"path {tmp_path / 'w'} line\n" * 40, encoding="utf-8")
+    stream_p.touch()
+    updated, transitioned = store.transition_status(
+        rec.execution_id,
+        "running",
+        external_ref="pid:99999999",
+        log_path=str(log_p),
+        event_log_path=str(stream_p),
+    )
+    assert transitioned is True and updated is not None
 
     # tail_log truncates and redacts roots
-    tail = store.tail_log(rec.job_id, max_lines=5, max_bytes=200, redact_roots=(tmp_path / "work",))
-    assert len(tail) <= 5 and all(str(tmp_path / "work") not in ln for ln in tail)
+    tail = sup.tail_log(rec.execution_id, max_lines=5, max_bytes=200)
+    assert len(tail) <= 5 and all(str(tmp_path / "w") not in ln for ln in tail)
     assert any("<work>" in ln for ln in tail)
 
     # Missing log file returns empty tail
     log_p.unlink()
-    assert store.tail_log(rec.job_id) == []
+    assert sup.tail_log(rec.execution_id) == []
 
-    # JobSupervisor validation + reconcile_jobs marks dead PID as error
-    with pytest.raises(ProvuiError, match="at least 1"):
-        JobSupervisor(store, work_dir=tmp_path / "w", max_concurrent_jobs=0)
-    sup = JobSupervisor(store, work_dir=tmp_path / "w", max_concurrent_jobs=2)
-    with pytest.raises(ProvuiError, match="invalid job_id"):
-        sup._job_dir("../escape")
-    reconciled = sup.reconcile_jobs()
-    assert reconciled == [rec.job_id]
-    finished = store.get(rec.job_id)
-    assert finished is not None and finished.status == "error"
-    # Re-finishing terminal job is idempotent
-    assert store.finish(rec.job_id, status="completed").status == "error"
-    assert sup.cancel("job-deadbeef00000000") is None
-    assert sup.cancel(rec.job_id).status == "error"
+    # reconcile() marks dead PID as failed
+    reconciled = sup.reconcile()
+    assert [h.execution_id for h in reconciled] == [rec.execution_id]
+    finished = store.get(rec.execution_id)
+    assert finished is not None and finished.status == "failed"
+    pub = execution_to_public_dict(finished, redact_roots=sup.redact_roots())
+    assert pub["execution_id"] == rec.execution_id and "log_path" not in pub
+    # Re-finishing terminal execution is idempotent
+    still_failed, changed = store.transition_status(rec.execution_id, "completed")
+    assert changed is False and still_failed is not None and still_failed.status == "failed"
+    assert sup.cancel("exec-20260101T000000Z-deadbeef") is None
+    assert sup.cancel(rec.execution_id).status == "failed"
 
-    # Unsupported kind fails cleanly during dispatch without blocking a subsequent queued job
-    sweep = store.create_job("sweep", actor="alice@example.com")
+    # Unbuildable kind (dag_sweep without evidence_db/spec.json) fails cleanly during dispatch without blocking work
+    sweep = _seed_exec(
+        store,
+        kind="dag_sweep",
+        status="queued",
+        actor="alice@example.com",
+        metadata={"queued_for_dispatch": True},
+    )
     assert sup.dispatch() == []
-    assert store.get(sweep.job_id).status == "error"
+    assert store.get(sweep.execution_id).status == "failed"
 
-    # Dispatch skips failed spawn and continues to next queued job
-    sweep2 = store.create_job("sweep", actor="alice@example.com")
-    next_run = store.create_job("run", actor="alice@example.com")
-    (sup._job_dir(next_run.job_id) / "spec.json").write_text("{}", encoding="utf-8")
+    # Dispatch skips failed spawn and continues to next queued execution
+    sweep2 = _seed_exec(
+        store,
+        kind="dag_sweep",
+        status="queued",
+        actor="alice@example.com",
+        metadata={"queued_for_dispatch": True},
+    )
+    next_run = _seed_exec(
+        store,
+        kind="single_run",
+        status="queued",
+        actor="alice@example.com",
+        metadata={"queued_for_dispatch": True},
+    )
+    (sup._exec_dir(next_run.execution_id) / "spec.json").write_text("{}", encoding="utf-8")
     spawned_calls: list[str] = []
 
     class _DummySub:
@@ -206,12 +261,12 @@ def test_job_store_helpers_reconcile_and_config(tmp_path: Path, monkeypatch: pyt
 
     monkeypatch.setattr("provui.jobs.subprocess.Popen", _fake_popen)
     started_ids = sup.dispatch()
-    assert started_ids == [next_run.job_id]
-    assert store.get(sweep2.job_id).status == "error"
-    _wait_terminal(store, next_run.job_id, timeout=5.0)
+    assert started_ids == [next_run.execution_id]
+    assert store.get(sweep2.execution_id).status == "failed"
+    _wait_terminal(store, next_run.execution_id, timeout=5.0)
     monkeypatch.undo()
 
-    # Spawn OSError marks job error cleanly
+    # Spawn OSError marks execution failed cleanly
     monkeypatch.setattr("provui.jobs.subprocess.Popen", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("exec fail")))
     bad_run = sup.enqueue_run(
         actor="alice@example.com",
@@ -220,16 +275,16 @@ def test_job_store_helpers_reconcile_and_config(tmp_path: Path, monkeypatch: pyt
             "agent": {"name": "a", "backend": "litellm", "model": "m", "prompt": "p"},
         },
     )
-    assert bad_run.status == "error" and "failed to spawn worker" in (bad_run.error_message or "")
+    assert bad_run.status == "failed" and "failed to spawn worker" in (bad_run.error or "")
     monkeypatch.undo()
 
     # Tour validation errors when repo_root is unset or script missing
-    with pytest.raises(ProvuiError, match="no repository root"):
+    with pytest.raises(ProvuiError, match="requires repo_root"):
         sup.enqueue_tour(actor="alice@example.com", tour_id="provcat-tutorial")
     empty_repo = tmp_path / "empty-repo"
     empty_repo.mkdir()
     sup_empty_repo = JobSupervisor(store, work_dir=tmp_path / "w2", repo_root=empty_repo)
-    with pytest.raises(ProvuiError, match="unavailable"):
+    with pytest.raises(ProvuiError, match="tour script not found"):
         sup_empty_repo.enqueue_tour(actor="alice@example.com", tour_id="provcat-tutorial")
     sup.shutdown()
     assert sup.dispatch() == []
@@ -240,13 +295,13 @@ def test_job_store_helpers_reconcile_and_config(tmp_path: Path, monkeypatch: pyt
         {
             "PROVUI_USERS_FILE": str(users_file),
             "PROVUI_SESSION_SECRET": "x" * 32,
-            "PROVUI_JOBS_DB": str(tmp_path / "custom-jobs.db"),
+            "PROVUI_EXECUTIONS_DB": str(tmp_path / "custom-executions.db"),
             "PROVUI_RUNS_ROOT": str(tmp_path / "custom-runs"),
             "PROVUI_MAX_CONCURRENT_JOBS": "4",
             "PROVUI_REPO_ROOT": str(empty_repo),
         }
     )
-    assert cfg.jobs_db == tmp_path / "custom-jobs.db"
+    assert cfg.executions_db == tmp_path / "custom-executions.db"
     assert cfg.runs_root == tmp_path / "custom-runs"
     assert cfg.max_concurrent_jobs == 4
     assert cfg.repo_root == empty_repo
@@ -267,12 +322,12 @@ def test_job_store_helpers_reconcile_and_config(tmp_path: Path, monkeypatch: pyt
             }
         )
 
-    # create_app_from_env builds JobSupervisor automatically when PROVUI_JOBS_DB is set
+    # create_app_from_env builds JobSupervisor automatically when PROVUI_EXECUTIONS_DB is set
     env_app = create_app_from_env(
         {
             "PROVUI_USERS_FILE": str(users_file),
             "PROVUI_SESSION_SECRET": "x" * 32,
-            "PROVUI_JOBS_DB": str(tmp_path / "env-jobs.db"),
+            "PROVUI_EXECUTIONS_DB": str(tmp_path / "env-executions.db"),
         }
     )
     assert env_app.state.job_supervisor is not None
@@ -289,8 +344,8 @@ def test_job_store_helpers_reconcile_and_config(tmp_path: Path, monkeypatch: pyt
             "serve",
             "--users",
             str(users_file),
-            "--jobs-db",
-            str(tmp_path / "cli-jobs.db"),
+            "--executions-db",
+            str(tmp_path / "cli-executions.db"),
             "--runs-root",
             str(tmp_path / "cli-runs"),
             "--max-concurrent-jobs",
@@ -339,9 +394,9 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         provider, headers, _ = _make_auth(tmp_path)
         source = YamlConfig(Path(summary["catalog"]), writable=True)
         ev_store = SqliteStore(Path(summary["evidence_db"]), create=False)
-        job_store = JobStore(tmp_path / "jobs.db")
+        exec_store = ExecutionStore(tmp_path / "executions.db")
         supervisor = JobSupervisor(
-            job_store,
+            exec_store,
             work_dir=tmp_path / "jobs-work",
             max_concurrent_jobs=1,
             catalog_config=summary["catalog"],
@@ -363,13 +418,14 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         )
 
         async def _check() -> None:
-            # Unconfigured server returns 503 on job actions and configured=False on list endpoints.
+            missing_eid = "exec-20260101T000000Z-00000000"
+            # Unconfigured server returns 503 on execution actions and configured=False on list endpoints.
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=unconfigured), base_url="http://test") as uc:
-                r_jobs = await uc.get("/api/v1/jobs", headers=headers)
-                assert r_jobs.status_code == 200 and r_jobs.json()["configured"] is False
-                assert (await uc.get("/api/v1/jobs/job-00000000", headers=headers)).status_code == 503
-                assert (await uc.get("/api/v1/jobs/job-00000000/events", headers=headers)).status_code == 503
-                assert (await uc.delete("/api/v1/jobs/job-00000000", headers=headers)).status_code == 503
+                r_execs = await uc.get("/api/v1/executions", headers=headers)
+                assert r_execs.status_code == 200 and r_execs.json()["configured"] is False
+                assert (await uc.get(f"/api/v1/executions/{missing_eid}", headers=headers)).status_code == 503
+                assert (await uc.get(f"/api/v1/executions/{missing_eid}/events", headers=headers)).status_code == 503
+                assert (await uc.delete(f"/api/v1/executions/{missing_eid}", headers=headers)).status_code == 503
                 assert (await uc.post("/api/v1/tours/provcat-tutorial/run", headers=headers)).status_code == 503
                 assert (await uc.get("/api/v1/agents", headers=headers)).json()["configured"] is False
                 assert (await uc.get("/api/v1/agents/acme/a", headers=headers)).status_code == 404
@@ -450,31 +506,34 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                         )
                     ).status_code == 400
 
-                    # 2. Enqueue a real out-of-process kind=run job, stream SSE, verify run in SQLite + S3!
+                    # 2. Enqueue a real out-of-process kind=single_run execution, stream SSE, verify run in SQLite + S3!
                     launch = await client.post(
                         "/api/v1/runs", json={**guided_payload, "dry_run": False}, headers=headers
                     )
                     assert launch.status_code == 202
-                    run_job_id = launch.json()["job_id"]
-                    done_rec = await asyncio.to_thread(_wait_terminal, job_store, run_job_id, 25.0)
+                    run_exec_id = launch.json()["execution_id"]
+                    done_rec = await asyncio.to_thread(_wait_terminal, exec_store, run_exec_id, 25.0)
                     assert done_rec.status == "completed", done_rec
-                    assert done_rec.run_id is not None
+                    assert done_rec.run_ids
+                    done_run_id = done_rec.run_ids[0]
 
-                    # Stream job SSE and verify default usage omits text, bodies includes text, and Last-Event-ID works.
-                    usage_sse = await client.get(f"/api/v1/jobs/{run_job_id}/events", headers=headers)
+                    # Stream execution SSE: default usage omits text, bodies includes text, Last-Event-ID resumes.
+                    usage_sse = await client.get(f"/api/v1/executions/{run_exec_id}/events", headers=headers)
                     assert usage_sse.status_code == 200
                     usage_items = _parse_sse(usage_sse.text)
                     assert any(it["type"] == "event" for it in usage_items)
                     assert not any(it["type"] == "text" for it in usage_items)
 
-                    job_sse = await client.get(f"/api/v1/jobs/{run_job_id}/events?level=bodies", headers=headers)
+                    job_sse = await client.get(f"/api/v1/executions/{run_exec_id}/events?level=bodies", headers=headers)
                     assert job_sse.status_code == 200
                     job_items = _parse_sse(job_sse.text)
                     assert any(it["type"] == "event" for it in job_items)
                     assert any(it["type"] == "text" for it in job_items)
                     assert job_items[-1]["type"] == "done" and job_items[-1]["status"] == "completed"
 
-                    names_sse = await client.get(f"/api/v1/jobs/{run_job_id}/events?level=names", headers=headers)
+                    names_sse = await client.get(
+                        f"/api/v1/executions/{run_exec_id}/events?level=names", headers=headers
+                    )
                     assert names_sse.status_code == 200
                     names_items = _parse_sse(names_sse.text)
                     assert not any(it["type"] == "text" for it in names_items)
@@ -486,12 +545,12 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     )
                     assert names_items[-1]["type"] == "done"
                     assert (
-                        await client.get(f"/api/v1/jobs/{run_job_id}/events?level=bogus", headers=headers)
+                        await client.get(f"/api/v1/executions/{run_exec_id}/events?level=bogus", headers=headers)
                     ).status_code == 400
 
                     mid_n = job_items[len(job_items) // 2]["n"]
                     resumed_sse = await client.get(
-                        f"/api/v1/jobs/{run_job_id}/events",
+                        f"/api/v1/executions/{run_exec_id}/events",
                         headers={**headers, "Last-Event-ID": str(mid_n)},
                     )
                     resumed_items = _parse_sse(resumed_sse.text)
@@ -499,43 +558,41 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     # Bad Last-Event-ID rejected with 400.
                     assert (
                         await client.get(
-                            f"/api/v1/jobs/{run_job_id}/events",
+                            f"/api/v1/executions/{run_exec_id}/events",
                             headers={**headers, "Last-Event-ID": "not-an-int"},
                         )
                     ).status_code == 400
                     assert (
                         await client.get(
-                            f"/api/v1/jobs/{run_job_id}/events",
+                            f"/api/v1/executions/{run_exec_id}/events",
                             headers={**headers, "Last-Event-ID": "-1"},
                         )
                     ).status_code == 400
 
                     # Verify the newly created worker run passes cryptographic verify_run().
-                    ver = await client.post(f"/api/v1/runs/{done_rec.run_id}/verify", headers=headers)
+                    ver = await client.post(f"/api/v1/runs/{done_run_id}/verify", headers=headers)
                     assert ver.status_code == 200 and ver.json()["ok"] is True
 
                     # Stream sealed run via /api/v1/runs/{run_id}/events (provevi.live.replay) + Last-Event-ID.
-                    replay_sse = await client.get(
-                        f"/api/v1/runs/{done_rec.run_id}/events?level=bodies", headers=headers
-                    )
+                    replay_sse = await client.get(f"/api/v1/runs/{done_run_id}/events?level=bodies", headers=headers)
                     assert replay_sse.status_code == 200
                     replay_items = _parse_sse(replay_sse.text)
                     assert replay_items[-1]["type"] == "done" and replay_items[-1]["status"] == "completed"
                     replay_resumed = await client.get(
-                        f"/api/v1/runs/{done_rec.run_id}/events?level=usage",
+                        f"/api/v1/runs/{done_run_id}/events?level=usage",
                         headers={**headers, "Last-Event-ID": "2"},
                     )
                     assert all(it["n"] > 2 for it in _parse_sse(replay_resumed.text))
                     assert (
-                        await client.get(f"/api/v1/runs/{done_rec.run_id}/events?level=bogus", headers=headers)
+                        await client.get(f"/api/v1/runs/{done_run_id}/events?level=bogus", headers=headers)
                     ).status_code == 400
                     assert (await client.get("/api/v1/runs/run-missing/events", headers=headers)).status_code == 404
 
                     # 3. One-click rerun-spec recovers full spec (prompt, instructions, stream, bundle, pins).
-                    rerun = await client.get(f"/api/v1/runs/{done_rec.run_id}/rerun-spec", headers=headers)
+                    rerun = await client.get(f"/api/v1/runs/{done_run_id}/rerun-spec", headers=headers)
                     assert rerun.status_code == 200
                     rr_body = rerun.json()
-                    assert rr_body["parent_run"] == done_rec.run_id
+                    assert rr_body["parent_run"] == done_run_id
                     assert "?at=" in rr_body["run_file"]["agent"]["inputs"][0]["uri"]
                     assert rr_body["run_file"]["agent"]["prompt"] == "Summarize Q4 revenue."
                     assert rr_body["run_file"]["agent"]["instructions"] == "Cite the staged filing."
@@ -807,18 +864,18 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                         "/api/v1/tours/provcat-tutorial/run", json={"online": False}, headers=headers
                     )
                     assert t_resp.status_code == 202
-                    assert t_resp.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
-                    tour_job_id = t_resp.json()["job_id"]
-                    tour_done = await asyncio.to_thread(_wait_terminal, job_store, tour_job_id, 15.0)
+                    assert t_resp.json()["execution"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+                    tour_exec_id = t_resp.json()["execution_id"]
+                    tour_done = await asyncio.to_thread(_wait_terminal, exec_store, tour_exec_id, 15.0)
                     assert tour_done.status == "completed"
 
-                    tour_detail = await client.get(f"/api/v1/jobs/{tour_job_id}", headers=headers)
+                    tour_detail = await client.get(f"/api/v1/executions/{tour_exec_id}", headers=headers)
                     assert tour_detail.status_code == 200
                     td_body = tour_detail.json()
-                    assert "log_path" not in td_body["job"] and "stream_path" not in td_body["job"]
+                    assert "log_path" not in td_body["execution"] and "event_log_path" not in td_body["execution"]
                     assert any("<work>" in line for line in td_body["log_tail"])
 
-                    tour_sse = await client.get(f"/api/v1/jobs/{tour_job_id}/events", headers=headers)
+                    tour_sse = await client.get(f"/api/v1/executions/{tour_exec_id}/events", headers=headers)
                     tour_items = _parse_sse(tour_sse.text)
                     assert any(it["type"] == "log" and "<work>" in it["text"] for it in tour_items)
                     port_lines = [it["text"] for it in tour_items if it["type"] == "log" and "ports:" in it["text"]]
@@ -830,42 +887,56 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     # Failing tour exits cleanly with status=failed.
                     t_fail = await client.post("/api/v1/tours/provevi/run", headers=headers)
                     assert t_fail.status_code == 202
-                    fail_done = await asyncio.to_thread(_wait_terminal, job_store, t_fail.json()["job_id"], 15.0)
+                    fail_done = await asyncio.to_thread(_wait_terminal, exec_store, t_fail.json()["execution_id"], 15.0)
                     assert fail_done.status == "failed" and fail_done.exit_code == 3
 
-                    # Tour errors: unknown tour (404), --online unsupported (400).
+                    # Tour errors: unknown tour (404), conflicting project_uri/app_uri (400), online clamped.
                     assert (await client.post("/api/v1/tours/unknown/run", headers=headers)).status_code == 404
                     assert (
-                        await client.post("/api/v1/tours/provcat-tutorial/run", json={"online": True}, headers=headers)
+                        await client.post(
+                            "/api/v1/tours/provcat-tutorial/run",
+                            json={"project_uri": "project://acme/tours/dev/a", "app_uri": "app://acme/tours/dev/b"},
+                            headers=headers,
+                        )
                     ).status_code == 400
+                    clamped_online = await client.post(
+                        "/api/v1/tours/provcat-tutorial/run", json={"online": True}, headers=headers
+                    )
+                    assert clamped_online.status_code == 202
+                    assert clamped_online.json()["execution"]["metadata"]["params"]["online"] is False
+                    await asyncio.to_thread(_wait_terminal, exec_store, clamped_online.json()["execution_id"], 15.0)
 
-                    # 5. Concurrency cap (max_concurrent_jobs=1) + cancellation of queued AND running jobs!
+                    # 5. Concurrency cap (max_concurrent_jobs=1) + cancellation of queued AND running executions!
                     slow1 = await client.post("/api/v1/tours/provrun/run", json={"online": True}, headers=headers)
                     assert slow1.status_code == 202
-                    slow1_id = slow1.json()["job_id"]
+                    slow1_id = slow1.json()["execution_id"]
                     slow2 = await client.post("/api/v1/tours/provrun/run", headers=headers)
                     assert slow2.status_code == 202
-                    slow2_id = slow2.json()["job_id"]
-                    assert job_store.get(slow2_id).status == "queued"
+                    slow2_id = slow2.json()["execution_id"]
+                    assert exec_store.get(slow2_id).status == "queued"
 
-                    # Cancel queued job first, then cancel running job.
-                    c2 = await client.delete(f"/api/v1/jobs/{slow2_id}", headers=headers)
-                    assert c2.status_code == 200 and c2.json()["job"]["status"] == "cancelled"
-                    c1 = await client.delete(f"/api/v1/jobs/{slow1_id}", headers=headers)
-                    assert c1.status_code == 200 and c1.json()["job"]["status"] == "cancelled"
+                    # Cancel queued execution first, then cancel running execution.
+                    c2 = await client.delete(f"/api/v1/executions/{slow2_id}", headers=headers)
+                    assert c2.status_code == 200 and c2.json()["execution"]["status"] == "cancelled"
+                    c1 = await client.delete(f"/api/v1/executions/{slow1_id}", headers=headers)
+                    assert c1.status_code == 200 and c1.json()["execution"]["status"] == "cancelled"
 
-                    # DELETE /api/v1/runs/{run_id} and job list/validation error branches.
-                    assert (await client.delete(f"/api/v1/runs/{done_rec.run_id}", headers=headers)).status_code == 200
+                    # DELETE /api/v1/runs/{run_id} and execution list/validation error branches.
+                    assert (await client.delete(f"/api/v1/runs/{done_run_id}", headers=headers)).status_code == 200
                     assert (await client.delete("/api/v1/runs/run-no-job", headers=headers)).status_code == 404
                     assert (
-                        await client.get("/api/v1/jobs?status=completed&kind=run", headers=headers)
+                        await client.get("/api/v1/executions?status=completed&kind=single_run", headers=headers)
                     ).status_code == 200
-                    assert (await client.get("/api/v1/jobs?status=bad", headers=headers)).status_code == 400
-                    assert (await client.get("/api/v1/jobs?kind=bad", headers=headers)).status_code == 400
-                    assert (await client.get("/api/v1/jobs/bad-id", headers=headers)).status_code == 400
-                    assert (await client.get("/api/v1/jobs/job-00000000", headers=headers)).status_code == 404
-                    assert (await client.delete("/api/v1/jobs/job-00000000", headers=headers)).status_code == 404
-                    assert (await client.get("/api/v1/jobs/job-00000000/events", headers=headers)).status_code == 404
+                    assert (await client.get("/api/v1/executions?status=bad", headers=headers)).status_code == 400
+                    assert (await client.get("/api/v1/executions?kind=bad", headers=headers)).status_code == 400
+                    assert (await client.get("/api/v1/executions/bad-id", headers=headers)).status_code == 400
+                    assert (await client.get(f"/api/v1/executions/{missing_eid}", headers=headers)).status_code == 404
+                    assert (
+                        await client.delete(f"/api/v1/executions/{missing_eid}", headers=headers)
+                    ).status_code == 404
+                    assert (
+                        await client.get(f"/api/v1/executions/{missing_eid}/events", headers=headers)
+                    ).status_code == 404
 
                     # 6. Author two versions of an experiment and diff them side by side!
                     new_exp_uri = "experiment://acme/risk/dev/revenue/authored-eval"
@@ -924,9 +995,9 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     assert (await client.get("/api/v1/agents/acme/no/such/agent", headers=headers)).status_code == 404
 
             # 8. RBAC exact-deny checks on create_run (guided, YAML, allow, inherited exp),
-            # jobs/{id}/events (evidence.read), agents trailing slash, author_experiment and diff_experiment_versions.
+            # executions/{id}/events (evidence.read), agents trailing slash, author/diff experiment.
             denied = {report_uri, new_exp_uri, first_agent_id}
-            denied_actions: set[tuple[str, str]] = {("evidence.read", run_job_id), ("run.create", "*")}
+            denied_actions: set[tuple[str, str]] = {("evidence.read", run_exec_id), ("run.create", "*")}
 
             class _DenyBroker(AllowAllBroker):
                 def decide_action(self, request: ActionRequest) -> Grant:
@@ -951,9 +1022,9 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 job_supervisor=supervisor,
             )
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=guarded), base_url="http://test") as gc:
-                # GET /jobs/{id}/events requires evidence.read (denied even when run.read is allowed)
-                assert (await gc.get(f"/api/v1/jobs/{run_job_id}", headers=headers)).status_code == 200
-                assert (await gc.get(f"/api/v1/jobs/{run_job_id}/events", headers=headers)).status_code == 403
+                # GET /executions/{id}/events requires evidence.read (denied even when run.read is allowed)
+                assert (await gc.get(f"/api/v1/executions/{run_exec_id}", headers=headers)).status_code == 200
+                assert (await gc.get(f"/api/v1/executions/{run_exec_id}/events", headers=headers)).status_code == 403
                 # Trailing slash on /agents/{name:path} cannot bypass canonical agent:// deny
                 assert (await gc.get(f"/api/v1/agents/{first_agent_id}/", headers=headers)).status_code == 403
                 # YAML create_run extracts experiment / app for @require and never trusts decoy JSON app/experiment
@@ -1031,8 +1102,8 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         asyncio.run(_check())
 
         # 9. In-process worker.main() checks for run + tour (ensures full coverage of worker.py).
-        w_store = JobStore(tmp_path / "worker-inproc.db")
-        w_run = w_store.create_job("run", actor="alice@example.com")
+        w_store = ExecutionStore(tmp_path / "worker-inproc.db")
+        w_run = _seed_exec(w_store, kind="single_run", status="running", actor="alice@example.com")
         spec_f = tmp_path / "inproc-spec.json"
         spec_f.write_text(
             json.dumps(
@@ -1057,10 +1128,10 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         rc_run = worker_mod.main(
             [
                 "run",
-                "--jobs-db",
+                "--executions-db",
                 str(w_store.path),
-                "--job-id",
-                w_run.job_id,
+                "--execution-id",
+                w_run.execution_id,
                 "--spec-file",
                 str(spec_f),
                 "--stream-file",
@@ -1071,11 +1142,11 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 str(tmp_path / "inproc-ev.db"),
             ]
         )
-        assert rc_run == 0 and w_store.get(w_run.job_id).status == "completed"
+        assert rc_run == 0 and w_store.get(w_run.execution_id).status == "completed"
 
         # Worker rejects run.store override and handles live_level=None cleanly without widening
         assert worker_mod._live_policy(None).live_level() is None
-        w_bad_store = w_store.create_job("run", actor="alice@example.com")
+        w_bad_store = _seed_exec(w_store, kind="single_run", status="running", actor="alice@example.com")
         bad_store_spec = tmp_path / "bad-store-spec.json"
         bad_store_spec.write_text(
             json.dumps(
@@ -1098,10 +1169,10 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         rc_bad_store = worker_mod.main(
             [
                 "run",
-                "--jobs-db",
+                "--executions-db",
                 str(w_store.path),
-                "--job-id",
-                w_bad_store.job_id,
+                "--execution-id",
+                w_bad_store.execution_id,
                 "--spec-file",
                 str(bad_store_spec),
                 "--stream-file",
@@ -1110,10 +1181,10 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 str(tmp_path / "inproc-runs"),
             ]
         )
-        assert rc_bad_store == 1 and w_store.get(w_bad_store.job_id).status == "failed"
+        assert rc_bad_store == 1 and w_store.get(w_bad_store.execution_id).status == "failed"
 
         # Worker also enforces unrooted file:// confinement independently (including inherited default_experiment)
-        w_unrooted = w_store.create_job("run", actor="alice@example.com")
+        w_unrooted = _seed_exec(w_store, kind="single_run", status="running", actor="alice@example.com")
         unrooted_worker_cfg = tmp_path / "worker-unrooted.yaml"
         unrooted_worker_cfg.write_text(
             "schemes:\n"
@@ -1146,10 +1217,10 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         rc_unrooted = worker_mod.main(
             [
                 "run",
-                "--jobs-db",
+                "--executions-db",
                 str(w_store.path),
-                "--job-id",
-                w_unrooted.job_id,
+                "--execution-id",
+                w_unrooted.execution_id,
                 "--spec-file",
                 str(unrooted_spec),
                 "--stream-file",
@@ -1160,10 +1231,10 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 str(unrooted_worker_cfg),
             ]
         )
-        assert rc_unrooted == 1 and w_store.get(w_unrooted.job_id).status == "failed"
+        assert rc_unrooted == 1 and w_store.get(w_unrooted.execution_id).status == "failed"
 
         # Worker tolerates unknown app gracefully when checking inherited default_experiment
-        w_missing_app = w_store.create_job("run", actor="alice@example.com")
+        w_missing_app = _seed_exec(w_store, kind="single_run", status="running", actor="alice@example.com")
         missing_app_spec = tmp_path / "missing-app-spec.json"
         missing_app_spec.write_text(
             json.dumps(
@@ -1187,10 +1258,10 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         rc_missing_app = worker_mod.main(
             [
                 "run",
-                "--jobs-db",
+                "--executions-db",
                 str(w_store.path),
-                "--job-id",
-                w_missing_app.job_id,
+                "--execution-id",
+                w_missing_app.execution_id,
                 "--spec-file",
                 str(missing_app_spec),
                 "--stream-file",
@@ -1199,16 +1270,16 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 str(tmp_path / "inproc-runs"),
             ]
         )
-        assert rc_missing_app == 1 and w_store.get(w_missing_app.job_id).status == "failed"
+        assert rc_missing_app == 1 and w_store.get(w_missing_app.execution_id).status == "failed"
 
-        w_tour = w_store.create_job("tour", actor="alice@example.com")
+        w_tour = _seed_exec(w_store, kind="tour", status="running", actor="alice@example.com")
         rc_tour = worker_mod.main(
             [
                 "tour",
-                "--jobs-db",
+                "--executions-db",
                 str(w_store.path),
-                "--job-id",
-                w_tour.job_id,
+                "--execution-id",
+                w_tour.execution_id,
                 "--tour-id",
                 "provcat-tutorial",
                 "--repo-root",
@@ -1221,18 +1292,18 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 str(tmp_path / "inproc-scratch"),
             ]
         )
-        assert rc_tour == 0 and w_store.get(w_tour.job_id).status == "completed"
+        assert rc_tour == 0 and w_store.get(w_tour.execution_id).status == "completed"
 
         # Unknown tour and missing script error branches in worker.main().
-        w_bad1 = w_store.create_job("tour", actor="alice@example.com")
+        w_bad1 = _seed_exec(w_store, kind="tour", status="running", actor="alice@example.com")
         assert (
             worker_mod.main(
                 [
                     "tour",
-                    "--jobs-db",
+                    "--executions-db",
                     str(w_store.path),
-                    "--job-id",
-                    w_bad1.job_id,
+                    "--execution-id",
+                    w_bad1.execution_id,
                     "--tour-id",
                     "nope",
                     "--repo-root",
@@ -1247,15 +1318,15 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
             )
             == 2
         )
-        w_bad2 = w_store.create_job("tour", actor="alice@example.com")
+        w_bad2 = _seed_exec(w_store, kind="tour", status="running", actor="alice@example.com")
         assert (
             worker_mod.main(
                 [
                     "tour",
-                    "--jobs-db",
+                    "--executions-db",
                     str(w_store.path),
-                    "--job-id",
-                    w_bad2.job_id,
+                    "--execution-id",
+                    w_bad2.execution_id,
                     "--tour-id",
                     "provevi-tutorial",
                     "--repo-root",
@@ -1283,7 +1354,7 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     monkeypatch.undo()
 
     # 2. JobSupervisor edge branches: _terminate_pid, _watch_process, shutdown.
-    store = JobStore(tmp_path / "edge-jobs.db")
+    store = ExecutionStore(tmp_path / "edge-executions.db")
     sup = JobSupervisor(store, work_dir=tmp_path / "edge-work", max_concurrent_jobs=2, cancel_grace_seconds=0.05)
 
     # _terminate_pid ProcessLookupError / PermissionError (with _pid_alive mocked True)
@@ -1306,7 +1377,7 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     assert len(sigs) == 2 and sigs[-1] == 9
     monkeypatch.undo()
 
-    # _watch_process fallback when worker exited with code 0 or 1 without calling store.finish()
+    # _watch_process fallback when worker exited with code 0 or 2 without calling transition_status()
     class _FakeProc:
         def __init__(self, rc: int, timeout_on_wait: bool = False) -> None:
             self.pid = 424242
@@ -1318,55 +1389,66 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
                 raise worker_mod.subprocess.TimeoutExpired("cmd", timeout)
             return self._rc
 
-    j_ok = store.create_job("run", actor="a@example.com")
     s_ok = tmp_path / "ok.jsonl"
-    store.mark_running(j_ok.job_id, pid=1, log_path=tmp_path / "l.log", stream_path=s_ok, command="c")
-    sup._watch_process(j_ok.job_id, _FakeProc(0), s_ok)
-    assert store.get(j_ok.job_id).status == "completed"
+    j_ok = _seed_exec(
+        store, kind="single_run", status="running", actor="a@example.com", external_ref="pid:1", event_log_path=s_ok
+    )
+    sup._watch_process(j_ok.execution_id, _FakeProc(0), s_ok)
+    assert store.get(j_ok.execution_id).status == "completed"
 
-    j_err = store.create_job("run", actor="a@example.com")
     s_err = tmp_path / "err.jsonl"
-    store.mark_running(j_err.job_id, pid=1, log_path=tmp_path / "l.log", stream_path=s_err, command="c")
-    sup._watch_process(j_err.job_id, _FakeProc(2), s_err)
-    assert store.get(j_err.job_id).status == "error"
+    j_err = _seed_exec(
+        store, kind="single_run", status="running", actor="a@example.com", external_ref="pid:1", event_log_path=s_err
+    )
+    sup._watch_process(j_err.execution_id, _FakeProc(2), s_err)
+    assert store.get(j_err.execution_id).status == "failed"
 
-    # Queued cancel when stream_path is already set
-    j_q = store.create_job("run", actor="a@example.com")
+    # Queued cancel when event_log_path is already set
     q_stream = tmp_path / "q.jsonl"
-    with sup.store._lock:
-        import sqlite3
-
-        conn = sqlite3.connect(str(store.path))
-        conn.execute("UPDATE provui_jobs SET stream_path = ? WHERE job_id = ?", (str(q_stream), j_q.job_id))
-        conn.commit()
-        conn.close()
-    assert sup.cancel(j_q.job_id).status == "cancelled" and q_stream.is_file()
+    q_stream.touch()
+    j_q = _seed_exec(store, kind="single_run", status="queued", actor="a@example.com", event_log_path=q_stream)
+    assert sup.cancel(j_q.execution_id).status == "cancelled" and '"type": "done"' in q_stream.read_text(
+        encoding="utf-8"
+    )
 
     # Running cancel where proc.wait times out
-    j_to = store.create_job("run", actor="a@example.com")
     to_stream = tmp_path / "to.jsonl"
-    store.mark_running(j_to.job_id, pid=99999999, log_path=tmp_path / "l.log", stream_path=to_stream, command="c")
-    sup._procs[j_to.job_id] = _FakeProc(0, timeout_on_wait=True)
-    assert sup.cancel(j_to.job_id).status == "cancelled"
-    sup._procs.pop(j_to.job_id, None)
+    to_stream.touch()
+    j_to = _seed_exec(
+        store,
+        kind="single_run",
+        status="running",
+        actor="a@example.com",
+        external_ref="pid:99999999",
+        event_log_path=to_stream,
+    )
+    sup._procs[j_to.execution_id] = _FakeProc(0, timeout_on_wait=True)
+    assert sup.cancel(j_to.execution_id).status == "cancelled"
+    sup._procs.pop(j_to.execution_id, None)
 
-    # _spawn_locked when mark_running returns None (raced cancellation)
-    j_race = store.create_job("run", actor="a@example.com")
-    (sup._job_dir(j_race.job_id) / "spec.json").write_text("{}", encoding="utf-8")
+    # _spawn_locked when transition_status returns (None, False) (raced cancellation)
+    j_race = _seed_exec(store, kind="single_run", status="running", actor="a@example.com")
+    (sup._exec_dir(j_race.execution_id) / "spec.json").write_text("{}", encoding="utf-8")
     monkeypatch.setattr("provui.jobs.subprocess.Popen", lambda *_a, **_kw: _FakeProc(0))
-    monkeypatch.setattr(sup.store, "mark_running", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sup.execution_store, "transition_status", lambda *_a, **_kw: (None, False))
     monkeypatch.setattr(sup, "_terminate_pid", lambda _pid: None)
     assert sup._spawn_locked(j_race) is False
     monkeypatch.undo()
 
     # shutdown() terminates active procs cleanly (including TimeoutExpired)
-    j_sd = store.create_job("run", actor="a@example.com")
-    store.mark_running(
-        j_sd.job_id, pid=99999999, log_path=tmp_path / "l.log", stream_path=tmp_path / "sd.jsonl", command="c"
+    sd_stream = tmp_path / "sd.jsonl"
+    sd_stream.touch()
+    j_sd = _seed_exec(
+        store,
+        kind="single_run",
+        status="running",
+        actor="a@example.com",
+        external_ref="pid:99999999",
+        event_log_path=sd_stream,
     )
-    sup._procs[j_sd.job_id] = _FakeProc(0, timeout_on_wait=True)
+    sup._procs[j_sd.execution_id] = _FakeProc(0, timeout_on_wait=True)
     sup.shutdown()
-    assert store.get(j_sd.job_id).status == "cancelled"
+    assert store.get(j_sd.execution_id).status == "cancelled"
 
     # 3. jobs_api helpers & SSE edge branches
     rf_full = RunFile.from_dict(
@@ -1426,15 +1508,15 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
         ),
         encoding="utf-8",
     )
-    j_ev = store.create_job("run", actor="alice@example.com")
+    j_ev = _seed_exec(store, kind="single_run", status="running", actor="alice@example.com")
     assert (
         worker_mod.main(
             [
                 "run",
-                "--jobs-db",
+                "--executions-db",
                 str(store.path),
-                "--job-id",
-                j_ev.job_id,
+                "--execution-id",
+                j_ev.execution_id,
                 "--spec-file",
                 str(spec_f),
                 "--stream-file",
@@ -1447,8 +1529,9 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
         )
         == 0
     )
-    seeded_rid = store.get(j_ev.job_id).run_id
-    assert seeded_rid is not None
+    seeded_handle = store.get(j_ev.execution_id)
+    assert seeded_handle is not None and seeded_handle.run_ids
+    seeded_rid = seeded_handle.run_ids[0]
 
     async def _check_async_helpers() -> None:
         assert await _experiment_body_resource(_FakeReq(b"{}")) == "*"
@@ -1501,67 +1584,94 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
         )
         assert ev_no_n is not None and "n" not in ev_no_n and "prompt" not in (ev_no_n.get("data") or {})
 
-        # _tail_jsonl_sse: disconnect, missing job, bad lines, done skip, filtered text, synthetic done, partial line.
-        out1 = [f async for f in _tail_jsonl_sse(_FakeReq(disconnect_after=0), sup, j_ok.job_id, after=0)]
+        # _tail_execution_sse: disconnect, missing exec, bad lines, done skip, filtered text, synth done, partial line.
+        out1 = [f async for f in _tail_execution_sse(_FakeReq(disconnect_after=0), sup, j_ok.execution_id, after=0)]
         assert out1 == []
-        out2 = [f async for f in _tail_jsonl_sse(_FakeReq(), sup, "job-00000000", after=0)]
+        out2 = [f async for f in _tail_execution_sse(_FakeReq(), sup, "exec-20260101T000000Z-00000000", after=0)]
         assert out2 == []
 
         # Stream with blank, bad JSON, non-dict JSON, filtered text, and already-skipped done
-        j_s = store.create_job("run", actor="a@example.com")
         s_p = tmp_path / "weird.jsonl"
         s_p.write_text(
             '\n{bad\n"just-a-string"\n{"n": 1, "type": "text", "text": "skip"}\n'
             '{"n": 2, "type": "done", "status": "completed"}\n',
             encoding="utf-8",
         )
-        store.mark_running(j_s.job_id, pid=1, log_path=tmp_path / "l.log", stream_path=s_p, command="c")
-        store.finish(j_s.job_id, status="completed")
-        out3 = [f async for f in _tail_jsonl_sse(_FakeReq(), sup, j_s.job_id, after=5, level="names")]
+        j_s = _seed_exec(
+            store,
+            kind="single_run",
+            status="completed",
+            actor="a@example.com",
+            external_ref="pid:1",
+            event_log_path=s_p,
+        )
+        out3 = [f async for f in _tail_execution_sse(_FakeReq(), sup, j_s.execution_id, after=5, level="names")]
         assert out3 == []
 
-        # Terminal job without a done frame emits synthetic done including run_id
-        j_nodone = store.create_job("run", actor="a@example.com")
+        # Terminal execution without a done frame emits synthetic done including run_id
         nd_p = tmp_path / "nodone.jsonl"
         nd_p.write_text('{"n": 1, "type": "log", "text": "hi"}\n', encoding="utf-8")
-        store.mark_running(j_nodone.job_id, pid=1, log_path=tmp_path / "l.log", stream_path=nd_p, command="c")
-        store.finish(j_nodone.job_id, status="error", run_id="run-synth")
-        out_nd = [f async for f in _tail_jsonl_sse(_FakeReq(), sup, j_nodone.job_id, after=0)]
+        j_nodone = _seed_exec(
+            store,
+            kind="single_run",
+            status="failed",
+            actor="a@example.com",
+            external_ref="pid:1",
+            event_log_path=nd_p,
+            run_ids=("run-synth",),
+        )
+        out_nd = [f async for f in _tail_execution_sse(_FakeReq(), sup, j_nodone.execution_id, after=0)]
         parsed_nd = _parse_sse("".join(out_nd))
         assert parsed_nd[-1]["type"] == "done" and parsed_nd[-1]["run_id"] == "run-synth"
 
         # Partial JSON line written across two polls is buffered and emitted cleanly once newline arrives
-        j_part = store.create_job("run", actor="a@example.com")
         part_p = tmp_path / "partial.jsonl"
         part_p.write_text('{"n": 1, "type": "log", ', encoding="utf-8")
-        store.mark_running(j_part.job_id, pid=1, log_path=tmp_path / "l.log", stream_path=part_p, command="c")
+        j_part = _seed_exec(
+            store,
+            kind="single_run",
+            status="running",
+            actor="a@example.com",
+            external_ref="pid:1",
+            event_log_path=part_p,
+        )
 
         async def _finish_partial() -> None:
             await asyncio.sleep(0.06)
             with part_p.open("a", encoding="utf-8") as h:
                 h.write('"text": "chunk"}\n{"n": 2, "type": "done", "status": "completed"}\n')
-            store.finish(j_part.job_id, status="completed")
+            store.transition_status(j_part.execution_id, "completed")
 
         writer_task = asyncio.create_task(_finish_partial())
-        out_part = [f async for f in _tail_jsonl_sse(_FakeReq(), sup, j_part.job_id, after=0)]
+        out_part = [f async for f in _tail_execution_sse(_FakeReq(), sup, j_part.execution_id, after=0)]
         await writer_task
         parsed_part = _parse_sse("".join(out_part))
         assert parsed_part[0]["text"] == "chunk" and parsed_part[1]["type"] == "done"
 
-        # Active job poll sleeps once then disconnects
-        j_act = store.create_job("run", actor="a@example.com")
-        store.mark_running(
-            j_act.job_id, pid=1, log_path=tmp_path / "l.log", stream_path=tmp_path / "empty.jsonl", command="c"
+        # Active execution poll sleeps once then disconnects
+        j_act = _seed_exec(
+            store,
+            kind="single_run",
+            status="running",
+            actor="a@example.com",
+            external_ref="pid:1",
+            event_log_path=tmp_path / "empty.jsonl",
         )
-        out4 = [f async for f in _tail_jsonl_sse(_FakeReq(disconnect_after=1), sup, j_act.job_id, after=0)]
+        out4 = [f async for f in _tail_execution_sse(_FakeReq(disconnect_after=1), sup, j_act.execution_id, after=0)]
         assert out4 == []
 
-        # Active job linked to a run_id routes /runs/{run_id}/events to _tail_jsonl_sse
-        j_live = store.create_job("run", actor="alice@example.com")
+        # Active execution linked to a run_id routes /runs/{run_id}/events to _tail_execution_sse
         live_s = tmp_path / "live-run.jsonl"
         live_s.write_text('{"n": 1, "type": "done", "status": "completed", "run_id": "run-live1"}\n', encoding="utf-8")
-        store.mark_running(j_live.job_id, pid=1, log_path=tmp_path / "l.log", stream_path=live_s, command="c")
-        store.update_run_id(j_live.job_id, "run-live1")
+        j_live = _seed_exec(
+            store,
+            kind="single_run",
+            status="running",
+            actor="alice@example.com",
+            external_ref="pid:1",
+            event_log_path=live_s,
+        )
+        store.attach_run_id(j_live.execution_id, "run-live1")
 
         edge_app = create_app(
             auth_provider=provider,
@@ -1641,14 +1751,14 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     (repo_e / "tours" / "provrun" / "run.sh").write_text(
         '#!/usr/bin/env bash\necho fail "$@"\nexit 4\n', encoding="utf-8"
     )
-    j_tf = store.create_job("tour", actor="alice@example.com")
+    j_tf = _seed_exec(store, kind="tour", status="running", actor="alice@example.com")
     rc_tf = worker_mod.main(
         [
             "tour",
-            "--jobs-db",
+            "--executions-db",
             str(store.path),
-            "--job-id",
-            j_tf.job_id,
+            "--execution-id",
+            j_tf.execution_id,
             "--tour-id",
             "provrun",
             "--repo-root",
@@ -1662,21 +1772,21 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
             "--online",
         ]
     )
-    assert rc_tf == 1 and store.get(j_tf.job_id).status == "failed"
+    assert rc_tf == 1 and store.get(j_tf.execution_id).status == "failed"
 
     # Trigger _forward_term in tour worker via self-signaling script
     (repo_e / "tours" / "provrun" / "run.sh").write_text(
         f"#!/usr/bin/env bash\nkill -TERM {os.getpid()}\nexit 0\n",
         encoding="utf-8",
     )
-    j_tc = store.create_job("tour", actor="alice@example.com")
+    j_tc = _seed_exec(store, kind="tour", status="running", actor="alice@example.com")
     rc_tc = worker_mod.main(
         [
             "tour",
-            "--jobs-db",
+            "--executions-db",
             str(store.path),
-            "--job-id",
-            j_tc.job_id,
+            "--execution-id",
+            j_tc.execution_id,
             "--tour-id",
             "provrun",
             "--repo-root",
@@ -1689,19 +1799,19 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
             str(tmp_path / "tc-scratch"),
         ]
     )
-    assert rc_tc == 143 and store.get(j_tc.job_id).status == "cancelled"
+    assert rc_tc == 143 and store.get(j_tc.execution_id).status == "cancelled"
 
     # Trigger _forward_term OSError branch when child.terminate() raises OSError
     orig_term = worker_mod.subprocess.Popen.terminate
     monkeypatch.setattr(worker_mod.subprocess.Popen, "terminate", lambda _self: (_ for _ in ()).throw(OSError("gone")))
-    j_tc2 = store.create_job("tour", actor="alice@example.com")
+    j_tc2 = _seed_exec(store, kind="tour", status="running", actor="alice@example.com")
     worker_mod.main(
         [
             "tour",
-            "--jobs-db",
+            "--executions-db",
             str(store.path),
-            "--job-id",
-            j_tc2.job_id,
+            "--execution-id",
+            j_tc2.execution_id,
             "--tour-id",
             "provrun",
             "--repo-root",
@@ -1738,14 +1848,14 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
             raise asyncio.CancelledError()
 
     monkeypatch.setattr(worker_mod, "start_run", lambda *_a, **_kw: _CancellingLive())
-    j_rc = store.create_job("run", actor="alice@example.com")
+    j_rc = _seed_exec(store, kind="single_run", status="running", actor="alice@example.com")
     rc_rc = worker_mod.main(
         [
             "run",
-            "--jobs-db",
+            "--executions-db",
             str(store.path),
-            "--job-id",
-            j_rc.job_id,
+            "--execution-id",
+            j_rc.execution_id,
             "--spec-file",
             str(tmp_path / "ev-spec.json"),
             "--stream-file",
@@ -1754,5 +1864,5 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
             str(tmp_path / "ev-runs"),
         ]
     )
-    assert rc_rc == 143 and store.get(j_rc.job_id).status == "cancelled"
+    assert rc_rc == 143 and store.get(j_rc.execution_id).status == "cancelled"
     monkeypatch.undo()

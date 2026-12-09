@@ -15,11 +15,11 @@ from moto.server import ThreadedMotoServer
 from provcat import EmptyConfig, YamlConfig
 from provevi import EvidenceEvent, ProveviError, SqliteStore
 from provevi.events import sha256_bytes
+from provrun import ExecutionStore
 from provrun.access import Grant
 from provui import (
     AppConfig,
     ConfigError,
-    JobStore,
     JobSupervisor,
     PasswordFileAuthProvider,
     add_user,
@@ -355,9 +355,9 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
         (fake_repo / "tours" / "provcat-tutorial" / "run.sh").write_text(
             "#!/usr/bin/env bash\necho ok\n", encoding="utf-8"
         )
-        job_store = JobStore(tmp_path / "jobs.db")
+        exec_store = ExecutionStore(tmp_path / "executions.db")
         sup = JobSupervisor(
-            job_store,
+            exec_store,
             work_dir=tmp_path / "jobs-work",
             catalog_config=summary["catalog"],
             catalog_cache=Path(summary["cache_root"]),
@@ -404,8 +404,8 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                     headers=headers,
                 )
                 assert t_explicit.status_code == 202
-                tour_job_id = t_explicit.json()["job"]["job_id"]
-                assert t_explicit.json()["job"]["app_uri"] == "app://acme/custom/dev/my-walk"
+                tour_exec_id = t_explicit.json()["execution"]["execution_id"]
+                assert t_explicit.json()["execution"]["app_uri"] == "app://acme/custom/dev/my-walk"
 
                 # 3. GET /api/v1/evidence/runs/{run_id} returns all 7 tabs.
                 ws = await client.get(f"/api/v1/evidence/runs/{target_run}", headers=headers)
@@ -694,7 +694,7 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 ).status_code == 403
                 # Both SSE endpoints enforce evidence.bodies for ?level=bodies
                 assert (
-                    await gc.get(f"/api/v1/jobs/{tour_job_id}/events?level=bodies", headers=headers)
+                    await gc.get(f"/api/v1/executions/{tour_exec_id}/events?level=bodies", headers=headers)
                 ).status_code == 403
                 assert (
                     await gc.get(f"/api/v1/runs/{target_run}/events?level=bodies", headers=headers)
@@ -714,7 +714,8 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 # Tour with empty catalog falls back to principal.org instead of hardcoded mahacata
                 t_fb = await gc.post("/api/v1/tours/provcat-tutorial/run", headers=headers)
                 assert (
-                    t_fb.status_code == 202 and t_fb.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+                    t_fb.status_code == 202
+                    and t_fb.json()["execution"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
                 )
                 # Tour when _open_catalog fails still falls back cleanly
                 with monkeypatch.context() as mp:
@@ -722,7 +723,7 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                     t_fb2 = await gc.post("/api/v1/tours/provcat-tutorial/run", headers=headers)
                     assert (
                         t_fb2.status_code == 202
-                        and t_fb2.json()["job"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+                        and t_fb2.json()["execution"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
                     )
 
             # Unconfigured evidence store on app WITH mlflow configured still returns 404 on /mlflow
