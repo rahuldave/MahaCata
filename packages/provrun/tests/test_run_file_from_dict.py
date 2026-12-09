@@ -10,7 +10,8 @@ from provrun import RunFile, RunFileError
 def test_run_file_from_dict_and_yaml_valid():
     doc = {
         "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice@example.com"},
-        "app": "app://acme/risk/dev/revenue-assistant",
+        "project": "project://acme/risk/dev/revenue-assistant",
+        "app": "app://acme/risk/dev/revenue-assistant/chat",
         "experiment": "experiment://acme/risk/dev/revenue/baseline",
         "agent": {
             "name": "revenue-agent",
@@ -24,7 +25,8 @@ def test_run_file_from_dict_and_yaml_valid():
     }
     rf = RunFile.from_dict(doc)
     assert rf.settings.org == "acme"
-    assert rf.app == "app://acme/risk/dev/revenue-assistant"
+    assert rf.project == "project://acme/risk/dev/revenue-assistant"
+    assert rf.app == "app://acme/risk/dev/revenue-assistant/chat"
     assert rf.experiment == "experiment://acme/risk/dev/revenue/baseline"
     assert rf.agent.name == "revenue-agent"
     assert rf.telemetry == {"live": "usage"}

@@ -95,7 +95,7 @@ _NAME_KEYS = frozenset(
 # says so.
 _EXPERIMENT_KEYS = frozenset({"experiment", "experiment_pin"})
 # The keys that hold a project or application URI, which show if plain_project or plain_app says so.
-_APP_KEYS = frozenset({"app", "experiment_app", "project", "experiment_project"})
+_APP_KEYS = frozenset({"app", "app_instance", "experiment_app", "project", "experiment_project"})
 # The keys whose numbers a viewer at usage may see: counts and timings.
 _USAGE_KEYS = frozenset(
     {

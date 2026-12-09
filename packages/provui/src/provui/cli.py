@@ -440,7 +440,7 @@ def main(
                 profile=args.profile,
             )
             print(
-                f"seeded {len(summary['apps'])} apps, {len(summary['experiments'])} experiments and "
+                f"seeded {len(summary['projects'])} projects, {len(summary['experiments'])} experiments and "
                 f"{summary['verified_count']} verified runs in {args.target_dir}"
             )
             return 0

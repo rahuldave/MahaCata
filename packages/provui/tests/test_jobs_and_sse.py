@@ -443,7 +443,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
 
                     # 1. Pre-flight dry_run (guided + YAML) and validation errors.
                     base_exp = "experiment://acme/risk/dev/revenue/baseline"
-                    base_app = "app://acme/risk/dev/revenue-assistant"
+                    base_project = "project://acme/risk/dev/revenue-assistant"
                     report_uri = "data://acme/demo/dev/reports/revenue-q4.txt"
                     guided_payload = {
                         "run": {
@@ -453,7 +453,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                             "actor": "spoofed@evil.example",
                             "bundle_scheme": "run",
                         },
-                        "app": base_app,
+                        "project": base_project,
                         "experiment": base_exp,
                         "agent": {
                             "name": "revenue-agent",
@@ -570,7 +570,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     ).status_code == 400
 
                     # Verify the newly created worker run passes cryptographic verify_run().
-                    ver = await client.post(f"/api/v1/runs/{done_run_id}/verify", headers=headers)
+                    ver = await client.post(f"/api/v1/evidence/runs/{done_run_id}/verify", headers=headers)
                     assert ver.status_code == 200 and ver.json()["ok"] is True
 
                     # Stream sealed run via /api/v1/runs/{run_id}/events (provevi.live.replay) + Last-Event-ID.
@@ -659,7 +659,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                         "/api/v1/runs",
                         json={
                             "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
-                            "app": base_app,
+                            "project": base_project,
                             "agent": {"name": "a", "backend": "litellm", "model": "m", "prompt": "p"},
                             "dry_run": True,
                         },
@@ -667,17 +667,17 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     )
                     assert inherited.status_code == 200
                     assert any(g["resource"] == base_exp for g in inherited.json()["grants"])
-                    unknown_app_dry = await client.post(
+                    unknown_proj_dry = await client.post(
                         "/api/v1/runs",
                         json={
                             "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
-                            "app": "app://acme/risk/dev/does-not-exist",
+                            "project": "project://acme/risk/dev/does-not-exist",
                             "agent": {"name": "a", "backend": "litellm", "model": "m", "prompt": "p"},
                             "dry_run": True,
                         },
                         headers=headers,
                     )
-                    assert unknown_app_dry.status_code == 200
+                    assert unknown_proj_dry.status_code == 200
                     # Unrooted file:// input or allow URI blocked with 403
                     assert (
                         await client.post(
@@ -859,12 +859,12 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                                 )
                             ).status_code == 403
 
-                    # 4. Run allowlisted tour out-of-process, check catalog app_uri resolution, log redaction + SSE.
+                    # 4. Run allowlisted tour out-of-process, check catalog project_uri resolution, log redaction + SSE.
                     t_resp = await client.post(
                         "/api/v1/tours/provcat-tutorial/run", json={"online": False}, headers=headers
                     )
                     assert t_resp.status_code == 202
-                    assert t_resp.json()["execution"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+                    assert t_resp.json()["execution"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
                     tour_exec_id = t_resp.json()["execution_id"]
                     tour_done = await asyncio.to_thread(_wait_terminal, exec_store, tour_exec_id, 15.0)
                     assert tour_done.status == "completed"
@@ -890,12 +890,12 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     fail_done = await asyncio.to_thread(_wait_terminal, exec_store, t_fail.json()["execution_id"], 15.0)
                     assert fail_done.status == "failed" and fail_done.exit_code == 3
 
-                    # Tour errors: unknown tour (404), conflicting project_uri/app_uri (400), online clamped.
+                    # Tour errors: unknown tour (404), invalid project_uri (400), online clamped.
                     assert (await client.post("/api/v1/tours/unknown/run", headers=headers)).status_code == 404
                     assert (
                         await client.post(
                             "/api/v1/tours/provcat-tutorial/run",
-                            json={"project_uri": "project://acme/tours/dev/a", "app_uri": "app://acme/tours/dev/b"},
+                            json={"project_uri": "app://acme/tours/dev/b"},
                             headers=headers,
                         )
                     ).status_code == 400
@@ -948,7 +948,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                             "description": "First version of authored eval",
                             "inputs": [report_uri],
                             "metrics": ["accuracy"],
-                            "app": base_app,
+                            "project": base_project,
                             "type": "revenue-qa",
                             "message": "v1",
                         },
@@ -965,7 +965,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                             "description": "Second version with citation metric",
                             "inputs": [report_uri],
                             "metrics": ["accuracy", "citation_precision"],
-                            "app": base_app,
+                            "project": base_project,
                             "type": "revenue-qa",
                             "message": "v2",
                         },
@@ -1043,7 +1043,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 assert (
                     await gc.post(
                         "/api/v1/runs",
-                        json={"yaml": yaml_adhoc, "app": base_app, "dry_run": True},
+                        json={"yaml": yaml_adhoc, "project": base_project, "dry_run": True},
                         headers=headers,
                     )
                 ).status_code == 403
@@ -1059,7 +1059,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                                 "actor": "alice",
                                 "allow": [report_uri],
                             },
-                            "app": base_app,
+                            "project": base_project,
                             "agent": {"name": "a", "backend": "litellm", "model": "m", "prompt": "p"},
                             "dry_run": True,
                         },
@@ -1071,7 +1071,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                         "/api/v1/runs",
                         json={
                             "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
-                            "app": base_app,
+                            "project": base_project,
                             "agent": {
                                 "name": "a",
                                 "backend": "litellm",
@@ -1192,8 +1192,8 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
             "    parts: [org, team, env, project, name]\n"
             "    rest: path\n"
             '    target: "file:///tmp/{org}/{team}/{env}/{project}/{name}/{path}"\n'
-            "apps:\n"
-            '  "app://acme/risk/dev/bad-app":\n'
+            "projects:\n"
+            '  "project://acme/risk/dev/bad-proj":\n'
             "    kind: agent\n"
             "    description: bad\n"
             "    owner: ops\n"
@@ -1206,7 +1206,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 {
                     "run_file": {
                         "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice@example.com"},
-                        "app": "app://acme/risk/dev/bad-app",
+                        "project": "project://acme/risk/dev/bad-proj",
                         "agent": {"name": "a", "backend": "litellm", "model": "m", "prompt": "p"},
                     },
                     "live_level": "names",
@@ -1241,7 +1241,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                 {
                     "run_file": {
                         "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice@example.com"},
-                        "app": "app://acme/risk/dev/no-such-app",
+                        "project": "project://acme/risk/dev/no-such-proj",
                         "agent": {
                             "name": "a",
                             "backend": "litellm",
@@ -1567,14 +1567,14 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
                         {
                             "yaml": (
                                 "run:\n  org: acme\n  domain: risk\n  env: dev\n  actor: a\n"
-                                "app: app://acme/risk/dev/a\n"
+                                "project: project://acme/risk/dev/a\n"
                                 "agent:\n  name: n\n  backend: litellm\n  model: m\n  prompt: p\n"
                             )
                         }
                     ).encode()
                 )
             )
-            == "app://acme/risk/dev/a"
+            == "project://acme/risk/dev/a"
         )
         assert await _create_run_resource(_FakeReq(b'{"yaml": "not: [valid"}')) == "*"
         assert _filter_live_item({"type": "text", "text": "secret"}, "names") is None
@@ -1689,7 +1689,15 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
 
             class _BadLineRec:
                 def lines(self):
-                    return ["{bad-line", *orig_read_run(seeded_rid).lines()]
+                    out = ["{bad-line"]
+                    for line in orig_read_run(seeded_rid).lines():
+                        obj = json.loads(line)
+                        if obj.get("type") == "run_created":
+                            obj["data"]["env"] = "prod"
+                            obj["data"].pop("experiment_pin", None)
+                            obj["data"]["experiment"] = "acme/risk/prod/p/e"
+                        out.append(json.dumps(obj))
+                    return out
 
             monkeypatch.setattr(
                 ev_store,
@@ -1704,7 +1712,9 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
             monkeypatch.setattr(
                 ev_store,
                 "inputs",
-                lambda _rid: [{"uri": "data://acme/risk/prod/a.txt", "pinned": "s3://b/k?v=1", "agent_path": "a.txt"}],
+                lambda _rid: [
+                    {"uri": "data://acme/risk/prod/a.txt", "pinned": "s3://b/k?at=commit:1", "agent_path": "a.txt"}
+                ],
             )
             monkeypatch.setattr(ev_store, "read_run", lambda _rid: _BadLineRec())
             rr_prod = await ec.get(f"/api/v1/runs/{seeded_rid}/rerun-spec", headers=headers)
@@ -1866,3 +1876,213 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     )
     assert rc_rc == 143 and store.get(j_rc.execution_id).status == "cancelled"
     monkeypatch.undo()
+
+
+def test_r1_fixes_app_derived_project_broker_symlinks_and_legacy_rejections(tmp_path: Path) -> None:
+    """Verify R1 fixes: 5-seg app->project auth/inheritance, symlink verify blocks, and legacy 400 rejections."""
+    import yaml
+    from provcat import Catalog
+    from provevi import ProjectManifest, ProveviError, sha256_bytes, write_project
+    from provevi.events import EvidenceEvent
+    from provui.worker import _resolve_owner_project_uri
+
+    # 1. _resolve_owner_project_uri and _canonical_app_instance_uri cover valid & invalid inputs
+    from provui.noun_api import _canonical_app_instance_uri
+
+    ev_store = SqliteStore(tmp_path / "r1_ev.db", create=True)
+    proj_uri = "project://acme/risk/dev/rev"
+    app_uri = "app://acme/risk/dev/rev/chat"
+    assert _canonical_app_instance_uri(app_uri) == app_uri
+    for bad_app_inst in (
+        "project://acme/risk/dev/rev",
+        "app://acme/risk/dev/../chat",
+        "app://acme/risk/dev/rev/chat?at=commit:1",
+        "app://acme/risk/dev/legacy4",
+    ):
+        with pytest.raises(ProveviError):
+            _canonical_app_instance_uri(bad_app_inst)
+    assert _resolve_owner_project_uri(proj_uri, None, ev_store) == proj_uri
+    assert _resolve_owner_project_uri(None, None, ev_store) is None
+    assert _resolve_owner_project_uri(None, "not a uri://bad", ev_store) is None
+    assert _resolve_owner_project_uri(None, "app://acme/risk/dev/legacy4", ev_store) is None
+    assert _resolve_owner_project_uri(None, app_uri, ev_store) == proj_uri
+    ev_store.upsert_app(app_uri, proj_uri, name="Chat", description="Chat")
+    assert _resolve_owner_project_uri(None, app_uri, ev_store) == proj_uri
+
+    # 2. Rooted local catalog with project default_experiment + one sealed run on disk
+    store_root = tmp_path / "cat_store"
+    store_root.mkdir()
+    cache_root = tmp_path / "cat_cache"
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "stores": {"local": {"driver": "file", "root": str(store_root)}},
+                "schemes": {
+                    "experiment": {
+                        "parts": ["org", "domain", "env"],
+                        "rest": "path",
+                        "target": "local:///experiments/{org}/{domain}/{env}/{path}",
+                    },
+                    "run": {
+                        "parts": ["org", "domain", "env"],
+                        "rest": "path",
+                        "target": "local:///runs/{org}/{domain}/{env}/{path}",
+                    },
+                },
+                "cache": {"root": str(cache_root)},
+            }
+        ),
+        encoding="utf-8",
+    )
+    source = YamlConfig(cfg_path, writable=True)
+    cat = Catalog.open(source, cache_root=cache_root)
+    def_exp = "experiment://acme/risk/dev/rev/default-exp"
+    write_project(
+        cat,
+        proj_uri,
+        ProjectManifest(kind="agent", description="Rev", default_experiment=def_exp),
+    )
+
+    rid = "run-20261209T120000Z-11223344"
+    rfolder = runs_root / rid
+    w = ev_store.open_run(rid, rfolder / "evidence")
+    e0 = EvidenceEvent(
+        run_id=rid,
+        seq=0,
+        time="2026-12-09T12:00:00.000000Z",
+        type="run_created",
+        component="provrun",
+        actor="alice@example.com",
+        data={"org": "acme", "domain": "risk", "env": "dev", "agent": "a"},
+    )
+    w.append(e0.line())
+    w.seal(
+        {
+            "run_id": rid,
+            "events": 1,
+            "last": sha256_bytes(e0.line().encode()),
+            "complete": True,
+            "payloads": [],
+        }
+    )
+
+    provider, headers, _ = _make_auth(tmp_path)
+    sup = JobSupervisor(
+        execution_store=ExecutionStore(tmp_path / "executions.db"),
+        work_dir=tmp_path / "work",
+        runs_root=runs_root,
+        evidence_db=tmp_path / "r1_ev.db",
+        catalog_config=cfg_path,
+        catalog_cache=cache_root,
+        max_concurrent_jobs=1,
+    )
+
+    denied_resources: set[str] = set()
+
+    class _SelectiveDenyBroker(AllowAllBroker):
+        def decide_action(self, request: ActionRequest) -> Grant:
+            if request.resource in denied_resources:
+                return Grant(
+                    id="deny-r1",
+                    uri=request.resource,
+                    mode="read",
+                    decision="deny",
+                    reason=f"denied {request.action}:{request.resource}",
+                    expires_at=None,
+                    policy="test-r1",
+                )
+            return super().decide_action(request)
+
+    app = create_app(
+        auth_provider=provider,
+        broker=_SelectiveDenyBroker(),
+        catalog_source=source,
+        catalog_cache=cache_root,
+        evidence_store=ev_store,
+        job_supervisor=sup,
+    )
+
+    async def _check() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            # Legacy fields explicitly return 400 rather than silently succeeding
+            assert (
+                await client.post(
+                    "/api/v1/experiments",
+                    json={
+                        "uri": "experiment://acme/risk/dev/rev/leg",
+                        "description": "d",
+                        "app": "app://acme/risk/dev/rev",
+                    },
+                    headers=headers,
+                )
+            ).status_code == 400
+            assert (
+                await client.post(
+                    "/api/v1/tours/provcat-tutorial/run",
+                    json={"app_uri": proj_uri},
+                    headers=headers,
+                )
+            ).status_code == 400
+            assert (await client.get(f"/api/v1/experiments?app={proj_uri}", headers=headers)).status_code == 400
+
+            run_payload = {
+                "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
+                "app": app_uri,
+                "agent": {"name": "a", "backend": "litellm", "model": "openai/gpt-4o-mini", "prompt": "hi"},
+                "dry_run": True,
+            }
+            sweep_payload = {
+                "sweep": {
+                    "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
+                    "app": app_uri,
+                    "setups": [{"name": "s1", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
+                    "questions": [{"id": "q1", "prompt": "hi"}],
+                },
+            }
+
+            # Denying derived project:// blocks both POST /api/v1/runs and POST /api/v1/evals/sweeps
+            denied_resources.clear()
+            denied_resources.add(proj_uri)
+            assert (await client.post("/api/v1/runs", json=run_payload, headers=headers)).status_code == 403
+            assert (await client.post("/api/v1/evals/sweeps", json=sweep_payload, headers=headers)).status_code == 403
+
+            # Denying inherited default_experiment blocks both POST /api/v1/runs and POST /api/v1/evals/sweeps
+            denied_resources.clear()
+            denied_resources.add(def_exp)
+            assert (await client.post("/api/v1/runs", json=run_payload, headers=headers)).status_code == 403
+            assert (await client.post("/api/v1/evals/sweeps", json=sweep_payload, headers=headers)).status_code == 403
+
+            # Allowing both succeeds on dry_run; 5-segment ?app= works on /runs and /evals/summary
+            denied_resources.clear()
+            ok_run = await client.post("/api/v1/runs", json=run_payload, headers=headers)
+            assert ok_run.status_code == 200 and ok_run.json()["dry_run"] is True
+            assert (await client.get(f"/api/v1/runs?app={app_uri}", headers=headers)).status_code == 200
+            assert (await client.get(f"/api/v1/evals/summary?app={app_uri}", headers=headers)).status_code == 200
+
+            # Verify endpoint rejects symlinked bundle.json and symlinked output/
+            outside = tmp_path / "sym_outside"
+            outside.mkdir()
+            (outside / "b.json").write_text('{"pinned": "run://acme/risk/dev/x?at=commit:1"}', encoding="utf-8")
+            bjson = rfolder / "bundle.json"
+            bjson.symlink_to(outside / "b.json")
+            try:
+                v_b = await client.post(f"/api/v1/evidence/runs/{rid}/verify", headers=headers)
+                assert v_b.status_code == 200 and v_b.json()["ok"] is False
+            finally:
+                bjson.unlink()
+
+            out_dir = rfolder / "output"
+            out_dir.symlink_to(outside)
+            try:
+                v_o = await client.post(f"/api/v1/evidence/runs/{rid}/verify", headers=headers)
+                assert v_o.status_code == 200 and v_o.json()["ok"] is False
+            finally:
+                out_dir.unlink()
+
+    try:
+        asyncio.run(_check())
+    finally:
+        sup.shutdown()

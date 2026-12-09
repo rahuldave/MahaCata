@@ -4,8 +4,7 @@
 folder, with a copy-on-write clone where the disk has one, and keeps every file
 and mount folder read-only. A clone shares no inode with the snapshot, so
 nothing a run does to its inputs reaches the snapshot that other runs use.
-``InProcessStager`` is a compatibility alias subclass of ``LocalBindStager``.
-Both expose ``mount_specs`` for Docker bind mounts, and ``verify_inputs`` checks
+It exposes ``mount_specs`` for Docker bind mounts, and ``verify_inputs`` checks
 the SHA-256 digests of both staged inputs and staged skills after the run.
 """
 
@@ -25,7 +24,7 @@ if TYPE_CHECKING:
     from .context import RunContext
     from .resolve import Snapshot
 
-__all__ = ["InProcessStager", "InputCheckError", "LocalBindStager", "Stager"]
+__all__ = ["InputCheckError", "LocalBindStager", "Stager"]
 
 
 class InputCheckError(ProvrunError):
@@ -170,7 +169,3 @@ class LocalBindStager(Stager):
         mounts.append((run.output_dir, run.agent_output, False))
         mounts.append((run.scratch_dir, run.agent_scratch, False))
         return tuple(mounts)
-
-
-class InProcessStager(LocalBindStager):
-    """Copies each snapshot, read-only, into the run folder's input and skills folders."""

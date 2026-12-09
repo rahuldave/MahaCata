@@ -1124,3 +1124,154 @@ def test_an_experiment_with_a_branch_host_path_or_setting_is_not_plain(value):
     from provevi import plain_experiment
 
     assert plain_experiment(value) is False
+
+
+def test_build_span_waterfall_trees_filtering_and_cycles():
+    from provevi import EvidenceEvent, build_span_waterfall
+    from provevi.telemetry import _wf_parse_iso_ms
+
+    # Empty event list and events without span_id return empty waterfall.
+    assert build_span_waterfall([]) == ([], 0.0)
+    no_span = EvidenceEvent("r1", 0, "2026-12-09T00:00:00.000000Z", "run_created", "provrun", "u", data={"agent": "q"})
+    assert build_span_waterfall([no_span]) == ([], 0.0)
+
+    # _wf_parse_iso_ms handles empty/non-str, naive timestamps, Z timestamps, and invalid strings.
+    assert _wf_parse_iso_ms(None) is None
+    assert _wf_parse_iso_ms("   ") is None
+    assert _wf_parse_iso_ms("not-a-timestamp") is None
+    assert _wf_parse_iso_ms("2026-12-09T00:00:00") == _wf_parse_iso_ms("2026-12-09T00:00:00Z")
+
+    t0_ns = int(_wf_parse_iso_ms("2026-12-09T00:00:00.100000Z") * 1_000_000)
+    t1_ns = int(_wf_parse_iso_ms("2026-12-09T00:00:00.350000Z") * 1_000_000)
+    events = [
+        EvidenceEvent(
+            "r1",
+            0,
+            "2026-12-09T00:00:00.000000Z",
+            "run_created",
+            "provrun",
+            "u",
+            data={"trace_id": "t" * 32, "span_id": "root0001"},
+        ),
+        EvidenceEvent(
+            "r1",
+            1,
+            "2026-12-09T00:00:00.400000Z",
+            "span_recorded",
+            "otel",
+            "u",
+            data={
+                "trace_id": "t" * 32,
+                "span_id": "span0002",
+                "parent_span_id": "root0001",
+                "name": "agent run",
+                "library": "pydantic-ai",
+                "start_time": t0_ns,
+                "end_time": t1_ns,
+                "status": "ok",
+            },
+        ),
+        # span_recorded without numeric start_time/end_time falls back to event time.
+        EvidenceEvent(
+            "r1",
+            2,
+            "2026-12-09T00:00:00.500000Z",
+            "span_recorded",
+            "otel",
+            "u",
+            data={
+                "trace_id": "t" * 32,
+                "span_id": "span0003",
+                "parent_span_id": "span0002",
+                "start_time": True,
+                "end_time": None,
+            },
+        ),
+        EvidenceEvent(
+            "r1",
+            3,
+            "2026-12-09T00:00:00.900000Z",
+            "model_called",
+            "litellm",
+            "u",
+            data={
+                "trace_id": "t" * 32,
+                "span_id": "llm00004",
+                "parent_span_id": "span0002",
+                "started_at": "2026-12-09T00:00:00.600000Z",
+                "model": "openai/gpt-4o-mini",
+                "input_tokens": 120,
+                "output_tokens": 30,
+                "first_token_ms": 42.5,
+                "finish_reason": "stop",
+            },
+        ),
+        # Duplicate span_id overwrites entry without duplicating order, plus boolean token/first_token_ms rejected.
+        EvidenceEvent(
+            "r1",
+            4,
+            "2026-12-09T00:00:00.950000Z",
+            "tool_called",
+            "sandbox",
+            "u",
+            data={
+                "trace_id": "t" * 32,
+                "span_id": "tool0005",
+                "parent_span_id": "llm00004",
+                "tool": "read_file",
+                "input_tokens": True,
+                "first_token_ms": False,
+            },
+        ),
+        EvidenceEvent(
+            "r1",
+            5,
+            "2026-12-09T00:00:00.980000Z",
+            "tool_called",
+            "sandbox",
+            "u",
+            data={
+                "trace_id": "t" * 32,
+                "span_id": "tool0005",
+                "parent_span_id": "llm00004",
+                "tool": "read_file",
+            },
+        ),
+        EvidenceEvent(
+            "r1",
+            6,
+            "2026-12-09T00:00:01.000000Z",
+            "run_completed",
+            "provrun",
+            "u",
+            data={"trace_id": "t" * 32, "span_id": "root0001"},
+        ),
+    ]
+
+    # has_bodies=True preserves raw data, computes depths, offsets, durations and total_ms.
+    spans, total_ms = build_span_waterfall(events, has_bodies=True)
+    assert total_ms == 1000.0
+    assert [s["span_id"] for s in spans] == ["root0001", "span0002", "span0003", "llm00004", "tool0005"]
+    by_id = {s["span_id"]: s for s in spans}
+    assert by_id["root0001"]["status"] == "completed" and by_id["root0001"]["duration_ms"] == 1000.0
+    assert by_id["span0002"]["depth"] == 1 and by_id["span0002"]["offset_ms"] == 100.0
+    assert by_id["span0002"]["duration_ms"] == 250.0 and by_id["span0002"]["library"] == "pydantic-ai"
+    assert by_id["span0003"]["depth"] == 2 and by_id["span0003"]["name"] == "span"
+    assert by_id["llm00004"]["depth"] == 2 and by_id["llm00004"]["model"] == "openai/gpt-4o-mini"
+    assert by_id["llm00004"]["input_tokens"] == 120 and by_id["llm00004"]["first_token_ms"] == 42.5
+    assert by_id["tool0005"]["depth"] == 3 and by_id["tool0005"]["tool"] == "read_file"
+
+    # has_bodies=False filters events through shown_at(..., "usage").
+    spans_usage, total_usage = build_span_waterfall(events, has_bodies=False)
+    assert total_usage == 1000.0
+    assert len(spans_usage) == 5
+
+    # Cyclic parent_span_id links terminate cleanly without looping, and bad timestamps yield 0.0 offset/duration.
+    cyclic = [
+        EvidenceEvent("r2", 0, "bad-time", "tool_called", "c", "u", data={"span_id": "a", "parent_span_id": "b"}),
+        EvidenceEvent("r2", 1, "bad-time", "tool_called", "c", "u", data={"span_id": "b", "parent_span_id": "a"}),
+    ]
+    cyc_spans, cyc_total = build_span_waterfall(cyclic, has_bodies=True)
+    assert cyc_total == 0.0
+    assert [s["depth"] for s in cyc_spans] == [1, 1]
+    assert all(s["offset_ms"] == 0.0 and s["duration_ms"] == 0.0 for s in cyc_spans)

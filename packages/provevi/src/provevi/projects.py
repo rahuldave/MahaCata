@@ -2,8 +2,7 @@
 
 Projects live under the ``projects`` section of provcat's configuration
 (shared, ``tenants.<org>.projects`` or ``admin.projects``), keyed by logical
-URI such as ``project://acme/risk/prod/revenue-assistant``. During migration,
-``list_projects`` and ``read_project`` also read legacy ``apps`` entries.
+URI such as ``project://acme/risk/prod/revenue-assistant``.
 """
 
 from __future__ import annotations
@@ -47,14 +46,11 @@ _KEYS = (
 )
 
 
-def _canonical_project_uri(uri: str, *, allow_legacy_app: bool = False) -> str:
+def _canonical_project_uri(uri: str) -> str:
     """Validate and canonicalize a ``project://org/.../name`` URI with no selector."""
     from provcat import UriError, parse
 
-    valid_prefix = isinstance(uri, str) and (
-        uri.startswith("project://") or (allow_legacy_app and uri.startswith("app://"))
-    )
-    if not valid_prefix:
+    if not isinstance(uri, str) or not uri.startswith("project://"):
         raise ProveviError(f"{uri!r} is not a project URI, which starts with project://")
     try:
         parsed = parse(uri)
@@ -199,7 +195,7 @@ class ProjectManifest:
 class ProjectRecord:
     """One cataloged project read from or written to provcat configuration."""
 
-    uri: str  # Canonical project:// URI (or legacy app:// URI)
+    uri: str  # Canonical project:// URI
     sha256: str  # SHA-256 hex digest of the canonical manifest
     project: ProjectManifest  # Parsed ProjectManifest
     tenant: str | None = None  # Owning tenant name, "admin", or None when shared
@@ -246,9 +242,9 @@ def _extract_view_and_raw(
 
 
 def _safe_canon(uri: Any) -> str:
-    """Canonicalize a project or legacy app URI key when valid, else return its string."""
+    """Canonicalize a project URI key when valid, else return its string."""
     try:
-        return _canonical_project_uri(uri, allow_legacy_app=True)
+        return _canonical_project_uri(uri)
     except ProveviError:
         return str(uri)
 
@@ -257,15 +253,14 @@ def _project_owner(raw: Mapping[str, Any] | None, canon_uri: str) -> str | None:
     """Return 'admin', the tenant name that owns canon_uri, or None when shared."""
     if raw is None:
         return None
-    section = "apps" if canon_uri.startswith("app://") else "projects"
     admin_part = raw.get("admin")
     if isinstance(admin_part, Mapping):
-        for k in admin_part.get(section) or {}:
+        for k in admin_part.get("projects") or {}:
             if _safe_canon(k) == canon_uri:
                 return "admin"
     for tenant_name, part in (raw.get("tenants") or {}).items():
         if isinstance(part, Mapping):
-            for k in part.get(section) or {}:
+            for k in part.get("projects") or {}:
                 if _safe_canon(k) == canon_uri:
                     return str(tenant_name)
     return None
@@ -282,14 +277,10 @@ def list_projects(
     *,
     tenant: str | None = None,  # Optional tenant view when source is a ConfigSource
     prefix: str | None = None,  # Optional whole-segment project:// prefix filter
-    include_legacy_apps: bool = True,  # When True, also include legacy apps: config records
 ) -> list[ProjectRecord]:  # Sorted list of validated ProjectRecord entries
     """List cataloged projects defined in provcat configuration."""
     loaded, raw = _extract_view_and_raw(source, tenant=tenant)
     merged: dict[str, Any] = {}
-    if include_legacy_apps:
-        for raw_uri, raw_manifest in (loaded.get("apps") or {}).items():
-            merged[_canonical_project_uri(raw_uri, allow_legacy_app=True)] = raw_manifest
     for raw_uri, raw_manifest in (loaded.get("projects") or {}).items():
         merged[_canonical_project_uri(raw_uri)] = raw_manifest
     records: list[ProjectRecord] = []
@@ -303,25 +294,17 @@ def list_projects(
 
 def read_project(
     source: Catalog | ConfigSource | Mapping[str, Any],  # Catalog, ConfigSource or config mapping
-    uri: str,  # project:// (or legacy app://) URI to look up
+    uri: str,  # project:// URI to look up
     *,
     tenant: str | None = None,  # Optional tenant view when source is a ConfigSource
 ) -> ProjectRecord:  # Validated ProjectRecord from provcat configuration
     """Read one cataloged project from provcat configuration."""
-    canon = _canonical_project_uri(uri, allow_legacy_app=True)
+    canon = _canonical_project_uri(uri)
     loaded, raw = _extract_view_and_raw(source, tenant=tenant)
-    sections = ("apps", "projects") if canon.startswith("app://") else ("projects", "apps")
-    for sec in sections:
-        for raw_uri, raw_manifest in (loaded.get(sec) or {}).items():
-            if _safe_canon(raw_uri) == canon:
-                manifest = ProjectManifest.from_dict(raw_manifest, canon)
-                return ProjectRecord(canon, manifest.digest(), manifest, tenant=_project_owner(raw, canon))
-    if canon.startswith("project://"):
-        legacy_alt = f"app://{canon.removeprefix('project://')}"
-        for raw_uri, raw_manifest in (loaded.get("apps") or {}).items():
-            if _safe_canon(raw_uri) == legacy_alt:
-                manifest = ProjectManifest.from_dict(raw_manifest, legacy_alt)
-                return ProjectRecord(legacy_alt, manifest.digest(), manifest, tenant=_project_owner(raw, legacy_alt))
+    for raw_uri, raw_manifest in (loaded.get("projects") or {}).items():
+        if _safe_canon(raw_uri) == canon:
+            manifest = ProjectManifest.from_dict(raw_manifest, canon)
+            return ProjectRecord(canon, manifest.digest(), manifest, tenant=_project_owner(raw, canon))
     raise ProveviError(f"no project {canon} in catalog configuration")
 
 
@@ -384,15 +367,14 @@ def write_project(
 
 def delete_project(
     source: Catalog | ConfigSource,  # Writable ConfigSource (YAML/etcd) or Catalog opened from one
-    uri: str,  # project:// (or legacy app://) URI to remove
+    uri: str,  # project:// URI to remove
     *,
     tenant: str | None = None,  # Optional specific scope ('admin' or tenant name)
 ) -> str:  # Deleted canonical project:// URI
     """Delete a project record from provcat configuration (YAML or etcd)."""
     from provcat import Catalog
 
-    canon = _canonical_project_uri(uri, allow_legacy_app=True)
-    section = "apps" if canon.startswith("app://") else "projects"
+    canon = _canonical_project_uri(uri)
     cfg_source = _config_source_of(source)
     if isinstance(source, Catalog) and source.tenant is not None:
         if tenant is not None and tenant != source.tenant:
@@ -415,14 +397,14 @@ def delete_project(
 
     removed = False
     for container in containers:
-        proj_map = container.get(section)
+        proj_map = container.get("projects")
         if not isinstance(proj_map, dict):
             continue
         for key in [k for k in list(proj_map) if _safe_canon(k) == canon]:
             del proj_map[key]
             removed = True
-        if not proj_map and section in container:
-            del container[section]
+        if not proj_map and "projects" in container:
+            del container["projects"]
     if not removed:
         raise ProveviError(f"no project {canon} in catalog configuration")
     cfg_source.save(updated)

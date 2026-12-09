@@ -406,66 +406,72 @@ def test_prove_lists_and_shows_experiments_and_agents(catalog, tmp_path, capsys)
 
 
 def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys):
-    from provevi import EvidenceEvent, experiments_compatible, plain_app, shown_at
+    from provevi import EvidenceEvent, experiments_compatible, plain_app, plain_project, shown_at
 
-    # Unset app and type produce byte-identical YAML to legacy experiments.
+    # Unset project and type produce byte-identical YAML to legacy experiments.
     legacy = Experiment("agent-eval", "Legacy check", (), ("accuracy",))
-    assert "app:" not in legacy.to_bytes().decode() and "type:" not in legacy.to_bytes().decode()
+    assert "project:" not in legacy.to_bytes().decode() and "type:" not in legacy.to_bytes().decode()
 
-    app_uri = "app://acme/risk/prod/revenue-assistant"
-    other_app = "app://acme/risk/prod/other-app"
-    base_exp = Experiment("agent-eval", "Baseline prod", (), ("accuracy",), app=app_uri, type="revenue-qa")
-    canary_exp = Experiment("agent-eval", "Canary v2", (), ("accuracy",), app=app_uri)
+    project_uri = "project://acme/risk/prod/revenue-assistant"
+    other_project = "project://acme/risk/prod/other-project"
+    base_exp = Experiment("agent-eval", "Baseline prod", (), ("accuracy",), project=project_uri, type="revenue-qa")
+    canary_exp = Experiment("agent-eval", "Canary v2", (), ("accuracy",), project=project_uri)
     standalone_same_type = Experiment("agent-eval", "Offline bench", (), ("accuracy",), type="revenue-qa")
-    unrelated_exp = Experiment("agent-eval", "Unrelated", (), ("f1",), app=other_app, type="triage")
+    unrelated_exp = Experiment("agent-eval", "Unrelated", (), ("f1",), project=other_project, type="triage")
 
-    # Roundtrip preserves app and type.
+    # Roundtrip preserves project and type.
     assert Experiment.from_bytes(base_exp.to_bytes()) == base_exp
-    assert base_exp.to_dict()["app"] == app_uri and base_exp.to_dict()["type"] == "revenue-qa"
+    assert base_exp.to_dict()["project"] == project_uri and base_exp.to_dict()["type"] == "revenue-qa"
+    assert "app" not in base_exp.to_dict()
 
-    # Validation errors for bad app / type.
+    # Deprecated app key in YAML is rejected.
+    with pytest.raises(ProveviError, match="keys an experiment does not have: app"):
+        Experiment.from_bytes(b"kind: agent-eval\ndescription: x\napp: app://acme/risk/prod/legacy\n")
+
+    # Validation errors for bad project (including retired app:// URI) / type.
     for kwargs, match in [
-        ({"app": "data://acme/x"}, "must be a project:// or app:// URI"),
-        ({"app": "app://acme/a/../b"}, "is not a valid URI"),
-        ({"app": f"{app_uri}?at=branch:main"}, "must not carry a \\?at= selector"),
-        ({"app": "app://acme"}, "must include an org"),
+        ({"project": "data://acme/x"}, "must be a project:// URI"),
+        ({"project": "app://acme/risk/prod/revenue-assistant"}, "must be a project:// URI"),
+        ({"project": "project://acme/a/../b"}, "is not a valid URI"),
+        ({"project": f"{project_uri}?at=branch:main"}, "must not carry a \\?at= selector"),
+        ({"project": "project://acme"}, "must include an org"),
         ({"type": "   "}, "non-empty single-line text"),
         ({"type": "a\nb"}, "non-empty single-line text"),
     ]:
         with pytest.raises(ProveviError, match=match):
             Experiment("agent-eval", "Desc", **kwargs)
 
-    # experiments_compatible checks URI, same app, or same type.
+    # experiments_compatible checks URI, same project, or same type.
     p_base = write_experiment(catalog, "experiment://acme/risk/prod/revenue/base", base_exp, "v1")
     p_canary = write_experiment(catalog, "experiment://acme/risk/prod/revenue/canary", canary_exp, "v1")
     p_bench = write_experiment(catalog, "experiment://acme/risk/dev/revenue/bench", standalone_same_type, "v1")
     p_other = write_experiment(catalog, "experiment://acme/risk/prod/other/triage", unrelated_exp, "v1")
 
     assert experiments_compatible(p_base, p_base)
-    assert experiments_compatible(p_base, p_canary)  # same app
+    assert experiments_compatible(p_base, p_canary)  # same project
     assert experiments_compatible(p_base, p_bench)  # same type
     assert not experiments_compatible(p_base, p_other)
-    assert not experiments_compatible(p_canary, p_bench)  # different app, canary has no type
+    assert not experiments_compatible(p_canary, p_bench)  # different project, canary has no type
     assert experiments_compatible(base_exp, canary_exp)
     assert experiments_compatible({"uri": "experiment://a/b"}, {"uri": "experiment://a/b"})
     with pytest.raises(ProveviError, match="cannot check compatibility"):
         experiments_compatible(base_exp, 123)  # type: ignore[arg-type]
 
-    # SqliteStore records app_uri, app_sha256, experiment app & type across versions and supports comparability queries.
+    # SqliteStore records project_uri, project_sha256, and experiment project/type across versions.
     store = SqliteStore(tmp_path / "v3.db")
 
-    def _record_run(rid, *, pinned=None, app=None, app_sha=None):
+    def _record_run(rid, *, pinned=None, project=None, project_sha=None):
         data = {"org": "acme", "domain": "risk", "env": "prod", "agent": "q", "mode": "lenient", "spec": SPEC}
-        if app is not None:
-            data["app"] = app
-            if app_sha is not None:
-                data["app_sha256"] = app_sha
+        if project is not None:
+            data["project"] = project
+            if project_sha is not None:
+                data["project_sha256"] = project_sha
         if pinned is not None:
             data["experiment"] = pinned.uri
             data["experiment_pin"] = pinned.pin
             data["experiment_sha256"] = pinned.sha256
-            if pinned.experiment.app is not None:
-                data["experiment_app"] = pinned.experiment.app
+            if pinned.experiment.project is not None:
+                data["experiment_project"] = pinned.experiment.project
             if pinned.experiment.type is not None:
                 data["experiment_type"] = pinned.experiment.type
         folder = tmp_path / "runs" / rid / "evidence"
@@ -496,28 +502,28 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
         )
         return e0
 
-    e0 = _record_run(run_id(1), pinned=p_base, app=app_uri, app_sha="a" * 64)
-    _record_run(run_id(2), pinned=p_canary, app=app_uri, app_sha="a" * 64)
+    e0 = _record_run(run_id(1), pinned=p_base, project=project_uri, project_sha="a" * 64)
+    _record_run(run_id(2), pinned=p_canary, project=project_uri, project_sha="a" * 64)
     _record_run(run_id(3), pinned=p_bench)
-    _record_run(run_id(4), pinned=p_other, app=other_app)
+    _record_run(run_id(4), pinned=p_other, project=other_project)
     # Updating p_base to v2 with a different type must NOT break verification of run 1!
     p_base_v2 = write_experiment(
         catalog,
         p_base.uri,
-        Experiment("agent-eval", "Baseline v2", (), ("accuracy",), app=app_uri, type="revenue-qa-v2"),
+        Experiment("agent-eval", "Baseline v2", (), ("accuracy",), project=project_uri, type="revenue-qa-v2"),
         "v2",
     )
-    _record_run(run_id(5), pinned=p_base_v2, app=app_uri, app_sha="a" * 64)
+    _record_run(run_id(5), pinned=p_base_v2, project=project_uri, project_sha="a" * 64)
     for n in (1, 2, 3, 4, 5):
         chk = verify_run(tmp_path / "runs" / run_id(n), catalog=catalog, store=store)
         assert chk.ok, chk.problems
 
-    assert store.run(run_id(1))["app_uri"] == app_uri
-    assert store.run(run_id(1))["app_sha256"] == "a" * 64
-    assert store.runs_of_app(app_uri) == [run_id(1), run_id(2), run_id(5)]
+    assert store.run(run_id(1))["project_uri"] == project_uri
+    assert store.run(run_id(1))["project_sha256"] == "a" * 64
+    assert store.runs_of_project(project_uri) == [run_id(1), run_id(2), run_id(5)]
     assert store.runs_of_experiments([p_base.uri, p_canary.uri]) == [run_id(1), run_id(2), run_id(5)]
     assert store.runs_of_experiments([]) == []
-    assert [e["uri"] for e in store.experiments(app=app_uri)] == [p_base.uri, p_canary.uri]
+    assert [e["uri"] for e in store.experiments(project=project_uri)] == [p_base.uri, p_canary.uri]
     assert [e["uri"] for e in store.experiments(exp_type="revenue-qa")] == [p_bench.uri]
     assert [e["uri"] for e in store.comparable_experiments(p_canary.uri)] == [p_base.uri]
     p_bench2 = write_experiment(
@@ -529,33 +535,36 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     _record_run(run_id(7), pinned=p_bench2)
     assert [e["uri"] for e in store.comparable_experiments(p_bench.uri)] == [p_bench2.uri]
     assert store.comparable_experiments("experiment://acme/risk/prod/missing/none") == []
-    # Standalone experiment with neither app nor type has no comparable experiments.
+    # Standalone experiment with neither project nor type has no comparable experiments.
     p_plain = write_experiment(catalog, "experiment://acme/risk/dev/solo/plain", legacy, "v1")
     _record_run(run_id(6), pinned=p_plain)
     assert store.comparable_experiments(p_plain.uri) == []
 
-    # Telemetry plain_app + live filtering below bodies.
-    assert plain_app(app_uri)
-    assert not plain_app(f"{app_uri}?at=branch:main")
+    # Telemetry plain_project / plain_app + live filtering below bodies.
+    assert plain_project(project_uri)
+    assert not plain_project(f"{project_uri}?at=branch:main")
+    assert not plain_project("https://example.com/a")
+    assert plain_app("app://acme/risk/prod/revenue/portal")
+    assert not plain_app("app://acme/risk/prod/revenue/portal?at=branch:main")
     assert not plain_app("https://example.com/a")
     shown_names = shown_at(e0, "names")
     assert shown_names is not None
-    assert shown_names["data"]["app"] == app_uri
-    assert shown_names["data"]["experiment_app"] == app_uri
+    assert shown_names["data"]["project"] == project_uri
+    assert shown_names["data"]["experiment_project"] == project_uri
     assert shown_names["data"]["experiment_type"] == "revenue-qa"
 
-    # CLI flags: prove runs --app and prove experiments --app / --type.
+    # CLI flags: prove runs --project and prove experiments --project / --type.
     cli_base = ["--runs", str(tmp_path / "runs"), "--store", f"sqlite:///{store.path}"]
-    assert main(cli_base + ["runs", "--app", app_uri]) == 0
+    assert main(cli_base + ["runs", "--project", project_uri]) == 0
     assert capsys.readouterr().out.split() == [run_id(1), run_id(2), run_id(5)]
-    assert main(cli_base + ["experiments", "--app", app_uri]) == 0
+    assert main(cli_base + ["experiments", "--project", project_uri]) == 0
     exp_out = capsys.readouterr().out
-    assert p_base.uri in exp_out and p_canary.uri in exp_out and f"app={app_uri}" in exp_out
+    assert p_base.uri in exp_out and p_canary.uri in exp_out and project_uri in exp_out
     assert main(cli_base + ["experiments", "--type", "revenue-qa"]) == 0
     type_out = capsys.readouterr().out
     assert p_bench.uri in type_out and "type=revenue-qa" in type_out
 
-    # Schema v2 -> v3 migration backfills app_uri / app_sha256 / experiment app & type from run_created.
+    # Schema v2 -> v3 -> v6 migration backfills project_uri/project_sha256 and experiment project/type.
     v2_path = tmp_path / "v2-upgrade.db"
     conn = provevi.sqlite.connect(v2_path)
     try:
@@ -566,7 +575,7 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
                 else:
                     conn.execute(step)
         conn.execute("INSERT OR REPLACE INTO provevi_meta VALUES ('schema_version', '2')")
-        # Seed a v2 run whose run_created event carries app/experiment_app/experiment_type plus one malformed line.
+        # Seed a v2 run with project/experiment_project/experiment_type plus one malformed line.
         conn.execute(
             "INSERT INTO provevi_runs (run_id, experiment_id, experiment_pin, experiment_sha256, status, started_at, "
             "folder) VALUES (?, ?, ?, ?, 'completed', ?, ?)",
@@ -595,11 +604,11 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     finally:
         conn.close()
     migrated = SqliteStore(v2_path)
-    assert migrated.run(run_id(1))["app_uri"] == app_uri
-    assert migrated.experiment(p_base.uri)["app"] == app_uri
+    assert migrated.run(run_id(1))["project_uri"] == project_uri
+    assert migrated.experiment(p_base.uri)["project"] == project_uri
     assert migrated.experiment(p_base.uri)["type"] == "revenue-qa"
 
-    # Regression #7: v1 -> v2 -> v3 migration succeeds when v1 DB already has an experiment run.
+    # Regression #7: v1 -> v2 -> v3 -> v6 migration succeeds when v1 DB already has an experiment run.
     v1_path = tmp_path / "v1-upgrade.db"
     conn = provevi.sqlite.connect(v1_path)
     try:
@@ -628,11 +637,11 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     finally:
         conn.close()
     migrated_v1 = SqliteStore(v1_path)
-    assert migrated_v1.run(run_id(1))["app_uri"] == app_uri
-    assert migrated_v1.experiment(p_base.uri)["app"] == app_uri
+    assert migrated_v1.run(run_id(1))["project_uri"] == project_uri
+    assert migrated_v1.experiment(p_base.uri)["project"] == project_uri
     assert migrated_v1.experiment(p_base.uri)["type"] == "revenue-qa"
 
-    # Regression #8: v2 -> v3 clears provevi_experiments.(app_uri, exp_type) when newer version drops them.
+    # Regression #8: v2 -> v3 clears provevi_experiments.(project_uri, exp_type) when newer version drops them.
     p_base_v3 = write_experiment(
         catalog,
         p_base.uri,
@@ -692,21 +701,21 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     finally:
         conn.close()
     migrated_clear = SqliteStore(v2_clear_path)
-    assert migrated_clear.experiment(p_base.uri)["app"] is None
+    assert migrated_clear.experiment(p_base.uri)["project"] is None
     assert migrated_clear.experiment(p_base.uri)["type"] is None
 
-    # Regression #9: runs_of_app does NOT misattribute v1 runs when v2 reassigns the experiment to another app.
+    # Regression #9: runs_of_project does NOT misattribute v1 runs when v2 reassigns the experiment to another project.
     store_rebind = SqliteStore(tmp_path / "rebind.db")
     p_move_v1 = write_experiment(
         catalog,
         "experiment://acme/risk/prod/revenue/movable",
-        Experiment("agent-eval", "v1 under app A", (), ("accuracy",), app=app_uri),
+        Experiment("agent-eval", "v1 under project A", (), ("accuracy",), project=project_uri),
         "v1",
     )
     p_move_v2 = write_experiment(
         catalog,
         "experiment://acme/risk/prod/revenue/movable",
-        Experiment("agent-eval", "v2 under app B", (), ("accuracy",), app=other_app),
+        Experiment("agent-eval", "v2 under project B", (), ("accuracy",), project=other_project),
         "v2",
     )
     for rid_num, pinned_obj in [(10, p_move_v1), (11, p_move_v2)]:
@@ -721,7 +730,7 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
             "experiment": pinned_obj.uri,
             "experiment_pin": pinned_obj.pin,
             "experiment_sha256": pinned_obj.sha256,
-            "experiment_app": pinned_obj.experiment.app,
+            "experiment_project": pinned_obj.experiment.project,
         }
         w = store_rebind.open_run(rid, tmp_path / "runs" / rid / "evidence")
         ev0 = EvidenceEvent(rid, 0, "2026-11-05T00:00:00.000000Z", "run_created", "RunContext", "u", data=data)
@@ -740,10 +749,10 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
         w.seal(
             {"run_id": rid, "events": 2, "last": sha256_bytes(ev1.line().encode()), "complete": True, "payloads": []}
         )
-    assert store_rebind.runs_of_app(app_uri) == [run_id(10)]
-    assert store_rebind.runs_of_app(other_app) == [run_id(11)]
+    assert store_rebind.runs_of_project(project_uri) == [run_id(10)]
+    assert store_rebind.runs_of_project(other_project) == [run_id(11)]
 
-    # Regression #10: verify_run catches forged experiment_app/type/app mismatch, orphans, and SQLite tampering.
+    # Regression #10: verify_run catches forged experiment_project/type/project mismatch, orphans, and SQLite tampering.
     from provevi.experiments import experiment_problems
 
     assert any("without an experiment" in p for p in experiment_problems(catalog, {"experiment_type": "orphan"}))
@@ -761,10 +770,10 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
                 "experiment": p_base.uri,
                 "experiment_pin": p_base.pin,
                 "experiment_sha256": p_base.sha256,
-                "experiment_app": other_app,
+                "experiment_project": other_project,
                 "experiment_type": "revenue-qa",
             },
-            "experiment_app",
+            "experiment_project",
         ),
         (
             21,
@@ -778,7 +787,7 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
                 "experiment": p_base.uri,
                 "experiment_pin": p_base.pin,
                 "experiment_sha256": p_base.sha256,
-                "experiment_app": app_uri,
+                "experiment_project": project_uri,
                 "experiment_type": "forged-type",
             },
             "experiment_type",
@@ -792,11 +801,11 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
                 "agent": "q",
                 "mode": "lenient",
                 "spec": SPEC,
-                "app": other_app,
+                "project": other_project,
                 "experiment": p_base.uri,
                 "experiment_pin": p_base.pin,
                 "experiment_sha256": p_base.sha256,
-                "experiment_app": app_uri,
+                "experiment_project": project_uri,
                 "experiment_type": "revenue-qa",
             },
             "belongs to",
@@ -843,7 +852,7 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     try:
         tamper_conn.execute(
             "UPDATE provevi_experiments SET project_uri = ?, exp_type = ? WHERE uri = ?",
-            (other_app, "tampered", p_base.uri),
+            (other_project, "tampered", p_base.uri),
         )
         tamper_conn.commit()
     finally:
@@ -857,13 +866,13 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     p_race_v1 = write_experiment(
         catalog,
         "experiment://acme/risk/prod/revenue/race",
-        Experiment("agent-eval", "Race v1", (), ("accuracy",), app=app_uri, type="type-v1"),
+        Experiment("agent-eval", "Race v1", (), ("accuracy",), project=project_uri, type="type-v1"),
         "v1",
     )
     p_race_v2 = write_experiment(
         catalog,
         "experiment://acme/risk/prod/revenue/race",
-        Experiment("agent-eval", "Race v2", (), ("accuracy",), app=app_uri, type="type-v2"),
+        Experiment("agent-eval", "Race v2", (), ("accuracy",), project=project_uri, type="type-v2"),
         "v2",
     )
 
@@ -875,11 +884,11 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
             "agent": "q",
             "mode": "lenient",
             "spec": SPEC,
-            "app": app_uri,
+            "project": project_uri,
             "experiment": pinned_obj.uri,
             "experiment_pin": pinned_obj.pin,
             "experiment_sha256": pinned_obj.sha256,
-            "experiment_app": pinned_obj.experiment.app,
+            "experiment_project": pinned_obj.experiment.project,
             "experiment_type": pinned_obj.experiment.type,
         }
         w = st.open_run(rid, tmp_path / "runs" / rid / "evidence")
@@ -954,3 +963,103 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     finally:
         corrupt_conn.close()
     assert any("is missing or differs from the run's" in p for p in race_store2.read_run(rid_t1).problems())
+
+
+def test_saved_filter_preset_helpers(catalog, tmp_path):
+    from provevi import (
+        FILTER_NAME_RE,
+        delete_saved_filter,
+        list_saved_filters,
+        save_filter_preset,
+    )
+    from provevi.experiments import _commit_if_supported
+
+    assert FILTER_NAME_RE.fullmatch("failed_only-v1.0")
+    assert not FILTER_NAME_RE.fullmatch("../escape")
+
+    write_experiment(catalog, EXP, EVAL, "init")
+
+    # Missing saved_filters folder returns empty items and warnings, invoking safe_check.
+    checked: list[str] = []
+    items, warnings = list_saved_filters(catalog, EXP, safe_check=checked.append)
+    assert items == [] and warnings == []
+    assert checked == [f"{EXP}/saved_filters"]
+
+    # Validation errors on bad names.
+    with pytest.raises(ProveviError, match="saved filter name"):
+        save_filter_preset(catalog, EXP, "../bad", filters={"status": "failed"})
+    with pytest.raises(ProveviError, match="invalid saved filter name"):
+        delete_saved_filter(catalog, EXP, "_bad")
+
+    # Save & commit on versioned S3 catalog with safe_check.
+    checked.clear()
+    saved, pin = save_filter_preset(
+        catalog,
+        EXP,
+        "failed_only",
+        filters={"status": "failed"},
+        description="  Failed runs  ",
+        created_by="alice@example.com",
+        message="add failed preset",
+        safe_check=checked.append,
+    )
+    assert saved == {
+        "name": "failed_only",
+        "uri": f"{EXP}/saved_filters/failed_only.yaml",
+        "description": "Failed runs",
+        "created_by": "alice@example.com",
+        "filters": {"status": "failed"},
+    }
+    assert pin.startswith(f"{EXP}?at=commit:")
+    assert checked == [f"{EXP}/saved_filters/failed_only.yaml"]
+
+    # Populate edge-case entries under saved_filters/ to cover all warning/skip branches.
+    catalog.put(f"{EXP}/saved_filters/sub/nested.yaml", b"filters: {}\n")
+    catalog.put(f"{EXP}/saved_filters/.provcat", b"meta")
+    catalog.put(f"{EXP}/saved_filters/readme.txt", b"hello")
+    catalog.put(f"{EXP}/saved_filters/_badstem.yaml", b"filters: {}\n")
+    catalog.put(f"{EXP}/saved_filters/corrupt.yaml", b": [unclosed\n")
+    catalog.put(f"{EXP}/saved_filters/listroot.yaml", b"- a\n- b\n")
+    catalog.put(f"{EXP}/saved_filters/nofilters.yaml", b"description: plain\n")
+
+    checked.clear()
+    items, warnings = list_saved_filters(catalog, EXP, safe_check=checked.append)
+    assert [i["name"] for i in items] == ["failed_only", "nofilters"]
+    assert items[1]["filters"] == {}
+    joined_warnings = "\n".join(warnings)
+    assert "expected a .yaml file" in joined_warnings
+    assert "filter name '_badstem'" in joined_warnings
+    assert "failed to read or parse YAML" in joined_warnings
+    assert "YAML root must be a mapping" in joined_warnings
+    assert f"{EXP}/saved_filters" in checked and f"{EXP}/saved_filters/failed_only.yaml" in checked
+    catalog.delete(f"{EXP}/saved_filters/.provcat")
+
+    # Delete on versioned S3 catalog with safe_check.
+    checked.clear()
+    del_uri, del_pin = delete_saved_filter(catalog, EXP, "failed_only", safe_check=checked.append)
+    assert del_uri == f"{EXP}/saved_filters/failed_only.yaml"
+    assert del_pin.startswith(f"{EXP}?at=commit:")
+    assert checked == [del_uri]
+
+    # Unversioned file:// catalog exercises fallback_uri in _commit_if_supported.
+    file_scheme = {
+        "experiment": {
+            "parts": ["org", "team", "env", "project", "name"],
+            "rest": "path",
+            "target": f"file://{tmp_path}/local_exps/{{org}}/{{team}}/{{env}}/{{project}}/{{name}}/{{path}}",
+        }
+    }
+    local_cat = Catalog({"schemes": file_scheme}, cache_root=tmp_path / "local_cache")
+    saved_local, fallback_pin = save_filter_preset(local_cat, EXP, "local_one", filters={"model": "m"})
+    assert fallback_pin == f"{EXP}/saved_filters/local_one.yaml"
+    assert saved_local["name"] == "local_one"
+    del_local_uri, del_local_pin = delete_saved_filter(local_cat, EXP, "local_one")
+    assert del_local_uri == f"{EXP}/saved_filters/local_one.yaml"
+    assert del_local_pin == EXP
+
+    # Defensive branch when catalog.commit returns a string without ?at=.
+    class _PlainCommitCat:
+        def commit(self, folder_uri: str, _message: str) -> str:
+            return folder_uri
+
+    assert _commit_if_supported(_PlainCommitCat(), EXP, "msg", fallback_uri="fb") == EXP  # type: ignore[arg-type]

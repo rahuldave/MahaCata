@@ -392,4 +392,4 @@ def test_a_store_that_keeps_no_files_is_refused_at_close(tmp_path):
 def test_the_recorder_still_has_its_payload_store(tmp_path):
     r = EvidenceRecorder("run-x", "t", tmp_path / "evidence")
     digest = r.writer.put_payload(b"x")
-    assert r.payloads.get(digest) == b"x"
+    assert r.writer.get_payload(digest) == b"x"

@@ -126,7 +126,7 @@ export function ExperimentsView({
     }
     setDetail(null);
     setComparison(null);
-    fetchExperiments({ app: appFilter || undefined, type: typeFilter || undefined })
+    fetchExperiments({ project: appFilter || undefined, type: typeFilter || undefined })
       .then(setListData)
       .catch(handleApiError);
   }, [isComparePage, compareUrisKey, experimentUri, appFilter, typeFilter, handleApiError]);
@@ -155,8 +155,7 @@ export function ExperimentsView({
         uri: expUriForm.trim(),
         kind: expKindForm,
         description: expDescForm.trim(),
-        project: owner.startsWith("project://") ? owner : null,
-        app: owner.startsWith("app://") ? owner : !owner.startsWith("project://") && owner ? owner : null,
+        project: owner || null,
         type: expTypeForm.trim() || null,
         inputs: expInputsForm
           .split("\n")
@@ -173,7 +172,7 @@ export function ExperimentsView({
       if (experimentUri) {
         showExperiment(experimentUri).then(setDetail).catch(handleApiError);
       } else {
-        fetchExperiments({ app: appFilter || undefined, type: typeFilter || undefined })
+        fetchExperiments({ project: appFilter || undefined, type: typeFilter || undefined })
           .then(setListData)
           .catch(handleApiError);
       }
@@ -232,7 +231,7 @@ export function ExperimentsView({
         <input
           value={expAppForm}
           onChange={(e) => setExpAppForm(e.target.value)}
-          placeholder="Optional project:// or app:// URI"
+          placeholder="Optional project://org/team/env/name URI"
           className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
         />
         <input

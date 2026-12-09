@@ -20,7 +20,7 @@ from provrun.evidence import EvidenceError, read_events, verify
 from provrun.resolve import ProvcatResolver
 from provrun.runner import run_agent
 from provrun.spec import AgentSpec, InputSpec
-from provrun.stagers import InProcessStager, InputCheckError
+from provrun.stagers import InputCheckError, LocalBindStager
 
 from .test_bundle import RUN_SCHEME, aws  # noqa: F401  (the moto fixture)
 
@@ -91,7 +91,7 @@ def test_5_a_planted_output_fails(catalog, runs, docs, capsys):
     assert "extra.txt is not in the evidence" in capsys.readouterr().err
 
 
-class FailingCheck(InProcessStager):
+class FailingCheck(LocalBindStager):
     def verify_inputs(self, ctx, run):
         raise InputCheckError("forced")
 

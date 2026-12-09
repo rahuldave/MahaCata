@@ -13,7 +13,7 @@ provrun runs agents and model calls on data that provcat resolves, and records t
 | broker | The part that decides whether a run may use a URI, tool or model. provrun provides `StubBroker` and profile-aware `ResourceBroker`. |
 | grant | The answer of the broker to one request. |
 | snapshot | A read-only copy of one pinned version of a file or a folder, in a folder named by its SHA-256. |
-| stager | The part that makes staged input and skill snapshots visible read-only to the agent (`LocalBindStager` and `InProcessStager`). |
+| stager | The part that makes staged input and skill snapshots visible read-only to the agent (`LocalBindStager`). |
 | backend | The part that runs an agent spec, for example a LiteLLM call or a PydanticAI agent. |
 | evidence event | One line in the evidence of a run, for example `model_called`. |
 | bundle | The evidence and the outputs of a run. |
@@ -95,7 +95,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | `--bundle-scheme SCHEME` | The provcat scheme that holds run bundles, such as `run`. It takes the place of the run file's `bundle_scheme`. [The bundle](#the-bundle) says more. |
 | `--policy FILE` | The operator's telemetry policy file. The default is the file that `PROVRUN_TELEMETRY_POLICY` names, or else a policy that approves nothing. |
 | `--project URI` | The cataloged project URI (`project://org/team/env/name`) this run belongs to. |
-| `--app URI` | A 5-segment user-facing app URI (`app://org/team/env/proj/app_name`) or a legacy 4-segment `app://org/team/env/name` URI. When `--project` is omitted for a 5-segment app URI, provrun derives the parent `project://org/team/env/proj` (preferring `store.app(app)` in SQLite), validates it in the catalog and records both. |
+| `--app URI` | A 5-segment user-facing app URI (`app://org/team/env/proj/app_name`). When `--project` is omitted, provrun derives the parent `project://org/team/env/proj` (preferring `store.app(app)` in SQLite), validates it in the catalog and records both. |
 | `--profile-pin URI` | A resolved governance profile URI (`profile://org/team/env/name?at=commit:...`) recorded on the run. |
 | `--parent-run RUN_ID` | The run that started this one. It must be in the same evidence store, and `run_created` records it. |
 | `--mock-response TEXT` | Injects `mock_response` into the agent's `settings` for offline deterministic runs without editing the run file. |
@@ -287,7 +287,7 @@ A run file has two required sections, and four optional ones:
 - **`telemetry`**, which is optional, narrows the operator's telemetry policy for this run. "Control of library telemetry" below describes it.
 - **`experiment`**, which is optional, is the URI of the experiment that the run belongs to, such as `experiment://acme/risk/dev/credit/revenue`. "Name the experiment" below describes it.
 - **`project`**, which is optional, is the URI of the cataloged project that the run belongs to, such as `project://acme/risk/prod/revenue-assistant`. When a run names `project` with no `experiment` and the project sets `default_experiment`, provrun attaches that experiment.
-- **`app`**, which is optional, names either a 5-segment user-facing `app://org/team/env/proj/app_name` instantiation (auto-resolving its parent `project://` when `project` is omitted) or a legacy 4-segment cataloged `app://` project.
+- **`app`**, which is optional, names a 5-segment user-facing `app://org/team/env/proj/app_name` instantiation. When `project` is omitted, provrun derives the parent `project://` URI automatically.
 
 | Key of the agent spec | Meaning |
 |---|---|
@@ -328,7 +328,7 @@ Mutable execution state (`ExecutionHandle` rows and NDJSON event logs) lives in 
 
 When a resolved `model://` manifest declares `endpoint.credential_ref` and a `SecretsManager` is configured, `ResourceBroker.authorize_model()` leases the credential host-side, records only redacted `lease_id` and `lease_ref` fields on the `Grant`, and `run_agent()` revokes the lease when the run finishes. `ExecutionPlan(profile=...)` enforces `ProfilePolicy.check_runtime()` and `ambient_credentials_allowed` in `LocalProcessOrchestrator.submit()`.
 
-`LocalBindStager` in `provrun.stagers` (with `InProcessStager` as its compatibility subclass) stages both `/input` and `/skills` snapshots read-only (`0555` directories), exposes `mount_specs(run)` returning `(host_path, container_path, read_only)` bind mounts for container runtimes, and checks both staged inputs and staged skills in `verify_inputs()`.
+`LocalBindStager` in `provrun.stagers` stages both `/input` and `/skills` snapshots read-only (`0555` directories), exposes `mount_specs(run)` returning `(host_path, container_path, read_only)` bind mounts for container runtimes, and checks both staged inputs and staged skills in `verify_inputs()`.
 
 ### Executors and catalog asset URIs
 
@@ -388,17 +388,18 @@ The broker decides before the run folder exists, so the run records its decision
 
 A broker that you pass in decides the experiment too, so its allow list must name it. Its `decide` gets a `RunScope` for the experiment, which holds the run's ID, org, domain, environment and actor, and nothing else. A broker that reads anything more stops the run with `RunSettingError`. So does a broker whose grant is for another URI or mode than the experiment's.
 
-Then provrun pins the experiment through the run's catalog, so the catalog's checks and hooks see the read. `run_created` records the experiment keys `experiment`, `experiment_pin` and `experiment_sha256`, plus `experiment_app` and `experiment_type` when `experiment.yaml` sets them. When a run names an `app`, `run_created` also records `app` and `app_sha256` from the catalog's `apps` configuration:
+Then provrun pins the experiment through the run's catalog, so the catalog's checks and hooks see the read. `run_created` records `experiment`, `experiment_pin` and `experiment_sha256`, plus `experiment_project` and `experiment_type` when `experiment.yaml` sets them. When a run names a `project` or a 5-segment `app`, `run_created` records the project and app fields below:
 
 | Key | Meaning |
 |---|---|
-| `experiment` | The URI as the run file wrote it (or inherited from the app's `default_experiment`). |
+| `experiment` | The URI as the run file wrote it (or inherited from the project's `default_experiment`). |
 | `experiment_pin` | The URI pinned to the version, with `?at=commit:...`. |
 | `experiment_sha256` | The SHA-256 of `experiment.yaml` at that pin. |
-| `experiment_app` | Optional `app://` URI declared in `experiment.yaml`. |
+| `experiment_project` | Optional `project://` URI declared in `experiment.yaml`. |
 | `experiment_type` | Optional freeform compatibility `type` declared in `experiment.yaml`. |
-| `app` | Optional `app://` URI of the application this run belongs to. |
-| `app_sha256` | SHA-256 of the application's canonical manifest in catalog configuration when the app is registered there. |
+| `project` | Optional `project://` URI of the cataloged project this run belongs to. |
+| `project_sha256` | SHA-256 of the project's canonical manifest in catalog configuration. |
+| `app_instance` | Optional 5-segment `app://org/team/env/project/app_name` URI of a user-facing app. |
 
 A URI with no `?at=` names the newest version, and one with `?at=commit:...` names that version. `prove verify --config` reads the experiment at the run's pin and checks its hash. `prove experiments` lists the experiments that runs name. An experiment that cannot be pinned stops the run before the run folder is made, with `RunSettingError`. A store with no commits, such as a folder on this machine, cannot pin one. [Step 15 of the tour](provrun-tour.md#step-15-name-the-experiment-a-run-belongs-to) runs one experiment at two versions.
 

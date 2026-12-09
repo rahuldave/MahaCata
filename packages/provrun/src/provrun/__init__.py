@@ -86,8 +86,8 @@ from .secrets import (
     default_secrets_manager,
     parse_credential_ref,
 )
-from .spec import AgentSpec, InputSpec, RunFile, RunSettings
-from .stagers import InProcessStager, InputCheckError, LocalBindStager, Stager
+from .spec import AgentSpec, InputSpec, RunFile, RunSettings, build_rerun_spec
+from .stagers import InputCheckError, LocalBindStager, Stager
 from .sweep import (
     LintIssue,
     LintResult,
@@ -132,7 +132,6 @@ __all__ = [
     "ExecutionStore",
     "GRANTED_BY_RESOURCE_BROKER",
     "Grant",
-    "InProcessStager",
     "InputCheckError",
     "InputSpec",
     "JudgeExecutor",
@@ -178,6 +177,7 @@ __all__ = [
     "SweepSpec",
     "TERMINAL_EXECUTION_STATUSES",
     "VALID_CREDENTIAL_SCHEMES",
+    "build_rerun_spec",
     "build_sweep_dag",
     "current_run",
     "default_executions_db",

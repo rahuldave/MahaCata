@@ -414,3 +414,22 @@ def test_a_payload_nested_too_deep_for_json_is_read_as_text():
             return b"[" * 100000
 
     assert payload_of(Record(), "a") == "[" * 100000
+
+
+def test_below_bodies_project_and_app_instance_uris_show():
+    ev = event(
+        "run_created",
+        {
+            "project": "project://acme/risk/dev/rev",
+            "experiment_project": "project://acme/risk/dev/rev",
+            "app_instance": "app://acme/risk/dev/rev/chat",
+        },
+    )
+    for level in ("names", "usage"):
+        assert shown_at(ev, level)["data"] == {
+            "project": "project://acme/risk/dev/rev",
+            "experiment_project": "project://acme/risk/dev/rev",
+            "app_instance": "app://acme/risk/dev/rev/chat",
+        }
+    bad = event("run_created", {"app_instance": "app://acme/risk/dev/rev/chat?at=branch:secret"})
+    assert shown_at(bad, "names")["data"] == {}

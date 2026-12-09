@@ -771,16 +771,13 @@ class SqliteStore(EvidenceStore):
 
     def runs_of_app(
         self,
-        app: str,  # A user-facing app:// URI or legacy project app:// URI
+        app: str,  # A user-facing 5-segment app:// URI
     ) -> list[str]:  # The run IDs, sorted
-        """List runs belonging to a user-facing app or legacy app:// project URI."""
+        """List runs belonging to a user-facing app:// URI."""
         canon = app.split("?", 1)[0].rstrip("/")
         rows = self._query(
-            "SELECT DISTINCT r.run_id FROM provevi_runs r "
-            "LEFT JOIN provevi_experiment_versions v ON v.experiment_id = r.experiment_id AND v.pin = r.experiment_pin "
-            "WHERE r.app_uri = ? OR r.project_uri = ? OR v.project_uri = ? "
-            "ORDER BY r.run_id",
-            (canon, canon, canon),
+            "SELECT DISTINCT run_id FROM provevi_runs WHERE app_uri = ? ORDER BY run_id",
+            (canon,),
         )
         return [r[0] for r in rows]
 
@@ -1313,10 +1310,6 @@ class SqliteStore(EvidenceStore):
             return None
         params = self._query("SELECT key, value FROM provevi_run_params WHERE run_id = ? ORDER BY key", (run_id,))
         row = dict(rows[0])
-        is_legacy_app = isinstance(row.get("project_uri"), str) and row["project_uri"].startswith("app://")
-        if row.get("app_uri") is None and is_legacy_app:
-            row["app_uri"] = row["project_uri"]
-        row["app_sha256"] = row["project_sha256"] if is_legacy_app else None
         raw_deps = row.get("depends_on_runs")
         row["depends_on_runs"] = json.loads(raw_deps) if isinstance(raw_deps, str) and raw_deps else []
         return {**row, "params": {k: json.loads(v) for k, v in params}}

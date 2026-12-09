@@ -867,7 +867,7 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
         monkeypatch.setenv(key, val)
 
     provider, headers = _make_provider(tmp_path)
-    db_path = _write_lineage_db(tmp_path, "app://acme/risk/dev/bot", "app://acme/risk/dev/bot?at=commit:abc")
+    db_path = _write_lineage_db(tmp_path, "project://acme/risk/dev/bot", "project://acme/risk/dev/bot?at=commit:abc")
     evidence_store = SqliteStore(db_path, create=False)
 
     with mock_aws():
@@ -880,7 +880,7 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
             yaml.safe_dump(
                 {
                     "schemes": {
-                        "app": {
+                        "project": {
                             "parts": ["org", "team", "env", "name"],
                             "rest": "path",
                             "target": "s3://demo-cat/{ref}/{org}/{team}/{env}/{name}/{path}",
@@ -888,7 +888,7 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
                         }
                     },
                     "entries": {
-                        "app://acme/risk/dev/entry-bot": {"target": "s3://demo-cat/main/acme/risk/dev/entry-bot"},
+                        "project://acme/risk/dev/entry-bot": {"target": "s3://demo-cat/main/acme/risk/dev/entry-bot"},
                     },
                 },
                 sort_keys=False,
@@ -896,15 +896,20 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
             encoding="utf-8",
         )
 
-        # First test empty apps & unconfigured lineage with EmptyConfig.
+        # First test empty projects, retired /api/v1/apps -> 404, & unconfigured lineage with EmptyConfig.
         empty_app = create_app(auth_provider=provider, catalog_source=EmptyConfig(), evidence_store=None)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=empty_app), base_url="http://test") as client:
-            no_apps = await client.get("/api/v1/apps", headers=headers)
-            assert no_apps.status_code == 200 and no_apps.json()["apps"] == [] and no_apps.json()["writable"] is False
-            no_lin = await client.get("/api/v1/evidence/lineage?uri=app://acme/risk/dev/bot", headers=headers)
+            no_projects = await client.get("/api/v1/projects", headers=headers)
+            assert (
+                no_projects.status_code == 200
+                and no_projects.json()["projects"] == []
+                and no_projects.json()["writable"] is False
+            )
+            assert (await client.get("/api/v1/apps", headers=headers)).status_code == 404
+            no_lin = await client.get("/api/v1/evidence/lineage?uri=project://acme/risk/dev/bot", headers=headers)
             assert no_lin.status_code == 200 and no_lin.json()["configured"] is False
 
-        # Now test full S3 + config-backed apps + lineage.
+        # Now test full S3 + config-backed projects + lineage.
         app = create_app(
             auth_provider=provider,
             catalog_source=YamlConfig(cfg_path, writable=True),
@@ -912,12 +917,12 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
             evidence_store=evidence_store,
         )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            # Upsert app:// via POST /api/v1/apps (persisted in catalog config, NOT in S3).
+            # Upsert project:// via POST /api/v1/projects (persisted in catalog config, NOT in S3).
             created = await client.post(
-                "/api/v1/apps?uri=app://acme/risk/dev/bot",
+                "/api/v1/projects?uri=project://acme/risk/dev/bot",
                 headers=headers,
                 json={
-                    "uri": "app://acme/risk/dev/bot",
+                    "uri": "project://acme/risk/dev/bot",
                     "kind": "agent",
                     "description": "Risk assistant",
                     "owner": "alice@example.com",
@@ -928,45 +933,50 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
                 },
             )
             assert created.status_code == 200
-            assert created.json()["app"]["uri"] == "app://acme/risk/dev/bot"
-            assert created.json()["app"]["app"]["default_experiment"] == "experiment://acme/risk/dev/credit/baseline"
-            assert created.json()["app"]["app"]["canary_experiments"] == ["experiment://acme/risk/dev/credit/canary"]
+            assert created.json()["project"]["uri"] == "project://acme/risk/dev/bot"
+            assert (
+                created.json()["project"]["project"]["default_experiment"]
+                == "experiment://acme/risk/dev/credit/baseline"
+            )
+            assert created.json()["project"]["project"]["canary_experiments"] == [
+                "experiment://acme/risk/dev/credit/canary"
+            ]
 
-            listed = await client.get("/api/v1/apps", headers=headers)
+            listed = await client.get("/api/v1/projects", headers=headers)
             assert listed.status_code == 200
             assert listed.json()["configured"] is True
-            assert [a["uri"] for a in listed.json()["apps"]] == ["app://acme/risk/dev/bot"]
+            assert [p["uri"] for p in listed.json()["projects"]] == ["project://acme/risk/dev/bot"]
 
-            # Prefix filter on /api/v1/apps.
-            filtered = await client.get("/api/v1/apps?prefix=app://acme/risk/dev/bot", headers=headers)
-            assert filtered.status_code == 200 and len(filtered.json()["apps"]) == 1
-            empty_filter = await client.get("/api/v1/apps?prefix=app://globex", headers=headers)
-            assert empty_filter.status_code == 200 and empty_filter.json()["apps"] == []
+            # Prefix filter on /api/v1/projects.
+            filtered = await client.get("/api/v1/projects?prefix=project://acme/risk/dev/bot", headers=headers)
+            assert filtered.status_code == 200 and len(filtered.json()["projects"]) == 1
+            empty_filter = await client.get("/api/v1/projects?prefix=project://globex", headers=headers)
+            assert empty_filter.status_code == 200 and empty_filter.json()["projects"] == []
 
-            # Show app returns config record; missing app -> 404; invalid URI -> 400.
-            shown = await client.get("/api/v1/apps/show?uri=app://acme/risk/dev/bot", headers=headers)
-            assert shown.status_code == 200 and shown.json()["app"]["uri"] == "app://acme/risk/dev/bot"
+            # Show project returns config record; missing project -> 404; invalid URI -> 400.
+            shown = await client.get("/api/v1/projects/show?uri=project://acme/risk/dev/bot", headers=headers)
+            assert shown.status_code == 200 and shown.json()["project"]["uri"] == "project://acme/risk/dev/bot"
             assert (
-                await client.get("/api/v1/apps/show?uri=app://acme/risk/dev/nope", headers=headers)
+                await client.get("/api/v1/projects/show?uri=project://acme/risk/dev/nope", headers=headers)
             ).status_code == 404
-            assert (await client.get("/api/v1/apps/show?uri=data://acme/x", headers=headers)).status_code == 400
+            assert (await client.get("/api/v1/projects/show?uri=data://acme/x", headers=headers)).status_code == 400
 
-            # Invalid app payload -> 400, and OmegaConf interpolation syntax -> 400.
+            # Invalid project payload -> 400, and OmegaConf interpolation syntax -> 400.
             assert (
                 await client.post(
-                    "/api/v1/apps",
+                    "/api/v1/projects",
                     headers=headers,
-                    json={"uri": "app://acme/risk/dev/bad", "kind": "invalid", "description": "x"},
+                    json={"uri": "project://acme/risk/dev/bad", "kind": "invalid", "description": "x"},
                 )
             ).status_code == 400
             interp_resp = await client.post(
-                "/api/v1/apps",
+                "/api/v1/projects",
                 headers=headers,
-                json={"uri": "app://acme/risk/dev/bad", "kind": "agent", "description": "${oc.env:HOME}"},
+                json={"uri": "project://acme/risk/dev/bad", "kind": "agent", "description": "${oc.env:HOME}"},
             )
             assert interp_resp.status_code == 400 and "interpolations" in interp_resp.json()["detail"]
 
-            # Config lock is acquired around app upsert, delete and tour registration.
+            # Config lock is acquired around project upsert, delete and tour registration.
             lock_events: list[str] = []
             real_lock = app.state.config_lock
 
@@ -983,17 +993,21 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
             try:
                 assert (
                     await client.post(
-                        "/api/v1/apps?uri=app://acme/risk/dev/lock-test",
+                        "/api/v1/projects?uri=project://acme/risk/dev/lock-test",
                         headers=headers,
-                        json={"uri": "app://acme/risk/dev/lock-test", "kind": "agent", "description": "Lock check"},
+                        json={
+                            "uri": "project://acme/risk/dev/lock-test",
+                            "kind": "agent",
+                            "description": "Lock check",
+                        },
                     )
                 ).status_code == 200
                 assert (
-                    await client.delete("/api/v1/apps?uri=app://acme/risk/dev/lock-test", headers=headers)
+                    await client.delete("/api/v1/projects?uri=project://acme/risk/dev/lock-test", headers=headers)
                 ).status_code == 200
                 assert (
                     await client.post(
-                        "/api/v1/apps/tours",
+                        "/api/v1/projects/tours",
                         headers=headers,
                         json={"org": "acme", "team": "tours", "env": "dev", "tour_ids": ["provcat"]},
                     )
@@ -1002,27 +1016,31 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
                 app.state.config_lock = real_lock
             assert lock_events.count("enter") == 3 and lock_events.count("exit") == 3
 
-            # DELETE /api/v1/apps removes app cleanly; missing -> 404; invalid -> 400.
-            assert (await client.delete("/api/v1/apps?uri=app://acme/risk/dev/bot", headers=headers)).status_code == 200
-            assert (await client.delete("/api/v1/apps?uri=app://acme/risk/dev/bot", headers=headers)).status_code == 404
-            assert (await client.delete("/api/v1/apps?uri=data://acme/x", headers=headers)).status_code == 400
+            # DELETE /api/v1/projects removes project cleanly; missing -> 404; invalid -> 400.
+            assert (
+                await client.delete("/api/v1/projects?uri=project://acme/risk/dev/bot", headers=headers)
+            ).status_code == 200
+            assert (
+                await client.delete("/api/v1/projects?uri=project://acme/risk/dev/bot", headers=headers)
+            ).status_code == 404
+            assert (await client.delete("/api/v1/projects?uri=data://acme/x", headers=headers)).status_code == 400
 
             # Commit + stat log + branch on S3 store.
             put_extra = await client.post(
-                "/api/v1/catalog/elements?uri=app://acme/risk/dev/bot/notes.txt",
+                "/api/v1/catalog/elements?uri=project://acme/risk/dev/bot/notes.txt",
                 headers=headers,
-                json={"kind": "object", "uri": "app://acme/risk/dev/bot/notes.txt", "content": "hello"},
+                json={"kind": "object", "uri": "project://acme/risk/dev/bot/notes.txt", "content": "hello"},
             )
             assert put_extra.status_code == 200
 
             committed = await client.post(
-                "/api/v1/catalog/commit?uri=app://acme/risk/dev/bot",
+                "/api/v1/catalog/commit?uri=project://acme/risk/dev/bot",
                 headers=headers,
-                json={"uri": "app://acme/risk/dev/bot", "message": "add notes", "metadata": {"ticket": "1"}},
+                json={"uri": "project://acme/risk/dev/bot", "message": "add notes", "metadata": {"ticket": "1"}},
             )
             assert committed.status_code == 200 and "?at=commit:" in committed.json()["pinned"]
 
-            st = await client.get("/api/v1/catalog/stat?uri=app://acme/risk/dev/bot", headers=headers)
+            st = await client.get("/api/v1/catalog/stat?uri=project://acme/risk/dev/bot", headers=headers)
             assert st.status_code == 200 and len(st.json()["commits"]) == 1
 
             branched = await client.post(
@@ -1053,7 +1071,7 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
             assert ok_merge.status_code == 200 and ok_merge.json()["pinned"] == "s3://demo-cat/main"
 
             # Reverse lineage returns run metadata without leaking folder path.
-            lineage = await client.get("/api/v1/evidence/lineage?uri=app://acme/risk/dev/bot", headers=headers)
+            lineage = await client.get("/api/v1/evidence/lineage?uri=project://acme/risk/dev/bot", headers=headers)
             assert lineage.status_code == 200
             lin_body = lineage.json()
             assert lin_body["configured"] is True
@@ -1061,11 +1079,11 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
             run_row = lin_body["runs"][0]
             assert run_row["run_id"] == "run-001"
             assert "folder" not in run_row
-            assert run_row["inputs"][0]["pinned"] == "app://acme/risk/dev/bot?at=commit:abc"
+            assert run_row["inputs"][0]["pinned"] == "project://acme/risk/dev/bot?at=commit:abc"
 
             # Resolve with pin error on missing S3 file.
             missing_pin = await client.get(
-                "/api/v1/catalog/resolve?uri=app://acme/risk/dev/nope/missing.txt&pin=true", headers=headers
+                "/api/v1/catalog/resolve?uri=project://acme/risk/dev/nope/missing.txt&pin=true", headers=headers
             )
             assert missing_pin.status_code == 200 and missing_pin.json()["pin_error"] is not None
 
@@ -1075,7 +1093,7 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
 
             monkeypatch.setattr(Catalog, "resolve", _deny_resolve)
             assert (
-                await client.get("/api/v1/catalog/resolve?uri=app://acme/risk/dev/bot", headers=headers)
+                await client.get("/api/v1/catalog/resolve?uri=project://acme/risk/dev/bot", headers=headers)
             ).status_code == 403
 
 
@@ -1116,7 +1134,7 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
             yaml.safe_dump(
                 {
                     "schemes": {
-                        "app": {
+                        "project": {
                             "parts": ["org", "team", "env", "name"],
                             "rest": "path",
                             "target": "s3://edge-cat/{ref}/{org}/{team}/{env}/{name}/{path}",
@@ -1124,15 +1142,15 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
                         }
                     },
                     "entries": {
-                        "app://acme/risk/dev/ro": {"target": "github://org/repo"},
-                        "app://acme/risk/dev/unrooted": {"target": "file:///etc"},
+                        "project://acme/risk/dev/ro": {"target": "github://org/repo"},
+                        "project://acme/risk/dev/unrooted": {"target": "file:///etc"},
                     },
                 },
                 sort_keys=False,
             ),
             encoding="utf-8",
         )
-        db_path = _write_lineage_db(tmp_path, "app://acme/risk/dev/bot", "app://acme/risk/dev/bot?at=commit:1")
+        db_path = _write_lineage_db(tmp_path, "project://acme/risk/dev/bot", "project://acme/risk/dev/bot?at=commit:1")
         evidence_store = SqliteStore(db_path, create=False)
         app = create_app(
             auth_provider=provider,
@@ -1142,50 +1160,50 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
         )
 
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            # Empty apps config returns empty list cleanly.
-            listed = await client.get("/api/v1/apps", headers=headers)
-            assert listed.status_code == 200 and listed.json()["apps"] == []
+            # Empty projects config returns empty list cleanly.
+            listed = await client.get("/api/v1/projects", headers=headers)
+            assert listed.status_code == 200 and listed.json()["projects"] == []
 
             # Delete with ?tenant=admin when no admin section exists -> 404.
             assert (
                 await client.delete("/api/v1/catalog/elements?kind=store&uri=nope&tenant=admin", headers=headers)
             ).status_code == 404
 
-            # Read-only catalog config refuses POST and DELETE on /api/v1/apps without leaking host path.
+            # Read-only catalog config refuses POST and DELETE on /api/v1/projects without leaking host path.
             ro_src = YamlConfig(cfg_path, writable=False)
             app.state.catalog_source = ro_src
-            ro_app = await client.post(
-                "/api/v1/apps?uri=app://acme/risk/dev/ro",
+            ro_proj = await client.post(
+                "/api/v1/projects?uri=project://acme/risk/dev/ro",
                 headers=headers,
-                json={"uri": "app://acme/risk/dev/ro", "kind": "agent", "description": "Read only"},
+                json={"uri": "project://acme/risk/dev/ro", "kind": "agent", "description": "Read only"},
             )
-            assert ro_app.status_code == 400 and "read-only" in ro_app.json()["detail"]
-            assert str(tmp_path) not in ro_app.json()["detail"]
-            ro_del = await client.delete("/api/v1/apps?uri=app://acme/risk/dev/ro", headers=headers)
+            assert ro_proj.status_code == 400 and "read-only" in ro_proj.json()["detail"]
+            assert str(tmp_path) not in ro_proj.json()["detail"]
+            ro_del = await client.delete("/api/v1/projects?uri=project://acme/risk/dev/ro", headers=headers)
             assert ro_del.status_code == 400 and "read-only" in ro_del.json()["detail"]
             app.state.catalog_source = YamlConfig(cfg_path, writable=True)
 
-            # Create one app in config and one object in S3, then force cat.log() to fail to test stat log fallback.
-            ok_app = await client.post(
-                "/api/v1/apps?uri=app://acme/risk/dev/bot",
+            # Create one project in config and one object in S3, then force cat.log() to fail to test stat log fallback.
+            ok_proj = await client.post(
+                "/api/v1/projects?uri=project://acme/risk/dev/bot",
                 headers=headers,
-                json={"uri": "app://acme/risk/dev/bot", "kind": "agent", "description": "Bot"},
+                json={"uri": "project://acme/risk/dev/bot", "kind": "agent", "description": "Bot"},
             )
-            assert ok_app.status_code == 200
+            assert ok_proj.status_code == 200
             s3.put_object(Bucket="edge-cat", Key="main/acme/risk/dev/bot/readme.txt", Body=b"hi")
 
             def _fail_log(self, _uri, limit=20):
                 raise StoreError("log temporarily unavailable")
 
             monkeypatch.setattr(Catalog, "log", _fail_log)
-            st = await client.get("/api/v1/catalog/stat?uri=app://acme/risk/dev/bot", headers=headers)
+            st = await client.get("/api/v1/catalog/stat?uri=project://acme/risk/dev/bot", headers=headers)
             assert st.status_code == 200 and st.json()["log_error"] == "log temporarily unavailable"
-            shown = await client.get("/api/v1/apps/show?uri=app://acme/risk/dev/bot", headers=headers)
+            shown = await client.get("/api/v1/projects/show?uri=project://acme/risk/dev/bot", headers=headers)
             assert shown.status_code == 200 and shown.json()["commits"] == []
 
             # Evidence lineage skips run_id when store.run() returns None.
             monkeypatch.setattr(evidence_store, "run", lambda _run_id: None)
-            lin = await client.get("/api/v1/evidence/lineage?uri=app://acme/risk/dev/bot", headers=headers)
+            lin = await client.get("/api/v1/evidence/lineage?uri=project://acme/risk/dev/bot", headers=headers)
             assert lin.status_code == 200 and lin.json()["runs"] == []
 
             # OfflineMiss translates to HTTP 503.
@@ -1194,26 +1212,26 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
 
             with monkeypatch.context() as mp:
                 mp.setattr(Catalog, "stat", _offline)
-                off = await client.get("/api/v1/catalog/stat?uri=app://acme/risk/dev/bot", headers=headers)
+                off = await client.get("/api/v1/catalog/stat?uri=project://acme/risk/dev/bot", headers=headers)
             assert off.status_code == 503
 
     # AccessDenied from pin/resolve returns 403 (never 500).
-    local_root = tmp_path / "local-apps"
+    local_root = tmp_path / "local-projects"
     (local_root / "acme" / "risk" / "dev" / "localbot").mkdir(parents=True)
-    local_cfg = tmp_path / "local-apps.yaml"
+    local_cfg = tmp_path / "local-projects.yaml"
     local_cfg.write_text(
         yaml.safe_dump(
             {
-                "stores": {"localapps": {"driver": "file", "root": str(local_root)}},
+                "stores": {"localprojs": {"driver": "file", "root": str(local_root)}},
                 "schemes": {
                     "data": {
                         "parts": ["org", "team", "env", "name"],
                         "rest": "path",
-                        "target": "localapps:///{org}/{team}/{env}/{name}/{path}",
+                        "target": "localprojs:///{org}/{team}/{env}/{name}/{path}",
                     }
                 },
-                "apps": {
-                    "app://acme/risk/dev/localbot": {"kind": "agent", "description": "Local app"},
+                "projects": {
+                    "project://acme/risk/dev/localbot": {"kind": "agent", "description": "Local project"},
                 },
             }
         ),
@@ -1223,9 +1241,9 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
         auth_provider=provider, catalog_source=YamlConfig(local_cfg), catalog_cache=tmp_path / "cache"
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=local_app), base_url="http://test") as client:
-        res = await client.get("/api/v1/apps", headers=headers)
+        res = await client.get("/api/v1/projects", headers=headers)
         assert res.status_code == 200
-        assert [a["uri"] for a in res.json()["apps"]] == ["app://acme/risk/dev/localbot"]
+        assert [p["uri"] for p in res.json()["projects"]] == ["project://acme/risk/dev/localbot"]
 
         with monkeypatch.context() as mp:
             mp.setattr(Catalog, "pin", lambda _self, _uri: (_ for _ in ()).throw(AccessDenied("pin denied")))
@@ -1241,16 +1259,16 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
             )
         assert denied_perm.status_code == 403
 
-    # Parameterized bucket app:// scheme skips static walk cleanly without HTTP 500.
-    param_cfg = tmp_path / "param-apps.yaml"
+    # Parameterized bucket project:// scheme skips static walk cleanly without HTTP 500.
+    param_cfg = tmp_path / "param-projects.yaml"
     param_cfg.write_text(
         yaml.safe_dump(
             {
                 "schemes": {
-                    "app": {
+                    "project": {
                         "parts": ["org", "name"],
                         "rest": "path",
-                        "target": "s3://{org}-apps/{name}/{path}",
+                        "target": "s3://{org}-projects/{name}/{path}",
                     }
                 }
             }
@@ -1261,8 +1279,8 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
         auth_provider=provider, catalog_source=YamlConfig(param_cfg), catalog_cache=tmp_path / "cache"
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=param_app), base_url="http://test") as client:
-        res = await client.get("/api/v1/apps", headers=headers)
-        assert res.status_code == 200 and res.json()["apps"] == []
+        res = await client.get("/api/v1/projects", headers=headers)
+        assert res.status_code == 200 and res.json()["projects"] == []
 
 
 @pytest.mark.anyio
@@ -1329,7 +1347,7 @@ async def test_catalog_items_discovery_and_source_display(tmp_path: Path, monkey
                         "target": "file:///datasets/{org}/{name}",
                         "tenant": "org",
                     },
-                    "app": {
+                    "project": {
                         "parts": ["org", "team", "env", "name"],
                         "rest": "path",
                         "target": "file:///apps/{org}/{team}/{env}/{name}/{path}",
@@ -1340,13 +1358,13 @@ async def test_catalog_items_discovery_and_source_display(tmp_path: Path, monkey
                         "target": "s3://{org}-bucket/{name}",
                     },
                 },
-                "apps": {
-                    "app://acme/risk/dev/assistant": {"kind": "agent", "description": "Assistant"},
+                "projects": {
+                    "project://acme/risk/dev/assistant": {"kind": "agent", "description": "Assistant"},
                 },
                 "entries": {
                     "files://acme/demo/": {"target": "file:///acme/demo"},
                     "files://acme/missing": {"target": "file:///acme/does-not-exist"},
-                    "app://acme/risk/dev/assistant": {"target": "file:///apps/acme/risk/dev/assistant"},
+                    "project://acme/risk/dev/assistant": {"target": "file:///apps/acme/risk/dev/assistant"},
                 },
                 "stages": {
                     "files://acme/demo/revenue.csv": {"prod": "branch:main"},
@@ -1375,7 +1393,7 @@ async def test_catalog_items_discovery_and_source_display(tmp_path: Path, monkey
         body = items_res.json()
         assert body["backend"] == "yaml"
         assert body["location"] == "catalog.yaml"
-        assert "app" not in body["schemes"]
+        assert "project" not in body["schemes"]
         by_uri = {item["uri"]: item for item in body["items"]}
         assert "files://acme/demo/revenue.csv" in by_uri
         assert "files://acme/demo/report%231.csv" in by_uri
@@ -1386,8 +1404,8 @@ async def test_catalog_items_discovery_and_source_display(tmp_path: Path, monkey
         assert not any(".provcat" in u for u in by_uri)
         assert by_uri["files://acme/demo/revenue.csv"]["physical"] == "file:///acme/demo/revenue.csv"
         assert by_uri["files://acme/demo/revenue.csv"]["stages"] == ["prod"]
-        # app:// entries and schemes are excluded from the Data items view.
-        assert "app://acme/risk/dev/assistant" not in by_uri
+        # project:// entries and schemes are excluded from the Data items view.
+        assert "project://acme/risk/dev/assistant" not in by_uri
 
         # Tenant filter prunes other tenants' subtrees before walking them.
         acme_only = await client.get("/api/v1/catalog/items?tenant=acme", headers=headers)
@@ -1396,10 +1414,10 @@ async def test_catalog_items_discovery_and_source_display(tmp_path: Path, monkey
         assert "files://acme/demo/revenue.csv" in acme_uris
         assert not any("globex" in u for u in acme_uris)
 
-        # /api/v1/apps reads directly from catalog config apps section.
-        apps_res = await client.get("/api/v1/apps", headers=headers)
-        assert apps_res.status_code == 200 and [a["uri"] for a in apps_res.json()["apps"]] == [
-            "app://acme/risk/dev/assistant"
+        # /api/v1/projects reads directly from catalog config projects section.
+        projs_res = await client.get("/api/v1/projects", headers=headers)
+        assert projs_res.status_code == 200 and [p["uri"] for p in projs_res.json()["projects"]] == [
+            "project://acme/risk/dev/assistant"
         ]
 
         # Scheme filter narrows items cleanly.
@@ -1435,20 +1453,20 @@ async def test_catalog_items_discovery_and_source_display(tmp_path: Path, monkey
 
 
 @pytest.mark.anyio
-async def test_register_builtin_tours_as_catalog_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_register_builtin_tours_as_catalog_projects(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from provrun.access import Grant
     from provui.broker import AllowAllBroker
-    from provui.tours import get_tour, tour_app_uri
+    from provui.tours import get_tour, tour_project_uri
 
     cfg_path = tmp_path / "catalog.yaml"
     cfg_path.write_text(yaml.safe_dump({"tenants": {"acme": {}}}, sort_keys=False), encoding="utf-8")
     provider, headers = _make_provider(tmp_path)
 
-    # Direct tour_app_uri validation error.
+    # Direct tour_project_uri validation error.
     entry = get_tour("provrun")
     assert entry is not None
     with pytest.raises(ValueError, match="invalid org segment"):
-        tour_app_uri(entry, org="BAD/ORG")
+        tour_project_uri(entry, org="BAD/ORG")
 
     app = create_app(
         auth_provider=provider,
@@ -1456,65 +1474,66 @@ async def test_register_builtin_tours_as_catalog_apps(tmp_path: Path, monkeypatc
         catalog_cache=tmp_path / "cache",
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-        # GET /api/v1/tours exposes app_kind and default_app_uri.
+        # GET /api/v1/tours exposes app_kind and default_project_uri.
         tours_res = await client.get("/api/v1/tours", headers=headers)
         assert tours_res.status_code == 200
         tours_by_id = {t["id"]: t for t in tours_res.json()["tours"]}
         assert tours_by_id["provrun"]["app_kind"] == "agent"
         assert tours_by_id["provcat"]["app_kind"] == "workflow"
-        assert tours_by_id["provrun"]["default_app_uri"] == "app://mahacata/tours/dev/provrun"
+        assert tours_by_id["provrun"]["default_project_uri"] == "project://mahacata/tours/dev/provrun"
+        assert "default_app_uri" not in tours_by_id["provrun"]
 
         # Register all 7 built-in tours & tutorials into catalog config (defaults org to principal.org = acme).
-        reg_res = await client.post("/api/v1/apps/tours", headers=headers)
+        reg_res = await client.post("/api/v1/projects/tours", headers=headers)
         assert reg_res.status_code == 200
         reg_body = reg_res.json()
         assert reg_body["count"] == 7
         assert reg_body["org"] == "acme"
 
         # Re-registering the same tours is idempotent (no-op save).
-        reg_again = await client.post("/api/v1/apps/tours", headers=headers)
+        reg_again = await client.post("/api/v1/projects/tours", headers=headers)
         assert reg_again.status_code == 200
         assert reg_again.json()["registered"] == reg_body["registered"]
-        kinds_by_uri = {a["uri"]: a["app"]["kind"] for a in reg_body["registered"]}
-        assert kinds_by_uri["app://acme/tours/dev/tutorial"] == "agent"
-        assert kinds_by_uri["app://acme/tours/dev/provrun-tutorial"] == "agent"
-        assert kinds_by_uri["app://acme/tours/dev/provrun"] == "agent"
-        assert kinds_by_uri["app://acme/tours/dev/provevi-tutorial"] == "agent"
-        assert kinds_by_uri["app://acme/tours/dev/provevi"] == "agent"
-        assert kinds_by_uri["app://acme/tours/dev/provcat-tutorial"] == "workflow"
-        assert kinds_by_uri["app://acme/tours/dev/provcat"] == "workflow"
+        kinds_by_uri = {p["uri"]: p["project"]["kind"] for p in reg_body["registered"]}
+        assert kinds_by_uri["project://acme/tours/dev/tutorial"] == "agent"
+        assert kinds_by_uri["project://acme/tours/dev/provrun-tutorial"] == "agent"
+        assert kinds_by_uri["project://acme/tours/dev/provrun"] == "agent"
+        assert kinds_by_uri["project://acme/tours/dev/provevi-tutorial"] == "agent"
+        assert kinds_by_uri["project://acme/tours/dev/provevi"] == "agent"
+        assert kinds_by_uri["project://acme/tours/dev/provcat-tutorial"] == "workflow"
+        assert kinds_by_uri["project://acme/tours/dev/provcat"] == "workflow"
 
-        # GET /api/v1/apps reads all 7 registered tour apps from YAML config with entrypoint & supports_online.
-        apps_res = await client.get("/api/v1/apps", headers=headers)
-        assert apps_res.status_code == 200
-        apps_by_uri = {a["uri"]: a for a in apps_res.json()["apps"]}
-        assert len(apps_by_uri) == 7
-        assert apps_by_uri["app://acme/tours/dev/provrun"]["app"]["entrypoint"] == "tours/provrun/run.sh"
-        assert apps_by_uri["app://acme/tours/dev/provrun"]["app"]["supports_online"] is True
-        assert apps_by_uri["app://acme/tours/dev/provcat-tutorial"]["app"]["supports_online"] is False
+        # GET /api/v1/projects reads all 7 registered tour projects from YAML config with entrypoint & supports_online.
+        projs_res = await client.get("/api/v1/projects", headers=headers)
+        assert projs_res.status_code == 200
+        projs_by_uri = {p["uri"]: p for p in projs_res.json()["projects"]}
+        assert len(projs_by_uri) == 7
+        assert projs_by_uri["project://acme/tours/dev/provrun"]["project"]["entrypoint"] == "tours/provrun/run.sh"
+        assert projs_by_uri["project://acme/tours/dev/provrun"]["project"]["supports_online"] is True
+        assert projs_by_uri["project://acme/tours/dev/provcat-tutorial"]["project"]["supports_online"] is False
 
         # Subset registration with single tour_id (exercises concrete URI extractor) and deduplication.
         one_res = await client.post(
-            "/api/v1/apps/tours",
+            "/api/v1/projects/tours",
             headers=headers,
             json={"org": "mahacata", "team": "walks", "env": "staging", "tour_ids": ["provrun"]},
         )
         assert one_res.status_code == 200 and one_res.json()["count"] == 1
         sub_res = await client.post(
-            "/api/v1/apps/tours",
+            "/api/v1/projects/tours",
             headers=headers,
             json={"org": "mahacata", "team": "walks", "env": "staging", "tour_ids": ["provcat", "provcat"]},
         )
         assert sub_res.status_code == 200
         assert sub_res.json()["count"] == 1
-        assert sub_res.json()["registered"][0]["uri"] == "app://mahacata/walks/staging/provcat"
+        assert sub_res.json()["registered"][0]["uri"] == "project://mahacata/walks/staging/provcat"
 
-        # POST /api/v1/apps persists entrypoint, supports_online, default_experiment and canary_experiments.
+        # POST /api/v1/projects persists entrypoint, supports_online, default_experiment and canary_experiments.
         custom_res = await client.post(
-            "/api/v1/apps",
+            "/api/v1/projects",
             headers=headers,
             json={
-                "uri": "app://acme/risk/dev/custom-agent",
+                "uri": "project://acme/risk/dev/custom-agent",
                 "kind": "agent",
                 "description": "Custom runnable agent",
                 "default_experiment": "experiment://acme/risk/dev/custom/base",
@@ -1524,16 +1543,16 @@ async def test_register_builtin_tours_as_catalog_apps(tmp_path: Path, monkeypatc
             },
         )
         assert custom_res.status_code == 200
-        assert custom_res.json()["app"]["app"]["entrypoint"] == "runs/custom.yaml"
-        assert custom_res.json()["app"]["app"]["supports_online"] is True
-        assert custom_res.json()["app"]["app"]["default_experiment"] == "experiment://acme/risk/dev/custom/base"
+        assert custom_res.json()["project"]["project"]["entrypoint"] == "runs/custom.yaml"
+        assert custom_res.json()["project"]["project"]["supports_online"] is True
+        assert custom_res.json()["project"]["project"]["default_experiment"] == "experiment://acme/risk/dev/custom/base"
 
         # Validation error paths.
-        assert (await client.post("/api/v1/apps/tours", headers=headers, json={"tour_ids": []})).status_code == 400
+        assert (await client.post("/api/v1/projects/tours", headers=headers, json={"tour_ids": []})).status_code == 400
         assert (
-            await client.post("/api/v1/apps/tours", headers=headers, json={"tour_ids": ["nonexistent"]})
+            await client.post("/api/v1/projects/tours", headers=headers, json={"tour_ids": ["nonexistent"]})
         ).status_code == 404
-        assert (await client.post("/api/v1/apps/tours", headers=headers, json={"org": "../bad"})).status_code == 400
+        assert (await client.post("/api/v1/projects/tours", headers=headers, json={"org": "../bad"})).status_code == 400
 
     # Per-URI broker denial blocks batch registration atomically (writes 0 entries to config).
     class _DenyOneTourBroker(AllowAllBroker):
@@ -1559,23 +1578,23 @@ async def test_register_builtin_tours_as_catalog_apps(tmp_path: Path, monkeypatc
         catalog_cache=tmp_path / "cache2",
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=deny_app), base_url="http://test") as client:
-        denied = await client.post("/api/v1/apps/tours", headers=headers)
+        denied = await client.post("/api/v1/projects/tours", headers=headers)
         assert denied.status_code == 403
-        assert "apps" not in YamlConfig(cfg2).raw()
+        assert "projects" not in YamlConfig(cfg2).raw()
 
-        # Trailing-slash URI cannot bypass exact broker deny rule on POST/GET/DELETE /api/v1/apps.
+        # Trailing-slash URI cannot bypass exact broker deny rule on POST/GET/DELETE /api/v1/projects.
         assert (
             await client.post(
-                "/api/v1/apps",
+                "/api/v1/projects",
                 headers=headers,
-                json={"uri": "app://acme/tours/dev/provrun/", "kind": "agent", "description": "bypass"},
+                json={"uri": "project://acme/tours/dev/provrun/", "kind": "agent", "description": "bypass"},
             )
         ).status_code == 403
         assert (
-            await client.get("/api/v1/apps/show?uri=app://acme/tours/dev/provrun/", headers=headers)
+            await client.get("/api/v1/projects/show?uri=project://acme/tours/dev/provrun/", headers=headers)
         ).status_code == 403
         assert (
-            await client.delete("/api/v1/apps?uri=app://acme/tours/dev/provrun/", headers=headers)
+            await client.delete("/api/v1/projects?uri=project://acme/tours/dev/provrun/", headers=headers)
         ).status_code == 403
 
     # Read-only catalog config -> 400 (without leaking host path).
@@ -1583,7 +1602,7 @@ async def test_register_builtin_tours_as_catalog_apps(tmp_path: Path, monkeypatc
         auth_provider=provider, catalog_source=YamlConfig(cfg2, writable=False), catalog_cache=tmp_path / "cache3"
     )
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=ro_app), base_url="http://test") as client:
-        ro_res = await client.post("/api/v1/apps/tours", headers=headers)
+        ro_res = await client.post("/api/v1/projects/tours", headers=headers)
         assert ro_res.status_code == 400 and "read-only" in ro_res.json()["detail"]
         assert str(tmp_path) not in ro_res.json()["detail"]
 
@@ -1594,3 +1613,42 @@ async def test_register_builtin_tours_as_catalog_apps(tmp_path: Path, monkeypatc
     weird_principal = Principal(id="bob", actor="bob@example.com", display_name="Bob", org="Bad Org!", roles=("user",))
     assert capi._default_tour_org(weird_principal) == "mahacata"
     assert capi._canonical_uri_str("not a uri///") == "not a uri"
+
+    # 1-part logical scheme discovery returns authority as name without IndexError.
+    one_store = tmp_path / "one_part_store"
+    (one_store / "acme").mkdir(parents=True)
+    (one_store / "acme" / "model.yaml").write_text("provider: openai\n", encoding="utf-8")
+    one_cfg = tmp_path / "one_part.yaml"
+    one_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "stores": {"local": {"driver": "file", "root": str(one_store)}},
+                "schemes": {
+                    "model": {
+                        "parts": ["org"],
+                        "rest": "path",
+                        "target": "local:///{org}/{path}",
+                    }
+                },
+                "cache": {"root": str(tmp_path / "one_part_cache")},
+            }
+        ),
+        encoding="utf-8",
+    )
+    one_cat = Catalog.open(YamlConfig(one_cfg, writable=False))
+    one_items, _, _ = capi._discover_manifest_folders(one_cat, one_cat.config, "model", "model.yaml")
+    assert any(it["uri"] == "model://acme" and it["name"] == "acme" for it in one_items)
+
+    # Post-discovery store safety failure skips the manifest cleanly without crashing.
+    orig_safe = capi._assert_safe_store
+    calls = {"n": 0}
+
+    def _fail_post_check(cat_arg, uri_arg):
+        calls["n"] += 1
+        if uri_arg.endswith("/model.yaml") and calls["n"] >= 3:
+            raise capi.HTTPException(status_code=403, detail="blocked")
+        return orig_safe(cat_arg, uri_arg)
+
+    monkeypatch.setattr(capi, "_assert_safe_store", _fail_post_check)
+    skipped_items, _, _ = capi._discover_manifest_folders(one_cat, one_cat.config, "model", "model.yaml")
+    assert skipped_items == []

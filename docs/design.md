@@ -240,8 +240,8 @@ One configuration holds every tenant. The schemes are shared, so every tenant ma
 
 | Section | What it holds | Who sees it |
 |---|---|---|
-| `tenants.<name>` | The tenant's stores, stages, entries, apps and cache root. | That tenant and the admin. |
-| `admin` | Stores, stages, entries, apps and a cache root for the admin, such as the store `lakefs`, whose keys read every repository. | The admin only. |
+| `tenants.<name>` | The tenant's stores, stages, entries, projects and cache root. | That tenant and the admin. |
+| `admin` | Stores, stages, entries, projects and a cache root for the admin, such as the store `lakefs`, whose keys read every repository. | The admin only. |
 
 `provc --tenant acme`, or `PROVCAT_TENANT=acme`, opens acme's view. It holds the shared sections and acme's part. provcat cuts the view before it fills in `${...}` values, so another tenant's part is never read. Without a tenant, `provc` opens the admin's view, which holds every part. `provc config show --tenant acme` prints a view.
 
@@ -252,15 +252,15 @@ These rules keep one tenant from passing for another:
 - **Store names.** A tenant's store names end with `-<tenant>`, as in `lakefs-acme` and `s3-acme`. So no tenant can define `lakefs-globex`, which globex's URIs resolve to.
 - **Stages.** A tenant's stages must be URIs of that tenant. So acme cannot point globex's `stage:production` anywhere.
 - **Entries.** A tenant's entries must be URIs of that tenant. Each must go to a store of that tenant, whose name ends with `-<tenant>`, and to a bucket or repository named `<tenant>` or `<tenant>-...`. So an access list that grants `acme-*` still holds. A tenant's entry has no `${...}` values, because the check reads the text before provcat fills them in.
-- **Apps.** A tenant's `apps` entries must use `app://` URIs whose first path segment (org) matches that tenant, and they cannot contain `${...}` values.
-- **One name, one place.** A store, stage, entry or app named in two parts is an error. Two ways of writing one stage or app URI, such as with a trailing `/`, count as one name.
+- **Projects.** A tenant's `projects` entries must use `project://` URIs whose first path segment (org) matches that tenant, and they cannot contain `${...}` values.
+- **One name, one place.** A store, stage, entry or project named in two parts is an error. Two ways of writing one stage or project URI, such as with a trailing `/`, count as one name.
 - **The tenant picks the store.** In a scheme whose store name has a field, as in `lakefs-{org}`, the tenant part must be that field.
 
 In etcd, each part has its own keys:
 
 | Key | Holds |
 |---|---|
-| `<prefix>/schemes`, `/stores`, `/stages`, `/entries`, `/apps`, `/cache` | The shared sections. |
+| `<prefix>/schemes`, `/stores`, `/stages`, `/entries`, `/projects`, `/cache` | The shared sections. |
 | `<prefix>/tenants` | The list of tenant names, for the admin. |
 | `<prefix>/tenants/<name>/<section>` | One section of a tenant's part. |
 | `<prefix>/tenants/<name>/name` | The tenant's name, which marks that the tenant exists, even with an empty part. |

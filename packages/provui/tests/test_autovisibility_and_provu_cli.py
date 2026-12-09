@@ -425,15 +425,16 @@ async def test_noun_api_verify_pinned_bundle_fallback(tmp_path: Path, monkeypatc
             evidence_store=store,
         )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post(f"/api/v1/runs/{outcome.run_id}/verify", headers=headers)
+            resp = await client.post(f"/api/v1/evidence/runs/{outcome.run_id}/verify", headers=headers)
             assert resp.status_code == 200
             body = resp.json()
             assert body["ok"] is True, f"unexpected verify problems: {body['problems']}"
             assert body["pinned"] == outcome.bundle.pinned
+            assert (await client.post(f"/api/v1/runs/{outcome.run_id}/verify", headers=headers)).status_code == 404
 
             # When catalog is unconfigured (EmptyConfig), missing local folder returns ok=False safely.
             app.state.catalog_source = EmptyConfig()
-            resp_empty = await client.post(f"/api/v1/runs/{outcome.run_id}/verify", headers=headers)
+            resp_empty = await client.post(f"/api/v1/evidence/runs/{outcome.run_id}/verify", headers=headers)
             assert resp_empty.status_code == 200
             assert resp_empty.json()["ok"] is False
             assert "unavailable" in resp_empty.json()["problems"][0]
@@ -711,11 +712,12 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
     assert rc_run == 0
     assert captured_run_kw.get("profile_pin") == pin_uri
 
-    # 4. Verify _execute_sweep_job forwards profile_pin when run_sweep accepts it (and skips cleanly when not)
+    # 4. Verify _execute_sweep_job forwards profile_pin directly when set, and omits it when absent.
     captured_sweep_kw: dict[str, Any] = {}
 
-    async def _fake_run_sweep_with_pin(spec: Any, *, profile_pin: str | None = None, **kw: Any) -> Any:
-        captured_sweep_kw["profile_pin"] = profile_pin
+    async def _fake_run_sweep_with_pin(spec: Any, **kw: Any) -> Any:
+        captured_sweep_kw.clear()
+        captured_sweep_kw.update(kw)
         return SimpleNamespace(
             failed=0,
             skipped_dependency=0,
@@ -738,32 +740,12 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
     assert rc_sw == 0
     assert captured_sweep_kw.get("profile_pin") == pin_uri
 
-    # And when run_sweep does NOT accept profile_pin, _execute_sweep_job still succeeds cleanly.
+    # When profile_pin is not set, _execute_sweep_job omits profile_pin from run_sweep kwargs.
     sw_exec_2 = sup.enqueue_sweep(
         actor="alice@acme.com",
-        sweep_dict=sw_spec_doc["sweep"],
-        profile_pin=pin_uri,
+        sweep_dict=sweep_payload["sweep"],
         dispatch_now=False,
     )
-    called_no_pin = {"ok": False}
-
-    async def _fake_run_sweep_no_pin(
-        spec: Any,
-        *,
-        catalog: Any = None,
-        runs_root: Any = None,
-        mode: Any = None,
-        bundle_scheme: Any = None,
-        store: Any = None,
-        project: Any = None,
-        app: Any = None,
-        skip_existing: Any = None,
-        on_cell: Any = None,
-    ) -> Any:
-        called_no_pin["ok"] = True
-        return SimpleNamespace(failed=0, skipped_dependency=0, cells=[], to_dict=lambda: {"cells": [], "failed": 0})
-
-    monkeypatch.setattr("provui.worker.run_sweep", _fake_run_sweep_no_pin)
     sw_args_2 = SimpleNamespace(
         execution_id=sw_exec_2.execution_id,
         executions_db=str(tmp_path / "executions.db"),
@@ -775,7 +757,7 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
         runs_root=str(tmp_path / "runs"),
     )
     rc_sw2 = await _execute_sweep_job(sw_args_2)
-    assert rc_sw2 == 0 and called_no_pin["ok"] is True
+    assert rc_sw2 == 0 and "profile_pin" not in captured_sweep_kw
 
 
 def test_provu_cli_user_update_delete_tours_and_permissions(
@@ -1045,7 +1027,7 @@ async def test_verify_run_pinned_bundle_acl_and_cwd_shadowing(tmp_path: Path, mo
             evidence_store=store,
         )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post(f"/api/v1/runs/{outcome.run_id}/verify", headers=headers)
+            resp = await client.post(f"/api/v1/evidence/runs/{outcome.run_id}/verify", headers=headers)
             assert resp.status_code == 200
             body = resp.json()
             assert body["ok"] is True, f"CWD trap shadowed pinned_bundle: {body['problems']}"
@@ -1082,7 +1064,7 @@ async def test_verify_run_pinned_bundle_acl_and_cwd_shadowing(tmp_path: Path, mo
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=denied_app), base_url="http://test"
             ) as dclient:
-                r_deny = await dclient.post(f"/api/v1/runs/{outcome.run_id}/verify", headers=headers)
+                r_deny = await dclient.post(f"/api/v1/evidence/runs/{outcome.run_id}/verify", headers=headers)
                 assert r_deny.status_code == 403
     finally:
         server.stop()
@@ -1930,12 +1912,12 @@ async def test_noun_api_edge_cases_catalog_errors_comparable_and_verify(tmp_path
         )
         bundle_json = tmp_path / "runs" / local_rid / "bundle.json"
         bundle_json.write_text(json.dumps({"pinned": "file:///etc/passwd"}), encoding="utf-8")
-        r_unconf = await client.post(f"/api/v1/runs/{local_rid}/verify", headers=headers)
+        r_unconf = await client.post(f"/api/v1/evidence/runs/{local_rid}/verify", headers=headers)
         assert r_unconf.status_code == 403
 
         # 2) Corrupt bundle.json is ignored gracefully and verification proceeds locally
         bundle_json.write_text("{not json", encoding="utf-8")
-        r_corrupt_b = await client.post(f"/api/v1/runs/{local_rid}/verify", headers=headers)
+        r_corrupt_b = await client.post(f"/api/v1/evidence/runs/{local_rid}/verify", headers=headers)
         assert r_corrupt_b.status_code == 200
 
     # Corrupt catalog config triggers graceful fallbacks in /experiments and /experiments/show

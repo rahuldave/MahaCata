@@ -209,14 +209,14 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
 
             lb_model = client.get(
                 "/api/v1/evals/leaderboard",
-                params={"app": "app://acme/eval/dev/filing-workbench", "group_by": "model"},
+                params={"app": "project://acme/eval/dev/filing-workbench", "group_by": "model"},
             )
             assert lb_model.status_code == 200 and lb_model.json()["group_by"] == "model"
             assert client.get("/api/v1/evals/leaderboard", params={"group_by": "invalid"}).status_code == 400
             assert (
                 client.get(
                     "/api/v1/evals/leaderboard",
-                    params={"org": "other", "domain": "other", "env": "prod", "app": "app://other/x/y/z"},
+                    params={"org": "other", "domain": "other", "env": "prod", "app": "project://other/x/y/z"},
                 ).status_code
                 == 200
             )
@@ -448,7 +448,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                         "actor": "spoofed@evil.example",
                         "bundle_scheme": "run",
                     },
-                    "app": "app://acme/eval/dev/filing-workbench",
+                    "project": "project://acme/eval/dev/filing-workbench",
                     "setups": [{"name": "api-sweep-s", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
                     "questions": [
                         {"id": "step1", "prompt": "API sweep step 1", "mock_response": "step 1 $45M"},
@@ -947,7 +947,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                             "env": "dev",
                             "allow": ["data://acme/demo/dev/reports/revenue-q4.txt"],
                         },
-                        "app": "app://acme/eval/dev/unregistered-app",
+                        "project": "project://acme/eval/dev/unregistered-project",
                         "setups": [{"name": "ok-s", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
                         "questions": [
                             {
@@ -980,8 +980,8 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             sup_bare_deny.shutdown()
             client_bare_deny.close()
 
-        # App URI normalization prevents ?at= / ?foo=bar / trailing-slash broker bypass!
-        wb_app = "app://acme/eval/dev/filing-workbench"
+        # Project URI normalization prevents ?at= / ?foo=bar / trailing-slash broker bypass!
+        wb_app = "project://acme/eval/dev/filing-workbench"
         client_app_deny, sup_app_deny = _auth_client(
             tmp_path,
             catalog_path=cfg_path,
@@ -1333,7 +1333,7 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
         {
             "sweep": {
                 "run": {"org": "acme", "domain": "eval", "env": "dev", "actor": "a@example.com"},
-                "app": "app://acme/eval/dev/missing",
+                "project": "project://acme/eval/dev/missing",
                 "setups": [{"name": "s", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
                 "questions": [{"id": "q1", "prompt": "p", "mock_response": "r"}],
             }

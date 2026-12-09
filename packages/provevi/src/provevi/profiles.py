@@ -167,7 +167,6 @@ def _check_control_loosening(
         (("sandbox", "allow_privileged"), True),
         (("sandbox", "per_node_isolation"), False),
         (("evidence", "bundle_required"), False),
-        (("data", "read_only"), False),
         (("data", "db", "read_only"), False),
     )
     for path, looser_val in bool_rules:
@@ -182,50 +181,17 @@ def _check_control_loosening(
         elif r_val == looser_val:
             warnings.append(f"{dotted} loosened from {p_val!r} to {r_val!r}")
 
-    for net_path in (("sandbox", "network_mode"), ("sandbox", "network", "mode")):
-        p_ok, p_net = _nested_get(parent, net_path)
-        if p_ok and p_net in NETWORK_MODES:
-            r_ok, r_net = _nested_get(resolved, net_path)
-            dotted = ".".join(net_path)
-            if not r_ok or r_net is None:
-                if isinstance(resolved.get("sandbox"), Mapping):
-                    warnings.append(f"{dotted} cleared from {p_net!r}")
-            elif r_net in NETWORK_MODES and NETWORK_MODES.index(r_net) > NETWORK_MODES.index(p_net):
-                warnings.append(f"{dotted} loosened from {p_net!r} to {r_net!r}")
-    # Also flag cross-alias loosening when child adds an alias key with a looser value.
-    p_net_vals = [
-        v
-        for p in (("sandbox", "network_mode"), ("sandbox", "network", "mode"))
-        if (ok := _nested_get(parent, p))[0] and ok[1] in NETWORK_MODES
-        for v in (ok[1],)
-    ]
-    if p_net_vals:
-        strictest_p_net = min(p_net_vals, key=NETWORK_MODES.index)
-        for alias_path in (("sandbox", "network_mode"), ("sandbox", "network", "mode")):
-            p_had, _ = _nested_get(parent, alias_path)
-            r_ok, r_net = _nested_get(resolved, alias_path)
-            if (
-                not p_had
-                and r_ok
-                and r_net in NETWORK_MODES
-                and NETWORK_MODES.index(r_net) > NETWORK_MODES.index(strictest_p_net)
-            ):
-                warnings.append(f"{'.'.join(alias_path)} loosened from {strictest_p_net!r} to {r_net!r}")
-
-    p_ro_vals = [
-        ok[1]
-        for p in (("data", "read_only"), ("data", "db", "read_only"))
-        if (ok := _nested_get(parent, p))[0] and isinstance(ok[1], bool)
-    ]
-    if True in p_ro_vals:
-        for alias_path in (("data", "read_only"), ("data", "db", "read_only")):
-            p_had, _ = _nested_get(parent, alias_path)
-            r_ok, r_val = _nested_get(resolved, alias_path)
-            if not p_had and r_ok and r_val is False:
-                warnings.append(f"{'.'.join(alias_path)} loosened from True to False")
+    net_path = ("sandbox", "network_mode")
+    p_ok, p_net = _nested_get(parent, net_path)
+    if p_ok and p_net in NETWORK_MODES:
+        r_ok, r_net = _nested_get(resolved, net_path)
+        if not r_ok or r_net is None:
+            if isinstance(resolved.get("sandbox"), Mapping):
+                warnings.append(f"sandbox.network_mode cleared from {p_net!r}")
+        elif r_net in NETWORK_MODES and NETWORK_MODES.index(r_net) > NETWORK_MODES.index(p_net):
+            warnings.append(f"sandbox.network_mode loosened from {p_net!r} to {r_net!r}")
 
     cap_paths = (
-        ("data", "max_rows"),
         ("data", "db", "max_rows"),
         ("execution", "max_timeout"),
         ("execution", "max_request_limit"),
@@ -240,24 +206,6 @@ def _check_control_loosening(
                     warnings.append(f"{dotted} cleared from {p_cap!r}")
             elif isinstance(r_cap, (int, float)) and not isinstance(r_cap, bool) and r_cap > p_cap:
                 warnings.append(f"{dotted} raised from {p_cap!r} to {r_cap!r}")
-    p_row_caps = [
-        ok[1]
-        for p in (("data", "max_rows"), ("data", "db", "max_rows"))
-        if (ok := _nested_get(parent, p))[0] and isinstance(ok[1], (int, float)) and not isinstance(ok[1], bool)
-    ]
-    if p_row_caps:
-        strictest_rows = min(p_row_caps)
-        for alias_path in (("data", "max_rows"), ("data", "db", "max_rows")):
-            p_had, _ = _nested_get(parent, alias_path)
-            r_ok, r_cap = _nested_get(resolved, alias_path)
-            if (
-                not p_had
-                and r_ok
-                and isinstance(r_cap, (int, float))
-                and not isinstance(r_cap, bool)
-                and r_cap > strictest_rows
-            ):
-                warnings.append(f"{'.'.join(alias_path)} raised from {strictest_rows!r} to {r_cap!r}")
 
     allowlist_paths = (
         ("tools", "allowed_tools"),
@@ -437,21 +385,6 @@ def resolve_profile(
                 raise ProveviError(f"strict parent profile forbids overriding {sec}")
             merged[sec] = copy.deepcopy(c_val)
             origins[sec] = "overridden"
-
-    if policy == "strict":
-        alias_groups: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-            (("sandbox", "network_mode"), ("sandbox", "network", "mode")),
-            (("data", "read_only"), ("data", "db", "read_only")),
-            (("data", "max_rows"), ("data", "db", "max_rows")),
-        )
-        for path_a, path_b in alias_groups:
-            for p_path, c_path in ((path_a, path_b), (path_b, path_a)):
-                p_ok, p_val_a = _nested_get(parent, p_path)
-                c_ok, c_val_b = _nested_get(child, c_path)
-                if p_ok and c_ok and c_val_b != p_val_a:
-                    raise ProveviError(
-                        f"strict parent profile forbids overriding {'.'.join(p_path)} via alias {'.'.join(c_path)}"
-                    )
 
     warnings = tuple(_check_control_loosening(parent, merged))
     raw_bytes = yaml.safe_dump(merged, sort_keys=False, allow_unicode=True).encode("utf-8")
@@ -744,22 +677,15 @@ def compile_profile_policy(
     else:
         raise ProveviError(f"cannot compile ProfilePolicy from {type(source).__name__}")
 
-    net_candidates: list[str] = []
-    for net_path in (("sandbox", "network_mode"), ("sandbox", "network", "mode")):
-        present, val = _nested_get(doc, net_path)
-        if present and val is not None:
-            if not isinstance(val, str) or val not in NETWORK_MODES:
-                raise ProveviError(f"profile {'.'.join(net_path)} must be one of {NETWORK_MODES}, not {val!r}")
-            net_candidates.append(val)
-    net_mode = min(net_candidates, key=NETWORK_MODES.index) if net_candidates else None
+    present, raw_net = _nested_get(doc, ("sandbox", "network_mode"))
+    net_mode: str | None = None
+    if present and raw_net is not None:
+        if not isinstance(raw_net, str) or raw_net not in NETWORK_MODES:
+            raise ProveviError(f"profile sandbox.network_mode must be one of {NETWORK_MODES}, not {raw_net!r}")
+        net_mode = raw_net
 
-    db_ro = _as_bool_opt(doc, ("data", "db", "read_only"), False) or _as_bool_opt(doc, ("data", "read_only"), False)
-    db_rows = _as_pos_int_opt(doc, ("data", "db", "max_rows"))
-    top_rows = _as_pos_int_opt(doc, ("data", "max_rows"))
-    if db_rows is not None and top_rows is not None:
-        max_rows: int | None = min(db_rows, top_rows)
-    else:
-        max_rows = db_rows if db_rows is not None else top_rows
+    db_ro = _as_bool_opt(doc, ("data", "db", "read_only"), False)
+    max_rows = _as_pos_int_opt(doc, ("data", "db", "max_rows"))
 
     allowed_schemes = tuple(s.lower() for s in _as_str_tuple(doc, ("access", "allowed_schemes")))
     denied_schemes = tuple(s.lower() for s in _as_str_tuple(doc, ("access", "denied_schemes")))

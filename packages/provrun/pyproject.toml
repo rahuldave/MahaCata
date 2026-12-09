@@ -38,7 +38,7 @@ litellm = "provrun.backends.litellm:LiteLLMBackend"
 pydantic-ai = "provrun.backends.pydantic_ai:PydanticAIBackend"
 
 [project.entry-points."provrun.stagers"]
-in-process = "provrun.stagers:InProcessStager"
+local-bind = "provrun.stagers:LocalBindStager"
 
 [project.entry-points."provrun.tools"]
 grep_file = "provrun.tools.grep:grep_file"

@@ -115,13 +115,18 @@ def test_provcat_projects_config_validation_and_views(tmp_path: Path) -> None:
     assert write_project(source, "project://acme/risk/dev/credit", updated_proj).tenant == "acme"
     assert read_project(source, "project://acme/risk/dev/credit").project.kind == "eval"
 
-    # Legacy apps: config entries still read via list_projects / read_project / delete_project
-    raw = source.raw()
-    raw["apps"] = {"app://acme/legacy/dev/old": {"kind": "agent", "description": "Legacy app"}}
-    source.save(raw)
-    assert any(p.uri == "app://acme/legacy/dev/old" for p in list_projects(source))
-    assert read_project(source, "app://acme/legacy/dev/old").project.description == "Legacy app"
-    assert delete_project(source, "app://acme/legacy/dev/old") == "app://acme/legacy/dev/old"
+    # Retired apps: config section and app:// project URIs are rejected.
+    raw_with_apps = {**source.raw(), "apps": {"app://acme/legacy/dev/old": {"kind": "agent", "description": "Old"}}}
+    with pytest.raises(ConfigError, match="unknown section 'apps'"):
+        check_config(raw_with_apps, "bad")
+    with pytest.raises(ConfigError, match="unknown section 'apps'"):
+        source.save(raw_with_apps)
+    with pytest.raises(ProveviError, match="not a project URI"):
+        read_project(source, "app://acme/legacy/dev/old")
+    with pytest.raises(ProveviError, match="not a project URI"):
+        write_project(source, "app://acme/legacy/dev/old", updated_proj)
+    with pytest.raises(ProveviError, match="not a project URI"):
+        delete_project(source, "app://acme/legacy/dev/old")
 
     # Admin-scoped catalog reading with tenant=, plus writing/deleting under new tenant & admin buckets
     assert [p.uri for p in list_projects(cat, tenant="acme")]
@@ -452,7 +457,9 @@ def test_sqlite_v6_project_rename_provevi_apps_and_v5_migration(tmp_path: Path) 
     migrated = store.run(ev.run_id)
     assert migrated is not None
     assert migrated["project_uri"] == "app://acme/risk/dev/legacy-proj"
-    assert migrated["app_uri"] == "app://acme/risk/dev/legacy-proj"
+    assert migrated["app_uri"] is None
+    assert store.runs_of_project("app://acme/risk/dev/legacy-proj") == [ev.run_id]
+    assert store.runs_of_app("app://acme/risk/dev/legacy-proj") == []
 
     # Record a new Schema v6 run with distinct project_uri, user-facing app_uri and profile_pin
     r2_dir = tmp_path / "runs" / "run-20261207T000001Z-22222222"
@@ -690,21 +697,7 @@ def test_experiment_project_verification_checks_mf1(tmp_path: Path, monkeypatch:
             )
             == []
         )
-        # Project-owned experiment with conflicting recorded experiment_app is flagged
-        assert any(
-            "experiment_app" in p
-            for p in experiment_problems(
-                cat,
-                {
-                    "experiment": pinned.uri,
-                    "experiment_pin": pinned.pin,
-                    "experiment_sha256": pinned.sha256,
-                    "experiment_project": "project://acme/risk/dev/rev",
-                    "experiment_app": "app://acme/risk/dev/other",
-                },
-            )
-        )
-        # Standalone experiment (no project/app) rejects unexpected experiment_project & experiment_app
+        # Standalone experiment (no project) rejects unexpected experiment_project
         exp_none = Experiment("agent-eval", "Standalone", (), ("accuracy",))
         pinned_none = write_experiment(cat, "experiment://acme/risk/dev/rev/standalone", exp_none, "init")
         probs_none = experiment_problems(
@@ -714,27 +707,14 @@ def test_experiment_project_verification_checks_mf1(tmp_path: Path, monkeypatch:
                 "experiment_pin": pinned_none.pin,
                 "experiment_sha256": pinned_none.sha256,
                 "experiment_project": "project://acme/risk/dev/rev",
-                "experiment_app": "app://acme/risk/dev/rev",
             },
         )
         assert any("experiment_project" in p for p in probs_none)
-        assert any("experiment_app" in p for p in probs_none)
-        # Legacy app://-owned experiment rejects conflicting recorded experiment_project
-        exp_app = Experiment("agent-eval", "Legacy app", (), ("accuracy",), app="app://acme/risk/dev/legacy")
-        pinned_app = write_experiment(cat, "experiment://acme/risk/dev/rev/legacy", exp_app, "init")
-        assert any(
-            "experiment_project" in p
-            for p in experiment_problems(
-                cat,
-                {
-                    "experiment": pinned_app.uri,
-                    "experiment_pin": pinned_app.pin,
-                    "experiment_sha256": pinned_app.sha256,
-                    "experiment_app": "app://acme/risk/dev/legacy",
-                    "experiment_project": "project://acme/risk/dev/other",
-                },
-            )
-        )
+        # Retired app:// project owner and app YAML field are rejected on Experiment
+        with pytest.raises(ProveviError, match="must be a project:// URI"):
+            Experiment("agent-eval", "Legacy app", (), ("accuracy",), project="app://acme/risk/dev/legacy")
+        with pytest.raises(ProveviError, match="keys an experiment does not have: app"):
+            Experiment.from_bytes(b"kind: agent-eval\ndescription: Legacy\napp: app://acme/risk/dev/legacy\n")
     finally:
         server.stop()
 
@@ -769,3 +749,25 @@ def test_experiment_project_verification_checks_mf1(tmp_path: Path, monkeypatch:
     )
     problems = verify_experiment(r_dir, Catalog({}))
     assert any("experiment_project" in p for p in problems)
+
+
+def test_checks_reject_symlinked_bundle_json_and_output_dir(tmp_path: Path) -> None:
+    """bundle_pin refuses symlinked bundle.json and _files refuses symlinked output folders."""
+    from provevi.checks import _files, bundle_pin
+    from provevi.errors import EvidenceError
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_file = outside / "secret.json"
+    secret_file.write_text('{"pinned": "run://other/x/dev/r1?at=commit:1"}\n', encoding="utf-8")
+
+    run_dir = tmp_path / "run-20261207T000011Z-bbbbbbbb"
+    run_dir.mkdir()
+    (run_dir / "bundle.json").symlink_to(secret_file)
+    with pytest.raises(EvidenceError, match="symlink"):
+        bundle_pin(run_dir)
+
+    (run_dir / "output").symlink_to(outside)
+    present, problems = _files(run_dir / "output")
+    assert present == set()
+    assert problems == ["output is a symlink"]

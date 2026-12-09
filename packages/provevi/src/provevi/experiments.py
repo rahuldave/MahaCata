@@ -20,7 +20,9 @@ agent, and records the pin and the file's hash in ``run_created``.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+import re
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -32,13 +34,20 @@ if TYPE_CHECKING:
     from provcat import Catalog
 
 __all__ = [
+    "FILTER_NAME_RE",
     "KINDS",
     "Experiment",
     "PinnedExperiment",
+    "delete_saved_filter",
     "experiments_compatible",
+    "list_saved_filters",
     "read_experiment",
+    "save_filter_preset",
     "write_experiment",
 ]
+
+#: Valid saved-filter preset filename stem under ``experiment://.../saved_filters/<name>.yaml``.
+FILTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 #: The kinds of experiment.
 KINDS = ("agent-eval", "ml")
@@ -46,25 +55,25 @@ KINDS = ("agent-eval", "ml")
 #: The name of the experiment's file in its folder.
 FILE = "experiment.yaml"
 
-_KEYS = ("kind", "description", "inputs", "metrics", "project", "app", "type")
+_KEYS = ("kind", "description", "inputs", "metrics", "project", "type")
 
 
-def _check_optional_project(value: Any, *, label: str = "app") -> str | None:
-    """Validate an optional project:// or legacy app:// URI declared in experiment.yaml."""
+def _check_optional_project(value: Any) -> str | None:
+    """Validate an optional project:// URI declared in experiment.yaml."""
     if value is None:
         return None
     from provcat import UriError, parse
 
-    if not isinstance(value, str) or not (value.startswith("project://") or value.startswith("app://")):
-        raise ProveviError(f"an experiment's {label} must be a project:// or app:// URI, not {value!r}")
+    if not isinstance(value, str) or not value.startswith("project://"):
+        raise ProveviError(f"an experiment's project must be a project:// URI, not {value!r}")
     try:
         parsed = parse(value)
     except UriError as exc:
-        raise ProveviError(f"an experiment's {label} is not a valid URI: {exc}") from exc
+        raise ProveviError(f"an experiment's project is not a valid URI: {exc}") from exc
     if parsed.selector is not None:
-        raise ProveviError(f"an experiment's {label} must not carry a ?at= selector: {value!r}")
+        raise ProveviError(f"an experiment's project must not carry a ?at= selector: {value!r}")
     if not parsed.authority or not parsed.segments:
-        raise ProveviError(f"an experiment's {label} must include an org and name: {value!r}")
+        raise ProveviError(f"an experiment's project must include an org and name: {value!r}")
     return str(parsed)
 
 
@@ -81,16 +90,15 @@ def _check_optional_type(value: Any) -> str | None:
 class Experiment:
     """What every run of an experiment shares.
 
-    Raises ProveviError for a kind, a description, inputs, metrics, app or type that are not valid, and
+    Raises ProveviError for a kind, a description, inputs, metrics, project or type that are not valid, and
     TypeError for inputs or metrics that are not a list or a tuple of texts and cannot be looped over."""
 
     kind: str  # One of `KINDS`: `agent-eval` or `ml`
     description: str  # The question the experiment asks; not empty
     inputs: tuple[str, ...] = field(default=())  # The logical URIs that each run reads, such as an eval set
     metrics: tuple[str, ...] = field(default=())  # The names of the metrics each run reports, such as `accuracy`
-    app: str | None = None  # Deprecated alias for project (project:// or legacy app:// URI)
-    type: str | None = None  # Optional freeform compatibility tag for comparing runs across experiments
     project: str | None = None  # Optional project:// URI owning this experiment
+    type: str | None = None  # Optional freeform compatibility tag for comparing runs across experiments
 
     def __post_init__(self):
         if self.kind not in KINDS:
@@ -102,11 +110,7 @@ class Experiment:
                 raise ProveviError(f"an experiment's {name} must be a list of texts")
         object.__setattr__(self, "inputs", tuple(self.inputs))
         object.__setattr__(self, "metrics", tuple(self.metrics))
-        raw_proj = self.project if self.project is not None else self.app
-        label = "project" if self.project is not None else "app"
-        canon = _check_optional_project(raw_proj, label=label)
-        object.__setattr__(self, "project", canon)
-        object.__setattr__(self, "app", canon)
+        object.__setattr__(self, "project", _check_optional_project(self.project))
         object.__setattr__(self, "type", _check_optional_type(self.type))
 
     def to_dict(self) -> dict[str, Any]:  # Mapping matching experiment.yaml; unset project and type are omitted
@@ -118,10 +122,7 @@ class Experiment:
             "metrics": list(self.metrics),
         }
         if self.project is not None:
-            if self.project.startswith("project://"):
-                out["project"] = self.project
-            else:
-                out["app"] = self.project
+            out["project"] = self.project
         if self.type is not None:
             out["type"] = self.type
         return out
@@ -157,9 +158,8 @@ class Experiment:
                 data.get("description"),
                 tuple(data.get("inputs") or ()),
                 tuple(data.get("metrics") or ()),
-                app=data.get("app"),
-                type=data.get("type"),
                 project=data.get("project"),
+                type=data.get("type"),
             )
         except ProveviError as e:
             raise ProveviError(f"{where}: {e}") from None
@@ -178,14 +178,14 @@ class PinnedExperiment:
 
 
 def _compat_fields(item: Experiment | PinnedExperiment | dict[str, Any]) -> tuple[str | None, str | None, str | None]:
-    """Extract (uri, project_or_app, type) from an Experiment, PinnedExperiment or query dict."""
+    """Extract (uri, project, type) from an Experiment, PinnedExperiment or query dict."""
     if isinstance(item, PinnedExperiment):
         return item.uri, item.experiment.project, item.experiment.type
     if isinstance(item, Experiment):
         return None, item.project, item.type
     if isinstance(item, dict):
         uri = item.get("uri") if isinstance(item.get("uri"), str) and item.get("uri") else None
-        proj = item.get("project") or item.get("project_uri") or item.get("app") or item.get("app_uri")
+        proj = item.get("project") or item.get("project_uri")
         exp_type = item.get("type") or item.get("exp_type")
         return (
             uri,
@@ -199,12 +199,12 @@ def experiments_compatible(
     first: Experiment | PinnedExperiment | dict[str, Any],  # First experiment to compare
     second: Experiment | PinnedExperiment | dict[str, Any],  # Second experiment to compare
 ) -> bool:  # True when runs of first and second are comparable
-    """Return True when two experiments share the same URI, the same ``app`` or the same ``type``."""
-    uri_a, app_a, type_a = _compat_fields(first)
-    uri_b, app_b, type_b = _compat_fields(second)
+    """Return True when two experiments share the same URI, the same ``project`` or the same ``type``."""
+    uri_a, proj_a, type_a = _compat_fields(first)
+    uri_b, proj_b, type_b = _compat_fields(second)
     if uri_a is not None and uri_a == uri_b:
         return True
-    if app_a is not None and app_a == app_b:
+    if proj_a is not None and proj_a == proj_b:
         return True
     if type_a is not None and type_a == type_b:
         return True
@@ -290,31 +290,140 @@ def experiment_problems(catalog, created_data: dict) -> list[str]:
     except ProveviError as e:
         return [str(e)]
     problems: list[str] = []
-    expected_owner = parsed.project or parsed.app
+    expected_project = parsed.project
     recorded_project = created_data.get("experiment_project")
-    recorded_app = created_data.get("experiment_app")
-    if expected_owner is None:
+    if expected_project is None:
         if recorded_project is not None:
             problems.append(f"the run's experiment_project is {recorded_project!r}, and {pin} says None")
-        if recorded_app is not None:
-            problems.append(f"the run's experiment_app is {recorded_app!r}, and {pin} says None")
-    elif expected_owner.startswith("project://"):
-        if recorded_project != expected_owner:
-            problems.append(f"the run's experiment_project is {recorded_project!r}, and {pin} says {expected_owner!r}")
-        if recorded_app is not None and recorded_app != expected_owner:
-            problems.append(f"the run's experiment_app is {recorded_app!r}, and {pin} says {expected_owner!r}")
-    else:
-        if recorded_app != expected_owner:
-            problems.append(f"the run's experiment_app is {recorded_app!r}, and {pin} says {expected_owner!r}")
-        if recorded_project is not None and recorded_project != expected_owner:
-            problems.append(f"the run's experiment_project is {recorded_project!r}, and {pin} says {expected_owner!r}")
+    elif recorded_project != expected_project:
+        problems.append(f"the run's experiment_project is {recorded_project!r}, and {pin} says {expected_project!r}")
     recorded_type = created_data.get("experiment_type")
     if recorded_type != parsed.type:
         problems.append(f"the run's experiment_type is {recorded_type!r}, and {pin} says {parsed.type!r}")
-    run_owner = created_data.get("project") or created_data.get("app")
-    if isinstance(run_owner, str) and run_owner and expected_owner is not None:
-        canon_run_owner = run_owner.split("?", 1)[0].rstrip("/")
-        if canon_run_owner != expected_owner:
-            noun = "project" if created_data.get("project") else "app"
-            problems.append(f"the run's {noun} is {canon_run_owner!r}, and {pin} belongs to {expected_owner!r}")
+    run_project = created_data.get("project")
+    if isinstance(run_project, str) and run_project and expected_project is not None:
+        canon_run_project = run_project.split("?", 1)[0].rstrip("/")
+        if canon_run_project != expected_project:
+            problems.append(f"the run's project is {canon_run_project!r}, and {pin} belongs to {expected_project!r}")
     return problems
+
+
+def list_saved_filters(
+    catalog: Catalog,  # Open provcat Catalog holding the experiment folder
+    experiment_uri: str,  # Selectorless experiment:// folder URI
+    *,
+    safe_check: Callable[[str], None] | None = None,  # Optional store confinement check per URI
+) -> tuple[list[dict[str, Any]], list[str]]:  # Tuple of (sorted saved filter dicts, warning strings)
+    """List saved filter YAML presets stored under ``experiment://.../saved_filters/``."""
+    from provcat import NotFound, StoreError
+
+    base = _folder(experiment_uri).rstrip("/")
+    folder = f"{base}/saved_filters"
+    if safe_check is not None:
+        safe_check(folder)
+    items: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    try:
+        entries = catalog.list(folder)
+    except (NotFound, StoreError):
+        entries = []
+    for entry in entries:
+        if entry.kind != "file" or not entry.uri.segments:
+            continue
+        fname = entry.uri.segments[-1]
+        if fname == ".provcat":
+            continue
+        if not fname.endswith(".yaml"):
+            warnings.append(f"skipped {fname}: expected a .yaml file")
+            continue
+        stem = fname[:-5]
+        if not FILTER_NAME_RE.fullmatch(stem):
+            warnings.append(f"skipped {fname}: filter name {stem!r} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}")
+            continue
+        f_uri = f"{folder}/{fname}"
+        try:
+            if safe_check is not None:
+                safe_check(f_uri)
+            doc = yaml.safe_load(catalog.read(f_uri).decode("utf-8", errors="replace"))
+        except Exception as exc:
+            warnings.append(f"skipped {fname}: failed to read or parse YAML ({type(exc).__name__})")
+            continue
+        if isinstance(doc, Mapping):
+            items.append(
+                {
+                    "name": stem,
+                    "uri": f_uri,
+                    "description": str(doc.get("description") or ""),
+                    "filters": dict(doc.get("filters")) if isinstance(doc.get("filters"), Mapping) else {},
+                    "created_by": doc.get("created_by"),
+                }
+            )
+        else:
+            warnings.append(f"skipped {fname}: YAML root must be a mapping")
+    items.sort(key=lambda x: x["name"])
+    return items, warnings
+
+
+def _commit_if_supported(catalog: Catalog, folder_uri: str, message: str, *, fallback_uri: str) -> str:
+    """Commit folder_uri when the backing store supports commits, returning the resulting URI or pin."""
+    from provcat import StoreError
+
+    try:
+        pinned = str(catalog.commit(folder_uri, message))
+    except (NotImplementedError, StoreError):
+        return fallback_uri
+    if "?at=" in pinned:
+        return f"{folder_uri}?at={pinned.split('?at=', 1)[1]}"
+    return pinned
+
+
+def save_filter_preset(
+    catalog: Catalog,  # Open provcat Catalog holding the experiment folder
+    experiment_uri: str,  # Selectorless experiment:// folder URI
+    name: str,  # Saved filter preset name matching FILTER_NAME_RE
+    *,
+    filters: Mapping[str, Any],  # Filter field mapping persisted in the preset YAML
+    description: str = "",  # Short description of the preset
+    created_by: str | None = None,  # Optional author actor string
+    message: str | None = None,  # Optional commit message on versioned stores
+    safe_check: Callable[[str], None] | None = None,  # Optional store confinement check per URI
+) -> tuple[dict[str, Any], str]:  # Tuple of (saved_filter dict, committed pin or file URI)
+    """Write and commit one saved filter YAML preset under ``experiment://.../saved_filters/<name>.yaml``."""
+    base = _folder(experiment_uri).rstrip("/")
+    clean_name = name.strip()
+    if not FILTER_NAME_RE.fullmatch(clean_name):
+        raise ProveviError("saved filter name must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+    f_uri = f"{base}/saved_filters/{clean_name}.yaml"
+    if safe_check is not None:
+        safe_check(f_uri)
+    doc: dict[str, Any] = {
+        "name": clean_name,
+        "description": description.strip(),
+        "created_by": created_by,
+        "filters": dict(filters),
+    }
+    raw = yaml.safe_dump(doc, sort_keys=True, allow_unicode=True).encode("utf-8")
+    catalog.put(f_uri, raw)
+    pinned = _commit_if_supported(catalog, base, message or f"save filter {clean_name}", fallback_uri=f_uri)
+    return {**doc, "uri": f_uri}, pinned
+
+
+def delete_saved_filter(
+    catalog: Catalog,  # Open provcat Catalog holding the experiment folder
+    experiment_uri: str,  # Selectorless experiment:// folder URI
+    name: str,  # Saved filter preset name matching FILTER_NAME_RE
+    *,
+    message: str | None = None,  # Optional commit message on versioned stores
+    safe_check: Callable[[str], None] | None = None,  # Optional store confinement check per URI
+) -> tuple[str, str]:  # Tuple of (deleted file URI, committed pin or experiment folder URI)
+    """Delete one saved filter YAML preset under ``experiment://.../saved_filters/<name>.yaml``."""
+    base = _folder(experiment_uri).rstrip("/")
+    clean_name = name.strip()
+    if not FILTER_NAME_RE.fullmatch(clean_name):
+        raise ProveviError("invalid saved filter name")
+    f_uri = f"{base}/saved_filters/{clean_name}.yaml"
+    if safe_check is not None:
+        safe_check(f_uri)
+    catalog.delete(f_uri)
+    pinned = _commit_if_supported(catalog, base, message or f"delete saved filter {clean_name}", fallback_uri=base)
+    return f_uri, pinned

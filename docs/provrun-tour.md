@@ -123,7 +123,7 @@ local-s3://data/main/.../report.txt                the physical URI
   | provcat: copy it into a read-only snapshot     snapshot_materialized
   v
 cache/.provcat/snapshots/file/<sha256>/report.txt
-  | InProcessStager: clone into the run folder     input_staged
+  | LocalBindStager: clone into the run folder     input_staged
   v
 runs/<run ID>/input/report.txt                     the agent sees /input/report.txt
 ```
@@ -249,12 +249,12 @@ $ uv run provr show $R1 | awk '{print $1, $3, $4}'
 2 access_granted StubBroker
 3 context_resolved ProvcatResolver
 4 snapshot_materialized ProvcatResolver
-5 input_staged InProcessStager
+5 input_staged LocalBindStager
 6 sandbox_started LiteLLMBackend
 7 prompt_rendered LiteLLMBackend
 8 model_called LiteLLMBackend
 9 sandbox_completed LiteLLMBackend
-10 input_verified InProcessStager
+10 input_verified LocalBindStager
 11 output_artifact_created Outputter
 12 run_completed RunContext
 

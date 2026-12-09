@@ -2141,10 +2141,13 @@ def test_cli_filter_discovery_mlflow_verify_branches(
     """Cover filter validation/text, discovery edge cases, MLflow text/JSON/skips, and verify fallbacks."""
     from types import SimpleNamespace
 
-    from provevi import ProveviError, _cli_ops
-    from provevi._cli_ops import (
+    from provcat.discover import (
         _encode_logical_uri,
         _scheme_static_root,
+        discover_manifest_folders as cat_discover_manifest_folders,
+    )
+    from provevi import ProveviError
+    from provevi._cli_ops import (
         clamp_mlflow_policy,
         discover_manifest_folders,
     )
@@ -2241,14 +2244,14 @@ def test_cli_filter_discovery_mlflow_verify_branches(
     assert main(["filter", "delete", "from_flat", "--experiment", exp_uri, "--config", cfg]) == 0
     assert "deleted from_flat" in capsys.readouterr().out
 
-    # Discovery helper edge cases: _scheme_static_root & _encode_logical_uri.
-    assert _scheme_static_root({"target": "no-scheme-or-brace"}) == (None, [])
-    assert _scheme_static_root({"target": "s3{x}://bucket/{a}"}) == (None, [])
-    assert _scheme_static_root({"target": "s3://{bucket}/{a}"}) == (None, [])
-    assert _scheme_static_root({"target": "s3://bucket//pre/{a}"}) == ("s3://bucket/pre", ["a"])
-    assert _scheme_static_root({"target": "s3://bucket/pre-{a}/{b}"}) == (None, [])
-    assert _scheme_static_root({"target": "file:///tmp/root/{org}/{name}"}) == ("file:///tmp/root", ["org", "name"])
-    assert _scheme_static_root({"target": "s3://bucket/a#frag/{org}"}) == (None, [])
+    # Discovery helper edge cases: _scheme_static_root & _encode_logical_uri (in provcat.discover).
+    assert _scheme_static_root("no-scheme-or-brace") == (None, [])
+    assert _scheme_static_root("s3{x}://bucket/{a}") == (None, [])
+    assert _scheme_static_root("s3://{bucket}/{a}") == (None, [])
+    assert _scheme_static_root("s3://bucket//pre/{a}") == ("s3://bucket/pre", ["a"])
+    assert _scheme_static_root("s3://bucket/pre-{a}/{b}") == (None, [])
+    assert _scheme_static_root("file:///tmp/root/{org}/{name}") == ("file:///tmp/root", ["org", "name"])
+    assert _scheme_static_root("s3://bucket/a#frag/{org}") == (None, [])
     assert _encode_logical_uri("profile", ("acme",)) == "profile://acme"
 
     # discover_manifest_folders: entries, invalid prefix, permuted parts, tenant filter, stray file, duplicate roots,
@@ -2326,9 +2329,11 @@ def test_cli_filter_discovery_mlflow_verify_branches(
 
             return _FS()
 
-    with monkeypatch.context() as mp:
-        mp.setattr(_cli_ops, "_MAX_DISCOVER_ITEMS", 1)
-        assert discover_manifest_folders(_FakeCat(), "profile", "profile.yaml") == ["profile://acme/p1"]
+    assert discover_manifest_folders(_FakeCat(), "profile", "profile.yaml") == [
+        "profile://acme/p1",
+        "profile://acme/p2",
+    ]
+    assert cat_discover_manifest_folders(_FakeCat(), "profile", "profile.yaml", max_items=1) == ["profile://acme/p1"]
 
     # MLflow: clamp_mlflow_policy None & invalid level, batch text (dag + unverified skips), single --json.
     db_path = tmp_path / "ml_extra.db"

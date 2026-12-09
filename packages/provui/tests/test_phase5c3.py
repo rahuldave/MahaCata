@@ -661,10 +661,10 @@ def test_security_redaction_broker_boundaries_and_path_scrubbing(env5c3: dict[st
     )
     assert r_diff_mf5.status_code == 200 and r_diff_mf5.json()["bodies_redacted"] is True
 
-    # MF-7: project:// lookup resolves legacy app:// config record transparently
-    r_legacy_proj = c_full.get("/api/v1/projects/show", params={"uri": "project://acme/risk/dev/revenue-assistant"})
-    assert r_legacy_proj.status_code == 200
-    assert r_legacy_proj.json()["project"]["uri"] == "app://acme/risk/dev/revenue-assistant"
+    # MF-7: project:// lookup resolves seeded revenue-assistant project record
+    r_rev_proj = c_full.get("/api/v1/projects/show", params={"uri": "project://acme/risk/dev/revenue-assistant"})
+    assert r_rev_proj.status_code == 200
+    assert r_rev_proj.json()["project"]["uri"] == "project://acme/risk/dev/revenue-assistant"
 
     # R2-MF-1: Whitespace-padded setup.agent and models:[""] STILL enforce transitive model:// broker check (403)
     for bad_setup in (
@@ -1377,8 +1377,8 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
                     "agent://acme/risk/dev/ro-file/a/agent.yaml": {"target": "ro-gh://owner/repo/a2/agent.yaml"},
                     "agent://acme/risk/dev/single-file": {"target": "s-agents:///acme/risk/dev/single-file.yaml"},
                 },
-                "apps": {
-                    "app://acme/risk/dev/legacy-proj": {
+                "projects": {
+                    "project://acme/risk/dev/legacy-proj": {
                         "kind": "agent",
                         "description": "Legacy project",
                         "owner": "alice@acme.example",
@@ -1674,7 +1674,7 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
     # Selective-deny client exercising every secondary file/parent/ancestor/legacy broker deny branch!
     deny_broker = _SelectiveDenyBroker(
         [
-            ("catalog.read", "app://acme/risk/dev/legacy-proj"),
+            ("catalog.read", "project://acme/risk/dev/legacy-proj"),
             ("catalog.read", "project://acme/risk/dev/denied-p"),
             ("catalog.read", "project://acme/other/dev/legacy"),
             ("catalog.delete", "project://acme/other/dev/legacy"),
@@ -1699,24 +1699,24 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
     _login(c_d)
     assert c_d.get("/api/v1/projects/show", params={"uri": "project://acme/risk/dev/legacy-proj"}).status_code == 403
 
-    # R3-MF-3: show_project_app re-checks catalog.read on legacy app:// fallback project URI (403)
-    class _ExactLegacyDenyBroker(AllowAllBroker):
+    # R3-MF-3: show_project_app re-checks catalog.read on owning project:// URI (403)
+    class _ExactProjectDenyBroker(AllowAllBroker):
         def decide_action(self, req: ActionRequest) -> Grant:
-            if req.action == "catalog.read" and req.resource == "app://acme/risk/dev/legacy-proj":
+            if req.action == "catalog.read" and req.resource == "project://acme/risk/dev/legacy-proj":
                 return Grant(
                     id="g-deny-legacy",
                     decision="deny",
                     uri=req.resource,
                     mode=req.mode,
                     expires_at=None,
-                    reason="denied legacy 4-seg app project",
+                    reason="denied owning project",
                     policy="exact-deny",
                 )
             return super().decide_action(req)
 
     app_exact_leg = create_app(
         auth_provider=auth,
-        broker=_ExactLegacyDenyBroker(),
+        broker=_ExactProjectDenyBroker(),
         catalog_source=source,
         catalog_cache=tmp_path / "cache",
         evidence_store=ro_store,

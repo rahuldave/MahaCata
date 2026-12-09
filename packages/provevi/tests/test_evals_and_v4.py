@@ -1066,3 +1066,176 @@ def test_catalog_first_bundle_read_and_verify_without_local_runs_root(tmp_path: 
     conn.close()
     mismatch_chk = verify_run(run_dir, catalog=cat, bundle=pinned_bundle, store=store, require_bundle=True)
     assert not mismatch_chk.ok and any("differs from the verified bundle" in p for p in mismatch_chk.problems)
+
+
+def test_run_model_name_elo_ratings_from_votes_and_summarize_eval_runs(tmp_path: Path) -> None:
+    from provevi import (
+        elo_ratings_from_votes,
+        run_model_name,
+        summarize_eval_runs,
+    )
+
+    store = SqliteStore(tmp_path / "helpers.db")
+    runs_root = tmp_path / "runs"
+
+    # Empty rows returns zeroed summary structure.
+    empty = summarize_eval_runs(store, [])
+    assert empty["total_runs"] == 0 and empty["by_group"] == [] and empty["agreement"] == {}
+
+    # 1. Run with model in run_created.spec.model
+    rid_spec = "run-20261209T000001Z-11111111"
+    _write_cost_run(
+        store,
+        runs_root,
+        rid_spec,
+        agent="alpha",
+        model="openai/gpt-4o-mini",
+        started_at="2026-12-09T00:00:00.000000Z",
+        ended_at="2026-12-09T00:00:01.000000Z",
+        cost_usd=0.002,
+        saved_cache_cost_usd=0.0005,
+    )
+    assert run_model_name(store, rid_spec) == "openai/gpt-4o-mini"
+
+    # 2. Run with no spec.model, falling back to model_called.model
+    rid_mc = "run-20261209T000002Z-22222222"
+    w_mc = store.open_run(rid_mc, runs_root / rid_mc / "evidence")
+    e0_mc = EvidenceEvent(
+        rid_mc,
+        0,
+        "2026-12-09T00:00:00.000000",
+        "run_created",
+        "RunContext",
+        "alice@example.com",
+        data={
+            "org": "acme",
+            "domain": "risk",
+            "env": "dev",
+            "agent": "beta",
+            "experiment": "experiment://acme/risk/dev/qa",
+            "experiment_pin": "experiment://acme/risk/dev/qa?at=commit:abc1234",
+            "experiment_sha256": "e" * 64,
+            "spec": {"name": "beta"},
+        },
+    )
+    e1_mc = EvidenceEvent(
+        rid_mc,
+        1,
+        "2026-12-09T00:00:00.500000",
+        "model_called",
+        "LiteLLMBackend",
+        "alice@example.com",
+        data={
+            "model": "anthropic/claude-3-5-haiku",
+            "input_tokens": 100,
+            "output_tokens": 50,
+            "cached_tokens": 20,
+            "reasoning_tokens": 10,
+            "cost_usd": 0.001,
+            "saved_cache_cost_usd": 0.0001,
+        },
+        prev=provevi.sha256_bytes(e0_mc.line().encode()),
+    )
+    e2_mc = EvidenceEvent(
+        rid_mc,
+        2,
+        "2026-12-09T00:00:02.000000",
+        "run_failed",
+        "RunContext",
+        "alice@example.com",
+        data={"error": "boom"},
+        prev=provevi.sha256_bytes(e1_mc.line().encode()),
+    )
+    for ev in (e0_mc, e1_mc, e2_mc):
+        w_mc.append(ev.line())
+    w_mc.seal(
+        {
+            "run_id": rid_mc,
+            "events": 3,
+            "last": provevi.sha256_bytes(e2_mc.line().encode()),
+            "complete": True,
+            "payloads": [],
+        }
+    )
+    assert run_model_name(store, rid_mc) == "anthropic/claude-3-5-haiku"
+
+    # 3. Open run with neither spec.model nor model_called -> "unknown" and status="open"
+    rid_open = "run-20261209T000003Z-33333333"
+    w_open = store.open_run(rid_open, runs_root / rid_open / "evidence")
+    e0_open = EvidenceEvent(
+        rid_open,
+        0,
+        "2026-12-09T00:00:00.000000Z",
+        "run_created",
+        "RunContext",
+        "alice@example.com",
+        data={"org": "acme", "domain": "risk", "env": "dev", "agent": "gamma"},
+    )
+    w_open.append(e0_open.line())
+    assert run_model_name(store, rid_open) == "unknown"
+
+    # 4. Excluded run for verifying summarize_eval_runs skips assessments outside allowed_ids
+    rid_excl = "run-20261209T000004Z-44444444"
+    _write_cost_run(store, runs_root, rid_excl, agent="other", model="openai/gpt-4o")
+    store.record_assessment(target_kind="run", target_id=rid_excl, name="accuracy", value=1.0, source="human")
+
+    # Assessments on included runs covering bool/numeric/string/None values and invalid scale bounds
+    store.record_assessment(
+        target_kind="run",
+        target_id=rid_spec,
+        name="accuracy",
+        value=1.0,
+        source="human",
+        metadata={"scale_min": False, "scale_max": "bad"},
+    )
+    store.record_assessment(
+        target_kind="run",
+        target_id=rid_spec,
+        name="accuracy",
+        value=1.0,
+        source="judge",
+        metadata={"scale_min": 0.0, "scale_max": 1.0},
+    )
+    store.record_assessment(target_kind="run", target_id=rid_spec, name="ok_flag", value=False, source="human")
+    store.record_assessment(target_kind="run", target_id=rid_spec, name="ok_flag", value="FALSE", source="judge")
+    store.record_assessment(target_kind="run", target_id=rid_mc, name="ok_flag", value="pass", source="human")
+    store.record_assessment(target_kind="run", target_id=rid_mc, name="ok_flag", value="pass", source="judge")
+    store.record_assessment(target_kind="run", target_id=rid_mc, name="note", value=None, source="human")
+
+    rows = [r for r in (store.run(rid_spec), store.run(rid_mc), store.run(rid_open)) if r is not None]
+    summ = summarize_eval_runs(store, rows)
+    assert summ["total_runs"] == 3
+    assert summ["status_counts"] == {"completed": 1, "failed": 1, "open": 1}
+    assert summ["tokens"] == {
+        "input_tokens": 1100,
+        "output_tokens": 250,
+        "cached_tokens": 420,
+        "reasoning_tokens": 60,
+    }
+    assert summ["cost"]["total_cost_usd"] == pytest.approx(0.003)
+    assert summ["cost"]["saved_cache_cost_usd"] == pytest.approx(0.0006)
+    assert summ["latency_ms"]["count"] == 2
+    assert summ["agreement"]["accuracy"]["kappa"] == 1.0
+    assert summ["agreement"]["ok_flag"]["kappa"] == 1.0
+
+    # Custom model_resolver works in both summarize_eval_runs and elo_ratings_from_votes
+    custom_summ = summarize_eval_runs(store, rows[:1], model_resolver=lambda _s, _rid: "custom/model")
+    assert custom_summ["by_group"][0]["model"] == "custom/model"
+
+    votes = [
+        {"run_a": rid_spec, "run_b": rid_mc, "winner": "a"},
+        {"run_a": rid_spec, "run_b": rid_mc, "winner": "tie"},
+    ]
+    by_agent = elo_ratings_from_votes(store, votes, group_by="agent")
+    assert by_agent[0]["player"] == "acme/risk/dev/alpha"
+    by_model = elo_ratings_from_votes(store, votes, group_by="model")
+    assert by_model[0]["player"] == "openai/gpt-4o-mini"
+    by_run = elo_ratings_from_votes(store, votes, group_by="run")
+    assert by_run[0]["player"] == rid_spec
+    by_custom = elo_ratings_from_votes(
+        store,
+        votes,
+        group_by="model",
+        model_resolver=lambda _s, rid: "m-a" if rid == rid_spec else "m-b",
+    )
+    assert by_custom[0]["player"] == "m-a"

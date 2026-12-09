@@ -3,6 +3,7 @@
 from .cache import LocalCache
 from .catalog import Catalog, Snapshot
 from .config import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
+from .discover import ManifestDiscovery, discover_manifest_folders, discover_manifest_folders_detailed
 from .errors import ConfigError, NotFound, OfflineMiss, ProvcatError, ResolveError, StoreError, UriError
 from .hooks import AccessDenied, Context, Hooks, Request
 from .resolver import Resolution, Resolver, TemplateResolver
@@ -23,6 +24,7 @@ __all__ = [
     "Entry",
     "EtcdConfig",
     "LocalCache",
+    "ManifestDiscovery",
     "NotFound",
     "OfflineMiss",
     "ProvcatError",
@@ -37,6 +39,8 @@ __all__ = [
     "Uri",
     "UriError",
     "YamlConfig",
+    "discover_manifest_folders",
+    "discover_manifest_folders_detailed",
     "open_config",
     "parse",
     "register_driver",

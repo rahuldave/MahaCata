@@ -61,7 +61,7 @@ from .outputs import Artifact, Outputter
 from .resolve import ProvcatResolver, Resolver
 from .secrets import SecretError, SecretLease, SecretsManager
 from .spec import AgentSpec, RunFile
-from .stagers import InProcessStager, LocalBindStager, Stager
+from .stagers import LocalBindStager, Stager
 from .telemetry import Telemetry, load_policy
 
 __all__ = ["RunOutcome", "run_agent", "run_file", "run_file_sync"]
@@ -128,7 +128,7 @@ async def run_agent(
     allow: list[str] | None = None,  # More URIs that the default StubBroker allows; unused when broker is given
     broker: Broker | None = None,  # Decides each request; None uses StubBroker for inputs, allow, and experiment
     resolver: Resolver | None = None,  # Makes each input's snapshot; None is a ProvcatResolver on catalog
-    stager: Stager | None = None,  # Stages the snapshots for the agent; None is an InProcessStager
+    stager: Stager | None = None,  # Stages the snapshots for the agent; None uses LocalBindStager
     backend: Backend | None = None,  # Runs the agent; None loads the backend that the spec names
     runs_root: Path | None = None,  # The folder that holds run folders; None is provevi's default runs root
     mode: str | None = None,  # The evidence mode, "strict" or "lenient"; None is lenient in dev and strict elsewhere
@@ -138,7 +138,7 @@ async def run_agent(
     telemetry: dict | None = None,  # A run file's telemetry section, which narrows the policy
     feed: Any = None,  # LiveFeed receiving each event and streamed text piece; start_run creates one
     experiment: str | None = None,  # The URI of the experiment that the run belongs to
-    app: str | None = None,  # Optional user-facing app:// URI (or legacy project app:// URI)
+    app: str | None = None,  # Optional 5-segment user-facing app://org/team/env/project/app_name URI
     project: str | None = None,  # Optional cataloged project:// URI; inherits default_experiment
     profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on the run
     parent_run: str | None = None,  # The ID of the run that started this one, which run_created records
@@ -863,8 +863,7 @@ def _resolve_project_and_app(
     When ``project`` is omitted and ``app`` is a 5-segment ``app://org/team/env/proj/app_name``
     URI, derives the parent ``project://org/team/env/proj`` (preferring ``store.app(app)``'s
     ``project_uri`` when ``store`` is a ``SqliteStore``), validates it in ``catalog``, and
-    returns ``(project_record, app_instance_uri)``. Legacy 4-segment ``app://org/team/env/name``
-    URIs continue to resolve directly via ``read_project(catalog, app)``.
+    returns ``(project_record, app_instance_uri)``.
     """
     from provcat import UriError, parse
     from provevi import ProveviError, SqliteStore, read_project
@@ -933,11 +932,7 @@ def _resolve_project_and_app(
             raise RunSettingError(f"cannot read the project {derived_project} for app {canon_app}: {e}") from e
         return project_record, canon_app
 
-    try:
-        project_record = read_project(catalog, app)
-    except (ProveviError, ProvcatError) as e:
-        raise RunSettingError(f"cannot read the app {app}: {e}") from e
-    return project_record, None
+    raise RunSettingError(f"app {app!r} must be a 5-segment app://org/team/env/project/app_name URI")
 
 
 _RUN_ID = re.compile(r"run-\d{8}T\d{6}Z-[0-9a-f]{8}(?:\.[a-z0-9_-]{1,64}){0,2}")
@@ -961,10 +956,7 @@ async def _lineage(
     parent run, each if given, with the broker's decision for the experiment."""
     out: dict = {}
     if project_record is not None:
-        if project_record.uri.startswith("project://"):
-            out.update(project=project_record.uri, project_sha256=project_record.sha256)
-        else:
-            out.update(app=project_record.uri, app_sha256=project_record.sha256)
+        out.update(project=project_record.uri, project_sha256=project_record.sha256)
     if app_instance_uri is not None:
         out["app_instance"] = app_instance_uri
     if profile_pin is not None:
@@ -991,18 +983,14 @@ async def _lineage(
                 pinned = await _off_loop(read_experiment, catalog, experiment)
             except (ProveviError, ProvcatError, OSError) as e:  # OSError from a store or a hook outside provcat
                 raise RunSettingError(f"cannot pin the experiment {experiment}: {e}") from e
-            exp_owner = pinned.experiment.project or pinned.experiment.app
+            exp_owner = pinned.experiment.project
             if project_record is not None and exp_owner is not None and exp_owner != project_record.uri:
-                owner_noun = "app" if project_record.uri.startswith("app://") else "project"
                 raise RunSettingError(
-                    f"experiment {experiment} belongs to {owner_noun} {exp_owner}, not {project_record.uri}"
+                    f"experiment {experiment} belongs to project {exp_owner}, not {project_record.uri}"
                 )
             out.update(experiment=experiment, experiment_pin=pinned.pin, experiment_sha256=pinned.sha256)
             if exp_owner is not None:
-                if exp_owner.startswith("project://"):
-                    out["experiment_project"] = exp_owner
-                else:
-                    out["experiment_app"] = exp_owner
+                out["experiment_project"] = exp_owner
             if pinned.experiment.type is not None:
                 out["experiment_type"] = pinned.experiment.type
     if parent_run is not None:
@@ -1115,7 +1103,7 @@ async def _steps(
     cancelled_opening: bool = False,
 ) -> tuple[RunOutcome, BaseException | None]:
     """Run staging, backend execution, verification, output collection, and run sealing."""
-    stager = stager or InProcessStager()
+    stager = stager or LocalBindStager()
     outcome = RunOutcome(ctx.run_id, "failed", ctx.folder, Bundle(ctx.folder))
     error = None
     run = None

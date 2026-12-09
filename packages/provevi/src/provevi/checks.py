@@ -81,6 +81,8 @@ def _files(folder: Path) -> tuple[set[str], list[str]]:
     read. Links to folders are not followed."""
     present: set[str] = set()
     problems: list[str] = []
+    if folder.is_symlink():
+        return present, [f"{folder.name} is a symlink"]
     if not folder.is_dir():
         return present, problems
 
@@ -287,6 +289,8 @@ def bundle_pin(
     if given:
         return given
     record = run_folder / "bundle.json"
+    if record.is_symlink():
+        raise EvidenceError("bundle.json is a symlink")
     if not record.exists():
         return None
     try:

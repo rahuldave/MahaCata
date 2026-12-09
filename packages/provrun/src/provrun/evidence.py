@@ -174,12 +174,6 @@ class EvidenceRecorder:
         self._prev: str | None = None
         self._lock = threading.Lock()
 
-    @property
-    def payloads(self):
-        """The payload store of a file store's writer, kept for callers of
-        earlier versions. Use ``writer.get_payload`` instead."""
-        return getattr(self.writer, "payloads", None)
-
     def _fail(self, message: str) -> None:
         """Record an evidence problem, raising EvidenceError in strict mode or warning in lenient mode."""
         self.problems.append(message)

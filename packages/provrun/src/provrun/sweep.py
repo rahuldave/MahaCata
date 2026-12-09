@@ -426,7 +426,7 @@ class SweepSpec:
     settings: RunSettings  # Common run settings (org, domain, env, actor, mode, bundle_scheme, store)
     setups: tuple[SweepSetup, ...]  # Expanded agent setups to evaluate
     questions: tuple[SweepQuestion, ...]  # Question DAG nodes
-    app: str | None = None  # Optional legacy app:// URI
+    app: str | None = None  # Optional 5-segment app:// URI
     experiment: str | None = None  # Optional experiment:// URI
     telemetry: dict[str, Any] | None = None  # Optional telemetry narrowing section
     skip_existing: bool = True  # Reuse matching completed runs from SqliteStore when True
@@ -472,6 +472,13 @@ class SweepSpec:
             if not isinstance(app, str) or not app.startswith("app://"):
                 raise RunFileError(f"{where}: app must be an app:// URI")
             check_uri(app, f"{where}: app")
+            from provcat import parse as parse_uri
+
+            parsed_app = parse_uri(app)
+            if parsed_app.selector is not None or "?" in app:
+                raise RunFileError(f"{where}: app must not carry a ?at= selector")
+            if not parsed_app.authority or len(parsed_app.segments) != 4:
+                raise RunFileError(f"{where}: app must be a 5-segment app://org/team/env/project/app_name URI")
         project = doc.get("project")
         if project is not None:
             if not isinstance(project, str) or not project.startswith("project://"):
@@ -755,7 +762,7 @@ def _find_existing_cell_run(
     elif canon_app is not None:
         from provcat import UriError, parse
 
-        canon_project = canon_app
+        canon_project = None
         try:
             parsed_app = parse(canon_app)
             if parsed_app.scheme == "app" and parsed_app.authority and len(parsed_app.segments) == 4:
@@ -965,7 +972,7 @@ async def run_sweep(
     mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
     bundle_scheme: str | None = None,  # Optional bundle scheme override
     policy: Any = None,  # Optional operator TelemetryPolicy or file path
-    app: str | None = None,  # Optional legacy or 5-segment app:// URI override
+    app: str | None = None,  # Optional 5-segment app:// URI override
     project: str | None = None,  # Optional cataloged project:// URI override
     profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on sweep runs
     skip_existing: bool | None = None,  # Override spec.skip_existing when not None

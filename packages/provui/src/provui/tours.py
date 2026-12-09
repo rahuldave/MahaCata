@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from provevi.apps import AppManifest
 from provevi.projects import ProjectManifest
 
 __all__ = [
@@ -13,9 +12,7 @@ __all__ = [
     "TourEntry",
     "get_tour",
     "list_tours",
-    "tour_app_uri",
     "tour_project_uri",
-    "tour_to_app_manifest",
     "tour_to_project_manifest",
 ]
 
@@ -43,7 +40,6 @@ class TourEntry:
             "kind": self.kind,
             "app_kind": self.app_kind,
             "default_project_uri": tour_project_uri(self),
-            "default_app_uri": tour_app_uri(self),
             "package": self.package,
             "script": self.script,
             "supports_online": self.supports_online,
@@ -140,20 +136,6 @@ def get_tour(
     return _BY_ID.get(tour_id)
 
 
-def tour_app_uri(
-    entry: TourEntry,  # Allowlisted tutorial or tour entry
-    *,
-    org: str = "mahacata",  # Catalog org segment
-    team: str = "tours",  # Catalog team segment
-    env: str = "dev",  # Catalog environment segment
-) -> str:  # Logical app:// URI for this tutorial or tour
-    """Build the logical ``app://`` URI for a MahaCata tutorial or tour."""
-    for label, value in (("org", org), ("team", team), ("env", env)):
-        if not isinstance(value, str) or not _APP_SEGMENT_RE.fullmatch(value):
-            raise ValueError(f"invalid {label} segment {value!r}; expected lowercase letters, digits, '-' or '_'")
-    return f"app://{org}/{team}/{env}/{entry.id}"
-
-
 def tour_project_uri(
     entry: TourEntry,  # Allowlisted tutorial or tour entry
     *,
@@ -175,21 +157,6 @@ def tour_to_project_manifest(
 ) -> ProjectManifest:  # Validated ProjectManifest describing this tutorial or tour
     """Build the ``ProjectManifest`` for a MahaCata tutorial or tour."""
     return ProjectManifest(
-        kind=entry.app_kind,
-        description=f"{entry.title}: {entry.summary}",
-        owner=owner,
-        entrypoint=entry.script,
-        supports_online=entry.supports_online,
-    )
-
-
-def tour_to_app_manifest(
-    entry: TourEntry,  # Allowlisted tutorial or tour entry
-    *,
-    owner: str = "mahacata",  # Owning team or actor email written to app.yaml
-) -> AppManifest:  # Validated AppManifest describing this tutorial or tour
-    """Build the ``app.yaml`` manifest for a MahaCata tutorial or tour."""
-    return AppManifest(
         kind=entry.app_kind,
         description=f"{entry.title}: {entry.summary}",
         owner=owner,

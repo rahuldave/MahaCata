@@ -386,19 +386,19 @@ def test_sweep_spec_validation_and_topological_sort(tmp_path: Path) -> None:
     with pytest.raises(RunFileError, match="invalid YAML"):
         SweepSpec.load(bad_yaml)
 
-    # Top-level models cartesian expansion with valid experiment and app URIs
+    # Top-level models cartesian expansion with valid experiment and 5-segment app URIs
     expanded = SweepSpec.from_dict(
         {
             "run": base_run,
             "experiment": "experiment://a/d/dev/qa",
-            "app": "app://a/d/dev/my-app",
+            "app": "app://a/d/dev/my-proj/my-app",
             "models": ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4"],
             "setups": [{"name": "base", "backend": "litellm"}],
             "questions": valid_q,
         }
     )
     assert [s.name for s in expanded.setups] == ["base-openai-gpt-4o-mini", "base-anthropic-claude-sonnet-4"]
-    assert expanded.experiment == "experiment://a/d/dev/qa" and expanded.app == "app://a/d/dev/my-app"
+    assert expanded.experiment == "experiment://a/d/dev/qa" and expanded.app == "app://a/d/dev/my-proj/my-app"
 
 
 def test_sweep_dag_gap_fill_judge_and_cli_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
@@ -723,17 +723,17 @@ def test_sweep_dag_gap_fill_judge_and_cli_end_to_end(tmp_path: Path, monkeypatch
                 is None
             )
 
-        # Unregistered app in run_sweep falls back cleanly on default_experiment lookup, then raises RunSettingError.
+        # Unregistered 5-segment app in run_sweep falls back on default_experiment lookup, then raises RunSettingError.
         app_spec = SweepSpec.from_dict(
             {
                 "run": {"org": "acme", "domain": "eval", "env": "dev", "actor": "alice@example.com"},
-                "app": "app://acme/eval/dev/missing-app",
+                "app": "app://acme/eval/dev/missing-proj/missing-app",
                 "setups": [{"name": "app-s", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
                 "questions": [{"id": "ap1", "prompt": "App", "mock_response": "app ok"}],
                 "skip_existing": False,
             }
         )
-        with pytest.raises(RunSettingError, match="missing-app"):
+        with pytest.raises(RunSettingError, match="missing-proj|missing-app"):
             run_sweep_sync(app_spec, catalog=Catalog({}), runs_root=runs_root, store=store)
 
         orig_read_run = store.read_run

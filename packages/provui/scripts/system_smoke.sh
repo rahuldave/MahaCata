@@ -98,11 +98,11 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
     health = c.get("/api/v1/system/health", headers=hdrs).json()
     assert health["phase"] == 5 and health["executions_configured"] is True
 
-    # 2. Catalog, Apps, Experiments & Diff
+    # 2. Catalog, Projects, Experiments & Diff
     assert c.get("/api/v1/catalog/config", headers=hdrs).status_code == 200
     assert c.get("/api/v1/catalog/items", headers=hdrs).status_code == 200
-    apps = c.get("/api/v1/apps", headers=hdrs).json()["apps"]
-    assert len(apps) >= 7
+    projects = c.get("/api/v1/projects", headers=hdrs).json()["projects"]
+    assert len(projects) >= 7
     exps = c.get("/api/v1/experiments", headers=hdrs).json()["experiments"]
     assert len(exps) >= 3
 
@@ -110,13 +110,13 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
     v1 = c.post("/api/v1/experiments", json={
         "uri": exp_uri, "kind": "agent-eval", "description": "v1",
         "inputs": ["data://acme/demo/dev/reports/revenue-q4.txt"],
-        "metrics": ["accuracy"], "app": "app://acme/risk/dev/revenue-assistant", "type": "revenue-qa",
+        "metrics": ["accuracy"], "project": "project://acme/risk/dev/revenue-assistant", "type": "revenue-qa",
     }, headers=hdrs)
     assert v1.status_code == 200, v1.text
     v2 = c.post("/api/v1/experiments", json={
         "uri": exp_uri, "kind": "agent-eval", "description": "v2",
         "inputs": ["data://acme/demo/dev/reports/revenue-q4.txt"],
-        "metrics": ["accuracy", "f1"], "app": "app://acme/risk/dev/revenue-assistant", "type": "revenue-qa",
+        "metrics": ["accuracy", "f1"], "project": "project://acme/risk/dev/revenue-assistant", "type": "revenue-qa",
     }, headers=hdrs)
     assert v2.status_code == 200, v2.text
     diff = c.get("/api/v1/experiments/diff", params={"left_pin": v1.json()["pin"], "right_pin": v2.json()["pin"]}, headers=hdrs)
@@ -125,7 +125,7 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
     # 3. Out-of-process Run launch, SSE, Rerun-spec, Agents
     payload = {
         "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "smoke@example.com", "bundle_scheme": "run"},
-        "app": "app://acme/risk/dev/revenue-assistant",
+        "project": "project://acme/risk/dev/revenue-assistant",
         "experiment": exp_uri,
         "agent": {
             "name": "smoke-agent", "backend": "litellm", "model": "gpt-4o-mini",
@@ -217,7 +217,7 @@ with httpx.Client(base_url=base, timeout=30.0) as c:
 
     # 6. Real repository walkthrough tour execution
     tr = c.post("/api/v1/tours/provcat-tutorial/run", json={"online": False}, headers=hdrs)
-    assert tr.status_code == 202 and tr.json()["execution"]["app_uri"] == "app://acme/tours/dev/provcat-tutorial"
+    assert tr.status_code == 202 and tr.json()["execution"]["app_uri"] == "project://acme/tours/dev/provcat-tutorial"
     teid = tr.json()["execution_id"]
     for _ in range(120):
         tj = c.get(f"/api/v1/executions/{teid}", headers=hdrs).json()["execution"]

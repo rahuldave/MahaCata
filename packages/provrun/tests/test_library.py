@@ -400,7 +400,7 @@ def test_the_recorder_payloads_work_with_the_sqlite_store(tmp_path):
 
     r = EvidenceRecorder("run-x", "t", tmp_path / "evidence", store=SqliteStore(tmp_path / "e.db"))
     digest = r.writer.put_payload(b"x")
-    assert r.payloads.get(digest) == b"x"
+    assert r.writer.get_payload(digest) == b"x"
 
 
 def test_provr_show_reads_from_the_store(tmp_path, runs, docs, capsys):

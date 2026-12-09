@@ -69,7 +69,7 @@ The classes below are the whole design. The phases build some of them now and le
 | `Importer` | Turns another system's trace into evidence events, with a confidence level. | PydanticAI messages only |
 | `Resolver` | Pins a URI and makes a snapshot. `ProvcatResolver` calls provcat. | Yes |
 | `Broker` and `Grant` | Decide access for one URI and one mode. `StubBroker` checks an allow list. | Stub |
-| `Stager` | Makes granted files visible to the agent. | `InProcessStager` |
+| `Stager` | Makes granted files visible to the agent. | `LocalBindStager` |
 | `RunSpec` | Lists the staged inputs, the input, output and scratch folders, and the environment of one run. The limits are in `AgentSpec`. | Yes |
 | `AgentSpec` | The portable agent description. | Yes |
 | `Backend` | Runs an agent spec. | LiteLLM and PydanticAI |
@@ -170,7 +170,7 @@ When this plan was written, the provcat cache kept one path for each store and k
 ### Phase 3: specs, stager and backends
 
 1. Write `AgentSpec` and `RunSpec` as dataclasses that convert to JSON and back.
-2. Write `InProcessStager`. It copies each snapshot into the input folder of the run, with a copy-on-write clone where the disk has one. The PydanticAI backend mounts that folder read-only at `/input`, and the output folder writable at `/output`. A clone shares no inode with the snapshot, so a change in one run cannot reach the snapshot that other runs use.
+2. Write `LocalBindStager`. It copies each snapshot into the input folder of the run, with a copy-on-write clone where the disk has one. The PydanticAI backend mounts that folder read-only at `/input`, and the output folder writable at `/output`. A clone shares no inode with the snapshot, so a change in one run cannot reach the snapshot that other runs use.
 3. Write the `Backend` interface with `start`, `poll`, `stream`, `cancel` and `result`, all asynchronous.
 4. Write `LiteLLMBackend` for one text call or one multimodal call.
 5. Write `PydanticAIBackend`, with the filesystem toolset and `grep_file`.
