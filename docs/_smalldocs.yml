@@ -74,6 +74,7 @@ website:
         contents:
           - provui.md
           - app-integration.md
+          - benefits-navigator-tour.md
       - section: Reference
         contents: api/*
 
