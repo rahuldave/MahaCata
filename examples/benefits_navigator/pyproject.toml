@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mahacata-benefits-navigator"
+version = "0.1.0"
+description = "Reference external web application running on MahaCata over provclient and WorkflowBackend"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.162.0",
+    "httpx>=0.28.1",
+    "provclient",
+    "pydantic>=2.0.0",
+]
+
+[project.entry-points."provrun.workflows"]
+benefits_v1 = "benefits_navigator.workflow:benefits_v1"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/benefits_navigator"]

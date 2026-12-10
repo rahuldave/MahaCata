@@ -73,6 +73,7 @@ website:
       - section: provui
         contents:
           - provui.md
+          - app-integration.md
       - section: Reference
         contents: api/*
 
