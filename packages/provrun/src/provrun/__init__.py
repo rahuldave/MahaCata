@@ -24,6 +24,14 @@ from .access import (
     StubBroker,
 )
 from .backends import Backend
+from .backends.workflow import (
+    WorkflowBackend,
+    WorkflowContext,
+    WorkflowResult,
+    list_workflows,
+    load_workflow,
+    resolve_workflow_name,
+)
 from .context import RunContext, current_run, default_runs_root, find_run
 from .cost import BUNDLED_MODEL_PRICES, estimate_call_cost, extract_usage_details, lookup_model_prices
 from .errors import ProvrunError, RunFileError, RunNotFound, RunSettingError
@@ -180,6 +188,9 @@ __all__ = [
     "SweepSpec",
     "TERMINAL_EXECUTION_STATUSES",
     "VALID_CREDENTIAL_SCHEMES",
+    "WorkflowBackend",
+    "WorkflowContext",
+    "WorkflowResult",
     "build_rerun_spec",
     "build_sweep_dag",
     "build_worker_env",
@@ -195,6 +206,8 @@ __all__ = [
     "lint_sweep_spec",
     "list_agents",
     "list_models",
+    "list_workflows",
+    "load_workflow",
     "lookup_model_prices",
     "make_child_run_id",
     "new_execution_id",
@@ -204,6 +217,7 @@ __all__ = [
     "read_agent",
     "read_events",
     "read_model",
+    "resolve_workflow_name",
     "run_agent",
     "run_file",
     "run_file_sync",

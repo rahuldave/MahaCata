@@ -17,6 +17,7 @@ resolution-markers = [
 members = [
     "mahacata",
     "provcat",
+    "provclient",
     "provevi",
     "provrun",
     "provui",
@@ -2159,6 +2160,7 @@ source = { virtual = "." }
 default-groups = "all"
 dependencies = [
     { name = "provcat" },
+    { name = "provclient" },
     { name = "provevi", extra = ["mlflow"] },
     { name = "provrun", extra = ["litellm", "otlp", "pydantic-ai"] },
     { name = "provui" },
@@ -2196,6 +2198,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "provcat", editable = "packages/provcat" },
+    { name = "provclient", editable = "packages/provclient" },
     { name = "provevi", extras = ["mlflow"], editable = "packages/provevi" },
     { name = "provrun", extras = ["litellm", "otlp", "pydantic-ai"], editable = "packages/provrun" },
     { name = "provui", editable = "packages/provui" },
@@ -3378,6 +3381,17 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.3" },
 ]
 provides-extras = ["gcs", "azure", "hf", "fs"]
+
+[[package]]
+name = "provclient"
+version = "0.1.0"
+source = { editable = "packages/provclient" }
+dependencies = [
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "httpx", specifier = ">=0.28.1" }]
 
 [[package]]
 name = "provevi"

@@ -11,6 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -492,6 +493,36 @@ def _open_worker_catalog(catalog_config: str | None, catalog_cache: Path | None)
     return cat
 
 
+def _artifact_rel_paths(outcome: Any) -> list[str]:
+    """Extract safe relative paths under output/ from RunOutcome.artifacts without host paths."""
+    out: list[str] = []
+    seen: set[str] = set()
+    raw_arts = getattr(outcome, "artifacts", None) or ()
+    run_id = getattr(outcome, "run_id", None)
+    run_marker = f"/{run_id}/output/" if isinstance(run_id, str) and run_id else None
+    folder = getattr(outcome, "folder", None)
+    out_dir = (Path(folder) / "output").resolve() if folder is not None else None
+    for art in raw_arts:
+        rel: str | None = None
+        art_path = getattr(art, "path", None)
+        if out_dir is not None and isinstance(art_path, Path) and not art_path.is_symlink():
+            try:
+                rel = art_path.resolve().relative_to(out_dir).as_posix()
+            except ValueError:
+                rel = None
+        if rel is None:
+            uri = getattr(art, "uri", None)
+            if isinstance(uri, str):
+                if run_marker is not None and run_marker in uri:
+                    rel = uri.split(run_marker, 1)[1].lstrip("/")
+                elif "/output/" in uri:
+                    rel = uri.rsplit("/output/", 1)[1].lstrip("/")
+        if rel and not rel.startswith("/") and ".." not in Path(rel).parts and rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out
+
+
 def _finish_execution(
     exec_store: ExecutionStore,
     execution_id: str,
@@ -502,6 +533,7 @@ def _finish_execution(
     run_ids: tuple[str, ...] | list[str] | None = None,
     result: Any = None,
     error_message: str | None = None,
+    artifacts: Iterable[str] | None = None,
 ) -> None:
     """Atomically finalize an execution in executions.db before sealing its event stream."""
     kwargs: dict[str, Any] = {
@@ -516,7 +548,13 @@ def _finish_execution(
     updated, transitioned = exec_store.transition_status(execution_id, status, **kwargs)
     if transitioned:
         first_rid = updated.run_ids[0] if updated is not None and updated.run_ids else None
-        _append_done_if_missing(stream_path, status=status, run_id=first_rid, exit_code=exit_code)
+        _append_done_if_missing(
+            stream_path,
+            status=status,
+            run_id=first_rid,
+            exit_code=exit_code,
+            artifacts=artifacts,
+        )
 
 
 async def _execute_run_job(args: argparse.Namespace) -> int:
@@ -546,6 +584,7 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         )
         return 1
     parent_run: str | None = spec_doc.get("parent_run")
+    session_id: str | None = spec_doc.get("session_id")
     live_level: str | None = spec_doc.get("live_level")
     profile_pin: str | None = (
         spec_doc.get("profile_pin") or getattr(rf.settings, "profile_pin", None) or getattr(rf, "profile_pin", None)
@@ -594,6 +633,8 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         run_kwargs["profile_pin"] = profile_pin
     if surface:
         run_kwargs["surface"] = surface
+    if session_id:
+        run_kwargs["session_id"] = session_id
     if spec_doc.get("external_facing"):
         run_kwargs["external_facing"] = True
     if os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or rf.app:
@@ -668,6 +709,7 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         run_ids=(outcome.run_id,),
         result=result_summary,
         error_message=result_summary["error"],
+        artifacts=_artifact_rel_paths(outcome),
     )
     return 0 if final_status == "completed" else 1
 

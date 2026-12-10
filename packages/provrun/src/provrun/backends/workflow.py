@@ -1,0 +1,370 @@
+"""Deterministic workflow backend executing allowlisted ``provrun.workflows`` callables.
+
+``WorkflowBackend`` runs deterministic Python domain workflows registered under
+the ``provrun.workflows`` entry-point group (or an explicit registry passed to
+``WorkflowBackend(workflows=...)``). Arbitrary module paths from user requests
+are never imported.
+
+Each workflow receives a ``WorkflowContext`` with path-confined helpers over
+staged read-only ``/input`` and writable ``/output`` folders plus ``step()`` /
+``async_step()`` for recording hash-chained ``tool_called`` evidence events.
+Structured return values are written to ``/output/response.json`` alongside
+``/output/response.txt``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import re
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from importlib.metadata import entry_points
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any
+
+from ..errors import RunSettingError
+from . import InProcessBackend, RunResult
+
+if TYPE_CHECKING:
+    from ..context import RunContext
+    from ..spec import AgentSpec, RunSpec, StagedInput
+
+__all__ = [
+    "WorkflowBackend",
+    "WorkflowContext",
+    "WorkflowResult",
+    "list_workflows",
+    "load_workflow",
+    "resolve_workflow_name",
+]
+
+_WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_WORKFLOW_FN = Callable[["WorkflowContext"], Any]
+
+
+def _reject_nonfinite(constant: str) -> Any:
+    """Reject non-standard NaN and Infinity tokens when parsing JSON."""
+    raise ValueError(f"non-standard JSON constant {constant!r} is not allowed")
+
+
+def _loads_strict_json(text: str) -> Any:
+    """Parse strict RFC 8259 JSON, rejecting NaN and Infinity constants."""
+    return json.loads(text, parse_constant=_reject_nonfinite)
+
+
+def resolve_workflow_name(
+    agent: AgentSpec,  # AgentSpec configuring the workflow name via model or settings['workflow']
+) -> str:  # Validated allowlisted workflow name without any 'workflow:' prefix
+    """Resolve and validate the workflow identifier from ``agent.settings['workflow']`` and ``agent.model``."""
+    settings = agent.settings if isinstance(agent.settings, Mapping) else {}
+    has_setting = "workflow" in settings
+    settings_wf: str | None = None
+    if has_setting:
+        raw_setting = settings.get("workflow")
+        if not isinstance(raw_setting, str) or not raw_setting.strip():
+            raise RunSettingError("workflow backend: settings['workflow'] must be a non-empty string")
+        settings_wf = raw_setting.strip().removeprefix("workflow:").strip()
+        if not _WORKFLOW_NAME_RE.fullmatch(settings_wf):
+            raise RunSettingError(
+                f"invalid workflow name {raw_setting!r}; expected [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}"
+            )
+
+    raw_model = agent.model.strip() if isinstance(agent.model, str) else ""
+    if raw_model.startswith("model://"):
+        if settings_wf is not None:
+            raise RunSettingError("workflow backend: settings['workflow'] cannot override a cataloged model:// URI")
+        raise RunSettingError("workflow backend: model:// URI must be resolved before calling resolve_workflow_name")
+    if raw_model.startswith("workflow:"):
+        model_wf = raw_model.removeprefix("workflow:").strip()
+        if not model_wf or not _WORKFLOW_NAME_RE.fullmatch(model_wf):
+            raise RunSettingError(f"invalid workflow name {raw_model!r}; expected [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}")
+        if settings_wf is not None and settings_wf != model_wf:
+            raise RunSettingError(
+                f"workflow backend: settings['workflow'] ({settings_wf!r}) conflicts with agent.model ({raw_model!r})"
+            )
+        return model_wf
+    if settings_wf is not None:
+        return settings_wf
+    if not raw_model or not _WORKFLOW_NAME_RE.fullmatch(raw_model):
+        raise RunSettingError(f"invalid workflow name {raw_model!r}; expected [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}")
+    return raw_model
+
+
+def _safe_rel_path(root: Path, rel_path: str, *, label: str) -> Path:
+    """Resolve rel_path strictly inside root, refusing absolute paths, traversal and symlink escapes."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        raise ValueError(f"{label} path must be a non-empty relative path")
+    clean = rel_path.strip()
+    if clean.startswith("/") or clean.startswith("\\") or "\x00" in clean:
+        raise ValueError(f"{label} path {rel_path!r} must be a relative path without NUL bytes")
+    rel = Path(clean)
+    if any(part in ("", ".", "..") for part in rel.parts):
+        raise ValueError(f"{label} path {rel_path!r} contains disallowed traversal segment")
+    resolved_root = root.resolve()
+    candidate = root / rel
+    # Walk every existing path component to reject symlinks escaping root.
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"{label} path {rel_path!r} traverses a symlink")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(resolved_root) or resolved == resolved_root:  # pragma: no cover - defensive guard
+        raise ValueError(f"{label} path {rel_path!r} escapes {label} directory")
+    return resolved
+
+
+@dataclass(frozen=True)
+class WorkflowResult:
+    """Structured result returned by a deterministic workflow callable."""
+
+    text: str  # Human-readable summary written to /output/response.txt
+    data: dict[str, Any] | list[Any] | None = None  # Optional JSON payload written to /output/response.json
+    usage: dict[str, int] = field(default_factory=dict)  # Optional counters recorded on sandbox_completed
+
+
+class WorkflowContext:
+    """Execution context passed to deterministic ``WorkflowBackend`` callables.
+
+    Provides path-confined read/write helpers over ``/input`` and ``/output`` and
+    hash-chained ``step()`` / ``async_step()`` evidence recording.
+    """
+
+    def __init__(
+        self,
+        ctx: RunContext,  # Active provrun RunContext owning the evidence recorder and broker
+        agent: AgentSpec,  # AgentSpec configuring the workflow name, prompt and settings
+        run: RunSpec,  # Staged inputs and confined local run folders
+    ) -> None:
+        self._ctx = ctx
+        self._agent = agent
+        self._run = run
+        self.run_id: str = run.run_id  # Unique provrun run identifier
+        self.agent_name: str = agent.name  # Agent name from AgentSpec
+        self.prompt: str = agent.prompt  # User prompt or JSON-serialized request payload
+        self.instructions: str = agent.instructions  # Optional workflow instructions
+        self.settings: Mapping[str, Any] = MappingProxyType(dict(agent.settings))  # Non-secret workflow settings
+        self.input_dir: Path = run.input_dir  # Staged read-only input folder
+        self.output_dir: Path = run.output_dir  # Writable output folder collected into artifacts
+        self.scratch_dir: Path = run.scratch_dir  # Writable scratch folder excluded from artifacts
+        self.skills_dir: Path | None = run.skills_dir  # Optional staged read-only skills folder
+        self.inputs: tuple[StagedInput, ...] = tuple(run.inputs)  # Staged input descriptors
+        self._env: Mapping[str, str] = MappingProxyType(dict(run.env))
+
+    @property
+    def env(self) -> Mapping[str, str]:  # Read-only view of host-leased environment variables
+        """Return a read-only mapping of leased environment variables (excluded from repr/evidence)."""
+        return self._env
+
+    def __repr__(self) -> str:
+        """Return a safe representation that never exposes leased environment variables."""
+        return f"WorkflowContext(run_id={self.run_id!r}, agent_name={self.agent_name!r})"
+
+    def input_path(
+        self,
+        rel_path: str,  # Relative file path under the staged /input directory
+    ) -> Path:  # Resolved Path confined inside input_dir
+        """Resolve a relative path strictly inside ``input_dir``."""
+        return _safe_rel_path(self.input_dir, rel_path, label="input")
+
+    def read_input_bytes(
+        self,
+        rel_path: str,  # Relative file path under the staged /input directory
+    ) -> bytes:  # Raw bytes of the staged input file
+        """Read bytes from a path-confined staged file under ``input_dir``."""
+        return self.input_path(rel_path).read_bytes()
+
+    def read_input_text(
+        self,
+        rel_path: str,  # Relative file path under the staged /input directory
+        *,
+        encoding: str = "utf-8",  # Character encoding used to decode the file
+    ) -> str:  # Decoded text content of the staged input file
+        """Read UTF-8 text from a path-confined staged file under ``input_dir``."""
+        return self.input_path(rel_path).read_text(encoding=encoding)
+
+    def output_path(
+        self,
+        rel_path: str,  # Relative file path under the run's /output directory
+    ) -> Path:  # Resolved Path confined inside output_dir
+        """Resolve a relative path strictly inside ``output_dir``."""
+        return _safe_rel_path(self.output_dir, rel_path, label="output")
+
+    def write_output_text(
+        self,
+        rel_path: str,  # Relative file path under /output (for example response.txt)
+        text: str,  # UTF-8 text written to the artifact file
+    ) -> Path:  # Written artifact Path inside output_dir
+        """Write UTF-8 text to a path-confined file under ``output_dir``."""
+        target = self.output_path(rel_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        return target
+
+    def write_output_json(
+        self,
+        rel_path: str,  # Relative file path under /output (for example response.json)
+        data: Any,  # JSON-serializable object written with UTF-8 encoding
+    ) -> Path:  # Written artifact Path inside output_dir
+        """Write formatted UTF-8 JSON to a path-confined file under ``output_dir``."""
+        payload = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+        return self.write_output_text(rel_path, payload)
+
+    def _authorize_step(self, name: str) -> None:
+        """Enforce broker tool authorization (and ProfilePolicy tool rules) before running a workflow step."""
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("workflow step name must be a non-empty string")
+        broker = getattr(self._ctx, "broker", None)
+        auth_fn = getattr(broker, "authorize_tool", None)
+        if callable(auth_fn):
+            grant = auth_fn(self._ctx, name.strip())
+            self._ctx.broker.record(self._ctx, grant, purpose="workflow_step")
+
+    def step(
+        self,
+        name: str,  # Step or logical tool name recorded on tool_called
+        args: Mapping[str, Any],  # JSON-serializable step input summary recorded in evidence
+        fn: Callable[[], Any],  # Synchronous zero-arg callable computing the step output
+    ) -> Any:  # Return value produced by fn()
+        """Run one synchronous workflow step and record a hash-chained ``tool_called`` evidence event."""
+        self._authorize_step(name)
+        clean_name = name.strip()
+        clean_args = dict(args)
+        with self._ctx.recorder.step("tool_called", "WorkflowBackend", data={"tool": clean_name}) as ev_step:
+            result = fn()
+            ev_step.payload = json.dumps({"args": clean_args, "result": result}, default=str, ensure_ascii=False)
+        return result
+
+    async def async_step(
+        self,
+        name: str,  # Step or logical tool name recorded on tool_called
+        args: Mapping[str, Any],  # JSON-serializable step input summary recorded in evidence
+        coro_fn: Callable[[], Awaitable[Any]],  # Async zero-arg callable computing the step output
+    ) -> Any:  # Return value produced by awaiting coro_fn()
+        """Run one async workflow step and record a hash-chained ``tool_called`` evidence event."""
+        self._authorize_step(name)
+        clean_name = name.strip()
+        clean_args = dict(args)
+        with self._ctx.recorder.step("tool_called", "WorkflowBackend", data={"tool": clean_name}) as ev_step:
+            result = await coro_fn()
+            ev_step.payload = json.dumps({"args": clean_args, "result": result}, default=str, ensure_ascii=False)
+        return result
+
+
+def list_workflows() -> dict[str, str]:  # Mapping of registered workflow name -> entry-point value
+    """List deterministic workflow callables registered under the ``provrun.workflows`` entry-point group."""
+    return {ep.name: ep.value for ep in entry_points(group="provrun.workflows")}
+
+
+def load_workflow(
+    name: str,  # Registered workflow name from provrun.workflows or explicit registry
+    *,
+    registry: Mapping[str, _WORKFLOW_FN] | None = None,  # Optional explicit in-memory workflow registry
+) -> _WORKFLOW_FN:  # Resolved workflow callable accepting WorkflowContext
+    """Resolve an allowlisted workflow callable by name without importing arbitrary module paths."""
+    if not isinstance(name, str) or not _WORKFLOW_NAME_RE.fullmatch(name.strip()):
+        raise RunSettingError(f"invalid workflow name {name!r}; expected [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}")
+    clean = name.strip()
+    if registry is not None and clean in registry:
+        fn = registry[clean]
+        if not callable(fn):
+            raise RunSettingError(f"workflow {clean!r} in registry is not callable")
+        return fn
+    eps = {ep.name: ep for ep in entry_points(group="provrun.workflows")}
+    if clean not in eps:
+        known = sorted(set(eps) | (set(registry) if registry else set()))
+        raise RunSettingError(
+            f"unknown workflow {clean!r}; register it under the 'provrun.workflows' entry-point group "
+            f"(known: {', '.join(known) if known else 'none'})"
+        )
+    loaded = eps[clean].load()
+    if not callable(loaded):
+        raise RunSettingError(f"workflow entry point {clean!r} did not load a callable")
+    return loaded
+
+
+def _normalize_workflow_output(raw: Any) -> WorkflowResult:
+    """Normalize a workflow callable's return value into a WorkflowResult."""
+    if isinstance(raw, WorkflowResult):
+        return raw
+    if isinstance(raw, (dict, list)):
+        text_summary: str
+        if isinstance(raw, dict):
+            for key in ("summary", "answer", "text", "message"):
+                val = raw.get(key)
+                if isinstance(val, str) and val.strip():
+                    text_summary = val
+                    break
+            else:
+                text_summary = json.dumps(raw, indent=2, ensure_ascii=False, sort_keys=True)
+        else:
+            text_summary = json.dumps(raw, indent=2, ensure_ascii=False, sort_keys=True)
+        return WorkflowResult(text=text_summary, data=raw)
+    if isinstance(raw, str):
+        return WorkflowResult(text=raw, data=None)
+    raise TypeError(f"workflow must return WorkflowResult, dict, list or str; got {type(raw).__name__}")
+
+
+class WorkflowBackend(InProcessBackend):
+    """Deterministic backend executing allowlisted Python workflows with full hash-chained evidence."""
+
+    name = "workflow"
+
+    def __init__(
+        self,
+        *,
+        workflows: Mapping[str, _WORKFLOW_FN] | None = None,  # Optional explicit in-memory workflow registry
+    ) -> None:
+        self._workflows = dict(workflows) if workflows is not None else None
+
+    async def execute(
+        self,
+        ctx: RunContext,  # Active RunContext receiving tool_called and prompt_rendered events
+        agent: AgentSpec,  # AgentSpec naming the workflow via settings['workflow'] or model
+        run: RunSpec,  # Staged inputs and local output/scratch folders
+    ) -> RunResult:  # RunResult with response text and optional usage counters
+        """Execute an allowlisted workflow callable and persist response.txt and response.json."""
+        wf_name = resolve_workflow_name(agent)
+        wf_fn = load_workflow(wf_name, registry=self._workflows)
+
+        wf_ctx = WorkflowContext(ctx, agent, run)
+        ctx.recorder.emit(
+            "prompt_rendered",
+            self.__class__.__name__,
+            refs=[i.uri for i in run.inputs],
+            payload={"workflow": wf_name, "prompt": agent.prompt, "settings": dict(agent.settings)},
+            data={"workflow": wf_name, "inputs": len(run.inputs)},
+        )
+
+        if inspect.iscoroutinefunction(wf_fn):
+            raw_out = await wf_fn(wf_ctx)
+        else:
+            raw_out = await asyncio.to_thread(wf_fn, wf_ctx)
+
+        result = _normalize_workflow_output(raw_out)
+        has_json_output = result.data is not None
+        json_output: Any = result.data
+        if agent.output_schema is not None:
+            import jsonschema
+
+            candidate: Any = result.data if result.data is not None else _loads_strict_json(result.text)
+            jsonschema.validate(instance=candidate, schema=agent.output_schema)
+            # Enforce strict RFC 8259 JSON (reject NaN/Infinity) before writing response.json.
+            json.dumps(candidate, allow_nan=False)
+            has_json_output = True
+            json_output = candidate
+        elif has_json_output:
+            json.dumps(json_output, allow_nan=False)
+
+        resp_txt = run.output_dir / "response.txt"
+        if not resp_txt.exists():
+            wf_ctx.write_output_text("response.txt", result.text)
+        if has_json_output:
+            resp_json = run.output_dir / "response.json"
+            if agent.output_schema is not None or not resp_json.exists():
+                wf_ctx.write_output_json("response.json", json_output)
+
+        return RunResult(result.text, 0.0, usage=dict(result.usage))

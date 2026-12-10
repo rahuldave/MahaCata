@@ -15,6 +15,7 @@ set allow-duplicate-recipes
 
 # Package sub-Justfiles for workspace members
 mod provcat 'packages/provcat/Justfile'
+mod provclient 'packages/provclient/Justfile'
 mod provrun 'packages/provrun/Justfile'
 mod provevi 'packages/provevi/Justfile'
 mod provui 'packages/provui/Justfile'

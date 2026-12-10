@@ -64,7 +64,7 @@ from .store import EvidenceStore, FileRunWriter, RunRecord, RunWriter
 __all__ = ["SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
 
 #: The schema version that this provevi writes.
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 _V1 = """
 CREATE TABLE provevi_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -314,6 +314,26 @@ DROP TABLE IF EXISTS provevi_apps
 """
 
 
+_V8 = """
+ALTER TABLE provevi_runs ADD COLUMN session_id TEXT;
+CREATE INDEX provevi_runs_session ON provevi_runs (session_id, started_at)
+"""
+
+
+def _v8_session_id(conn: sqlite3.Connection) -> None:
+    """Backfill session_id on provevi_runs from run_created events during v7 -> v8 migration."""
+    rows = conn.execute("SELECT run_id, line FROM provevi_events WHERE type = 'run_created'").fetchall()
+    for run_id, line in rows:
+        try:
+            event = EvidenceEvent.from_line(line)
+        except (ValueError, TypeError):
+            continue
+        raw_sid = _text(event.data.get("session_id"))
+        sid = raw_sid.strip() or None if raw_sid is not None else None
+        if sid is not None:
+            conn.execute("UPDATE provevi_runs SET session_id = ? WHERE run_id = ?", (sid, run_id))
+
+
 #: The steps that bring a schema to each version, from the one before it.
 #: Each is a list of statements, so a later step may hold a trigger. A step
 #: may also hold a function of the connection, which moves data and changes
@@ -326,6 +346,7 @@ MIGRATIONS = {
     5: [st.strip() for st in _V5.split(";") if st.strip()] + [_v5_run_kind_and_deps],
     6: [st.strip() for st in _V6.split(";") if st.strip()],
     7: [st.strip() for st in _V7.split(";") if st.strip()],
+    8: [st.strip() for st in _V8.split(";") if st.strip()] + [_v8_session_id],
 }
 
 #: The settings of a run kept in provevi_run_params, taken from run_created.
@@ -515,6 +536,8 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
         if isinstance(raw_deps, list) and raw_deps and all(isinstance(x, str) and x for x in raw_deps)
         else None
     )
+    raw_sid = _text(d.get("session_id"))
+    session_id = raw_sid.strip() or None if raw_sid is not None else None
     values = {"agent": agent, "mode": d.get("mode"), **{k: spec.get(k) for k in PARAMS if k in spec}}
     if ending is not None:
         status, ended_at = ending.type.removeprefix("run_"), ending.time
@@ -537,6 +560,7 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
             "actor": created.actor if created is not None else None,
             "mode": d.get("mode"),
             "parent_run": d.get("parent_run"),
+            "session_id": session_id,
             "run_kind": run_kind,
             "depends_on_runs": depends_on_runs,
             "started_at": created.time if created is not None else None,
@@ -780,6 +804,20 @@ class SqliteStore(EvidenceStore):
         rows = self._query(
             "SELECT DISTINCT run_id FROM provevi_runs WHERE app_uri = ? ORDER BY run_id",
             (canon,),
+        )
+        return [r[0] for r in rows]
+
+    def runs_of_session(
+        self,
+        session_id: str,  # Multi-turn conversation or interaction session identifier
+    ) -> list[str]:  # Matching run IDs ordered chronologically (oldest first)
+        """List run IDs belonging to ``session_id`` ordered by ``started_at``, then ``run_id``."""
+        clean = session_id.strip() if isinstance(session_id, str) else ""
+        if not clean:
+            return []
+        rows = self._query(
+            "SELECT run_id FROM provevi_runs WHERE session_id = ? ORDER BY started_at ASC, run_id ASC",
+            (clean,),
         )
         return [r[0] for r in rows]
 
@@ -1109,7 +1147,7 @@ class SqliteStore(EvidenceStore):
         rows = self._query(
             "SELECT run_id, agent_id, spec_sha256, project_uri, project_sha256, app_uri, profile_pin, "
             "experiment_id, experiment_pin, experiment_sha256, org, domain, env, actor, status, started_at, "
-            "ended_at, parent_run, run_kind, depends_on_runs, mode, folder, last_hash, manifest_sha256, "
+            "ended_at, parent_run, session_id, run_kind, depends_on_runs, mode, folder, last_hash, manifest_sha256, "
             "sealed_at, bundle_uri, pinned_bundle "
             "FROM provevi_runs WHERE run_id = ?",
             (run_id,),
@@ -1891,7 +1929,7 @@ class SqliteRunWriter(RunWriter):
             (
                 "UPDATE provevi_runs SET agent_id = ?, spec_sha256 = ?, project_uri = ?, project_sha256 = ?, "
                 "app_uri = ?, profile_pin = ?, experiment_id = ?, experiment_pin = ?, experiment_sha256 = ?, "
-                "org = ?, domain = ?, env = ?, actor = ?, mode = ?, parent_run = ?, run_kind = ?, "
+                "org = ?, domain = ?, env = ?, actor = ?, mode = ?, parent_run = ?, session_id = ?, run_kind = ?, "
                 "depends_on_runs = ?, started_at = ? WHERE run_id = ?",
                 (
                     run["agent_id"],
@@ -1909,6 +1947,7 @@ class SqliteRunWriter(RunWriter):
                     run["actor"],
                     run["mode"],
                     run["parent_run"],
+                    run["session_id"],
                     run["run_kind"],
                     run["depends_on_runs"],
                     run["started_at"],

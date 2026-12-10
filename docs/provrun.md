@@ -14,7 +14,7 @@ provrun runs agents and model calls on data that provcat resolves, and records t
 | grant | The answer of the broker to one request. |
 | snapshot | A read-only copy of one pinned version of a file or a folder, in a folder named by its SHA-256. |
 | stager | The part that makes staged input and skill snapshots visible read-only to the agent (`LocalBindStager`). |
-| backend | The part that runs an agent spec, for example a LiteLLM call or a PydanticAI agent. |
+| backend | The part that runs an agent spec, for example a LiteLLM call, a PydanticAI agent or a deterministic `WorkflowBackend`. |
 | evidence event | One line in the evidence of a run, for example `model_called`. |
 | bundle | The evidence and the outputs of a run. |
 
@@ -118,6 +118,12 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 - **`elo`:** runs blind pairwise matches under `--question` (falling back to `--metric`) using `--model`, a `--code-file` defining `compare(a, b, row_a, row_b)` or `comparator`, or a deterministic length tie-breaker when neither is set. It prints JSON with `kind`, `question`, `count`, `votes` and `ratings`.
 
 `provr verify` takes `--config`, `--tenant`, `--bundle URI` and `--require-bundle` after the run, as `prove verify` does. [provevi's page](provevi.md#the-command-prove) says what each one does.
+
+## Deterministic workflows, structured outputs and sessions
+
+`WorkflowBackend` (`backend: workflow`) runs allowlisted Python callables registered under the `provrun.workflows` entry-point group or passed in an explicit registry. It never imports arbitrary module paths from a run request. Each workflow receives a `WorkflowContext` with path-confined helpers over `/input` and `/output`, and records each domain step as a hash-chained `tool_called` event checked against `ProfilePolicy`.
+
+Both `WorkflowBackend` and `LiteLLMBackend` write structured JSON to `/output/response.json` alongside `/output/response.txt` when structured data or a validated `output_schema` result is produced. Programmatic callers can pass `session_id` to `run_agent()` to link multi-turn interactions in `run_created` and `provevi`'s `SqliteStore`.
 
 `RUN` is a run ID under the runs root, or the path of a run folder.
 

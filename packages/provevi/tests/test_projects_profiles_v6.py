@@ -427,7 +427,7 @@ def test_profiles_inheritance_resolution_and_catalog_roundtrip(tmp_path: Path, m
 
 
 def test_sqlite_v6_project_rename_provevi_apps_and_v5_migration(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 7
+    assert SCHEMA_VERSION == 8
     assert plain_project("project://acme/risk/prod/rev")
     assert not plain_project("project://acme/risk/prod/rev?at=branch:main")
     assert not plain_project("app://acme/risk/prod/rev")
@@ -475,7 +475,7 @@ def test_sqlite_v6_project_rename_provevi_apps_and_v5_migration(tmp_path: Path) 
     conn.close()
 
     store = SqliteStore(db_path)
-    assert schema_version(sqlite3.connect(db_path)) == 7
+    assert schema_version(sqlite3.connect(db_path)) == SCHEMA_VERSION
     migrated = store.run(ev.run_id)
     assert migrated is not None
     assert migrated["project_uri"] == "app://acme/risk/dev/legacy-proj"
@@ -562,7 +562,7 @@ def test_sqlite_v6_project_rename_provevi_apps_and_v5_migration(tmp_path: Path) 
 
     SqliteStore(v6_path)
     with sqlite3.connect(v6_path) as v7_conn:
-        assert schema_version(v7_conn) == 7
+        assert schema_version(v7_conn) == SCHEMA_VERSION
         v7_tables = {r[0] for r in v7_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         v7_indexes = {r[0] for r in v7_conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     assert "provevi_apps" not in v7_tables

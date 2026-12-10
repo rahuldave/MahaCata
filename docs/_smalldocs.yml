@@ -81,6 +81,6 @@ toc: true
 code-copy: true
 linkify: true
 api:
-  packages: [provcat, provrun, provevi, provui]
+  packages: [provcat, provclient, provrun, provevi, provui]
   root: ..
   source: https://github.com/rahuldave/MahaCata/blob/main

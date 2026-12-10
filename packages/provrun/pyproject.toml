@@ -36,6 +36,7 @@ provr = "provrun.cli:main"
 [project.entry-points."provrun.backends"]
 litellm = "provrun.backends.litellm:LiteLLMBackend"
 pydantic-ai = "provrun.backends.pydantic_ai:PydanticAIBackend"
+workflow = "provrun.backends.workflow:WorkflowBackend"
 
 [project.entry-points."provrun.stagers"]
 local-bind = "provrun.stagers:LocalBindStager"

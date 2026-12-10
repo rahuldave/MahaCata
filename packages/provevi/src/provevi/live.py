@@ -86,6 +86,8 @@ _NAME_KEYS = frozenset(
         "parent_span_id",
         "started_at",
         "parent_run",
+        "session_id",
+        "surface",
         "app_sha256",
         "project_sha256",
         "experiment_type",

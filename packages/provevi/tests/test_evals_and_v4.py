@@ -199,7 +199,7 @@ def test_sqlite_v4_assessments_pairwise_elo_summary_and_mlflow(tmp_path: Path, m
     db_path = tmp_path / "evidence.db"
     runs_root = tmp_path / "runs"
     store = SqliteStore(db_path)
-    assert SCHEMA_VERSION == 7
+    assert SCHEMA_VERSION == 8
 
     # Empty store summary & elo return clean defaults.
     empty_sum = store.summary()
@@ -754,7 +754,7 @@ def test_sqlite_v5_dag_run_kind_depends_on_and_v4_migration(tmp_path: Path) -> N
     conn.close()
 
     store = SqliteStore(db_path)
-    assert schema_version(sqlite3.connect(db_path)) == 7
+    assert schema_version(sqlite3.connect(db_path)) == SCHEMA_VERSION
     dag_row = store.run("run-20261207T000000Z-dddddddd")
     assert dag_row is not None and dag_row["run_kind"] == "dag" and dag_row["depends_on_runs"] == []
 
