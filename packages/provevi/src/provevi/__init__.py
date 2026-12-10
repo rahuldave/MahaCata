@@ -19,6 +19,17 @@ An ``Experiment`` is a catalog object that runs name; ``write_experiment``
 and ``read_experiment`` write it and read it at a pin, through provcat.
 """
 
+from .apps import (
+    APP_STATUSES,
+    RESERVED_APP_NAMES,
+    AppManifest,
+    AppRecord,
+    delete_app,
+    list_apps,
+    project_of_app,
+    read_app,
+    write_app,
+)
 from .profiles import (
     AUTHORITY_LEVELS,
     NETWORK_MODES,
@@ -78,13 +89,14 @@ from .experiments import (
     delete_saved_filter,
     experiments_compatible,
     list_saved_filters,
+    project_of_experiment,
     read_experiment,
     save_filter_preset,
     write_experiment,
 )
 from .live import answer_of, payload_of, replay, shown_at
 from .runs import default_runs_root, find_run, list_runs
-from .sqlite import APP_STATUSES, SCHEMA_VERSION, SqliteRecord, SqliteRunWriter, SqliteStore
+from .sqlite import SCHEMA_VERSION, SqliteRecord, SqliteRunWriter, SqliteStore
 from .telemetry import (
     BLOCKED,
     LEVELS,
@@ -171,11 +183,14 @@ __all__ = [
     "APP_STATUSES",
     "ASSESSMENT_SOURCES",
     "AUTHORITY_LEVELS",
+    "AppManifest",
+    "AppRecord",
     "FILTER_NAME_RE",
     "NETWORK_MODES",
     "OVERRIDE_POLICIES",
     "PAIRWISE_WINNERS",
     "PROJECT_KINDS",
+    "RESERVED_APP_NAMES",
     "ProfileChainNode",
     "ProfileChainResult",
     "ProfilePolicy",
@@ -186,14 +201,19 @@ __all__ = [
     "cohens_kappa",
     "compile_profile_policy",
     "compute_elo",
+    "delete_app",
     "delete_project",
     "delete_saved_filter",
     "elo_ratings_from_votes",
+    "list_apps",
     "list_projects",
     "list_saved_filters",
     "numeric_score",
     "parse_assessment_value",
     "percentile",
+    "project_of_app",
+    "project_of_experiment",
+    "read_app",
     "read_profile",
     "read_profile_chain",
     "read_project",
@@ -201,6 +221,7 @@ __all__ = [
     "run_model_name",
     "save_filter_preset",
     "summarize_eval_runs",
+    "write_app",
     "write_profile",
     "write_project",
     "KINDS",

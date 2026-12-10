@@ -234,12 +234,36 @@ class DagRunExecutor(RunExecutor):
         raw_app = self.app or spec.app
         eff_profile_pin = self.profile_pin or spec.settings.profile_pin
         project_record = None
+        app_record = None
         app_instance_uri: str | None = None
         if raw_project is not None or raw_app is not None:
-            project_record, app_instance_uri = _resolve_project_and_app(eff_catalog, eff_store, raw_project, raw_app)
+            project_record, app_record, app_instance_uri = _resolve_project_and_app(eff_catalog, raw_project, raw_app)
         eff_exp = spec.experiment
+        if eff_exp is None and app_record is not None and app_record.app.default_experiment is not None:
+            eff_exp = app_record.app.default_experiment
         if eff_exp is None and project_record is not None:
             eff_exp = project_record.project.default_experiment
+        if eff_exp is None and project_record is not None:
+            raise RunSettingError(
+                f"project {project_record.uri} has no default_experiment; "
+                "pass experiment or configure default_experiment on the project or app"
+            )
+        if eff_exp is None and eff_catalog.resolver.handles("experiment"):
+            default_proj_uri = f"project://{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/default"
+            default_exp_uri = (
+                f"experiment://{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/default/default"
+            )
+            from provevi import read_project as _read_proj
+
+            try:
+                default_proj_rec = _read_proj(eff_catalog, default_proj_uri)
+            except (ProveviError, ProvcatError):
+                default_proj_rec = None
+            if default_proj_rec is not None:
+                project_record = default_proj_rec
+                eff_exp = default_proj_rec.project.default_experiment or default_exp_uri
+            else:
+                eff_exp = default_exp_uri
         eff_skip = spec.skip_existing if self.skip_existing is None else self.skip_existing
 
         # Open one parent coordinator run (run_kind="dag") for the sweep, pinning experiment/project lineage.
@@ -261,6 +285,7 @@ class DagRunExecutor(RunExecutor):
             dag_broker,
             dag_scope,
             project_record=project_record,
+            app_record=app_record,
             app_instance_uri=app_instance_uri,
             profile_pin=eff_profile_pin,
         )
@@ -1045,6 +1070,7 @@ class RubricJudge(JudgeExecutor):
                 stream=False,
                 output_schema=self.judge_spec.output_schema,
             )
+            judge_exp = _row_experiment_uri(row) if eff_catalog.resolver.handles("experiment") else None
             outcome = await SingleRunExecutor(
                 per_run_spec,
                 catalog=eff_catalog,
@@ -1054,7 +1080,9 @@ class RubricJudge(JudgeExecutor):
                 env=self.env or row.get("env") or "dev",
                 actor=self.actor,
                 store=self.store,
+                experiment=judge_exp,
                 parent_run=rid,
+                run_kind="judge",
             ).execute()
             if outcome.status != "completed":
                 raise ProveviError(f"judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1083,6 +1111,15 @@ class RubricJudge(JudgeExecutor):
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _row_experiment_uri(row: dict[str, Any]) -> str | None:
+    """Return the unpinned experiment:// URI from a candidate run row when present."""
+    raw = row.get("experiment_pin") or row.get("experiment_uri") or row.get("experiment_id")
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    clean = raw.strip().split("?", 1)[0].rstrip("/")
+    return clean if clean.startswith("experiment://") else f"experiment://{clean}"
 
 
 def _token_f1(candidate: str, reference: str) -> tuple[float, int, int, int]:
@@ -1228,6 +1265,7 @@ class ReferenceJudge(JudgeExecutor):
                     stream=False,
                     output_schema=self.judge_spec.output_schema,
                 )
+                judge_exp = _row_experiment_uri(row) if eff_catalog.resolver.handles("experiment") else None
                 outcome = await SingleRunExecutor(
                     per_run_spec,
                     catalog=eff_catalog,
@@ -1237,7 +1275,9 @@ class ReferenceJudge(JudgeExecutor):
                     env=self.env or row.get("env") or "dev",
                     actor=self.actor,
                     store=self.store,
+                    experiment=judge_exp,
                     parent_run=rid,
+                    run_kind="judge",
                 ).execute()
                 if outcome.status != "completed":
                     raise ProveviError(f"reference judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1317,6 +1357,7 @@ class AgenticJudge(JudgeExecutor):
                 stream=False,
                 output_schema=self.judge_spec.output_schema,
             )
+            judge_exp = _row_experiment_uri(row) if eff_catalog.resolver.handles("experiment") else None
             outcome = await SingleRunExecutor(
                 per_run_spec,
                 catalog=eff_catalog,
@@ -1326,7 +1367,9 @@ class AgenticJudge(JudgeExecutor):
                 env=self.env or row.get("env") or "dev",
                 actor=self.actor,
                 store=self.store,
+                experiment=judge_exp,
                 parent_run=rid,
+                run_kind="judge",
             ).execute()
             if outcome.status != "completed":
                 raise ProveviError(f"agentic judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1441,6 +1484,7 @@ class EloJudge(JudgeExecutor):
                     stream=False,
                     output_schema=self.judge_spec.output_schema,
                 )
+                judge_exp = _row_experiment_uri(row_a) if eff_catalog.resolver.handles("experiment") else None
                 outcome = await SingleRunExecutor(
                     per_pair_spec,
                     catalog=eff_catalog,
@@ -1450,7 +1494,9 @@ class EloJudge(JudgeExecutor):
                     env=self.env or row_a.get("env") or "dev",
                     actor=self.actor,
                     store=self.store,
+                    experiment=judge_exp,
                     parent_run=rid_a,
+                    run_kind="judge",
                 ).execute()
                 if outcome.status != "completed":
                     raise ProveviError(

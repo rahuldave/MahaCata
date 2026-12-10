@@ -26,7 +26,7 @@ from provcat import (
     UriError,
     open_config,
 )
-from provevi import ProveviError, SqliteStore, read_project
+from provevi import ProveviError, SqliteStore, project_of_app, read_app, read_project
 from provevi.mlflow_copy import copy_run
 from provevi.telemetry import TelemetryPolicy, normal_endpoint
 from provrun import (
@@ -254,27 +254,40 @@ def _assert_bundle_scheme_confined(cat: Catalog, rf: RunFile) -> None:
 def _resolve_owner_project_uri(
     project_uri: str | None,
     app_uri: str | None,
-    store: SqliteStore | None = None,
+    store: SqliteStore | None = None,  # Retained as optional unused arg for call-site convenience
 ) -> str | None:
     """Return the owning ``project://`` URI from ``project_uri`` or a 5-segment ``app://`` URI."""
+    del store
     if isinstance(project_uri, str) and project_uri.strip():
         return project_uri.strip()
     if not isinstance(app_uri, str) or not app_uri.strip():
         return None
-    from provcat import parse
-
     try:
-        parsed = parse(app_uri.strip())
-    except UriError:
+        return project_of_app(app_uri.strip())
+    except ProveviError:
         return None
-    if parsed.scheme != "app" or not parsed.authority or len(parsed.segments) != 4:
-        return None
-    canon_app = str(parsed.without_selector()).rstrip("/")
-    if isinstance(store, SqliteStore):
-        app_row = store.app(canon_app)
-        if app_row is not None and isinstance(app_row.get("project_uri"), str) and app_row["project_uri"].strip():
-            return app_row["project_uri"].strip()
-    return f"project://{parsed.authority}/{'/'.join(parsed.segments[:3])}"
+
+
+def _resolve_inherited_experiment(
+    catalog: Catalog,
+    project_uri: str | None,
+    app_uri: str | None,
+) -> str | None:
+    """Resolve inherited default_experiment from app config first, then owning project config."""
+    if isinstance(app_uri, str) and app_uri.strip():
+        try:
+            app_rec = read_app(catalog, app_uri.strip())
+            if app_rec.app.default_experiment is not None:
+                return app_rec.app.default_experiment
+        except (ProveviError, UriError, ConfigError, StoreError, NotFound):
+            pass
+    owner_project = _resolve_owner_project_uri(project_uri, app_uri)
+    if owner_project:
+        try:
+            return read_project(catalog, owner_project).project.default_experiment
+        except (ProveviError, UriError, ConfigError, StoreError, NotFound):
+            return None
+    return None
 
 
 def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | None = None) -> None:
@@ -520,12 +533,9 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
     evidence_store = SqliteStore(Path(args.evidence_db), create=True) if args.evidence_db else None
     inherited_exp: str | None = None
-    owner_project = _resolve_owner_project_uri(rf.project, rf.app, evidence_store)
-    if owner_project and rf.experiment is None:
-        try:
-            inherited_exp = read_project(catalog, owner_project).project.default_experiment
-        except (ProveviError, UriError, ConfigError, StoreError, NotFound):
-            inherited_exp = None
+    owner_project = _resolve_owner_project_uri(rf.project, rf.app)
+    if rf.experiment is None:
+        inherited_exp = _resolve_inherited_experiment(catalog, owner_project, rf.app)
     try:
         if owner_project:
             _assert_uri_confined(catalog, owner_project)
@@ -767,14 +777,10 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
     owner_project = _resolve_owner_project_uri(
         spec_doc.get("project_uri") or spec.project,
         spec_doc.get("app_uri") or spec.app,
-        evidence_store,
     )
     inherited_exp: str | None = None
-    if owner_project and spec.experiment is None:
-        try:
-            inherited_exp = read_project(catalog, owner_project).project.default_experiment
-        except (ProveviError, UriError, ConfigError, StoreError, NotFound):
-            inherited_exp = None
+    if spec.experiment is None:
+        inherited_exp = _resolve_inherited_experiment(catalog, owner_project, spec_doc.get("app_uri") or spec.app)
     profile_pin: str | None = (
         spec_doc.get("profile_pin") or getattr(spec.settings, "profile_pin", None) or getattr(spec, "profile_pin", None)
     )

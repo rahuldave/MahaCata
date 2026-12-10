@@ -68,10 +68,11 @@ __all__ = [
     "config_delete_impact",
 ]
 
-SECTIONS = ("stores", "schemes", "stages", "entries", "projects", "cache", "tenants", "admin")
-TENANT_SECTIONS = ("stores", "stages", "entries", "projects", "cache")
+SECTIONS = ("stores", "schemes", "stages", "entries", "projects", "apps", "cache", "tenants", "admin")
+TENANT_SECTIONS = ("stores", "stages", "entries", "projects", "apps", "cache")
 DEFAULT_FILE = "provcat.yaml"
 TENANT_NAME = re.compile(r"[a-z0-9]{1,20}")  # as the org in the example schemes
+RESERVED_APP_NAMES = frozenset({"overview", "apps", "runs", "profile", "prompts", "skills", "answers", "permissions"})
 
 
 class _FileLockState:
@@ -105,9 +106,12 @@ def _check_named_uris(
     *,
     scheme: str,
     label: str,
+    required_segments: int,
+    shape: str,
     tenant: str | None = None,
+    reserved_last: frozenset[str] = frozenset(),
 ) -> None:
-    """Validate a projects configuration section's URI keys, mappings and tenant ownership."""
+    """Validate a projects or apps configuration section's URI keys, mappings and tenant ownership."""
     from .errors import UriError
     from .uri import parse
 
@@ -122,8 +126,10 @@ def _check_named_uris(
             raise ConfigError(f"{where}: invalid {label} URI {key!r}: {e}") from e
         if u.selector is not None:
             raise ConfigError(f"{where}: {label} URI {key!r} must not carry a ?at= selector")
-        if not u.authority or not u.segments:
-            raise ConfigError(f"{where}: {label} URI {key!r} must include an org and name")
+        if not u.authority or len(u.segments) != required_segments:
+            raise ConfigError(f"{where}: {label} URI {key!r} must match {shape}")
+        if reserved_last and u.segments[-1].lower() in reserved_last:
+            raise ConfigError(f"{where}: {label} URI {key!r} uses reserved name {u.segments[-1]!r}")
         canon = str(u)
         if canon in seen:
             raise ConfigError(f"{where}: duplicate {label} URI {canon!r}")
@@ -138,8 +144,30 @@ def _check_named_uris(
 
 
 def _check_projects(projects: dict, where: str, tenant: str | None = None) -> None:
-    """Validate a projects configuration section."""
-    _check_named_uris(projects, where, scheme="project", label="project", tenant=tenant)
+    """Validate a projects configuration section (4-segment project://org/team/env/project)."""
+    _check_named_uris(
+        projects,
+        where,
+        scheme="project",
+        label="project",
+        required_segments=3,
+        shape="project://org/team/env/project",
+        tenant=tenant,
+    )
+
+
+def _check_apps(apps: dict, where: str, tenant: str | None = None) -> None:
+    """Validate an apps configuration section (5-segment app://org/team/env/project/app_name)."""
+    _check_named_uris(
+        apps,
+        where,
+        scheme="app",
+        label="app",
+        required_segments=4,
+        shape="app://org/team/env/project/app_name",
+        tenant=tenant,
+        reserved_last=RESERVED_APP_NAMES,
+    )
 
 
 def check(cfg: object, where: str) -> dict:
@@ -155,6 +183,8 @@ def check(cfg: object, where: str) -> dict:
             raise ConfigError(f"{where}: section {key!r} must be a mapping")
     if "projects" in cfg:
         _check_projects(cfg["projects"], f"{where}: projects")
+    if "apps" in cfg:
+        _check_apps(cfg["apps"], f"{where}: apps")
     parts = [(f"tenants.{n}", p) for n, p in cfg.get("tenants", {}).items()]
     for name in cfg.get("tenants", {}):
         if not isinstance(name, str) or not TENANT_NAME.fullmatch(name):
@@ -173,6 +203,8 @@ def check(cfg: object, where: str) -> dict:
                 raise ConfigError(f"{where}: {label}.{key} must be a mapping")
         if "projects" in part:
             _check_projects(part["projects"], f"{where}: {label}.projects")
+        if "apps" in part:
+            _check_apps(part["apps"], f"{where}: {label}.apps")
     return cfg
 
 
@@ -232,6 +264,8 @@ def _check_part(cfg: dict, name: str, part: dict, where: str) -> None:
             )
     if "projects" in part:
         _check_projects(part["projects"], f"{where}: tenants.{name}", tenant=name)
+    if "apps" in part:
+        _check_apps(part["apps"], f"{where}: tenants.{name}", tenant=name)
 
 
 class View(dict):
@@ -247,9 +281,9 @@ class View(dict):
 
 
 def _name(section: str, key: str) -> str:
-    """The form in which two names are the same: a stage, entry or project key as the resolver
+    """The form in which two names are the same: a stage, entry, project or app key as the resolver
     reads it, so a trailing "/" or a percent-encoding is not a new name."""
-    if section not in ("stages", "entries", "projects"):
+    if section not in ("stages", "entries", "projects", "apps"):
         return key
     from .errors import UriError
     from .uri import parse
@@ -277,7 +311,7 @@ def view(cfg: dict, tenant: str | None = None, where: str = "config") -> View:
     for label, part in parts:
         if label != "admin":
             _check_part(cfg, label.split(".", 1)[1], part, where)
-        for section in ("stores", "stages", "entries", "projects"):
+        for section in ("stores", "stages", "entries", "projects", "apps"):
             mine = out.setdefault(section, {})
             names = {_name(section, k) for k in mine}
             for key, value in part.get(section, {}).items():
@@ -807,6 +841,7 @@ def config_delete_impact(
     impacted_entries: set[str] = set()
     impacted_stages: set[str] = set()
     impacted_projects: set[str] = set()
+    impacted_apps: set[str] = set()
 
     if kind == "store":
         for s_name, s_spec in (raw.get("schemes") or {}).items():
@@ -834,6 +869,15 @@ def config_delete_impact(
                     for val in values
                 ):
                     impacted_projects.add(str(p_uri))
+            for a_uri, a_spec in (scope_map.get("apps") or {}).items():
+                values = [str(a_uri), *_iter_strings(a_spec)]
+                if any(
+                    val.startswith(store_prefix)
+                    or (scheme_prefixes and val.startswith(scheme_prefixes))
+                    or any(_uri_matches_prefix(val, e_uri) for e_uri in impacted_entries)
+                    for val in values
+                ):
+                    impacted_apps.add(str(a_uri))
     elif kind == "scheme":
         scheme_prefix = f"{key}://"
         for scope_map in containers:
@@ -848,6 +892,10 @@ def config_delete_impact(
                 values = [str(p_uri), *_iter_strings(p_spec)]
                 if any(val.startswith(scheme_prefix) for val in values):
                     impacted_projects.add(str(p_uri))
+            for a_uri, a_spec in (scope_map.get("apps") or {}).items():
+                values = [str(a_uri), *_iter_strings(a_spec)]
+                if any(val.startswith(scheme_prefix) for val in values):
+                    impacted_apps.add(str(a_uri))
     elif kind == "entry":
         for scope_map in containers:
             for st_uri, st_map in (scope_map.get("stages") or {}).items():
@@ -858,6 +906,10 @@ def config_delete_impact(
                 values = [str(p_uri), *_iter_strings(p_spec)]
                 if any(_uri_matches_prefix(val, key) for val in values):
                     impacted_projects.add(str(p_uri))
+            for a_uri, a_spec in (scope_map.get("apps") or {}).items():
+                values = [str(a_uri), *_iter_strings(a_spec)]
+                if any(_uri_matches_prefix(val, key) for val in values):
+                    impacted_apps.add(str(a_uri))
     elif kind == "stage":
         if stage is not None:
             impacted_stages.add(f"{key}?at=stage:{stage}")
@@ -872,4 +924,5 @@ def config_delete_impact(
         "entries": sorted(impacted_entries),
         "stages": sorted(impacted_stages),
         "projects": sorted(impacted_projects),
+        "apps": sorted(impacted_apps),
     }

@@ -23,19 +23,20 @@ from provrun import (
 )
 
 
-def _local_catalog(tmp_path: Path) -> Catalog:
+def _local_catalog(tmp_path: Path, *, versioned: bool = True) -> Catalog:
     """Create a local rooted catalog supporting model://, agent://, prompt:// and skill://."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
     for folder in ("models", "agents", "prompts", "skills"):
-        (tmp_path / folder).mkdir()
+        (tmp_path / folder).mkdir(exist_ok=True)
     cfg = tmp_path / "provcat.yaml"
     cfg.write_text(
         yaml.safe_dump(
             {
                 "stores": {
-                    "s-models": {"driver": "file", "root": str(tmp_path / "models")},
-                    "s-agents": {"driver": "file", "root": str(tmp_path / "agents")},
-                    "s-prompts": {"driver": "file", "root": str(tmp_path / "prompts")},
-                    "s-skills": {"driver": "file", "root": str(tmp_path / "skills")},
+                    "s-models": {"driver": "file", "root": str(tmp_path / "models"), "versioned": versioned},
+                    "s-agents": {"driver": "file", "root": str(tmp_path / "agents"), "versioned": versioned},
+                    "s-prompts": {"driver": "file", "root": str(tmp_path / "prompts"), "versioned": versioned},
+                    "s-skills": {"driver": "file", "root": str(tmp_path / "skills"), "versioned": versioned},
                 },
                 "schemes": {
                     "model": {
@@ -127,20 +128,21 @@ def test_parse_and_write_model_and_agent_manifests(tmp_path: Path) -> None:
         write_model(cat, "model://acme/bad uri\x00", m_doc)
 
     pinned_m, sha_m = write_model(cat, f"{m_uri}/model.yaml", m_doc)
-    assert pinned_m and sha_m
+    assert pinned_m.startswith(f"{m_uri}?at=commit:") and sha_m
 
-    # Pin fallback when fs.pin raises on an unversioned store
-    orig_fs = cat.fs
+    # Pin fallback when fs.pin raises on an unversioned store (versioned: false)
+    unver_cat = _local_catalog(tmp_path / "unversioned", versioned=False)
+    orig_fs = unver_cat.fs
 
     def _fs_no_pin(*args, **kwargs):
         fs = orig_fs(*args, **kwargs)
         fs.pin = lambda _u: (_ for _ in ()).throw(RuntimeError("no pin"))  # type: ignore[method-assign]
         return fs
 
-    cat.fs = _fs_no_pin  # type: ignore[method-assign]
-    fallback_p, _ = write_model(cat, m_uri, m_doc)
+    unver_cat.fs = _fs_no_pin  # type: ignore[method-assign]
+    fallback_p, _ = write_model(unver_cat, m_uri, m_doc)
     assert fallback_p == m_uri
-    cat.fs = orig_fs  # type: ignore[method-assign]
+    unver_cat.fs = orig_fs  # type: ignore[method-assign]
 
     # parse_agent_manifest allows bare model & literal prompt without resolving URIs
     a_uri = "agent://acme/risk/dev/analyst"
@@ -162,7 +164,7 @@ def test_parse_and_write_model_and_agent_manifests(tmp_path: Path) -> None:
         write_agent(cat, "agent://observed/risk/dev/analyst", a_doc)
 
     pinned_a, sha_a = write_agent(cat, a_uri, a_doc)
-    assert pinned_a and sha_a
+    assert pinned_a.startswith(f"{a_uri}?at=commit:") and sha_a
 
 
 def test_sweep_setup_agent_resolution_lint_and_execution(tmp_path: Path) -> None:
@@ -280,16 +282,17 @@ def test_sweep_setup_agent_resolution_lint_and_execution(tmp_path: Path) -> None
         json.loads(line) for line in store.read_run(cell_rid).lines() if json.loads(line)["type"] == "run_created"
     )
     assert created_ev["data"]["agent_uri"] == a_uri
-    assert created_ev["data"]["agent_pinned"] == a_uri
+    assert created_ev["data"]["agent_pinned"].startswith(f"{a_uri}?at=commit:")
     assert created_ev["data"]["model_uri"] == m_uri
 
     # Re-running with skip_existing=True reuses the completed run
     res2 = run_sweep_sync(spec, catalog=cat, runs_root=tmp_path / "runs", store=store)
     assert res2.completed == 1 and res2.executed == 0 and res2.skipped == 1
 
-    # Modifying agent.yaml bytes (comment change, same AgentSpec) invalidates skip_existing via agent_sha256 mismatch
+    # Modifying and committing agent.yaml bytes (comment change, same AgentSpec) invalidates skip_existing
     agent_file = tmp_path / "agents" / "acme" / "risk" / "dev" / "analyst" / "agent.yaml"
     agent_file.write_text("# comment update\n" + agent_file.read_text(encoding="utf-8"), encoding="utf-8")
+    cat.commit(a_uri, "comment update")
     res3 = run_sweep_sync(spec, catalog=cat, runs_root=tmp_path / "runs", store=store)
     assert res3.completed == 1 and res3.executed == 1 and res3.skipped == 0
 

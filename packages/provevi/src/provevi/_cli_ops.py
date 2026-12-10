@@ -143,7 +143,7 @@ def _commit_if_supported(cat: Any, folder_uri: str, message: str, *, fallback_ur
 
     res = cat.resolve(folder_uri)
     store = cat.stores.get(res.physical.scheme)
-    if store is not None and callable(getattr(store, "commit", None)):
+    if store is not None and callable(getattr(store, "commit", None)) and getattr(store, "supports_commits", True):
         return str(cat.fs(register=False).commit(folder_uri, message))
     try:
         return str(cat.fs(register=False).pin(fallback_uri))
@@ -230,34 +230,37 @@ def cmd_project_delete(args: Any) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 3. prove app list|show|write|delete (provevi_apps SQLite table)
+# 3. prove app list|show|write|delete (config-backed 5-segment apps)
 # ---------------------------------------------------------------------------
 
 
 def cmd_app_list(args: Any) -> int:
-    """List user-facing 5-segment apps stored in the SQLite ``provevi_apps`` table."""
-    store = require_sqlite(open_cli_store(args, create=False), "user-facing apps")
-    rows = store.apps(project_uri=args.project, status=args.status, profile_uri=args.profile)
+    """List cataloged 5-segment user-facing apps in provcat configuration."""
+    from .apps import list_apps
+
+    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    records = list_apps(cat, project=args.project, status=args.status, profile_uri=args.profile, prefix=args.prefix)
     if args.json:
-        print(json.dumps(rows, indent=2))
+        print(json.dumps([r.as_dict() for r in records], indent=2))
         return 0
-    for r in rows:
-        bound_prof = r.get("profile_pin") or r.get("profile_uri")
+    for r in records:
+        bound_prof = r.app.profile_pin or r.app.profile_uri
         prof = f"  profile={bound_prof}" if bound_prof else ""
-        print(f"{r['app_uri']}  [{r['status']}]  {r['name']}  project={r['project_uri']}{prof}")
+        exp = f"  default_experiment={r.app.default_experiment}" if r.app.default_experiment else ""
+        print(f"{r.uri}  [{r.app.status}]  {r.app.name}  project={r.project_uri}{prof}{exp}")
     return 0
 
 
 def cmd_app_show(args: Any) -> int:
-    """Show one user-facing app record from the SQLite ``provevi_apps`` table."""
-    store = require_sqlite(open_cli_store(args, create=False), "user-facing apps")
-    rec = store.app(args.uri)
-    if rec is None:
-        raise ProveviError(f"no app {args.uri} in the store")
+    """Show one cataloged 5-segment user-facing app from provcat configuration."""
+    from .apps import read_app
+
+    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    rec = read_app(cat, args.uri)
     if args.json:
-        print(json.dumps(rec, indent=2))
+        print(json.dumps(rec.as_dict(), indent=2))
         return 0
-    print(yaml.safe_dump(rec, sort_keys=False, allow_unicode=True).rstrip())
+    print(yaml.safe_dump(rec.as_dict(), sort_keys=False, allow_unicode=True).rstrip())
     return 0
 
 
@@ -280,63 +283,86 @@ def _resolve_latest_profile_pin(cat: Any, profile_uri: str) -> str:
 
 
 def cmd_app_write(args: Any) -> int:
-    """Insert or update one user-facing app in ``provevi_apps``, optionally refreshing ``profile_pin``."""
-    store = require_writable_sqlite(args, "user-facing apps")
-    existing = store.app(args.uri)
+    """Create or update one 5-segment user-facing app in provcat configuration."""
+    from .apps import AppManifest, project_of_app, read_app, write_app
 
-    project_uri = args.project if args.project is not None else (existing["project_uri"] if existing else None)
-    name = args.name if args.name is not None else (existing["name"] if existing else None)
-    if not project_uri:
-        raise ProveviError("creating an app requires --project project://...")
+    cat = open_cli_catalog(args.config, args.tenant, writable=True)
+    derived_project = project_of_app(args.uri)
+    if args.project is not None and args.project.split("?", 1)[0].rstrip("/") != derived_project:
+        raise ProveviError(f"app URI {args.uri!r} belongs to {derived_project!r}, not {args.project!r}")
+    try:
+        existing_app = read_app(cat, args.uri).app
+    except ProveviError:
+        existing_app = None
+
+    name = args.name if args.name is not None else (existing_app.name if existing_app else None)
     if not name:
         raise ProveviError("creating an app requires --name NAME")
 
-    description = args.description if args.description is not None else (existing["description"] if existing else "")
-    owner = args.owner if args.owner is not None else (existing["owner"] if existing else "")
-    profile_uri = args.profile if args.profile is not None else (existing["profile_uri"] if existing else None)
-    profile_pin = args.profile_pin if args.profile_pin is not None else (existing["profile_pin"] if existing else None)
-    surfaces = args.surface if args.surface is not None else (existing["surfaces"] if existing else [])
-    entrypoints = args.entrypoint if args.entrypoint is not None else (existing["entrypoints"] if existing else [])
-    status = args.status if args.status is not None else (existing["status"] if existing else "draft")
+    description = (
+        args.description if args.description is not None else (existing_app.description if existing_app else "")
+    )
+    owner = args.owner if args.owner is not None else (existing_app.owner if existing_app else "")
+    profile_uri = args.profile if args.profile is not None else (existing_app.profile_uri if existing_app else None)
+    profile_pin = (
+        args.profile_pin if args.profile_pin is not None else (existing_app.profile_pin if existing_app else None)
+    )
+    surfaces = tuple(args.surface) if args.surface is not None else (existing_app.surfaces if existing_app else ())
+    entrypoints = (
+        tuple(args.entrypoint) if args.entrypoint is not None else (existing_app.entrypoints if existing_app else ())
+    )
+    status = args.status if args.status is not None else (existing_app.status if existing_app else "draft")
+    default_experiment = (
+        args.default_experiment
+        if args.default_experiment is not None
+        else (existing_app.default_experiment if existing_app else None)
+    )
+    canary_experiments = (
+        tuple(args.canary_experiment)
+        if args.canary_experiment is not None
+        else (existing_app.canary_experiments if existing_app else ())
+    )
+    experiments = (
+        tuple(args.experiment) if args.experiment is not None else (existing_app.experiments if existing_app else ())
+    )
 
     if args.update_pin:
         if not profile_uri:
             raise ProveviError("--update-pin requires --profile or an existing profile_uri on the app")
-        if not args.config and not os.environ.get("PROVCAT_CONFIG"):
-            raise ProveviError("--update-pin requires --config CFG")
-        cat = open_cli_catalog(args.config, args.tenant, writable=False)
         profile_pin = _resolve_latest_profile_pin(cat, profile_uri)
 
-    rec = store.upsert_app(
-        args.uri,
-        project_uri,
+    manifest = AppManifest(
         name=name,
         description=description,
         owner=owner,
-        profile_uri=profile_uri,
-        profile_pin=profile_pin,
+        status=status,
         surfaces=surfaces,
         entrypoints=entrypoints,
-        status=status,
+        default_experiment=default_experiment,
+        canary_experiments=canary_experiments,
+        experiments=experiments,
+        profile_uri=profile_uri,
+        profile_pin=profile_pin,
     )
+    rec = write_app(cat, args.uri, manifest, tenant=args.tenant)
     if args.json:
-        print(json.dumps(rec, indent=2))
+        print(json.dumps(rec.as_dict(), indent=2))
         return 0
-    pin_info = f"  profile_pin={rec['profile_pin']}" if rec.get("profile_pin") else ""
-    print(f"{rec['app_uri']}  [{rec['status']}]  {rec['name']}{pin_info}")
+    pin_info = f"  profile_pin={rec.app.profile_pin}" if rec.app.profile_pin else ""
+    print(f"{rec.uri}  [{rec.app.status}]  {rec.app.name}{pin_info}")
     return 0
 
 
 def cmd_app_delete(args: Any) -> int:
-    """Delete one user-facing app from the SQLite ``provevi_apps`` table."""
-    store = require_writable_sqlite(args, "user-facing apps")
-    deleted = store.delete_app(args.uri)
-    if not deleted:
-        raise ProveviError(f"no app {args.uri} in the store")
+    """Delete one 5-segment user-facing app from provcat configuration."""
+    from .apps import delete_app
+
+    cat = open_cli_catalog(args.config, args.tenant, writable=True)
+    deleted_uri = delete_app(cat, args.uri, tenant=args.tenant)
     if args.json:
-        print(json.dumps({"deleted": True, "app_uri": args.uri.rstrip("/")}, indent=2))
+        print(json.dumps({"deleted": True, "app_uri": deleted_uri}, indent=2))
         return 0
-    print(f"deleted {args.uri.rstrip('/')}")
+    print(f"deleted {deleted_uri}")
     return 0
 
 
@@ -877,7 +903,7 @@ def cmd_leaderboard(args: Any) -> int:
             cand_ids = [rid for rid in cand_ids if rid in app_set]
         for rid in cand_ids:
             row = store.run(rid)
-            if row is None or row.get("run_kind") == "dag":
+            if row is None or row.get("run_kind") in ("dag", "judge"):
                 continue
             asmts = store.assessments(run_id=rid, target_kind="run")
             score_lists: dict[str, list[float]] = {}
@@ -947,7 +973,7 @@ def cmd_progression(args: Any) -> int:
     allowed_ids: set[str] = set()
     for rid in cand_ids:
         row = store.run(rid)
-        if row is None or row.get("run_kind") == "dag":
+        if row is None or row.get("run_kind") in ("dag", "judge"):
             continue
         allowed_ids.add(rid)
         run_pin_map[rid] = str(row.get("experiment_pin") or row.get("experiment_id") or "unpinned")
@@ -1689,9 +1715,16 @@ def mlflow_copy_batch(
     effective_policy = clamp_mlflow_policy(policy, store, requested_level)
     copied: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    for rid in store.runs_of_experiment(experiment):
+    exp_rids = store.runs_of_experiment(experiment)
+    judge_run_ids: set[str] = set()
+    for rid in exp_rids:
+        for asmt in store.assessments(target_kind="run", target_id=rid):
+            meta = asmt.get("metadata")
+            if isinstance(meta, dict) and isinstance(meta.get("judge_run_id"), str):
+                judge_run_ids.add(meta["judge_run_id"])
+    for rid in exp_rids:
         row = store.run(rid)
-        if row is None or row.get("run_kind") == "dag":
+        if row is None or row.get("run_kind") in ("dag", "judge") or rid in judge_run_ids:
             continue
         if row.get("status") != "completed":
             skipped.append({"run_id": rid, "reason": f"status is {row.get('status')!r}, not 'completed'"})

@@ -257,6 +257,7 @@ def test_cli_to_gui_autovisibility_end_to_end(
 
             # 4. prove app write --update-pin (NO --store flag) -> auto-visible in GET /api/v1/projects/apps.
             app_uri = "app://acme/finance/dev/finqa/portal"
+            exp_uri = "experiment://acme/finance/dev/finqa/q1"
             _run_cli(
                 prove_main,
                 [
@@ -271,6 +272,8 @@ def test_cli_to_gui_autovisibility_end_to_end(
                     "Annual report portal",
                     "--owner",
                     "alice@acme.com",
+                    "--default-experiment",
+                    exp_uri,
                     "--profile",
                     profile_uri,
                     "--update-pin",
@@ -284,6 +287,7 @@ def test_cli_to_gui_autovisibility_end_to_end(
             matched_apps = [a for a in r_apps.json()["apps"] if a["app_uri"] == app_uri]
             assert len(matched_apps) == 1
             assert matched_apps[0]["profile_pin"]
+            assert matched_apps[0]["default_experiment"] == exp_uri
 
             # 5. provr model write & provr agent write -> auto-visible in /models & /agents/manifests.
             model_uri = "model://acme/finance/dev/openai/gpt4o"

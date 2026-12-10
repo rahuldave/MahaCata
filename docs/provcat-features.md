@@ -267,7 +267,7 @@ id,total
 2,12
 ```
 
-A bucket has no commits of its own. In a bucket with versioning on, provcat commits a folder and copies a branch. Steps 3 and 5 of [the tour](tour.md) do this on moto. [Transactions](transactions.md) says what a commit guarantees in each kind of store.
+A bucket has no commits of its own. In a bucket with versioning on, provcat commits a folder and copies a branch. A rooted `file` store (`root:` set, `versioned: true` by default) also commits folders locally under `.provcat/` with content-addressed objects and `?at=commit:<sha256>` pins, while `versioned: false` or an unrooted `file` store stays unversioned. Steps 3 and 5 of [the tour](tour.md) show bucket commits on moto. [Transactions](transactions.md) says what a commit guarantees in each kind of store, and [Nouns and URIs](nouns-and-uris.md) lists every URI form and driver.
 
 ## Keep a local cache, and work offline
 

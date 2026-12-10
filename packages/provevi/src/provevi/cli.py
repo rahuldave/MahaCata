@@ -56,7 +56,7 @@ from .events import EvidenceEvent
 from .experiments import KINDS as EXPERIMENT_KINDS
 from .projects import PROJECT_KINDS
 from .runs import default_runs_root, find_run
-from .sqlite import APP_STATUSES
+from .apps import APP_STATUSES
 from .store import EvidenceStore, FileStore, open_store, resolve_store_uri
 from .telemetry import LEVELS
 
@@ -269,8 +269,8 @@ def cmd_experiments(args) -> int:
         return 0
     for e in merged:
         tags = []
-        if e.get("app"):
-            tags.append(f"app={e['app']}")
+        if e.get("project") or e.get("app"):
+            tags.append(f"project={e.get('project') or e['app']}")
         if e.get("type"):
             tags.append(f"type={e['type']}")
         extra = f"  [{', '.join(tags)}]" if tags else ""
@@ -925,11 +925,13 @@ def main(
     proj_del.add_argument("--json", action="store_true", help="print JSON output")
     proj_del.set_defaults(fn=cmd_project_delete)
 
-    # app list|show|write|delete (5-segment apps in provevi_apps)
-    app_p = sub.add_parser("app", help="list, show, write or delete 5-segment user-facing apps in SQLite")
+    # app list|show|write|delete (5-segment apps in provcat configuration)
+    app_p = sub.add_parser("app", help="list, show, write or delete 5-segment user-facing apps in provcat config")
     app_sub = app_p.add_subparsers(dest="what", required=True)
     app_list = app_sub.add_parser("list", help="list user-facing apps")
-    _add_store_override(app_list)
+    app_list.add_argument("--config", help="the provcat configuration")
+    app_list.add_argument("--tenant", help="the provcat tenant")
+    app_list.add_argument("--prefix", metavar="URI", help="filter by whole-segment app:// prefix")
     app_list.add_argument("--project", metavar="URI", help="filter by owning project:// URI")
     app_list.add_argument("--status", choices=list(APP_STATUSES), help="filter by lifecycle status")
     app_list.add_argument("--profile", metavar="URI", help="filter by bound profile:// URI")
@@ -938,17 +940,26 @@ def main(
 
     app_show = app_sub.add_parser("show", help="show one user-facing app")
     app_show.add_argument("uri", help="5-segment app://org/team/env/project/app_name URI")
-    _add_store_override(app_show)
+    app_show.add_argument("--config", help="the provcat configuration")
+    app_show.add_argument("--tenant", help="the provcat tenant")
     app_show.add_argument("--json", action="store_true", help="print JSON output")
     app_show.set_defaults(fn=cmd_app_show)
 
-    app_write = app_sub.add_parser("write", help="create or update one user-facing app in SQLite")
+    app_write = app_sub.add_parser("write", help="create or update one user-facing app in provcat config")
     app_write.add_argument("uri", help="5-segment app://org/team/env/project/app_name URI")
-    _add_store_override(app_write)
-    app_write.add_argument("--project", metavar="URI", help="owning project:// URI")
+    app_write.add_argument("--config", help="the provcat configuration")
+    app_write.add_argument("--tenant", help="the provcat tenant")
+    app_write.add_argument("--project", metavar="URI", help="optional owning project:// URI check")
     app_write.add_argument("--name", help="display name")
     app_write.add_argument("--description", help="short description")
     app_write.add_argument("--owner", help="owning team or email")
+    app_write.add_argument("--default-experiment", metavar="URI", help="default experiment:// URI inside the project")
+    app_write.add_argument(
+        "--canary-experiment", action="append", default=None, help="canary experiment:// URI (repeatable)"
+    )
+    app_write.add_argument(
+        "--experiment", action="append", default=None, help="associated experiment:// URI (repeatable)"
+    )
     app_write.add_argument("--profile", metavar="URI", help="bound profile:// URI")
     app_write.add_argument("--profile-pin", metavar="URI", help="pinned profile://...?at=commit:... URI")
     app_write.add_argument("--surface", action="append", default=None, help="entry UI surface (repeatable)")
@@ -959,14 +970,13 @@ def main(
         action="store_true",
         help="resolve the latest profile:// pin from --config and update profile_pin",
     )
-    app_write.add_argument("--config", help="the provcat configuration (used with --update-pin)")
-    app_write.add_argument("--tenant", help="the provcat tenant (used with --update-pin)")
     app_write.add_argument("--json", action="store_true", help="print JSON output")
     app_write.set_defaults(fn=cmd_app_write)
 
-    app_del = app_sub.add_parser("delete", help="delete one user-facing app from SQLite")
+    app_del = app_sub.add_parser("delete", help="delete one user-facing app from provcat config")
     app_del.add_argument("uri", help="5-segment app:// URI to delete")
-    _add_store_override(app_del)
+    app_del.add_argument("--config", help="the provcat configuration")
+    app_del.add_argument("--tenant", help="the provcat tenant")
     app_del.add_argument("--json", action="store_true", help="print JSON output")
     app_del.set_defaults(fn=cmd_app_delete)
 

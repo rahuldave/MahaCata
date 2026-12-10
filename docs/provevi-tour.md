@@ -334,8 +334,8 @@ An experiment is a folder in the catalog, at a URI such as `experiment://acme/ri
 
 ```
 $ uv run python tours/provevi/experiment.py
-version 1: sha256 bdf38674b8fe, metrics accuracy
-version 2: sha256 5a27db5abdff, metrics accuracy recall
+version 1: sha256 c35d00e9c381, metrics accuracy
+version 2: sha256 a75651849a80, metrics accuracy recall
 the pins differ: True
 the newest version is version 2: True
 version 1 at its pin: Does a retrieval step raise accuracy on the revenue questions?
@@ -347,6 +347,7 @@ the file at experiment://acme/risk/dev/credit/revenue:
   metrics:
   - accuracy
   - recall
+  project: project://acme/risk/dev/credit
 refused: experiment://acme/risk/dev/credit/revenue/experiment.yaml: name the experiment's folder, not its file
 ```
 

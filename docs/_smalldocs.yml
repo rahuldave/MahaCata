@@ -33,6 +33,7 @@ website:
     contents:
       - index.md
       - overview.md
+      - nouns-and-uris.md
       - tutorial.md
       - financial-analysis-tutorial.md
       - section: provcat

@@ -442,7 +442,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     assert tours["execution_enabled"] is True
 
                     # 1. Pre-flight dry_run (guided + YAML) and validation errors.
-                    base_exp = "experiment://acme/risk/dev/revenue/baseline"
+                    base_exp = "experiment://acme/risk/dev/revenue-assistant/baseline"
                     base_project = "project://acme/risk/dev/revenue-assistant"
                     report_uri = "data://acme/demo/dev/reports/revenue-q4.txt"
                     guided_payload = {
@@ -939,7 +939,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     ).status_code == 404
 
                     # 6. Author two versions of an experiment and diff them side by side!
-                    new_exp_uri = "experiment://acme/risk/dev/revenue/authored-eval"
+                    new_exp_uri = "experiment://acme/risk/dev/revenue-assistant/authored-eval"
                     v1 = await client.post(
                         "/api/v1/experiments",
                         json={
@@ -1905,9 +1905,9 @@ def test_r1_fixes_app_derived_project_broker_symlinks_and_legacy_rejections(tmp_
     assert _resolve_owner_project_uri(None, None, ev_store) is None
     assert _resolve_owner_project_uri(None, "not a uri://bad", ev_store) is None
     assert _resolve_owner_project_uri(None, "app://acme/risk/dev/legacy4", ev_store) is None
+    assert _resolve_owner_project_uri(None, "app://acme/risk/dev/rev/overview", ev_store) is None
     assert _resolve_owner_project_uri(None, app_uri, ev_store) == proj_uri
-    ev_store.upsert_app(app_uri, proj_uri, name="Chat", description="Chat")
-    assert _resolve_owner_project_uri(None, app_uri, ev_store) == proj_uri
+    assert _resolve_owner_project_uri(None, app_uri) == proj_uri
 
     # 2. Rooted local catalog with project default_experiment + one sealed run on disk
     store_root = tmp_path / "cat_store"

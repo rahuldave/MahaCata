@@ -467,23 +467,40 @@ class SweepSpec:
             if not isinstance(exp, str) or not exp.startswith("experiment://"):
                 raise RunFileError(f"{where}: experiment must be an experiment:// URI")
             check_uri(exp, f"{where}: experiment")
+            from provcat import parse as parse_uri
+
+            parsed_exp = parse_uri(exp)
+            if not parsed_exp.authority or len(parsed_exp.segments) != 4:
+                raise RunFileError(
+                    f"{where}: experiment must be a 5-segment experiment://org/team/env/project/exp_name URI"
+                )
         app = doc.get("app")
         if app is not None:
             if not isinstance(app, str) or not app.startswith("app://"):
                 raise RunFileError(f"{where}: app must be an app:// URI")
             check_uri(app, f"{where}: app")
             from provcat import parse as parse_uri
+            from provevi import RESERVED_APP_NAMES
 
             parsed_app = parse_uri(app)
             if parsed_app.selector is not None or "?" in app:
                 raise RunFileError(f"{where}: app must not carry a ?at= selector")
             if not parsed_app.authority or len(parsed_app.segments) != 4:
                 raise RunFileError(f"{where}: app must be a 5-segment app://org/team/env/project/app_name URI")
+            if parsed_app.segments[-1].lower() in RESERVED_APP_NAMES:
+                raise RunFileError(f"{where}: app uses reserved app name {parsed_app.segments[-1]!r}")
         project = doc.get("project")
         if project is not None:
             if not isinstance(project, str) or not project.startswith("project://"):
                 raise RunFileError(f"{where}: project must be a project:// URI")
             check_uri(project, f"{where}: project")
+            from provcat import parse as parse_uri
+
+            parsed_proj = parse_uri(project)
+            if parsed_proj.selector is not None or "?" in project:
+                raise RunFileError(f"{where}: project must not carry a ?at= selector")
+            if not parsed_proj.authority or len(parsed_proj.segments) != 3:
+                raise RunFileError(f"{where}: project must be a 4-segment project://org/team/env/project URI")
         tel = doc.get("telemetry")
         if tel is not None and not isinstance(tel, dict):
             raise RunFileError(f"{where}: telemetry must be a mapping")
@@ -760,23 +777,12 @@ def _find_existing_cell_run(
     if project is not None:
         canon_project = project.split("?", 1)[0].rstrip("/") if isinstance(project, str) and project else None
     elif canon_app is not None:
-        from provcat import UriError, parse
+        from provevi import ProveviError, project_of_app
 
-        canon_project = None
         try:
-            parsed_app = parse(canon_app)
-            if parsed_app.scheme == "app" and parsed_app.authority and len(parsed_app.segments) == 4:
-                app_row = store.app(canon_app)
-                if (
-                    app_row is not None
-                    and isinstance(app_row.get("project_uri"), str)
-                    and app_row["project_uri"].strip()
-                ):
-                    canon_project = app_row["project_uri"].strip().split("?", 1)[0].rstrip("/")
-                else:
-                    canon_project = f"project://{parsed_app.authority}/{'/'.join(parsed_app.segments[:3])}"
-        except UriError:
-            pass
+            canon_project = project_of_app(canon_app)
+        except ProveviError:
+            canon_project = None
     else:
         canon_project = None
 

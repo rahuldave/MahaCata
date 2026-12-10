@@ -115,18 +115,34 @@ def test_provcat_projects_config_validation_and_views(tmp_path: Path) -> None:
     assert write_project(source, "project://acme/risk/dev/credit", updated_proj).tenant == "acme"
     assert read_project(source, "project://acme/risk/dev/credit").project.kind == "eval"
 
-    # Retired apps: config section and app:// project URIs are rejected.
-    raw_with_apps = {**source.raw(), "apps": {"app://acme/legacy/dev/old": {"kind": "agent", "description": "Old"}}}
-    with pytest.raises(ConfigError, match="unknown section 'apps'"):
-        check_config(raw_with_apps, "bad")
-    with pytest.raises(ConfigError, match="unknown section 'apps'"):
-        source.save(raw_with_apps)
+    # 4-segment apps: entries are rejected, valid 5-segment apps: entries are accepted,
+    # and app:// URIs are still rejected by project helpers.
+    raw_with_bad_apps = {**source.raw(), "apps": {"app://acme/legacy/dev/old": {"name": "Old"}}}
+    with pytest.raises(ConfigError, match="must match app://org/team/env/project/app_name"):
+        check_config(raw_with_bad_apps, "bad")
+    with pytest.raises(ConfigError, match="must match app://org/team/env/project/app_name"):
+        source.save(raw_with_bad_apps)
+    raw_with_valid_app = {
+        **source.raw(),
+        "apps": {"app://acme/risk/dev/credit/portal": {"name": "Portal", "status": "active"}},
+    }
+    check_config(raw_with_valid_app, "ok")
     with pytest.raises(ProveviError, match="not a project URI"):
         read_project(source, "app://acme/legacy/dev/old")
     with pytest.raises(ProveviError, match="not a project URI"):
         write_project(source, "app://acme/legacy/dev/old", updated_proj)
     with pytest.raises(ProveviError, match="not a project URI"):
         delete_project(source, "app://acme/legacy/dev/old")
+
+    # write_project enforces that all referenced experiments belong to the project.
+    for field_name, exp_uri in (
+        ("default_experiment", "experiment://acme/risk/dev/other/e1"),
+        ("canary_experiments", ("experiment://acme/risk/dev/other/e2",)),
+        ("experiments", ("experiment://acme/risk/dev/other/e3",)),
+    ):
+        bad_proj = ProjectManifest(kind="agent", description="Wrong exp owner", **{field_name: exp_uri})  # type: ignore[arg-type]
+        with pytest.raises(ProveviError, match="belongs to 'project://acme/risk/dev/other'"):
+            write_project(source, "project://acme/risk/dev/credit", bad_proj)
 
     # Admin-scoped catalog reading with tenant=, plus writing/deleting under new tenant & admin buckets
     assert [p.uri for p in list_projects(cat, tenant="acme")]
@@ -193,8 +209,12 @@ def test_provcat_projects_config_validation_and_views(tmp_path: Path) -> None:
         read_project(source, "project://acme/a/../b")
     with pytest.raises(ProveviError, match="must not carry a \\?at= selector"):
         read_project(source, "project://acme/a/dev/b?at=branch:main")
-    with pytest.raises(ProveviError, match="must include an org and name"):
+    with pytest.raises(ProveviError, match="must match project://org/team/env/project"):
         read_project(source, "project://acme")
+    with pytest.raises(ProveviError, match="must match project://org/team/env/project"):
+        read_project(source, "project://acme/a/dev")
+    with pytest.raises(ProveviError, match="must match project://org/team/env/project"):
+        read_project(source, "project://acme/a/dev/b/extra")
     with pytest.raises(ProveviError, match="kind must be one of"):
         ProjectManifest(kind="bad", description="x")
     with pytest.raises(ProveviError, match="needs a description"):
@@ -207,8 +227,10 @@ def test_provcat_projects_config_validation_and_views(tmp_path: Path) -> None:
         ProjectManifest(kind="agent", description="ok", default_experiment="experiment://acme/a/../b")
     with pytest.raises(ProveviError, match="must not carry a \\?at= selector"):
         ProjectManifest(kind="agent", description="ok", default_experiment="experiment://acme/t/d/p/e?at=branch:main")
-    with pytest.raises(ProveviError, match="must include an org and name"):
+    with pytest.raises(ProveviError, match="must match experiment://org/team/env/project/exp_name"):
         ProjectManifest(kind="agent", description="ok", default_experiment="experiment://acme")
+    with pytest.raises(ProveviError, match="must match experiment://org/team/env/project/exp_name"):
+        ProjectManifest(kind="agent", description="ok", default_experiment="experiment://acme/risk/dev/onlyfour")
     with pytest.raises(ProveviError, match="must be a list of texts"):
         ProjectManifest(kind="agent", description="ok", agents=("",))
     with pytest.raises(ProveviError, match="must be a list of texts"):
@@ -405,7 +427,7 @@ def test_profiles_inheritance_resolution_and_catalog_roundtrip(tmp_path: Path, m
 
 
 def test_sqlite_v6_project_rename_provevi_apps_and_v5_migration(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 7
     assert plain_project("project://acme/risk/prod/rev")
     assert not plain_project("project://acme/risk/prod/rev?at=branch:main")
     assert not plain_project("app://acme/risk/prod/rev")
@@ -453,7 +475,7 @@ def test_sqlite_v6_project_rename_provevi_apps_and_v5_migration(tmp_path: Path) 
     conn.close()
 
     store = SqliteStore(db_path)
-    assert schema_version(sqlite3.connect(db_path)) == 6
+    assert schema_version(sqlite3.connect(db_path)) == 7
     migrated = store.run(ev.run_id)
     assert migrated is not None
     assert migrated["project_uri"] == "app://acme/risk/dev/legacy-proj"
@@ -515,102 +537,36 @@ def test_sqlite_v6_project_rename_provevi_apps_and_v5_migration(tmp_path: Path) 
     assert store.runs_of_app("app://acme/risk/dev/rev/portal") == [e0.run_id]
     assert store.summary(project="project://acme/risk/dev/rev")["total_runs"] == 1
 
-    # CRUD on provevi_apps (one project -> multiple user-facing apps)
-    app1 = store.upsert_app(
-        "app://acme/risk/dev/rev/portal",
-        "project://acme/risk/dev/rev",
-        name="Revenue Portal",
-        description="Analyst entry UI",
-        owner="risk-team@example.com",
-        profile_uri="profile://acme/risk/dev/rev-portal",
-        profile_pin="profile://acme/risk/dev/rev-portal?at=commit:abc123",
-        surfaces=["react_app", "api"],
-        entrypoints=["POST /api/v1/runs"],
-        status="draft",
-    )
-    assert app1["name"] == "Revenue Portal"
-    assert app1["surfaces"] == ["react_app", "api"]
-    store.upsert_app(
-        "app://acme/risk/dev/rev/reviewer",
-        "project://acme/risk/dev/rev",
-        name="Compliance Reviewer",
-        status="active",
-    )
-    assert len(store.apps(project_uri="project://acme/risk/dev/rev")) == 2
-    assert [a["name"] for a in store.apps(status="active")] == ["Compliance Reviewer"]
-    assert store.delete_app("app://acme/risk/dev/rev/reviewer") is True
-    assert store.app("app://acme/risk/dev/rev/reviewer") is None
+    # Schema v7 drops provevi_apps table & index (apps now live in provcat config via provevi.apps)
+    with sqlite3.connect(db_path) as check_conn:
+        tables = {r[0] for r in check_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        indexes = {r[0] for r in check_conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "provevi_apps" not in tables
+    assert "provevi_apps_project" not in indexes
 
-    with pytest.raises(ProveviError, match="app_uri must start with app://"):
-        store.upsert_app("project://acme/x", "project://acme/risk/dev/rev", name="bad")
-    with pytest.raises(ProveviError, match="app_uri must not carry a \\?at= selector"):
-        store.upsert_app("app://acme/risk/dev/rev/x?at=branch:main", "project://acme/risk/dev/rev", name="bad")
-    with pytest.raises(ProveviError, match="app_uri is not a valid URI"):
-        store.upsert_app("app://acme/../evil", "project://acme/risk/dev/rev", name="bad")
-    with pytest.raises(ProveviError, match="app_uri must not carry a \\?at= selector"):
-        store.delete_app("app://acme/risk/dev/rev/portal?at=branch:main")
-    assert store.app("app://acme/risk/dev/rev/portal?at=branch:main") is None
-    with pytest.raises(ProveviError, match="app_uri must include an org and name"):
-        store.upsert_app("app://acme", "project://acme/risk/dev/rev", name="bad")
-    with pytest.raises(ProveviError, match="project_uri is not a valid URI"):
-        store.upsert_app("app://acme/risk/dev/rev/x", "project://acme/../bad", name="bad")
-    with pytest.raises(ProveviError, match="project_uri must not carry a \\?at= selector"):
-        store.upsert_app("app://acme/risk/dev/rev/x", "project://acme/risk/dev/rev?at=branch:main", name="bad")
-    with pytest.raises(ProveviError, match="project_uri must include an org and name"):
-        store.upsert_app("app://acme/risk/dev/rev/x", "project://acme", name="bad")
-    with pytest.raises(ProveviError, match="profile_uri is not a valid URI"):
-        store.upsert_app(
-            "app://acme/risk/dev/rev/x", "project://acme/risk/dev/rev", name="ok", profile_uri="profile://acme/../bad"
-        )
-    with pytest.raises(ProveviError, match="profile_uri must include an org and name"):
-        store.upsert_app(
-            "app://acme/risk/dev/rev/x", "project://acme/risk/dev/rev", name="ok", profile_uri="profile://acme"
-        )
-    with pytest.raises(ProveviError, match="profile_pin is not a valid URI"):
-        store.upsert_app(
-            "app://acme/risk/dev/rev/x", "project://acme/risk/dev/rev", name="ok", profile_pin="profile://acme/../bad"
-        )
-    with pytest.raises(ProveviError, match="profile_pin must include an org and name"):
-        store.upsert_app(
-            "app://acme/risk/dev/rev/x", "project://acme/risk/dev/rev", name="ok", profile_pin="profile://acme"
-        )
-    with pytest.raises(ProveviError, match="app_uri must start with app://"):
-        store.delete_app("dataset://acme/x")
-    with pytest.raises(ProveviError, match="app_uri is not a valid URI"):
-        store.delete_app("app://acme/../bad")
-    with pytest.raises(ProveviError, match="project_uri must start with project://"):
-        store.upsert_app("app://acme/risk/dev/rev/x", "dataset://acme/x", name="bad")
-    with pytest.raises(ProveviError, match="app name must be non-empty"):
-        store.upsert_app("app://acme/risk/dev/rev/x", "project://acme/risk/dev/rev", name="   ")
-    with pytest.raises(ProveviError, match="profile_uri must start with profile://"):
-        store.upsert_app(
-            "app://acme/risk/dev/rev/x",
-            "project://acme/risk/dev/rev",
-            name="ok",
-            profile_uri="dataset://acme/x",
-        )
-    with pytest.raises(ProveviError, match="profile_uri must not carry a \\?at= selector"):
-        store.upsert_app(
-            "app://acme/risk/dev/rev/x",
-            "project://acme/risk/dev/rev",
-            name="ok",
-            profile_uri="profile://acme/risk/dev/p?at=commit:abc",
-        )
-    with pytest.raises(ProveviError, match="profile_pin must start with profile://"):
-        store.upsert_app(
-            "app://acme/risk/dev/rev/x",
-            "project://acme/risk/dev/rev",
-            name="ok",
-            profile_pin="dataset://acme/x?at=commit:abc",
-        )
-    with pytest.raises(ProveviError, match="does not match profile_uri"):
-        store.upsert_app(
-            "app://acme/risk/dev/rev/x",
-            "project://acme/risk/dev/rev",
-            name="ok",
-            profile_uri="profile://acme/risk/dev/p1",
-            profile_pin="profile://acme/risk/dev/p2?at=commit:abc",
-        )
+    # Build a Schema v6 database containing a provevi_apps row and verify migration to v7 drops it cleanly
+    v6_path = tmp_path / "v6.db"
+    v6_conn = connect(v6_path)
+    for v in (1, 2, 3, 4, 5, 6):
+        for stmt in MIGRATIONS[v]:
+            stmt(v6_conn) if callable(stmt) else v6_conn.execute(stmt)
+        v6_conn.execute("INSERT OR REPLACE INTO provevi_meta VALUES ('schema_version', ?)", (str(v),))
+    v6_conn.execute(
+        "INSERT INTO provevi_apps (app_uri, project_uri, name, description, owner, surfaces_json, entrypoints_json, "
+        "status, created_at, updated_at) VALUES (?, ?, ?, '', '', '[]', '[]', 'draft', '2026-12-07T00:00:00Z', "
+        "'2026-12-07T00:00:00Z')",
+        ("app://acme/risk/dev/rev/portal", "project://acme/risk/dev/rev", "Portal"),
+    )
+    v6_conn.commit()
+    v6_conn.close()
+
+    SqliteStore(v6_path)
+    with sqlite3.connect(v6_path) as v7_conn:
+        assert schema_version(v7_conn) == 7
+        v7_tables = {r[0] for r in v7_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        v7_indexes = {r[0] for r in v7_conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "provevi_apps" not in v7_tables
+    assert "provevi_apps_project" not in v7_indexes
 
 
 def test_experiment_project_verification_checks_mf1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -697,19 +653,39 @@ def test_experiment_project_verification_checks_mf1(tmp_path: Path, monkeypatch:
             )
             == []
         )
-        # Standalone experiment (no project) rejects unexpected experiment_project
-        exp_none = Experiment("agent-eval", "Standalone", (), ("accuracy",))
-        pinned_none = write_experiment(cat, "experiment://acme/risk/dev/rev/standalone", exp_none, "init")
+        # write_experiment auto-fills project from the 5-segment URI when omitted
+        exp_none = Experiment("agent-eval", "Auto-filled", (), ("accuracy",))
+        pinned_auto = write_experiment(cat, "experiment://acme/risk/dev/rev/autofilled", exp_none, "init")
+        assert pinned_auto.experiment.project == "project://acme/risk/dev/rev"
+        assert (
+            experiment_problems(
+                cat,
+                {
+                    "experiment": pinned_auto.uri,
+                    "experiment_pin": pinned_auto.pin,
+                    "experiment_sha256": pinned_auto.sha256,
+                    "experiment_project": "project://acme/risk/dev/rev",
+                },
+            )
+            == []
+        )
+        # Raw experiment.yaml committed without project: fails both owning-project check and experiment_project check
+        raw_uri = "experiment://acme/risk/dev/rev/raw-no-proj"
+        raw_bytes = exp_none.to_bytes()
+        cat.put(f"{raw_uri}/experiment.yaml", raw_bytes)
+        raw_commit = str(cat.commit(raw_uri, "raw without project"))
+        raw_pin = f"{raw_uri}?at={raw_commit.split('?at=', 1)[1]}"
         probs_none = experiment_problems(
             cat,
             {
-                "experiment": pinned_none.uri,
-                "experiment_pin": pinned_none.pin,
-                "experiment_sha256": pinned_none.sha256,
+                "experiment": raw_uri,
+                "experiment_pin": raw_pin,
+                "experiment_sha256": sha256_bytes(raw_bytes),
                 "experiment_project": "project://acme/risk/dev/rev",
             },
         )
-        assert any("experiment_project" in p for p in probs_none)
+        assert any("does not match owning project" in p for p in probs_none)
+        assert any("experiment_project" in p and "says None" in p for p in probs_none)
         # Retired app:// project owner and app YAML field are rejected on Experiment
         with pytest.raises(ProveviError, match="must be a project:// URI"):
             Experiment("agent-eval", "Legacy app", (), ("accuracy",), project="app://acme/risk/dev/legacy")

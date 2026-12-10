@@ -926,20 +926,19 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
                     "kind": "agent",
                     "description": "Risk assistant",
                     "owner": "alice@example.com",
-                    "default_experiment": "experiment://acme/risk/dev/credit/baseline",
-                    "canary_experiments": ["experiment://acme/risk/dev/credit/canary"],
-                    "experiments": ["experiment://acme/risk/dev/credit/q"],
+                    "default_experiment": "experiment://acme/risk/dev/bot/baseline",
+                    "canary_experiments": ["experiment://acme/risk/dev/bot/canary"],
+                    "experiments": ["experiment://acme/risk/dev/bot/q"],
                     "agents": ["acme/risk/dev/qa-agent"],
                 },
             )
             assert created.status_code == 200
             assert created.json()["project"]["uri"] == "project://acme/risk/dev/bot"
             assert (
-                created.json()["project"]["project"]["default_experiment"]
-                == "experiment://acme/risk/dev/credit/baseline"
+                created.json()["project"]["project"]["default_experiment"] == "experiment://acme/risk/dev/bot/baseline"
             )
             assert created.json()["project"]["project"]["canary_experiments"] == [
-                "experiment://acme/risk/dev/credit/canary"
+                "experiment://acme/risk/dev/bot/canary"
             ]
 
             listed = await client.get("/api/v1/projects", headers=headers)
@@ -1536,8 +1535,8 @@ async def test_register_builtin_tours_as_catalog_projects(tmp_path: Path, monkey
                 "uri": "project://acme/risk/dev/custom-agent",
                 "kind": "agent",
                 "description": "Custom runnable agent",
-                "default_experiment": "experiment://acme/risk/dev/custom/base",
-                "canary_experiments": ["experiment://acme/risk/dev/custom/canary"],
+                "default_experiment": "experiment://acme/risk/dev/custom-agent/base",
+                "canary_experiments": ["experiment://acme/risk/dev/custom-agent/canary"],
                 "entrypoint": "runs/custom.yaml",
                 "supports_online": True,
             },
@@ -1545,7 +1544,10 @@ async def test_register_builtin_tours_as_catalog_projects(tmp_path: Path, monkey
         assert custom_res.status_code == 200
         assert custom_res.json()["project"]["project"]["entrypoint"] == "runs/custom.yaml"
         assert custom_res.json()["project"]["project"]["supports_online"] is True
-        assert custom_res.json()["project"]["project"]["default_experiment"] == "experiment://acme/risk/dev/custom/base"
+        assert (
+            custom_res.json()["project"]["project"]["default_experiment"]
+            == "experiment://acme/risk/dev/custom-agent/base"
+        )
 
         # Validation error paths.
         assert (await client.post("/api/v1/projects/tours", headers=headers, json={"tour_ids": []})).status_code == 400

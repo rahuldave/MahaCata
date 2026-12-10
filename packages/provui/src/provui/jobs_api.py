@@ -63,6 +63,7 @@ from .worker import (
     _assert_uri_confined,
     _is_unrooted_file,
     _manifest_folder_and_file_uris,
+    _resolve_inherited_experiment,
     _resolve_owner_project_uri,
 )
 
@@ -930,6 +931,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     cat.stores[name] = _BlockedFileStore(name, {})
 
             inherited_exp: str | None = None
+            default_proj_uri: str | None = None
             ev_store: SqliteStore | None = request.app.state.evidence_store
             for owner_uri in dict.fromkeys(u for u in (rf.project, rf.app) if u):
                 canon_owner = _canonical_uri_str(owner_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(
@@ -952,19 +954,21 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     )
                     if not owner_grant.granted:
                         raise AccessForbiddenError(owner_grant)
-            for owner_uri in dict.fromkeys(u for u in (rf.project, rf.app, derived_project) if u):
-                try:
-                    _assert_uri_confined(cat, owner_uri)
-                except ProvuiError as exc:
-                    raise HTTPException(status_code=403, detail=str(exc)) from None
-            if derived_project and rf.experiment is None:
-                from provevi import read_project
-
-                try:
-                    proj_rec = read_project(cat, derived_project)
-                    inherited_exp = proj_rec.project.default_experiment
-                except (ProveviError, UriError, ConfigError, StoreError, NotFound):
-                    inherited_exp = None
+            if rf.experiment is None:
+                if derived_project is not None or rf.app is not None:
+                    inherited_exp = _resolve_inherited_experiment(cat, derived_project, rf.app)
+                elif cat.resolver.handles("experiment"):
+                    default_proj_uri = f"project://{rf.settings.org}/{rf.settings.domain}/{rf.settings.env}/default"
+                    for act in ("catalog.read", "run.create"):
+                        dp_grant = broker.decide_action(
+                            ActionRequest(principal=principal, action=act, resource=default_proj_uri)
+                        )
+                        if not dp_grant.granted:
+                            raise AccessForbiddenError(dp_grant)
+                    inherited_exp = (
+                        _resolve_inherited_experiment(cat, default_proj_uri, None)
+                        or f"experiment://{rf.settings.org}/{rf.settings.domain}/{rf.settings.env}/default/default"
+                    )
 
             uri_checks: list[str] = [inp.uri for inp in rf.agent.inputs]
             uri_checks.extend(rf.settings.allow)
@@ -972,18 +976,9 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 uri_checks.append(rf.experiment)
             elif inherited_exp:
                 uri_checks.append(inherited_exp)
-            try:
-                _assert_run_file_confined(cat, rf, inherited_exp=inherited_exp)
-                if eff_profile_pin:
-                    prof_folder, prof_file_sel, prof_file_base = _manifest_folder_and_file_uris(
-                        eff_profile_pin, "profile.yaml"
-                    )
-                    for p_uri in dict.fromkeys((eff_profile_pin, prof_folder, prof_file_sel, prof_file_base)):
-                        _assert_uri_confined(cat, p_uri)
-            except ProvuiError as exc:
-                raise HTTPException(status_code=403, detail=str(exc)) from None
 
-        # Evaluate broker grants for every declared input, allow, asset, project, app and experiment URI.
+        # Evaluate broker grants for every declared input, allow, asset, project, app and experiment URI
+        # BEFORE running confinement checks so denied resources always return 403 rather than leaking layout.
         checked_resources = list(uri_checks)
         asset_uris: list[str] = []
         for field_val in (rf.agent.model, rf.agent.prompt, rf.agent.instructions):
@@ -999,8 +994,9 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             checked_resources.append(rf.project)
         if rf.app:
             checked_resources.append(rf.app)
-        if inherited_exp:
-            asset_uris.append(inherited_exp)
+        eff_exp = rf.experiment or inherited_exp
+        if eff_exp:
+            asset_uris.append(eff_exp)
         preflight_grants: list[dict[str, Any]] = []
         for res_uri in checked_resources:
             canon_res = _canonical_uri_str(res_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(res_uri)
@@ -1017,6 +1013,23 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             )
             if not read_grant.granted:
                 raise AccessForbiddenError(read_grant)
+
+        with _domain_errors():
+            for owner_uri in dict.fromkeys(u for u in (rf.project, rf.app, derived_project, default_proj_uri) if u):
+                try:
+                    _assert_uri_confined(cat, owner_uri)
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from None
+            try:
+                _assert_run_file_confined(cat, rf, inherited_exp=inherited_exp)
+                if eff_profile_pin:
+                    prof_folder, prof_file_sel, prof_file_base = _manifest_folder_and_file_uris(
+                        eff_profile_pin, "profile.yaml"
+                    )
+                    for p_uri in dict.fromkeys((eff_profile_pin, prof_folder, prof_file_sel, prof_file_base)):
+                        _assert_uri_confined(cat, p_uri)
+            except ProvuiError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from None
 
         rf_dict = _run_file_to_dict(rf)
         effective_live = effective_policy.live_level()

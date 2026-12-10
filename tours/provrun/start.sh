@@ -99,7 +99,8 @@ _tour_start() {
     tail -n 5 "$TOUR_DIR/moto.log" "$TOUR_DIR/collector.log" >&2
     return 1
   fi
-  uv run python tours/provrun/make_bucket.py data runs experiments
+  uv run python tours/provrun/make_bucket.py data runs experiments && \
+  uv run python -c 'from provcat import Catalog; from provevi import Experiment, write_experiment; write_experiment(Catalog.open(), "experiment://acme/demo/dev/default/default", Experiment("agent-eval", "Default tour experiment.", (), ()), "seed default experiment")'
 }
 # If the start fails halfway, stop what it started and give the shell back.
 # A start that a check refused, such as a second start, leaves the tour that

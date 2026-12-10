@@ -11,7 +11,7 @@ import yaml
 from moto import mock_aws
 
 from provcat import Catalog, YamlConfig
-from provevi import Experiment, ProjectManifest, SqliteStore, write_experiment, write_project
+from provevi import AppManifest, Experiment, ProjectManifest, SqliteStore, write_app, write_experiment, write_project
 from provrun import RunFile, RunFileError
 from provrun.cli import _resolve_store_uri, main as provr_main
 
@@ -134,6 +134,19 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             other_proj_uri,
             ProjectManifest(kind="agent", description="Secondary finance project"),
         )
+        default_proj_uri = "project://acme/finance/dev/default"
+        default_exp_uri = "experiment://acme/finance/dev/default/default"
+        write_experiment(
+            cat,
+            default_exp_uri,
+            Experiment("agent-eval", "Default finance experiment", (), ("accuracy",), project=default_proj_uri),
+            "init default exp",
+        )
+        write_project(
+            cat,
+            default_proj_uri,
+            ProjectManifest(kind="agent", description="Default finance project", default_experiment=default_exp_uri),
+        )
 
         db_path = tmp_path / "evidence.db"
         runs_dir = tmp_path / "runs"
@@ -242,14 +255,16 @@ def test_five_segment_app_without_project_and_legacy_four_segment(
     assert row["app_uri"] == five_seg_app
     assert row["experiment_id"] == "acme/finance/dev/finqa/baseline"
 
-    # 2. Registered app in SqliteStore.provevi_apps uses its stored project_uri
+    # 2. Config-registered app in provcat records project_uri, app_uri, and app_sha256
     store_rw = SqliteStore(workspace["db"], create=True)
     reg_app = "app://acme/finance/dev/finqa/portal"
-    store_rw.upsert_app(
+    app_rec = write_app(
+        workspace["cat"],
         reg_app,
-        project_uri=workspace["project"],
-        name="Finance Portal",
-        owner="fin@acme.example",
+        AppManifest(
+            name="Finance Portal",
+            owner="fin@acme.example",
+        ),
     )
     rc_reg = provr_main(
         [
@@ -271,6 +286,8 @@ def test_five_segment_app_without_project_and_legacy_four_segment(
     assert row_reg is not None
     assert row_reg["project_uri"] == workspace["project"]
     assert row_reg["app_uri"] == reg_app
+    created_reg = json.loads(next(iter(store_rw.read_run(rid_reg).lines())))["data"]
+    assert created_reg["app_sha256"] == app_rec.sha256
 
     # 3. Missing derived parent project fails cleanly with exit 1
     rc_bad = provr_main(
@@ -306,7 +323,7 @@ def test_five_segment_app_without_project_and_legacy_four_segment(
         ]
     )
     assert rc_leg == 1
-    assert "5-segment app://" in capsys.readouterr().err
+    assert "app://org/team/env/project/app_name" in capsys.readouterr().err
 
 
 def test_profile_pin_mock_response_and_dry_run(workspace: dict, capsys: pytest.CaptureFixture[str]) -> None:
@@ -976,6 +993,7 @@ def test_judge_code_file_reference_agentic_and_elo_cli(
             "openai/gpt-4o-mini",
             "--backend",
             "litellm",
+            "--no-stage-bundle",
             "--mock-response",
             '{"score": 0.92, "rationale": "Verified in bundle"}',
         ]
@@ -1035,6 +1053,35 @@ def test_judge_code_file_reference_agentic_and_elo_cli(
     exp_out = json.loads(capsys.readouterr().out)
     assert exp_out["count"] == 2
 
+    # --experiment also skips runs referenced by assessment metadata.judge_run_id (even with legacy run_kind='agent')
+    store = SqliteStore(workspace["db"], create=True)
+    store.record_assessment(
+        target_kind="run",
+        target_id=rid_a,
+        name="legacy_judge_link",
+        value=1.0,
+        source="judge",
+        metadata={"judge_run_id": rid_b},
+    )
+    rc_exp2 = provr_main(
+        [
+            "judge",
+            "--experiment",
+            workspace["experiment"],
+            "--runs",
+            runs_dir,
+            "--store",
+            db_uri,
+            "--metric",
+            "exp_check_legacy",
+            "--contains",
+            "revenue",
+        ]
+    )
+    assert rc_exp2 == 0
+    exp_out2 = json.loads(capsys.readouterr().out)
+    assert exp_out2["count"] == 1 and exp_out2["assessments"][0]["target_id"] == rid_a
+
 
 def test_project_app_validation_dag_fail_fast_and_gap_fill_isolation(
     workspace: dict, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -1051,27 +1098,21 @@ def test_project_app_validation_dag_fail_fast_and_gap_fill_isolation(
 
     # 1. Mismatched 5-seg --app vs --project refused
     with pytest.raises(RunSettingError, match="belongs to project"):
-        _resolve_project_and_app(cat, store, proj, "app://acme/finance/dev/otherproj/web-chat")
+        _resolve_project_and_app(cat, proj, "app://acme/finance/dev/otherproj/web-chat")
 
-    # Store-registered app with mismatched project_uri refused
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            store,
-            "app",
-            lambda uri: {"app_uri": uri, "project_uri": "project://acme/finance/dev/otherproj"},
-        )
-        with pytest.raises(RunSettingError, match="belongs to project .* in store"):
-            _resolve_project_and_app(cat, store, proj, "app://acme/finance/dev/finqa/web-chat")
+    # Reserved app name refused
+    with pytest.raises(RunSettingError, match="reserved"):
+        _resolve_project_and_app(cat, proj, "app://acme/finance/dev/finqa/runs")
 
     # Selector-carrying, non-app://, or non-5-segment --app with --project refused
     with pytest.raises(RunSettingError, match="selector"):
-        _resolve_project_and_app(cat, store, proj, "app://acme/finance/dev/finqa/web-chat?at=commit:abc")
+        _resolve_project_and_app(cat, proj, "app://acme/finance/dev/finqa/web-chat?at=commit:abc")
     with pytest.raises(RunSettingError, match="app://"):
-        _resolve_project_and_app(cat, store, proj, "project://acme/finance/dev/finqa")
-    with pytest.raises(RunSettingError, match="5-segment"):
-        _resolve_project_and_app(cat, store, proj, "app://evil/other/prod/wrong")
-    with pytest.raises(RunSettingError, match="5-segment"):
-        _resolve_project_and_app(cat, store, proj, "app://acme/short")
+        _resolve_project_and_app(cat, proj, "project://acme/finance/dev/finqa")
+    with pytest.raises(RunSettingError, match="app://org/team/env/project/app_name"):
+        _resolve_project_and_app(cat, proj, "app://evil/other/prod/wrong")
+    with pytest.raises(RunSettingError, match="app://org/team/env/project/app_name"):
+        _resolve_project_and_app(cat, proj, "app://acme/short")
 
     # 2. DagRunExecutor fails fast on invalid/mismatched --app WITHOUT creating a coordinator row
     before_runs = store.list_runs()
@@ -2472,13 +2513,13 @@ def test_runner_and_sweep_edge_cases(workspace: dict) -> None:
 
     # 2. runner._resolve_project_and_app: UriError and empty segments with project; UriError & ?at= without project
     with pytest.raises(RunSettingError, match="cannot read the app"):
-        _resolve_project_and_app(cat, store, proj, "app://acme/x?bad=1")
-    with pytest.raises(RunSettingError, match="org and name"):
-        _resolve_project_and_app(cat, store, proj, "app://only_org")
+        _resolve_project_and_app(cat, proj, "app://acme/x?bad=1")
+    with pytest.raises(RunSettingError, match="must match app://"):
+        _resolve_project_and_app(cat, proj, "app://only_org")
     with pytest.raises(RunSettingError, match="cannot read the app"):
-        _resolve_project_and_app(cat, store, None, "not a valid uri")
+        _resolve_project_and_app(cat, None, "not a valid uri")
     with pytest.raises(RunSettingError, match="selector"):
-        _resolve_project_and_app(cat, store, None, "app://acme/finance/dev/finqa/web?at=commit:abc")
+        _resolve_project_and_app(cat, None, "app://acme/finance/dev/finqa/web?at=commit:abc")
 
     # 3. sweep.py: _mermaid_node_id digit prefix & duplicate sanitized ID collision
     assert _mermaid_node_id("1_intro") == "q_1_intro"
@@ -2500,7 +2541,7 @@ def test_runner_and_sweep_edge_cases(workspace: dict) -> None:
 
     # 4. sweep._find_existing_cell_run: project=None with registered 5-seg app, unregistered 5-seg app, and bad URI
     reg_app = "app://acme/finance/dev/finqa/portal"
-    store.upsert_app(reg_app, project_uri=proj, name="Portal", owner="a@acme.example")
+    write_app(cat, reg_app, AppManifest(name="Portal", owner="a@acme.example"))
     common_kw = dict(
         agent_id="bot",
         spec_hash="deadbeef",

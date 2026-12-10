@@ -41,6 +41,7 @@ __all__ = [
     "delete_saved_filter",
     "experiments_compatible",
     "list_saved_filters",
+    "project_of_experiment",
     "read_experiment",
     "save_filter_preset",
     "write_experiment",
@@ -72,9 +73,9 @@ def _check_optional_project(value: Any) -> str | None:
         raise ProveviError(f"an experiment's project is not a valid URI: {exc}") from exc
     if parsed.selector is not None:
         raise ProveviError(f"an experiment's project must not carry a ?at= selector: {value!r}")
-    if not parsed.authority or not parsed.segments:
-        raise ProveviError(f"an experiment's project must include an org and name: {value!r}")
-    return str(parsed)
+    if not parsed.authority or len(parsed.segments) != 3:
+        raise ProveviError(f"an experiment's project must match project://org/team/env/project: {value!r}")
+    return str(parsed).rstrip("/")
 
 
 def _check_optional_type(value: Any) -> str | None:
@@ -212,29 +213,62 @@ def experiments_compatible(
 
 
 def _folder(uri: str) -> str:
-    """The experiment's URI with no selector. Raises ProveviError for one
-    that is not an experiment's."""
+    """Validate and return a 5-segment experiment://org/team/env/project/exp_name folder URI with no selector."""
+    from provcat import UriError, parse
+
     if not isinstance(uri, str) or not uri.startswith("experiment://"):
         raise ProveviError(f"{uri!r} is not an experiment's URI, which starts with experiment://")
-    base = uri.split("?", 1)[0]
+    base = uri.split("?", 1)[0].rstrip("/")
     if base.endswith("/" + FILE):
         raise ProveviError(f"{uri}: name the experiment's folder, not its file")
-    return base
+    try:
+        parsed = parse(base)
+    except UriError as exc:
+        raise ProveviError(f"{uri!r} is not a valid experiment URI: {exc}") from exc
+    if not parsed.authority or len(parsed.segments) != 4:
+        raise ProveviError(f"{uri}: an experiment URI must match experiment://org/team/env/project/exp_name")
+    return str(parsed).rstrip("/")
+
+
+def project_of_experiment(
+    uri: str,  # 5-segment experiment://org/team/env/project/exp_name URI (optional ?at= selector)
+) -> str:  # Owning canonical 4-segment project:// URI
+    """Return the owning ``project://org/team/env/project`` URI for a 5-segment ``experiment://`` URI."""
+    from provcat import parse
+
+    base = _folder(uri)
+    parsed = parse(base)
+    return f"project://{parsed.authority}/{'/'.join(parsed.segments[:3])}"
 
 
 def write_experiment(
     catalog: Catalog,  # The catalog to write through
-    uri: str,  # The experiment's folder, such as `experiment://acme/risk/dev/credit/q`, with no `?at=`
+    uri: str,  # The experiment's 5-segment folder, e.g. `experiment://acme/risk/dev/credit/q`, with no `?at=`
     experiment: Experiment,  # The experiment to write
     message: str,  # The commit message
 ) -> PinnedExperiment:  # The new version, as `read_experiment` reads it
     """Write an experiment's file in its folder, and commit the folder.
 
-    The catalog's hooks see the write and the commit. Raises ProveviError, and provcat's errors, as for a
-    store with no commits."""
+    Automatically sets ``project`` from ``uri`` when omitted, and refuses a
+    mismatched ``project``. The catalog's hooks see the write and the commit.
+    Raises ProveviError, and provcat's errors, as for a store with no commits."""
     base = _folder(uri)
     if "?" in uri:
         raise ProveviError(f"{uri}: write an experiment at its URI, with no ?at=")
+    expected_project = project_of_experiment(base)
+    if experiment.project is None:
+        experiment = Experiment(
+            kind=experiment.kind,
+            description=experiment.description,
+            inputs=experiment.inputs,
+            metrics=experiment.metrics,
+            project=expected_project,
+            type=experiment.type,
+        )
+    elif experiment.project != expected_project:
+        raise ProveviError(
+            f"{base}: experiment.project {experiment.project!r} does not match owning project {expected_project!r}"
+        )
     raw = experiment.to_bytes()
     catalog.put(f"{base}/{FILE}", raw)
     catalog.commit(base, message)
@@ -243,20 +277,24 @@ def write_experiment(
 
 def read_experiment(
     catalog: Catalog,  # The catalog to read through
-    uri: str,  # The experiment's folder, with `?at=` to name a version
+    uri: str,  # The experiment's 5-segment folder, with optional `?at=` to name a version
 ) -> PinnedExperiment:  # The experiment, its pin and its file's hash
     """Read an experiment at a pinned version.
 
     The version is the newest, or the one that the URI's ``?at=`` names. Raises ProveviError for a store whose
-    pin names no version, as a file store's does."""
+    pin names no commit, or when ``experiment.yaml`` omits or mismatches its owning ``project://`` URI."""
     base = _folder(uri)
+    expected_project = project_of_experiment(base)
     pinned = str(catalog.pin(uri))
     if "?at=commit:" not in pinned:
         raise ProveviError(f"{uri}: its store has no commits, so the experiment cannot be pinned")
     selector = pinned.split("?at=", 1)[1]
     pin = f"{base}?at={selector}"
     raw = catalog.read(f"{base}/{FILE}?at={selector}")
-    return PinnedExperiment(base, pin, sha256_bytes(raw), Experiment.from_bytes(raw, f"{pin}/{FILE}"))
+    exp = Experiment.from_bytes(raw, f"{pin}/{FILE}")
+    if exp.project != expected_project:
+        raise ProveviError(f"{pin}/{FILE}: project {exp.project!r} must match owning project {expected_project!r}")
+    return PinnedExperiment(base, pin, sha256_bytes(raw), exp)
 
 
 def experiment_problems(catalog, created_data: dict) -> list[str]:
@@ -290,6 +328,9 @@ def experiment_problems(catalog, created_data: dict) -> list[str]:
     except ProveviError as e:
         return [str(e)]
     problems: list[str] = []
+    uri_project = project_of_experiment(base)
+    if parsed.project != uri_project:
+        problems.append(f"{pin}/{FILE}: project {parsed.project!r} does not match owning project {uri_project!r}")
     expected_project = parsed.project
     recorded_project = created_data.get("experiment_project")
     if expected_project is None:

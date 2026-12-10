@@ -107,12 +107,14 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 assert r_exps.status_code == 200 and r_exps.json()["configured"] is False
                 assert (
                     await uclient.get(
-                        "/api/v1/experiments/show?uri=experiment://acme/risk/dev/revenue/baseline", headers=headers
+                        "/api/v1/experiments/show?uri=experiment://acme/risk/dev/revenue-assistant/baseline",
+                        headers=headers,
                     )
                 ).status_code == 404
                 assert (
                     await uclient.get(
-                        "/api/v1/experiments/compare?uris=experiment://acme/risk/dev/revenue/baseline", headers=headers
+                        "/api/v1/experiments/compare?uris=experiment://acme/risk/dev/revenue-assistant/baseline",
+                        headers=headers,
                     )
                 ).status_code == 404
                 r_runs = await uclient.get("/api/v1/runs", headers=headers)
@@ -152,8 +154,8 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 assert proj_runs.status_code == 200
                 ar_body = proj_runs.json()
                 assert ar_body["configured"] is True
-                assert len(ar_body["experiments"]) == 2
-                assert len(ar_body["runs"]) == 3
+                assert len(ar_body["experiments"]) == 3
+                assert len(ar_body["runs"]) == 4
                 assert all("folder" not in r for r in ar_body["runs"])
 
                 # GET /api/v1/experiments returns all 7 seeded experiments (6 with runs + 1 zero-run catalog).
@@ -173,13 +175,14 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                     "/api/v1/experiments?project=project://acme/risk/dev/revenue-assistant", headers=headers
                 )
                 assert exps_proj.status_code == 200
-                assert len(exps_proj.json()["experiments"]) == 2
+                assert len(exps_proj.json()["experiments"]) == 3
 
                 # GET /api/v1/experiments/show returns live manifest, versions, runs and comparable experiments.
-                base_uri = "experiment://acme/risk/dev/revenue/baseline"
-                canary_uri = "experiment://acme/risk/dev/revenue/canary-v2"
-                eval_uri = "experiment://acme/risk/dev/revenue/offline-eval"
-                tut_uri = "experiment://acme/tours/dev/provrun/tutorial"
+                base_uri = "experiment://acme/risk/dev/revenue-assistant/baseline"
+                canary_uri = "experiment://acme/risk/dev/revenue-assistant/canary-v2"
+                eval_uri = "experiment://acme/risk/dev/revenue-assistant/offline-eval"
+                tut_uri = "experiment://acme/tours/dev/provrun-tutorial/tutorial"
+                tut2_uri = "experiment://acme/tours/dev/provevi-tutorial/tutorial"
                 show_exp = await client.get(f"/api/v1/experiments/show?uri={base_uri}", headers=headers)
                 assert show_exp.status_code == 200
                 se_body = show_exp.json()
@@ -216,11 +219,11 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 assert len(cmp_app_type.json()["runs"]) == 3
 
                 cmp_type = await client.get(
-                    f"/api/v1/experiments/compare?uris={base_uri}&uris={eval_uri}", headers=headers
+                    f"/api/v1/experiments/compare?uris={tut_uri}&uris={tut2_uri}", headers=headers
                 )
                 assert cmp_type.status_code == 200
                 assert cmp_type.json()["compatibility"] == "same_type"
-                assert len(cmp_type.json()["runs"]) == 3
+                assert len(cmp_type.json()["runs"]) == 2
 
                 cmp_single = await client.get(f"/api/v1/experiments/compare?uris={base_uri}", headers=headers)
                 assert cmp_single.status_code == 200 and cmp_single.json()["compatibility"] == "same_experiment"
@@ -342,7 +345,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
             # RBAC / PermissionBroker enforcement on canonicalized project/experiment URIs & compare.
             denied_resources = {
                 "project://acme/risk/dev/revenue-assistant",
-                "experiment://acme/risk/dev/revenue/baseline",
+                "experiment://acme/risk/dev/revenue-assistant/baseline",
             }
 
             class _DenyExactBroker(AllowAllBroker):
@@ -377,9 +380,9 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 ).status_code == 403
                 # Bare ID, trailing slash, and ?at= selector cannot bypass exact experiment deny rule.
                 for bypass_uri in (
-                    "acme/risk/dev/revenue/baseline",
-                    "experiment://acme/risk/dev/revenue/baseline/",
-                    "experiment://acme/risk/dev/revenue/baseline?at=commit:abc",
+                    "acme/risk/dev/revenue-assistant/baseline",
+                    "experiment://acme/risk/dev/revenue-assistant/baseline/",
+                    "experiment://acme/risk/dev/revenue-assistant/baseline?at=commit:abc",
                 ):
                     assert (
                         await gclient.get(f"/api/v1/experiments/show?uri={bypass_uri}", headers=headers)
@@ -388,15 +391,15 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                 assert (
                     await gclient.get(
                         "/api/v1/experiments/compare"
-                        "?uris=experiment://acme/risk/dev/revenue/baseline"
-                        "&uris=experiment://acme/risk/dev/revenue/canary-v2",
+                        "?uris=experiment://acme/risk/dev/revenue-assistant/baseline"
+                        "&uris=experiment://acme/risk/dev/revenue-assistant/canary-v2",
                         headers=headers,
                     )
                 ).status_code == 403
                 # Unblocked experiment still succeeds.
                 assert (
                     await gclient.get(
-                        "/api/v1/experiments/compare?uris=experiment://acme/risk/dev/revenue/canary-v2",
+                        "/api/v1/experiments/compare?uris=experiment://acme/risk/dev/revenue-assistant/canary-v2",
                         headers=headers,
                     )
                 ).status_code == 200

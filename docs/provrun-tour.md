@@ -146,7 +146,7 @@ $ uv run provc put data://acme/demo/dev/reports/report.txt $TOUR_DIR/report.txt
 ]
 
 $ uv run provc commit data://acme/demo/dev/reports -m 'first report'
-local-s3://data/main/acme/demo/dev/reports?at=commit:370305b1b05729828309544ccacf185983325762c9e9f54a063fb21a5e347ee2
+local-s3://data/main/acme/demo/dev/reports?at=commit:424b866346c6afd345a4756e24d8560a2d1451a58c2ee62f031b66585f55e054
 ```
 
 The `version` that `put` prints is the ETag of the object, a hash that S3 gives its content. The pin below shows the version ID instead, which a versioned bucket gives each write.
@@ -155,7 +155,7 @@ Pin the file, and fetch it.
 
 ```
 $ uv run provc pin data://acme/demo/dev/reports/report.txt
-local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:ff132f17-7295-4220-8667-de2e7316bae0
+local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:0f4d11e6-7630-4417-8817-b4c567a0b3f4
 
 $ uv run provc fetch data://acme/demo/dev/reports/report.txt
 /tmp/provrun-tour/cache/local-s3/data/main/acme/demo/dev/reports/report.txt
@@ -173,11 +173,11 @@ $ uv run provc fetch data://acme/demo/dev/reports/report.txt
 ```
 $ uv run provr run $TOUR_DIR/run.yaml | tee $TOUR_DIR/r1.json
 {
-  "run_id": "run-20261102T224004Z-d7651699",
+  "run_id": "run-20261210T013107Z-4561f62c",
   "status": "completed",
-  "folder": "/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699",
-  "bundle": "run://acme/demo/dev/run-20261102T224004Z-d7651699",
-  "pinned": "local-s3://runs/main/acme/demo/dev/run-20261102T224004Z-d7651699?at=commit:2c12c5e026ede88e9f12a86a480f06d1a772b97cd475329e0dce9fe801f62f5d",
+  "folder": "/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c",
+  "bundle": "run://acme/demo/dev/run-20261210T013107Z-4561f62c",
+  "pinned": "local-s3://runs/main/acme/demo/dev/run-20261210T013107Z-4561f62c?at=commit:209791a23d7ac9919d0d6589de216da0eefdfeaf26d0a80ca81c5e289415dfb9",
   "note": "",
   "error": null
 }
@@ -191,11 +191,15 @@ $ R1=$(uv run python tours/provrun/field.py $TOUR_DIR/r1.json run_id)
 
 ```
 $ find $TOUR_DIR/cache -type f -not -path "*/.provcat/locks/*" | sort
-/tmp/provrun-tour/cache/.provcat/meta/a35d1a702b018acdce543e9820b4472ef8af7beea862699a6751183b37088305.json
+/tmp/provrun-tour/cache/.provcat/meta/423d503ee8539b1149d9b2fa70c5866d51ac940997d9ccbe72cdd6b581685585.json
+/tmp/provrun-tour/cache/.provcat/meta/470e211b670c07cdde8177272a76716aa15385c8d8209a4273233cb367f5bef5.json
+/tmp/provrun-tour/cache/.provcat/meta/4ee943a5851f149635ba3515d66aca7a9264be43e1340154fa397cb8955a7fe2.json
 /tmp/provrun-tour/cache/.provcat/meta/f56a44fe7fcc5f807321f25b306828115c7bc7f388faeda61dc5dba8ed2c0694.json
 /tmp/provrun-tour/cache/.provcat/snapshots/file/205cfa28c510eeba46bd4bc49acc2fb13f7645f66bab5ff5f0c3bda90d26f0b2/report.txt
 /tmp/provrun-tour/cache/local-s3/data/main/acme/demo/dev/reports/report.txt
-/tmp/provrun-tour/cache/local-s3@version-ff132f17-7295-4220-8667-de2e7316bae0/data/main/acme/demo/dev/reports/report.txt
+/tmp/provrun-tour/cache/local-s3/experiments/.provcat/commits/4f07fe1529f6cd1330c1004744275570f7cd16d8049923ffe1e3f45cbd1b42bb.json
+/tmp/provrun-tour/cache/local-s3@commit-4f07fe1529f6cd1330c1004744275570f7cd16d8049923ffe1e3f45cbd1b42bb/experiments/main/acme/demo/dev/default/default/experiment.yaml
+/tmp/provrun-tour/cache/local-s3@version-0f4d11e6-7630-4417-8817-b4c567a0b3f4/data/main/acme/demo/dev/reports/report.txt
 
 $ uv run python tours/provrun/modes.py $TOUR_DIR/cache/.provcat/snapshots/file/*/report.txt
 -r--r--r-- /tmp/provrun-tour/cache/.provcat/snapshots/file/205cfa28c510eeba46bd4bc49acc2fb13f7645f66bab5ff5f0c3bda90d26f0b2/report.txt
@@ -217,17 +221,17 @@ The records under `.provcat/meta` hold the version, the size, the modification t
 
 ```
 $ find $TOUR_DIR/runs/$R1 -type f | sort
-/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/bundle.json
-/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/evidence/events.jsonl
-/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/evidence/manifest.json
-/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/evidence/payloads/169a2eac7d7f094a88744ea5c1500e3a7ccb706952cdd6d5fa67eef58ff6c601
-/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/evidence/payloads/f4503948841cb1db460bbdec8f9b4178f81cc3254f1c17a27487d62495373fcd
-/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/input/report.txt
-/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/output/response.txt
+/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/bundle.json
+/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/evidence/events.jsonl
+/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/evidence/manifest.json
+/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/evidence/payloads/169a2eac7d7f094a88744ea5c1500e3a7ccb706952cdd6d5fa67eef58ff6c601
+/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/evidence/payloads/f4503948841cb1db460bbdec8f9b4178f81cc3254f1c17a27487d62495373fcd
+/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/input/report.txt
+/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/output/response.txt
 
 $ uv run python tours/provrun/modes.py $TOUR_DIR/runs/$R1/input $TOUR_DIR/runs/$R1/input/report.txt
-dr-xr-xr-x /tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/input
--r--r--r-- /tmp/provrun-tour/runs/run-20261102T224004Z-d7651699/input/report.txt
+dr-xr-xr-x /tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/input
+-r--r--r-- /tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c/input/report.txt
 ```
 
 The input and its folder are read-only, so a write to the file fails with `Permission denied`. The root user ignores read-only bits, so as root, for example in a container, the write succeeds. Then the check that writes `input_verified` catches a change.
@@ -247,26 +251,30 @@ $ uv run provr show $R1 | awk '{print $1, $3, $4}'
 0 run_created RunContext
 1 access_requested StubBroker
 2 access_granted StubBroker
-3 context_resolved ProvcatResolver
-4 snapshot_materialized ProvcatResolver
-5 input_staged LocalBindStager
-6 sandbox_started LiteLLMBackend
-7 prompt_rendered LiteLLMBackend
-8 model_called LiteLLMBackend
-9 sandbox_completed LiteLLMBackend
-10 input_verified LocalBindStager
-11 output_artifact_created Outputter
-12 run_completed RunContext
+3 access_requested StubBroker
+4 access_granted StubBroker
+5 access_requested StubBroker
+6 access_granted StubBroker
+7 context_resolved ProvcatResolver
+8 snapshot_materialized ProvcatResolver
+9 input_staged LocalBindStager
+10 sandbox_started LiteLLMBackend
+11 prompt_rendered LiteLLMBackend
+12 model_called LiteLLMBackend
+13 sandbox_completed LiteLLMBackend
+14 input_verified LocalBindStager
+15 output_artifact_created Outputter
+16 run_completed RunContext
 
 $ uv run python tours/provrun/event.py $R1 snapshot_materialized
 {
   "kind": "file",
-  "parent_span_id": "dd5aca3e4559ab69",
-  "pinned": "local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:ff132f17-7295-4220-8667-de2e7316bae0",
+  "parent_span_id": "7e44778d6012e38b",
+  "pinned": "local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:0f4d11e6-7630-4417-8817-b4c567a0b3f4",
   "sha256": "205cfa28c510eeba46bd4bc49acc2fb13f7645f66bab5ff5f0c3bda90d26f0b2",
-  "span_id": "4b14991141c42f4d",
-  "started_at": "2026-11-02T22:40:04.463245Z",
-  "trace_id": "95d933aadf4041b35d3c2f51143a38b9"
+  "span_id": "37cbea3b8b66707a",
+  "started_at": "2026-12-10T01:31:07.432781Z",
+  "trace_id": "ea835d4271bd0322b6b78ee678ee0d86"
 }
 ```
 
@@ -290,14 +298,14 @@ $ uv run provc put data://acme/demo/dev/reports/report.txt $TOUR_DIR/report.txt
 ]
 
 $ uv run provc commit data://acme/demo/dev/reports -m 'restated report'
-local-s3://data/main/acme/demo/dev/reports?at=commit:6b8d5c87d14c4f9d793c59fc92d42c1c3f5adfd27d4ef022189d04731e637e33
+local-s3://data/main/acme/demo/dev/reports?at=commit:66a221728ebbbacc8988ad2d657b54aec0ade136847e4553f090d595c5e4f7b1
 
 $ uv run provr run $TOUR_DIR/run.yaml > $TOUR_DIR/r2.json
 
 $ R2=$(uv run python tours/provrun/field.py $TOUR_DIR/r2.json run_id)
 
 $ uv run python tours/provrun/event.py $R2 snapshot_materialized pinned sha256
-local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:60cd1115-53ce-454f-8da0-b8cf58e18441
+local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:3091f200-f39c-436a-bcc2-1c8d7cd055c2
 106b090a711c049ade3f3601e56d787f023438b672af9d36aa6112a7f123dc75
 ```
 
@@ -323,7 +331,7 @@ The store now holds the restated report. To repeat the first run exactly, give t
 $ PINNED=$(uv run python tours/provrun/event.py $R1 snapshot_materialized pinned)
 
 $ echo "$PINNED"
-local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:ff132f17-7295-4220-8667-de2e7316bae0
+local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:0f4d11e6-7630-4417-8817-b4c567a0b3f4
 
 $ sed "s|- data://acme/demo/dev/reports/report.txt|- \"$PINNED\"|" $TOUR_DIR/run.yaml > $TOUR_DIR/rerun.yaml
 
@@ -332,7 +340,7 @@ $ uv run provr run $TOUR_DIR/rerun.yaml > $TOUR_DIR/r3.json
 $ R3=$(uv run python tours/provrun/field.py $TOUR_DIR/r3.json run_id)
 
 $ uv run python tours/provrun/event.py $R3 access_granted reason
-in the allow list; physical URI in dev
+in the allow list; org and environment match
 
 $ cat $TOUR_DIR/runs/$R3/input/report.txt
 Revenue in 2025 was 42 million.
@@ -347,10 +355,10 @@ Revenue in 2025 was 42 million.
 
 ```
 $ uv run provr verify $R1
-run-20261102T224004Z-d7651699: the evidence and the outputs verify, and match the committed bundle
+run-20261210T013107Z-4561f62c: the evidence and the outputs verify, and match the committed bundle; its experiment matches experiment://acme/demo/dev/default/default?at=commit:4f07fe1529f6cd1330c1004744275570f7cd16d8049923ffe1e3f45cbd1b42bb
 
 $ uv run provr verify $R2
-run-20261102T224021Z-3bf0d5f0: the evidence and the outputs verify, and match the committed bundle
+run-20261210T013110Z-e670d6af: the evidence and the outputs verify, and match the committed bundle; its experiment matches experiment://acme/demo/dev/default/default?at=commit:4f07fe1529f6cd1330c1004744275570f7cd16d8049923ffe1e3f45cbd1b42bb
 ```
 
 **What happened:** `provr verify` checked the chain of events, the payloads and the outputs. Then it read the events and the manifest from the commit that `bundle.json` names, and compared them with the run folder. To reach that commit, it needs the provcat configuration, from `PROVCAT_CONFIG` or `--config`.
@@ -375,7 +383,7 @@ So a checker who does not trust the folder passes the commit with `--bundle`. Th
 $ BUNDLE=$(uv run python tours/provrun/field.py $TOUR_DIR/r1.json pinned)
 
 $ uv run provr verify $R1 --bundle "$BUNDLE" --require-bundle
-run-20261102T224004Z-d7651699: the evidence and the outputs verify, and match the committed bundle
+run-20261210T013107Z-4561f62c: the evidence and the outputs verify, and match the committed bundle; its experiment matches experiment://acme/demo/dev/default/default?at=commit:4f07fe1529f6cd1330c1004744275570f7cd16d8049923ffe1e3f45cbd1b42bb
 ```
 
 ## Step 9: Keep the evidence in SQLite
@@ -396,14 +404,16 @@ Ask which runs read the report, and which agents ran. Then ask what the first of
 
 ```
 $ uv run prove --store $S runs --reading data://acme/demo/dev/reports/report.txt
-run-20261102T224043Z-e6ed9133
-run-20261102T224050Z-406f3eaf
+run-20261210T013115Z-7727e3a8
+run-20261210T013118Z-ec1513f6
 
 $ uv run prove --store $S agents
 acme/demo/dev/revenue-question  1 version, 2 runs
 
 $ uv run prove --store $S access $Q
-   2 granted  mounted_snapshot   data://acme/demo/dev/reports/report.txt  in the allow list; org and environment match
+   2 granted  pinned_read        project://acme/demo/dev/default  in the allow list; org and environment match
+   4 granted  pinned_read        experiment://acme/demo/dev/default/default  in the allow list; org and environment match
+   6 granted  mounted_snapshot   data://acme/demo/dev/reports/report.txt  in the allow list; org and environment match
 ```
 
 **What happened:**
@@ -420,7 +430,7 @@ $ uv run prove --store $S verify $Q || echo "exit status $?"
 prove: in the store: line 3: seq is 4, not 3
 prove: in the store: line 3: the chain is broken
 prove: in the store: refs of row 3 have no event
-prove: in the store: the manifest counts 13 events, and there are 12
+prove: in the store: the manifest counts 17 events, and there are 16
 exit status 1
 ```
 
@@ -505,8 +515,8 @@ $ uv run python tours/provrun/event.py $R4 run_created telemetry
 
 ```
 $ uv run prove telemetry $PROVRUN_RUNS/$R4
-   1 2026-11-02T22:41:00.519122Z blocked destination   OTEL_EXPORTER_OTLP_ENDPOINT: matches no otlp destination of the policy; nothing is sent
-   2 2026-11-02T22:41:00.519258Z blocked destination   MLFLOW_TRACKING_URI: matches no mlflow destination of the policy; nothing is copied
+   1 2026-12-10T01:31:24.248708Z blocked destination   OTEL_EXPORTER_OTLP_ENDPOINT: matches no otlp destination of the policy; nothing is sent
+   2 2026-12-10T01:31:24.248799Z blocked destination   MLFLOW_TRACKING_URI: matches no mlflow destination of the policy; nothing is copied
 ```
 
 A run file can narrow the policy in a `telemetry` section, but never widen it. Add a host that the policy does not allow:
@@ -544,20 +554,20 @@ Run it, and list what the run turned off with `prove telemetry`.
 $ uv run python tours/provrun/quiet.py > $TOUR_DIR/quiet.out 2> $TOUR_DIR/quiet.err
 
 $ cat $TOUR_DIR/quiet.out
-run-20261102T224119Z-b9b5dfdb completed
+run-20261210T013137Z-994d878c completed
 callbacks after the run: 1
 the LiteLLM logger logs at: DEBUG
 
 $ R5=$(head -1 $TOUR_DIR/quiet.out | cut -d" " -f1)
 
 $ uv run prove telemetry $PROVRUN_RUNS/$R5
-   1 2026-11-02T22:41:19.310981Z blocked litellm.callbacks   removed __main__.<lambda> from litellm.success_callback
-   2 2026-11-02T22:41:19.311116Z blocked logging litellm  raised the logger 'LiteLLM' from DEBUG to WARNING
-   3 2026-11-02T22:41:19.311216Z blocked logging litellm  raised the logger 'LiteLLM Router' from DEBUG to WARNING
-   4 2026-11-02T22:41:19.311297Z blocked logging litellm  raised the logger 'LiteLLM Proxy' from DEBUG to WARNING
-   5 2026-11-02T22:41:19.311371Z blocked logging anthropic  raised the logger 'anthropic' from DEBUG to WARNING
-   6 2026-11-02T22:41:19.311443Z blocked logging openai  raised the logger 'openai' from DEBUG to WARNING
-   7 2026-11-02T22:41:19.311510Z blocked logging botocore  raised the logger 'botocore' from DEBUG to WARNING
+   1 2026-12-10T01:31:37.986795Z blocked litellm.callbacks   removed __main__.<lambda> from litellm.success_callback
+   2 2026-12-10T01:31:37.986830Z blocked logging litellm  raised the logger 'LiteLLM' from DEBUG to WARNING
+   3 2026-12-10T01:31:37.986851Z blocked logging litellm  raised the logger 'LiteLLM Router' from DEBUG to WARNING
+   4 2026-12-10T01:31:37.986868Z blocked logging litellm  raised the logger 'LiteLLM Proxy' from DEBUG to WARNING
+   5 2026-12-10T01:31:37.986883Z blocked logging anthropic  raised the logger 'anthropic' from DEBUG to WARNING
+   6 2026-12-10T01:31:37.986897Z blocked logging openai  raised the logger 'openai' from DEBUG to WARNING
+   7 2026-12-10T01:31:37.986910Z blocked logging botocore  raised the logger 'botocore' from DEBUG to WARNING
 ```
 
 Each line gives the sequence number of a `telemetry_blocked` event, its time, the word `blocked`, what was blocked, the library, and the detail. The callback has no library, because it is the program's own.
@@ -571,15 +581,15 @@ The run is one trace. Print the type, the span ID and the parent span ID of each
 
 ```
 $ uv run python tours/provrun/spans.py $R5
-run_created a909b9f8cff023d2 None
-context_resolved 294f8a32872ca1ed a909b9f8cff023d2
-snapshot_materialized ae3e68aca3437e5b a909b9f8cff023d2
-input_staged f989377ef613b5f1 a909b9f8cff023d2
-model_called df89e1eac8128dac a909b9f8cff023d2
-input_verified fbdbc1359fb6dc06 a909b9f8cff023d2
-output_artifact_created c5c298915218c019 a909b9f8cff023d2
-run_completed a909b9f8cff023d2 None
-trace IDs: 31e521753eb5398df983d1c489f76830
+run_created 15b15191ad97c121 None
+context_resolved bc8091c4ca5b8448 15b15191ad97c121
+snapshot_materialized 08429be8bd534d02 15b15191ad97c121
+input_staged 17bcf6b6843b113e 15b15191ad97c121
+model_called 2a35e40bae0d3e22 15b15191ad97c121
+input_verified b09c07d5c711ba87 15b15191ad97c121
+output_artifact_created f40b73e5fc9ba71e 15b15191ad97c121
+run_completed 15b15191ad97c121 None
+trace IDs: 0c57b3376a3b5c3ec93697514e5ac380
 ```
 
 `run_created` and `run_completed` hold the span ID of the run's root span. Each step's parent is that span, and every event with a span holds the same trace ID.
@@ -686,8 +696,8 @@ $ uv run python tours/provrun/field.py $TOUR_DIR/r7.json mlflow
   "copied": true,
   "tracking_uri": "sqlite:////tmp/provrun-tour/mlflow-evidence.db",
   "experiment_id": "1",
-  "mlflow_run_id": "8b98d520a6fc4602a123be383e8b9a8d",
-  "trace_id": "tr-264afdee126d9782ae0a97a967b374cc",
+  "mlflow_run_id": "339bec91a15848dd8c7ed13a735fd51f",
+  "trace_id": "tr-fe9fc513567f1a82c0c61090dd7af095",
   "spans": 7
 }
 ```
@@ -780,20 +790,24 @@ hosts:
   - api.openai.com
 
 $ PROVRUN_TELEMETRY_POLICY=$TOUR_DIR/live.yaml uv run python tours/provrun/follow.py $TOUR_DIR/stream.yaml
-1 event run_created agent backend domain env mode org span_id trace_id
+1 event run_created agent backend domain env experiment experiment_pin experiment_project mode org project project_sha256 span_id trace_id
 2 event access_requested mode
 3 event access_granted decision grant_id mode policy
-4 event context_resolved grant_id parent_span_id span_id started_at trace_id
-5 event snapshot_materialized kind parent_span_id sha256 span_id started_at trace_id
-6 event input_staged kind parent_span_id sha256 span_id started_at trace_id
-7 event sandbox_started agent backend model
-8 event prompt_rendered
-9 event model_called finish_reason model parent_span_id span_id started_at streamed trace_id
-10 event sandbox_completed status
-11 event input_verified parent_span_id sha256 span_id started_at trace_id unchanged
-12 event output_artifact_created parent_span_id sha256 span_id started_at trace_id
-13 event run_completed span_id trace_id
-14 done completed
+4 event access_requested mode
+5 event access_granted decision grant_id mode policy
+6 event access_requested mode
+7 event access_granted decision grant_id mode policy
+8 event context_resolved grant_id parent_span_id span_id started_at trace_id
+9 event snapshot_materialized kind parent_span_id sha256 span_id started_at trace_id
+10 event input_staged kind parent_span_id sha256 span_id started_at trace_id
+11 event sandbox_started agent backend model
+12 event prompt_rendered
+13 event model_called finish_reason model parent_span_id span_id started_at streamed trace_id
+14 event sandbox_completed status
+15 event input_verified parent_span_id sha256 span_id started_at trace_id unchanged
+16 event output_artifact_created parent_span_id sha256 span_id started_at trace_id
+17 event run_completed span_id trace_id
+18 done completed
 ```
 
 Each event of the run is one item, in order, and the last item says how the run ended. At `names`, an event shows only the data that holds names, such as `model` and `streamed`, and only when the value is a plain name. It shows no counts, such as the tokens, and no text.
@@ -806,8 +820,8 @@ An experiment is a folder in the catalog that holds `experiment.yaml`, with its 
 
 ```
 $ uv run python tours/provrun/experiment.py "Does the model find the revenue?" accuracy
-experiment://acme/demo/dev/revenue/retrieval?at=commit:a0b99d93dd3e6e032c08fa7987f6fd841c70b61b3d698cc73ad8a0a2ce1f816a
-8386baf7befc41bccec929be03e8a1dec4c9f37b2422a5d5eb11f4333fa3faef
+experiment://acme/demo/dev/revenue/retrieval?at=commit:cda810885141520a56b01f7778934ca2c18be88adad7abad96b727b38700752b
+a4a6e2c11f86bf1ecd30fb68c10c6f22373d2f44f44cbbfbb9d8efbfaf76755c
 ```
 
 A run file names its experiment beside its agent. As the run starts, the broker decides whether the run may read the experiment, before anything reads it. Then provrun pins it through the run's catalog, so the catalog's checks and hooks see it. `run_created` records the URI, the pin and the hash. `prove access` lists the broker's grants. The experiment's grant, in the mode `pinned_read`, comes before the input's:
@@ -823,8 +837,8 @@ $ R12=$(uv run python tours/provrun/field.py $TOUR_DIR/r12.json run_id)
 
 $ uv run python tours/provrun/event.py $R12 run_created experiment experiment_pin experiment_sha256
 experiment://acme/demo/dev/revenue/retrieval
-experiment://acme/demo/dev/revenue/retrieval?at=commit:a0b99d93dd3e6e032c08fa7987f6fd841c70b61b3d698cc73ad8a0a2ce1f816a
-8386baf7befc41bccec929be03e8a1dec4c9f37b2422a5d5eb11f4333fa3faef
+experiment://acme/demo/dev/revenue/retrieval?at=commit:cda810885141520a56b01f7778934ca2c18be88adad7abad96b727b38700752b
+a4a6e2c11f86bf1ecd30fb68c10c6f22373d2f44f44cbbfbb9d8efbfaf76755c
 
 $ uv run prove --store $E access $R12
    2 granted  pinned_read        experiment://acme/demo/dev/revenue/retrieval  in the allow list; org and environment match
@@ -835,26 +849,26 @@ Write a second version, and run the same file again, with the first run as its p
 
 ```
 $ uv run python tours/provrun/experiment.py "Does the model find the revenue, and say where?" accuracy recall
-experiment://acme/demo/dev/revenue/retrieval?at=commit:ca9ff89d485801a3e6dffc19df9c6967b89b5c7f6b3a48fadd5d41067b11a4da
-d05067a5d622287ef12e9ca6a4b3f59d1d96c7faac4f9f85678587e161e8f0be
+experiment://acme/demo/dev/revenue/retrieval?at=commit:55577479323d1655bc532656c0eab6272b73cb2fff939b8953eca7ede08818e6
+e344fe574851851b9a8d38d36307eeb0844c07b2b50b49da9e5ecc9a37d07bfb
 
 $ uv run provr --store $E run $TOUR_DIR/exp.yaml --parent-run $R12 > $TOUR_DIR/r13.json
 
 $ R13=$(uv run python tours/provrun/field.py $TOUR_DIR/r13.json run_id)
 
 $ uv run python tours/provrun/event.py $R13 run_created experiment_pin parent_run
-experiment://acme/demo/dev/revenue/retrieval?at=commit:ca9ff89d485801a3e6dffc19df9c6967b89b5c7f6b3a48fadd5d41067b11a4da
-run-20261110T045534Z-11b04ed6
+experiment://acme/demo/dev/revenue/retrieval?at=commit:55577479323d1655bc532656c0eab6272b73cb2fff939b8953eca7ede08818e6
+run-20261210T013157Z-c1d2a255
 ```
 
 `prove` lists each experiment that runs name, and checks a run's experiment at its own pin:
 
 ```
 $ uv run prove --store $E experiments
-experiment://acme/demo/dev/revenue/retrieval  2 versions, 2 runs
+experiment://acme/demo/dev/revenue/retrieval  2 versions, 2 runs  [project=project://acme/demo/dev/revenue]
 
 $ uv run prove --store $E verify --config $PROVCAT_CONFIG $R12
-run-20261110T045534Z-11b04ed6: the evidence and the outputs verify, and match the committed bundle; its experiment matches experiment://acme/demo/dev/revenue/retrieval?at=commit:a0b99d93dd3e6e032c08fa7987f6fd841c70b61b3d698cc73ad8a0a2ce1f816a
+run-20261210T013157Z-c1d2a255: the evidence and the outputs verify, and match the committed bundle; its experiment matches experiment://acme/demo/dev/revenue/retrieval?at=commit:cda810885141520a56b01f7778934ca2c18be88adad7abad96b727b38700752b
 ```
 
 **What happened:**

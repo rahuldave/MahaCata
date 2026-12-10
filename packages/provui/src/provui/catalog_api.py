@@ -24,6 +24,7 @@ from provcat import (
     Catalog,
     ConfigError,
     ConfigSource,
+    EmptyConfig,
     EtcdConfig,
     NotFound,
     OfflineMiss,
@@ -40,15 +41,21 @@ from provcat.stores import DEFAULT_STORES, Store, make_store
 from provcat.uri import _SAFE, _SCHEME, parse, parse_selector
 from provevi import (
     APP_STATUSES,
+    AppManifest,
     ProjectManifest,
     ProveviError,
     SqliteStore,
+    delete_app,
     delete_project,
+    list_apps as list_config_apps,
     list_projects as list_config_projects,
+    project_of_app,
+    read_app,
     read_profile,
     read_profile_chain,
     read_project,
     resolve_profile,
+    write_app,
     write_profile,
     write_project,
 )
@@ -315,12 +322,13 @@ def _is_unrooted_file_store(store: Store) -> bool:
 
 def _store_capabilities(store: Store) -> dict[str, bool]:
     """Summarize read-only and history capabilities of a catalog store."""
+    commits_enabled = bool(getattr(store, "supports_commits", True))
     return {
         "read_only": _is_read_only_store(store),
-        "supports_commits": callable(getattr(store, "commit", None)),
+        "supports_commits": callable(getattr(store, "commit", None)) and commits_enabled,
         "supports_branches": callable(getattr(store, "branch", None)),
         "supports_merges": callable(getattr(store, "merge", None)),
-        "supports_log": callable(getattr(store, "log", None)),
+        "supports_log": callable(getattr(store, "log", None)) and commits_enabled,
     }
 
 
@@ -409,24 +417,47 @@ def _scrub_local_roots(message: str, roots: list[str]) -> str:
     return cleaned
 
 
+def _scrub_source_paths(message: str, source: ConfigSource | None) -> str:
+    """Replace host config file paths from source in error messages with a safe display label."""
+    if source is None:
+        return message
+    raw_path = getattr(source, "path", None)
+    if not raw_path:
+        return message
+    _, label = _source_display(source)
+    candidates: set[str] = {str(raw_path)}
+    try:
+        candidates.add(str(Path(raw_path).expanduser().resolve()))
+    except OSError:  # pragma: no cover - defensive path resolution
+        pass
+    cleaned = message
+    for cand in sorted(candidates, key=len, reverse=True):
+        if cand:
+            cleaned = cleaned.replace(cand, label)
+    return cleaned
+
+
 @contextmanager
 def _domain_errors(
     *,
     cat: Catalog | None = None,
     source: ConfigSource | None = None,
 ) -> Iterator[None]:
-    """Translate provcat, provevi, provrun and directory errors into HTTPException, scrubbing local roots."""
+    """Translate provcat, provevi, provrun and directory errors into HTTPException, scrubbing host paths."""
+
+    def _clean(exc: Exception) -> str:
+        """Scrub local store roots and host config paths from an exception message."""
+        roots = _local_store_roots(cat=cat, source=source)
+        return _scrub_source_paths(_scrub_local_roots(str(exc), roots), source)
+
     try:
         yield
     except NotFound as exc:
-        roots = _local_store_roots(cat=cat, source=source)
-        raise HTTPException(status_code=404, detail=_scrub_local_roots(str(exc), roots)) from None
+        raise HTTPException(status_code=404, detail=_clean(exc)) from None
     except AccessDenied as exc:
-        roots = _local_store_roots(cat=cat, source=source)
-        raise HTTPException(status_code=403, detail=_scrub_local_roots(str(exc), roots)) from None
+        raise HTTPException(status_code=403, detail=_clean(exc)) from None
     except OfflineMiss as exc:
-        roots = _local_store_roots(cat=cat, source=source)
-        raise HTTPException(status_code=503, detail=_scrub_local_roots(str(exc), roots)) from None
+        raise HTTPException(status_code=503, detail=_clean(exc)) from None
     except (
         IsADirectoryError,
         UriError,
@@ -436,8 +467,7 @@ def _domain_errors(
         ProveviError,
         RunSettingError,
     ) as exc:
-        roots = _local_store_roots(cat=cat, source=source)
-        raise HTTPException(status_code=400, detail=_scrub_local_roots(str(exc), roots)) from None
+        raise HTTPException(status_code=400, detail=_clean(exc)) from None
 
 
 def _store_boundary(store: Store) -> str:
@@ -617,18 +647,22 @@ class RegisterTourProjectsPayload(BaseModel):
 
 
 class ProjectAppWritePayload(BaseModel):
-    """Request body for POST /api/v1/projects/apps (user-facing app record in provevi_apps)."""
+    """Request body for POST /api/v1/projects/apps (5-segment app record in provcat config)."""
 
     app_uri: str
-    project_uri: str
+    project_uri: str | None = None
     name: str
     description: str = ""
     owner: str = ""
+    default_experiment: str | None = None
+    canary_experiments: list[str] = Field(default_factory=list)
+    experiments: list[str] = Field(default_factory=list)
     profile_uri: str | None = None
     profile_pin: str | None = None
     surfaces: list[str] = Field(default_factory=list)
     entrypoints: list[str] = Field(default_factory=list)
     status: str = "draft"
+    tenant: str | None = None
 
 
 class ModelWritePayload(BaseModel):
@@ -2295,7 +2329,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             _, label = _source_display(source)
             raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
         _reject_interpolations(payload.model_dump(), "project")
-        with request.app.state.config_lock, _domain_errors():
+        with request.app.state.config_lock, _domain_errors(source=source):
             manifest = ProjectManifest(
                 kind=payload.kind,
                 description=payload.description,
@@ -2323,7 +2357,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if not _is_writable_source(source):
             _, label = _source_display(source)
             raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
-        with request.app.state.config_lock, _domain_errors():
+        with request.app.state.config_lock, _domain_errors(source=source):
             try:
                 deleted = delete_project(source, uri, tenant=tenant)
             except ProveviError as exc:
@@ -2415,23 +2449,22 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """List user-facing app records from provevi_apps filtered by PermissionBroker."""
-        store: SqliteStore | None = request.app.state.evidence_store
-        if store is None:
+        """List cataloged 5-segment apps from provcat configuration filtered by PermissionBroker."""
+        source: ConfigSource = request.app.state.catalog_source
+        if isinstance(source, EmptyConfig):
             return {"configured": False, "apps": [], "grant_id": grant.id}
         broker: PermissionBroker = request.app.state.broker
-        with _domain_errors():
-            rows = store.apps(project_uri=project_uri or None, status=status or None)
+        with _domain_errors(source=source):
+            cat, _ = _open_catalog(request, principal)
+            records = list_config_apps(cat, project=project_uri or None, status=status or None)
         allowed = [
-            row
-            for row in rows
+            rec.as_dict()
+            for rec in records
             if broker.decide_action(
-                ActionRequest(principal=principal, action="catalog.read", resource=_canonical_uri_str(row["app_uri"]))
+                ActionRequest(principal=principal, action="catalog.read", resource=_canonical_uri_str(rec.uri))
             ).granted
             and broker.decide_action(
-                ActionRequest(
-                    principal=principal, action="catalog.read", resource=_canonical_uri_str(row["project_uri"])
-                )
+                ActionRequest(principal=principal, action="catalog.read", resource=_canonical_uri_str(rec.project_uri))
             ).granted
         ]
         return {"configured": True, "apps": allowed, "grant_id": grant.id}
@@ -2444,7 +2477,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Inspect one user-facing provevi_apps record, its bound profile (or inline redaction) and runs."""
+        """Inspect one config-backed 5-segment app, its bound profile (or inline redaction) and runs."""
         from provevi.profiles import _split_profile_folder_and_file
 
         canon_app = _strict_selectorless_uri(uri, schemes=("app",), label="uri")
@@ -2454,33 +2487,30 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 status_code=400,
                 detail=f"app_uri must have 5 segments (app://org/team/env/project/app_name): {canon_app!r}",
             )
-        if parsed_app.segments[-1] in _RESERVED_APP_NAMES:
+        if parsed_app.segments[-1].lower() in _RESERVED_APP_NAMES:
             raise HTTPException(
                 status_code=400,
                 detail=f"app_name {parsed_app.segments[-1]!r} is a reserved tab name",
             )
-        derived_proj = f"project://{parsed_app.authority}/{'/'.join(parsed_app.segments[:3])}"
+        derived_proj = project_of_app(canon_app)
         broker: PermissionBroker = request.app.state.broker
         for res_uri in (canon_app, derived_proj):
             chk = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res_uri))
             if not chk.granted:
                 raise AccessForbiddenError(chk)
 
-        store: SqliteStore | None = request.app.state.evidence_store
-        if store is None:
-            raise HTTPException(status_code=503, detail="evidence store is not configured")
         source: ConfigSource = request.app.state.catalog_source
+        if isinstance(source, EmptyConfig):
+            raise HTTPException(status_code=404, detail=f"no app {canon_app!r} in catalog configuration")
         with _domain_errors(source=source):
-            row = store.app(canon_app)
-        if row is None:
-            raise HTTPException(status_code=404, detail=f"no app {canon_app!r} in evidence store")
-        actual_proj = _canonical_uri_str(str(row["project_uri"]))
-        if actual_proj != derived_proj:
-            chk_actual = broker.decide_action(
-                ActionRequest(principal=principal, action="catalog.read", resource=actual_proj)
-            )
-            if not chk_actual.granted:
-                raise AccessForbiddenError(chk_actual)
+            cat, _ = _open_catalog(request, principal)
+            try:
+                app_rec = read_app(cat, canon_app)
+            except ProveviError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from None
+        row = app_rec.as_dict()
+        store: SqliteStore | None = request.app.state.evidence_store
+        actual_proj = derived_proj
 
         project_summary: dict[str, Any] | None = None
         try:
@@ -2497,12 +2527,13 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             project_summary = proj_rec.as_dict()
 
         runs_out: list[dict[str, Any]] = []
-        with _domain_errors(source=source):
-            for rid in reversed(store.runs_of_app(canon_app)):
-                if _can_read_run_id(broker, principal, store, rid):
-                    item = _sanitized_run_summary(store, rid)
-                    if item is not None:
-                        runs_out.append(item)
+        if store is not None:
+            with _domain_errors(source=source):
+                for rid in reversed(store.runs_of_app(canon_app)):
+                    if _can_read_run_id(broker, principal, store, rid):
+                        item = _sanitized_run_summary(store, rid)
+                        if item is not None:
+                            runs_out.append(item)
 
         profile_block: dict[str, Any] | None = None
         bound_prof_uri = row.get("profile_uri")
@@ -2586,10 +2617,11 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Create or update one user-facing app record under a project in provevi_apps."""
-        ro_store: SqliteStore | None = request.app.state.evidence_store
-        if ro_store is None:
-            raise HTTPException(status_code=503, detail="evidence store is not configured")
+        """Create or update one 5-segment user-facing app record in provcat configuration."""
+        source: ConfigSource = request.app.state.catalog_source
+        if not _is_writable_source(source):
+            _, label = _source_display(source)
+            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
         canon_app = _strict_selectorless_uri(payload.app_uri, schemes=("app",), label="app_uri")
         parsed_app = parse(canon_app)
         if len(parsed_app.segments) != 4:
@@ -2597,7 +2629,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 status_code=400,
                 detail=f"app_uri must have 5 segments (app://org/team/env/project/app_name): {canon_app!r}",
             )
-        if parsed_app.segments[-1] in _RESERVED_APP_NAMES:
+        if parsed_app.segments[-1].lower() in _RESERVED_APP_NAMES:
             raise HTTPException(
                 status_code=400,
                 detail=f"app_name {parsed_app.segments[-1]!r} is a reserved tab name",
@@ -2606,7 +2638,16 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             raise HTTPException(
                 status_code=400, detail=f"status must be one of {', '.join(APP_STATUSES)}, got {payload.status!r}"
             )
-        canon_proj = _strict_selectorless_uri(payload.project_uri, schemes=("project", "app"), label="project_uri")
+        derived_proj = project_of_app(canon_app)
+        if payload.project_uri:
+            canon_proj = _strict_selectorless_uri(payload.project_uri, schemes=("project",), label="project_uri")
+            if canon_proj != derived_proj:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"app_uri {canon_app!r} belongs to {derived_proj!r}, not {canon_proj!r}",
+                )
+        else:
+            canon_proj = derived_proj
         broker: PermissionBroker = request.app.state.broker
         app_grant = broker.decide_action(ActionRequest(principal=principal, action="catalog.write", resource=canon_app))
         if not app_grant.granted:
@@ -2643,34 +2684,49 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             if not pin_grant.granted:
                 raise AccessForbiddenError(pin_grant)
             clean_profile_pin = str(parsed_pin)
-        with _domain_errors(source=request.app.state.catalog_source):
-            w_store = SqliteStore(ro_store.path, create=True)
-            record = w_store.upsert_app(
-                app_uri=canon_app,
-                project_uri=canon_proj,
+        for exp_raw in (
+            ([payload.default_experiment] if payload.default_experiment else [])
+            + list(payload.canary_experiments)
+            + list(payload.experiments)
+        ):
+            exp_clean = _strict_selectorless_uri(exp_raw, schemes=("experiment",), label="experiment")
+            exp_grant = broker.decide_action(
+                ActionRequest(principal=principal, action="catalog.read", resource=exp_clean)
+            )
+            if not exp_grant.granted:
+                raise AccessForbiddenError(exp_grant)
+        with request.app.state.config_lock, _domain_errors(source=source):
+            manifest = AppManifest(
                 name=payload.name,
                 description=payload.description,
                 owner=payload.owner or principal.actor,
+                status=payload.status,
+                surfaces=tuple(payload.surfaces),
+                entrypoints=tuple(payload.entrypoints),
+                default_experiment=(payload.default_experiment or "").strip() or None,
+                canary_experiments=tuple(payload.canary_experiments),
+                experiments=tuple(payload.experiments),
                 profile_uri=prof_base,
                 profile_pin=clean_profile_pin,
-                surfaces=payload.surfaces,
-                entrypoints=payload.entrypoints,
-                status=payload.status,
             )
-        return {"app": record, "grant_id": grant.id}
+            _reject_interpolations(manifest.to_dict(), "app")
+            rec = write_app(source, canon_app, manifest, tenant=payload.tenant)
+        return {"app": rec.as_dict(), "grant_id": grant.id}
 
     @router.delete("/projects/apps")
     @require("catalog.delete", resource=_query_uri_resource)
     async def delete_project_app(
         request: Request,
         uri: str = Query(..., min_length=1),
+        tenant: str | None = Query(default=None),
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """Delete one user-facing app record from provevi_apps."""
-        ro_store: SqliteStore | None = request.app.state.evidence_store
-        if ro_store is None:
-            raise HTTPException(status_code=503, detail="evidence store is not configured")
+        """Delete one config-backed 5-segment app record from provcat configuration."""
+        source: ConfigSource = request.app.state.catalog_source
+        if isinstance(source, EmptyConfig):
+            _, label = _source_display(source)
+            raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
         canon_app = _strict_selectorless_uri(uri, schemes=("app",), label="uri")
         parsed_app = parse(canon_app)
         broker: PermissionBroker = request.app.state.broker
@@ -2683,22 +2739,18 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             )
             if not del_grant.granted:
                 raise AccessForbiddenError(del_grant)
-        source: ConfigSource = request.app.state.catalog_source
-        with _domain_errors(source=source):
-            existing = ro_store.app(canon_app)
-        if existing is None:
-            raise HTTPException(status_code=404, detail=f"no app {canon_app!r} in evidence store")
-        actual_proj = _canonical_uri_str(existing["project_uri"])
-        if actual_proj not in pre_checks:
-            proj_grant = broker.decide_action(
-                ActionRequest(principal=principal, action="catalog.delete", resource=actual_proj)
-            )
-            if not proj_grant.granted:
-                raise AccessForbiddenError(proj_grant)
-        with _domain_errors(source=source):
-            w_store = SqliteStore(ro_store.path, create=True)
-            w_store.delete_app(canon_app)
-        return {"deleted": existing["app_uri"], "grant_id": grant.id}
+        with request.app.state.config_lock, _domain_errors(source=source):
+            try:
+                if not _is_writable_source(source):
+                    read_app(source, canon_app, tenant=tenant)
+                    _, label = _source_display(source)
+                    raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
+                deleted_uri = delete_app(source, canon_app, tenant=tenant)
+            except ProveviError as exc:
+                if "no app " in str(exc):
+                    raise HTTPException(status_code=404, detail=str(exc)) from None
+                raise
+        return {"deleted": deleted_uri, "grant_id": grant.id}
 
     @router.get("/models")
     @require("catalog.read", resource=_models_list_resource)
@@ -3319,7 +3371,6 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
     ) -> dict[str, Any]:
         """List discovered cataloged profile:// manifests with metadata and broker-filtered bound app counts."""
         broker: PermissionBroker = request.app.state.broker
-        store: SqliteStore | None = request.app.state.evidence_store
         source: ConfigSource = request.app.state.catalog_source
         warnings: list[str] = []
         with _domain_errors(source=source):
@@ -3384,22 +3435,19 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             except Exception as exc:
                 entry["error"] = _scrub_local_roots(str(exc), _local_store_roots(cat=cat, source=source))
 
-            if store is not None:
-                bound_rows = store.apps(profile_uri=folder_uri)
-                entry["bound_apps_count"] = sum(
-                    1
-                    for arow in bound_rows
-                    if broker.decide_action(
-                        ActionRequest(
-                            principal=principal, action="catalog.read", resource=_canonical_uri_str(arow["app_uri"])
-                        )
-                    ).granted
-                    and broker.decide_action(
-                        ActionRequest(
-                            principal=principal, action="catalog.read", resource=_canonical_uri_str(arow["project_uri"])
-                        )
-                    ).granted
-                )
+            bound_recs = list_config_apps(cat, profile_uri=folder_uri)
+            entry["bound_apps_count"] = sum(
+                1
+                for arec in bound_recs
+                if broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.read", resource=_canonical_uri_str(arec.uri))
+                ).granted
+                and broker.decide_action(
+                    ActionRequest(
+                        principal=principal, action="catalog.read", resource=_canonical_uri_str(arec.project_uri)
+                    )
+                ).granted
+            )
 
             if status_filter and str(entry.get("lifecycle_status") or "").lower() != status_filter:
                 continue
@@ -3493,32 +3541,32 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
 
         bound_apps: list[dict[str, Any]] = []
         runs_out: list[dict[str, Any]] = []
+        with _domain_errors(cat=cat, source=source):
+            for arec in list_config_apps(cat, profile_uri=folder_uri):
+                if (
+                    broker.decide_action(
+                        ActionRequest(principal=principal, action="catalog.read", resource=_canonical_uri_str(arec.uri))
+                    ).granted
+                    and broker.decide_action(
+                        ActionRequest(
+                            principal=principal,
+                            action="catalog.read",
+                            resource=_canonical_uri_str(arec.project_uri),
+                        )
+                    ).granted
+                ):
+                    arow = arec.as_dict()
+                    pinned_val = arow.get("profile_pin")
+                    bound_apps.append(
+                        {
+                            **arow,
+                            "latest_pin": latest_pin,
+                            "pin_drift": bool(pinned_val and latest_pin and pinned_val != latest_pin),
+                        }
+                    )
         store: SqliteStore | None = request.app.state.evidence_store
         if store is not None:
             with _domain_errors(cat=cat, source=source):
-                for arow in store.apps(profile_uri=folder_uri):
-                    if (
-                        broker.decide_action(
-                            ActionRequest(
-                                principal=principal, action="catalog.read", resource=_canonical_uri_str(arow["app_uri"])
-                            )
-                        ).granted
-                        and broker.decide_action(
-                            ActionRequest(
-                                principal=principal,
-                                action="catalog.read",
-                                resource=_canonical_uri_str(arow["project_uri"]),
-                            )
-                        ).granted
-                    ):
-                        pinned_val = arow.get("profile_pin")
-                        bound_apps.append(
-                            {
-                                **arow,
-                                "latest_pin": latest_pin,
-                                "pin_drift": bool(pinned_val and latest_pin and pinned_val != latest_pin),
-                            }
-                        )
                 for rid in reversed(store.runs_of_profile(folder_uri)):
                     if _can_read_run_id(broker, principal, store, rid):
                         row_s = _sanitized_run_summary(store, rid)

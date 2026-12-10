@@ -48,7 +48,7 @@ Every command but `config` takes a URI, logical or physical. These options go be
 | `provc cat URI` | The bytes of a file. |
 | `provc put URI PATH` | Writes a local file or folder at the URI, or standard input for `-`. |
 | `provc rm URI [--dry-run]` | Deletes one object. With `--dry-run`, checks writability and prints a JSON preview of the target without deleting anything. |
-| `provc commit URI -m MSG [--meta K=V]` | Commits a lakeFS branch or a folder in a versioned bucket, and prints the URI pinned to the new commit. |
+| `provc commit URI -m MSG [--meta K=V]` | Commits a lakeFS branch, a folder in a versioned bucket or a folder in a rooted `file` store (`versioned: true`), and prints the URI pinned to the new commit. |
 | `provc branch URI --from REF` | Makes a lakeFS branch from a branch, a tag or a commit. In a bucket, copies a branch or a commit to a new branch. See [Commits in a bucket](design.md#commits-in-a-bucket). |
 | `provc merge URI --from REF [-m MSG] [--meta K=V] [--strategy S]` | Merges a branch, a tag or a commit into a lakeFS branch, and prints the URI pinned to the merge commit. `--strategy` is `source-wins` or `dest-wins`. |
 | `provc config show` | The configuration and its source. |
@@ -109,7 +109,7 @@ A store is a named instance of a driver. Every driver reads. All but `github` an
 
 | Driver | URI | What it does |
 |---|---|---|
-| `file` | `file:///abs/path` | Reads and writes local files, with no cache. `fetch` returns the path itself. Option `root` confines the store to one folder. |
+| `file` | `file:///abs/path` | Reads and writes local files, with no cache. `fetch` returns the path itself. Option `root` confines the store to one folder and enables content-addressed `.provcat/` folder commits (`pin`, `commit`, `log`, `?at=commit:<sha256>`) by default (`versioned: true`; pass `versioned: false` to opt out). An unrooted `file` store stays unversioned. |
 | `s3` | `s3://bucket/key` | Reads and writes AWS S3 or any S3-compatible server, for example MinIO. It branches in any bucket. In a bucket with versioning on, it also pins and commits. Options are `endpoint_url`, `region`, `profile` and `addressing_style`. |
 | `lakefs` | `lakefs://repo/ref/path?at=ts:TIME` | Reads and writes lakeFS through its S3 gateway. It pins, commits, branches and merges through its REST API. `pin` turns a branch or a time into a commit. `ls` of an empty branch gives `[]`, and `ls lakefs://repo` lists the branches. Options are those of `s3`, plus `api_url`. |
 | `github` | `github://owner/repo/path?at=branch:main` | Reads a file or a folder of a GitHub repository at a commit. `pin` turns a branch, a tag or a time into a commit. Options are `api_url`, `token_env`, `use_gh_cli` and `timeout`. |
@@ -134,7 +134,7 @@ provcat reads its configuration from the first of these sources that exists:
 3. The file `provcat.yaml` in the current folder.
 4. The built-in defaults, which have the six stores and no logical schemes.
 
-A source that starts with `etcd://host:port/prefix` is etcd. Any other source is a YAML file. [packages/provcat/config/provcat.example.yaml](https://github.com/rahuldave/MahaCata/blob/main/packages/provcat/config/provcat.example.yaml) has every section, a logical scheme for each kind of data, one entry and an example `projects` entry. The `projects` section registers cataloged projects (`project://org/team/env/name`) in YAML or etcd instead of in a data store. A value can read the environment with `${oc.env:NAME,default}`.
+A source that starts with `etcd://host:port/prefix` is etcd. Any other source is a YAML file. [packages/provcat/config/provcat.example.yaml](https://github.com/rahuldave/MahaCata/blob/main/packages/provcat/config/provcat.example.yaml) has every section, a logical scheme for each kind of data, one entry, an example `projects` entry and an example `apps` entry. The `projects` section registers 4-segment projects (`project://org/team/env/project`) and the `apps` section registers 5-segment user-facing apps (`app://org/team/env/project/app_name`) in YAML or etcd instead of in a data store or SQLite table. See [Nouns and URIs](nouns-and-uris.md). A value can read the environment with `${oc.env:NAME,default}`.
 
 `YamlConfig` is read-only by default. Pass `writable=True` to write changes through `YamlConfig.save()`. `YamlConfig.save()` validates the configuration, writes a `.bak` backup and replaces the file atomically.
 

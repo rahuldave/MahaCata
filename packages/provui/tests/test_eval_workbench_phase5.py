@@ -189,7 +189,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             dash = client.get("/api/v1/dashboard/researcher")
             assert dash.status_code == 200 and "evaluations" in dash.json()["sections"]
 
-            wb_exp = "experiment://acme/eval/dev/filing/dag-benchmark"
+            wb_exp = "experiment://acme/eval/dev/filing-workbench/dag-benchmark"
             # 3. Summary & Leaderboard (agent + model groupings, filters, invalid group_by)
             s_res = client.get("/api/v1/evals/summary", params={"experiment": wb_exp})
             assert s_res.status_code == 200
@@ -747,7 +747,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                 client_no_ml.post(
                     "/api/v1/evals/judges",
                     json={
-                        "experiment": "acme/eval/dev/filing/dag-benchmark",
+                        "experiment": "acme/eval/dev/filing-workbench/dag-benchmark",
                         "run_ids": [sample_rid],
                         "metric_name": "m",
                         "mode": "contains",
@@ -829,13 +829,14 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             unscoped_lb = client_no_ml.get("/api/v1/evals/leaderboard")
             assert unscoped_lb.status_code == 200
             lb_u = unscoped_lb.json()
-            assert all(r["experiment_id"] != "acme/eval/dev/filing/dag-benchmark" for r in lb_u["rows"])
-            # Denied wb_exp (8 runs) is excluded from unscoped summary, totals, agreement, and Elo!
+            assert all(r["experiment_id"] != "acme/eval/dev/filing-workbench/dag-benchmark" for r in lb_u["rows"])
+            # Denied wb_exp (9 runs) is excluded from unscoped summary, totals, agreement, and Elo!
             assert lb_u["agreement"] == {}
             unscoped_sum = client_no_ml.get("/api/v1/evals/summary")
             assert unscoped_sum.status_code == 200 and unscoped_sum.json()["agreement"] == {}
             assert all(
-                g["experiment_id"] != "acme/eval/dev/filing/dag-benchmark" for g in unscoped_sum.json()["by_group"]
+                g["experiment_id"] != "acme/eval/dev/filing-workbench/dag-benchmark"
+                for g in unscoped_sum.json()["by_group"]
             )
             unscoped_elo = client_no_ml.get("/api/v1/evals/elo")
             assert unscoped_elo.status_code == 200 and unscoped_elo.json()["ratings"] == []

@@ -10,15 +10,20 @@ import yaml
 from provcat import Catalog, YamlConfig
 from provevi import (
     APP_STATUSES,
+    RESERVED_APP_NAMES,
+    AppManifest,
     EvidenceEvent,
     ProfileChainNode,
     ProfileChainResult,
     ProveviError,
     SqliteStore,
+    list_apps,
     now,
+    project_of_app,
     read_profile,
     read_profile_chain,
     sha256_bytes,
+    write_app,
 )
 
 
@@ -150,45 +155,47 @@ def test_read_profile_chain_three_hops_warnings_and_hardening(tmp_path: Path) ->
 
 
 def test_sqlite_apps_validation_and_registry_queries(tmp_path: Path) -> None:
-    """Verify app_uri validation, profile_uri filter, runs_of_profile, runs_of_model and model_usage."""
+    """Verify config-backed 5-segment app validation and SQLite registry queries."""
     db_path = tmp_path / "evidence.db"
     store = SqliteStore(db_path, create=True)
     assert APP_STATUSES == ("draft", "active", "paused", "retired")
+    assert "runs" in RESERVED_APP_NAMES
+    assert not hasattr(store, "upsert_app")
 
-    # Reject non-5-segment app_uri, reserved tab name, and invalid status
-    with pytest.raises(ProveviError, match="5 segments"):
-        store.upsert_app("app://acme/risk/dev/onlyfour", "project://acme/risk/dev/p", name="Bad")
-    with pytest.raises(ProveviError, match="reserved tab name"):
-        store.upsert_app("app://acme/risk/dev/credit/runs", "project://acme/risk/dev/credit", name="Bad")
+    cfg_path = tmp_path / "apps_provcat.yaml"
+    cfg_path.write_text("{}\n", encoding="utf-8")
+    source = YamlConfig(cfg_path, writable=True)
+    cat = Catalog.open(source, cache_root=tmp_path / "apps_cache")
+
+    # Reject non-5-segment app_uri, reserved tab name, invalid status, and mismatched experiment project
+    with pytest.raises(ProveviError, match="app://org/team/env/project/app_name"):
+        write_app(cat, "app://acme/risk/dev/onlyfour", AppManifest(name="Bad"))
+    with pytest.raises(ProveviError, match="reserved"):
+        write_app(cat, "app://acme/risk/dev/credit/runs", AppManifest(name="Bad"))
     with pytest.raises(ProveviError, match="status must be one of"):
-        store.upsert_app(
-            "app://acme/risk/dev/credit/portal", "project://acme/risk/dev/credit", name="Bad", status="live"
-        )
-    with pytest.raises(ProveviError, match="does not match owning project_uri"):
-        store.upsert_app(
-            "app://acme/risk/dev/other/portal", "project://acme/risk/dev/credit", name="Bad", status="draft"
-        )
-    # R2-MF-4: Short (2-seg / 3-seg) or 5-seg mismatched project_uri MUST also be rejected
-    with pytest.raises(ProveviError, match="does not match owning project_uri"):
-        store.upsert_app(
-            "app://acme/risk/dev/credit/portal", "project://other-org/unrelated", name="Bad", status="draft"
-        )
-    with pytest.raises(ProveviError, match="does not match owning project_uri"):
-        store.upsert_app(
-            "app://acme/risk/dev/credit/portal", "project://acme/risk/dev/credit/extra", name="Bad", status="draft"
+        AppManifest(name="Bad", status="live")
+    with pytest.raises(ProveviError, match="belongs to"):
+        write_app(
+            cat,
+            "app://acme/risk/dev/credit/portal",
+            AppManifest(name="Bad", default_experiment="experiment://acme/risk/dev/other/exp1"),
         )
 
-    # Valid app with profile_uri filter
-    store.upsert_app(
+    # Valid config-backed 5-segment app with profile_uri filter
+    assert project_of_app("app://acme/risk/dev/credit/portal") == "project://acme/risk/dev/credit"
+    write_app(
+        cat,
         "app://acme/risk/dev/credit/portal",
-        "project://acme/risk/dev/credit",
-        name="Portal",
-        profile_uri="profile://acme/risk/dev/rev-portal",
-        profile_pin="profile://acme/risk/dev/rev-portal?at=commit:c1",
-        status="draft",
+        AppManifest(
+            name="Portal",
+            profile_uri="profile://acme/risk/dev/rev-portal",
+            profile_pin="profile://acme/risk/dev/rev-portal?at=commit:c1",
+            default_experiment="experiment://acme/risk/dev/credit/base",
+            status="draft",
+        ),
     )
-    assert len(store.apps(profile_uri="profile://acme/risk/dev/rev-portal")) == 1
-    assert store.apps(profile_uri="profile://acme/risk/dev/other") == []
+    assert len(list_apps(cat, profile_uri="profile://acme/risk/dev/rev-portal")) == 1
+    assert list_apps(cat, profile_uri="profile://acme/risk/dev/other") == []
 
     # Seed 3 runs: exact model:// (acme/dev), bare pinned_model_id (acme/dev), and different tenant (beta/prod).
     def _record_run(
