@@ -50,3 +50,6 @@ docs/_symbols.json
 # Frontend dependencies and build outputs
 packages/provui/frontend/node_modules/
 packages/provui/frontend/dist/
+
+# Local slide decks built with htmpres
+presentations/

@@ -36,6 +36,7 @@ website:
       - nouns-and-uris.md
       - tutorial.md
       - financial-analysis-tutorial.md
+      - financial-analysis-walkthrough.md
       - section: provcat
         contents:
           - provcat-tutorial.md
