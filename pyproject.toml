@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Workspace root for provcat, provrun, provevi, provui and provclient"
 requires-python = ">=3.13"
 dependencies = [
+    "mahacata-benefits-navigator",
     "provcat",
     "provclient",
     "provevi[mlflow]",
@@ -17,9 +18,10 @@ package = false
 default-groups = "all"
 
 [tool.uv.workspace]
-members = ["packages/*"]
+members = ["packages/*", "examples/benefits_navigator"]
 
 [tool.uv.sources]
+mahacata-benefits-navigator = { workspace = true }
 provcat = { workspace = true }
 provclient = { workspace = true }
 provevi = { workspace = true }
@@ -28,6 +30,7 @@ provui = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = [
+    "examples/benefits_navigator/tests",
     "packages/provcat/tests",
     "packages/provclient/tests",
     "packages/provrun/tests",

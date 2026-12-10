@@ -16,6 +16,7 @@ resolution-markers = [
 [manifest]
 members = [
     "mahacata",
+    "mahacata-benefits-navigator",
     "provcat",
     "provclient",
     "provevi",
@@ -2159,6 +2160,7 @@ version = "0.1.0"
 source = { virtual = "." }
 default-groups = "all"
 dependencies = [
+    { name = "mahacata-benefits-navigator" },
     { name = "provcat" },
     { name = "provclient" },
     { name = "provevi", extra = ["mlflow"] },
@@ -2197,6 +2199,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "mahacata-benefits-navigator", editable = "examples/benefits_navigator" },
     { name = "provcat", editable = "packages/provcat" },
     { name = "provclient", editable = "packages/provclient" },
     { name = "provevi", extras = ["mlflow"], editable = "packages/provevi" },
@@ -2227,6 +2230,25 @@ system = [
 test = [
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
+]
+
+[[package]]
+name = "mahacata-benefits-navigator"
+version = "0.1.0"
+source = { editable = "examples/benefits_navigator" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "provclient" },
+    { name = "pydantic" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", specifier = ">=0.162.0" },
+    { name = "httpx", specifier = ">=0.28.1" },
+    { name = "provclient", editable = "packages/provclient" },
+    { name = "pydantic", specifier = ">=2.0.0" },
 ]
 
 [[package]]

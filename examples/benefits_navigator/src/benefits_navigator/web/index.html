@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Benefits Navigator on MahaCata</title>
+    <style>
+      :root { color-scheme: light; }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: #f3f7f9; color: #173047; font: 15px/1.55 system-ui, sans-serif; }
+      header { background: #123b46; color: white; padding: 28px max(24px, calc((100vw - 1080px) / 2)); }
+      header p { color: #c4e3e6; margin: 6px 0 0; }
+      h1 { font-size: 28px; line-height: 1.2; margin: 4px 0 0; }
+      main { max-width: 1080px; margin: 22px auto; padding: 0 20px 40px; }
+      .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+      .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+      section { background: white; border: 1px solid #d8e3e9; padding: 22px; border-radius: 12px; }
+      h2 { font-size: 19px; margin: 0 0 10px; }
+      h3 { font-size: 15px; margin: 16px 0 6px; }
+      label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 4px; }
+      input, textarea, button { font: inherit; padding: 9px 11px; border-radius: 7px; border: 1px solid #b9cdd7; width: 100%; }
+      button { background: #087e8b; border-color: #087e8b; color: white; font-weight: 600; cursor: pointer; }
+      button.secondary { background: white; color: #123b46; border-color: #9cb6c4; width: auto; padding: 6px 10px; font-size: 13px; }
+      button:disabled { opacity: 0.55; cursor: wait; }
+      .scenarios { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+      .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+      .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+      .badge.ok { background: #e1f5eb; color: #0e6245; }
+      .badge.warn { background: #fff3d6; color: #8a5300; }
+      .badge.err { background: #fde8e8; color: #9b1c1c; }
+      .small { font-size: 13px; color: #52697c; }
+      .estimate { font-size: 24px; font-weight: 700; color: #087482; margin: 8px 0 2px; }
+      .error { color: #a52c27; }
+      a { color: #087482; }
+      pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; background: #f4f7fa; padding: 10px; border-radius: 8px; max-height: 360px; overflow: auto; }
+      ul.history { list-style: none; padding: 0; margin: 8px 0 0; }
+      ul.history li { padding: 6px 0; border-bottom: 1px solid #ebf1f4; font-size: 13px; }
+      [hidden] { display: none !important; }
+      @media (max-width: 780px) { .grid, .row { grid-template-columns: 1fr; } }
+    </style>
+  </head>
+  <body>
+    <header>
+      <p class="small" style="color:#a9d7dc;margin:0">EXTERNAL APP ON MAHACATA (STAGING ONLINE EXPERIMENT)</p>
+      <h1>Benefits Navigator</h1>
+      <p>Every browser query executes <code>benefits_v1</code> via <code>provclient</code>, commits a <code>run://</code> bundle in strict mode and verifies it.</p>
+    </header>
+    <main>
+      <div class="toolbar">
+        <div class="small">
+          App: <code id="app-uri">app://acme/benefits/staging/navigator/web</code> |
+          Experiment: <code id="exp-uri">experiment://acme/benefits/staging/navigator/online-staging</code>
+        </div>
+        <a id="provui-link" href="http://127.0.0.1:8765" target="_blank" rel="noopener">Open MahaCata provui</a>
+      </div>
+
+      <section style="margin-bottom:18px">
+        <h2>1. Sign in to MahaCata</h2>
+        <form id="login-form" class="row" style="align-items:end">
+          <div>
+            <label for="username">Username</label>
+            <input id="username" value="nav_user" autocomplete="username" required />
+          </div>
+          <div>
+            <label for="password">Password</label>
+            <input id="password" type="password" value="demo-nav-pass-123" autocomplete="current-password" required />
+          </div>
+          <div>
+            <button id="login-btn" type="submit">Sign in</button>
+          </div>
+          <div id="auth-status" class="small">Not signed in.</div>
+        </form>
+      </section>
+
+      <div class="grid">
+        <section>
+          <h2>2. Ask a benefits question</h2>
+          <div id="scenarios" class="scenarios"></div>
+          <form id="benefit-form">
+            <div class="row">
+              <div>
+                <label for="member">Member ID</label>
+                <input id="member" value="M001" maxlength="40" required />
+              </div>
+              <div>
+                <label for="provider">Provider ID</label>
+                <input id="provider" value="P001" maxlength="40" required />
+              </div>
+            </div>
+            <label for="as-of">As-of date</label>
+            <input id="as-of" type="date" value="2026-11-04" required />
+            <label for="question">Question</label>
+            <textarea id="question" rows="3" maxlength="2000" required>Is physical therapy covered in-network and what is the copay?</textarea>
+            <button id="submit" type="submit" style="margin-top:14px">Run verified staging check</button>
+          </form>
+          <p id="status" class="small" role="status" aria-live="polite"></p>
+          <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <span class="small">Session: <code id="session-label">new</code></span>
+            <button id="new-session" type="button" class="secondary">New session</button>
+          </div>
+          <h3>Session run history</h3>
+          <ul id="history" class="history"><li class="small">No runs yet in this session.</li></ul>
+        </section>
+
+        <section>
+          <h2>3. Verified result</h2>
+          <p id="empty" class="small">Sign in and submit a question to record a verified staging run.</p>
+          <div id="result" hidden>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+              <span id="coverage-badge" class="badge"></span>
+              <span id="verify-badge" class="badge"></span>
+              <a id="run-link" href="#" target="_blank" rel="noopener">Inspect run in provui</a>
+            </div>
+            <p id="answer"></p>
+            <p id="estimate" class="estimate"></p>
+            <p id="basis" class="small"></p>
+            <h3>Recorded workflow steps</h3>
+            <p id="steps" class="small"></p>
+            <h3>Plan citations</h3>
+            <div id="citations"></div>
+            <h3>Limitations &amp; escalation</h3>
+            <ul id="limitations"></ul>
+            <p id="issues" class="small"></p>
+            <p id="bundle-uri" class="small"></p>
+            <details>
+              <summary>Full verified response JSON</summary>
+              <pre id="raw"></pre>
+            </details>
+          </div>
+        </section>
+      </div>
+    </main>
+    <script src="/ui.js" defer></script>
+  </body>
+</html>
