@@ -18,7 +18,8 @@ import type {
   EvidenceVerifyResponse,
   EvidenceWorkspaceResponse,
 } from "../types";
-import { appUriToPath, dataUriToPath, expUriToPath, normalizeRunTab, runPath } from "../urlState";
+import { appUriToPath, dataUriToPath, expUriToPath, normalizeRunTab, runPath, userAppUriToPath } from "../urlState";
+import { HelpTip } from "./HelpTip";
 import { LiveFeedPanel } from "./LiveFeedPanel";
 import { RunLauncher, type RunLauncherInitial } from "./RunLauncher";
 
@@ -95,6 +96,7 @@ export function EvidenceWorkspace({
   // Tab 7: policy-filtered replay
   const [replayLevel, setReplayLevel] = useState<VisibilityLevel>("usage");
   const [replayRes, setReplayRes] = useState<EvidenceReplayResponse | null>(null);
+  const [replayError, setReplayError] = useState<string | null>(null);
   const [loadingReplay, setLoadingReplay] = useState(false);
 
   const activeRunIdRef = useRef(runId);
@@ -133,6 +135,7 @@ export function EvidenceWorkspace({
     setCopyingMlflow(false);
     setReplayLevel("usage");
     setReplayRes(null);
+    setReplayError(null);
     setLoadingReplay(false);
     replaySeqRef.current += 1;
     replayAttemptedRef.current = null;
@@ -166,9 +169,10 @@ export function EvidenceWorkspace({
       const rf = res.run_file;
       setLauncherInitial({
         org: String(rf.run.org || defaultOrg),
-        domain: String(rf.run.domain || ""),
+        domain: String(rf.run.domain || "default"),
         env: String(rf.run.env || "dev"),
         bundleScheme: typeof rf.run.bundle_scheme === "string" ? rf.run.bundle_scheme : undefined,
+        project: rf.project,
         app: rf.app,
         experiment: rf.experiment,
         parentRun: res.parent_run,
@@ -272,6 +276,7 @@ export function EvidenceWorkspace({
       replayAttemptedRef.current = `${reqRunId}::${level}`;
       setReplayLevel(level);
       setLoadingReplay(true);
+      setReplayError(null);
       setError(null);
       try {
         const res = await fetchEvidenceReplay(reqRunId, level);
@@ -279,7 +284,7 @@ export function EvidenceWorkspace({
         setReplayRes(res);
       } catch (err) {
         if (activeRunIdRef.current !== reqRunId || replaySeqRef.current !== seq) return;
-        setReplayRes(null);
+        setReplayError(err instanceof Error ? err.message : "Replay failed.");
         handleApiError(err);
       } finally {
         if (activeRunIdRef.current === reqRunId && replaySeqRef.current === seq) {
@@ -329,18 +334,40 @@ export function EvidenceWorkspace({
                 >
                   {run.status}
                 </span>
+                {run.run_kind && run.run_kind !== "agent" && (
+                  <span className="rounded bg-amber-950/80 px-2 py-0.5 font-mono text-amber-300">
+                    kind: {run.run_kind}
+                  </span>
+                )}
                 {run.mode && <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">mode: {run.mode}</span>}
                 {run.model && <span className="font-mono text-slate-400">{run.model}</span>}
                 <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-slate-300">
                   {data.events.length} events &middot; {data.spans.length} spans
                 </span>
               </div>
-              <h1 className="font-mono text-xl font-semibold text-white">{run.run_id}</h1>
+              <h1 className="font-mono text-xl font-semibold text-white">
+                {run.run_id}
+                <HelpTip
+                  title="Run Evidence Workspace"
+                  body="Inspect hash-chained events, span waterfall, broker access decisions, pinned inputs/outputs, telemetry governance, cryptographic verification, and policy-filtered replay for this run."
+                  uri="run://org/domain/env/project/experiment/<run_id>"
+                  docPath="nouns-and-uris.html"
+                />
+              </h1>
               <div className="flex flex-wrap gap-3 text-xs text-slate-400">
+                {run.project_uri && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(appUriToPath(run.project_uri!))}
+                    className="text-sky-300 hover:underline"
+                  >
+                    Project: {shortName(run.project_uri)}
+                  </button>
+                )}
                 {run.app_uri && (
                   <button
                     type="button"
-                    onClick={() => onNavigate(appUriToPath(run.app_uri!))}
+                    onClick={() => onNavigate(userAppUriToPath(run.app_uri!))}
                     className="text-emerald-300 hover:underline"
                   >
                     App: {shortName(run.app_uri)}
@@ -370,8 +397,14 @@ export function EvidenceWorkspace({
               </button>
               <button
                 type="button"
+                disabled={run.run_kind === "dag"}
+                title={
+                  run.run_kind === "dag"
+                    ? "DAG coordinator runs cannot be re-run as a single RunFile; re-run the sweep from Experiments."
+                    : "Reproduce or tweak this run in the Run Launcher"
+                }
                 onClick={() => void handlePrepareRerun()}
-                className="rounded-lg border border-emerald-700 bg-emerald-950/60 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/70"
+                className="rounded-lg border border-emerald-700 bg-emerald-950/60 px-3 py-2 text-xs font-medium text-emerald-200 hover:bg-emerald-900/70 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Reproduce / Re-run
               </button>
@@ -433,7 +466,14 @@ export function EvidenceWorkspace({
           {tab === "overview" && (
             <div className="space-y-4">
               <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-                <h2 className="text-sm font-semibold text-white">Cryptographic &amp; Zero-Trust Bundle Verification</h2>
+                <h2 className="text-sm font-semibold text-white">
+                  Cryptographic &amp; Zero-Trust Bundle Verification
+                  <HelpTip
+                    title="verify_run()"
+                    body="Verifies the SHA-256 event hash chain, payload digests, output artifacts, and optionally compares local evidence against the committed pinned_bundle in provcat."
+                    docPath="provevi.html"
+                  />
+                </h2>
                 <div className="mt-3 flex flex-wrap items-center gap-3">
                   <input
                     value={bundleUri}
@@ -490,7 +530,15 @@ export function EvidenceWorkspace({
 
               <div className="grid gap-4 lg:grid-cols-2">
                 <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-                  <h2 className="text-sm font-semibold text-white">Run Metadata</h2>
+                  <h2 className="text-sm font-semibold text-white">
+                    Run Metadata
+                    <HelpTip
+                      title="Run Identity & Scope"
+                      body="Records org, domain, env, owning project, optional app, experiment pin, agent spec SHA-256, and committed pinned_bundle URI."
+                      uri="run://org/domain/env/project/experiment/<run_id>"
+                      docPath="nouns-and-uris.html"
+                    />
+                  </h2>
                   <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 font-mono text-[11px]">
                     <dt className="text-slate-400">org / domain / env</dt>
                     <dd className="text-slate-200">
@@ -512,7 +560,14 @@ export function EvidenceWorkspace({
                 </section>
 
                 <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-                  <h2 className="text-sm font-semibold text-white">Run Lineage Tree</h2>
+                  <h2 className="text-sm font-semibold text-white">
+                    Run Lineage Tree
+                    <HelpTip
+                      title="Parent & Child Runs"
+                      body="Shows parent_run (for DAG steps, judge runs, or re-runs) and authorized child runs spawned by this run."
+                      docPath="provevi-design.html"
+                    />
+                  </h2>
                   <div className="mt-3 space-y-2">
                     <p className="text-slate-400">
                       Parent run:{" "}
@@ -559,7 +614,14 @@ export function EvidenceWorkspace({
           {tab === "events" && (
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-white">Event Timeline ({data.events.length})</h2>
+                <h2 className="text-sm font-semibold text-white">
+                  Event Timeline ({data.events.length})
+                  <HelpTip
+                    title="Hash-Chained Evidence Events"
+                    body="Immutable sequence of events linking inputs, broker grants, model calls, tool calls, and outputs. Payload bodies require evidence.bodies permission."
+                    docPath="provevi.html"
+                  />
+                </h2>
                 <span className="text-slate-400">
                   Bodies access: {data.has_bodies_access ? "granted" : "restricted (usage only)"}
                 </span>
@@ -637,7 +699,14 @@ export function EvidenceWorkspace({
           {tab === "spans" && (
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
               <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-white">Span Waterfall ({data.spans.length} spans)</h2>
+                <h2 className="text-sm font-semibold text-white">
+                  Span Waterfall ({data.spans.length} spans)
+                  <HelpTip
+                    title="Execution Span Waterfall"
+                    body="Visual timing breakdown of model calls, tool invocations, and OTLP spans reconstructed from evidence events."
+                    docPath="provevi.html"
+                  />
+                </h2>
                 <span className="font-mono text-slate-400">Total trace: {data.total_duration_ms.toFixed(1)} ms</span>
               </div>
               {data.spans.length === 0 ? (
@@ -684,7 +753,14 @@ export function EvidenceWorkspace({
           {/* TAB 4: Access Log */}
           {tab === "access" && (
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-              <h2 className="text-sm font-semibold text-white">Access Decisions ({data.access.length})</h2>
+              <h2 className="text-sm font-semibold text-white">
+                Access Decisions ({data.access.length})
+                <HelpTip
+                  title="PermissionBroker Grants & Denials"
+                  body="Every input read, catalog resolution, and policy decision recorded by the broker with grant_id and policy name."
+                  docPath="provrun.html"
+                />
+              </h2>
               {data.access.length === 0 ? (
                 <p className="mt-3 text-slate-500">No access decisions recorded.</p>
               ) : (
@@ -734,7 +810,14 @@ export function EvidenceWorkspace({
           {tab === "io" && (
             <div className="grid gap-4 lg:grid-cols-2">
               <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-                <h2 className="text-sm font-semibold text-white">Staged Inputs ({data.inputs.length})</h2>
+                <h2 className="text-sm font-semibold text-white">
+                  Staged Inputs ({data.inputs.length})
+                  <HelpTip
+                    title="Pinned Input Snapshots"
+                    body="Logical URIs resolved to immutable pinned versions and verified by SHA-256 before staging into the run folder."
+                    docPath="overview.html"
+                  />
+                </h2>
                 {data.inputs.length === 0 ? (
                   <p className="mt-3 text-slate-500">No staged inputs recorded.</p>
                 ) : (
@@ -774,7 +857,14 @@ export function EvidenceWorkspace({
               </section>
 
               <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-                <h2 className="text-sm font-semibold text-white">Output Artifacts ({data.outputs.length})</h2>
+                <h2 className="text-sm font-semibold text-white">
+                  Output Artifacts ({data.outputs.length})
+                  <HelpTip
+                    title="Committed Output Artifacts"
+                    body="Files written to output/ by the agent, hashed and committed with the run bundle. Previews fall back cleanly to pinned_bundle when local files moved."
+                    docPath="overview.html"
+                  />
+                </h2>
                 {data.outputs.length === 0 ? (
                   <p className="text-slate-500">No output artifacts recorded.</p>
                 ) : (
@@ -828,7 +918,14 @@ export function EvidenceWorkspace({
           {tab === "telemetry" && (
             <div className="space-y-4 text-xs">
               <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                <h2 className="text-sm font-semibold text-white">Active Telemetry Policy &amp; Environment</h2>
+                <h2 className="text-sm font-semibold text-white">
+                  Active Telemetry Policy &amp; Environment
+                  <HelpTip
+                    title="Telemetry Governance"
+                    body="Records the active operator telemetry policy SHA-256, approved destinations, visibility levels, and any blocked export attempts."
+                    docPath="provrun.html"
+                  />
+                </h2>
                 <dl className="mt-3 grid gap-2 font-mono text-[11px] sm:grid-cols-2">
                   <div>
                     <dt className="text-slate-400">Policy SHA-256</dt>
@@ -897,7 +994,14 @@ export function EvidenceWorkspace({
               <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h2 className="text-sm font-semibold text-white">Copy Verified Run to MLflow</h2>
+                    <h2 className="text-sm font-semibold text-white">
+                      Copy Verified Run to MLflow
+                      <HelpTip
+                        title="Policy-Gated MLflow Export"
+                        body="Copies a verified run to the server-configured MLflow destination capped at the configured visibility ceiling (names, usage, or bodies)."
+                        docPath="provevi.html"
+                      />
+                    </h2>
                     <p className="mt-1 text-slate-400">
                       {data.mlflow_available
                         ? `Server MLflow destination configured (max level: ${data.mlflow_level}).`
@@ -944,13 +1048,20 @@ export function EvidenceWorkspace({
             <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-white">Policy-Filtered Replay Preview</h2>
+                  <h2 className="text-sm font-semibold text-white">
+                    Policy-Filtered Replay Preview
+                    <HelpTip
+                      title="Evidence Replay"
+                      body="Replays the run's hash-chained events and model answers at names, usage, or bodies visibility. Sealed runs verify against local disk or the committed pinned_bundle; open runs display an unverified preview banner."
+                      docPath="provevi.html"
+                    />
+                  </h2>
                   <p className="text-slate-400">
                     Verified via <span className="font-mono">provevi.live.replay()</span> at the selected visibility
                     level.
                   </p>
                 </div>
-                <div className="flex gap-1.5">
+                <div className="flex items-center gap-1.5">
                   {(["names", "usage", "bodies"] as const).map((lvl) => (
                     <button
                       key={lvl}
@@ -966,8 +1077,26 @@ export function EvidenceWorkspace({
                       {lvl}
                     </button>
                   ))}
+                  <button
+                    type="button"
+                    disabled={loadingReplay}
+                    onClick={() => void handleLoadReplay(replayLevel)}
+                    className="rounded-lg border border-slate-700 px-2.5 py-1 text-slate-300 hover:border-indigo-500 hover:text-white disabled:opacity-40"
+                  >
+                    Retry
+                  </button>
                 </div>
               </div>
+              {replayError && (
+                <div role="alert" className="rounded-lg border border-rose-800 bg-rose-950/60 px-3 py-2 text-rose-200">
+                  {replayError}
+                </div>
+              )}
+              {replayRes?.unsealed && replayRes.warning && (
+                <div className="rounded-lg border border-amber-700/80 bg-amber-950/50 px-3 py-2 text-amber-200">
+                  {replayRes.warning}
+                </div>
+              )}
               {loadingReplay && <p className="text-slate-400">Verifying and replaying run...</p>}
               {replayRes && (
                 <div className="space-y-2">

@@ -53,6 +53,7 @@ def _sanitize_run_row(row: dict[str, Any]) -> dict[str, Any]:
     params = row.get("params") or {}
     return {
         "run_id": row["run_id"],
+        "run_kind": row.get("run_kind") or "agent",
         "status": row.get("status"),
         "actor": row.get("actor"),
         "org": row.get("org"),
@@ -663,6 +664,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         experiment: str | None = Query(default=None),
         agent: str | None = Query(default=None),
         status: str | None = Query(default=None),
+        include_internal: bool = Query(default=True),
         limit: int = Query(default=100, ge=1, le=500),
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
@@ -692,6 +694,8 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 rid for rid in filtered_ids if can_access_run(broker, principal, rid, store, action="run.read")
             ]
             rows = _load_sanitized_runs(store, reversed(filtered_ids))
+            if not include_internal:
+                rows = [r for r in rows if r.get("run_kind") not in {"dag", "judge"}]
             if status:
                 rows = [r for r in rows if r.get("status") == status]
             total = len(rows)

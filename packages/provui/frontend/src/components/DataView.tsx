@@ -21,6 +21,7 @@ import type {
 } from "../types";
 import { dataListPath, dataUriToPath, runPath, safeDecode } from "../urlState";
 import { ElementInspector } from "./ElementInspector";
+import { HelpTip } from "./HelpTip";
 
 interface DataViewProps {
   dataUri: string | null;
@@ -109,6 +110,11 @@ export function DataView({
   // Implementation tab actions
   const [selKind, setSelKind] = useState("");
   const [selVal, setSelVal] = useState("");
+
+  useEffect(() => {
+    setSelKind("");
+    setSelVal("");
+  }, [dataUri]);
   const [putPath, setPutPath] = useState("");
   const [putContent, setPutContent] = useState("");
   const [commitMsg, setCommitMsg] = useState("");
@@ -278,19 +284,20 @@ export function DataView({
     }
   }
 
-  // Hide raw files:// scheme items from the default domain Data index (accessible in Systems).
+  // Focus Data on data/files/code/rubric/asset schemes; typed manifests (model, agent, profile) live in Registries.
+  const REGISTRY_ONLY_SCHEMES = new Set(["model", "agent", "profile", "experiment", "run", "project", "app"]);
   const q = searchQuery.trim().toLowerCase();
   const activeScheme = schemeFilter.trim().toLowerCase();
   const availableSchemes = Array.from(
     new Set(
       (itemsData?.items ?? [])
         .map((it) => it.scheme)
-        .filter((s) => s && s !== "files")
-        .concat((itemsData?.schemes ?? []).filter((s) => s && s !== "files" && s !== "experiment" && s !== "run")),
+        .filter((s) => s && !REGISTRY_ONLY_SCHEMES.has(s))
+        .concat((itemsData?.schemes ?? []).filter((s) => s && !REGISTRY_ONLY_SCHEMES.has(s))),
     ),
   ).sort();
   const domainItems = (itemsData?.items ?? []).filter((item) => {
-    if (item.scheme === "files") return false;
+    if (REGISTRY_ONLY_SCHEMES.has(item.scheme)) return false;
     if (activeScheme && item.scheme !== activeScheme) return false;
     if (!q) return true;
     return (
@@ -313,13 +320,19 @@ export function DataView({
             {dataUri ? (
               <span className="font-mono text-lg sm:text-xl">{dataUri}</span>
             ) : (
-              `Catalog (${domainItems.length})`
+              `Catalog Data (${domainItems.length})`
             )}
+            <HelpTip
+              title="Catalog Data & Assets"
+              body="Browse logical data://, files://, prompt://, skill://, answer://, and rubric:// URIs resolved through provcat stores (S3, lakeFS, or rooted LocalStore .provcat/ commits). Typed YAML manifests live under Models, Agents, and Profiles."
+              uri="data://org/domain/env/<path>"
+              docPath="nouns-and-uris.html"
+            />
           </h1>
           <p className="mt-1 text-xs text-slate-400">
             {dataUri
               ? `${shortName(dataUri)} — logical catalog URI (physical store URI lives under Implementation and Systems).`
-              : "Browse assets by logical catalog URI (dataset://, prompt://, skill://, answer://, model://, agent://, profile://). Physical storage plumbing lives under Implementation and Systems."}
+              : "Browse datasets, files, prompts, skills, and answers by logical URI (data://, files://, prompt://, skill://, answer://). Models, Agents, and Profiles have dedicated Registry views."}
           </p>
         </div>
 
@@ -658,7 +671,19 @@ export function DataView({
 
               {resolved && !resolved.read_only && (
                 <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                  <h2 className="text-sm font-semibold text-white">Storage Write &amp; Version Actions</h2>
+                  <h2 className="text-sm font-semibold text-white">
+                    Storage Write &amp; Version Actions
+                    <HelpTip
+                      title="Immutable Pins & Commits"
+                      body="Pinned URIs (?at=commit:, ?at=version:, ?at=tag:, ?at=ts:) are immutable. Clear the selector to write or commit a new snapshot."
+                      docPath="provcat-features.html"
+                    />
+                  </h2>
+                  {isFixedSelector && (
+                    <p className="mt-2 rounded-lg border border-amber-800/70 bg-amber-950/40 px-3 py-2 text-amber-200">
+                      Viewing an immutable pinned selector. Clear the selector to write or commit new files.
+                    </p>
+                  )}
                   <div className="mt-3 grid gap-4 md:grid-cols-2">
                     <form
                       onSubmit={(e) => void handlePutObject(e)}
@@ -666,24 +691,27 @@ export function DataView({
                     >
                       <p className="font-semibold text-slate-300">Write Text Object</p>
                       <input
+                        disabled={isFixedSelector}
                         value={putPath}
                         onChange={(e) => setPutPath(e.target.value)}
                         placeholder={
                           statInfo?.kind === "file" ? dataUri : `${dataUri.replace(/\/$/, "")}/file.txt`
                         }
-                        className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white"
+                        className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white disabled:opacity-50"
                       />
                       <textarea
                         rows={3}
+                        disabled={isFixedSelector}
                         value={putContent}
                         onChange={(e) => setPutContent(e.target.value)}
                         placeholder="File contents..."
-                        className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white"
+                        className="w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-white disabled:opacity-50"
                       />
                       <div className="flex gap-2">
                         <button
                           type="submit"
-                          className="rounded bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500"
+                          disabled={isFixedSelector}
+                          className="rounded bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
                         >
                           Write Object
                         </button>

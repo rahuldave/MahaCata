@@ -99,6 +99,7 @@ export function LiveFeedPanel({
     .map((it) => it.text ?? "")
     .join("");
   const eventItems = items.filter((it) => it.type === "event");
+  const progressItems = items.filter((it) => it.type !== "event" && it.type !== "text" && it.type !== "log" && it.type !== "done");
 
   return (
     <section className="space-y-3 rounded-xl border border-indigo-800/70 bg-slate-900 p-5 text-xs">
@@ -176,21 +177,60 @@ export function LiveFeedPanel({
         </div>
       )}
 
+      {progressItems.length > 0 && (
+        <div>
+          <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Progress Updates ({progressItems.length})
+          </p>
+          <div className="max-h-40 overflow-auto rounded-lg border border-slate-800 bg-slate-950/80 p-2 font-mono text-[11px] text-slate-300">
+            {progressItems.map((it, i) => (
+              <div key={i} className="truncate py-0.5">
+                <span className="text-amber-300">{it.type}</span>{" "}
+                <span>{JSON.stringify(it)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {eventItems.length > 0 && (
         <div>
           <p className="mb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
             Streamed Evidence Events ({eventItems.length})
           </p>
-          <div className="max-h-56 overflow-auto rounded-lg border border-slate-800 bg-slate-950/80 p-2 font-mono text-[11px]">
-            {eventItems.map((ev, i) => (
-              <div key={`${ev.n ?? i}-${ev.seq ?? i}`} className="flex items-center justify-between gap-3 py-1">
-                <span className="text-indigo-300">
-                  #{ev.n} {ev.event}
-                </span>
-                <span className="text-slate-400">{ev.component || ""}</span>
-                <span className="text-slate-500">{ev.time || ""}</span>
-              </div>
-            ))}
+          <div className="max-h-64 overflow-auto divide-y divide-slate-800/60 rounded-lg border border-slate-800 bg-slate-950/80 p-2 font-mono text-[11px]">
+            {eventItems.map((ev, i) => {
+              const dataEntries = ev.data ? Object.entries(ev.data).filter(([, v]) => v !== null && v !== undefined) : [];
+              const refs = Array.isArray(ev.refs) ? ev.refs : [];
+              return (
+                <div key={`${ev.n ?? i}-${ev.seq ?? i}`} className="py-1.5 space-y-0.5">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-indigo-300">
+                      #{ev.n} {ev.event}
+                    </span>
+                    <span className="text-slate-400">{ev.component || ""}</span>
+                    <span className="text-slate-500">{ev.time || ""}</span>
+                  </div>
+                  {refs.length > 0 && (
+                    <div className="flex flex-wrap gap-1 text-[10px] text-emerald-300/90">
+                      {refs.map((r) => (
+                        <span key={r} className="rounded bg-slate-900 px-1.5 py-0.5">
+                          {r}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {dataEntries.length > 0 && (
+                    <div className="truncate text-[10px] text-slate-400">
+                      {dataEntries
+                        .slice(0, 6)
+                        .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : String(v)}`)
+                        .join(" · ")}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

@@ -1,117 +1,102 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   ApiError,
-  deleteProject,
   deleteProjectApp,
   fetchProjectApps,
-  fetchProjectRuns,
   fetchProjects,
-  registerTourProjects,
-  runTour,
-  showProject,
-  upsertProject,
+  showProjectApp,
   upsertProjectApp,
 } from "../api";
-import type { AppRunsResponse, ProjectAppRecord, ProjectShowResponse, ProjectsListResponse } from "../types";
-import {
-  appUriToPath,
-  appsListPath,
-  compareExpsPath,
-  evalWorkbenchPath,
-  expUriToPath,
-  profileUriToPath,
-  runPath,
-  userAppUriToPath,
-} from "../urlState";
-import { LiveFeedPanel } from "./LiveFeedPanel";
-import { RunLauncher } from "./RunLauncher";
-import { ScopedAssetsPanel } from "./ScopedAssetsPanel";
+import type { ProjectAppRecord, ProjectAppShowResponse, ProjectRecord } from "../types";
+import { appUriToPath, expUriToPath, profileUriToPath, runPath, userAppUriToPath } from "../urlState";
+import { HelpTip } from "./HelpTip";
 
 interface AppsViewProps {
   appUri: string | null;
-  initialAppTab?: string;
-  appAssetSubpath?: string;
-  initialKindFilter?: string;
+  initialTab: string;
+  initialProject: string;
+  initialStatus: string;
+  initialSurface: string;
   defaultOrg: string;
-  defaultActor: string;
   searchQuery: string;
   onNavigate: (path: string, opts?: { replace?: boolean }) => void;
   onAuthExpired: () => void;
 }
 
-const APP_KINDS = ["all", "agent", "eval", "workflow", "service"] as const;
-type AppDetailTab = "overview" | "apps" | "prompts" | "skills" | "answers";
-const APP_DETAIL_TABS: readonly { id: AppDetailTab; label: string }[] = [
-  { id: "overview", label: "Overview" },
-  { id: "apps", label: "Apps" },
-  { id: "prompts", label: "Prompts" },
-  { id: "skills", label: "Skills" },
-  { id: "answers", label: "Answers" },
-];
+const APP_STATUSES = ["draft", "active", "paused", "retired"] as const;
+const SURFACES = ["react_app", "reviewer_workbench", "api", "batch", "hitl_console", "cli", "web"] as const;
 
-function normalizeAppKind(raw?: string): (typeof APP_KINDS)[number] {
-  if (raw === "agent" || raw === "eval" || raw === "workflow" || raw === "service") return raw;
-  return "all";
+function deriveProjectFromAppUri(rawAppUri: string): string | null {
+  const clean = rawAppUri.split("?", 1)[0].trim().replace(/\/+$/, "");
+  if (!clean.startsWith("app://")) return null;
+  const parts = clean.slice("app://".length).split("/").filter(Boolean);
+  if (parts.length !== 5) return null;
+  return `project://${parts.slice(0, 4).join("/")}`;
 }
 
-function normalizeAppTab(raw?: string): AppDetailTab {
-  if (raw === "apps" || raw === "prompts" || raw === "skills" || raw === "answers") return raw;
-  return "overview";
-}
-
-function shortName(uri: string): string {
-  const segs = uri.split("?", 1)[0].split("/").filter(Boolean);
-  return segs[segs.length - 1] || uri;
+function statusBadge(status: string): string {
+  switch (status) {
+    case "active":
+      return "bg-emerald-950/80 text-emerald-300";
+    case "paused":
+      return "bg-amber-950/80 text-amber-300";
+    case "retired":
+      return "bg-slate-800 text-slate-400";
+    default:
+      return "bg-indigo-950/80 text-indigo-300";
+  }
 }
 
 export function AppsView({
   appUri,
-  initialAppTab = "overview",
-  appAssetSubpath = "",
-  initialKindFilter = "",
+  initialTab,
+  initialProject,
+  initialStatus,
+  initialSurface,
   defaultOrg,
-  defaultActor,
   searchQuery,
   onNavigate,
   onAuthExpired,
 }: AppsViewProps) {
-  const [listData, setListData] = useState<ProjectsListResponse | null>(null);
-  const [kindFilter, setKindFilter] = useState<(typeof APP_KINDS)[number]>(() => normalizeAppKind(initialKindFilter));
-  const [appTab, setAppTab] = useState<AppDetailTab>(() => normalizeAppTab(initialAppTab));
-  const [detail, setDetail] = useState<ProjectShowResponse | null>(null);
-  const [runsData, setRunsData] = useState<AppRunsResponse | null>(null);
-  const [projectApps, setProjectApps] = useState<ProjectAppRecord[]>([]);
-  const [showNewAppForm, setShowNewAppForm] = useState(false);
-  const [newAppUri, setNewAppUri] = useState("");
-  const [newAppName, setNewAppName] = useState("");
-  const [newAppDesc, setNewAppDesc] = useState("");
-  const [newAppProfile, setNewAppProfile] = useState("");
-  const [newAppSurfaces, setNewAppSurfaces] = useState("web");
-  const [newAppEntrypoints, setNewAppEntrypoints] = useState("POST /api/v1/runs");
-  const [newAppStatus, setNewAppStatus] = useState("draft");
-  const [runsError, setRunsError] = useState<string | null>(null);
+  const [apps, setApps] = useState<ProjectAppRecord[]>([]);
+  const [projects, setProjects] = useState<ProjectRecord[]>([]);
+  const [detail, setDetail] = useState<ProjectAppShowResponse | null>(null);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const detailSeqRef = useRef(0);
   const [notice, setNotice] = useState<string | null>(null);
-  const [showCreateForm, setShowCreateForm] = useState(false);
-  const [showEditForm, setShowEditForm] = useState(false);
-  const [showLauncher, setShowLauncher] = useState(false);
-  const [tourOnline, setTourOnline] = useState(false);
-  const [tourJobId, setTourJobId] = useState<string | null>(null);
-  const [runningTour, setRunningTour] = useState(false);
-  const [registeringTours, setRegisteringTours] = useState(false);
 
-  // Form state (shared by Create and Edit)
-  const [uriForm, setUriForm] = useState(`project://${defaultOrg}/domain/dev/new-project`);
-  const [kindForm, setKindForm] = useState<"agent" | "eval" | "workflow" | "service">("agent");
-  const [descForm, setDescForm] = useState("");
-  const [ownerForm, setOwnerForm] = useState("");
-  const [defaultExpForm, setDefaultExpForm] = useState("");
-  const [canaryExpsForm, setCanaryExpsForm] = useState("");
-  const [expsForm, setExpsForm] = useState("");
-  const [agentsForm, setAgentsForm] = useState("");
-  const [entrypointForm, setEntrypointForm] = useState("");
-  const [supportsOnlineForm, setSupportsOnlineForm] = useState(false);
+  const [projectFilter, setProjectFilter] = useState(initialProject);
+  const [statusFilter, setStatusFilter] = useState(initialStatus);
+  const [surfaceFilter, setSurfaceFilter] = useState(initialSurface);
+  const [activeTab, setActiveTab] = useState(initialTab || "overview");
+  const [showForm, setShowForm] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+
+  // Create / Edit form
+  const [formAppUri, setFormAppUri] = useState(`app://${defaultOrg}/risk/dev/credit-qa/portal`);
+  const [formProjectUri, setFormProjectUri] = useState(`project://${defaultOrg}/risk/dev/credit-qa`);
+  const [formName, setFormName] = useState("");
+  const [formDesc, setFormDesc] = useState("");
+  const [formOwner, setFormOwner] = useState("");
+  const [formProfileUri, setFormProfileUri] = useState("");
+  const [formProfilePin, setFormProfilePin] = useState("");
+  const [formDefaultExp, setFormDefaultExp] = useState("");
+  const [formCanaryExps, setFormCanaryExps] = useState("");
+  const [formLinkedExps, setFormLinkedExps] = useState("");
+  const [formSurfaces, setFormSurfaces] = useState("react_app, api");
+  const [formEntrypoints, setFormEntrypoints] = useState("POST /api/v1/runs");
+  const [formStatus, setFormStatus] = useState("draft");
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setActiveTab(initialTab || "overview");
+  }, [initialTab]);
+
+  useEffect(() => {
+    setProjectFilter(initialProject);
+    setStatusFilter(initialStatus);
+    setSurfaceFilter(initialSurface);
+  }, [initialProject, initialStatus, initialSurface]);
 
   const handleApiError = useCallback(
     (err: unknown) => {
@@ -119,322 +104,390 @@ export function AppsView({
         onAuthExpired();
         return;
       }
-      setError(err instanceof Error ? err.message : "Request failed.");
+      setError(err instanceof Error ? err.message : "Failed to load apps.");
     },
     [onAuthExpired],
   );
 
-  const loadList = useCallback(() => {
+  const loadList = useCallback(async () => {
+    setLoading(true);
     setError(null);
-    fetchProjects()
-      .then((data) => setListData(data))
-      .catch(handleApiError);
-  }, [handleApiError]);
-
-  const loadDetail = useCallback(
-    (uri: string) => {
-      const seq = ++detailSeqRef.current;
-      setError(null);
-      setRunsError(null);
-      setNotice(null);
-      setShowEditForm(false);
-      Promise.allSettled([showProject(uri), fetchProjectRuns(uri), fetchProjectApps(uri)]).then(
-        ([projRes, runsRes, pAppsRes]) => {
-          if (detailSeqRef.current !== seq) return;
-          if (projRes.status === "fulfilled") {
-            const projVal = projRes.value;
-            setDetail(projVal);
-            setUriForm(projVal.project.uri);
-            setKindForm(projVal.project.project.kind);
-            setDescForm(projVal.project.project.description);
-            setOwnerForm(projVal.project.project.owner);
-            setDefaultExpForm(projVal.project.project.default_experiment || "");
-            setCanaryExpsForm((projVal.project.project.canary_experiments ?? []).join("\n"));
-            setExpsForm(projVal.project.project.experiments.join("\n"));
-            setAgentsForm(projVal.project.project.agents.join("\n"));
-            setEntrypointForm(projVal.project.project.entrypoint || "");
-            setSupportsOnlineForm(Boolean(projVal.project.project.supports_online));
-          } else {
-            setDetail(null);
-            handleApiError(projRes.reason);
-          }
-          if (runsRes.status === "fulfilled") {
-            setRunsData(runsRes.value);
-          } else {
-            setRunsData(null);
-            const reason = runsRes.reason;
-            if (reason instanceof ApiError && reason.status === 401) {
-              onAuthExpired();
-              return;
-            }
-            setRunsError(reason instanceof Error ? reason.message : "Unable to load runs for this project.");
-          }
-          if (pAppsRes.status === "fulfilled") {
-            setProjectApps(pAppsRes.value.apps);
-          } else {
-            setProjectApps([]);
-          }
-        },
-      );
-    },
-    [handleApiError, onAuthExpired],
-  );
-
-  useEffect(() => {
-    setKindFilter(normalizeAppKind(initialKindFilter));
-  }, [initialKindFilter]);
-
-  useEffect(() => {
-    setAppTab(normalizeAppTab(initialAppTab));
-  }, [initialAppTab]);
-
-  useEffect(() => {
-    setTourJobId(null);
-    setShowLauncher(false);
-    setTourOnline(false);
-    if (appUri) {
-      loadDetail(appUri);
-    } else {
-      setDetail(null);
-      setRunsData(null);
-      loadList();
-    }
-  }, [appUri, loadDetail, loadList]);
-
-  async function handleRegisterTours() {
-    setRegisteringTours(true);
-    setError(null);
-    setNotice(null);
     try {
-      const res = await registerTourProjects();
-      setNotice(`Registered ${res.count} built-in tutorial and tour projects in catalog config.`);
-      loadList();
+      const [appsRes, projRes] = await Promise.all([
+        fetchProjectApps(projectFilter || undefined, statusFilter || undefined),
+        fetchProjects().catch(() => ({ configured: true, projects: [] as ProjectRecord[], grant_id: "" })),
+      ]);
+      setApps(appsRes.apps);
+      setProjects(projRes.projects);
     } catch (err) {
       handleApiError(err);
     } finally {
-      setRegisteringTours(false);
+      setLoading(false);
     }
-  }
+  }, [projectFilter, statusFilter, handleApiError]);
 
-  async function handleSaveApp(e: React.FormEvent) {
+  const loadDetail = useCallback(async () => {
+    if (!appUri) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await showProjectApp(appUri);
+      setDetail(res);
+      setFormAppUri(res.app.app_uri);
+      setFormProjectUri(res.app.project_uri);
+      setFormName(res.app.name);
+      setFormDesc(res.app.description);
+      setFormOwner(res.app.owner);
+      setFormProfileUri(res.app.profile_uri ?? "");
+      setFormProfilePin(res.app.profile_pin ?? "");
+      setFormDefaultExp(res.app.default_experiment ?? "");
+      setFormCanaryExps((res.app.canary_experiments ?? []).join("\n"));
+      setFormLinkedExps((res.app.experiments ?? []).join("\n"));
+      setFormSurfaces(res.app.surfaces.join(", "));
+      setFormEntrypoints(res.app.entrypoints.join("\n"));
+      setFormStatus(res.app.status);
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setLoading(false);
+    }
+  }, [appUri, handleApiError]);
+
+  const resetCreateForm = useCallback(() => {
+    setFormAppUri(`app://${defaultOrg}/risk/dev/credit-qa/portal`);
+    setFormProjectUri(`project://${defaultOrg}/risk/dev/credit-qa`);
+    setFormName("");
+    setFormDesc("");
+    setFormOwner("");
+    setFormProfileUri("");
+    setFormProfilePin("");
+    setFormDefaultExp("");
+    setFormCanaryExps("");
+    setFormLinkedExps("");
+    setFormSurfaces("react_app, api");
+    setFormEntrypoints("POST /api/v1/runs");
+    setFormStatus("draft");
+  }, [defaultOrg]);
+
+  useEffect(() => {
+    if (appUri) {
+      setShowForm(false);
+      setConfirmDelete(false);
+      void loadDetail();
+    } else {
+      setDetail(null);
+      setShowForm(false);
+      setConfirmDelete(false);
+      resetCreateForm();
+      void loadList();
+    }
+  }, [appUri, loadDetail, loadList, resetCreateForm]);
+
+  const handleSave = async (e: FormEvent, isCreate: boolean) => {
     e.preventDefault();
+    setSaving(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await upsertProject({
-        uri: uriForm.trim(),
-        kind: kindForm,
-        description: descForm.trim(),
-        owner: ownerForm.trim(),
-        default_experiment: defaultExpForm.trim() || null,
-        canary_experiments: canaryExpsForm
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        experiments: expsForm
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        agents: agentsForm
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean),
-        entrypoint: entrypointForm.trim(),
-        supports_online: supportsOnlineForm,
-      });
-      setNotice(`Saved ${res.project.uri}.`);
-      setShowCreateForm(false);
-      setShowEditForm(false);
-      if (appUri && res.project.uri === appUri) {
-        loadDetail(appUri);
-      } else {
-        onNavigate(appUriToPath(res.project.uri));
-      }
-    } catch (err) {
-      handleApiError(err);
-    }
-  }
-
-  async function handleDeleteApp(uri: string) {
-    setError(null);
-    try {
-      await deleteProject(uri);
-      onNavigate("/projects");
-    } catch (err) {
-      handleApiError(err);
-    }
-  }
-
-  async function handleCreateProjectApp(e: React.FormEvent) {
-    e.preventDefault();
-    if (!detail) return;
-    setError(null);
-    setNotice(null);
-    try {
+      const targetAppUri = isCreate ? formAppUri.trim() : (appUri ?? formAppUri.trim());
+      const derivedProj = deriveProjectFromAppUri(targetAppUri);
       const res = await upsertProjectApp({
-        app_uri: newAppUri.trim(),
-        project_uri: detail.project.uri,
-        name: newAppName.trim(),
-        description: newAppDesc.trim(),
-        owner: defaultActor,
-        profile_uri: newAppProfile.trim() || null,
-        surfaces: newAppSurfaces
+        app_uri: targetAppUri,
+        project_uri: derivedProj ?? formProjectUri.trim(),
+        name: formName.trim(),
+        description: formDesc.trim(),
+        owner: formOwner.trim(),
+        default_experiment: formDefaultExp.trim() || null,
+        canary_experiments: formCanaryExps
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        experiments: formLinkedExps
+          .split("\n")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        profile_uri: formProfileUri.trim() || null,
+        profile_pin: formProfilePin.trim() || null,
+        surfaces: formSurfaces
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean),
-        entrypoints: newAppEntrypoints
+        entrypoints: formEntrypoints
           .split("\n")
           .map((s) => s.trim())
           .filter(Boolean),
-        status: newAppStatus,
+        status: formStatus,
       });
-      setNotice(`Registered user-facing app ${res.app.app_uri}.`);
-      setShowNewAppForm(false);
-      const refreshed = await fetchProjectApps(detail.project.uri);
-      setProjectApps(refreshed.apps);
-    } catch (err) {
-      handleApiError(err);
-    }
-  }
-
-  async function handleDeleteProjectApp(appRecordUri: string) {
-    if (!detail) return;
-    setError(null);
-    try {
-      await deleteProjectApp(appRecordUri);
-      setNotice(`Deleted ${appRecordUri}.`);
-      const refreshed = await fetchProjectApps(detail.project.uri);
-      setProjectApps(refreshed.apps);
-    } catch (err) {
-      handleApiError(err);
-    }
-  }
-
-  const renderForm = (isEdit: boolean) => (
-    <form
-      onSubmit={(e) => void handleSaveApp(e)}
-      className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs"
-    >
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold text-white">{isEdit ? "Edit Project Config" : "Register Project"}</h2>
-        <button
-          type="button"
-          onClick={() => (isEdit ? setShowEditForm(false) : setShowCreateForm(false))}
-          className="text-slate-400 hover:text-white"
-        >
-          Cancel
-        </button>
-      </div>
-      <input
-        required
-        disabled={isEdit}
-        value={uriForm}
-        onChange={(e) => setUriForm(e.target.value)}
-        placeholder="project://org/domain/env/name"
-        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white disabled:opacity-60"
-      />
-      <div className="grid grid-cols-2 gap-2">
-        <select
-          value={kindForm}
-          onChange={(e) => setKindForm(e.target.value as "agent" | "eval" | "workflow" | "service")}
-          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-        >
-          <option value="agent">agent</option>
-          <option value="eval">eval</option>
-          <option value="workflow">workflow</option>
-          <option value="service">service</option>
-        </select>
-        <input
-          value={ownerForm}
-          onChange={(e) => setOwnerForm(e.target.value)}
-          placeholder="Owner (team or email)"
-          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-        />
-      </div>
-      <input
-        required
-        value={descForm}
-        onChange={(e) => setDescForm(e.target.value)}
-        placeholder="Short description"
-        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
-      />
-      <input
-        value={defaultExpForm}
-        onChange={(e) => setDefaultExpForm(e.target.value)}
-        placeholder="Default experiment URI (production baseline)"
-        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
-      />
-      <textarea
-        rows={2}
-        value={canaryExpsForm}
-        onChange={(e) => setCanaryExpsForm(e.target.value)}
-        placeholder="Canary experiment URIs (one per line)"
-        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
-      />
-      <textarea
-        rows={2}
-        value={expsForm}
-        onChange={(e) => setExpsForm(e.target.value)}
-        placeholder="Linked eval or research experiment URIs (one per line)"
-        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
-      />
-      <textarea
-        rows={2}
-        value={agentsForm}
-        onChange={(e) => setAgentsForm(e.target.value)}
-        placeholder="Agent classes (one per line)"
-        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
-      />
-      <input
-        value={entrypointForm}
-        onChange={(e) => setEntrypointForm(e.target.value)}
-        placeholder="Optional entrypoint path"
-        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
-      />
-      <label className="flex items-center gap-2 text-slate-300">
-        <input
-          type="checkbox"
-          checked={supportsOnlineForm}
-          onChange={(e) => setSupportsOnlineForm(e.target.checked)}
-          className="rounded border-slate-600 bg-slate-950"
-        />
-        Supports live / online mode (<span className="font-mono">--online</span>)
-      </label>
-      <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 font-medium text-white hover:bg-indigo-500">
-        Save Project
-      </button>
-    </form>
-  );
-
-  async function handleRunTour(tourId: string, linkedAppUri?: string) {
-    setRunningTour(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await runTour(tourId, tourOnline, linkedAppUri);
-      setTourJobId(res.execution_id);
-      setNotice(`Enqueued walkthrough execution ${res.execution_id}.`);
+      setNotice(`Saved app ${res.app.app_uri}`);
+      setShowForm(false);
+      if (isCreate) {
+        onNavigate(userAppUriToPath(res.app.app_uri));
+      } else {
+        await loadDetail();
+      }
     } catch (err) {
       handleApiError(err);
     } finally {
-      setRunningTour(false);
+      setSaving(false);
     }
-  }
+  };
 
-  // PROJECT DETAIL PAGE (/projects/{org}/{domain}/{env}/{name})
+  const handleUpdatePin = async (latestPin: string) => {
+    if (!detail) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await upsertProjectApp({
+        app_uri: detail.app.app_uri,
+        project_uri: detail.app.project_uri,
+        name: detail.app.name,
+        description: detail.app.description,
+        owner: detail.app.owner,
+        default_experiment: detail.app.default_experiment ?? null,
+        canary_experiments: detail.app.canary_experiments ?? [],
+        experiments: detail.app.experiments ?? [],
+        profile_uri: detail.app.profile_uri,
+        profile_pin: latestPin,
+        surfaces: detail.app.surfaces,
+        entrypoints: detail.app.entrypoints,
+        status: detail.app.status,
+      });
+      setNotice(`Updated profile pin to ${latestPin}`);
+      await loadDetail();
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!appUri) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await deleteProjectApp(appUri);
+      onNavigate("/apps");
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const renderForm = (isCreate: boolean) => (
+    <form
+      onSubmit={(e) => void handleSave(e, isCreate)}
+      className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs"
+    >
+      <h2 className="text-sm font-semibold text-white">{isCreate ? "Register User-Facing App" : "Edit App"}</h2>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="space-y-1">
+          <span className="text-slate-400">App URI (5 segments)</span>
+          <input
+            required
+            disabled={!isCreate}
+            value={formAppUri}
+            onChange={(e) => {
+              const next = e.target.value;
+              setFormAppUri(next);
+              const derived = deriveProjectFromAppUri(next);
+              if (derived) setFormProjectUri(derived);
+            }}
+            placeholder={`app://${defaultOrg}/risk/dev/credit-qa/portal`}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white disabled:opacity-60"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Owning Project URI (derived from App URI)</span>
+          <input
+            required
+            disabled={!isCreate}
+            value={formProjectUri}
+            onChange={(e) => setFormProjectUri(e.target.value)}
+            placeholder={`project://${defaultOrg}/risk/dev/credit-qa`}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white disabled:opacity-60"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Display Name</span>
+          <input
+            required
+            value={formName}
+            onChange={(e) => setFormName(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Lifecycle Status</span>
+          <select
+            value={formStatus}
+            onChange={(e) => setFormStatus(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+          >
+            {APP_STATUSES.map((s) => (
+              <option key={s} value={s}>
+                {s}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="space-y-1 sm:col-span-2">
+          <span className="text-slate-400">Description</span>
+          <input
+            value={formDesc}
+            onChange={(e) => setFormDesc(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Bound Profile URI (optional)</span>
+          <input
+            value={formProfileUri}
+            onChange={(e) => setFormProfileUri(e.target.value)}
+            placeholder={`profile://${defaultOrg}/risk/dev/revenue-portal`}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Bound Profile Pin (optional)</span>
+          <input
+            value={formProfilePin}
+            onChange={(e) => setFormProfilePin(e.target.value)}
+            placeholder="profile://...?at=commit:..."
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Surfaces (comma-separated)</span>
+          <input
+            value={formSurfaces}
+            onChange={(e) => setFormSurfaces(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Owner</span>
+          <input
+            value={formOwner}
+            onChange={(e) => setFormOwner(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
+          />
+        </label>
+        <label className="space-y-1 sm:col-span-2">
+          <span className="text-slate-400">Default Experiment URI (optional, inside owning project)</span>
+          <input
+            value={formDefaultExp}
+            onChange={(e) => setFormDefaultExp(e.target.value)}
+            placeholder={`experiment://${defaultOrg}/risk/dev/credit-qa/baseline`}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-white"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Canary Experiments (one per line)</span>
+          <textarea
+            rows={2}
+            value={formCanaryExps}
+            onChange={(e) => setFormCanaryExps(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 p-2 font-mono text-white"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-slate-400">Linked Experiments (one per line)</span>
+          <textarea
+            rows={2}
+            value={formLinkedExps}
+            onChange={(e) => setFormLinkedExps(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 p-2 font-mono text-white"
+          />
+        </label>
+        <label className="space-y-1 sm:col-span-2">
+          <span className="text-slate-400">Entrypoints (one per line)</span>
+          <textarea
+            rows={2}
+            value={formEntrypoints}
+            onChange={(e) => setFormEntrypoints(e.target.value)}
+            className="w-full rounded border border-slate-700 bg-slate-950 p-2 font-mono text-white"
+          />
+        </label>
+      </div>
+      <div className="flex justify-end gap-2">
+        <button
+          type="button"
+          onClick={() => setShowForm(false)}
+          className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300"
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          disabled={saving}
+          className="rounded-lg bg-emerald-600 px-4 py-1.5 font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+        >
+          {saving ? "Saving..." : "Save App"}
+        </button>
+      </div>
+    </form>
+  );
+
+  // DETAIL VIEW (/apps/{org}/{domain}/{env}/{project}/{app_name}[/{tab}])
   if (appUri) {
-    const manifest = detail?.project.project;
-    const defaultExp = manifest?.default_experiment ?? null;
-    const canaries = manifest?.canary_experiments ?? [];
-    const linkedExps = manifest?.experiments ?? [];
-    const recordedExps = runsData?.experiments ?? [];
-    const tourMatch = manifest?.entrypoint?.match(/^tours\/([a-z0-9-]+)\/run\.sh$/);
-    const tourId = tourMatch ? tourMatch[1] : null;
-    const projUri = detail?.project.uri ?? appUri;
-    const projCore = projUri.replace(/^(project|app):\/\//, "");
-
+    const app = detail?.app;
+    const prof = detail?.profile;
     return (
       <div className="space-y-6">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">User-Facing App</p>
+            <div className="mt-1 flex flex-wrap items-center gap-2">
+              <h1 className="text-2xl font-semibold text-white">{app?.name ?? appUri}</h1>
+              {app && (
+                <span className={`rounded px-2 py-0.5 text-xs font-medium ${statusBadge(app.status)}`}>{app.status}</span>
+              )}
+            </div>
+            <p className="mt-1 font-mono text-xs text-slate-400">{appUri}</p>
+            {app && (
+              <p className="mt-1 text-xs text-slate-400">
+                Project:{" "}
+                <button
+                  type="button"
+                  onClick={() => onNavigate(appUriToPath(app.project_uri))}
+                  className="font-mono text-indigo-300 hover:underline"
+                >
+                  {app.project_uri}
+                </button>
+              </p>
+            )}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setShowForm((v) => !v)}
+              className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-slate-500"
+            >
+              {showForm ? "Close Editor" : "Edit App"}
+            </button>
+            {!confirmDelete ? (
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(true)}
+                className="rounded-lg border border-rose-800 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-950"
+              >
+                Delete
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => void handleDelete()}
+                className="rounded-lg bg-rose-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-600"
+              >
+                Confirm Delete
+              </button>
+            )}
+          </div>
+        </div>
+
         {error && (
           <div role="alert" className="rounded-lg border border-rose-800 bg-rose-950/60 px-4 py-3 text-sm text-rose-200">
             {error}
@@ -446,519 +499,257 @@ export function AppsView({
           </div>
         )}
 
-        {detail && manifest && (
-          <>
-            <div className="flex flex-wrap items-start justify-between gap-4 rounded-xl border border-slate-800 bg-slate-900 p-6">
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded bg-indigo-950/80 px-2 py-0.5 text-xs font-medium text-indigo-300">
-                    {manifest.kind}
-                  </span>
-                  {manifest.supports_online && (
-                    <span className="rounded bg-emerald-950/70 px-2 py-0.5 text-xs text-emerald-300">--online</span>
-                  )}
-                  <span className="text-xs text-slate-500">
-                    {detail.project.tenant ? `tenant: ${detail.project.tenant}` : "shared scope"}
-                  </span>
-                </div>
-                <h1 className="text-2xl font-semibold text-white">{shortName(detail.project.uri)}</h1>
-                <p className="text-sm text-slate-300">{manifest.description}</p>
-                <p className="font-mono text-xs text-slate-400">
-                  {detail.project.uri} &middot; owner: {manifest.owner || "—"} &middot; sha256:{" "}
-                  {detail.project.sha256.slice(0, 12)}
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {tourId && (
-                  <>
-                    {manifest.supports_online && (
-                      <label className="flex items-center gap-1.5 text-xs text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={tourOnline}
-                          onChange={(e) => setTourOnline(e.target.checked)}
-                        />
-                        --online
-                      </label>
-                    )}
+        {showForm && renderForm(false)}
+
+        <div role="tablist" className="flex flex-wrap gap-2 border-b border-slate-800 pb-3 text-xs">
+          {(["overview", "profile", "runs", "permissions"] as const).map((tab) => (
+            <button
+              key={tab}
+              role="tab"
+              aria-selected={activeTab === tab}
+              type="button"
+              onClick={() => {
+                setActiveTab(tab);
+                onNavigate(userAppUriToPath(appUri, tab));
+              }}
+              className={`rounded-lg px-3.5 py-1.5 font-medium capitalize transition ${
+                activeTab === tab
+                  ? "bg-indigo-600 text-white"
+                  : "border border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500"
+              }`}
+            >
+              {tab}
+              {tab === "profile" && prof?.pin_drift ? " (Drift)" : ""}
+            </button>
+          ))}
+        </div>
+
+        {loading && !detail && <p className="text-sm text-slate-400">Loading app details...</p>}
+
+        {detail && app && activeTab === "overview" && (
+          <div className="grid gap-4 md:grid-cols-2 text-xs">
+            <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-2">
+              <h2 className="text-sm font-semibold text-white">
+                App Metadata
+                <HelpTip
+                  title="User-Facing App"
+                  body="Config-backed access surface (web portal, CLI, API, or MCP endpoint) living inside one Project. Runs launched through this app inherit its default experiment and pinned governance profile."
+                  uri="app://org/domain/env/project/app_name"
+                  docPath="nouns-and-uris.html"
+                />
+              </h2>
+              <p className="text-slate-300">{app.description || "No description provided."}</p>
+              <p className="text-slate-400">
+                Owner: <span className="text-slate-200">{app.owner || "—"}</span>
+              </p>
+              <p className="text-slate-400">
+                Config SHA: <span className="font-mono text-slate-300">{app.sha256 ? app.sha256.slice(0, 12) : "—"}</span>
+                {" "}&middot; Tenant: <span className="font-mono text-slate-300">{app.tenant ?? "shared"}</span>
+              </p>
+              <div className="pt-2 border-t border-slate-800 space-y-1">
+                <p className="text-slate-400">
+                  Default experiment:{" "}
+                  {app.default_experiment ? (
                     <button
                       type="button"
-                      disabled={runningTour}
-                      onClick={() => void handleRunTour(tourId, detail.project.uri)}
-                      className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                      onClick={() => onNavigate(expUriToPath(app.default_experiment!))}
+                      className="font-mono text-indigo-300 hover:underline"
                     >
-                      {runningTour ? "Starting..." : "Run Walkthrough"}
+                      {app.default_experiment}
                     </button>
-                  </>
+                  ) : (
+                    <span className="text-slate-500">Inherits project default</span>
+                  )}
+                </p>
+                {(app.canary_experiments?.length ?? 0) > 0 && (
+                  <p className="text-slate-400">
+                    Canaries:{" "}
+                    {app.canary_experiments!.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => onNavigate(expUriToPath(c))}
+                        className="mr-2 font-mono text-amber-300 hover:underline"
+                      >
+                        {c}
+                      </button>
+                    ))}
+                  </p>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setShowLauncher((v) => !v)}
-                  className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
-                >
-                  {showLauncher ? "Hide Launcher" : "Launch Run"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowEditForm((v) => !v)}
-                  className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-indigo-500"
-                >
-                  {showEditForm ? "Close Editor" : "Edit Config"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDeleteApp(detail.project.uri)}
-                  className="rounded-lg border border-rose-800/80 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-950"
-                >
-                  Delete
-                </button>
+                {(app.experiments?.length ?? 0) > 0 && (
+                  <p className="text-slate-400">
+                    Linked experiments:{" "}
+                    {app.experiments!.map((ex) => (
+                      <button
+                        key={ex}
+                        type="button"
+                        onClick={() => onNavigate(expUriToPath(ex))}
+                        className="mr-2 font-mono text-slate-300 hover:text-indigo-300 hover:underline"
+                      >
+                        {ex}
+                      </button>
+                    ))}
+                  </p>
+                )}
               </div>
-            </div>
+            </section>
+            <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+              <h2 className="text-sm font-semibold text-white">
+                Surfaces &amp; Entrypoints
+                <HelpTip
+                  title="Surfaces & Entrypoints"
+                  body="Declares how users or callers reach this app (e.g., react_app, cli, api, mcp) and the HTTP/CLI entrypoints it exposes."
+                  docPath="nouns-and-uris.html"
+                />
+              </h2>
+              <div className="flex flex-wrap gap-1.5">
+                {app.surfaces.length === 0 ? (
+                  <span className="text-slate-500">No surfaces declared</span>
+                ) : (
+                  app.surfaces.map((s) => (
+                    <span key={s} className="rounded bg-indigo-950/70 px-2 py-0.5 font-mono text-indigo-300">
+                      {s}
+                    </span>
+                  ))
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {app.entrypoints.length === 0 ? (
+                  <span className="text-slate-500">No entrypoints declared</span>
+                ) : (
+                  app.entrypoints.map((ep) => (
+                    <span key={ep} className="rounded bg-slate-800 px-2 py-0.5 font-mono text-slate-200">
+                      {ep}
+                    </span>
+                  ))
+                )}
+              </div>
+            </section>
+          </div>
+        )}
 
-            {showLauncher && (
-              <RunLauncher
-                initial={{
-                  project: detail.project.uri.startsWith("project://") ? detail.project.uri : undefined,
-                  app: detail.project.uri.startsWith("app://") ? detail.project.uri : undefined,
-                  experiment: defaultExp ?? undefined,
-                  agentName: manifest.agents[0]?.split("/").pop() || shortName(detail.project.uri),
-                }}
-                defaultOrg={defaultOrg}
-                defaultActor={defaultActor}
-                onNavigate={onNavigate}
-                onAuthExpired={onAuthExpired}
-                onClose={() => setShowLauncher(false)}
-              />
-            )}
-
-            {tourJobId && (
-              <LiveFeedPanel
-                title={`Walkthrough Execution ${tourJobId}`}
-                streamUrl={`/api/v1/executions/${encodeURIComponent(tourJobId)}/events`}
-                jobId={tourJobId}
-                onNavigate={onNavigate}
-                onAuthExpired={onAuthExpired}
-                onClose={() => setTourJobId(null)}
-              />
-            )}
-
-            {showEditForm && renderForm(true)}
-
-            {/* Project-scoped section tabs: Overview | Apps | Prompts | Skills | Answers */}
-            <div role="tablist" className="flex flex-wrap gap-2 border-b border-slate-800 pb-3 text-xs">
-              {APP_DETAIL_TABS.map((t) => (
-                <button
-                  key={t.id}
-                  role="tab"
-                  aria-selected={appTab === t.id}
-                  type="button"
-                  onClick={() => {
-                    setAppTab(t.id);
-                    onNavigate(appUriToPath(detail.project.uri, t.id));
-                  }}
-                  className={`rounded-lg px-3.5 py-1.5 font-medium transition ${
-                    appTab === t.id
-                      ? "bg-indigo-600 text-white"
-                      : "border border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500"
-                  }`}
-                >
-                  {t.label}
-                  {t.id === "apps" ? ` (${projectApps.length})` : ""}
-                </button>
-              ))}
-            </div>
-
-            {appTab === "apps" && (
-              <section className="space-y-4 rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-                <div className="flex flex-wrap items-start justify-between gap-3">
+        {detail && activeTab === "profile" && (
+          <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs space-y-3">
+            <h2 className="text-sm font-semibold text-white">Bound Governance Profile</h2>
+            {!prof ? (
+              <p className="text-slate-500">No profile bound to this app yet.</p>
+            ) : prof.status === "redacted" ? (
+              <div className="rounded-lg border border-purple-800 bg-purple-950/40 p-4 text-purple-200">
+                Bound profile <span className="font-mono">{prof.uri}</span> is redacted under your current permissions.
+              </div>
+            ) : prof.status === "error" ? (
+              <div className="rounded-lg border border-rose-800 bg-rose-950/40 p-4 text-rose-200">
+                Could not load profile {prof.uri}: {prof.error}
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h2 className="text-sm font-semibold text-white">
-                      User-Facing Apps ({projectApps.length})
-                    </h2>
-                    <p className="mt-1 text-slate-400">
-                      Each app is an API-driven instantiation of this project bound to a cataloged{" "}
-                      <span className="font-mono text-indigo-300">profile://</span> contract (inversion of control:
-                      external entry UIs call MahaCata API entrypoints under the profile).
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(profileUriToPath(prof.uri))}
+                      className="font-mono text-indigo-300 hover:underline"
+                    >
+                      {prof.uri}
+                    </button>
+                    <p className="mt-0.5 font-mono text-[11px] text-slate-400">
+                      pinned: {prof.profile_pin || "unpinned"}
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewAppUri(`app://${projCore}/web-entry`);
-                      setNewAppName("");
-                      setNewAppDesc("");
-                      setNewAppProfile("");
-                      setShowNewAppForm((v) => !v);
-                    }}
-                    className="rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500"
-                  >
-                    {showNewAppForm ? "Close Form" : "+ Register App"}
-                  </button>
+                  {prof.pin_drift && prof.latest_pin && (
+                    <div className="flex items-center gap-2">
+                      <span className="rounded bg-amber-950/80 px-2 py-1 text-amber-300">Pin Drift detected</span>
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => void handleUpdatePin(prof.latest_pin!)}
+                        className="rounded-lg bg-amber-600 px-3 py-1 font-medium text-white hover:bg-amber-500"
+                      >
+                        Update Pin
+                      </button>
+                    </div>
+                  )}
                 </div>
-
-                {showNewAppForm && (
-                  <form
-                    onSubmit={(e) => void handleCreateProjectApp(e)}
-                    className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950 p-4"
-                  >
-                    <input
-                      required
-                      value={newAppUri}
-                      onChange={(e) => setNewAppUri(e.target.value)}
-                      placeholder={`app://${projCore}/web-entry`}
-                      className="w-full rounded border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-white"
-                    />
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      <input
-                        required
-                        value={newAppName}
-                        onChange={(e) => setNewAppName(e.target.value)}
-                        placeholder="Display name"
-                        className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-white"
-                      />
-                      <select
-                        value={newAppStatus}
-                        onChange={(e) => setNewAppStatus(e.target.value)}
-                        className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-white"
-                      >
-                        <option value="draft">draft</option>
-                        <option value="active">active</option>
-                        <option value="paused">paused</option>
-                        <option value="retired">retired</option>
-                      </select>
-                    </div>
-                    <input
-                      value={newAppDesc}
-                      onChange={(e) => setNewAppDesc(e.target.value)}
-                      placeholder="Short description"
-                      className="w-full rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-white"
-                    />
-                    <input
-                      value={newAppProfile}
-                      onChange={(e) => setNewAppProfile(e.target.value)}
-                      placeholder="Optional profile://org/domain/env/name"
-                      className="w-full rounded border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-white"
-                    />
-                    <div className="grid gap-2 sm:grid-cols-2">
-                      <input
-                        value={newAppSurfaces}
-                        onChange={(e) => setNewAppSurfaces(e.target.value)}
-                        placeholder="Surfaces (comma-separated, e.g. web, api)"
-                        className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-white"
-                      />
-                      <input
-                        value={newAppEntrypoints}
-                        onChange={(e) => setNewAppEntrypoints(e.target.value)}
-                        placeholder="Entrypoints (e.g. POST /api/v1/runs)"
-                        className="rounded border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-white"
-                      />
-                    </div>
-                    <button
-                      type="submit"
-                      className="rounded-lg bg-emerald-600 px-3.5 py-1.5 font-medium text-white hover:bg-emerald-500"
-                    >
-                      Save App Record
-                    </button>
-                  </form>
-                )}
-
-                {projectApps.length === 0 ? (
-                  <p className="text-slate-500">
-                    No user-facing apps registered under this project yet. The database table (
-                    <span className="font-mono">provevi_apps</span>) is ready when you bind entry UIs and profiles.
-                  </p>
-                ) : (
-                  <div className="space-y-2">
-                    {projectApps.map((a) => (
-                      <div
-                        key={a.app_uri}
-                        className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3"
-                      >
-                        <div className="space-y-1">
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => onNavigate(userAppUriToPath(a.app_uri))}
-                              className="font-semibold text-white hover:text-indigo-300 hover:underline"
-                            >
-                              {a.name}
-                            </button>
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300">
-                              {a.status}
-                            </span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => onNavigate(userAppUriToPath(a.app_uri))}
-                            className="block font-mono text-[11px] text-indigo-300 hover:underline"
-                          >
-                            {a.app_uri}
-                          </button>
-                          {a.description && <p className="text-slate-300">{a.description}</p>}
-                          <p className="font-mono text-[11px] text-slate-400">
-                            profile:{" "}
-                            {a.profile_uri ? (
-                              <button
-                                type="button"
-                                onClick={() => onNavigate(profileUriToPath(a.profile_uri!))}
-                                className="text-emerald-300 hover:underline"
-                              >
-                                {a.profile_uri}
-                              </button>
-                            ) : (
-                              "—"
-                            )}{" "}
-                            &middot; surfaces: {a.surfaces.length ? a.surfaces.join(", ") : "—"} &middot; entrypoints:{" "}
-                            {a.entrypoints.length ? a.entrypoints.join(", ") : "—"}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => onNavigate(userAppUriToPath(a.app_uri))}
-                            className="rounded border border-indigo-700/80 px-2.5 py-1 text-[11px] text-indigo-200 hover:bg-indigo-950"
-                          >
-                            Inspect &rarr;
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteProjectApp(a.app_uri)}
-                            className="rounded border border-rose-800/80 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-950"
-                          >
-                            Remove
-                          </button>
-                        </div>
-                      </div>
+                {(prof.warnings?.length ?? 0) > 0 && (
+                  <div className="rounded-lg border border-amber-700 bg-amber-950/50 p-3 text-amber-200 space-y-1">
+                    {prof.warnings?.map((w, i) => (
+                      <p key={i}>Warning: {w}</p>
                     ))}
                   </div>
                 )}
-              </section>
-            )}
-
-            {(appTab === "prompts" || appTab === "skills" || appTab === "answers") && (
-              <ScopedAssetsPanel
-                assetKind={appTab}
-                scopeKind="project"
-                scopeUri={detail.project.uri}
-                subpath={appAssetSubpath}
-                searchQuery={searchQuery}
-                onSelectSubpath={(nextSub) => onNavigate(appUriToPath(detail.project.uri, appTab, nextSub))}
-                onNavigate={onNavigate}
-                onAuthExpired={onAuthExpired}
-              />
-            )}
-
-            {/* Deployments & Experiments */}
-            {appTab === "overview" && (
-              <>
-            <div className="grid gap-4 lg:grid-cols-2">
-              <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                <h2 className="text-sm font-semibold text-white">Production &amp; Canary Deployments</h2>
-                <div className="mt-3 space-y-3 text-xs">
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                    <p className="font-medium text-slate-400">Default Experiment (Baseline)</p>
-                    {defaultExp ? (
-                      <button
-                        type="button"
-                        onClick={() => onNavigate(expUriToPath(defaultExp))}
-                        className="mt-1 block break-all text-left font-mono text-indigo-300 hover:underline"
-                      >
-                        {defaultExp}
-                      </button>
-                    ) : (
-                      <p className="mt-1 text-slate-500">None configured</p>
-                    )}
-                  </div>
-
-                  <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                    <p className="font-medium text-slate-400">Canary Experiments ({canaries.length})</p>
-                    {canaries.length === 0 ? (
-                      <p className="mt-1 text-slate-500">No active canaries</p>
-                    ) : (
-                      <ul className="mt-1.5 space-y-2">
-                        {canaries.map((cUri) => (
-                          <li key={cUri} className="flex flex-wrap items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => onNavigate(expUriToPath(cUri))}
-                              className="break-all text-left font-mono text-amber-300 hover:underline"
-                            >
-                              {cUri}
-                            </button>
-                            {defaultExp && (
-                              <button
-                                type="button"
-                                onClick={() => onNavigate(compareExpsPath([defaultExp, cUri]))}
-                                className="rounded border border-indigo-700 bg-indigo-950/60 px-2 py-0.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-900"
-                              >
-                                Compare vs. Baseline
-                              </button>
-                            )}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                </div>
-              </section>
-
-              <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-                <h2 className="text-sm font-semibold text-white">Experiments &amp; Entrypoint</h2>
-                <div className="mt-3 space-y-3 text-xs">
-                  <div>
-                    <p className="font-medium text-slate-400">Recorded Experiments in Evidence Store ({recordedExps.length})</p>
-                    {recordedExps.length === 0 ? (
-                      <p className="mt-1 text-slate-500">No runs recorded under this app&apos;s experiments yet.</p>
-                    ) : (
-                      <ul className="mt-1.5 space-y-1.5">
-                        {recordedExps.map((exp) => (
-                          <li
-                            key={exp.uri}
-                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2"
-                          >
-                            <button
-                              type="button"
-                              onClick={() => onNavigate(expUriToPath(exp.uri))}
-                              className="font-mono text-indigo-300 hover:underline"
-                            >
-                              {shortName(exp.uri)}
-                            </button>
-                            <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                              {exp.type && (
-                                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-200">{exp.type}</span>
-                              )}
-                              <span>{exp.runs} run{exp.runs === 1 ? "" : "s"}</span>
-                              <button
-                                type="button"
-                                onClick={() => onNavigate(evalWorkbenchPath(exp.uri, "info"))}
-                                className="rounded border border-indigo-800 bg-indigo-950/60 px-2 py-0.5 text-indigo-300 hover:bg-indigo-900"
-                              >
-                                Workbench
-                              </button>
-                            </div>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                  {linkedExps.length > 0 && (
-                    <div>
-                      <p className="font-medium text-slate-400">Configured Eval / Research Links</p>
-                      <div className="mt-1 flex flex-wrap gap-1.5">
-                        {linkedExps.map((eUri) => (
-                          <button
-                            key={eUri}
-                            type="button"
-                            onClick={() => onNavigate(expUriToPath(eUri))}
-                            className="rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-[11px] text-slate-300 hover:border-indigo-500"
-                          >
-                            {shortName(eUri)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                  {manifest.entrypoint && (
-                    <p className="font-mono text-[11px] text-slate-400">entrypoint: {manifest.entrypoint}</p>
-                  )}
-                </div>
-              </section>
-            </div>
-
-            {/* Runs of this App */}
-            <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-white">Runs ({runsData?.runs.length ?? 0})</h2>
-                {recordedExps.length >= 2 && (
-                  <button
-                    type="button"
-                    onClick={() => onNavigate(compareExpsPath(recordedExps.map((e) => e.uri)))}
-                    className="rounded-lg border border-indigo-700 bg-indigo-950/60 px-3 py-1 text-xs font-medium text-indigo-200 hover:bg-indigo-900"
-                  >
-                    Compare All App Experiments
-                  </button>
-                )}
-              </div>
-              {runsError ? (
-                <p className="mt-3 rounded-lg border border-amber-800/70 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
-                  Runs unavailable: {runsError}
-                </p>
-              ) : (runsData?.runs.length ?? 0) === 0 ? (
-                <p className="mt-3 text-xs text-slate-500">No runs recorded for this application yet.</p>
-              ) : (
-                <div className="mt-3 overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="border-b border-slate-800 text-slate-400">
-                        <th className="py-2 pr-3 font-medium">Run ID</th>
-                        <th className="px-2 py-2 font-medium">Status</th>
-                        <th className="px-2 py-2 font-medium">Experiment</th>
-                        <th className="px-2 py-2 font-medium">Model</th>
-                        <th className="px-2 py-2 font-medium">Started</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/70">
-                      {(runsData?.runs ?? []).map((r) => (
-                        <tr key={r.run_id}>
-                          <td className="py-2 pr-3 font-mono">
-                            <button
-                              type="button"
-                              onClick={() => onNavigate(runPath(r.run_id))}
-                              className="text-indigo-300 hover:underline"
-                            >
-                              {r.run_id}
-                            </button>
-                          </td>
-                          <td className="px-2 py-2">
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[11px] ${
-                                r.status === "completed"
-                                  ? "bg-emerald-950/80 text-emerald-300"
-                                  : "bg-rose-950/80 text-rose-300"
-                              }`}
-                            >
-                              {r.status}
-                            </span>
-                          </td>
-                          <td className="px-2 py-2 font-mono text-slate-300">
-                            {r.experiment_id ? (
-                              <button
-                                type="button"
-                                onClick={() => onNavigate(expUriToPath(`experiment://${r.experiment_id}`))}
-                                className="hover:text-indigo-300 hover:underline"
-                              >
-                                {shortName(r.experiment_id)}
-                              </button>
-                            ) : (
-                              "—"
-                            )}
-                          </td>
-                          <td className="px-2 py-2 font-mono text-slate-400">{r.model || "—"}</td>
-                          <td className="px-2 py-2 font-mono text-[11px] text-slate-400">{r.started_at || "—"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
+                <pre className="overflow-x-auto rounded border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-300">
+                  {JSON.stringify(prof.resolution?.resolved ?? {}, null, 2)}
+                </pre>
               </>
             )}
-          </>
+          </section>
+        )}
+
+        {detail && activeTab === "runs" && (
+          <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+            <h2 className="text-sm font-semibold text-white">App Runs ({detail.runs.length})</h2>
+            {detail.runs.length === 0 ? (
+              <p className="mt-3 text-slate-500">No runs recorded for this app yet.</p>
+            ) : (
+              <div className="mt-3 space-y-1.5">
+                {detail.runs.map((r) => (
+                  <div
+                    key={r.run_id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(runPath(r.run_id))}
+                      className="font-mono text-indigo-300 hover:underline"
+                    >
+                      {r.run_id}
+                    </button>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      {r.status} &middot; {r.profile_pin || "no profile pin"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {detail && activeTab === "permissions" && (
+          <div className="grid gap-4 md:grid-cols-2 text-xs">
+            {[detail.permissions.app, detail.permissions.project].map((matrix) => (
+              <section key={matrix.resource} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
+                <h2 className="text-sm font-semibold text-white break-all">{matrix.resource}</h2>
+                <p className="mt-0.5 text-[11px] text-slate-400">broker: {matrix.broker}</p>
+                <div className="mt-3 space-y-1">
+                  {matrix.effective.slice(0, 12).map((row, idx) => (
+                    <div key={idx} className="flex items-center justify-between border-b border-slate-800/60 py-1">
+                      <span className="font-mono text-slate-300">
+                        {row.role} &middot; {row.action}
+                      </span>
+                      <span className={row.decision === "grant" ? "text-emerald-300" : "text-rose-300"}>
+                        {row.decision}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ))}
+          </div>
         )}
       </div>
     );
   }
 
-  // PROJECTS INDEX (/projects)
+  // INDEX VIEW (/apps)
   const q = searchQuery.trim().toLowerCase();
-  const visibleApps = (listData?.projects ?? []).filter((a) => {
-    if (kindFilter !== "all" && a.project.kind !== kindFilter) return false;
+  const visible = apps.filter((a) => {
+    if (surfaceFilter && !a.surfaces.includes(surfaceFilter)) return false;
     if (!q) return true;
     return (
-      a.uri.toLowerCase().includes(q) ||
-      a.project.description.toLowerCase().includes(q) ||
-      a.project.owner.toLowerCase().includes(q)
+      a.app_uri.toLowerCase().includes(q) ||
+      a.name.toLowerCase().includes(q) ||
+      a.project_uri.toLowerCase().includes(q) ||
+      a.description.toLowerCase().includes(q)
     );
   });
 
@@ -966,41 +757,33 @@ export function AppsView({
     <div className="space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Projects</p>
-          <h1 className="mt-1 text-2xl font-semibold text-white">Projects ({visibleApps.length})</h1>
+          <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Workspace</p>
+          <h1 className="mt-1 text-2xl font-semibold text-white">
+            Apps ({visible.length})
+            <HelpTip
+              title="Apps (Access Surfaces)"
+              body="Each App is a 5-segment user-facing instantiation (web portal, CLI, API, or MCP server) inside a Project, stored in provcat apps config and bound to experiments and a pinned governance profile."
+              uri="app://org/domain/env/project/app_name"
+              docPath="nouns-and-uris.html"
+            />
+          </h1>
           <p className="mt-1 text-xs text-slate-400">
-            Stored in catalog configuration (YAML or etcd). Click any project to inspect its baseline, canaries,
-            experiments, user-facing apps, scoped prompts/skills/answers, and runs.
+            User-facing <span className="font-mono text-indigo-300">app://</span> instantiations registered in provcat
+            config under their owning project, bound to experiments and governance profiles.
           </p>
         </div>
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            disabled={registeringTours}
-            onClick={() => void handleRegisterTours()}
-            className="rounded-lg border border-indigo-700 bg-indigo-950/60 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-900 disabled:opacity-50"
-          >
-            {registeringTours ? "Registering..." : "Register Built-in Tours"}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setUriForm(`project://${defaultOrg}/domain/dev/new-project`);
-              setDescForm("");
-              setOwnerForm("");
-              setDefaultExpForm("");
-              setCanaryExpsForm("");
-              setExpsForm("");
-              setAgentsForm("");
-              setEntrypointForm("");
-              setSupportsOnlineForm(false);
-              setShowCreateForm((v) => !v);
-            }}
-            className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
-          >
-            {showCreateForm ? "Close Form" : "+ Register Project"}
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setShowForm((v) => {
+              if (!v) resetCreateForm();
+              return !v;
+            });
+          }}
+          className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+        >
+          {showForm ? "Close Drawer" : "+ Register App"}
+        </button>
       </div>
 
       {error && (
@@ -1014,66 +797,119 @@ export function AppsView({
         </div>
       )}
 
-      {showCreateForm && renderForm(false)}
+      {showForm && renderForm(true)}
 
-      <div className="flex flex-wrap gap-1.5">
-        {APP_KINDS.map((k) => (
-          <button
-            key={k}
-            type="button"
-            onClick={() => {
-              setKindFilter(k);
-              onNavigate(appsListPath(k));
-            }}
-            className={`rounded-lg px-3 py-1 text-xs font-medium capitalize transition ${
-              kindFilter === k
-                ? "bg-indigo-600 text-white"
-                : "border border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500"
-            }`}
-          >
-            {k}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <select
+          aria-label="Filter by project"
+          value={projectFilter}
+          onChange={(e) => setProjectFilter(e.target.value)}
+          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
+        >
+          <option value="">All projects</option>
+          {projects.map((p) => (
+            <option key={p.uri} value={p.uri}>
+              {p.uri}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Filter by status"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value)}
+          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
+        >
+          <option value="">All statuses</option>
+          {APP_STATUSES.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
+        <select
+          aria-label="Filter by surface"
+          value={surfaceFilter}
+          onChange={(e) => setSurfaceFilter(e.target.value)}
+          className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
+        >
+          <option value="">All surfaces</option>
+          {SURFACES.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2">
-        {visibleApps.map((item) => (
-          <button
-            key={item.uri}
-            type="button"
-            onClick={() => onNavigate(appUriToPath(item.uri))}
-            className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
-          >
-            <div>
-              <div className="flex items-start justify-between gap-2">
-                <h2 className="text-base font-semibold text-white">{shortName(item.uri)}</h2>
-                <div className="flex shrink-0 gap-1.5">
-                  {item.project.canary_experiments.length > 0 && (
-                    <span className="rounded bg-amber-950/70 px-2 py-0.5 text-[11px] text-amber-300">
-                      {item.project.canary_experiments.length} canary
-                    </span>
-                  )}
-                  <span className="rounded bg-slate-800 px-2 py-0.5 text-[11px] text-slate-300">
-                    {item.project.kind}
+      {loading ? (
+        <p className="text-sm text-slate-400">Loading apps...</p>
+      ) : visible.length === 0 ? (
+        <p className="rounded-xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400">
+          No user-facing apps match the active filters.
+        </p>
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2">
+          {visible.map((a) => (
+            <div
+              key={a.app_uri}
+              className="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs"
+            >
+              <div>
+                <div className="flex items-start justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(userAppUriToPath(a.app_uri))}
+                    className="text-left text-base font-semibold text-white hover:text-indigo-300"
+                  >
+                    {a.name}
+                  </button>
+                  <span className={`rounded px-2 py-0.5 text-[11px] font-medium ${statusBadge(a.status)}`}>
+                    {a.status}
                   </span>
                 </div>
+                <p className="mt-1 font-mono text-[11px] text-slate-400 break-all">{a.app_uri}</p>
+                {a.description && <p className="mt-2 text-slate-300">{a.description}</p>}
               </div>
-              <p className="mt-1.5 text-xs text-slate-300">{item.project.description}</p>
+              <div className="mt-4 space-y-1.5 border-t border-slate-800 pt-3">
+                <p className="text-[11px] text-slate-400">
+                  Project:{" "}
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(appUriToPath(a.project_uri))}
+                    className="font-mono text-indigo-300 hover:underline"
+                  >
+                    {a.project_uri}
+                  </button>
+                </p>
+                {a.profile_uri && (
+                  <p className="text-[11px] text-slate-400">
+                    Profile:{" "}
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(profileUriToPath(a.profile_uri!))}
+                      className="font-mono text-emerald-300 hover:underline"
+                    >
+                      {a.profile_uri}
+                    </button>
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-1 pt-1">
+                  {a.surfaces.map((s) => (
+                    <span key={s} className="rounded bg-indigo-950/70 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                      {s}
+                    </span>
+                  ))}
+                  {a.entrypoints.map((ep) => (
+                    <span key={ep} className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                      {ep}
+                    </span>
+                  ))}
+                </div>
+              </div>
             </div>
-            <div className="mt-4 space-y-1 border-t border-slate-800/80 pt-3 font-mono text-[11px] text-slate-400">
-              <p className="truncate">{item.uri}</p>
-              {item.project.default_experiment && (
-                <p className="truncate text-indigo-300/90">baseline: {shortName(item.project.default_experiment)}</p>
-              )}
-            </div>
-          </button>
-        ))}
-        {visibleApps.length === 0 && (
-          <p className="rounded-xl border border-slate-800 bg-slate-900 p-6 text-sm text-slate-400 md:col-span-2">
-            No projects match the active filter.
-          </p>
-        )}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

@@ -381,6 +381,30 @@ def test_seed_demo_tutorial_profile_and_workbench_api(monkeypatch, tmp_path: Pat
         runs = runs_resp.json()["runs"]
         assert len(runs) == 8
         assert all("has_exact_figures" in r["scores"] and "accuracy" in r["scores"] for r in runs)
+        assert any("reference_f1" in r["scores"] for r in runs)
+
+        # Verify tutorial runs are linked to the Annual Report Analyst Workbench app and have real Judge Traces.
+        all_runs_resp = client.get("/api/v1/runs", params={"experiment": tut_exp, "include_internal": "false"})
+        assert all_runs_resp.status_code == 200
+        tut_run_rows = all_runs_resp.json()["runs"]
+        assert len(tut_run_rows) == 8
+        assert all(r["app_uri"] == "app://acme/finance/dev/annual-report-analysis/workbench" for r in tut_run_rows)
+
+        jt_resp = client.get(f"/api/v1/evals/runs/{runs[0]['run_id']}/judge-trace")
+        assert jt_resp.status_code == 200, jt_resp.text
+        jt_rows = jt_resp.json()["judge_traces"]
+        assert len(jt_rows) >= 1 and jt_rows[0]["run_id"]
+
+        # Verify Elo pairwise comparisons and Elo leaderboard are populated from real EloJudge runs.
+        pw_resp = client.get("/api/v1/evals/pairwise", params={"experiment": tut_exp})
+        assert pw_resp.status_code == 200
+        assert len(pw_resp.json()["votes"]) >= 1
+        assert len(pw_resp.json()["elo"]) >= 1
+
+        # Verify rooted local files:// store has a real .provcat/ commit.
+        seeded_cat_check = Catalog(YamlConfig(cfg_path).load())
+        assert seeded_cat_check.read("files://acme/local/dev/notes/workspace-guide.md")
+        assert len(seeded_cat_check.log("files://acme/local/dev/notes")) >= 1
 
         # Verify scoped prompt://, skill:// and answer:// assets are readable via /api/v1/evals/assets.
         for asset_uri in (

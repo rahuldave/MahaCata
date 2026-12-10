@@ -141,8 +141,12 @@ export function ScopedAssetsPanel({
         onAuthExpired();
         return;
       }
-      // 404 (not created yet) or 400 (scheme not configured in provcat.yaml) means no scoped assets yet.
-      if (!(err instanceof ApiError && (err.status === 404 || err.status === 400))) {
+      // 404 (not created yet) means empty; 400 (scheme not configured) shows a clear inline notice.
+      if (err instanceof ApiError && err.status === 400) {
+        firstHardError = new Error(
+          `Scheme ${scheme}:// is not configured in provcat.yaml yet (${err.message}). Configure it under Systems -> Schemes to store ${assetKind}.`,
+        );
+      } else if (!(err instanceof ApiError && err.status === 404)) {
         firstHardError = err;
       }
     }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, fetchModels, saveModel, showModel } from "../api";
 import type { ModelShowResponse, ModelsListResponse, RegistryPermissionsMatrix, RegistryRunRow } from "../types";
 import { modelUriToPath, runPath } from "../urlState";
+import { HelpTip } from "./HelpTip";
 
 interface ModelsViewProps {
   modelUri: string | null;
@@ -460,7 +461,14 @@ export function ModelsView({
         {detail && activeTab === "overview" && (
           <div className="grid gap-4 md:grid-cols-2">
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs space-y-2">
-              <h2 className="text-sm font-semibold text-white">Serving Endpoint</h2>
+              <h2 className="text-sm font-semibold text-white">
+                Serving Endpoint
+                <HelpTip
+                  title="Serving Endpoint"
+                  body="Binds this logical model:// manifest to a provider, pinned model snapshot ID, backend adapter, and credential reference (never a raw secret)."
+                  docPath="nouns-and-uris.html"
+                />
+              </h2>
               <div className="grid grid-cols-2 gap-2 text-slate-300">
                 <span className="text-slate-400">Provider</span>
                 <span className="font-mono">{m?.provider ?? "—"}</span>
@@ -484,7 +492,14 @@ export function ModelsView({
             </section>
 
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs space-y-2">
-              <h2 className="text-sm font-semibold text-white">Pricing &amp; Observed Spend</h2>
+              <h2 className="text-sm font-semibold text-white">
+                Pricing &amp; Observed Spend
+                <HelpTip
+                  title="Pricing & Spend"
+                  body="Per-million token rates configured on model.yaml paired with actual token usage and USD spend observed across runs."
+                  docPath="provui.html"
+                />
+              </h2>
               <div className="grid grid-cols-2 gap-2 text-slate-300">
                 <span className="text-slate-400">Input / 1M</span>
                 <span className="font-mono">{formatPrice(m?.pricing_usd_per_1m.input)}</span>
@@ -521,7 +536,14 @@ export function ModelsView({
             </section>
 
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs space-y-2">
-              <h2 className="text-sm font-semibold text-white">Governance Policy</h2>
+              <h2 className="text-sm font-semibold text-white">
+                Governance Policy
+                <HelpTip
+                  title="Model Governance Policy"
+                  body="Allowed environments and maximum data classification enforced before provrun executes a run against this model."
+                  docPath="nouns-and-uris.html"
+                />
+              </h2>
               <div className="space-y-2">
                 <div>
                   <span className="text-slate-400">Allowed Environments:</span>
@@ -761,7 +783,15 @@ export function ModelsView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Registries</p>
-          <h1 className="mt-1 text-2xl font-semibold text-white">Models ({models.length})</h1>
+          <h1 className="mt-1 text-2xl font-semibold text-white">
+            Models ({models.length})
+            <HelpTip
+              title="Model Registry"
+              body="Versioned model.yaml manifests separating logical model URIs from serving endpoints, pinned snapshots, pricing, and environment rules."
+              uri="model://org/domain/env/provider/name"
+              docPath="nouns-and-uris.html"
+            />
+          </h1>
           <p className="mt-1 text-xs text-slate-400">
             Versioned <span className="font-mono text-indigo-300">model.yaml</span> serving manifests with offline USD
             prices, environment policies and observed spend.

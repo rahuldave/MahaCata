@@ -607,9 +607,20 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 v_tamper = await client.post(f"/api/v1/evidence/runs/{target_run}/verify", headers=headers)
                 assert v_tamper.status_code == 200 and v_tamper.json()["ok"] is False
                 out_file.unlink()
-                assert (
-                    await client.get(f"/api/v1/evidence/runs/{target_run}/outputs/{rel_path}", headers=headers)
-                ).status_code == 404
+                # Partial local folder falls back cleanly to committed pinned_bundle (200 OK).
+                r_fb = await client.get(f"/api/v1/evidence/runs/{target_run}/outputs/{rel_path}", headers=headers)
+                assert r_fb.status_code == 200 and r_fb.json()["text"] == orig_bytes.decode("utf-8")
+                # Without pinned_bundle, missing local output returns 404.
+                with monkeypatch.context() as mp_no_pin:
+                    orig_run_out = ev_store.run
+                    mp_no_pin.setattr(
+                        ev_store,
+                        "run",
+                        lambda rid: {**orig_run_out(rid), "pinned_bundle": None} if orig_run_out(rid) else None,
+                    )
+                    assert (
+                        await client.get(f"/api/v1/evidence/runs/{target_run}/outputs/{rel_path}", headers=headers)
+                    ).status_code == 404
                 out_file.write_bytes(orig_bytes)
 
                 # Missing local run folder still verifies catalog-first when pinned_bundle exists,
@@ -617,6 +628,7 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 assert _safe_run_folder(ev_store, "run-missing") is None
                 with monkeypatch.context() as mp:
                     mp.setattr(ev_store, "run_folder", lambda _r: None)
+                    mp.setattr(sup, "runs_root", tmp_path / "missing-runs-root")
                     v_cat = await client.post(f"/api/v1/evidence/runs/{target_run}/verify", headers=headers)
                     assert v_cat.status_code == 200 and v_cat.json()["ok"] is True
                     orig_run = ev_store.run
@@ -743,3 +755,500 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
         asyncio.run(_check())
     finally:
         server.stop()
+
+
+def test_phase0d2b_replay_fallbacks_unsealed_include_internal_and_dag_rerun_guard(tmp_path: Path) -> None:
+    """Verify catalog/runs_root replay fallback, unsealed preview, include_internal filter, and DAG rerun guard."""
+    import json
+    import shutil
+    import sqlite3
+    from typing import Any
+
+    import yaml
+    from provcat import Catalog, YamlConfig
+    from provevi import EvidenceEvent, SqliteStore, sha256_bytes
+    from provui.jobs import JobSupervisor
+
+    db_path = tmp_path / "evidence.db"
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    store = SqliteStore(db_path)
+
+    # Set up a multi-tenant rooted LocalStore catalog for pinned_bundle fallback.
+    cat_root = tmp_path / "cat_bundles"
+    cat_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "schemes": {
+                    "run": {
+                        "parts": ["org", "domain", "env", "project", "experiment"],
+                        "rest": "path",
+                        "target": "local-{org}:///{org}/{domain}/{env}/{project}/{experiment}/{path}",
+                        "match": {"org": "^[a-z0-9]+$"},
+                        "tenant": "org",
+                    }
+                },
+                "tenants": {
+                    "acme": {
+                        "stores": {"local-acme": {"driver": "file", "root": str(cat_root), "versioned": True}},
+                    },
+                    "other": {
+                        "stores": {
+                            "local-other": {
+                                "driver": "file",
+                                "root": "${oc.env:PROVCAT_UNSET_OTHER_TENANT_ROOT}",
+                                "versioned": True,
+                            }
+                        },
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_source = YamlConfig(cfg_path)
+    cat = Catalog(cfg_source.load("acme"), tenant="acme")
+
+    def _write_test_run(
+        run_id: str,
+        folder: Path,
+        events: list[tuple[str, str, list[str], dict[str, Any], bytes | None]],
+        *,
+        seal: bool = True,
+    ) -> None:
+        (folder / "output").mkdir(parents=True, exist_ok=True)
+        writer = store.open_run(run_id, folder / "evidence")
+        prev: str | None = None
+        for seq, (ev_type, comp, refs, data, payload) in enumerate(events):
+            ref = writer.put_payload(payload) if payload is not None else None
+            line = EvidenceEvent(
+                run_id,
+                seq,
+                f"2026-11-03T00:00:{seq:02}.000000Z",
+                ev_type,
+                comp,
+                "alice@acme.local",
+                tuple(refs),
+                data,
+                ref,
+                "observed",
+                prev,
+            ).line()
+            writer.append(line)
+            prev = sha256_bytes(line.encode())
+        writer.close()
+        if seal:
+            writer.seal(
+                {
+                    "run_id": run_id,
+                    "events": len(events),
+                    "last": prev,
+                    "payloads": writer.payload_names(),
+                    "complete": True,
+                    "problems": [],
+                }
+            )
+
+    # 1. Sealed agent run with payload + output, moved to runs_root and later deleted to test pinned_bundle fallback.
+    orig_dir = tmp_path / "orig_runs" / "run-moved-001"
+    out_dir = orig_dir / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_bytes = b"summary text"
+    (out_dir / "summary.txt").write_bytes(out_bytes)
+    _write_test_run(
+        "run-moved-001",
+        orig_dir,
+        [
+            (
+                "run_created",
+                "RunContext",
+                ["run://acme/risk/dev/credit-qa/default/run-moved-001"],
+                {
+                    "org": "acme",
+                    "domain": "risk",
+                    "env": "dev",
+                    "project": "project://acme/risk/dev/credit-qa",
+                    "agent": "credit-agent",
+                },
+                None,
+            ),
+            (
+                "model_called",
+                "Backend",
+                [],
+                {"model": "mock/test"},
+                json.dumps({"response": "Recovered answer."}).encode("utf-8"),
+            ),
+            (
+                "output_artifact_created",
+                "RunContext",
+                ["run://acme/risk/dev/credit-qa/default/run-moved-001/output/summary.txt"],
+                {"path": "/output/summary.txt", "size": len(out_bytes), "sha256": sha256_bytes(out_bytes)},
+                None,
+            ),
+            ("run_completed", "RunContext", [], {}, None),
+        ],
+        seal=True,
+    )
+
+    # Commit bundle to catalog and pin it in SQLite.
+    bundle_uri = "run://acme/risk/dev/credit-qa/default/run-moved-001"
+    for f in orig_dir.rglob("*"):
+        if f.is_file():
+            cat.put(f"{bundle_uri}/{f.relative_to(orig_dir).as_posix()}", f.read_bytes())
+    pinned_bundle = str(cat.commit(bundle_uri, "Commit run-moved-001 bundle"))
+    (orig_dir / "bundle.json").write_text(json.dumps({"uri": bundle_uri, "pinned": pinned_bundle}), encoding="utf-8")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE provevi_runs SET bundle_uri = ?, pinned_bundle = ? WHERE run_id = ?",
+            (bundle_uri, pinned_bundle, "run-moved-001"),
+        )
+        conn.commit()
+
+    # Move orig_dir into runs_root/run-moved-001 so recorded folder path is stale.
+    shutil.move(str(orig_dir), str(runs_root / "run-moved-001"))
+
+    # 2. Unsealed/open run (no close/manifest) + one corrupt event line in provevi_events.
+    open_dir = runs_root / "run-open-002"
+    _write_test_run(
+        "run-open-002",
+        open_dir,
+        [
+            (
+                "run_created",
+                "RunContext",
+                ["run://acme/risk/dev/credit-qa/default/run-open-002"],
+                {
+                    "org": "acme",
+                    "domain": "risk",
+                    "env": "dev",
+                    "project": "project://acme/risk/dev/credit-qa",
+                    "agent": "credit-agent",
+                },
+                None,
+            ),
+            (
+                "model_called",
+                "Backend",
+                [],
+                {"model": "mock/test"},
+                json.dumps({"response": "In-flight answer."}).encode("utf-8"),
+            ),
+        ],
+        seal=False,
+    )
+    # Inject a malformed event line to exercise _unsealed_replay_items skip path.
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO provevi_events "
+            "(run_id, seq, time, type, component, actor, data, payload, confidence, prev, line) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "run-open-002",
+                99,
+                "2026-01-01T00:00:00Z",
+                "note",
+                "c",
+                "a",
+                "{}",
+                None,
+                "observed",
+                None,
+                "{not-valid-event",
+            ),
+        )
+        conn.commit()
+
+    # 3. DAG coordinator run to test include_internal=false and rerun-spec 400 guard.
+    dag_dir = runs_root / "run-dag-003"
+    _write_test_run(
+        "run-dag-003",
+        dag_dir,
+        [
+            (
+                "run_created",
+                "RunContext",
+                ["run://acme/risk/dev/credit-qa/default/run-dag-003"],
+                {
+                    "org": "acme",
+                    "domain": "risk",
+                    "env": "dev",
+                    "project": "project://acme/risk/dev/credit-qa",
+                    "experiment": "experiment://acme/risk/dev/credit-qa/default",
+                    "run_kind": "dag",
+                },
+                None,
+            ),
+            ("run_completed", "RunContext", [], {}, None),
+        ],
+        seal=True,
+    )
+
+    # 4. Judge run to test include_internal=false.
+    judge_dir = runs_root / "run-judge-004"
+    _write_test_run(
+        "run-judge-004",
+        judge_dir,
+        [
+            (
+                "run_created",
+                "RunContext",
+                ["run://acme/risk/dev/credit-qa/default/run-judge-004"],
+                {
+                    "org": "acme",
+                    "domain": "risk",
+                    "env": "dev",
+                    "project": "project://acme/risk/dev/credit-qa",
+                    "experiment": "experiment://acme/risk/dev/credit-qa/default",
+                    "run_kind": "judge",
+                },
+                None,
+            ),
+            ("run_completed", "RunContext", [], {}, None),
+        ],
+        seal=True,
+    )
+
+    users_file = tmp_path / "users.yaml"
+    add_user(
+        users_file,
+        user_id="alice",
+        actor="alice@acme.local",
+        password="secret-password",
+        display_name="Alice",
+        org="acme",
+        roles=["researcher"],
+    )
+    exec_store = ExecutionStore(tmp_path / "executions.db")
+    sup = JobSupervisor(
+        exec_store,
+        work_dir=tmp_path / "jobs-work",
+        catalog_config=cfg_path,
+        evidence_db=db_path,
+        runs_root=runs_root,
+    )
+    app = create_app(
+        auth_provider=PasswordFileAuthProvider(
+            users_file, session_secret="test-session-secret-0123456789abcdef", secure_cookie=False
+        ),
+        broker=AllowAllBroker(),
+        catalog_source=cfg_source,
+        evidence_store=store,
+        job_supervisor=sup,
+    )
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            r = await client.post("/auth/login", json={"username": "alice", "password": "secret-password"})
+            assert r.status_code == 200
+
+            # (a) runs_root fallback when recorded folder moved (replay + verify intact & tampered detection)
+            rp = await client.get("/api/v1/evidence/runs/run-moved-001/replay", params={"level": "bodies"})
+            assert rp.status_code == 200, rp.text
+            body = rp.json()
+            assert body["unsealed"] is False and body["warning"] is None
+            assert any(it.get("type") == "text" and it.get("text") == "Recovered answer." for it in body["items"])
+
+            # Verify relocated run in runs_root passes when intact and FAILS when output is tampered on disk!
+            v_reloc = await client.post("/api/v1/evidence/runs/run-moved-001/verify", json={})
+            assert v_reloc.status_code == 200 and v_reloc.json()["ok"] is True, v_reloc.text
+            moved_out = runs_root / "run-moved-001" / "output" / "summary.txt"
+            moved_out.write_bytes(b"TAMPERED")
+            v_tampered = await client.post("/api/v1/evidence/runs/run-moved-001/verify", json={})
+            assert v_tampered.status_code == 200 and v_tampered.json()["ok"] is False
+            moved_out.write_bytes(out_bytes)
+
+            # (b) Delete local folder entirely -> symlink check on runs_root + pinned_bundle catalog fallback
+            shutil.rmtree(runs_root / "run-moved-001")
+            (runs_root / "run-moved-001").symlink_to(tmp_path)
+            v_sym = await client.post("/api/v1/evidence/runs/run-moved-001/verify", json={})
+            assert v_sym.status_code == 200 and v_sym.json()["ok"] is False
+            (runs_root / "run-moved-001").unlink()
+            rp_cat = await client.get("/api/v1/evidence/runs/run-moved-001/replay", params={"level": "bodies"})
+            assert rp_cat.status_code == 200, rp_cat.text
+            cat_items = rp_cat.json()["items"]
+            assert any(it.get("type") == "text" and it.get("text") == "Recovered answer." for it in cat_items)
+
+            ev_cat = await client.get("/api/v1/evidence/runs/run-moved-001")
+            assert ev_cat.status_code == 200
+            assert ev_cat.json()["outputs"][0]["available"] is True
+
+            sse_cat = await client.get("/api/v1/runs/run-moved-001/events", params={"level": "bodies"})
+            assert sse_cat.status_code == 200
+            assert "Recovered answer." in sse_cat.text
+
+            # (c) Unsealed/open run returns 200 with unsealed=True, warning, and body preview + SSE stream
+            rp_open = await client.get("/api/v1/evidence/runs/run-open-002/replay", params={"level": "bodies"})
+            assert rp_open.status_code == 200, rp_open.text
+            open_body = rp_open.json()
+            assert open_body["unsealed"] is True
+            assert "not sealed yet" in (open_body["warning"] or "")
+            assert any(it.get("type") == "text" and it.get("text") == "In-flight answer." for it in open_body["items"])
+
+            sse_open = await client.get("/api/v1/runs/run-open-002/events", params={"level": "bodies"})
+            assert sse_open.status_code == 200
+            assert "In-flight answer." in sse_open.text
+
+            # (d) include_internal=false filters dag and judge runs
+            all_runs = (await client.get("/api/v1/runs", params={"include_internal": "true"})).json()["runs"]
+            all_ids = {x["run_id"] for x in all_runs}
+            assert {"run-moved-001", "run-open-002", "run-dag-003", "run-judge-004"} <= all_ids
+            agent_runs = (await client.get("/api/v1/runs", params={"include_internal": "false"})).json()["runs"]
+            agent_ids = {x["run_id"] for x in agent_runs}
+            assert "run-moved-001" in agent_ids
+            assert "run-dag-003" not in agent_ids
+            assert "run-judge-004" not in agent_ids
+
+            # (e) DAG coordinator rerun-spec rejected with 400
+            dag_rerun = await client.get("/api/v1/runs/run-dag-003/rerun-spec")
+            assert dag_rerun.status_code == 400
+            assert "DAG coordinator runs" in dag_rerun.json()["detail"]
+
+            # (f) catalog.read denial blocks pinned_bundle fallback (403); local-folder runs still work
+            class _DenyCatalogReadBroker(AllowAllBroker):
+                def decide_action(self, request: ActionRequest) -> Grant:
+                    if request.action == "catalog.read":
+                        return Grant(
+                            id="deny-cat-read",
+                            uri=request.resource,
+                            mode="read",
+                            decision="deny",
+                            reason="denied catalog.read",
+                            expires_at=None,
+                            policy="test-cat-read",
+                        )
+                    return super().decide_action(request)
+
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE provevi_runs SET pinned_bundle = ? WHERE run_id = ?", (pinned_bundle, "run-open-002")
+                )
+                conn.commit()
+            payload_sha = next(iter(store.read_run("run-moved-001").payload_files()[0]))
+            denied_app = create_app(
+                auth_provider=PasswordFileAuthProvider(
+                    users_file, session_secret="test-session-secret-0123456789abcdef", secure_cookie=False
+                ),
+                broker=_DenyCatalogReadBroker(),
+                catalog_source=cfg_source,
+                evidence_store=store,
+                job_supervisor=sup,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=denied_app), base_url="http://test"
+            ) as dclient:
+                assert (
+                    await dclient.post("/auth/login", json={"username": "alice", "password": "secret-password"})
+                ).status_code == 200
+                # Bundle-only run: catalog.read denied -> 403 on payload, output, replay, and events
+                assert (
+                    await dclient.get(f"/api/v1/evidence/runs/run-moved-001/payloads/{payload_sha}")
+                ).status_code == 403
+                assert (await dclient.get("/api/v1/evidence/runs/run-moved-001/outputs/summary.txt")).status_code == 403
+                assert (
+                    await dclient.get("/api/v1/evidence/runs/run-moved-001/replay", params={"level": "bodies"})
+                ).status_code == 403
+                assert (
+                    await dclient.get("/api/v1/runs/run-moved-001/events", params={"level": "bodies"})
+                ).status_code == 403
+                # Local-folder run with pinned_bundle: raise_on_deny=False returns None so local replay still succeeds
+                assert (
+                    await dclient.get("/api/v1/evidence/runs/run-open-002/replay", params={"level": "bodies"})
+                ).status_code == 200
+
+            # (g) Unconfined file:// pinned_bundle is rejected with 403
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE provevi_runs SET pinned_bundle = ? WHERE run_id = ?",
+                    ("file:///etc/passwd", "run-moved-001"),
+                )
+                conn.commit()
+            assert (
+                await client.get("/api/v1/evidence/runs/run-moved-001/replay", params={"level": "bodies"})
+            ).status_code == 403
+
+            # (h) Unconfigured scheme in EmptyConfig returns clean 404/400 (no 500)
+            with sqlite3.connect(db_path) as conn:
+                conn.execute(
+                    "UPDATE provevi_runs SET pinned_bundle = ? WHERE run_id = ?", (pinned_bundle, "run-moved-001")
+                )
+                conn.commit()
+            empty_app = create_app(
+                auth_provider=PasswordFileAuthProvider(
+                    users_file, session_secret="test-session-secret-0123456789abcdef", secure_cookie=False
+                ),
+                broker=AllowAllBroker(),
+                catalog_source=EmptyConfig(),
+                evidence_store=store,
+                job_supervisor=sup,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=empty_app), base_url="http://test"
+            ) as eclient:
+                assert (
+                    await eclient.post("/auth/login", json={"username": "alice", "password": "secret-password"})
+                ).status_code == 200
+                assert (
+                    await eclient.get(f"/api/v1/evidence/runs/run-moved-001/payloads/{payload_sha}")
+                ).status_code == 404
+
+            # (i) Active judge_pass targeting [run-moved-001, run-dag-003] must NOT hijack run-moved-001 /events SSE
+            from provrun import ExecutionHandle
+
+            exec_store.upsert(
+                ExecutionHandle(
+                    execution_id="exec-judge-active-001",
+                    kind="judge_pass",
+                    orchestrator_name="local",
+                    topology="single_process",
+                    status="running",
+                    requested_by="alice@acme.local",
+                    run_ids=("run-moved-001", "run-dag-003"),
+                )
+            )
+
+            class _DenyDagBroker(AllowAllBroker):
+                def decide_action(self, request: ActionRequest) -> Grant:
+                    if request.resource == "run-dag-003":
+                        return Grant(
+                            id="deny-dag",
+                            uri=request.resource,
+                            mode="read",
+                            decision="deny",
+                            reason="denied run-dag-003",
+                            expires_at=None,
+                            policy="test-dag",
+                        )
+                    return super().decide_action(request)
+
+            judge_guard_app = create_app(
+                auth_provider=PasswordFileAuthProvider(
+                    users_file, session_secret="test-session-secret-0123456789abcdef", secure_cookie=False
+                ),
+                broker=_DenyDagBroker(),
+                catalog_source=cfg_source,
+                evidence_store=store,
+                job_supervisor=sup,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=judge_guard_app), base_url="http://test"
+            ) as jclient:
+                assert (
+                    await jclient.post("/auth/login", json={"username": "alice", "password": "secret-password"})
+                ).status_code == 200
+                sse_not_hijacked = await jclient.get("/api/v1/runs/run-moved-001/events", params={"level": "bodies"})
+                assert sse_not_hijacked.status_code == 200
+                assert "Recovered answer." in sse_not_hijacked.text
+
+            # (j) Sealed run with neither local folder nor pinned_bundle returns 400 on /events SSE replay
+            with sqlite3.connect(db_path) as conn:
+                conn.execute("UPDATE provevi_runs SET pinned_bundle = NULL WHERE run_id = ?", ("run-moved-001",))
+                conn.commit()
+            sse_broken = await client.get("/api/v1/runs/run-moved-001/events", params={"level": "bodies"})
+            assert sse_broken.status_code == 400
+
+            sup.shutdown()
+
+    asyncio.run(_run())

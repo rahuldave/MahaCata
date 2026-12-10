@@ -1,11 +1,21 @@
 import { useEffect, useState } from "react";
-import { ApiError, fetchDashboard, fetchExperiments, fetchProjects, fetchRuns, fetchSystemHealth } from "../api";
 import {
+  ApiError,
+  fetchDashboard,
+  fetchExperiments,
+  fetchProjectApps,
+  fetchProjects,
+  fetchRuns,
+  fetchSystemHealth,
+} from "../api";
+import {
+  PLATFORM_SECTIONS,
   REGISTRY_SECTIONS,
   ROLES,
   SECTIONS,
   type DashboardSummary,
   type ExperimentsListResponse,
+  type ProjectAppsListResponse,
   type ProjectsListResponse,
   type Role,
   type RunsListResponse,
@@ -19,11 +29,12 @@ import { Breadcrumbs } from "./Breadcrumbs";
 import { DataView } from "./DataView";
 import { EvalWorkbenchView } from "./EvalWorkbenchView";
 import { ExperimentsView } from "./ExperimentsView";
+import { HelpTip } from "./HelpTip";
 import { ModelsView } from "./ModelsView";
 import { ProfilesView } from "./ProfilesView";
+import { ProjectsView } from "./ProjectsView";
 import { RunsView } from "./RunsView";
 import { SystemsView } from "./SystemsView";
-import { UserAppsView } from "./UserAppsView";
 
 interface AppShellProps {
   session: SessionResponse;
@@ -47,6 +58,7 @@ export function AppShell({
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [projectsSummary, setProjectsSummary] = useState<ProjectsListResponse | null>(null);
+  const [appsSummary, setAppsSummary] = useState<ProjectAppsListResponse | null>(null);
   const [expsSummary, setExpsSummary] = useState<ExperimentsListResponse | null>(null);
   const [runsSummary, setRunsSummary] = useState<RunsListResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -54,12 +66,20 @@ export function AppShell({
   useEffect(() => {
     let active = true;
     setError(null);
-    Promise.all([fetchSystemHealth(), fetchDashboard(route.role), fetchProjects(), fetchExperiments(), fetchRuns({ limit: 5 })])
-      .then(([h, d, p, e, r]) => {
+    Promise.all([
+      fetchSystemHealth(),
+      fetchDashboard(route.role),
+      fetchProjects(),
+      fetchProjectApps().catch(() => ({ configured: false, apps: [], grant_id: "" })),
+      fetchExperiments(),
+      fetchRuns({ limit: 5, include_internal: false }),
+    ])
+      .then(([h, d, p, a, e, r]) => {
         if (!active) return;
         setHealth(h);
         setDashboard(d);
         setProjectsSummary(p);
+        setAppsSummary(a);
         setExpsSummary(e);
         setRunsSummary(r);
       })
@@ -137,7 +157,8 @@ export function AppShell({
 
       <div className="flex flex-1">
         <nav aria-label="Primary navigation" className="w-56 shrink-0 border-r border-slate-800 bg-slate-900/50 p-4">
-          <ul className="space-y-1">
+          <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Workspace</p>
+          <ul className="mt-2 space-y-1">
             {SECTIONS.map((item) => {
               const active = route.section === item.id;
               return (
@@ -159,9 +180,35 @@ export function AppShell({
           </ul>
 
           <div className="mt-6 border-t border-slate-800 pt-4">
-            <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Registries</p>
+            <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Catalog &amp; Registries
+            </p>
             <ul className="mt-2 space-y-1">
               {REGISTRY_SECTIONS.map((item) => {
+                const active = route.section === item.id;
+                return (
+                  <li key={item.id}>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(item.path)}
+                      className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition ${
+                        active
+                          ? "bg-indigo-600/20 font-semibold text-indigo-300 ring-1 ring-indigo-500/40"
+                          : "text-slate-300 hover:bg-slate-800/70 hover:text-white"
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+
+          <div className="mt-6 border-t border-slate-800 pt-4">
+            <p className="px-3 text-[11px] font-semibold uppercase tracking-wider text-slate-500">Platform</p>
+            <ul className="mt-2 space-y-1">
+              {PLATFORM_SECTIONS.map((item) => {
                 const active = route.section === item.id;
                 return (
                   <li key={item.id}>
@@ -228,64 +275,181 @@ export function AppShell({
                 <p className="mt-2 max-w-2xl text-sm text-slate-400">{dashboard?.focus}</p>
               </div>
 
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                <button
-                  type="button"
+              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onNavigate("/projects")}
-                  className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
+                  onKeyDown={(e) => e.key === "Enter" && onNavigate("/projects")}
+                  className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
                 >
-                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Projects</p>
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Projects
+                    <HelpTip
+                      title="Projects"
+                      body="Top-level workspace unit owning experiments, user-facing apps, prompts, skills, and reference answers."
+                      uri="project://org/domain/env/project"
+                      docPath="nouns-and-uris.html"
+                    />
+                  </p>
                   <p className="mt-2 text-2xl font-semibold text-white">{projectsSummary?.projects.length ?? 0}</p>
                   <p className="mt-1 text-xs text-indigo-400">Inspect baselines, canaries &amp; apps &rarr;</p>
-                </button>
+                </div>
 
-                <button
-                  type="button"
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onNavigate("/apps")}
+                  onKeyDown={(e) => e.key === "Enter" && onNavigate("/apps")}
+                  className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
+                >
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Apps
+                    <HelpTip
+                      title="Apps (Access Surfaces)"
+                      body="User-facing web, CLI, API, or MCP surfaces bound to one Project, a pinned Profile, and project experiments."
+                      uri="app://org/domain/env/project/app_name"
+                      docPath="nouns-and-uris.html"
+                    />
+                  </p>
+                  <p className="mt-2 text-2xl font-semibold text-white">{appsSummary?.apps.length ?? 0}</p>
+                  <p className="mt-1 text-xs text-indigo-400">Manage surfaces, profiles &amp; experiments &rarr;</p>
+                </div>
+
+                <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onNavigate("/experiments")}
-                  className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
+                  onKeyDown={(e) => e.key === "Enter" && onNavigate("/experiments")}
+                  className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
                 >
-                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Experiments</p>
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Experiments
+                    <HelpTip
+                      title="Experiments"
+                      body="Versioned folders inside a Project holding experiment.yaml and sweep.yaml. Every run belongs to an experiment."
+                      uri="experiment://org/domain/env/project/exp_name"
+                      docPath="nouns-and-uris.html"
+                    />
+                  </p>
                   <p className="mt-2 text-2xl font-semibold text-white">{expsSummary?.experiments.length ?? 0}</p>
-                  <p className="mt-1 text-xs text-indigo-400">Filter by type &amp; compare &rarr;</p>
-                </button>
+                  <p className="mt-1 text-xs text-indigo-400">Version diff, compare &amp; launch &rarr;</p>
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() => onNavigate("/audit")}
-                  className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
-                >
-                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Verified Runs</p>
-                  <p className="mt-2 text-2xl font-semibold text-white">{runsSummary?.total ?? 0}</p>
-                  <p className="mt-1 text-xs text-indigo-400">Inspect evidence &amp; verify &rarr;</p>
-                </button>
-
-                <button
-                  type="button"
+                <div
+                  role="button"
+                  tabIndex={0}
                   onClick={() => onNavigate("/evaluations")}
-                  className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
+                  onKeyDown={(e) => e.key === "Enter" && onNavigate("/evaluations")}
+                  className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
                 >
-                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Evaluations</p>
-                  <p className="mt-2 text-sm font-semibold text-indigo-300">Leaderboard, Sweeps &amp; Arena</p>
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Eval Workbench
+                    <HelpTip
+                      title="Evaluation Workbench"
+                      body="Run DAG sweeps, inspect judge traces and Cohen's kappa agreement, vote in the blind Pairwise Arena, and edit prompts, skills, and reference answers."
+                      docPath="provui.html"
+                    />
+                  </p>
+                  <p className="mt-2 text-sm font-semibold text-indigo-300">Leaderboard, Sweeps, Judges &amp; Arena</p>
                   <p className="mt-1 text-xs text-indigo-400">Scores, cost, &kappa; &amp; Elo &rarr;</p>
-                </button>
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() => onNavigate("/data")}
-                  className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onNavigate("/audit")}
+                  onKeyDown={(e) => e.key === "Enter" && onNavigate("/audit")}
+                  className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
                 >
-                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">Data &amp; Systems</p>
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Agent Runs
+                    <HelpTip
+                      title="Agent Runs & Evidence"
+                      body="Sealed runs recorded in provevi with hash-chained events, staged input snapshots, committed bundles, and policy-filtered replay."
+                      uri="run://org/domain/env/project/experiment/<run_id>"
+                      docPath="nouns-and-uris.html"
+                    />
+                  </p>
+                  <p className="mt-2 text-2xl font-semibold text-white">{runsSummary?.total ?? 0}</p>
+                  <p className="mt-1 text-xs text-indigo-400">Inspect evidence, replay &amp; verify &rarr;</p>
+                </div>
+
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onNavigate("/data")}
+                  onKeyDown={(e) => e.key === "Enter" && onNavigate("/data")}
+                  className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-indigo-500/70"
+                >
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Catalog &amp; Systems
+                    <HelpTip
+                      title="Catalog & Systems"
+                      body="Browse logical data:// and files:// URIs resolved to S3, lakeFS, or rooted LocalStore (.provcat/) commits, plus store and scheme config."
+                      uri="data://org/domain/env/<path>"
+                      docPath="nouns-and-uris.html"
+                    />
+                  </p>
                   <p className="mt-2 text-sm font-semibold text-emerald-400">
                     {health?.evidence_configured ? "Evidence DB online" : "Catalog ready"}
                   </p>
-                  <p className="mt-1 text-xs text-indigo-400">Browse datasets &amp; lineage &rarr;</p>
-                </button>
+                  <p className="mt-1 text-xs text-indigo-400">Browse datasets, commits &amp; lineage &rarr;</p>
+                </div>
               </div>
+
+              <section className="rounded-xl border border-slate-800 bg-slate-900/70 p-5 text-xs">
+                <h2 className="text-sm font-semibold text-white">
+                  Workspace Hierarchy &amp; URI Grammar
+                  <HelpTip
+                    title="org / domain / env"
+                    body="org is the corporate tenant isolation boundary; domain is a business area, team, or person inside that tenant; env is the environment (dev, staging, prod)."
+                    docPath="nouns-and-uris.html"
+                  />
+                </h2>
+                <div className="mt-3 flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-300">
+                  <span className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-indigo-300">
+                    org (tenant) / domain / env
+                  </span>
+                  <span className="text-slate-500">&rarr;</span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("/projects")}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-emerald-300 hover:border-emerald-500"
+                  >
+                    project://org/domain/env/project
+                  </button>
+                  <span className="text-slate-500">&rarr;</span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("/apps")}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-sky-300 hover:border-sky-500"
+                  >
+                    app://.../project/app
+                  </button>
+                  <span className="text-slate-500">&amp;</span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("/experiments")}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-amber-300 hover:border-amber-500"
+                  >
+                    experiment://.../project/exp
+                  </button>
+                  <span className="text-slate-500">&rarr;</span>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate("/audit")}
+                    className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-purple-300 hover:border-purple-500"
+                  >
+                    run://.../project/exp/&lt;run_id&gt;
+                  </button>
+                </div>
+              </section>
             </section>
           )}
 
           {route.section === "projects" && (
-            <AppsView
+            <ProjectsView
               appUri={route.appUri}
               initialAppTab={route.appTab}
               appAssetSubpath={route.appAssetSubpath}
@@ -299,7 +463,7 @@ export function AppShell({
           )}
 
           {route.section === "apps" && (
-            <UserAppsView
+            <AppsView
               appUri={route.userAppUri}
               initialTab={route.userAppTab}
               initialProject={route.userAppProject}

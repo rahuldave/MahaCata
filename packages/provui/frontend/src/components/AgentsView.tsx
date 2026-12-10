@@ -16,6 +16,7 @@ import type {
   AgentsListResponse,
 } from "../types";
 import { agentUriToPath, dataUriToPath, modelUriToPath, observedAgentPath, runPath } from "../urlState";
+import { HelpTip } from "./HelpTip";
 import { RunLauncher } from "./RunLauncher";
 
 interface AgentsViewProps {
@@ -521,7 +522,14 @@ export function AgentsView({
         {detail && activeTab === "overview" && (
           <div className="grid gap-4 md:grid-cols-2 text-xs">
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-2">
-              <h2 className="text-sm font-semibold text-white">Model &amp; Prompt</h2>
+              <h2 className="text-sm font-semibold text-white">
+                Model &amp; Prompt
+                <HelpTip
+                  title="Pinned Model & System Prompt"
+                  body="Immutable model:// and prompt:// commit pins bound to this version of agent.yaml."
+                  docPath="nouns-and-uris.html"
+                />
+              </h2>
               <p className="text-slate-400">Model</p>
               <p className="font-mono text-indigo-300 break-all">{ag?.model ?? "—"}</p>
               <p className="mt-2 text-slate-400">System Prompt</p>
@@ -530,7 +538,14 @@ export function AgentsView({
               </p>
             </section>
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-2">
-              <h2 className="text-sm font-semibold text-white">Tools, Skills &amp; Limits</h2>
+              <h2 className="text-sm font-semibold text-white">
+                Tools, Skills &amp; Limits
+                <HelpTip
+                  title="Agent Capabilities & Limits"
+                  body="Pinned skill:// folders, tool names, turn limits, and token budgets declared in agent.yaml."
+                  docPath="nouns-and-uris.html"
+                />
+              </h2>
               <p className="text-slate-400">Tools ({ag?.tools.length ?? 0})</p>
               <div className="flex flex-wrap gap-1.5">
                 {(ag?.tools.length ?? 0) === 0 ? (
@@ -555,7 +570,14 @@ export function AgentsView({
 
         {detail && activeTab === "graph" && (
           <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs space-y-3">
-            <h2 className="text-sm font-semibold text-white">Dependency Graph</h2>
+            <h2 className="text-sm font-semibold text-white">
+              Dependency Graph
+              <HelpTip
+                title="Agent Dependency Graph"
+                body="Shows every pinned model://, prompt://, and skill:// URI referenced by this agent manifest."
+                docPath="nouns-and-uris.html"
+              />
+            </h2>
             <p className="text-slate-400">
               Linked <span className="font-mono">model://</span>, <span className="font-mono">prompt://</span> and{" "}
               <span className="font-mono">skill://</span> pins resolved under your active permissions.
@@ -775,7 +797,15 @@ export function AgentsView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Registries</p>
-          <h1 className="mt-1 text-2xl font-semibold text-white">Agents</h1>
+          <h1 className="mt-1 text-2xl font-semibold text-white">
+            Agents
+            <HelpTip
+              title="Agents Registry & Observed Classes"
+              body="Switch between Catalog Manifests (promoted agent.yaml commits referencing pinned models, prompts, and skills) and Observed Classes (agent specs discovered from provevi runs with version diff)."
+              uri="agent://org/domain/env/name"
+              docPath="nouns-and-uris.html"
+            />
+          </h1>
           <p className="mt-1 text-xs text-slate-400">
             Browse versioned <span className="font-mono text-indigo-300">agent://</span> catalog manifests or diff
             observed SQLite <span className="font-mono">spec_sha256</span> versions.

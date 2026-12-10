@@ -194,8 +194,10 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
             s_res = client.get("/api/v1/evals/summary", params={"experiment": wb_exp})
             assert s_res.status_code == 200
             s_body = s_res.json()
-            assert s_body["total_runs"] == 6 and "accuracy" in s_body["agreement"]
-            assert s_body["agreement"]["accuracy"]["kappa"] is not None
+            assert s_body["total_runs"] == 6 and "accuracy" in s_body["agreement"] and "grounded" in s_body["agreement"]
+            assert s_body["agreement"]["accuracy"]["kappa"] > 0.5
+            assert s_body["agreement"]["grounded"]["kappa"] > 0.5
+            assert s_body["agreement"]["grounded"]["observed_agreement"] > 0.8
 
             lb_agent = client.get(
                 "/api/v1/evals/leaderboard",

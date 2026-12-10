@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, cancelExecution, fetchAgents, fetchExecutions, fetchRuns, showAgent } from "../api";
 import type { AgentDetailResponse, AgentsListResponse, ExecutionsListResponse, RunsListResponse } from "../types";
-import { appUriToPath, auditPath, expUriToPath, runPath } from "../urlState";
+import { appUriToPath, auditPath, expUriToPath, runPath, userAppUriToPath } from "../urlState";
 import { EvidenceWorkspace } from "./EvidenceWorkspace";
+import { HelpTip } from "./HelpTip";
 import { LiveFeedPanel } from "./LiveFeedPanel";
 import { RunLauncher } from "./RunLauncher";
 
@@ -51,6 +52,7 @@ export function RunsView({
   const [streamJobId, setStreamJobId] = useState<string | null>(null);
   const [showLauncher, setShowLauncher] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>(initialStatusFilter);
+  const [includeInternal, setIncludeInternal] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -80,12 +82,12 @@ export function RunsView({
     if (runId) return;
     setError(null);
     setShowLauncher(false);
-    fetchRuns({ status: statusFilter || undefined })
+    fetchRuns({ status: statusFilter || undefined, include_internal: includeInternal })
       .then(setListData)
       .catch(handleApiError);
     loadJobs();
     fetchAgents().then(setAgentsData).catch(handleApiError);
-  }, [runId, statusFilter, handleApiError, loadJobs]);
+  }, [runId, statusFilter, includeInternal, handleApiError, loadJobs]);
 
   useEffect(() => {
     if (runId || !initialAgentName) {
@@ -140,6 +142,7 @@ export function RunsView({
     if (!q) return true;
     return (
       r.run_id.toLowerCase().includes(q) ||
+      (r.project_uri || "").toLowerCase().includes(q) ||
       (r.app_uri || "").toLowerCase().includes(q) ||
       (r.experiment_id || "").toLowerCase().includes(q) ||
       (r.actor || "").toLowerCase().includes(q)
@@ -151,7 +154,15 @@ export function RunsView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Audit &amp; Evidence</p>
-          <h1 className="mt-1 text-2xl font-semibold text-white">Runs ({visibleRuns.length})</h1>
+          <h1 className="mt-1 text-2xl font-semibold text-white">
+            Runs ({visibleRuns.length})
+            <HelpTip
+              title="Audit & Runs Ledger"
+              body="Lists recorded runs in provevi SQLite. Toggle 'Show DAG & judge runs' to inspect coordinator and judge child runs alongside agent runs, or switch to Executions for worker jobs."
+              uri="run://org/domain/env/project/experiment/<run_id>"
+              docPath="nouns-and-uris.html"
+            />
+          </h1>
           <p className="mt-1 text-xs text-slate-400">
             Click any run to inspect its evidence chain, staged inputs, access decisions and run cryptographic
             verification.
@@ -167,20 +178,30 @@ export function RunsView({
             {showLauncher ? "Hide Launcher" : "+ Launch Run"}
           </button>
           {auditTab === "runs" && (
-            <select
-              aria-label="Filter by run status"
-              value={statusFilter}
-              onChange={(e) => {
-                const nextStatus = e.target.value;
-                setStatusFilter(nextStatus);
-                onNavigate(auditPath("runs", { status: nextStatus }));
-              }}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
-            >
-              <option value="">All statuses</option>
-              <option value="completed">completed</option>
-              <option value="failed">failed</option>
-            </select>
+            <>
+              <label className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={includeInternal}
+                  onChange={(e) => setIncludeInternal(e.target.checked)}
+                />
+                Show DAG &amp; judge runs
+              </label>
+              <select
+                aria-label="Filter by run status"
+                value={statusFilter}
+                onChange={(e) => {
+                  const nextStatus = e.target.value;
+                  setStatusFilter(nextStatus);
+                  onNavigate(auditPath("runs", { status: nextStatus }));
+                }}
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+              >
+                <option value="">All statuses</option>
+                <option value="completed">completed</option>
+                <option value="failed">failed</option>
+              </select>
+            </>
           )}
         </div>
       </div>
@@ -248,7 +269,7 @@ export function RunsView({
           {streamJobId && (
             <LiveFeedPanel
               title={`Execution ${streamJobId}`}
-              streamUrl={`/api/v1/executions/${encodeURIComponent(streamJobId)}/events`}
+              streamUrl={`/api/v1/executions/${encodeURIComponent(streamJobId)}/events?level=bodies`}
               jobId={streamJobId}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}
@@ -399,6 +420,7 @@ export function RunsView({
               <tr className="border-b border-slate-800 text-slate-400">
                 <th className="py-2 pr-3 font-medium">Run ID</th>
                 <th className="px-2 py-2 font-medium">Status</th>
+                <th className="px-2 py-2 font-medium">Project</th>
                 <th className="px-2 py-2 font-medium">App</th>
                 <th className="px-2 py-2 font-medium">Experiment</th>
                 <th className="px-2 py-2 font-medium">Model</th>
@@ -416,6 +438,11 @@ export function RunsView({
                     >
                       {r.run_id}
                     </button>
+                    {r.run_kind && r.run_kind !== "agent" && (
+                      <span className="ml-1.5 rounded bg-amber-950/70 px-1.5 py-0.5 text-[10px] text-amber-300">
+                        {r.run_kind}
+                      </span>
+                    )}
                   </td>
                   <td className="px-2 py-2.5">
                     <span
@@ -429,10 +456,23 @@ export function RunsView({
                     </span>
                   </td>
                   <td className="px-2 py-2.5 font-mono text-slate-300">
+                    {r.project_uri ? (
+                      <button
+                        type="button"
+                        onClick={() => onNavigate(appUriToPath(r.project_uri!))}
+                        className="text-sky-300 hover:underline"
+                      >
+                        {shortName(r.project_uri)}
+                      </button>
+                    ) : (
+                      <span className="text-slate-500">—</span>
+                    )}
+                  </td>
+                  <td className="px-2 py-2.5 font-mono text-slate-300">
                     {r.app_uri ? (
                       <button
                         type="button"
-                        onClick={() => onNavigate(appUriToPath(r.app_uri!))}
+                        onClick={() => onNavigate(userAppUriToPath(r.app_uri!))}
                         className="text-emerald-300 hover:underline"
                       >
                         {shortName(r.app_uri)}
@@ -460,7 +500,7 @@ export function RunsView({
               ))}
               {visibleRuns.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="py-6 text-center text-slate-500">
+                  <td colSpan={7} className="py-6 text-center text-slate-500">
                     No runs match the current filter.
                   </td>
                 </tr>

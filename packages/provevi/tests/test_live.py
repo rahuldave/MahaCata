@@ -433,3 +433,82 @@ def test_below_bodies_project_and_app_instance_uris_show():
         }
     bad = event("run_created", {"app_instance": "app://acme/risk/dev/rev/chat?at=branch:secret"})
     assert shown_at(bad, "names")["data"] == {}
+
+
+def test_replay_falls_back_to_runs_root_and_pinned_bundle(tmp_path):
+    import shutil
+
+    import yaml
+    from provcat import Catalog, YamlConfig
+    from provevi.live import _FallbackRecord
+
+    store = SqliteStore(tmp_path / "e.db")
+    orig_runs = tmp_path / "orig_runs"
+    write_run(store, orig_runs, events_of())
+
+    # Move the run folder to a new runs_root so the SQLite recorded path no longer exists.
+    moved_runs = tmp_path / "moved_runs"
+    moved_runs.mkdir()
+    shutil.move(str(orig_runs / RUN), str(moved_runs / RUN))
+
+    # Without fallback, replay fails because local payloads are missing.
+    with pytest.raises(ProveviError, match="does not verify"):
+        list(replay(store, RUN, "bodies"))
+
+    # With runs_root fallback, replay verifies and restores payload bodies.
+    got = list(replay(store, RUN, "bodies", runs_root=moved_runs))
+    assert any(item.get("type") == "text" and item.get("text") == "Revenue was 42 million." for item in got)
+    assert got[-1] == {"n": len(got), "type": "done", "status": "completed", "run_id": RUN}
+
+    # Commit the run folder to a rooted local provcat catalog as a pinned bundle, then remove local files.
+    cat_root = tmp_path / "cat_runs"
+    cat_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "stores": {"local": {"driver": "file", "root": str(cat_root), "versioned": True}},
+                "schemes": {
+                    "run": {
+                        "parts": ["org", "domain", "env", "project", "experiment"],
+                        "rest": "path",
+                        "target": "local:///{org}/{domain}/{env}/{project}/{experiment}/{path}",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cat = Catalog(YamlConfig(cfg_path).load())
+    bundle_base = f"run://acme/risk/dev/credit/default/{RUN}"
+    for f in (moved_runs / RUN).rglob("*"):
+        if f.is_file():
+            rel = f.relative_to(moved_runs / RUN).as_posix()
+            cat.put(f"{bundle_base}/{rel}", f.read_bytes())
+    pinned = str(cat.commit(bundle_base, "seal run bundle"))
+
+    with sqlite3.connect(tmp_path / "e.db") as conn:
+        conn.execute("UPDATE provevi_runs SET pinned_bundle = ? WHERE run_id = ?", (pinned, RUN))
+        conn.commit()
+    shutil.rmtree(moved_runs / RUN)
+
+    got_bundle = list(replay(store, RUN, "bodies", catalog=cat))
+    assert any(item.get("type") == "text" and item.get("text") == "Revenue was 42 million." for item in got_bundle)
+    assert got_bundle[-1]["status"] == "completed"
+
+    # Exercise _FallbackRecord edge cases directly (invalid name, missing digest, cache hit, inner hit).
+    inner = store.read_run(RUN)
+    fb = _FallbackRecord(inner, RUN, runs_root=moved_runs, catalog=cat, pinned_bundle=pinned)
+    assert fb.payload_bytes("../escape") is None
+    missing_sha = "0" * 64
+    assert fb.payload_digest(missing_sha) is None
+    assert fb.payload_bytes(missing_sha) is None  # hits _cache[missing_sha] == None
+    assert fb.problems() == []
+    # Also exercise inner-present fast path on payload_bytes and payload_digest.
+    store2 = SqliteStore(tmp_path / "e2.db")
+    write_run(store2, tmp_path / "runs2", events_of())
+    inner2 = store2.read_run(RUN)
+    sha_present = next(iter(inner2.payload_files()[0]))
+    fb2 = _FallbackRecord(inner2, RUN, runs_root=tmp_path / "runs2")
+    assert fb2.payload_bytes(sha_present) is not None
+    assert fb2.payload_digest(sha_present) == sha_present
