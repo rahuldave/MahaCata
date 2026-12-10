@@ -79,9 +79,9 @@ async def test_zero_run_experiment_autovisibility_and_eval_endpoints(tmp_path: P
         },
         "schemes": {
             "experiment": {
-                "parts": ["org", "team", "env", "project", "name"],
+                "parts": ["org", "domain", "env", "project", "name"],
                 "rest": "path",
-                "target": "s-exps:///main/{team}/{env}/{project}/{name}/{path}",
+                "target": "s-exps:///main/{domain}/{env}/{project}/{name}/{path}",
                 "tenant": "org",
             },
         },
@@ -550,9 +550,9 @@ async def test_saved_filters_returns_warnings_for_malformed_and_invalid_files(tm
                 "stores": {"s-exps": {"driver": "file", "root": str(exps_root)}},
                 "schemes": {
                     "experiment": {
-                        "parts": ["org", "team", "env", "project", "name"],
+                        "parts": ["org", "domain", "env", "project", "name"],
                         "rest": "path",
-                        "target": "s-exps:///{org}/{team}/{env}/{project}/{name}/{path}",
+                        "target": "s-exps:///{org}/{domain}/{env}/{project}/{name}/{path}",
                     }
                 },
             },
@@ -1091,9 +1091,9 @@ async def test_experiments_broker_filtering_comparable_and_non_oracle(tmp_path: 
                 "stores": {"s-exps": {"driver": "file", "root": str(exps_root)}},
                 "schemes": {
                     "experiment": {
-                        "parts": ["org", "team", "env", "project", "name"],
+                        "parts": ["org", "domain", "env", "project", "name"],
                         "rest": "path",
-                        "target": "s-exps:///{org}/{team}/{env}/{project}/{name}/{path}",
+                        "target": "s-exps:///{org}/{domain}/{env}/{project}/{name}/{path}",
                     }
                 },
             },
@@ -1613,9 +1613,9 @@ async def test_profile_pin_validation_unrooted_and_saved_filters_provcat(
                         "target": "s-unrooted:///{org}/{domain}/{env}/{path}",
                     },
                     "experiment": {
-                        "parts": ["org", "team", "env", "project", "name"],
+                        "parts": ["org", "domain", "env", "project", "name"],
                         "rest": "path",
-                        "target": "s-exps:///{org}/{team}/{env}/{project}/{name}/{path}",
+                        "target": "s-exps:///{org}/{domain}/{env}/{project}/{name}/{path}",
                     },
                 },
             },
@@ -1751,9 +1751,9 @@ async def test_noun_api_edge_cases_catalog_errors_comparable_and_verify(tmp_path
                 "stores": {"s-exps": {"driver": "file", "root": str(exps_root)}},
                 "schemes": {
                     "experiment": {
-                        "parts": ["org", "team", "env", "project", "name"],
+                        "parts": ["org", "domain", "env", "project", "name"],
                         "rest": "path",
-                        "target": "s-exps:///{org}/{team}/{env}/{project}/{name}/{path}",
+                        "target": "s-exps:///{org}/{domain}/{env}/{project}/{name}/{path}",
                     }
                 },
             },

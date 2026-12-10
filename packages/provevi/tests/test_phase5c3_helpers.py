@@ -168,7 +168,7 @@ def test_sqlite_apps_validation_and_registry_queries(tmp_path: Path) -> None:
     cat = Catalog.open(source, cache_root=tmp_path / "apps_cache")
 
     # Reject non-5-segment app_uri, reserved tab name, invalid status, and mismatched experiment project
-    with pytest.raises(ProveviError, match="app://org/team/env/project/app_name"):
+    with pytest.raises(ProveviError, match="app://org/domain/env/project/app_name"):
         write_app(cat, "app://acme/risk/dev/onlyfour", AppManifest(name="Bad"))
     with pytest.raises(ProveviError, match="reserved"):
         write_app(cat, "app://acme/risk/dev/credit/runs", AppManifest(name="Bad"))

@@ -612,15 +612,14 @@ def _collect_target_resources(
         for owner in _owning_run_ids_for_target(store, "span", span_id):
             if owner not in all_rids:
                 all_rids.append(owner)
+    from .web_guard import _run_resources
+
     for rid in all_rids:
-        # Check bare run_id, run://{run_id}, and canonical run://{org}/{domain}/{env}/{run_id}.
-        _add(rid)
-        _add(f"run://{rid}")
+        # Check canonical 6-segment run:// URI, custom bundle URI, bare aliases, and owning resources.
+        for res in _run_resources(rid, store):
+            _add(res)
         row = store.run(rid)
         if row is not None:
-            org, domain, env = row.get("org"), row.get("domain"), row.get("env")
-            if org and domain and env:
-                _add(f"run://{org}/{domain}/{env}/{rid}")
             if isinstance(row.get("project_uri"), str) and row["project_uri"].strip():
                 _add(_canon_no_sel(row["project_uri"]))
             if isinstance(row.get("app_uri"), str) and row["app_uri"].strip():

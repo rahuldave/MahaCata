@@ -15,9 +15,9 @@ from provrun.spec import AgentSpec, InputSpec
 
 RUN_SCHEME = {
     "run": {
-        "parts": ["org", "domain", "env"],
+        "parts": ["org", "domain", "env", "project", "experiment", "run_id"],
         "rest": "path",
-        "target": "s3://runs/{ref}/{org}/{domain}/{env}/{path}",
+        "target": "s3://runs/{ref}/{org}/{domain}/{env}/{project}/{experiment}/{run_id}/{path}",
         "ref": "main",
     }
 }
@@ -64,7 +64,7 @@ def test_the_bundle_is_committed_and_reads_back_at_its_commit(aws, tmp_path, run
     catalog = Catalog({"schemes": RUN_SCHEME}, cache_root=tmp_path / "cache")
     out = go(catalog, runs, docs, bundle_scheme="run")
     assert out.status == "completed", out.error
-    assert out.bundle.uri == f"run://acme/benefits/dev/{out.run_id}"
+    assert out.bundle.uri == f"run://acme/benefits/dev/default/default/{out.run_id}"
     assert out.bundle.pinned and "?at=commit:" in out.bundle.pinned
     pinned_events = out.bundle.pinned.replace("?at=", "/evidence/events.jsonl?at=")
     assert catalog.read(pinned_events) == (out.folder / "evidence" / "events.jsonl").read_bytes()
@@ -73,13 +73,86 @@ def test_the_bundle_is_committed_and_reads_back_at_its_commit(aws, tmp_path, run
 
 
 def test_a_store_without_commits_keeps_the_bundle_unpinned(tmp_path, runs, docs):
-    scheme = {"run": {**RUN_SCHEME["run"], "target": f"file://{tmp_path}/bundles/{{org}}/{{domain}}/{{env}}/{{path}}"}}
+    scheme = {
+        "run": {
+            **RUN_SCHEME["run"],
+            "target": f"file://{tmp_path}/bundles/{{org}}/{{domain}}/{{env}}/{{project}}/{{experiment}}/{{run_id}}/{{path}}",
+        }
+    }
     del scheme["run"]["ref"]
     catalog = Catalog({"schemes": scheme}, cache_root=tmp_path / "cache")
     out = go(catalog, runs, docs, bundle_scheme="run")
     assert out.status == "completed", out.error
     assert out.bundle.pinned is None and "no commits" in out.bundle.note
-    assert (tmp_path / "bundles" / "acme" / "benefits" / "dev" / out.run_id / "output" / "response.txt").exists()
+    assert (
+        tmp_path
+        / "bundles"
+        / "acme"
+        / "benefits"
+        / "dev"
+        / "default"
+        / "default"
+        / out.run_id
+        / "output"
+        / "response.txt"
+    ).exists()
+
+
+def test_bundle_scope_for_derives_project_and_experiment_segments():
+    from provrun.context import RunContext, bundle_scope_for
+    from provrun.errors import RunSettingError
+
+    assert bundle_scope_for(
+        "experiment://acme/risk/prod/credit/baseline?at=commit:abc",
+        None,
+        org="acme",
+        domain="eval",
+        env="dev",
+    ) == ("risk", "prod", "credit", "baseline")
+    assert bundle_scope_for(
+        None,
+        "project://acme/risk/prod/credit",
+        org="acme",
+        domain="eval",
+        env="dev",
+    ) == ("risk", "prod", "credit", "default")
+    assert bundle_scope_for(None, None, org="acme", domain="eval", env="dev") == ("eval", "dev", "default", "default")
+    with pytest.raises(RunSettingError, match="invalid experiment URI"):
+        bundle_scope_for("not a uri", None, org="acme", domain="eval", env="dev")
+    with pytest.raises(RunSettingError, match="must be experiment://org/domain/env/project/name"):
+        bundle_scope_for("experiment://acme/risk/dev/onlyfour", None, org="acme", domain="eval", env="dev")
+    with pytest.raises(RunSettingError, match="must be experiment://org/domain/env/project/name"):
+        bundle_scope_for("project://acme/risk/dev/p", None, org="acme", domain="eval", env="dev")
+    with pytest.raises(RunSettingError, match="experiment org"):
+        bundle_scope_for("experiment://globex/risk/dev/p/e", None, org="acme", domain="eval", env="dev")
+    with pytest.raises(RunSettingError, match="invalid project URI"):
+        bundle_scope_for(None, "not a uri", org="acme", domain="eval", env="dev")
+    with pytest.raises(RunSettingError, match="must be project://org/domain/env/project"):
+        bundle_scope_for(None, "project://acme/risk/onlythree", org="acme", domain="eval", env="dev")
+    with pytest.raises(RunSettingError, match="must be project://org/domain/env/project"):
+        bundle_scope_for(None, "experiment://acme/risk/dev/p/e", org="acme", domain="eval", env="dev")
+    with pytest.raises(RunSettingError, match="project org"):
+        bundle_scope_for(None, "project://globex/risk/dev/p", org="acme", domain="eval", env="dev")
+    with pytest.raises(RunSettingError, match="bundle_domain"):
+        RunContext.open(
+            org="acme",
+            domain="eval",
+            env="dev",
+            actor="t",
+            broker=None,  # type: ignore[arg-type]
+            resolver=None,  # type: ignore[arg-type]
+            bundle_domain="bad/dom",
+        )
+    with pytest.raises(RunSettingError, match="bundle_env"):
+        RunContext.open(
+            org="acme",
+            domain="eval",
+            env="dev",
+            actor="t",
+            broker=None,  # type: ignore[arg-type]
+            resolver=None,  # type: ignore[arg-type]
+            bundle_env="bad/env",
+        )
 
 
 def test_a_bundle_that_cannot_be_written_stops_a_strict_run(tmp_path, runs, docs):

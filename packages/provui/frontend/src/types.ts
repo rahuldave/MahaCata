@@ -339,7 +339,7 @@ export interface RegisterTourProjectsResponse {
   registered: ProjectRecord[];
   count: number;
   org: string;
-  team: string;
+  domain: string;
   env: string;
   grant_id: string;
 }
@@ -362,7 +362,7 @@ export interface RegisterTourAppsResponse {
   registered: AppRecord[];
   count: number;
   org: string;
-  team: string;
+  domain: string;
   env: string;
   grant_id: string;
 }

@@ -18,9 +18,9 @@ def _make_catalog(tmp_path: Path, *, versioned: bool = True) -> tuple[Catalog, P
             "stores": {"local": {"driver": "file", "root": str(root), "versioned": versioned}},
             "schemes": {
                 "experiment": {
-                    "parts": ["org", "team", "env", "project", "name"],
+                    "parts": ["org", "domain", "env", "project", "name"],
                     "rest": "path",
-                    "target": "local:///experiments/{org}/{team}/{env}/{project}/{name}/{path}",
+                    "target": "local:///experiments/{org}/{domain}/{env}/{project}/{name}/{path}",
                     "tenant": "org",
                 },
             },

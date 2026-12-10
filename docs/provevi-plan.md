@@ -166,7 +166,7 @@ provevi writes all three through MLflow's client, `MlflowClient(tracking_uri=...
 2. **provevi:** bring the store's schema to version 2. It keeps agent classes and their versions, derived from the runs, and the versions of each experiment that runs report. An earlier store's experiment rows become agent classes.
 3. **provevi:** write `prove agents`, `prove agent show`, `prove experiments`, `prove experiment show` and `prove runs --agent`.
 4. **provevi:** let `prove verify --config` read a run's experiment at its pin, and check its hash.
-5. **provcat:** map `experiment://org/team/env/project/name` to a folder, in the example configuration.
+5. **provcat:** map `experiment://org/domain/env/project/name` to a folder, in the example configuration.
 6. **provrun, built:** let a run file name `experiment:`, beside `agent:`. Pin it through the run's catalog and record `experiment`, `experiment_pin` and `experiment_sha256` in `run_created`.
 7. **provrun, built:** record `parent_run` in `run_created`, for a run that another run starts.
 

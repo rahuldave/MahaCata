@@ -1154,7 +1154,7 @@ def test_below_bodies_an_experiment_name_that_looks_like_a_path_is_its_labels_an
     whole = uri.removeprefix("experiment://")
     assert (
         client_of(store).get_experiment(copy.experiment_id).name
-        == "org/team/env/project/name-" + sha256_bytes(whole.encode())[:8]
+        == "org/domain/env/project/name-" + sha256_bytes(whole.encode())[:8]
     )
 
 

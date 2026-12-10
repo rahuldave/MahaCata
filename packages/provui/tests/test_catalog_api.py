@@ -881,9 +881,9 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
                 {
                     "schemes": {
                         "project": {
-                            "parts": ["org", "team", "env", "name"],
+                            "parts": ["org", "domain", "env", "name"],
                             "rest": "path",
-                            "target": "s3://demo-cat/{ref}/{org}/{team}/{env}/{name}/{path}",
+                            "target": "s3://demo-cat/{ref}/{org}/{domain}/{env}/{name}/{path}",
                             "ref": "main",
                         }
                     },
@@ -1008,7 +1008,7 @@ async def test_s3_commit_branch_merge_apps_and_lineage(tmp_path: Path, monkeypat
                     await client.post(
                         "/api/v1/projects/tours",
                         headers=headers,
-                        json={"org": "acme", "team": "tours", "env": "dev", "tour_ids": ["provcat"]},
+                        json={"org": "acme", "domain": "tours", "env": "dev", "tour_ids": ["provcat"]},
                     )
                 ).status_code == 200
             finally:
@@ -1134,9 +1134,9 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
                 {
                     "schemes": {
                         "project": {
-                            "parts": ["org", "team", "env", "name"],
+                            "parts": ["org", "domain", "env", "name"],
                             "rest": "path",
-                            "target": "s3://edge-cat/{ref}/{org}/{team}/{env}/{name}/{path}",
+                            "target": "s3://edge-cat/{ref}/{org}/{domain}/{env}/{name}/{path}",
                             "ref": "main",
                         }
                     },
@@ -1224,9 +1224,9 @@ async def test_catalog_api_edge_cases(tmp_path: Path, monkeypatch: pytest.Monkey
                 "stores": {"localprojs": {"driver": "file", "root": str(local_root)}},
                 "schemes": {
                     "data": {
-                        "parts": ["org", "team", "env", "name"],
+                        "parts": ["org", "domain", "env", "name"],
                         "rest": "path",
-                        "target": "localprojs:///{org}/{team}/{env}/{name}/{path}",
+                        "target": "localprojs:///{org}/{domain}/{env}/{name}/{path}",
                     }
                 },
                 "projects": {
@@ -1347,9 +1347,9 @@ async def test_catalog_items_discovery_and_source_display(tmp_path: Path, monkey
                         "tenant": "org",
                     },
                     "project": {
-                        "parts": ["org", "team", "env", "name"],
+                        "parts": ["org", "domain", "env", "name"],
                         "rest": "path",
-                        "target": "file:///apps/{org}/{team}/{env}/{name}/{path}",
+                        "target": "file:///apps/{org}/{domain}/{env}/{name}/{path}",
                         "tenant": "org",
                     },
                     "remote": {
@@ -1515,13 +1515,13 @@ async def test_register_builtin_tours_as_catalog_projects(tmp_path: Path, monkey
         one_res = await client.post(
             "/api/v1/projects/tours",
             headers=headers,
-            json={"org": "mahacata", "team": "walks", "env": "staging", "tour_ids": ["provrun"]},
+            json={"org": "mahacata", "domain": "walks", "env": "staging", "tour_ids": ["provrun"]},
         )
         assert one_res.status_code == 200 and one_res.json()["count"] == 1
         sub_res = await client.post(
             "/api/v1/projects/tours",
             headers=headers,
-            json={"org": "mahacata", "team": "walks", "env": "staging", "tour_ids": ["provcat", "provcat"]},
+            json={"org": "mahacata", "domain": "walks", "env": "staging", "tour_ids": ["provcat", "provcat"]},
         )
         assert sub_res.status_code == 200
         assert sub_res.json()["count"] == 1

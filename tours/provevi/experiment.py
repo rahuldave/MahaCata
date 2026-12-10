@@ -22,10 +22,10 @@ os.environ["AWS_DEFAULT_REGION"] = "us-east-1"
 URI = "experiment://acme/risk/dev/credit/revenue"
 SCHEMES = {
     "experiment": {
-        "parts": ["org", "team", "env", "project", "name"],
+        "parts": ["org", "domain", "env", "project", "name"],
         "rest": "path",
         "ref": "main",
-        "target": "s3://experiments/{ref}/{org}/{team}/{env}/{project}/{name}/{path}",
+        "target": "s3://experiments/{ref}/{org}/{domain}/{env}/{project}/{name}/{path}",
     }
 }
 

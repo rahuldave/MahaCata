@@ -26,9 +26,9 @@ from provevi.cli import main
 
 SCHEMES: dict[str, Any] = {
     "experiment": {
-        "parts": ["org", "team", "env", "project", "name"],
+        "parts": ["org", "domain", "env", "project", "name"],
         "rest": "path",
-        "target": "s3://cata/experiments/{ref}/{org}/{team}/{env}/{project}/{name}/{path}",
+        "target": "s3://cata/experiments/{ref}/{org}/{domain}/{env}/{project}/{name}/{path}",
         "ref": "main",
     },
     "profile": {
@@ -507,7 +507,7 @@ def test_prove_app_crud_and_update_pin(aws_catalog: tuple[Catalog, Path], capsys
         "X",
     ]
     assert main(bad_app_args) == 1
-    assert "app://org/team/env/project/app_name" in capsys.readouterr().err
+    assert "app://org/domain/env/project/app_name" in capsys.readouterr().err
 
     assert main(["app", "delete", app_uri, "--config", cfg]) == 0
     assert "deleted" in capsys.readouterr().out

@@ -1382,15 +1382,15 @@ def main(
     )
     r.add_argument(
         "--project",
-        help="the cataloged project URI (project://org/team/env/name) this run belongs to",
+        help="the cataloged project URI (project://org/domain/env/name) this run belongs to",
     )
     r.add_argument(
         "--app",
-        help="the 5-segment application URI (app://org/team/env/proj/app_name)",
+        help="the 5-segment application URI (app://org/domain/env/proj/app_name)",
     )
     r.add_argument(
         "--profile-pin",
-        help="resolved governance profile URI (profile://org/team/env/name?at=commit:...) recorded on the run",
+        help="resolved governance profile URI (profile://org/domain/env/name?at=commit:...) recorded on the run",
     )
     r.add_argument(
         "--parent-run",
@@ -1426,7 +1426,7 @@ def main(
     sw.add_argument("--mode", choices=["strict", "lenient"], help="the evidence mode")
     sw.add_argument("--bundle-scheme", help="the provcat scheme that holds run bundles, for example run")
     sw.add_argument("--policy", help="the operator's telemetry policy file")
-    sw.add_argument("--project", help="the cataloged project URI (project://org/team/env/name) this sweep belongs to")
+    sw.add_argument("--project", help="the cataloged project URI (project://org/domain/env/name) this sweep belongs to")
     sw.add_argument("--app", help="the application URI this sweep belongs to")
     sw.add_argument(
         "--profile-pin",

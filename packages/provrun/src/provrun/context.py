@@ -14,10 +14,10 @@ A run keeps its files in one folder::
 
 The bundle is the evidence and the output folders. At the end of a run they
 are written through provcat under the run URI,
-``<bundle_scheme>://<org>/<domain>/<env>/<run_id>``, and committed in one
-commit, if the run sets ``bundle_scheme``. Otherwise they stay in the run
-folder. Code deep inside a tool finds the run
-with ``current_run()``.
+``<bundle_scheme>://<org>/<domain>/<env>/<project>/<experiment>/<run_id>``,
+and committed in one commit, if the run sets ``bundle_scheme``. Otherwise they
+stay in the run folder. Code deep inside a tool finds the run with
+``current_run()``.
 """
 
 from __future__ import annotations
@@ -117,6 +117,45 @@ class Bundle:
     note: str = ""  # A note on the bundle, such as why it stayed in the run folder or was not pinned
 
 
+def bundle_scope_for(
+    experiment_uri: str | None = None,
+    project_uri: str | None = None,
+    *,
+    org: str,
+    domain: str,
+    env: str,
+) -> tuple[str, str, str, str]:
+    """Derive ``(bundle_domain, bundle_env, project_name, experiment_name)`` for 6-segment ``run://`` URIs."""
+    from provcat import UriError, parse as _parse
+
+    if isinstance(experiment_uri, str) and experiment_uri.strip():
+        try:
+            u = _parse(experiment_uri.strip())
+        except UriError as exc:
+            raise RunSettingError(f"invalid experiment URI for run bundle: {exc}") from None
+        if u.scheme != "experiment" or not u.authority or len(u.segments) != 4:
+            raise RunSettingError(
+                "experiment URI for run bundle must be experiment://org/domain/env/project/name, "
+                f"got {experiment_uri!r}"
+            )
+        if u.authority != org:
+            raise RunSettingError(f"experiment org {u.authority!r} does not match run org {org!r}")
+        return u.segments[0], u.segments[1], u.segments[2], u.segments[3]
+    if isinstance(project_uri, str) and project_uri.strip():
+        try:
+            u = _parse(project_uri.strip())
+        except UriError as exc:
+            raise RunSettingError(f"invalid project URI for run bundle: {exc}") from None
+        if u.scheme != "project" or not u.authority or len(u.segments) != 3:
+            raise RunSettingError(
+                f"project URI for run bundle must be project://org/domain/env/project, got {project_uri!r}"
+            )
+        if u.authority != org:
+            raise RunSettingError(f"project org {u.authority!r} does not match run org {org!r}")
+        return u.segments[0], u.segments[1], u.segments[2], "default"
+    return domain, env, "default", "default"
+
+
 @dataclass
 class RunContext:
     """One run: its identity, its folder, its evidence recorder and the parts it uses.
@@ -134,6 +173,10 @@ class RunContext:
     resolver: Resolver  # Makes each granted input's snapshot
     catalog: Catalog | None = None  # The catalog that the bundle is written through
     bundle_scheme: str | None = None  # The provcat scheme for run URIs, for example "run"
+    project_name: str = "default"  # Project segment in run://org/domain/env/project/experiment/run_id
+    experiment_name: str = "default"  # Experiment segment in run://org/domain/env/project/experiment/run_id
+    bundle_domain: str | None = None  # Optional domain override from the owning experiment URI
+    bundle_env: str | None = None  # Optional env override from the owning experiment URI
     status: str = "open"  # "open", then "completed" or "failed" once finish has run
     trace: dict = field(default_factory=dict)  # The trace and span IDs of the run's root span
     telemetry: Any = None  # The run's provrun.telemetry.Telemetry, when run_agent runs it
@@ -164,6 +207,10 @@ class RunContext:
         runs_root: Path | None = None,  # The folder that holds run folders; None is provevi's default runs root
         mode: str | None = None,  # Evidence mode, "strict" or "lenient"; None is lenient in dev, strict elsewhere
         bundle_scheme: str | None = None,  # Logical scheme for the bundle; None keeps it in the run folder
+        project_name: str = "default",  # Project segment for 6-segment run:// URI
+        experiment_name: str = "default",  # Experiment segment for 6-segment run:// URI
+        bundle_domain: str | None = None,  # Optional domain override from owning experiment URI
+        bundle_env: str | None = None,  # Optional env override from owning experiment URI
         run_id: str | None = None,  # The run's ID; None makes a new one
         data: dict | None = None,  # More data for run_created, such as the agent spec
         store: EvidenceStore | None = None,  # The provevi store for the evidence; None is the file store
@@ -173,8 +220,18 @@ class RunContext:
         """Make the run ID and the run folder, and write run_created.
 
         A bad setting raises RunSettingError before the folder is made."""
-        for name, value in (("org", org), ("domain", domain), ("env", env)):
+        for name, value in (
+            ("org", org),
+            ("domain", domain),
+            ("env", env),
+            ("project_name", project_name),
+            ("experiment_name", experiment_name),
+        ):
             check_segment(name, value)
+        if bundle_domain is not None:
+            check_segment("bundle_domain", bundle_domain)
+        if bundle_env is not None:
+            check_segment("bundle_env", bundle_env)
         if mode is not None and mode not in MODES:
             raise RunSettingError(f"mode must be one of {MODES}; got {mode!r}")
         if bundle_scheme is not None:
@@ -199,6 +256,10 @@ class RunContext:
             resolver,
             catalog,
             bundle_scheme,
+            project_name=project_name,
+            experiment_name=experiment_name,
+            bundle_domain=bundle_domain,
+            bundle_env=bundle_env,
             trace=dict(trace or {}),
         )
         recorder.emit(
@@ -211,8 +272,13 @@ class RunContext:
 
     @property
     def run_uri(self) -> str:
-        "The run URI, <bundle_scheme or run>://<org>/<domain>/<env>/<run_id>."
-        return f"{self.bundle_scheme or 'run'}://{self.org}/{self.domain}/{self.env}/{self.run_id}"
+        """The 6-segment run URI, ``<bundle_scheme or run>://<org>/<domain>/<env>/<project>/<experiment>/<run_id>``."""
+        dom = self.bundle_domain or self.domain
+        env = self.bundle_env or self.env
+        return (
+            f"{self.bundle_scheme or 'run'}://{self.org}/{dom}/{env}"
+            f"/{self.project_name}/{self.experiment_name}/{self.run_id}"
+        )
 
     @property
     def output_dir(self) -> Path:

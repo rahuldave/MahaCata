@@ -939,14 +939,14 @@ def main(
     app_list.set_defaults(fn=cmd_app_list)
 
     app_show = app_sub.add_parser("show", help="show one user-facing app")
-    app_show.add_argument("uri", help="5-segment app://org/team/env/project/app_name URI")
+    app_show.add_argument("uri", help="5-segment app://org/domain/env/project/app_name URI")
     app_show.add_argument("--config", help="the provcat configuration")
     app_show.add_argument("--tenant", help="the provcat tenant")
     app_show.add_argument("--json", action="store_true", help="print JSON output")
     app_show.set_defaults(fn=cmd_app_show)
 
     app_write = app_sub.add_parser("write", help="create or update one user-facing app in provcat config")
-    app_write.add_argument("uri", help="5-segment app://org/team/env/project/app_name URI")
+    app_write.add_argument("uri", help="5-segment app://org/domain/env/project/app_name URI")
     app_write.add_argument("--config", help="the provcat configuration")
     app_write.add_argument("--tenant", help="the provcat tenant")
     app_write.add_argument("--project", metavar="URI", help="optional owning project:// URI check")

@@ -150,10 +150,11 @@ The org is the tenant. It is the first part of every logical URI in the example 
 | Logical URI | Physical URI |
 |---|---|
 | `data+table://ORG/DOMAIN/ENV/FAMILY/NAME` | `lakefs-ORG://ORG-data-DOMAIN/ENV/tables/FAMILY/NAME` |
-| `experiment://ORG/TEAM/ENV/PROJECT/NAME` | `lakefs-ORG://ORG-ml-PROJECT/ENV/TEAM/experiments/NAME` |
-| `model://ORG/TEAM/ENV/PROJECT/NAME?at=version:N` | `lakefs-ORG://ORG-ml-PROJECT/ENV/TEAM/models/NAME/vN` |
-| `artifact+prompt://ORG/TEAM/ENV/PROJECT/NAME` | `lakefs-ORG://ORG-ml-PROJECT/ENV/TEAM/prompts/NAME` |
-| `artifact+card://ORG/TEAM/ENV/PROJECT/NAME` | `lakefs-ORG://ORG-ml-PROJECT/ENV/TEAM/cards/NAME` |
+| `experiment://ORG/DOMAIN/ENV/PROJECT/NAME` | `lakefs-ORG://ORG-ml-PROJECT/ENV/DOMAIN/experiments/NAME` |
+| `run://ORG/DOMAIN/ENV/PROJECT/EXPERIMENT/RUN_ID` | `lakefs-ORG://ORG-ml-PROJECT/ENV/DOMAIN/runs/EXPERIMENT/RUN_ID` |
+| `model://ORG/DOMAIN/ENV/PROJECT/NAME?at=version:N` | `lakefs-ORG://ORG-ml-PROJECT/ENV/DOMAIN/models/NAME/vN` |
+| `artifact+prompt://ORG/DOMAIN/ENV/PROJECT/NAME` | `lakefs-ORG://ORG-ml-PROJECT/ENV/DOMAIN/prompts/NAME` |
+| `artifact+card://ORG/DOMAIN/ENV/PROJECT/NAME` | `lakefs-ORG://ORG-ml-PROJECT/ENV/DOMAIN/cards/NAME` |
 | `code://ORG/REPO/ENV/PATH` | `github://ORG/REPO/PATH?at=branch:ENV` |
 
 lakeFS has no orgs, so each org gets its own repositories, named `ORG-data-DOMAIN` or `ORG-ml-PROJECT`. Each environment is a branch of the repository. So two orgs never share a lakeFS repository, a branch or a commit history. For code, the environment is the GitHub branch, and the org is the GitHub owner. The `code` patterns follow the GitHub rules for owners, repositories and branch names, so an org there can have `-` and capital letters.

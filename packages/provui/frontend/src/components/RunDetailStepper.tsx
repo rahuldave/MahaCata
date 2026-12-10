@@ -510,7 +510,7 @@ export function RunDetailStepper({
             required
             value={refUri}
             onChange={(e) => setRefUri(e.target.value)}
-            placeholder="answer://org/team/env/.../q1.txt"
+            placeholder="answer://org/domain/env/.../q1.txt"
             className="min-w-64 flex-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-white"
           />
           <input

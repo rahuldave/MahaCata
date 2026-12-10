@@ -640,7 +640,7 @@ class RegisterTourProjectsPayload(BaseModel):
     """Request body for POST /api/v1/projects/tours."""
 
     org: str | None = None
-    team: str = "tours"
+    domain: str = "tours"
     env: str = "dev"
     tour_ids: list[str] | None = None
     tenant: str | None = None
@@ -918,9 +918,9 @@ async def _register_project_tours_resource(request: Request) -> str:
     body = await _read_json_body(request)
     principal: Principal | None = getattr(request.state, "principal", None)
     org = body.get("org") if isinstance(body.get("org"), str) and body["org"] else _default_tour_org(principal)
-    team = body.get("team") if isinstance(body.get("team"), str) and body["team"] else "tours"
+    domain = body.get("domain") if isinstance(body.get("domain"), str) and body["domain"] else "tours"
     env = body.get("env") if isinstance(body.get("env"), str) and body["env"] else "dev"
-    if not all(_APP_SEGMENT_RE.fullmatch(seg) for seg in (org, team, env)):
+    if not all(_APP_SEGMENT_RE.fullmatch(seg) for seg in (org, domain, env)):
         return "project://*"
     tour_ids = body.get("tour_ids")
     if (
@@ -929,8 +929,8 @@ async def _register_project_tours_resource(request: Request) -> str:
         and isinstance(tour_ids[0], str)
         and _APP_SEGMENT_RE.fullmatch(tour_ids[0])
     ):
-        return f"project://{org}/{team}/{env}/{tour_ids[0]}"
-    return f"project://{org}/{team}/{env}/*"
+        return f"project://{org}/{domain}/{env}/{tour_ids[0]}"
+    return f"project://{org}/{domain}/{env}/*"
 
 
 def _scheme_static_root(spec: Mapping[str, Any]) -> str | None:
@@ -1061,7 +1061,6 @@ def _known_part_values(
             if tenant_part:
                 mapped[tenant_part] = proj_segs[0]
             if len(proj_segs) > 1:
-                mapped["team"] = proj_segs[1]
                 mapped["domain"] = proj_segs[1]
             if len(proj_segs) > 2:
                 mapped["env"] = proj_segs[2]
@@ -1563,23 +1562,10 @@ def _list_commits_if_supported(cat: Catalog, store: Store, folder_uri: str, *, l
 
 
 def _can_read_run_id(broker: PermissionBroker, principal: Principal, store: SqliteStore, run_id: str) -> bool:
-    """Check PermissionBroker run.read across a run's canonical URI and owning experiment/project/app."""
-    row = store.run(run_id)
-    resources: list[str] = [run_id, f"run://{run_id}"]
-    if row is not None:
-        if row.get("org") and row.get("domain") and row.get("env"):
-            resources.append(f"run://{row['org']}/{row['domain']}/{row['env']}/{run_id}")
-        exp_id = row.get("experiment_id")
-        if isinstance(exp_id, str) and exp_id.strip():
-            resources.append(f"experiment://{exp_id.strip().lstrip('/')}")
-        for key in ("project_uri", "app_uri"):
-            val = row.get(key)
-            if isinstance(val, str) and val.strip():
-                resources.append(val.split("?", 1)[0].rstrip("/"))
-    return all(
-        broker.decide_action(ActionRequest(principal=principal, action="run.read", resource=res)).granted
-        for res in dict.fromkeys(resources)
-    )
+    """Check PermissionBroker run.read across a run's canonical URI, custom bundle and owning resources."""
+    from .web_guard import can_access_run
+
+    return can_access_run(broker, principal, run_id, store, action="run.read")
 
 
 def _sanitized_run_summary(store: SqliteStore, run_id: str) -> dict[str, Any] | None:
@@ -2403,7 +2389,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         with _domain_errors():
             for entry in selected:
                 try:
-                    uri = tour_project_uri(entry, org=org, team=body.team, env=body.env)
+                    uri = tour_project_uri(entry, org=org, domain=body.domain, env=body.env)
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from None
                 item_grant = broker.decide_action(
@@ -2435,7 +2421,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             "registered": registered,
             "count": len(registered),
             "org": org,
-            "team": body.team,
+            "domain": body.domain,
             "env": body.env,
             "grant_id": grant.id,
         }
@@ -2485,7 +2471,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if len(parsed_app.segments) != 4:
             raise HTTPException(
                 status_code=400,
-                detail=f"app_uri must have 5 segments (app://org/team/env/project/app_name): {canon_app!r}",
+                detail=f"app_uri must have 5 segments (app://org/domain/env/project/app_name): {canon_app!r}",
             )
         if parsed_app.segments[-1].lower() in _RESERVED_APP_NAMES:
             raise HTTPException(
@@ -2627,7 +2613,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if len(parsed_app.segments) != 4:
             raise HTTPException(
                 status_code=400,
-                detail=f"app_uri must have 5 segments (app://org/team/env/project/app_name): {canon_app!r}",
+                detail=f"app_uri must have 5 segments (app://org/domain/env/project/app_name): {canon_app!r}",
             )
         if parsed_app.segments[-1].lower() in _RESERVED_APP_NAMES:
             raise HTTPException(

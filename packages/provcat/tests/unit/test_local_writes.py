@@ -112,7 +112,7 @@ def test_a_scheme_that_drops_the_branch_refuses_the_write(tmp_path):
     c = Catalog(
         {
             "stores": {"data": {"driver": "file", "root": str(tmp_path)}},
-            "schemes": {"t": {"parts": ["team"], "rest": "path", "target": "data:///{team}/{path}"}},
+            "schemes": {"t": {"parts": ["domain"], "rest": "path", "target": "data:///{domain}/{path}"}},
         },
         cache_root=tmp_path / "cache",
     )

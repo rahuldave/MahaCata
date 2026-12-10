@@ -64,7 +64,7 @@ export function ExperimentsView({
   const [error, setError] = useState<string | null>(null);
 
   // Author experiment form state
-  const [expUriForm, setExpUriForm] = useState(`experiment://${defaultOrg}/team/dev/project/new-exp`);
+  const [expUriForm, setExpUriForm] = useState(`experiment://${defaultOrg}/domain/dev/project/new-exp`);
   const [expKindForm, setExpKindForm] = useState<"agent-eval" | "ml">("agent-eval");
   const [expDescForm, setExpDescForm] = useState("");
   const [expAppForm, setExpAppForm] = useState("");
@@ -208,7 +208,7 @@ export function ExperimentsView({
           required
           value={expUriForm}
           onChange={(e) => setExpUriForm(e.target.value)}
-          placeholder="experiment://org/team/env/project/name"
+          placeholder="experiment://org/domain/env/project/name"
           className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white md:col-span-2"
         />
         <select
@@ -231,7 +231,7 @@ export function ExperimentsView({
         <input
           value={expAppForm}
           onChange={(e) => setExpAppForm(e.target.value)}
-          placeholder="Optional project://org/team/env/name URI"
+          placeholder="Optional project://org/domain/env/name URI"
           className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
         />
         <input
@@ -389,7 +389,7 @@ export function ExperimentsView({
     );
   }
 
-  // EXPERIMENT DETAIL PAGE (/experiments/{org}/{team}/{env}/{project}/{name})
+  // EXPERIMENT DETAIL PAGE (/experiments/{org}/{domain}/{env}/{project}/{name})
   if (experimentUri) {
     const exp = detail?.experiment;
     return (

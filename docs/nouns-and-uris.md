@@ -2,57 +2,65 @@
 title: Nouns, URIs, and resolution
 ---
 
-MahaCata organizes every workspace around one hierarchy of nouns and logical URIs. This page lists every logical URI, how `provcat` resolves it to a physical store, which driver handles it, and where its data lives.
+MahaCata organizes every workspace around one hierarchy of nouns and logical URIs. This page defines the URI prefix segments, lists every logical URI, explains how `provcat` resolves each one to a physical store, and notes which drivers support commits and pins.
+
+## Core URI segments (`org`, `domain`, `env`)
+
+Every workspace URI starts with three prefix segments, `<scheme>://<org>/<domain>/<env>/...`.
+
+- **`org` (the tenant):** The top-level organizational isolation boundary (such as `acme` or `globex`). In `provcat.yaml` or etcd, each tenant has its own `tenants.<org>` block holding its own stores, credentials, stages, `projects:`, and `apps:`. Opening a catalog for `--tenant acme` (or signing in as an `acme` user in `provui`) hides every other tenant and the `admin:` block, and enforces `tenant: org` on every scheme so a tenant cannot resolve another tenant's URIs.
+- **`domain`:** The sub-namespace inside the tenant. A domain can be a **business area** (`finance`, `risk`, `shared`), a **team** (`platform`, `ml`), or an **individual person** (`alice`). MahaCata uses `domain` consistently across every URI scheme, `run.yaml`, and `evidence.db`.
+- **`env`:** The lifecycle environment (`dev`, `staging`, `prod`). `dev` defaults `provrun` to `lenient` evidence mode; every other environment defaults to `strict`.
 
 ## The workspace hierarchy
 
 Every run belongs to an experiment, and every experiment and user-facing app belongs to a project:
 
 ```
-Project  (project://org/team/env/project)                    [provcat YAML/etcd: projects:]
- ├── Apps        (app://org/team/env/project/app_name)       [provcat YAML/etcd: apps:]
+Project  (project://org/domain/env/project)                               [provcat YAML/etcd: projects:]
+ ├── Apps        (app://org/domain/env/project/app_name)                  [provcat YAML/etcd: apps:]
  │    └── 1+ experiments inside that project (default_experiment, canary_experiments, experiments)
- └── Experiments (experiment://org/team/env/project/exp_name)[catalog folder: experiment.yaml]
-      └── Runs   (run://org/domain/env/run_id)               [evidence.db + catalog run bundle]
+ └── Experiments (experiment://org/domain/env/project/exp_name)           [catalog folder: experiment.yaml]
+      └── Runs   (run://org/domain/env/project/experiment/run_id)         [evidence.db + catalog run bundle]
 ```
 
 Five rules keep the hierarchy consistent across CLIs, Python APIs, and the web UI:
 
-1. **Projects are 4 segments.** Each project uses `project://org/team/env/project` and lives in `provcat` config (`projects:` in YAML or etcd).
-2. **Apps are 5 segments.** Each app uses `app://org/team/env/project/app_name` and lives in `provcat` config (`apps:` in YAML or etcd). The first four segments name the owning project.
-3. **Experiments are 5 segments.** Each experiment uses `experiment://org/team/env/project/exp_name` and lives as a versioned catalog folder holding `experiment.yaml`. Every `experiment.yaml` declares `project: project://org/team/env/project`.
-4. **Every run belongs to an experiment.** `provrun` resolves the experiment from explicit `experiment`, else `app.default_experiment`, else `project.default_experiment`, else the default experiment `experiment://org/domain/env/default/default` when present.
+1. **Projects are 4 segments.** Each project uses `project://org/domain/env/project` and lives in `provcat` config (`projects:` in YAML or etcd).
+2. **Apps are 5 segments.** Each app uses `app://org/domain/env/project/app_name` and lives in `provcat` config (`apps:` in YAML or etcd). The first four segments name the owning project.
+3. **Experiments are 5 segments.** Each experiment uses `experiment://org/domain/env/project/exp_name` and lives as a versioned catalog folder holding `experiment.yaml`. Every `experiment.yaml` declares `project: project://org/domain/env/project`.
+4. **Runs are 6 segments and always belong to an experiment.** `provrun` resolves the experiment from explicit `experiment`, else `app.default_experiment`, else `project.default_experiment`, else `experiment://org/domain/env/default/default` when configured. A committed run bundle uses `run://org/domain/env/project/experiment/<run_id>` (derived from the resolved experiment's segments), keeping run artifacts separate from the `experiment://` folder so experiment commits stay clean while prefix permissions and storage partition cleanly by project and experiment.
 5. **Evidence stays separate from configuration.** `evidence.db` (`SqliteStore`) stores only runs, events, payloads, assessments, and pairwise votes. `executions.db` (`ExecutionStore`) tracks local or remote execution handles.
 
 ## Logical URIs in MahaCata
 
 | Noun | Logical URI grammar | Segments | Where it lives | Typical physical resolution | Driver(s) |
 |---|---|---|---|---|---|
-| Project | `project://org/team/env/project` | 4 | `provcat` config (`projects:`) | Config mapping in YAML or etcd | Config (`YamlConfig`, `EtcdConfig`) |
-| App | `app://org/team/env/project/app_name` | 5 | `provcat` config (`apps:`) | Config mapping in YAML or etcd | Config (`YamlConfig`, `EtcdConfig`) |
-| Experiment | `experiment://org/team/env/project/exp_name` | 5 | Catalog folder (`experiment.yaml`) | `local:///experiments/{org}/{team}/{env}/{project}/{exp_name}` or `lakefs-{org}://{org}-ml-{project}/{env}/{team}/experiments/{exp_name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
-| Run bundle | `run://org/domain/env/run_id` | 4 | Catalog folder (`evidence/`, `output/`) | `local:///runs/{org}/{domain}/{env}/{run_id}` or `s3-{org}://{org}-runs/{domain}/{env}/{run_id}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Project | `project://org/domain/env/project` | 4 | `provcat` config (`projects:`) | Config mapping in YAML or etcd | Config (`YamlConfig`, `EtcdConfig`) |
+| App | `app://org/domain/env/project/app_name` | 5 | `provcat` config (`apps:`) | Config mapping in YAML or etcd | Config (`YamlConfig`, `EtcdConfig`) |
+| Experiment | `experiment://org/domain/env/project/exp_name` | 5 | Catalog folder (`experiment.yaml`) | `local:///experiments/{org}/{domain}/{env}/{project}/{exp_name}` or `lakefs-{org}://{org}-ml-{project}/{env}/{domain}/experiments/{exp_name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Run bundle | `run://org/domain/env/project/experiment/run_id` | 6 | Catalog folder (`evidence/`, `output/`) | `local:///runs/{org}/{domain}/{env}/{project}/{experiment}/{run_id}` or `lakefs-{org}://{org}-ml-{project}/{env}/{domain}/runs/{experiment}/{run_id}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Data file/folder | `data://org/domain/env/<path>` | 3+ | Catalog store | `local:///data/{org}/{domain}/{env}/{path}` or `s3-{org}://...` | `file`, `s3`, `gcs`, `az`, `lakefs` |
 | Table dataset | `data+table://org/domain/env/family/name` | 5 | Catalog store | `lakefs-{org}://{org}-data-{domain}/{ref}/tables/{family}/{name}` | `lakefs`, `s3`, `gcs`, `az` |
 | Files tree | `files://org/project/<path>` | 2+ | Catalog bucket | `s3-{org}://{org}-{project}/{ref}/{path}` | `s3`, `gcs`, `az`, `file` |
 | Model manifest | `model://org/domain/env/provider/name` | 5 | Catalog folder (`model.yaml`) | `local:///models/{org}/{domain}/{env}/{provider}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Agent manifest | `agent://org/domain/env/name` | 4 | Catalog folder (`agent.yaml`) | `local:///agents/{org}/{domain}/{env}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
-| Prompt asset | `prompt://org/team/env/project/<path>` | 5+ | Catalog file or folder | `local:///prompts/{org}/{team}/{env}/{project}/{path}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
-| Skill bundle | `skill://org/team/env/project/<name>` | 5+ | Catalog folder (`SKILL.md` + files) | `local:///skills/{org}/{team}/{env}/{project}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
-| Reference answer | `answer://org/team/env/project/<path>` | 5+ | Catalog file | `local:///answers/{org}/{team}/{env}/{project}/{path}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
-| Governance profile | `profile://org/team/env/name` | 4 | Catalog folder (`profile.yaml`) | `local:///profiles/{org}/{team}/{env}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Prompt asset | `prompt://org/domain/env/project/<path>` | 5+ | Catalog file or folder | `local:///prompts/{org}/{domain}/{env}/{project}/{path}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Skill bundle | `skill://org/domain/env/project/<name>` | 5+ | Catalog folder (`SKILL.md` + files) | `local:///skills/{org}/{domain}/{env}/{project}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Reference answer | `answer://org/domain/env/project/<path>` | 5+ | Catalog file | `local:///answers/{org}/{domain}/{env}/{project}/{path}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Governance profile | `profile://org/domain/env/name` | 4 | Catalog folder (`profile.yaml`) | `local:///profiles/{org}/{domain}/{env}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Code path | `code://org/repo/env/<path>` | 3+ | Remote Git / Hub repo | `github://{org}/{repo}/{path}?at=branch:{env}` or `hf://models/...` | `github`, `hf` (read-only) |
 
 Two operational identifiers are not catalog URIs:
 
-- **Run ID (`run-YYYYMMDDTHHMMSSZ-<hex8>`):** identifies one sealed or active run in `evidence.db` and `runs/<run_id>/`. When committed to the catalog, its bundle URI is `run://org/domain/env/<run_id>?at=commit:<sha256>`.
+- **Run ID (`run-YYYYMMDDTHHMMSSZ-<hex8>`):** identifies one sealed or active run in `evidence.db` and `runs/<run_id>/`. When committed to the catalog, its bundle URI is `run://org/domain/env/project/experiment/<run_id>?at=commit:<sha256>`.
 - **Execution ID (`exec-YYYYMMDDTHHMMSSZ-<hex8>`):** identifies one orchestrated launch (single run, sweep, judge, tour, or MLflow copy) in `executions.db`.
 
 ## How resolution works
 
 When you pass a logical URI to `provc`, `prove`, `provr`, or `provui`, `provcat` resolves it in four steps:
 
-1. **Tenant check:** If the catalog is open for a tenant (`--tenant acme`), `TemplateResolver` verifies the URI's tenant segment (usually `org`) matches that tenant.
+1. **Tenant check:** If the catalog is open for a tenant (`--tenant acme`), `TemplateResolver` verifies the URI's tenant segment (`org`) matches that tenant.
 2. **Entry override:** `provcat` checks `entries:` for the longest matching prefix. Entries can redirect a subtree to another driver (for example, sending model weights under `code://...` to `hf://`).
 3. **Scheme template:** Otherwise, `provcat` fills in `schemes.<scheme>.target` using the URI's named `parts`, optional `rest`, and default `ref` (often `{env}`).
 4. **Selector resolution:** If the URI carries `?at=stage:NAME`, `provcat` replaces it with the selector from `stages:`. The resulting physical URI and selector go to the target store driver.

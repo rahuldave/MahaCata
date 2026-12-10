@@ -75,8 +75,8 @@ Each of these rules is a scheme in the configuration. The `model` scheme is a te
 ```yaml
 schemes:
   model:
-    parts: [org, team, env, project, model_name]
-    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{team}/models/{model_name}/v{version}"
+    parts: [org, domain, env, project, model_name]
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/models/{model_name}/v{version}"
     ref: "{env}"
 ```
 

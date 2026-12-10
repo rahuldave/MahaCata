@@ -102,7 +102,7 @@ export function AppsView({
   const [registeringTours, setRegisteringTours] = useState(false);
 
   // Form state (shared by Create and Edit)
-  const [uriForm, setUriForm] = useState(`project://${defaultOrg}/team/dev/new-project`);
+  const [uriForm, setUriForm] = useState(`project://${defaultOrg}/domain/dev/new-project`);
   const [kindForm, setKindForm] = useState<"agent" | "eval" | "workflow" | "service">("agent");
   const [descForm, setDescForm] = useState("");
   const [ownerForm, setOwnerForm] = useState("");
@@ -330,7 +330,7 @@ export function AppsView({
         disabled={isEdit}
         value={uriForm}
         onChange={(e) => setUriForm(e.target.value)}
-        placeholder="project://org/team/env/name"
+        placeholder="project://org/domain/env/name"
         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white disabled:opacity-60"
       />
       <div className="grid grid-cols-2 gap-2">
@@ -421,7 +421,7 @@ export function AppsView({
     }
   }
 
-  // PROJECT DETAIL PAGE (/projects/{org}/{team}/{env}/{name})
+  // PROJECT DETAIL PAGE (/projects/{org}/{domain}/{env}/{name})
   if (appUri) {
     const manifest = detail?.project.project;
     const defaultExp = manifest?.default_experiment ?? null;
@@ -985,7 +985,7 @@ export function AppsView({
           <button
             type="button"
             onClick={() => {
-              setUriForm(`project://${defaultOrg}/team/dev/new-project`);
+              setUriForm(`project://${defaultOrg}/domain/dev/new-project`);
               setDescForm("");
               setOwnerForm("");
               setDefaultExpForm("");

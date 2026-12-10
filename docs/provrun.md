@@ -94,9 +94,9 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | `--mode strict` or `--mode lenient` | The evidence mode. The default is `lenient` in `dev` and `strict` in every other environment. [What the evidence holds](#what-the-evidence-holds) says what each mode does. |
 | `--bundle-scheme SCHEME` | The provcat scheme that holds run bundles, such as `run`. It takes the place of the run file's `bundle_scheme`. [The bundle](#the-bundle) says more. |
 | `--policy FILE` | The operator's telemetry policy file. The default is the file that `PROVRUN_TELEMETRY_POLICY` names, or else a policy that approves nothing. |
-| `--project URI` | The cataloged project URI (`project://org/team/env/name`) this run belongs to. |
-| `--app URI` | A 5-segment user-facing app URI (`app://org/team/env/proj/app_name`). When `--project` is omitted, provrun derives the parent `project://org/team/env/proj`, reads the app from provcat configuration when registered, validates both in the catalog and records them. |
-| `--profile-pin URI` | A resolved governance profile URI (`profile://org/team/env/name?at=commit:...`) recorded on the run. |
+| `--project URI` | The cataloged project URI (`project://org/domain/env/name`) this run belongs to. |
+| `--app URI` | A 5-segment user-facing app URI (`app://org/domain/env/proj/app_name`). When `--project` is omitted, provrun derives the parent `project://org/domain/env/proj`, reads the app from provcat configuration when registered, validates both in the catalog and records them. |
+| `--profile-pin URI` | A resolved governance profile URI (`profile://org/domain/env/name?at=commit:...`) recorded on the run. |
 | `--parent-run RUN_ID` | The run that started this one. It must be in the same evidence store, and `run_created` records it. |
 | `--mock-response TEXT` | Injects `mock_response` into the agent's `settings` for offline deterministic runs without editing the run file. |
 | `--dry-run` | Validates the run file, backend, model, `prompt://` assets, inputs, skills, project, app, experiment and profile pins through the catalog without running the model or making a run folder, and prints the resolved summary as JSON. |
@@ -287,7 +287,7 @@ A run file has two required sections, and four optional ones:
 - **`telemetry`**, which is optional, narrows the operator's telemetry policy for this run. "Control of library telemetry" below describes it.
 - **`experiment`**, which is optional, is the URI of the experiment that the run belongs to, such as `experiment://acme/risk/dev/credit/revenue`. "Name the experiment" below describes it.
 - **`project`**, which is optional, is the URI of the cataloged project that the run belongs to, such as `project://acme/risk/prod/revenue-assistant`. When a run names `project` with no `experiment` and the project sets `default_experiment`, provrun attaches that experiment.
-- **`app`**, which is optional, names a 5-segment user-facing `app://org/team/env/proj/app_name` instantiation. When `project` is omitted, provrun derives the parent `project://` URI automatically.
+- **`app`**, which is optional, names a 5-segment user-facing `app://org/domain/env/proj/app_name` instantiation. When `project` is omitted, provrun derives the parent `project://` URI automatically.
 
 | Key of the agent spec | Meaning |
 |---|---|
@@ -392,14 +392,14 @@ Then provrun pins the experiment through the run's catalog, so the catalog's che
 
 | Key | Meaning |
 |---|---|
-| `experiment` | The 5-segment `experiment://org/team/env/project/exp_name` URI as the run file wrote it, inherited from the app's or project's `default_experiment`, or resolved to the default experiment (`experiment://<org>/<domain>/<env>/default/default`). |
+| `experiment` | The 5-segment `experiment://org/domain/env/project/exp_name` URI as the run file wrote it, inherited from the app's or project's `default_experiment`, or resolved to the default experiment (`experiment://<org>/<domain>/<env>/default/default`). |
 | `experiment_pin` | The URI pinned to the version, with `?at=commit:...`. |
 | `experiment_sha256` | The SHA-256 of `experiment.yaml` at that pin. |
 | `experiment_project` | Owning 4-segment `project://` URI declared in `experiment.yaml`. |
 | `experiment_type` | Optional freeform compatibility `type` declared in `experiment.yaml`. |
 | `project` | Optional 4-segment `project://` URI of the cataloged project this run belongs to. |
 | `project_sha256` | SHA-256 of the project's canonical manifest in catalog configuration. |
-| `app_instance` | Optional 5-segment `app://org/team/env/project/app_name` URI of a user-facing app. |
+| `app_instance` | Optional 5-segment `app://org/domain/env/project/app_name` URI of a user-facing app. |
 | `app_sha256` | SHA-256 of the app's canonical manifest in catalog configuration when `app_instance` is set. |
 
 A URI with no `?at=` names the newest version, and one with `?at=commit:...` names that version. `prove verify --config` reads the experiment at the run's pin and checks its hash. `prove experiments` lists the experiments that runs name. An experiment that cannot be pinned stops the run before the run folder is made, with `RunSettingError`.
@@ -701,14 +701,14 @@ The stub broker grants a URI if all of these are true:
 
 ## The bundle
 
-If the run file sets `bundle_scheme`, provrun writes the bundle through provcat to `<scheme>://<org>/<domain>/<env>/<run ID>`, and commits it. The scheme must be a logical scheme in the provcat configuration. For example, this scheme puts bundles in a versioned bucket named `runs`:
+If the run file sets `bundle_scheme`, provrun writes the bundle through provcat to `<scheme>://<org>/<domain>/<env>/<project>/<experiment>/<run ID>` (taking `(org, domain, env, project, experiment)` from the resolved experiment URI), and commits it. The scheme must be a logical scheme in the provcat configuration. For example, this scheme puts bundles in a versioned bucket named `runs`:
 
 ```
 schemes:
   run:
-    parts: [org, domain, env]
+    parts: [org, domain, env, project, experiment, run_id]
     rest: path
-    target: "s3://runs/{ref}/{org}/{domain}/{env}/{path}"
+    target: "s3://runs/{ref}/{org}/{domain}/{env}/{project}/{experiment}/{run_id}/{path}"
     ref: main
 ```
 

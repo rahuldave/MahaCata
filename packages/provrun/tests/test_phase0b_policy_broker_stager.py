@@ -49,51 +49,51 @@ def _make_catalog(tmp_path: Path, *, include_experiment: bool = False) -> Catalo
     cfg_path = tmp_path / "catalog.yaml"
     schemes: dict[str, object] = {
         "dataset": {
-            "parts": ["org", "team", "env"],
+            "parts": ["org", "domain", "env"],
             "rest": "path",
-            "target": "local:///datasets/{org}/{team}/{env}/{path}",
+            "target": "local:///datasets/{org}/{domain}/{env}/{path}",
         },
         "model": {
-            "parts": ["org", "team", "env"],
+            "parts": ["org", "domain", "env"],
             "rest": "path",
-            "target": "local:///models/{org}/{team}/{env}/{path}",
+            "target": "local:///models/{org}/{domain}/{env}/{path}",
         },
         "prompt": {
-            "parts": ["org", "team", "env"],
+            "parts": ["org", "domain", "env"],
             "rest": "path",
-            "target": "local:///prompts/{org}/{team}/{env}/{path}",
+            "target": "local:///prompts/{org}/{domain}/{env}/{path}",
         },
         "skill": {
-            "parts": ["org", "team", "env"],
+            "parts": ["org", "domain", "env"],
             "rest": "path",
-            "target": "local:///skills/{org}/{team}/{env}/{path}",
+            "target": "local:///skills/{org}/{domain}/{env}/{path}",
         },
         "profile": {
-            "parts": ["org", "team", "env", "name"],
+            "parts": ["org", "domain", "env", "name"],
             "rest": "path",
-            "target": "local:///profiles/{org}/{team}/{env}/{name}/{path}",
+            "target": "local:///profiles/{org}/{domain}/{env}/{name}/{path}",
         },
         "project": {
-            "parts": ["org", "team", "env", "name"],
+            "parts": ["org", "domain", "env", "name"],
             "rest": "path",
-            "target": "local:///projects/{org}/{team}/{env}/{name}/{path}",
+            "target": "local:///projects/{org}/{domain}/{env}/{name}/{path}",
         },
         "app": {
-            "parts": ["org", "team", "env"],
+            "parts": ["org", "domain", "env"],
             "rest": "path",
-            "target": "local:///apps/{org}/{team}/{env}/{path}",
+            "target": "local:///apps/{org}/{domain}/{env}/{path}",
         },
         "run": {
-            "parts": ["org", "team", "env"],
+            "parts": ["org", "domain", "env"],
             "rest": "path",
-            "target": "local:///runs/{org}/{team}/{env}/{path}",
+            "target": "local:///runs/{org}/{domain}/{env}/{path}",
         },
     }
     if include_experiment:
         schemes["experiment"] = {
-            "parts": ["org", "team", "env", "project", "name"],
+            "parts": ["org", "domain", "env", "project", "name"],
             "rest": "path",
-            "target": "local:///experiments/{org}/{team}/{env}/{project}/{name}/{path}",
+            "target": "local:///experiments/{org}/{domain}/{env}/{project}/{name}/{path}",
         }
     cfg_path.write_text(
         yaml.safe_dump(

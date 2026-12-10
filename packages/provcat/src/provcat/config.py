@@ -144,27 +144,27 @@ def _check_named_uris(
 
 
 def _check_projects(projects: dict, where: str, tenant: str | None = None) -> None:
-    """Validate a projects configuration section (4-segment project://org/team/env/project)."""
+    """Validate a projects configuration section (4-segment project://org/domain/env/project)."""
     _check_named_uris(
         projects,
         where,
         scheme="project",
         label="project",
         required_segments=3,
-        shape="project://org/team/env/project",
+        shape="project://org/domain/env/project",
         tenant=tenant,
     )
 
 
 def _check_apps(apps: dict, where: str, tenant: str | None = None) -> None:
-    """Validate an apps configuration section (5-segment app://org/team/env/project/app_name)."""
+    """Validate an apps configuration section (5-segment app://org/domain/env/project/app_name)."""
     _check_named_uris(
         apps,
         where,
         scheme="app",
         label="app",
         required_segments=4,
-        shape="app://org/team/env/project/app_name",
+        shape="app://org/domain/env/project/app_name",
         tenant=tenant,
         reserved_last=RESERVED_APP_NAMES,
     )

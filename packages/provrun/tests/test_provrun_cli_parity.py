@@ -307,7 +307,7 @@ def test_five_segment_app_without_project_and_legacy_four_segment(
     assert rc_bad == 1
     assert "cannot read the project" in capsys.readouterr().err
 
-    # 4. Legacy 4-segment app://org/team/env/name is rejected cleanly
+    # 4. Legacy 4-segment app://org/domain/env/name is rejected cleanly
     rc_leg = provr_main(
         [
             "--runs",
@@ -323,7 +323,7 @@ def test_five_segment_app_without_project_and_legacy_four_segment(
         ]
     )
     assert rc_leg == 1
-    assert "app://org/team/env/project/app_name" in capsys.readouterr().err
+    assert "app://org/domain/env/project/app_name" in capsys.readouterr().err
 
 
 def test_profile_pin_mock_response_and_dry_run(workspace: dict, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1109,9 +1109,9 @@ def test_project_app_validation_dag_fail_fast_and_gap_fill_isolation(
         _resolve_project_and_app(cat, proj, "app://acme/finance/dev/finqa/web-chat?at=commit:abc")
     with pytest.raises(RunSettingError, match="app://"):
         _resolve_project_and_app(cat, proj, "project://acme/finance/dev/finqa")
-    with pytest.raises(RunSettingError, match="app://org/team/env/project/app_name"):
+    with pytest.raises(RunSettingError, match="app://org/domain/env/project/app_name"):
         _resolve_project_and_app(cat, proj, "app://evil/other/prod/wrong")
-    with pytest.raises(RunSettingError, match="app://org/team/env/project/app_name"):
+    with pytest.raises(RunSettingError, match="app://org/domain/env/project/app_name"):
         _resolve_project_and_app(cat, proj, "app://acme/short")
 
     # 2. DagRunExecutor fails fast on invalid/mismatched --app WITHOUT creating a coordinator row

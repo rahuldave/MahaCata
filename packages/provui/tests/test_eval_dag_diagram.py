@@ -68,9 +68,9 @@ def dag_client(tmp_path: Path) -> tuple[TestClient, Catalog, SqliteStore, str]:
                 "stores": {"local": {"driver": "file", "root": str(store_root)}},
                 "schemes": {
                     "experiment": {
-                        "parts": ["org", "team", "env", "project", "name"],
+                        "parts": ["org", "domain", "env", "project", "name"],
                         "rest": "path",
-                        "target": "local:///{org}/{team}/{env}/experiments/{project}/{name}/{path}",
+                        "target": "local:///{org}/{domain}/{env}/experiments/{project}/{name}/{path}",
                     },
                 },
             }

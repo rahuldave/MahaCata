@@ -59,7 +59,7 @@ def _canonical_project_uri(uri: str) -> str:
     if parsed.selector is not None:
         raise ProveviError(f"{uri}: project URIs must not carry a ?at= selector")
     if not parsed.authority or len(parsed.segments) != 3:
-        raise ProveviError(f"{uri}: a project URI must match project://org/team/env/project")
+        raise ProveviError(f"{uri}: a project URI must match project://org/domain/env/project")
     return str(parsed).rstrip("/")
 
 
@@ -76,7 +76,7 @@ def _check_experiment_uri(uri: Any, label: str) -> str:
     if parsed.selector is not None:
         raise ProveviError(f"a project's {label} must not carry a ?at= selector: {uri!r}")
     if not parsed.authority or len(parsed.segments) != 4:
-        raise ProveviError(f"a project's {label} must match experiment://org/team/env/project/exp_name: {uri!r}")
+        raise ProveviError(f"a project's {label} must match experiment://org/domain/env/project/exp_name: {uri!r}")
     return str(parsed).rstrip("/")
 
 

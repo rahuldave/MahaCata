@@ -16,18 +16,18 @@ schemes:
     rest: path
     target: "local-s3://data/{ref}/{org}/{domain}/{env}/{path}"
     ref: main
-  # run://org/domain/env/path -> the bucket runs, which holds the bundles
+  # run://org/domain/env/project/experiment/run_id -> the bucket runs, which holds the bundles
   run:
-    parts: [org, domain, env]
+    parts: [org, domain, env, project, experiment, run_id]
     rest: path
-    target: "local-s3://runs/{ref}/{org}/{domain}/{env}/{path}"
+    target: "local-s3://runs/{ref}/{org}/{domain}/{env}/{project}/{experiment}/{run_id}/{path}"
     ref: main
-  # experiment://org/team/env/project/name -> a folder in the bucket experiments,
+  # experiment://org/domain/env/project/name -> a folder in the bucket experiments,
   # which holds experiment.yaml; each commit of the folder is a version
   experiment:
-    parts: [org, team, env, project, name]
+    parts: [org, domain, env, project, name]
     rest: path
-    target: "local-s3://experiments/{ref}/{org}/{team}/{env}/{project}/{name}/{path}"
+    target: "local-s3://experiments/{ref}/{org}/{domain}/{env}/{project}/{name}/{path}"
     ref: main
 
 projects:

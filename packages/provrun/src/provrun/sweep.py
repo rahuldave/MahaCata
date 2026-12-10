@@ -472,7 +472,7 @@ class SweepSpec:
             parsed_exp = parse_uri(exp)
             if not parsed_exp.authority or len(parsed_exp.segments) != 4:
                 raise RunFileError(
-                    f"{where}: experiment must be a 5-segment experiment://org/team/env/project/exp_name URI"
+                    f"{where}: experiment must be a 5-segment experiment://org/domain/env/project/exp_name URI"
                 )
         app = doc.get("app")
         if app is not None:
@@ -486,7 +486,7 @@ class SweepSpec:
             if parsed_app.selector is not None or "?" in app:
                 raise RunFileError(f"{where}: app must not carry a ?at= selector")
             if not parsed_app.authority or len(parsed_app.segments) != 4:
-                raise RunFileError(f"{where}: app must be a 5-segment app://org/team/env/project/app_name URI")
+                raise RunFileError(f"{where}: app must be a 5-segment app://org/domain/env/project/app_name URI")
             if parsed_app.segments[-1].lower() in RESERVED_APP_NAMES:
                 raise RunFileError(f"{where}: app uses reserved app name {parsed_app.segments[-1]!r}")
         project = doc.get("project")
@@ -500,7 +500,7 @@ class SweepSpec:
             if parsed_proj.selector is not None or "?" in project:
                 raise RunFileError(f"{where}: project must not carry a ?at= selector")
             if not parsed_proj.authority or len(parsed_proj.segments) != 3:
-                raise RunFileError(f"{where}: project must be a 4-segment project://org/team/env/project URI")
+                raise RunFileError(f"{where}: project must be a 4-segment project://org/domain/env/project URI")
         tel = doc.get("telemetry")
         if tel is not None and not isinstance(tel, dict):
             raise RunFileError(f"{where}: telemetry must be a mapping")

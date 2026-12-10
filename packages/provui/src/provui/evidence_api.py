@@ -52,6 +52,7 @@ from .noun_api import (
     _sanitize_run_row,
     _validate_run_id,
 )
+from .web_guard import _run_resources, authorize_run_resources, can_access_run
 from .worker import _BlockedFileStore, _assert_uri_confined, _is_unrooted_file, _manifest_folder_and_file_uris
 
 __all__ = ["evidence_api_router"]
@@ -428,22 +429,38 @@ def _extract_telemetry_governance(
     }
 
 
-def _collect_child_runs(store: SqliteStore, parent_run_id: str) -> list[dict[str, Any]]:
-    """Return sanitized summaries of runs whose parent_run equals parent_run_id."""
+def _collect_child_runs(
+    store: SqliteStore,
+    parent_run_id: str,
+    *,
+    broker: PermissionBroker | None = None,
+    principal: Principal | None = None,
+) -> list[dict[str, Any]]:
+    """Return sanitized summaries of authorized runs whose parent_run equals parent_run_id."""
     child_ids: list[str] = []
     for rid in store.list_runs():
         if rid == parent_run_id:
             continue
         row = store.run(rid)
         if row is not None and row.get("parent_run") == parent_run_id:
+            if broker is not None and principal is not None:
+                if not can_access_run(broker, principal, rid, store, action="evidence.read"):
+                    continue
             child_ids.append(rid)
     return _load_sanitized_runs(store, reversed(child_ids))
 
 
 def _check_bodies_permission(request: Request, principal: Principal, run_id: str) -> Grant:
-    """Evaluate broker permission for evidence.bodies on run_id."""
+    """Evaluate broker permission for evidence.bodies across canonical run:// and owning resources."""
     broker: PermissionBroker = request.app.state.broker
-    return broker.decide_action(ActionRequest(principal=principal, action="evidence.bodies", resource=run_id))
+    store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+    last_grant: Grant | None = None
+    for res in _run_resources(run_id, store):
+        last_grant = broker.decide_action(ActionRequest(principal=principal, action="evidence.bodies", resource=res))
+        if not last_grant.granted:
+            return last_grant
+    assert last_grant is not None
+    return last_grant
 
 
 def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Evidence endpoints
@@ -463,6 +480,10 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
+        broker: PermissionBroker = request.app.state.broker
+        denied = authorize_run_resources(broker, principal, safe_id, store, action="evidence.read")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
         bodies_grant = _check_bodies_permission(request, principal, safe_id)
         has_bodies = bodies_grant.granted
 
@@ -474,7 +495,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             raw_access = store.access(safe_id)
             record = store.read_run(safe_id)
             run_folder = _safe_run_folder(store, safe_id)
-            child_runs = _collect_child_runs(store, safe_id)
+            child_runs = _collect_child_runs(store, safe_id, broker=broker, principal=principal)
 
             parsed_events: list[EvidenceEvent] = []
             events_out: list[dict[str, Any]] = []
@@ -629,6 +650,9 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
+        denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.bodies")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
         with _domain_errors():
             if store.run(safe_id) is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
@@ -680,6 +704,9 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
+        denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.read")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
         bundle_bytes: bytes | None = None
         target: Path | None = None
         with _domain_errors():
@@ -759,6 +786,9 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
+        denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.verify")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
 
         bundle_uri = body.bundle.strip() if isinstance(body.bundle, str) and body.bundle.strip() else None
         if bundle_uri is not None:
@@ -922,6 +952,9 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
+        denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.export")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
 
         body = payload or MlflowCopyPayload()
         req_level = body.level or server_level
@@ -986,13 +1019,16 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         safe_id = _validate_run_id(run_id)
         if level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            raise HTTPException(status_code=404, detail="no evidence database configured")
+        denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.read")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
         if level == "bodies":
             bodies_grant = _check_bodies_permission(request, principal, safe_id)
             if not bodies_grant.granted:
                 raise AccessForbiddenError(bodies_grant)
-        store: SqliteStore | None = request.app.state.evidence_store
-        if store is None:
-            raise HTTPException(status_code=404, detail="no evidence database configured")
         with _domain_errors():
             if store.run(safe_id) is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")

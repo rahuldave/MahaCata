@@ -231,14 +231,30 @@ def _execution_resources_and_scope(
         if isinstance(rid, str) and rid.strip() and rid.strip() not in all_rids:
             all_rids.append(rid.strip())
 
+    from .web_guard import _run_resources
+
+    fallback_exp: str | None = None
+    for cand in (experiment_uri, meta.get("experiment_uri")):
+        if isinstance(cand, str) and cand.strip():
+            fallback_exp = _normalize_resource_uri(cand, default_scheme="experiment")
+            if fallback_exp:
+                break
+    fallback_ode: tuple[str, str, str] | None = (
+        (scope["org"], scope["domain"], scope["env"]) if all(k in scope for k in ("org", "domain", "env")) else None
+    )
+
     for rid in all_rids:
-        _add(rid)
-        _add(f"run://{rid}")
+        for res in _run_resources(
+            rid,
+            store,
+            fallback_org_domain_env=fallback_ode,
+            fallback_exp_uri=fallback_exp,
+        ):
+            _add(res)
         row = store.run(rid) if store is not None else None
         if row is not None:
             org, domain, env = row.get("org"), row.get("domain"), row.get("env")
             if org and domain and env:
-                _add(f"run://{org}/{domain}/{env}/{rid}")
                 scope.setdefault("org", str(org))
                 scope.setdefault("domain", str(domain))
                 scope.setdefault("env", str(env))
@@ -305,23 +321,10 @@ def _check_handle_access(
 
 
 def _can_read_run(broker: PermissionBroker, principal: Principal, store: SqliteStore, run_id: str, action: str) -> bool:
-    """Check PermissionBroker action on a run's canonical URI and owning experiment/project/app."""
-    row = store.run(run_id)
-    resources: list[str] = [run_id, f"run://{run_id}"]
-    if row is not None:
-        if row.get("org") and row.get("domain") and row.get("env"):
-            resources.append(f"run://{row['org']}/{row['domain']}/{row['env']}/{run_id}")
-        exp_id = row.get("experiment_id")
-        if isinstance(exp_id, str) and exp_id.strip():
-            resources.append(f"experiment://{exp_id.strip().lstrip('/')}")
-        for key in ("project_uri", "app_uri"):
-            val = row.get(key)
-            if isinstance(val, str) and val.strip():
-                resources.append(val.split("?", 1)[0].rstrip("/"))
-    return all(
-        broker.decide_action(ActionRequest(principal=principal, action=action, resource=res)).granted
-        for res in dict.fromkeys(resources)
-    )
+    """Check PermissionBroker action on a run's canonical URI, custom bundle and owning resources."""
+    from .web_guard import can_access_run
+
+    return can_access_run(broker, principal, run_id, store, action=action)
 
 
 def _match_agent_version(versions: list[dict[str, Any]], raw_sha: str, label: str) -> dict[str, Any]:
@@ -1194,6 +1197,11 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
+        from .web_guard import authorize_run_resources
+
+        denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="run.read")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
         with _domain_errors():
             from provrun.spec import build_rerun_spec
 

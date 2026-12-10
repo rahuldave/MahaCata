@@ -438,7 +438,7 @@ export function EvidenceWorkspace({
                   <input
                     value={bundleUri}
                     onChange={(e) => setBundleUri(e.target.value)}
-                    placeholder="Optional external --bundle URI (e.g. run://org/domain/env/run-...)"
+                    placeholder="Optional external --bundle URI (e.g. run://org/domain/env/project/experiment/run-...)"
                     className="min-w-72 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
                   />
                   <label className="flex items-center gap-2 text-slate-300">

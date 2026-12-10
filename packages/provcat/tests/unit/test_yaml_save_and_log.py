@@ -144,7 +144,7 @@ def test_projects_config_section_validation_and_tenants(tmp_path: Path) -> None:
             {"projects": {"project://acme/x/dev/a?at=branch:main": {"kind": "agent"}}},
             "must not carry a \\?at= selector",
         ),
-        ({"projects": {"project://acme": {"kind": "agent"}}}, "must match project://org/team/env/project"),
+        ({"projects": {"project://acme": {"kind": "agent"}}}, "must match project://org/domain/env/project"),
         ({"projects": {"project://acme/x/dev/a": "not-a-dict"}}, "must be a mapping"),
         (
             {"tenants": {"acme": {"projects": {"project://globex/x/dev/a": {"kind": "agent"}}}}},
@@ -170,7 +170,7 @@ def test_projects_config_section_validation_and_tenants(tmp_path: Path) -> None:
             },
             "duplicate project URI",
         ),
-        ({"apps": {"app://acme/risk/prod/legacy4": {"name": "L"}}}, "must match app://org/team/env/project/app_name"),
+        ({"apps": {"app://acme/risk/prod/legacy4": {"name": "L"}}}, "must match app://org/domain/env/project/app_name"),
         ({"apps": {"app://acme/risk/prod/rev/overview": {"name": "Bad"}}}, "reserved name"),
         (
             {"tenants": {"acme": {"apps": {"app://globex/risk/prod/rev/chat": {"name": "Bad"}}}}},
@@ -209,9 +209,9 @@ def test_object_store_and_catalog_log(tmp_path: Path, monkeypatch: pytest.Monkey
             {
                 "schemes": {
                     "app": {
-                        "parts": ["org", "team", "env", "name"],
+                        "parts": ["org", "domain", "env", "name"],
                         "rest": "path",
-                        "target": "s3://demo/{ref}/{org}/{team}/{env}/{name}/{path}",
+                        "target": "s3://demo/{ref}/{org}/{domain}/{env}/{name}/{path}",
                         "ref": "main",
                     }
                 }
@@ -351,15 +351,15 @@ def test_config_delete_impact_tracks_config_backed_apps() -> None:
         "stores": {"local-s3": {"driver": "s3"}},
         "schemes": {
             "experiment": {
-                "parts": ["org", "team", "env", "project", "name"],
+                "parts": ["org", "domain", "env", "project", "name"],
                 "rest": "path",
-                "target": "local-s3://experiments/{ref}/{org}/{team}/{env}/{project}/{name}/{path}",
+                "target": "local-s3://experiments/{ref}/{org}/{domain}/{env}/{project}/{name}/{path}",
                 "ref": "main",
             },
             "profile": {
-                "parts": ["org", "team", "env", "name"],
+                "parts": ["org", "domain", "env", "name"],
                 "rest": "path",
-                "target": "local-s3://profiles/{ref}/{org}/{team}/{env}/{name}/{path}",
+                "target": "local-s3://profiles/{ref}/{org}/{domain}/{env}/{name}/{path}",
                 "ref": "main",
             },
         },

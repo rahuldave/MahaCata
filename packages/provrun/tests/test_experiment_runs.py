@@ -17,9 +17,9 @@ from provrun.spec import AgentSpec, InputSpec
 EXP = "experiment://acme/risk/dev/credit/q"
 SCHEMES = {
     "experiment": {
-        "parts": ["org", "team", "env", "project", "name"],
+        "parts": ["org", "domain", "env", "project", "name"],
         "rest": "path",
-        "target": "s3://exps/{ref}/{org}/{team}/{env}/{project}/{name}/{path}",
+        "target": "s3://exps/{ref}/{org}/{domain}/{env}/{project}/{name}/{path}",
         "ref": "main",
     }
 }
@@ -116,7 +116,7 @@ def test_an_experiment_in_a_store_with_no_commits_stops_the_run_before_it_starts
     # A folder on this machine keeps no versions, so an experiment there cannot be pinned.
     loose = {
         "experiment": {
-            "parts": ["org", "team", "env", "project", "name"],
+            "parts": ["org", "domain", "env", "project", "name"],
             "rest": "path",
             "target": f"file://{tmp_path}/exps/{{org}}/{{name}}/{{path}}",
         }
@@ -716,7 +716,7 @@ def test_project_default_experiment_canary_and_cli(tmp_path, docs, catalog, runs
     # 3. Unknown project, legacy 4-segment app://, and mismatched experiment.project raise RunSettingError.
     with pytest.raises(RunSettingError, match="cannot read the project"):
         run_file_sync(rf, catalog=proj_cat, runs_root=runs, store=store, project="project://acme/risk/dev/missing")
-    with pytest.raises(RunSettingError, match="app://org/team/env/project/app_name"):
+    with pytest.raises(RunSettingError, match="app://org/domain/env/project/app_name"):
         run_file_sync(
             rf, catalog=proj_cat, runs_root=runs, store=store, project=None, app="app://acme/risk/dev/legacy-four"
         )

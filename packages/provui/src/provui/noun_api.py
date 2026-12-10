@@ -33,6 +33,7 @@ from .catalog_api import (
 from .errors import AccessForbiddenError
 from .guard import api_router, current_grant, current_principal, from_path, require
 from .identity import Principal
+from .web_guard import authorize_run_resources, can_access_run
 
 __all__ = ["noun_api_router"]
 
@@ -120,7 +121,7 @@ def _canonical_app_instance_uri(uri: str) -> str:
     if parsed.selector is not None:
         raise ProveviError(f"{uri}: app URIs must not carry a ?at= selector")
     if not parsed.authority or len(parsed.segments) != 4:
-        raise ProveviError(f"{uri}: an app URI must be app://org/team/env/project/app_name")
+        raise ProveviError(f"{uri}: an app URI must be app://org/domain/env/project/app_name")
     return str(parsed)
 
 
@@ -155,6 +156,38 @@ def _load_sanitized_runs(store: SqliteStore, run_ids: Iterable[str]) -> list[dic
         row = store.run(rid)
         if row is not None:
             out.append(_sanitize_run_row(row))
+    return out
+
+
+def _visible_first_run(
+    raw_first_run: Any,
+    *,
+    broker: PermissionBroker,
+    principal: Principal,
+    store: SqliteStore,
+) -> str | None:
+    """Return raw_first_run only when the principal has run.read on its canonical resources, else None."""
+    if not isinstance(raw_first_run, str) or not raw_first_run:
+        return None
+    return raw_first_run if can_access_run(broker, principal, raw_first_run, store, action="run.read") else None
+
+
+def _redact_experiment_summary(
+    row: Mapping[str, Any],
+    *,
+    broker: PermissionBroker,
+    principal: Principal,
+    store: SqliteStore,
+) -> dict[str, Any]:
+    """Redact denied first_run and recompute authorized run counts on one SQLite experiment summary row."""
+    out = dict(row)
+    canon_u = _normalize_exp_uri(str(out["uri"]))
+    out["first_run"] = _visible_first_run(out.get("first_run"), broker=broker, principal=principal, store=store)
+    out["runs"] = sum(
+        1
+        for rid in store.runs_of_experiment(canon_u)
+        if can_access_run(broker, principal, rid, store, action="run.read")
+    )
     return out
 
 
@@ -238,6 +271,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
     async def project_runs(
         request: Request,
         uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """List experiments and runs belonging to one cataloged project."""
@@ -252,9 +286,20 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 "runs": [],
                 "grant_id": grant.id,
             }
+        broker: PermissionBroker = request.app.state.broker
         with _domain_errors():
-            exps = store.experiments(project=canon)
-            run_ids = store.runs_of_project(canon)
+            exps = [
+                _redact_experiment_summary(e, broker=broker, principal=principal, store=store)
+                for e in store.experiments(project=canon)
+                if broker.decide_action(
+                    ActionRequest(principal=principal, action="run.read", resource=_normalize_exp_uri(str(e["uri"])))
+                ).granted
+            ]
+            run_ids = [
+                rid
+                for rid in store.runs_of_project(canon)
+                if can_access_run(broker, principal, rid, store, action="run.read")
+            ]
             runs = _load_sanitized_runs(store, reversed(run_ids))
         return {
             "uri": canon,
@@ -303,7 +348,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                         ActionRequest(principal=principal, action="run.read", resource=canon_u)
                     ).granted:
                         continue
-                    by_uri[canon_u] = dict(row)
+                    by_uri[canon_u] = _redact_experiment_summary(row, broker=broker, principal=principal, store=store)
 
         if has_catalog:
             can_browse = broker.decide_action(
@@ -451,7 +496,9 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                         if (clean_proj and other_owner == clean_proj) or (
                             exp_obj.type and other.get("type") == exp_obj.type
                         ):
-                            comparable_cat.append(other)
+                            comparable_cat.append(
+                                _redact_experiment_summary(other, broker=broker, principal=principal, store=store)
+                            )
             return {
                 "experiment": {
                     "id": canon_uri.removeprefix(_SAFE_EXP_PREFIX),
@@ -485,7 +532,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         assert store is not None
         with _domain_errors():
             comparable = [
-                other
+                _redact_experiment_summary(other, broker=broker, principal=principal, store=store)
                 for other in store.comparable_experiments(canon_uri)
                 if broker.decide_action(
                     ActionRequest(
@@ -498,7 +545,11 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
             versions_out: list[dict[str, Any]] = []
             all_run_ids: list[str] = []
             for ver in detail.get("versions") or []:
-                v_runs = list(ver.get("runs") or [])
+                v_runs = [
+                    rid
+                    for rid in (ver.get("runs") or [])
+                    if can_access_run(broker, principal, rid, store, action="run.read")
+                ]
                 all_run_ids.extend(v_runs)
                 versions_out.append(
                     {
@@ -507,13 +558,18 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                         "project": ver.get("project") or ver.get("app"),
                         "app": ver.get("app"),
                         "type": ver.get("type"),
-                        "first_run": ver.get("first_run"),
+                        "first_run": _visible_first_run(
+                            ver.get("first_run"), broker=broker, principal=principal, store=store
+                        ),
                         "created_at": ver.get("created_at"),
                         "run_count": len(v_runs),
                         "runs": _load_sanitized_runs(store, reversed(v_runs)),
                     }
                 )
             runs_out = _load_sanitized_runs(store, reversed(all_run_ids))
+            detail_first_run = _visible_first_run(
+                detail.get("first_run"), broker=broker, principal=principal, store=store
+            )
 
         manifest: dict[str, Any] | None = None
         latest_pin: str | None = None
@@ -534,7 +590,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 "project": detail.get("project") or detail.get("app"),
                 "app": detail.get("app"),
                 "type": detail.get("type"),
-                "first_run": detail.get("first_run"),
+                "first_run": detail_first_run,
                 "created_at": detail.get("created_at"),
                 "latest_pin": latest_pin,
                 "manifest": manifest,
@@ -564,12 +620,22 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
             if not item_grant.granted:
                 raise AccessForbiddenError(item_grant)
         with _domain_errors():
-            run_ids = store.runs_of_experiments(normalized)
+            run_ids = [
+                rid
+                for rid in store.runs_of_experiments(normalized)
+                if can_access_run(broker, principal, rid, store, action="run.read")
+            ]
             exp_details: list[dict[str, Any]] = []
             for exp_uri in normalized:
                 rec = store.experiment(exp_uri)
                 if rec is None:
                     raise HTTPException(status_code=404, detail=f"no experiment {exp_uri} in evidence store")
+                allowed_count = sum(
+                    1
+                    for v in (rec.get("versions") or [])
+                    for rid in (v.get("runs") or [])
+                    if can_access_run(broker, principal, rid, store, action="run.read")
+                )
                 exp_details.append(
                     {
                         "id": rec["id"],
@@ -577,7 +643,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                         "app": rec.get("app"),
                         "type": rec.get("type"),
                         "version_count": len(rec.get("versions") or []),
-                        "run_count": sum(len(v.get("runs") or []) for v in rec.get("versions") or []),
+                        "run_count": allowed_count,
                     }
                 )
             runs_out = _load_sanitized_runs(store, run_ids)
@@ -598,12 +664,14 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         agent: str | None = Query(default=None),
         status: str | None = Query(default=None),
         limit: int = Query(default=100, ge=1, le=500),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """List runs from SQLite with optional project, app, experiment, agent and status filters."""
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             return {"configured": False, "runs": [], "total": 0, "grant_id": grant.id}
+        broker: PermissionBroker = request.app.state.broker
         with _domain_errors():
             candidate_sets: list[set[str]] = []
             if project:
@@ -620,6 +688,9 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 filtered_ids = [rid for rid in all_ids if rid in allowed]
             else:
                 filtered_ids = all_ids
+            filtered_ids = [
+                rid for rid in filtered_ids if can_access_run(broker, principal, rid, store, action="run.read")
+            ]
             rows = _load_sanitized_runs(store, reversed(filtered_ids))
             if status:
                 rows = [r for r in rows if r.get("status") == status]
@@ -632,6 +703,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
     async def show_run(
         run_id: str,
         request: Request,
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """Inspect one run's metadata, inputs, access decisions and usage-level event timeline."""
@@ -639,6 +711,9 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
+        denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.read")
+        if denied is not None:
+            raise AccessForbiddenError(denied)
         with _domain_errors():
             row = store.run(safe_id)
             if row is None:

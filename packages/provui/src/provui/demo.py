@@ -175,16 +175,16 @@ def seed_demo(
                     "tenant": "org",
                 },
                 "experiment": {
-                    "parts": ["org", "team", "env", "project", "name"],
+                    "parts": ["org", "domain", "env", "project", "name"],
                     "rest": "path",
-                    "target": f"s3-demo://{exp_bucket}/{{ref}}/{{team}}/{{env}}/{{project}}/{{name}}/{{path}}",
+                    "target": f"s3-demo://{exp_bucket}/{{ref}}/{{domain}}/{{env}}/{{project}}/{{name}}/{{path}}",
                     "ref": "main",
                     "tenant": "org",
                 },
                 "run": {
-                    "parts": ["org", "domain", "env"],
+                    "parts": ["org", "domain", "env", "project", "experiment", "run_id"],
                     "rest": "path",
-                    "target": f"s3-demo://{run_bucket}/{{ref}}/{{domain}}/{{env}}/{{path}}",
+                    "target": f"s3-demo://{run_bucket}/{{ref}}/{{domain}}/{{env}}/{{project}}/{{experiment}}/{{run_id}}/{{path}}",
                     "ref": "main",
                     "tenant": "org",
                 },
@@ -419,7 +419,7 @@ def seed_demo(
 
         tour_exp_links: list[tuple[str, str, str, str]] = []
         for entry in list_tours():
-            t_uri = tour_project_uri(entry, org=org, team="tours", env=env)
+            t_uri = tour_project_uri(entry, org=org, domain="tours", env=env)
             base_manifest = tour_to_project_manifest(entry, owner=org)
             default_exp: str | None = None
             if entry.id in _TOUR_EXPERIMENTS:

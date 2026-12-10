@@ -197,5 +197,5 @@ def test_projects_and_apps_round_trip_through_etcd(etcd, tmp_path):
         "app://mahacata/tours/dev/provcat/cli",
         "app://acme/risk/prod/revenue/chat",
     }
-    with pytest.raises(ConfigError, match="must match app://org/team/env/project/app_name"):
+    with pytest.raises(ConfigError, match="must match app://org/domain/env/project/app_name"):
         src.save({"apps": {"app://mahacata/tours/dev/provcat": {"name": "Legacy 4-seg"}}})
