@@ -95,7 +95,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | `--bundle-scheme SCHEME` | The provcat scheme that holds run bundles, such as `run`. It takes the place of the run file's `bundle_scheme`. [The bundle](#the-bundle) says more. |
 | `--policy FILE` | The operator's telemetry policy file. The default is the file that `PROVRUN_TELEMETRY_POLICY` names, or else a policy that approves nothing. |
 | `--project URI` | The cataloged project URI (`project://org/team/env/name`) this run belongs to. |
-| `--app URI` | A 5-segment user-facing app URI (`app://org/team/env/proj/app_name`). When `--project` is omitted, provrun derives the parent `project://org/team/env/proj` (preferring `store.app(app)` in SQLite), validates it in the catalog and records both. |
+| `--app URI` | A 5-segment user-facing app URI (`app://org/team/env/proj/app_name`). When `--project` is omitted, provrun derives the parent `project://org/team/env/proj`, reads the app from provcat configuration when registered, validates both in the catalog and records them. |
 | `--profile-pin URI` | A resolved governance profile URI (`profile://org/team/env/name?at=commit:...`) recorded on the run. |
 | `--parent-run RUN_ID` | The run that started this one. It must be in the same evidence store, and `run_created` records it. |
 | `--mock-response TEXT` | Injects `mock_response` into the agent's `settings` for offline deterministic runs without editing the run file. |
@@ -392,16 +392,19 @@ Then provrun pins the experiment through the run's catalog, so the catalog's che
 
 | Key | Meaning |
 |---|---|
-| `experiment` | The URI as the run file wrote it (or inherited from the project's `default_experiment`). |
+| `experiment` | The 5-segment `experiment://org/team/env/project/exp_name` URI as the run file wrote it, inherited from the app's or project's `default_experiment`, or resolved to the default experiment (`experiment://<org>/<domain>/<env>/default/default`). |
 | `experiment_pin` | The URI pinned to the version, with `?at=commit:...`. |
 | `experiment_sha256` | The SHA-256 of `experiment.yaml` at that pin. |
-| `experiment_project` | Optional `project://` URI declared in `experiment.yaml`. |
+| `experiment_project` | Owning 4-segment `project://` URI declared in `experiment.yaml`. |
 | `experiment_type` | Optional freeform compatibility `type` declared in `experiment.yaml`. |
-| `project` | Optional `project://` URI of the cataloged project this run belongs to. |
+| `project` | Optional 4-segment `project://` URI of the cataloged project this run belongs to. |
 | `project_sha256` | SHA-256 of the project's canonical manifest in catalog configuration. |
 | `app_instance` | Optional 5-segment `app://org/team/env/project/app_name` URI of a user-facing app. |
+| `app_sha256` | SHA-256 of the app's canonical manifest in catalog configuration when `app_instance` is set. |
 
-A URI with no `?at=` names the newest version, and one with `?at=commit:...` names that version. `prove verify --config` reads the experiment at the run's pin and checks its hash. `prove experiments` lists the experiments that runs name. An experiment that cannot be pinned stops the run before the run folder is made, with `RunSettingError`. A store with no commits, such as a folder on this machine, cannot pin one. [Step 15 of the tour](provrun-tour.md#step-15-name-the-experiment-a-run-belongs-to) runs one experiment at two versions.
+A URI with no `?at=` names the newest version, and one with `?at=commit:...` names that version. `prove verify --config` reads the experiment at the run's pin and checks its hash. `prove experiments` lists the experiments that runs name. An experiment that cannot be pinned stops the run before the run folder is made, with `RunSettingError`.
+
+An unrooted `file` store (or a rooted `file` store with `versioned: false`) has no commits and cannot pin one, while a rooted `file` store (`versioned: true`, the default) commits folders under `.provcat/` and pins them normally. [Step 15 of the tour](provrun-tour.md#step-15-name-the-experiment-a-run-belongs-to) runs one experiment at two versions. See [Nouns and URIs](nouns-and-uris.md) for full precedence rules.
 
 A run that another run starts names its parent. `run_agent(..., parent_run=parent.run_id)`, the same argument to `run_file` or `start_run`, or `provr run run.yaml --parent-run RUN_ID`, records `parent_run` in `run_created`. Without it, `run_created` has no `parent_run`.
 
@@ -711,7 +714,7 @@ schemes:
 
 provrun prints the pinned URI of the commit. Another run can commit the same branch first and take in this bundle. Then provrun reads the newest commit, and accepts it if it holds this bundle.
 
-If the store for bundles is `file`, which has no commits, provrun writes the bundle and says that it is not pinned. A bucket for bundles must have versioning on. Otherwise the commit fails, and so does the bundle. If the bundle cannot be written or committed, a strict run fails, and a lenient run warns.
+If the store for bundles is an unrooted `file` store (or a rooted `file` store with `versioned: false`), which has no commits, provrun writes the bundle and says that it is not pinned. A rooted `file` store (`versioned: true`, the default) commits the bundle under `.provcat/` and returns a pinned `?at=commit:<sha256>` URI. A bucket for bundles must have versioning on. Otherwise the commit fails, and so does the bundle. If the bundle cannot be written or committed, a strict run fails, and a lenient run warns.
 
 ## Known limits
 

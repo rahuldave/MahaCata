@@ -113,11 +113,33 @@ def _dry_run_preflight(
 
     eff_project = project if project is not None else rf.project
     eff_app = app if app is not None else rf.app
-    project_record, app_instance_uri = _resolve_project_and_app(catalog, store, eff_project, eff_app)
+    project_record, app_record, app_instance_uri = _resolve_project_and_app(catalog, eff_project, eff_app)
 
     eff_exp = rf.experiment
-    if eff_exp is None and project_record is not None and project_record.project.default_experiment is not None:
-        eff_exp = project_record.project.default_experiment
+    if eff_exp is None:
+        if app_record is not None and app_record.app.default_experiment is not None:
+            eff_exp = app_record.app.default_experiment
+        elif project_record is not None and project_record.project.default_experiment is not None:
+            eff_exp = project_record.project.default_experiment
+        elif project_record is not None:
+            raise RunSettingError(
+                f"project {project_record.uri} has no default_experiment; "
+                "pass experiment or configure default_experiment on the project or app"
+            )
+        elif catalog.resolver.handles("experiment"):
+            from provevi import read_project as _read_proj
+
+            default_proj_uri = f"project://{s.org}/{s.domain}/{s.env}/default"
+            default_exp_uri = f"experiment://{s.org}/{s.domain}/{s.env}/default/default"
+            try:
+                default_proj_rec = _read_proj(catalog, default_proj_uri)
+            except (ProveviError, ProvcatError):
+                default_proj_rec = None
+            if default_proj_rec is not None:
+                project_record = default_proj_rec
+                eff_exp = default_proj_rec.project.default_experiment or default_exp_uri
+            else:
+                eff_exp = default_exp_uri
     exp_pin: str | None = None
     exp_sha256: str | None = None
     if eff_exp is not None:
@@ -977,14 +999,20 @@ def cmd_judge(args) -> int:
 
     target_runs: list[str] = list(args.run_ids or [])
     if args.experiment:
-        for rid in store.runs_of_experiment(args.experiment):
+        exp_rids = store.runs_of_experiment(args.experiment)
+        judge_run_ids: set[str] = set()
+        for rid in exp_rids:
+            for asmt in store.assessments(target_kind="run", target_id=rid):
+                meta = asmt.get("metadata")
+                if isinstance(meta, dict) and isinstance(meta.get("judge_run_id"), str):
+                    judge_run_ids.add(meta["judge_run_id"])
+        for rid in exp_rids:
             row = store.run(rid)
-            if (
-                row is not None
-                and row.get("status") == "completed"
-                and row.get("run_kind") != "dag"
-                and rid not in target_runs
-            ):
+            if row is None or row.get("status") != "completed" or row.get("run_kind") in ("dag", "judge"):
+                continue
+            if rid in judge_run_ids:
+                continue
+            if rid not in target_runs:
                 target_runs.append(rid)
     if not target_runs:
         raise ProveviError("provr judge needs at least one run ID or --experiment with completed runs")

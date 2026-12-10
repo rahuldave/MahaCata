@@ -10,8 +10,8 @@ import yaml
 from fastapi.testclient import TestClient
 from moto.server import ThreadedMotoServer
 
-from provcat import Catalog, YamlConfig
-from provevi import EvidenceEvent, SqliteStore, now, sha256_bytes
+from provcat import Catalog, EmptyConfig, YamlConfig
+from provevi import AppManifest, EvidenceEvent, SqliteStore, now, read_app, sha256_bytes, write_app
 from provui import (
     AllowAllBroker,
     PasswordFileAuthProvider,
@@ -119,7 +119,7 @@ def env5c3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
                     "backend": "litellm",
                     "project": "project://acme/risk/dev/credit-qa",
                     "app_instance": "app://acme/risk/dev/credit-qa/portal",
-                    "profile_pin": w_store.app("app://acme/risk/dev/credit-qa/portal")["profile_pin"],
+                    "profile_pin": read_app(cat, "app://acme/risk/dev/credit-qa/portal").app.profile_pin,
                     "experiment": "experiment://acme/risk/dev/credit-qa/baseline",
                     "experiment_pin": "experiment://acme/risk/dev/credit-qa/baseline?at=commit:c1",
                     "experiment_sha256": "a" * 64,
@@ -1197,7 +1197,7 @@ def test_phase5c3_unit_helpers_coverage(tmp_path: Path, monkeypatch: pytest.Monk
     assert asyncio.run(cat_mod._agents_list_resource(req_none)) == "agent://*"  # type: ignore[arg-type]
 
     # _discover_manifest_folders edge cases: .provcat, non-folder child, tenant filter, dup root, cap truncation
-    (tmp_path / "models" / ".provcat").mkdir()
+    (tmp_path / "models" / ".provcat").mkdir(exist_ok=True)
     (tmp_path / "models" / "stray-file.txt").write_text("x", encoding="utf-8")
     (tmp_path / "models" / "other-org" / "eval" / "dev" / "openai" / "m2").mkdir(parents=True)
     (tmp_path / "models" / "other-org" / "eval" / "dev" / "openai" / "m2" / "model.yaml").write_text(
@@ -1300,8 +1300,12 @@ def test_phase5c3_unit_helpers_coverage(tmp_path: Path, monkeypatch: pytest.Monk
         def log(self, *args: Any, **kwargs: Any) -> list[Any]:
             return []
 
+    from provcat.stores.local import LocalStore
+
     local_st = cat.stores["s-models"]
-    assert cat_mod._list_commits_if_supported(cat, local_st, m_uri) == []
+    assert len(cat_mod._list_commits_if_supported(cat, local_st, m_uri)) == 1
+    unver_st = LocalStore("s-unver", {"root": str(tmp_path / "models"), "versioned": False})
+    assert cat_mod._list_commits_if_supported(cat, unver_st, m_uri) == []
     fake_log_st = _LogStore("s3-fake", {})
     monkeypatch.setattr(cat, "log", lambda *_a, **_k: (_ for _ in ()).throw(NotFound("no commits")))
     assert cat_mod._list_commits_if_supported(cat, fake_log_st, m_uri) == []
@@ -1388,7 +1392,7 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
         ),
         encoding="utf-8",
     )
-    source = YamlConfig(cfg_path)
+    source = YamlConfig(cfg_path, writable=True)
     cat = Catalog.open(source, cache_root=tmp_path / "cache")
 
     # Seed valid & broken manifests
@@ -1457,39 +1461,26 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
         ),
     )
 
-    # Seed SQLite evidence store with pinned_model_id run, corrupted run_created JSON, and apps
-    db_path = tmp_path / "evidence.db"
-    w_store = SqliteStore(db_path, create=True)
-    w_store.upsert_app(
+    # Seed config-backed apps and SQLite evidence store with pinned_model_id run + corrupted run_created JSON
+    write_app(
+        cat,
         "app://acme/risk/dev/p1/portal",
-        "project://acme/risk/dev/p1",
-        name="P1 Portal",
-        profile_uri=p_child,
-        status="active",
+        AppManifest(name="P1 Portal", profile_uri=p_child, status="active"),
     )
-    w_store.upsert_app(
+    write_app(
+        cat,
         "app://acme/risk/dev/p1/broken-prof",
-        "project://acme/risk/dev/p1",
-        name="Broken Prof App",
-        profile_uri=p_broken_parent,
-        status="draft",
+        AppManifest(name="Broken Prof App", profile_uri=p_broken_parent, status="draft"),
     )
-    w_store.upsert_app(
+    write_app(
+        cat,
         "app://acme/risk/dev/legacy-proj/portal",
-        "project://acme/risk/dev/legacy-proj",
-        name="Legacy Proj Portal",
-        status="active",
+        AppManifest(name="Legacy Proj Portal", status="active"),
     )
-    # Manually insert a mismatched project_uri row to test legacy actual_proj deny checks
     import sqlite3
 
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            "INSERT INTO provevi_apps (app_uri, project_uri, name, description, owner, profile_uri, profile_pin, "
-            "surfaces_json, entrypoints_json, status, created_at, updated_at) VALUES (?, ?, ?, '', '', NULL, NULL, "
-            "'[]', '[]', 'draft', ?, ?)",
-            ("app://acme/risk/dev/p1/legacy-row", "project://acme/other/dev/legacy", "Legacy", now(), now()),
-        )
+    db_path = tmp_path / "evidence.db"
+    w_store = SqliteStore(db_path, create=True)
     # Seed a run with pinned_model_id match + a corrupted run_created row
     rf = tmp_path / "runs" / "run-20261201T000001Z-pinned01" / "evidence"
     rf.mkdir(parents=True)
@@ -1658,11 +1649,16 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
         == 404
     )
 
-    # No-evidence-store client -> 503 on show_project_app, 404 on diff_agent_versions
+    # No-evidence-store client: show_project_app reads provcat config (runs=[]); EmptyConfig -> 404; diff -> 404
     app_no_db = create_app(auth_provider=auth, catalog_source=source, catalog_cache=tmp_path / "cache")
     c_nodb = TestClient(app_no_db)
     _login(c_nodb)
-    assert c_nodb.get("/api/v1/projects/apps/show", params={"uri": "app://acme/risk/dev/p1/portal"}).status_code == 503
+    r_nodb_app = c_nodb.get("/api/v1/projects/apps/show", params={"uri": "app://acme/risk/dev/p1/portal"})
+    assert r_nodb_app.status_code == 200 and r_nodb_app.json()["runs"] == []
+    app_empty = create_app(auth_provider=auth, catalog_source=EmptyConfig(), catalog_cache=tmp_path / "cache")
+    c_empty = TestClient(app_empty)
+    _login(c_empty)
+    assert c_empty.get("/api/v1/projects/apps/show", params={"uri": "app://acme/risk/dev/p1/portal"}).status_code == 404
     assert (
         c_nodb.get(
             "/api/v1/agents/diff",
@@ -1671,13 +1667,12 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
         == 404
     )
 
-    # Selective-deny client exercising every secondary file/parent/ancestor/legacy broker deny branch!
+    # Selective-deny client exercising every secondary file/parent/ancestor broker deny branch!
     deny_broker = _SelectiveDenyBroker(
         [
             ("catalog.read", "project://acme/risk/dev/legacy-proj"),
+            ("catalog.delete", "project://acme/risk/dev/legacy-proj"),
             ("catalog.read", "project://acme/risk/dev/denied-p"),
-            ("catalog.read", "project://acme/other/dev/legacy"),
-            ("catalog.delete", "project://acme/other/dev/legacy"),
             ("catalog.read", f"{m_ok}/model.yaml"),
             ("catalog.write", f"{m_ok}/model.yaml"),
             ("catalog.read", f"{ag_ok}/agent.yaml"),
@@ -1742,8 +1737,20 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
         == 403
     )
     assert c_d.get("/api/v1/projects/apps/show", params={"uri": "app://acme/risk/dev/denied-p/x"}).status_code == 403
-    assert c_d.get("/api/v1/projects/apps/show", params={"uri": "app://acme/risk/dev/p1/legacy-row"}).status_code == 403
-    assert c_d.delete("/api/v1/projects/apps", params={"uri": "app://acme/risk/dev/p1/legacy-row"}).status_code == 403
+    assert (
+        c_d.delete("/api/v1/projects/apps", params={"uri": "app://acme/risk/dev/legacy-proj/portal"}).status_code == 403
+    )
+    assert (
+        c.post(
+            "/api/v1/projects/apps",
+            json={
+                "app_uri": "app://acme/risk/dev/p1/mismatched",
+                "project_uri": "project://acme/other/dev/legacy",
+                "name": "Mismatched",
+            },
+        ).status_code
+        == 400
+    )
     # Ancestor profile denied -> inline redaction in show_project_app!
     r_anc_red = c_d.get("/api/v1/projects/apps/show", params={"uri": "app://acme/risk/dev/p1/portal"})
     assert r_anc_red.status_code == 200 and r_anc_red.json()["profile"]["status"] == "redacted"

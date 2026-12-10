@@ -58,13 +58,13 @@ def _canonical_project_uri(uri: str) -> str:
         raise ProveviError(f"{uri!r} is not a valid project URI: {exc}") from exc
     if parsed.selector is not None:
         raise ProveviError(f"{uri}: project URIs must not carry a ?at= selector")
-    if not parsed.authority or not parsed.segments:
-        raise ProveviError(f"{uri}: a project URI must include an org and name")
-    return str(parsed)
+    if not parsed.authority or len(parsed.segments) != 3:
+        raise ProveviError(f"{uri}: a project URI must match project://org/team/env/project")
+    return str(parsed).rstrip("/")
 
 
 def _check_experiment_uri(uri: Any, label: str) -> str:
-    """Validate one experiment:// URI (no selector) referenced by a ProjectManifest."""
+    """Validate one 5-segment experiment:// URI (no selector) referenced by a ProjectManifest or AppManifest."""
     from provcat import UriError, parse
 
     if not isinstance(uri, str) or not uri.startswith("experiment://"):
@@ -75,9 +75,9 @@ def _check_experiment_uri(uri: Any, label: str) -> str:
         raise ProveviError(f"a project's {label} is not a valid URI: {exc}") from exc
     if parsed.selector is not None:
         raise ProveviError(f"a project's {label} must not carry a ?at= selector: {uri!r}")
-    if not parsed.authority or not parsed.segments:
-        raise ProveviError(f"a project's {label} must include an org and name: {uri!r}")
-    return str(parsed)
+    if not parsed.authority or len(parsed.segments) != 4:
+        raise ProveviError(f"a project's {label} must match experiment://org/team/env/project/exp_name: {uri!r}")
+    return str(parsed).rstrip("/")
 
 
 def _check_text_sequence(values: Any, name: str) -> tuple[str, ...]:
@@ -346,20 +346,31 @@ def write_project(
     canon = _canonical_project_uri(uri)
     if not isinstance(project, ProjectManifest):
         raise ProveviError("project must be a ProjectManifest")
+    from .experiments import project_of_experiment
+
+    for label, exp_uri in (
+        ([("default_experiment", project.default_experiment)] if project.default_experiment else [])
+        + [("canary_experiments", u) for u in project.canary_experiments]
+        + [("experiments", u) for u in project.experiments]
+    ):
+        exp_proj = project_of_experiment(exp_uri)
+        if exp_proj != canon:
+            raise ProveviError(f"{canon}: {label} {exp_uri!r} belongs to {exp_proj!r}, not {canon!r}")
     cfg_source = _config_source_of(source)
     if isinstance(source, Catalog) and source.tenant is not None:
         if tenant is not None and tenant != source.tenant:
             raise ProveviError(f"catalog for tenant {source.tenant!r} cannot write projects for {tenant!r}")
         tenant = source.tenant
-    updated = copy.deepcopy(cfg_source.raw())
-    existing_owner = _project_owner(updated, canon)
-    target_owner = existing_owner if tenant is None and existing_owner is not None else tenant
-    container = _bucket(updated, target_owner)
-    projects_map = container.setdefault("projects", {})
-    for old_key in [k for k in list(projects_map) if _safe_canon(k) == canon and k != canon]:
-        del projects_map[old_key]
-    projects_map[canon] = project.to_dict()
-    cfg_source.save(updated)
+    with cfg_source.locked():
+        updated = copy.deepcopy(cfg_source.raw())
+        existing_owner = _project_owner(updated, canon)
+        target_owner = existing_owner if tenant is None and existing_owner is not None else tenant
+        container = _bucket(updated, target_owner)
+        projects_map = container.setdefault("projects", {})
+        for old_key in [k for k in list(projects_map) if _safe_canon(k) == canon and k != canon]:
+            del projects_map[old_key]
+        projects_map[canon] = project.to_dict()
+        cfg_source.save(updated)
     if isinstance(source, Catalog):
         source.config = cfg_source.load(source.tenant)
     return ProjectRecord(canon, project.digest(), project, tenant=target_owner)
@@ -380,34 +391,35 @@ def delete_project(
         if tenant is not None and tenant != source.tenant:
             raise ProveviError(f"catalog for tenant {source.tenant!r} cannot delete projects for {tenant!r}")
         tenant = source.tenant
-    updated = copy.deepcopy(cfg_source.raw())
-    if tenant is not None:
-        if tenant == "admin":
-            container = updated.get("admin")
+    with cfg_source.locked():
+        updated = copy.deepcopy(cfg_source.raw())
+        if tenant is not None:
+            if tenant == "admin":
+                container = updated.get("admin")
+            else:
+                container = (updated.get("tenants") or {}).get(tenant)
+            containers = [container] if isinstance(container, dict) else []
         else:
-            container = (updated.get("tenants") or {}).get(tenant)
-        containers = [container] if isinstance(container, dict) else []
-    else:
-        containers = [updated]
-        if isinstance(updated.get("admin"), dict):
-            containers.append(updated["admin"])
-        for part in (updated.get("tenants") or {}).values():
-            if isinstance(part, dict):
-                containers.append(part)
+            containers = [updated]
+            if isinstance(updated.get("admin"), dict):
+                containers.append(updated["admin"])
+            for part in (updated.get("tenants") or {}).values():
+                if isinstance(part, dict):
+                    containers.append(part)
 
-    removed = False
-    for container in containers:
-        proj_map = container.get("projects")
-        if not isinstance(proj_map, dict):
-            continue
-        for key in [k for k in list(proj_map) if _safe_canon(k) == canon]:
-            del proj_map[key]
-            removed = True
-        if not proj_map and "projects" in container:
-            del container["projects"]
-    if not removed:
-        raise ProveviError(f"no project {canon} in catalog configuration")
-    cfg_source.save(updated)
+        removed = False
+        for container in containers:
+            proj_map = container.get("projects")
+            if not isinstance(proj_map, dict):
+                continue
+            for key in [k for k in list(proj_map) if _safe_canon(k) == canon]:
+                del proj_map[key]
+                removed = True
+            if not proj_map and "projects" in container:
+                del container["projects"]
+        if not removed:
+            raise ProveviError(f"no project {canon} in catalog configuration")
+        cfg_source.save(updated)
     if isinstance(source, Catalog):
         source.config = cfg_source.load(source.tenant)
     return canon

@@ -88,6 +88,10 @@ def write_run(store, root: Path, run_id: str, spec=SPEC, named=None, parent=None
     }
     if named is not None:
         created.update(experiment=named.uri, experiment_pin=named.pin, experiment_sha256=named.sha256)
+        if named.experiment.project is not None:
+            created["experiment_project"] = named.experiment.project
+        if named.experiment.type is not None:
+            created["experiment_type"] = named.experiment.type
     if parent is not None:
         created["parent_run"] = parent
     prev = None
@@ -160,13 +164,28 @@ def test_a_file_that_is_not_an_experiment_is_refused(raw, problem):
 
 
 def test_each_commit_is_a_version_and_an_old_pin_still_reads(catalog):
+    from provevi import project_of_experiment
+
+    expected_project = "project://acme/risk/dev/credit"
+    assert project_of_experiment(EXP) == expected_project
+    expected_eval = Experiment(EVAL.kind, EVAL.description, EVAL.inputs, EVAL.metrics, project=expected_project)
     first = write_experiment(catalog, EXP, EVAL, "first")
-    assert first.uri == EXP and first.pin.startswith(EXP + "?at=commit:") and first.experiment == EVAL
-    assert first.sha256 == sha256_bytes(EVAL.to_bytes())
+    assert first.uri == EXP and first.pin.startswith(EXP + "?at=commit:") and first.experiment == expected_eval
+    assert first.sha256 == sha256_bytes(expected_eval.to_bytes())
     changed = Experiment("agent-eval", "Does a retrieval step raise recall?", EVAL.inputs, ("recall",))
     second = write_experiment(catalog, EXP, changed, "second")
     assert second.pin != first.pin and read_experiment(catalog, EXP).pin == second.pin
-    assert read_experiment(catalog, first.pin).experiment == EVAL  # the old version is still there
+    assert read_experiment(catalog, first.pin).experiment == expected_eval  # the old version is still there
+
+    # write_experiment refuses a mismatched project; read_experiment refuses experiment.yaml missing/mismatched project.
+    wrong_proj = Experiment("agent-eval", "Wrong project", (), ("accuracy",), project="project://acme/risk/dev/other")
+    with pytest.raises(ProveviError, match="does not match owning project"):
+        write_experiment(catalog, EXP, wrong_proj, "bad")
+    raw_uri = "experiment://acme/risk/dev/credit/no-proj"
+    catalog.put(f"{raw_uri}/experiment.yaml", EVAL.to_bytes())
+    catalog.commit(raw_uri, "raw without project")
+    with pytest.raises(ProveviError, match="must match owning project"):
+        read_experiment(catalog, raw_uri)
 
 
 def test_an_experiment_in_a_store_without_versions_is_refused(tmp_path):
@@ -184,6 +203,8 @@ def test_an_experiment_in_a_store_without_versions_is_refused(tmp_path):
         ("data://acme/x", "not an experiment's URI"),
         (EXP + "/experiment.yaml", "folder, not its file"),
         (EXP + "?at=commit:abc", "no \\?at="),
+        ("experiment://acme/a/../b/c/d", "not a valid experiment URI"),
+        ("experiment://acme/risk/dev/onlyfour", "must match experiment://org/team/env/project/exp_name"),
     ],
 )
 def test_write_refuses_a_uri_that_is_not_an_experiment_s_folder(catalog, uri, problem):
@@ -210,8 +231,8 @@ def test_two_runs_of_one_version_name_one_pin_and_a_change_names_a_new_one(catal
         {
             "id": "acme/risk/dev/credit/q",
             "uri": EXP,
-            "project": None,
-            "app": None,
+            "project": "project://acme/risk/dev/credit",
+            "app": "project://acme/risk/dev/credit",
             "type": None,
             "first_run": run_id(1),
             "created_at": "2026-11-05T00:00:00.000000Z",
@@ -386,7 +407,7 @@ def test_prove_lists_and_shows_experiments_and_agents(catalog, tmp_path, capsys)
     write_run(store, tmp_path / "runs", run_id(1), named=named)
     s = ["--runs", str(tmp_path / "runs"), "--store", f"sqlite:///{store.path}"]
     assert main(s + ["experiments"]) == 0
-    assert capsys.readouterr().out == f"{EXP}  1 version, 1 run\n"
+    assert capsys.readouterr().out == f"{EXP}  1 version, 1 run  [project=project://acme/risk/dev/credit]\n"
     assert main(s + ["experiment", "show", EXP, "--config", config_file(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert named.pin in out and run_id(1) in out and "kind: agent-eval" in out
@@ -434,7 +455,9 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
         ({"project": "app://acme/risk/prod/revenue-assistant"}, "must be a project:// URI"),
         ({"project": "project://acme/a/../b"}, "is not a valid URI"),
         ({"project": f"{project_uri}?at=branch:main"}, "must not carry a \\?at= selector"),
-        ({"project": "project://acme"}, "must include an org"),
+        ({"project": "project://acme"}, "must match project://org/team/env/project"),
+        ({"project": "project://acme/risk/prod"}, "must match project://org/team/env/project"),
+        ({"project": "project://acme/risk/prod/a/b"}, "must match project://org/team/env/project"),
         ({"type": "   "}, "non-empty single-line text"),
         ({"type": "a\nb"}, "non-empty single-line text"),
     ]:
@@ -442,10 +465,10 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
             Experiment("agent-eval", "Desc", **kwargs)
 
     # experiments_compatible checks URI, same project, or same type.
-    p_base = write_experiment(catalog, "experiment://acme/risk/prod/revenue/base", base_exp, "v1")
-    p_canary = write_experiment(catalog, "experiment://acme/risk/prod/revenue/canary", canary_exp, "v1")
-    p_bench = write_experiment(catalog, "experiment://acme/risk/dev/revenue/bench", standalone_same_type, "v1")
-    p_other = write_experiment(catalog, "experiment://acme/risk/prod/other/triage", unrelated_exp, "v1")
+    p_base = write_experiment(catalog, "experiment://acme/risk/prod/revenue-assistant/base", base_exp, "v1")
+    p_canary = write_experiment(catalog, "experiment://acme/risk/prod/revenue-assistant/canary", canary_exp, "v1")
+    p_bench = write_experiment(catalog, "experiment://acme/risk/dev/revenue-bench/bench", standalone_same_type, "v1")
+    p_other = write_experiment(catalog, "experiment://acme/risk/prod/other-project/triage", unrelated_exp, "v1")
 
     assert experiments_compatible(p_base, p_base)
     assert experiments_compatible(p_base, p_canary)  # same project
@@ -528,7 +551,7 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     assert [e["uri"] for e in store.comparable_experiments(p_canary.uri)] == [p_base.uri]
     p_bench2 = write_experiment(
         catalog,
-        "experiment://acme/risk/dev/revenue/bench-2",
+        "experiment://acme/risk/dev/revenue-bench2/bench-2",
         Experiment("agent-eval", "Offline bench 2", (), ("accuracy",), type="revenue-qa"),
         "v1",
     )
@@ -579,16 +602,16 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
         conn.execute(
             "INSERT INTO provevi_runs (run_id, experiment_id, experiment_pin, experiment_sha256, status, started_at, "
             "folder) VALUES (?, ?, ?, ?, 'completed', ?, ?)",
-            (run_id(1), "acme/risk/prod/revenue/base", p_base.pin, p_base.sha256, e0.time, str(tmp_path)),
+            (run_id(1), "acme/risk/prod/revenue-assistant/base", p_base.pin, p_base.sha256, e0.time, str(tmp_path)),
         )
         conn.execute(
             "INSERT INTO provevi_experiments (id, uri, first_run, created_at) VALUES (?, ?, ?, ?)",
-            ("acme/risk/prod/revenue/base", p_base.uri, run_id(1), e0.time),
+            ("acme/risk/prod/revenue-assistant/base", p_base.uri, run_id(1), e0.time),
         )
         conn.execute(
             "INSERT INTO provevi_experiment_versions (experiment_id, pin, sha256, first_run, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
-            ("acme/risk/prod/revenue/base", p_base.pin, p_base.sha256, run_id(1), e0.time),
+            ("acme/risk/prod/revenue-assistant/base", p_base.pin, p_base.sha256, run_id(1), e0.time),
         )
         conn.execute(
             "INSERT INTO provevi_events VALUES (?, 0, ?, ?, 'run_created', 'RunContext', 'you@example.com', "
@@ -679,18 +702,18 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
         conn.execute("INSERT OR REPLACE INTO provevi_meta VALUES ('schema_version', '2')")
         conn.execute(
             "INSERT INTO provevi_experiments (id, uri, first_run, created_at) VALUES (?, ?, ?, ?)",
-            ("acme/risk/prod/revenue/base", p_base.uri, run_id(1), e0.time),
+            ("acme/risk/prod/revenue-assistant/base", p_base.uri, run_id(1), e0.time),
         )
         for rid, pin_obj, ev in [(run_id(1), p_base, e0), (run_id(2), p_base_v3, e0_v3)]:
             conn.execute(
                 "INSERT INTO provevi_runs (run_id, experiment_id, experiment_pin, experiment_sha256, status, "
                 "started_at, folder) VALUES (?, ?, ?, ?, 'completed', ?, ?)",
-                (rid, "acme/risk/prod/revenue/base", pin_obj.pin, pin_obj.sha256, ev.time, str(tmp_path)),
+                (rid, "acme/risk/prod/revenue-assistant/base", pin_obj.pin, pin_obj.sha256, ev.time, str(tmp_path)),
             )
             conn.execute(
                 "INSERT INTO provevi_experiment_versions (experiment_id, pin, sha256, first_run, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                ("acme/risk/prod/revenue/base", pin_obj.pin, pin_obj.sha256, rid, ev.time),
+                ("acme/risk/prod/revenue-assistant/base", pin_obj.pin, pin_obj.sha256, rid, ev.time),
             )
             conn.execute(
                 "INSERT INTO provevi_events VALUES (?, 0, ?, ?, 'run_created', 'RunContext', 'you@example.com', "
@@ -704,19 +727,21 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     assert migrated_clear.experiment(p_base.uri)["project"] is None
     assert migrated_clear.experiment(p_base.uri)["type"] is None
 
-    # Regression #9: runs_of_project does NOT misattribute v1 runs when v2 reassigns the experiment to another project.
+    # Regression #9: runs_of_project does NOT misattribute v1 runs when a legacy v2 pin had another experiment_project.
+    from provevi import PinnedExperiment
+
     store_rebind = SqliteStore(tmp_path / "rebind.db")
-    p_move_v1 = write_experiment(
-        catalog,
-        "experiment://acme/risk/prod/revenue/movable",
+    p_move_v1 = PinnedExperiment(
+        "experiment://acme/risk/prod/revenue-assistant/movable",
+        "experiment://acme/risk/prod/revenue-assistant/movable?at=commit:c1",
+        "1" * 64,
         Experiment("agent-eval", "v1 under project A", (), ("accuracy",), project=project_uri),
-        "v1",
     )
-    p_move_v2 = write_experiment(
-        catalog,
-        "experiment://acme/risk/prod/revenue/movable",
+    p_move_v2 = PinnedExperiment(
+        "experiment://acme/risk/prod/revenue-assistant/movable",
+        "experiment://acme/risk/prod/revenue-assistant/movable?at=commit:c2",
+        "2" * 64,
         Experiment("agent-eval", "v2 under project B", (), ("accuracy",), project=other_project),
-        "v2",
     )
     for rid_num, pinned_obj in [(10, p_move_v1), (11, p_move_v2)]:
         rid = run_id(rid_num)
@@ -865,13 +890,13 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     race_store = SqliteStore(tmp_path / "race.db")
     p_race_v1 = write_experiment(
         catalog,
-        "experiment://acme/risk/prod/revenue/race",
+        "experiment://acme/risk/prod/revenue-assistant/race",
         Experiment("agent-eval", "Race v1", (), ("accuracy",), project=project_uri, type="type-v1"),
         "v1",
     )
     p_race_v2 = write_experiment(
         catalog,
-        "experiment://acme/risk/prod/revenue/race",
+        "experiment://acme/risk/prod/revenue-assistant/race",
         Experiment("agent-eval", "Race v2", (), ("accuracy",), project=project_uri, type="type-v2"),
         "v2",
     )
@@ -946,7 +971,7 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
     ]
 
     # Defensive coverage: invalid experiment.yaml matching its digest and malformed latest event line in SQLite.
-    bad_yaml_uri = "experiment://acme/risk/prod/revenue/bad-yaml"
+    bad_yaml_uri = "experiment://acme/risk/prod/revenue-assistant/bad-yaml"
     bad_bytes = b"kind: invalid\n"
     catalog.put(f"{bad_yaml_uri}/experiment.yaml", bad_bytes)
     bad_pin = f"{bad_yaml_uri}?at={str(catalog.commit(bad_yaml_uri, 'bad yaml')).split('?at=', 1)[1]}"

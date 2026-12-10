@@ -386,11 +386,11 @@ def test_sweep_spec_validation_and_topological_sort(tmp_path: Path) -> None:
     with pytest.raises(RunFileError, match="invalid YAML"):
         SweepSpec.load(bad_yaml)
 
-    # Top-level models cartesian expansion with valid experiment and 5-segment app URIs
+    # Top-level models cartesian expansion with valid 5-segment experiment and 5-segment app URIs
     expanded = SweepSpec.from_dict(
         {
             "run": base_run,
-            "experiment": "experiment://a/d/dev/qa",
+            "experiment": "experiment://a/d/dev/my-proj/qa",
             "app": "app://a/d/dev/my-proj/my-app",
             "models": ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4"],
             "setups": [{"name": "base", "backend": "litellm"}],
@@ -398,7 +398,7 @@ def test_sweep_spec_validation_and_topological_sort(tmp_path: Path) -> None:
         }
     )
     assert [s.name for s in expanded.setups] == ["base-openai-gpt-4o-mini", "base-anthropic-claude-sonnet-4"]
-    assert expanded.experiment == "experiment://a/d/dev/qa" and expanded.app == "app://a/d/dev/my-proj/my-app"
+    assert expanded.experiment == "experiment://a/d/dev/my-proj/qa" and expanded.app == "app://a/d/dev/my-proj/my-app"
 
 
 def test_sweep_dag_gap_fill_judge_and_cli_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:

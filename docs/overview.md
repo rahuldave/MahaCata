@@ -13,9 +13,9 @@ This page tells the story of one piece of work first. Then it draws the path of 
 | logical URI | A name that code uses, such as `data://acme/demo/dev/reports/report.txt`. It does not say where the data is. provcat's configuration turns it into a physical URI. |
 | physical URI | An address in one store, such as `local-s3://data/main/acme/demo/dev/reports/report.txt`. |
 | pinned URI | A URI with a fixed version, such as a physical URI that ends in `?at=version:ff132f17-...`. |
-| project | A named agent suite, eval harness or workflow registered in provcat's `projects` configuration (YAML or etcd) at `project://org/team/env/name`. It can name a `default_experiment`, `canary_experiments` and eval `experiments`. |
-| app | A 5-segment user-facing instantiation (`app://org/team/env/project/app_name`) registered in `provevi_apps` and linked to its owning project. |
-| experiment | A versioned folder in the catalog (`experiment://org/team/env/project/name`) holding `experiment.yaml`. It can stand alone or belong to a project, and can carry a freeform `type` tag for run comparison. |
+| project | A 4-segment named agent suite, eval harness or workflow (`project://org/team/env/project`) registered in provcat's `projects` configuration (YAML or etcd). It can name a `default_experiment`, `canary_experiments` and eval `experiments`. |
+| app | A 5-segment user-facing instantiation (`app://org/team/env/project/app_name`) registered in provcat's `apps` configuration (YAML or etcd) under its owning project. It binds a `profile://` and one or more experiments (`default_experiment`, `canary_experiments`, `experiments`). |
+| experiment | A 5-segment versioned folder in the catalog (`experiment://org/team/env/project/exp_name`) holding `experiment.yaml`. Every experiment belongs to a project, and every run belongs to an experiment (explicit, inherited from its app or project, or the default experiment). See [Nouns and URIs](nouns-and-uris.md). |
 | cache | The folder where provcat keeps the files that it fetched. |
 | snapshot | A read-only copy of one pinned version, in a folder named by the SHA-256 of its content. |
 | evidence | The events of a run, each holding the SHA-256 of the one before, and the payloads they name, such as the prompt. |
@@ -101,14 +101,14 @@ $ uv run provc put data://acme/demo/dev/reports/report.txt $TOUR_DIR/report.txt
 ]
 
 $ uv run provc commit data://acme/demo/dev/reports -m 'first report'
-local-s3://data/main/acme/demo/dev/reports?at=commit:370305b1b05729828309544ccacf185983325762c9e9f54a063fb21a5e347ee2
+local-s3://data/main/acme/demo/dev/reports?at=commit:424b866346c6afd345a4756e24d8560a2d1451a58c2ee62f031b66585f55e054
 ```
 
 The `version` that `put` prints is the ETag of the object, a hash that S3 gives its content. A pin shows the version ID instead, which a versioned bucket gives each write.
 
 ```
 $ uv run provc pin data://acme/demo/dev/reports/report.txt
-local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:ff132f17-7295-4220-8667-de2e7316bae0
+local-s3://data/main/acme/demo/dev/reports/report.txt?at=version:0f4d11e6-7630-4417-8817-b4c567a0b3f4
 ```
 
 The logical URI in the run file stays the same when the data moves to another store. Only provcat's configuration changes. A pinned URI names one store and one version, so it does not follow the move.
@@ -120,11 +120,11 @@ provrun asks a broker whether the run may read each input. It stages a read-only
 ```
 $ uv run provr run $TOUR_DIR/run.yaml | tee $TOUR_DIR/r1.json
 {
-  "run_id": "run-20261102T224004Z-d7651699",
+  "run_id": "run-20261210T013107Z-4561f62c",
   "status": "completed",
-  "folder": "/tmp/provrun-tour/runs/run-20261102T224004Z-d7651699",
-  "bundle": "run://acme/demo/dev/run-20261102T224004Z-d7651699",
-  "pinned": "local-s3://runs/main/acme/demo/dev/run-20261102T224004Z-d7651699?at=commit:2c12c5e026ede88e9f12a86a480f06d1a772b97cd475329e0dce9fe801f62f5d",
+  "folder": "/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c",
+  "bundle": "run://acme/demo/dev/run-20261210T013107Z-4561f62c",
+  "pinned": "local-s3://runs/main/acme/demo/dev/run-20261210T013107Z-4561f62c?at=commit:209791a23d7ac9919d0d6589de216da0eefdfeaf26d0a80ca81c5e289415dfb9",
   "note": "",
   "error": null
 }
@@ -138,8 +138,8 @@ provrun hands each event to a provevi store as it happens. A `sqlite` store keep
 
 ```
 $ uv run prove --store $S runs --reading data://acme/demo/dev/reports/report.txt
-run-20261102T224043Z-e6ed9133
-run-20261102T224050Z-406f3eaf
+run-20261210T013115Z-7727e3a8
+run-20261210T013118Z-ec1513f6
 ```
 
 provevi also finds a change to the evidence. Here the tour deleted the third event of the run `$Q` from the SQLite file, and left the run folder as it was.
@@ -151,7 +151,7 @@ $ uv run prove --store $S verify $Q || echo "exit status $?"
 prove: in the store: line 3: seq is 4, not 3
 prove: in the store: line 3: the chain is broken
 prove: in the store: refs of row 3 have no event
-prove: in the store: the manifest counts 13 events, and there are 12
+prove: in the store: the manifest counts 17 events, and there are 16
 exit status 1
 ```
 

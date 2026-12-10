@@ -634,7 +634,7 @@ def test_local_store_pin_returns_logical_uri(cat, tmp_path):
     MovingStore.head = "v1"
     mc = Catalog(
         {
-            "stores": {"m": {"driver": "movingtest", "root": str(tmp_path)}},
+            "stores": {"m": {"driver": "movingtest", "root": str(tmp_path), "versioned": False}},
             "schemes": {"mv": {"parts": ["name"], "target": "m:///{name}"}},
         },
         cache_root=tmp_path / "mc",

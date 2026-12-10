@@ -143,7 +143,7 @@ async def run_agent(
     profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on the run
     parent_run: str | None = None,  # The ID of the run that started this one, which run_created records
     run_id: str | None = None,  # Optional explicit run ID (root or child <parent>.<setup>.<node>)
-    run_kind: str = "agent",  # Run kind recorded in run_created: "agent" (default) or "dag"
+    run_kind: str = "agent",  # Run kind recorded in run_created: "agent" (default), "dag", or "judge"
     depends_on_runs: list[str] | None = None,  # Optional upstream run IDs for DAG child runs
     agent_uri: str | None = None,  # Optional logical agent:// manifest URI recorded in run_created
     agent_pinned: str | None = None,  # Optional pinned agent:// manifest URI recorded in run_created
@@ -195,8 +195,8 @@ async def run_agent(
         raise RunSettingError(f"parent_run must be a run ID, such as run-20260101T000000Z-0a1b2c3d; got {parent_run!r}")
     if run_id is not None and not _valid_run_id(run_id):
         raise RunSettingError(f"run_id must be a valid run ID (<= 128 chars, no '..'); got {run_id!r}")
-    if run_kind not in ("agent", "dag"):
-        raise RunSettingError(f"run_kind must be 'agent' or 'dag'; got {run_kind!r}")
+    if run_kind not in ("agent", "dag", "judge"):
+        raise RunSettingError(f"run_kind must be 'agent', 'dag', or 'judge'; got {run_kind!r}")
     if depends_on_runs is not None:
         if not isinstance(depends_on_runs, list) or not all(_valid_run_id(d) for d in depends_on_runs):
             raise RunSettingError("depends_on_runs must be a list of valid run IDs")
@@ -718,6 +718,7 @@ async def _run_agent(
 
         # 4. Authorize project:// and app:// before reading manifests from catalog.
         project_record = None
+        app_record = None
         app_instance_uri = None
         if not early_denied and project is not None:
             proj_grant = await _decide_early_uri(broker, scope, project, "pinned_read", "project")
@@ -741,11 +742,10 @@ async def _run_agent(
                     raise AccessDenied(d_grant)
 
             try:
-                project_record, app_instance_uri = await _off_loop(
+                project_record, app_record, app_instance_uri = await _off_loop(
                     functools.partial(
                         _resolve_project_and_app,
                         catalog,
-                        store,
                         project,
                         app,
                         on_derived_project=_authorize_derived_project,
@@ -754,11 +754,45 @@ async def _run_agent(
             except AccessDenied:
                 early_denied = True
 
-        if not early_denied and experiment is None and project_record is not None:
-            if project_record.project.default_experiment is not None:
+        # 4b. Resolve experiment: explicit -> app default -> project default -> default project/experiment.
+        if not early_denied and experiment is None:
+            if app_record is not None and app_record.app.default_experiment is not None:
+                experiment = app_record.app.default_experiment
+                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
+                    broker.allow.extend(_own_experiment(experiment))
+            elif project_record is not None and project_record.project.default_experiment is not None:
                 experiment = project_record.project.default_experiment
                 if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
                     broker.allow.extend(_own_experiment(experiment))
+            elif project_record is not None:
+                raise RunSettingError(
+                    f"project {project_record.uri} has no default_experiment; "
+                    "pass experiment or configure default_experiment on the project or app"
+                )
+            elif catalog.resolver.handles("experiment"):
+                default_proj_uri = f"project://{org}/{domain}/{env}/default"
+                default_exp_uri = f"experiment://{org}/{domain}/{env}/default/default"
+                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
+                    broker.allow.extend(_own_resource_uri(default_proj_uri))
+                dp_grant = await _decide_early_uri(broker, scope, default_proj_uri, "pinned_read", "project")
+                early_grants.append((dp_grant, "project"))
+                if not dp_grant.granted:
+                    early_denied = True
+                else:
+                    from provevi import ProveviError as _ProveviErr
+                    from provevi import read_project as _read_proj
+
+                    try:
+                        default_proj_rec = await _off_loop(functools.partial(_read_proj, catalog, default_proj_uri))
+                    except (_ProveviErr, ProvcatError):
+                        default_proj_rec = None
+                    if default_proj_rec is not None:
+                        project_record = default_proj_rec
+                        experiment = default_proj_rec.project.default_experiment or default_exp_uri
+                    else:
+                        experiment = default_exp_uri
+                    if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
+                        broker.allow.extend(_own_experiment(experiment))
 
         # 5. Authorize and pin experiment:// and verify parent_run.
         if early_denied:
@@ -776,6 +810,7 @@ async def _run_agent(
                 broker,
                 scope,
                 project_record,
+                app_record=app_record,
                 app_instance_uri=app_instance_uri,
                 profile_pin=profile_pin,
             )
@@ -852,21 +887,19 @@ async def _run_agent(
 
 def _resolve_project_and_app(
     catalog: Catalog,
-    store: EvidenceStore | None,
     project: str | None,
     app: str | None,
     *,
     on_derived_project: Callable[[str], None] | None = None,
-) -> tuple[Any, str | None]:
-    """Resolve cataloged project record and optional 5-segment user-facing app URI.
+) -> tuple[Any, Any, str | None]:
+    """Resolve cataloged project record, optional config-backed app record, and 5-segment app URI.
 
-    When ``project`` is omitted and ``app`` is a 5-segment ``app://org/team/env/proj/app_name``
-    URI, derives the parent ``project://org/team/env/proj`` (preferring ``store.app(app)``'s
-    ``project_uri`` when ``store`` is a ``SqliteStore``), validates it in ``catalog``, and
-    returns ``(project_record, app_instance_uri)``.
+    When ``project`` is omitted and ``app`` is a 5-segment ``app://org/team/env/project/app_name``
+    URI, derives the owning ``project://org/team/env/project`` structurally, validates it in
+    ``catalog``, looks up the app manifest in ``catalog`` config (when registered), and returns
+    ``(project_record, app_record, app_instance_uri)``.
     """
-    from provcat import UriError, parse
-    from provevi import ProveviError, SqliteStore, read_project
+    from provevi import ProveviError, project_of_app, read_app, read_project
 
     if project is not None:
         try:
@@ -874,65 +907,40 @@ def _resolve_project_and_app(
         except (ProveviError, ProvcatError) as e:
             raise RunSettingError(f"cannot read the project {project}: {e}") from e
         if app is None:
-            return project_record, None
-        if not isinstance(app, str) or not app.startswith("app://"):
-            raise RunSettingError(f"app {app!r} must be a valid app:// URI")
+            return project_record, None, None
         try:
-            parsed_app = parse(app)
-        except UriError as e:
+            derived_project = project_of_app(app)
+        except ProveviError as e:
             raise RunSettingError(f"cannot read the app {app}: {e}") from e
-        if parsed_app.scheme != "app" or not parsed_app.authority or not parsed_app.segments:
-            raise RunSettingError(f"app {app!r} must be a valid app:// URI with an org and name")
-        if parsed_app.selector is not None or "?" in app:
-            raise RunSettingError(f"app {app!r} must not carry a ?at= selector")
-        canon_app = str(parsed_app.without_selector()).rstrip("/")
+        canon_app = app.split("?", 1)[0].rstrip("/")
         canon_project = project_record.uri.split("?", 1)[0].rstrip("/")
-        if len(parsed_app.segments) != 4:
-            raise RunSettingError(
-                f"app {canon_app} must be a 5-segment app://org/team/env/project/app_name URI "
-                f"when paired with project {canon_project}"
-            )
-        derived_project = f"project://{parsed_app.authority}/{'/'.join(parsed_app.segments[:3])}"
         if derived_project != canon_project:
             raise RunSettingError(f"app {canon_app} belongs to project {derived_project}, not {canon_project}")
-        if isinstance(store, SqliteStore):
-            app_row = store.app(canon_app)
-            if app_row is not None and isinstance(app_row.get("project_uri"), str) and app_row["project_uri"].strip():
-                stored_project = app_row["project_uri"].strip().split("?", 1)[0].rstrip("/")
-                if stored_project != canon_project:
-                    raise RunSettingError(
-                        f"app {canon_app} belongs to project {stored_project} in store, not {canon_project}"
-                    )
-        return project_record, canon_app
+        try:
+            app_record = read_app(catalog, canon_app)
+        except (ProveviError, ProvcatError):
+            app_record = None
+        return project_record, app_record, canon_app
 
     if app is None:
-        return None, None
+        return None, None, None
 
     try:
-        parsed = parse(app)
-    except UriError as e:
+        derived_project = project_of_app(app)
+    except ProveviError as e:
         raise RunSettingError(f"cannot read the app {app}: {e}") from e
-
-    if parsed.scheme == "app" and parsed.authority and len(parsed.segments) == 4:
-        if parsed.selector is not None or "?" in app:
-            raise RunSettingError(f"app {app!r} must not carry a ?at= selector")
-        canon_app = str(parsed.without_selector()).rstrip("/")
-        derived_project: str | None = None
-        if isinstance(store, SqliteStore):
-            app_row = store.app(canon_app)
-            if app_row is not None and isinstance(app_row.get("project_uri"), str) and app_row["project_uri"].strip():
-                derived_project = app_row["project_uri"].strip()
-        if derived_project is None:
-            derived_project = f"project://{parsed.authority}/{'/'.join(parsed.segments[:3])}"
-        if on_derived_project is not None:
-            on_derived_project(derived_project)
-        try:
-            project_record = read_project(catalog, derived_project)
-        except (ProveviError, ProvcatError) as e:
-            raise RunSettingError(f"cannot read the project {derived_project} for app {canon_app}: {e}") from e
-        return project_record, canon_app
-
-    raise RunSettingError(f"app {app!r} must be a 5-segment app://org/team/env/project/app_name URI")
+    canon_app = app.split("?", 1)[0].rstrip("/")
+    if on_derived_project is not None:
+        on_derived_project(derived_project)
+    try:
+        project_record = read_project(catalog, derived_project)
+    except (ProveviError, ProvcatError) as e:
+        raise RunSettingError(f"cannot read the project {derived_project} for app {canon_app}: {e}") from e
+    try:
+        app_record = read_app(catalog, canon_app)
+    except (ProveviError, ProvcatError):
+        app_record = None
+    return project_record, app_record, canon_app
 
 
 _RUN_ID = re.compile(r"run-\d{8}T\d{6}Z-[0-9a-f]{8}(?:\.[a-z0-9_-]{1,64}){0,2}")
@@ -948,17 +956,19 @@ async def _lineage(
     scope: RunScope,
     project_record: Any = None,
     *,
+    app_record: Any = None,
     app_instance_uri: str | None = None,
     profile_pin: str | None = None,
 ) -> tuple[dict, Grant | None]:
     """What run_created records of where the run belongs: the project, optional user-facing
-    app URI and profile pin, the experiment, its pin and the SHA-256 of its file, and the
-    parent run, each if given, with the broker's decision for the experiment."""
+    app URI and digest, profile pin, experiment pin and hash, and parent run."""
     out: dict = {}
     if project_record is not None:
         out.update(project=project_record.uri, project_sha256=project_record.sha256)
     if app_instance_uri is not None:
         out["app_instance"] = app_instance_uri
+    if app_record is not None:
+        out["app_sha256"] = app_record.sha256
     if profile_pin is not None:
         out["profile_pin"] = profile_pin
     grant = None

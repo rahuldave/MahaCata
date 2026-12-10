@@ -11,10 +11,12 @@ import yaml
 
 from provcat import Catalog, YamlConfig
 from provevi import (
+    Experiment,
     ProjectManifest,
     SqliteStore,
     compile_profile_policy,
     verify_run,
+    write_experiment,
     write_project,
 )
 from provrun import (
@@ -41,56 +43,63 @@ from provrun.access import RunScope
 from provrun.spec import RunSpec
 
 
-def _make_catalog(tmp_path: Path) -> Catalog:
+def _make_catalog(tmp_path: Path, *, include_experiment: bool = False) -> Catalog:
     root = tmp_path / "store"
     root.mkdir(parents=True, exist_ok=True)
     cfg_path = tmp_path / "catalog.yaml"
+    schemes: dict[str, object] = {
+        "dataset": {
+            "parts": ["org", "team", "env"],
+            "rest": "path",
+            "target": "local:///datasets/{org}/{team}/{env}/{path}",
+        },
+        "model": {
+            "parts": ["org", "team", "env"],
+            "rest": "path",
+            "target": "local:///models/{org}/{team}/{env}/{path}",
+        },
+        "prompt": {
+            "parts": ["org", "team", "env"],
+            "rest": "path",
+            "target": "local:///prompts/{org}/{team}/{env}/{path}",
+        },
+        "skill": {
+            "parts": ["org", "team", "env"],
+            "rest": "path",
+            "target": "local:///skills/{org}/{team}/{env}/{path}",
+        },
+        "profile": {
+            "parts": ["org", "team", "env", "name"],
+            "rest": "path",
+            "target": "local:///profiles/{org}/{team}/{env}/{name}/{path}",
+        },
+        "project": {
+            "parts": ["org", "team", "env", "name"],
+            "rest": "path",
+            "target": "local:///projects/{org}/{team}/{env}/{name}/{path}",
+        },
+        "app": {
+            "parts": ["org", "team", "env"],
+            "rest": "path",
+            "target": "local:///apps/{org}/{team}/{env}/{path}",
+        },
+        "run": {
+            "parts": ["org", "team", "env"],
+            "rest": "path",
+            "target": "local:///runs/{org}/{team}/{env}/{path}",
+        },
+    }
+    if include_experiment:
+        schemes["experiment"] = {
+            "parts": ["org", "team", "env", "project", "name"],
+            "rest": "path",
+            "target": "local:///experiments/{org}/{team}/{env}/{project}/{name}/{path}",
+        }
     cfg_path.write_text(
         yaml.safe_dump(
             {
                 "stores": {"local": {"driver": "file", "root": str(root)}},
-                "schemes": {
-                    "dataset": {
-                        "parts": ["org", "team", "env"],
-                        "rest": "path",
-                        "target": "local:///datasets/{org}/{team}/{env}/{path}",
-                    },
-                    "model": {
-                        "parts": ["org", "team", "env"],
-                        "rest": "path",
-                        "target": "local:///models/{org}/{team}/{env}/{path}",
-                    },
-                    "prompt": {
-                        "parts": ["org", "team", "env"],
-                        "rest": "path",
-                        "target": "local:///prompts/{org}/{team}/{env}/{path}",
-                    },
-                    "skill": {
-                        "parts": ["org", "team", "env"],
-                        "rest": "path",
-                        "target": "local:///skills/{org}/{team}/{env}/{path}",
-                    },
-                    "profile": {
-                        "parts": ["org", "team", "env", "name"],
-                        "rest": "path",
-                        "target": "local:///profiles/{org}/{team}/{env}/{name}/{path}",
-                    },
-                    "project": {
-                        "parts": ["org", "team", "env", "name"],
-                        "rest": "path",
-                        "target": "local:///projects/{org}/{team}/{env}/{name}/{path}",
-                    },
-                    "app": {
-                        "parts": ["org", "team", "env"],
-                        "rest": "path",
-                        "target": "local:///apps/{org}/{team}/{env}/{path}",
-                    },
-                    "run": {
-                        "parts": ["org", "team", "env"],
-                        "rest": "path",
-                        "target": "local:///runs/{org}/{team}/{env}/{path}",
-                    },
-                },
+                "schemes": schemes,
                 "cache": {"root": str(tmp_path / "cache")},
             }
         ),
@@ -291,7 +300,7 @@ def test_runner_broker_before_read_and_profile_policy_enforcement(
 ) -> None:
     """run_agent authorizes profile://, model://, prompt://, project://, app:// BEFORE reading catalog."""
     monkeypatch.setenv("TEST_RUNNER_KEY", "sk-runner-secret-99999")
-    cat = _make_catalog(tmp_path)
+    cat = _make_catalog(tmp_path, include_experiment=True)
     runs_dir = tmp_path / "runs"
     store = SqliteStore(tmp_path / "evidence.db", create=True)
 
@@ -315,7 +324,15 @@ def test_runner_broker_before_read_and_profile_policy_enforcement(
     )
 
     proj_uri = "project://acme/fin/dev/rev"
-    write_project(cat, proj_uri, ProjectManifest(kind="agent", description="Rev project"))
+    exp_uri = "experiment://acme/fin/dev/rev/default"
+    write_experiment(cat, exp_uri, Experiment("agent-eval", "Rev default", (), ("accuracy",), project=proj_uri), "init")
+    write_experiment(
+        cat,
+        "experiment://acme/fin/dev/default/default",
+        Experiment("agent-eval", "Default exp", (), ("accuracy",)),
+        "init default",
+    )
+    write_project(cat, proj_uri, ProjectManifest(kind="agent", description="Rev project", default_experiment=exp_uri))
 
     base_prof = "profile://acme/platform/dev/base"
     child_prof = "profile://acme/fin/dev/app"

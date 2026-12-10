@@ -29,3 +29,9 @@ schemes:
     rest: path
     target: "local-s3://experiments/{ref}/{org}/{team}/{env}/{project}/{name}/{path}"
     ref: main
+
+projects:
+  "project://acme/demo/dev/default":
+    kind: agent
+    description: Default project for provrun tour runs.
+    default_experiment: experiment://acme/demo/dev/default/default

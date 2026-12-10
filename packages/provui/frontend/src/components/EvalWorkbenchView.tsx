@@ -659,12 +659,14 @@ export function EvalWorkbenchView({
           .map((s) => s.trim())
           .filter(Boolean);
         const existingDoc = configData?.experiment_doc ?? {};
-        const projLine =
-          typeof existingDoc.project === "string"
-            ? `project: ${JSON.stringify(existingDoc.project)}\n`
-            : typeof existingDoc.app === "string"
-              ? `app: ${JSON.stringify(existingDoc.app)}\n`
-              : "";
+        const expParts = selectedExp.replace(/^experiment:\/\//, "").split("?")[0].split("/").filter(Boolean);
+        const derivedProj =
+          expParts.length === 5 ? `project://${expParts.slice(0, 4).join("/")}` : undefined;
+        const resolvedProj =
+          typeof existingDoc.project === "string" && existingDoc.project.trim()
+            ? existingDoc.project.trim()
+            : derivedProj;
+        const projLine = resolvedProj ? `project: ${JSON.stringify(resolvedProj)}\n` : "";
         const typeLine = cfgType.trim() ? `type: ${JSON.stringify(cfgType.trim())}\n` : "";
         expYamlToSave =
           `kind: ${JSON.stringify(cfgKind.trim() || "agent-eval")}\n` +

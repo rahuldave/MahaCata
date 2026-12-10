@@ -443,7 +443,9 @@ class Catalog:
     def _history(self, spot: str, u: Uri, what: str) -> Store:
         """Return the store for a history operation or raise StoreError if unsupported."""
         store = self._driver(u)
-        if getattr(store, spot, None) is None:
+        if getattr(store, spot, None) is None or (
+            spot in ("commit", "log") and not getattr(store, "supports_commits", True)
+        ):
             raise StoreError(f"{u}: store {store.name} ({store.driver}) has no {what}")
         return store
 

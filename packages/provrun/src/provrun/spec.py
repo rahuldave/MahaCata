@@ -186,9 +186,16 @@ def _check_named_uri(value: Any, label: str, scheme: str, where: str) -> str:
         raise RunFileError(f"{where}: {label} must not carry a ?at= selector")
     if not parsed.authority or not parsed.segments:
         raise RunFileError(f"{where}: {label} must include an org and name")
-    if scheme == "app" and len(parsed.segments) != 4:
-        raise RunFileError(f"{where}: {label} must be a 5-segment app://org/team/env/project/app_name URI")
-    return str(parsed)
+    if scheme == "project" and len(parsed.segments) != 3:
+        raise RunFileError(f"{where}: {label} must be a 4-segment project://org/team/env/project URI")
+    if scheme == "app":
+        from provevi import RESERVED_APP_NAMES
+
+        if len(parsed.segments) != 4:
+            raise RunFileError(f"{where}: {label} must be a 5-segment app://org/team/env/project/app_name URI")
+        if parsed.segments[-1].lower() in RESERVED_APP_NAMES:
+            raise RunFileError(f"{where}: {label} uses reserved app name {parsed.segments[-1]!r}")
+    return str(parsed).rstrip("/")
 
 
 def _parse_run_doc(doc: Any, where: str) -> tuple[dict, AgentSpec, Any, str | None, str | None, str | None]:
@@ -209,8 +216,19 @@ def _parse_run_doc(doc: Any, where: str) -> tuple[dict, AgentSpec, Any, str | No
     if telemetry is not None and not isinstance(telemetry, dict):
         raise RunFileError(f"{where}: the telemetry section must be a mapping")
     experiment = doc.get("experiment")
-    if experiment is not None and (not isinstance(experiment, str) or not experiment.startswith("experiment://")):
-        raise RunFileError(f"{where}: experiment is the URI of an experiment, which starts with experiment://")
+    if experiment is not None:
+        if not isinstance(experiment, str) or not experiment.startswith("experiment://"):
+            raise RunFileError(f"{where}: experiment is the URI of an experiment, which starts with experiment://")
+        from provcat import UriError, parse
+
+        try:
+            parsed_exp = parse(experiment)
+        except UriError as e:
+            raise RunFileError(f"{where}: experiment: {e}") from e
+        if not parsed_exp.authority or len(parsed_exp.segments) != 4:
+            raise RunFileError(
+                f"{where}: experiment must be a 5-segment experiment://org/team/env/project/exp_name URI"
+            )
     app = _check_named_uri(doc["app"], "app", "app", where) if doc.get("app") is not None else None
     project = _check_named_uri(doc["project"], "project", "project", where) if doc.get("project") is not None else None
     try:

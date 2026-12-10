@@ -10,15 +10,17 @@ import boto3
 import pytest
 import yaml
 from fastapi.testclient import TestClient
-from moto import mock_aws
+from moto.server import ThreadedMotoServer
 
-from provcat import Catalog, YamlConfig
+from provcat import Catalog, EmptyConfig, YamlConfig
 from provevi import (
+    AppManifest,
     EvidenceEvent,
     Experiment,
     ProjectManifest,
     SqliteStore,
     sha256_bytes,
+    write_app,
     write_experiment,
     write_project,
 )
@@ -101,8 +103,12 @@ def env5c2(monkeypatch, tmp_path: Path):
     db_path = tmp_path / "evidence.db"
     executions_db = tmp_path / "executions.db"
 
-    with mock_aws():
-        s3 = boto3.client("s3")
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=0)
+    server.start()
+    host, port = server.get_host_and_port()
+    endpoint = f"http://{host}:{port}"
+    try:
+        s3 = boto3.client("s3", endpoint_url=endpoint)
         s3.create_bucket(Bucket="exps5c2")
         s3.put_bucket_versioning(Bucket="exps5c2", VersioningConfiguration={"Status": "Enabled"})
 
@@ -111,6 +117,7 @@ def env5c2(monkeypatch, tmp_path: Path):
             yaml.safe_dump(
                 {
                     "stores": {
+                        "s3": {"driver": "s3", "endpoint_url": endpoint},
                         "local": {"driver": "file", "root": str(data_root)},
                     },
                     "schemes": {
@@ -222,6 +229,8 @@ def env5c2(monkeypatch, tmp_path: Path):
             "exp_uri": exp_uri,
             "run_ids": run_ids,
         }
+    finally:
+        server.stop()
 
 
 def test_web_guard_projects_apps_and_profiles():
@@ -251,7 +260,7 @@ def test_web_guard_projects_apps_and_profiles():
 
 
 def test_projects_apps_profiles_and_noun_apis(env5c2):
-    """Projects config CRUD, provevi_apps DB CRUD, profiles resolve/write, and project runs APIs."""
+    """Projects config CRUD, config-backed apps CRUD, profiles resolve/write, and project runs APIs."""
     auth = PasswordFileAuthProvider(users_file=env5c2["users_file"], session_secret=SECRET)
     ro_store = SqliteStore(env5c2["db_path"], create=False)
     app = create_app(
@@ -335,7 +344,7 @@ def test_projects_apps_profiles_and_noun_apis(env5c2):
     assert prof_doc["parent_uri"] == base_prof
     assert prof_doc["resolved"]["authority"]["max_level"] == "L1_ANALYZE"
 
-    # DB-backed user-facing Apps (provevi_apps) CRUD under the project.
+    # Config-backed user-facing Apps CRUD under the project.
     app_uri = "app://acme/risk/dev/credit-qa/chat-web"
     r = client.post(
         "/api/v1/projects/apps",
@@ -531,7 +540,7 @@ def test_eval_config_assets_answers_saved_filters_progression_and_judges(env5c2)
         assert elo_exec["status"] == "completed", elo_exec
         assert elo_exec["result"]["count"] == 1
 
-        # Agentic judge job (litellm mock with staged bundle).
+        # Agentic judge job (litellm mock; disable folder bundle staging since litellm takes file inputs only).
         ag_enq = client.post(
             "/api/v1/evals/judges",
             json={
@@ -540,6 +549,7 @@ def test_eval_config_assets_answers_saved_filters_progression_and_judges(env5c2)
                 "mode": "agentic",
                 "model": "openai/gpt-4o-mini",
                 "backend": "litellm",
+                "stage_candidate_bundle": False,
                 "mock_response": json.dumps({"score": 0.9, "rationale": "Checked bundle"}),
             },
         )
@@ -619,18 +629,15 @@ def test_phase5c2_adversarial_regressions(env5c2):
     # Seed a hidden project + hidden app to verify list filtering (MF-6).
     hidden_proj = "project://acme/risk/dev/hidden-proj"
     write_project(cat, hidden_proj, ProjectManifest(kind="agent", description="Hidden"))
-    w_store = SqliteStore(env5c2["db_path"], create=True)
-    w_store.upsert_app(
-        app_uri="app://acme/risk/dev/credit-qa/visible-web",
-        project_uri=proj_uri,
-        name="Visible",
-        status="active",
+    write_app(
+        cat,
+        "app://acme/risk/dev/credit-qa/visible-web",
+        AppManifest(name="Visible", status="active"),
     )
-    w_store.upsert_app(
-        app_uri="app://acme/risk/dev/credit-qa/secret-web",
-        project_uri=proj_uri,
-        name="Secret",
-        status="active",
+    write_app(
+        cat,
+        "app://acme/risk/dev/credit-qa/secret-web",
+        AppManifest(name="Secret", status="active"),
     )
 
     # Least-privilege broker: denies global "*" AND denies secret-parent, hidden-proj, secret-web, and blocked-exp!
@@ -943,7 +950,8 @@ def test_phase5c2_r2_adversarial_regressions(env5c2, tmp_path: Path):
         assert r_exp1.json()["experiment"]["project"] == proj_uri
         pin1 = r_exp1.json()["pin"]
 
-        r_exp2 = client.post(
+        # Mismatched experiment.project is rejected with 400 under strict project ownership.
+        r_mismatch = client.post(
             "/api/v1/experiments",
             json={
                 "uri": exp_diff_uri,
@@ -951,7 +959,21 @@ def test_phase5c2_r2_adversarial_regressions(env5c2, tmp_path: Path):
                 "description": "v2",
                 "project": "project://acme/risk/dev/other-proj",
                 "metrics": ["accuracy"],
-                "message": "v2 with changed project",
+                "message": "v2 with mismatched project",
+            },
+        )
+        assert r_mismatch.status_code == 400
+
+        other_exp_uri = "experiment://acme/risk/dev/other-proj/diff-proj"
+        r_exp2 = client.post(
+            "/api/v1/experiments",
+            json={
+                "uri": other_exp_uri,
+                "kind": "agent-eval",
+                "description": "v2",
+                "project": "project://acme/risk/dev/other-proj",
+                "metrics": ["accuracy"],
+                "message": "v2 in other project",
             },
         )
         assert r_exp2.status_code == 200, r_exp2.text
@@ -1223,15 +1245,46 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
     )
     c_no_ev = _login_client(app_no_ev)
     assert c_no_ev.get("/api/v1/projects/runs", params={"uri": proj_uri}).json()["configured"] is False
-    assert c_no_ev.get("/api/v1/projects/apps").json()["configured"] is False
+    # Apps are config-backed: GET succeeds with read-only YamlConfig even without evidence_store; writes return 400.
+    write_app(env5c2["source"], "app://acme/risk/dev/credit-qa/existing-ro", AppManifest(name="Existing RO"))
+    assert c_no_ev.get("/api/v1/projects/apps").json()["configured"] is True
     assert (
         c_no_ev.post(
             "/api/v1/projects/apps",
             json={"app_uri": "app://acme/risk/dev/credit-qa/x", "project_uri": proj_uri, "name": "x"},
         ).status_code
-        == 503
+        == 400
     )
-    assert c_no_ev.delete("/api/v1/projects/apps", params={"uri": "app://acme/risk/dev/credit-qa/x"}).status_code == 503
+    assert c_no_ev.delete("/api/v1/projects/apps", params={"uri": "app://acme/risk/dev/credit-qa/x"}).status_code == 404
+    assert (
+        c_no_ev.delete("/api/v1/projects/apps", params={"uri": "app://acme/risk/dev/credit-qa/existing-ro"}).status_code
+        == 400
+    )
+    # EmptyConfig returns configured=False for apps list, 404 for show, and 400 for writes/deletes.
+    app_empty_cfg = create_app(
+        auth_provider=auth,
+        broker=AllowAllBroker(),
+        catalog_source=EmptyConfig(),
+        catalog_cache=env5c2["tmp_path"] / "cache",
+        evidence_store=None,
+    )
+    c_empty_cfg = _login_client(app_empty_cfg)
+    assert c_empty_cfg.get("/api/v1/projects/apps").json()["configured"] is False
+    assert (
+        c_empty_cfg.get("/api/v1/projects/apps/show", params={"uri": "app://acme/risk/dev/credit-qa/x"}).status_code
+        == 404
+    )
+    assert (
+        c_empty_cfg.post(
+            "/api/v1/projects/apps",
+            json={"app_uri": "app://acme/risk/dev/credit-qa/x", "name": "x"},
+        ).status_code
+        == 400
+    )
+    assert (
+        c_empty_cfg.delete("/api/v1/projects/apps", params={"uri": "app://acme/risk/dev/credit-qa/x"}).status_code
+        == 400
+    )
     assert c_no_ev.post(
         "/api/v1/projects", json={"uri": proj_uri, "kind": "agent", "description": "x"}
     ).status_code == (400)
@@ -1538,14 +1591,27 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
             ).status_code
             == 400
         )
-        # _commit_if_supported pin fallback (lines 2402-2403)
+        # _commit_if_supported pin fallback on an unversioned file store (lines 2450-2453)
+        unver_root = env5c2["tmp_path"] / "unver_store"
+        unver_root.mkdir(parents=True, exist_ok=True)
+        cfg_unver = env5c2["source"].raw()
+        cfg_unver["stores"]["local-unver"] = {"driver": "file", "root": str(unver_root), "versioned": False}
+        cfg_unver.setdefault("entries", {})["prompt://acme/risk/dev/credit-qa/unver"] = {
+            "target": "local-unver:///unver"
+        }
+        cfg_unver["entries"]["prompt://acme/risk/dev/credit-qa/unver/fb.md"] = {"target": "local-unver:///unver/fb.md"}
+        env5c2["source"].save(cfg_unver)
         orig_pin = Catalog.pin
         monkeypatch.setattr(Catalog, "pin", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("pin boom")))
         try:
             r_pin_fb = client.put(
-                "/api/v1/evals/assets", json={"uri": "prompt://acme/risk/dev/credit-qa/fb.md", "content": "ok"}
+                "/api/v1/evals/assets",
+                json={"uri": "prompt://acme/risk/dev/credit-qa/unver/fb.md", "content": "ok"},
             )
-            assert r_pin_fb.status_code == 200 and r_pin_fb.json()["pinned"] == "prompt://acme/risk/dev/credit-qa/fb.md"
+            assert (
+                r_pin_fb.status_code == 200
+                and r_pin_fb.json()["pinned"] == "prompt://acme/risk/dev/credit-qa/unver/fb.md"
+            )
         finally:
             monkeypatch.setattr(Catalog, "pin", orig_pin)
 
@@ -1778,6 +1844,8 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
     # Also create a 3rd run with identical response length to r_a to hit tie + a>b + b>a in _len_cmp!
     rf_tie = RunFile.from_dict(
         {
+            "project": proj_uri,
+            "experiment": exp_uri,
             "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
             "agent": {
                 "name": "tie-bot",

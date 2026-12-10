@@ -99,6 +99,16 @@ def _check_strict_pin(catalog: Catalog, uri: str, pinned: str, mode: str, where:
         raise RunSettingError(f"{where}: strict mode requires a pinned commit or version for {uri!r}")
 
 
+def _check_manifest_uri_filename(uri: str, filename: str) -> None:
+    """Reject alternate .yaml/.yml manifest filenames before pinning or reading."""
+    try:
+        u = parse(uri)
+    except UriError:
+        return
+    if u.segments and u.segments[-1].lower().endswith((".yaml", ".yml")) and u.segments[-1] != filename:
+        raise RunSettingError(f"{uri}: cannot read manifest: file URI must end with {filename!r}")
+
+
 def _read_manifest_bytes(catalog: Catalog, pinned_uri: str, filename: str) -> bytes:
     """Read filename inside a pinned folder URI or read the URI directly if it is a file."""
     fs = catalog.fs(register=False)
@@ -404,7 +414,7 @@ def _write_manifest_bytes(catalog: Catalog, folder_uri: str, file_uri: str, raw_
     resolved = catalog.resolve(file_uri).physical
     store = catalog.stores.get(resolved.scheme)
     fs = catalog.fs(register=False)
-    if store is not None and callable(getattr(store, "commit", None)):
+    if store is not None and callable(getattr(store, "commit", None)) and getattr(store, "supports_commits", True):
         with fs.transaction(commit_folder=folder_uri, message=message) as txn:
             with fs.open(file_uri, "wb") as fh:
                 fh.write(raw_bytes)
@@ -477,6 +487,7 @@ def read_model(
     """Read and parse one ``model://`` manifest from the catalog across any environment."""
     if not isinstance(uri, str) or not uri.startswith("model://"):
         raise RunSettingError(f"model URI must start with model://; got {uri!r}")
+    _check_manifest_uri_filename(uri, "model.yaml")
     try:
         pinned = catalog.fs(register=False).pin(uri)
     except (ProvcatError, FileNotFoundError) as e:
@@ -492,6 +503,7 @@ def read_agent(
     """Read and parse one ``agent://`` manifest from the catalog without resolving linked URIs."""
     if not isinstance(uri, str) or not uri.startswith("agent://"):
         raise RunSettingError(f"agent URI must start with agent://; got {uri!r}")
+    _check_manifest_uri_filename(uri, "agent.yaml")
     try:
         pinned = catalog.fs(register=False).pin(uri)
     except (ProvcatError, FileNotFoundError) as e:
@@ -548,6 +560,7 @@ class ModelResolver:
                     f"got {model_ref!r}"
                 )
             return None
+        _check_manifest_uri_filename(model_ref, "model.yaml")
         try:
             pinned = catalog.fs(register=False).pin(model_ref)
         except (ProvcatError, FileNotFoundError) as e:
@@ -573,6 +586,7 @@ class ModelResolver:
         """Pin and load an ``agent://`` manifest from the catalog."""
         if not isinstance(agent_ref, str) or not agent_ref.startswith("agent://"):
             raise RunSettingError(f"agent manifest URI must start with agent://; got {agent_ref!r}")
+        _check_manifest_uri_filename(agent_ref, "agent.yaml")
         try:
             pinned = catalog.fs(register=False).pin(agent_ref)
         except (ProvcatError, FileNotFoundError) as e:

@@ -232,9 +232,9 @@ Decided on 2026-11-05. An experiment and an agent are different things. An exper
 
 ### Terms
 
-- **Project:** a cataloged agent suite, eval harness or workflow registered in provcat's `projects` configuration (YAML or etcd) at `project://org/team/env/name`. It sits above user-facing apps, experiments, agents and runs.
-- **App (user-facing surface):** a 5-segment `app://org/team/env/project/app_name` instantiation stored in `provevi_apps`, linked to its owning project.
-- **Experiment:** a question a team asks again and again, or a slice of production traffic such as a baseline or canary deploy. It may belong to a project or stand alone.
+- **Project:** a 4-segment cataloged agent suite, eval harness or workflow (`project://org/team/env/project`) registered in provcat's `projects` configuration (YAML or etcd). It sits above user-facing apps, experiments, agents and runs.
+- **App (user-facing surface):** a 5-segment `app://org/team/env/project/app_name` instantiation registered in provcat's `apps` configuration (YAML or etcd), linked to its owning project and one or more project experiments.
+- **Experiment:** a 5-segment question a team asks again and again, or a slice of production traffic such as a baseline or canary deploy (`experiment://org/team/env/project/exp_name`). Every experiment belongs to its project.
 - **Agent class:** an agent's name, with the org, domain and environment of its runs, such as `acme/demo/dev/revenue-question`.
 - **Agent version:** the SHA-256 of an agent's spec, without its `prompt` and `inputs`, which are the task and not the agent. A changed model, instructions, tool or setting gives a new version.
 - **Instance:** one run of one agent version.
@@ -250,8 +250,8 @@ Decided on 2026-11-05. An experiment and an agent are different things. An exper
 
 ### An experiment
 
-1. **An experiment is a folder in the catalog,** at `experiment://org/team/env/project/name`. It holds one file, `experiment.yaml`. A commit of the folder is a version, so the store must have commits.
-2. **The file says what the runs share.** It has a `kind`, either `agent-eval` for an agentic experiment for evals or `ml` for a machine-learning experiment. It has a `description`, the `inputs` that every run reads, such as an eval set or a dataset, and the names of its `metrics`. It can also carry `project` (a `project://...` URI when the experiment serves a project) and `type` (a freeform string used as a compatibility tag). An experiment with neither `project` nor `type` stands alone, and `experiment.yaml` omits unset keys so its bytes and hash stay minimal.
+1. **An experiment is a folder in the catalog,** at `experiment://org/team/env/project/name`. It holds one file, `experiment.yaml`. A commit of the folder is a version, so the store must have commits (S3/GCS/Azure versioned buckets, lakeFS, or a rooted `file` store with `versioned: true`, the default).
+2. **The file says what the runs share.** It has a `kind`, either `agent-eval` for an agentic experiment for evals or `ml` for a machine-learning experiment. It has a `description`, the `inputs` that every run reads, such as an eval set or a dataset, and the names of its `metrics`. It carries `project` (the owning 4-segment `project://org/team/env/project` URI matching its URI prefix, auto-filled on `write_experiment` when omitted) and optional `type` (a freeform compatibility tag). Every experiment belongs to a project, and every run belongs to an experiment. See [Nouns and URIs](nouns-and-uris.md).
 3. **Comparability is explicit.** Runs are comparable within one experiment, or across experiments that share the same `project` or the same `type`. Runs from unrelated projects with different types are not compared.
 4. **It holds no agent spec,** so one experiment can try many agents. The run file keeps its `agent:`, and names `experiment:` and optional `project:` or 5-segment `app:` beside it.
 5. **provrun pins the experiment** through the run's catalog, as it pins an input. It records `experiment`, `experiment_pin`, `experiment_sha256` and, when set, `experiment_project` and `experiment_type` in `run_created`. When a run names a `project` or 5-segment `app`, `run_created` also records `project`, `project_sha256` and optional `app_instance`.

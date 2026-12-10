@@ -392,12 +392,10 @@ def test_prove_project_crud(aws_catalog: tuple[Catalog, Path], capsys) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_prove_app_crud_and_update_pin(aws_catalog: tuple[Catalog, Path], tmp_path: Path, capsys) -> None:
-    """Verify prove app write, list, show, --update-pin, and delete against provevi_apps."""
+def test_prove_app_crud_and_update_pin(aws_catalog: tuple[Catalog, Path], capsys) -> None:
+    """Verify prove app write, list, show, --update-pin, and delete against provcat config."""
     cat, cfg_path = aws_catalog
     cfg = str(cfg_path)
-    db_uri = f"sqlite:///{tmp_path / 'apps.db'}"
-    SqliteStore(tmp_path / "apps.db")
 
     prof_uri = "profile://acme/risk/prod/rev-portal"
     pin1, _ = write_profile(
@@ -408,16 +406,19 @@ def test_prove_app_crud_and_update_pin(aws_catalog: tuple[Catalog, Path], tmp_pa
     )
     app_uri = "app://acme/risk/prod/rev/portal"
     proj_uri = "project://acme/risk/prod/rev"
+    exp_def = "experiment://acme/risk/prod/rev/baseline"
+    exp_can = "experiment://acme/risk/prod/rev/canary"
+    exp_eval = "experiment://acme/risk/prod/rev/eval"
 
-    # Write with --store AFTER subcommand and --update-pin.
+    # Write with --config, experiment bindings, and --update-pin.
     assert (
         main(
             [
                 "app",
                 "write",
                 app_uri,
-                "--store",
-                db_uri,
+                "--config",
+                cfg,
                 "--project",
                 proj_uri,
                 "--name",
@@ -426,6 +427,12 @@ def test_prove_app_crud_and_update_pin(aws_catalog: tuple[Catalog, Path], tmp_pa
                 "Analyst UI",
                 "--owner",
                 "risk@acme",
+                "--default-experiment",
+                exp_def,
+                "--canary-experiment",
+                exp_can,
+                "--experiment",
+                exp_eval,
                 "--profile",
                 prof_uri,
                 "--surface",
@@ -437,8 +444,6 @@ def test_prove_app_crud_and_update_pin(aws_catalog: tuple[Catalog, Path], tmp_pa
                 "--status",
                 "active",
                 "--update-pin",
-                "--config",
-                cfg,
                 "--json",
             ]
         )
@@ -446,6 +451,10 @@ def test_prove_app_crud_and_update_pin(aws_catalog: tuple[Catalog, Path], tmp_pa
     )
     rec1 = json.loads(capsys.readouterr().out)
     assert rec1["app_uri"] == app_uri
+    assert rec1["project_uri"] == proj_uri
+    assert rec1["default_experiment"] == exp_def
+    assert rec1["canary_experiments"] == [exp_can]
+    assert rec1["experiments"] == [exp_eval]
     assert rec1["profile_pin"].startswith(f"{prof_uri}?at=commit:")
     assert rec1["surfaces"] == ["react_app", "api"]
     assert pin1.split("?at=", 1)[1] in rec1["profile_pin"]
@@ -457,36 +466,52 @@ def test_prove_app_crud_and_update_pin(aws_catalog: tuple[Catalog, Path], tmp_pa
         {"authority": {"default_level": "L2_RECOMMEND"}, "sandbox": {"required_by_default": True}},
         message="v2",
     )
-    assert main(["--store", db_uri, "app", "write", app_uri, "--update-pin", "--config", cfg, "--json"]) == 0
+    assert main(["app", "write", app_uri, "--update-pin", "--config", cfg, "--json"]) == 0
     rec2 = json.loads(capsys.readouterr().out)
     assert rec2["name"] == "Revenue Portal"
+    assert rec2["default_experiment"] == exp_def
     assert rec2["profile_pin"] != rec1["profile_pin"]
     assert pin2.split("?at=", 1)[1] in rec2["profile_pin"]
 
-    assert main(["--store", db_uri, "app", "list", "--project", proj_uri, "--status", "active"]) == 0
-    assert app_uri in capsys.readouterr().out
+    assert (
+        main(
+            [
+                "app",
+                "list",
+                "--config",
+                cfg,
+                "--project",
+                proj_uri,
+                "--status",
+                "active",
+                "--prefix",
+                "app://acme/risk/prod/rev",
+            ]
+        )
+        == 0
+    )
+    list_out = capsys.readouterr().out
+    assert app_uri in list_out and f"default_experiment={exp_def}" in list_out
 
-    assert main(["--store", db_uri, "app", "show", app_uri]) == 0
+    assert main(["app", "show", app_uri, "--config", cfg]) == 0
     assert "Revenue Portal" in capsys.readouterr().out
 
     # Invalid 4-segment app URI fails cleanly.
     bad_app_args = [
-        "--store",
-        db_uri,
         "app",
         "write",
         "app://acme/risk/prod/bad",
-        "--project",
-        proj_uri,
+        "--config",
+        cfg,
         "--name",
         "X",
     ]
     assert main(bad_app_args) == 1
-    assert "5 segments" in capsys.readouterr().err
+    assert "app://org/team/env/project/app_name" in capsys.readouterr().err
 
-    assert main(["--store", db_uri, "app", "delete", app_uri]) == 0
+    assert main(["app", "delete", app_uri, "--config", cfg]) == 0
     assert "deleted" in capsys.readouterr().out
-    assert main(["--store", db_uri, "app", "show", app_uri]) == 1
+    assert main(["app", "show", app_uri, "--config", cfg]) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -805,6 +830,21 @@ def test_leaderboard_progression_trace_replay_outputs_payloads(
         model="anthropic/claude-3.5",
         named_exp=p2,
         response_text="Beta answer",
+    )
+    # Internal judge run in the same experiment must be excluded from leaderboard (--group-by run) & progression.
+    judge_rid = "run-20261208T030003Z-33333333"
+    _write_sealed_run(
+        store,
+        runs_dir,
+        judge_rid,
+        agent="judge-accuracy",
+        model="openai/gpt-4o",
+        named_exp=p2,
+        response_text='{"score": 1.0}',
+        extra_created={"run_kind": "judge"},
+    )
+    store.record_assessment(
+        target_kind="run", target_id=judge_rid, name="accuracy", value=0.5, source="judge", created_by="meta-judge"
     )
     assert pinned1 is not None and pay_sha1 is not None
 
@@ -1549,7 +1589,8 @@ def test_cli_project_app_profile_branches(
     from types import SimpleNamespace
 
     from provcat import ProvcatError
-    from provevi._cli_ops import _resolve_latest_profile_pin
+    from provevi import ProveviError
+    from provevi._cli_ops import _resolve_latest_profile_pin, require_writable_sqlite
 
     cat, cfg_path = aws_catalog
     cfg = str(cfg_path)
@@ -1562,12 +1603,13 @@ def test_cli_project_app_profile_branches(
     monkeypatch.delenv("PROVUI_EVIDENCE_DB", raising=False)
     monkeypatch.delenv("PROVCAT_CONFIG", raising=False)
 
-    assert main(["--store", "file", "app", "list"]) == 1
+    assert main(["--store", "file", "leaderboard"]) == 1
     assert "file store cannot answer" in capsys.readouterr().err
-    assert main(["app", "delete", "app://acme/risk/prod/rev/portal"]) == 1
-    assert "requires --store sqlite" in capsys.readouterr().err
-    assert main(["--store", "file", "app", "delete", "app://acme/risk/prod/rev/portal"]) == 1
-    assert "file store cannot store" in capsys.readouterr().err
+    with pytest.raises(ProveviError, match="requires --store sqlite"):
+        require_writable_sqlite(SimpleNamespace(store=None, runs=tmp_path), "mutations")
+    with pytest.raises(ProveviError, match="file store cannot store"):
+        require_writable_sqlite(SimpleNamespace(store="file", runs=tmp_path), "mutations")
+    assert isinstance(require_writable_sqlite(SimpleNamespace(store=db_uri, runs=tmp_path), "mutations"), SqliteStore)
 
     # Project write (non-JSON), show (--json), delete (non-JSON).
     proj_uri = "project://acme/risk/prod/pap"
@@ -1580,44 +1622,25 @@ def test_cli_project_app_profile_branches(
 
     # App write validation errors, non-JSON write, JSON list/show/delete, missing delete.
     app_uri = "app://acme/risk/prod/pap/ui"
-    assert main(["--store", db_uri, "app", "write", app_uri, "--name", "UI"]) == 1
-    assert "requires --project" in capsys.readouterr().err
-    assert main(["--store", db_uri, "app", "write", app_uri, "--project", proj_uri]) == 1
-    assert "requires --name" in capsys.readouterr().err
     assert (
-        main(["--store", db_uri, "app", "write", app_uri, "--project", proj_uri, "--name", "UI", "--update-pin"]) == 1
-    )
-    assert "requires --profile" in capsys.readouterr().err
-    assert (
-        main(
-            [
-                "--store",
-                db_uri,
-                "app",
-                "write",
-                app_uri,
-                "--project",
-                proj_uri,
-                "--name",
-                "UI",
-                "--profile",
-                "profile://acme/risk/prod/base",
-                "--update-pin",
-            ]
-        )
+        main(["app", "write", app_uri, "--project", "project://acme/risk/prod/other", "--name", "UI", "--config", cfg])
         == 1
     )
-    assert "requires --config" in capsys.readouterr().err
+    assert "belongs to" in capsys.readouterr().err
+    assert main(["app", "write", app_uri, "--project", proj_uri, "--config", cfg]) == 1
+    assert "requires --name" in capsys.readouterr().err
+    assert main(["app", "write", app_uri, "--name", "UI", "--update-pin", "--config", cfg]) == 1
+    assert "requires --profile" in capsys.readouterr().err
 
-    assert main(["--store", db_uri, "app", "write", app_uri, "--project", proj_uri, "--name", "UI"]) == 0
+    assert main(["app", "write", app_uri, "--name", "UI", "--config", cfg]) == 0
     assert app_uri in capsys.readouterr().out
-    assert main(["--store", db_uri, "app", "list", "--json"]) == 0
+    assert main(["app", "list", "--config", cfg, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["app_uri"] == app_uri
-    assert main(["--store", db_uri, "app", "show", app_uri, "--json"]) == 0
+    assert main(["app", "show", app_uri, "--config", cfg, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["app_uri"] == app_uri
-    assert main(["--store", db_uri, "app", "delete", "app://acme/risk/prod/pap/nope"]) == 1
+    assert main(["app", "delete", "app://acme/risk/prod/pap/nope", "--config", cfg]) == 1
     assert "no app" in capsys.readouterr().err
-    assert main(["--store", db_uri, "app", "delete", app_uri, "--json"]) == 0
+    assert main(["app", "delete", app_uri, "--config", cfg, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["deleted"] is True
 
     # _resolve_latest_profile_pin fallback paths when fs.pin raises ProvcatError.
@@ -2345,11 +2368,21 @@ def test_cli_filter_discovery_mlflow_verify_branches(
     ml_pinned = write_experiment(cat, ml_exp, Experiment("agent-eval", "ML2", (), ("accuracy",)), "init")
     rid_good = "run-20261208T110001Z-11111111"
     rid_dag = "run-20261208T110002Z-22222222"
+    rid_judge = "run-20261208T110004Z-44444444"
     rid_unsealed = "run-20261208T110003Z-33333333"
     folder_good, _, pinned_good = _write_sealed_run(
         store, runs_dir, rid_good, named_exp=ml_pinned, catalog_for_bundle=cat
     )
     _write_sealed_run(store, runs_dir, rid_dag, named_exp=ml_pinned, extra_created={"run_kind": "dag"})
+    _write_sealed_run(store, runs_dir, rid_judge, named_exp=ml_pinned, extra_created={"run_kind": "judge"})
+    store.record_assessment(
+        target_kind="run",
+        target_id=rid_good,
+        name="quality",
+        value=1.0,
+        source="judge",
+        metadata={"judge_run_id": rid_judge},
+    )
     _write_sealed_run(store, runs_dir, rid_unsealed, named_exp=ml_pinned, seal=False)
     assert pinned_good is not None
 

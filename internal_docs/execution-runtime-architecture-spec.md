@@ -58,7 +58,7 @@ Every piece of durable state has exactly one owning package and store:
 | Store | Owner | Purpose |
 |---|---|---|
 | `provcat.yaml` / `etcd://` and `LocalCache` | `provcat` (`provc`) | Catalog config (`stores`, `schemes`, `entries`, `stages`, `projects`), cache, and committed manifests (`model://`, `agent://`, `profile://`, `prompt://`, `experiment://`, `mcp://`, `answer://`, `saved_filters`) |
-| `evidence.db` and `<runs_root>/<run_id>/` | `provevi` (`prove`) | Immutable hash-chained run evidence, payloads, assessments, pairwise votes, and 5-segment user-facing `provevi_apps` |
+| `evidence.db` and `<runs_root>/<run_id>/` | `provevi` (`prove`) | Immutable hash-chained run evidence, payloads, assessments and pairwise votes (Schema v7; `apps:` lives in `provcat` config) |
 | `executions.db` and `<work_dir>/<execution_id>/` | `provrun` (`provr`) | Single mutable execution registry (`provrun_executions`), worker event logs, and outputs for both CLI and web runs |
 | Encrypted secrets vault (`PROVRUN_VAULT_PATH`) | `provrun` (`provr`) | Host-side encrypted `local-vault:` credentials |
 | Users file (`PROVUI_USERS_FILE`) | `provui` (`provu`) | Web-only login credentials and session signing |

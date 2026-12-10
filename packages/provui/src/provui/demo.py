@@ -14,10 +14,12 @@ import yaml
 
 from provcat import Catalog, YamlConfig
 from provevi import (
+    AppManifest,
     Experiment,
     ProjectManifest,
     SqliteStore,
     verify_run,
+    write_app,
     write_experiment,
     write_profile,
     write_project,
@@ -40,12 +42,12 @@ __all__ = ["seed_demo"]
 
 _TOUR_EXPERIMENTS: dict[str, tuple[str, str, str]] = {
     "provrun-tutorial": (
-        "provrun/tutorial",
+        "provrun-tutorial/tutorial",
         "tutorial",
         "Step-by-step provrun walkthrough verifying pinned snapshots and evidence chains.",
     ),
     "provevi-tutorial": (
-        "provevi/tutorial",
+        "provevi-tutorial/tutorial",
         "tutorial",
         "Step-by-step provevi walkthrough covering SQLite queries, verification and experiments.",
     ),
@@ -394,9 +396,9 @@ def seed_demo(
         projects_registered.append(credit_project_uri)
 
         rev_project_uri = f"project://{org}/risk/{env}/revenue-assistant"
-        base_exp_uri = f"experiment://{org}/risk/{env}/revenue/baseline"
-        canary_exp_uri = f"experiment://{org}/risk/{env}/revenue/canary-v2"
-        eval_exp_uri = f"experiment://{org}/risk/{env}/revenue/offline-eval"
+        base_exp_uri = f"experiment://{org}/risk/{env}/revenue-assistant/baseline"
+        canary_exp_uri = f"experiment://{org}/risk/{env}/revenue-assistant/canary-v2"
+        eval_exp_uri = f"experiment://{org}/risk/{env}/revenue-assistant/offline-eval"
 
         write_project(
             cat,
@@ -493,13 +495,13 @@ def seed_demo(
             eval_exp_uri,
             Experiment(
                 kind="agent-eval",
-                description="Standalone offline revenue benchmark (no owning project, shared type).",
+                description="Offline revenue benchmark inside revenue-assistant.",
                 inputs=(eval_uri, report_uri),
                 metrics=("accuracy",),
-                project=None,
+                project=rev_project_uri,
                 type="revenue-qa",
             ),
-            "Standalone offline revenue eval",
+            "Offline revenue eval",
         )
         experiments_created.append(eval_exp_uri)
 
@@ -519,20 +521,23 @@ def seed_demo(
             )
             experiments_created.append(t_exp_uri)
 
-        # 4. Run real provrun executions into fresh SQLite store and verify every single one.
+        # 4. Register config-backed 5-segment apps and run real provrun executions into SQLite.
         store = SqliteStore(db_path)
         portal_app_uri = f"app://{org}/risk/{env}/credit-qa/portal"
-        store.upsert_app(
-            app_uri=portal_app_uri,
-            project_uri=credit_project_uri,
-            name="Credit Q&A Portal",
-            description="Draft analyst workbench serving credit-qa answers.",
-            owner="risk-ml@example.com",
-            profile_uri=child_profile_uri,
-            profile_pin=child_profile_pin,
-            surfaces=["react_app", "api"],
-            entrypoints=["POST /api/v1/runs"],
-            status="draft",
+        write_app(
+            cat,
+            portal_app_uri,
+            AppManifest(
+                name="Credit Q&A Portal",
+                description="Draft analyst workbench serving credit-qa answers.",
+                owner="risk-ml@example.com",
+                status="draft",
+                surfaces=("react_app", "api"),
+                entrypoints=("POST /api/v1/runs",),
+                default_experiment=credit_exp_uri,
+                profile_uri=child_profile_uri,
+                profile_pin=child_profile_pin,
+            ),
         )
         user_apps_created = [portal_app_uri]
         v1_report_pinned = f"{report_uri}?at={report_v1_pin.split('?at=', 1)[1]}"
@@ -639,8 +644,9 @@ def seed_demo(
         pairwise_created = 0
         if profile == "workbench":
             wb_project_uri = f"project://{org}/eval/{env}/filing-workbench"
-            wb_exp_uri = f"experiment://{org}/eval/{env}/filing/dag-benchmark"
+            wb_exp_uri = f"experiment://{org}/eval/{env}/filing-workbench/dag-benchmark"
             alt_org = "beacon" if org == "acme" else f"{org}-labs"
+            alt_project_uri = f"project://{alt_org}/eval/{env}/filing"
             alt_exp_uri = f"experiment://{alt_org}/eval/{env}/filing/cross-org-check"
             rubric_uri = f"rubric://{org}/eval/{env}/accuracy.md"
 
@@ -688,6 +694,19 @@ def seed_demo(
             )
             cat.commit(alt_reports_folder, "Seed secondary org Q4 report")
 
+            write_project(
+                cat,
+                alt_project_uri,
+                ProjectManifest(
+                    kind="eval",
+                    description="Secondary synthetic org project for cross-org executive rollups.",
+                    owner="alice@acme.example",
+                    default_experiment=alt_exp_uri,
+                    experiments=(alt_exp_uri,),
+                ),
+            )
+            projects_registered.append(alt_project_uri)
+
             write_experiment(
                 cat,
                 alt_exp_uri,
@@ -696,7 +715,7 @@ def seed_demo(
                     description="Secondary synthetic org experiment for cross-org executive rollups.",
                     inputs=(alt_report_uri,),
                     metrics=("accuracy",),
-                    project=None,
+                    project=alt_project_uri,
                     type="filing-dag",
                 ),
                 "Seed secondary org benchmark",
@@ -1027,17 +1046,21 @@ def seed_demo(
             )
             projects_registered.append(tut_project_uri)
 
-            store.upsert_app(
-                app_uri=tut_app_uri,
-                project_uri=tut_project_uri,
-                name="Annual Report Analyst Workbench",
-                description="Tutorial evaluation workbench analyzing Acme and Globex FY2025 annual reports.",
-                owner="finance-eval@example.com",
-                profile_uri=child_profile_uri,
-                profile_pin=child_profile_pin,
-                surfaces=["react_app", "cli"],
-                entrypoints=["examples/financial_analysis/manifests/tutorial3_evaluation.yaml"],
-                status="active",
+            write_app(
+                cat,
+                tut_app_uri,
+                AppManifest(
+                    name="Annual Report Analyst Workbench",
+                    description="Tutorial evaluation workbench analyzing Acme and Globex FY2025 annual reports.",
+                    owner="finance-eval@example.com",
+                    status="active",
+                    surfaces=("react_app", "cli"),
+                    entrypoints=("examples/financial_analysis/manifests/tutorial3_evaluation.yaml",),
+                    default_experiment=tut_exp_uri,
+                    experiments=(tut0_exp_uri, tut1_exp_uri, tut2_exp_uri, tut_exp_uri),
+                    profile_uri=child_profile_uri,
+                    profile_pin=child_profile_pin,
+                ),
             )
             user_apps_created.append(tut_app_uri)
 

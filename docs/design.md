@@ -356,7 +356,7 @@ Access control is the store's. With the shared lakeFS, each org's keys write, co
 
 ## Commits in a bucket
 
-A bucket on S3, GCS or Azure Blob has no branches and no commits. provcat keeps both by a layout and by the bucket's versions.
+A bucket on S3, GCS or Azure Blob has no branches and no commits. provcat keeps both by a layout and by the bucket's versions. A rooted `file` store (with `root:` set and `versioned: true`, the default) also supports folder commits through a content-addressed `.provcat/` store (`objects/<sha256>`, `commits/<commit_id>.json` and `log/<folder_hash>/...`), giving local development and tests the same `?at=commit:<sha256>` pin semantics without running an object-store server. An unrooted `file:///` store (or a rooted store with `versioned: false`) stays unversioned.
 
 ### The layout
 

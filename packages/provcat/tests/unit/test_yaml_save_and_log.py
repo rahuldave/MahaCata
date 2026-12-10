@@ -111,19 +111,41 @@ def test_projects_config_section_validation_and_tenants(tmp_path: Path) -> None:
         "project://globex/ml/dev/scorer",
     }
 
-    # Legacy apps section is rejected outright.
-    with pytest.raises(ConfigError, match="unknown section 'apps'"):
-        source.save({"apps": {"app://acme/risk/prod/revenue": {"kind": "agent"}}})
-    with pytest.raises(ConfigError, match="unknown section 'apps'"):
-        source.save({"tenants": {"acme": {"apps": {"app://acme/risk/prod/revenue": {"kind": "agent"}}}}})
+    # 5-segment apps section works cleanly across shared, tenant and admin views.
+    source.save(
+        {
+            "projects": {"project://shared/tours/dev/provcat": {"kind": "workflow"}},
+            "apps": {"app://shared/tours/dev/provcat/cli": {"name": "CLI", "description": "Shared CLI"}},
+            "tenants": {
+                "acme": {
+                    "projects": {"project://acme/risk/prod/revenue": {"kind": "agent"}},
+                    "apps": {"app://acme/risk/prod/revenue/chat": {"name": "Chat", "description": "Acme chat"}},
+                },
+                "globex": {
+                    "apps": {"app://globex/ml/dev/scorer/api": {"name": "API", "description": "Globex API"}},
+                },
+            },
+            "admin": {
+                "apps": {"app://ops/admin/prod/monitor/dash": {"name": "Dash", "description": "Admin dash"}},
+            },
+        }
+    )
+    acme_apps_cat = Catalog.open(source, tenant="acme", cache_root=tmp_path / "cache")
+    assert set(acme_apps_cat.config["apps"]) == {
+        "app://shared/tours/dev/provcat/cli",
+        "app://acme/risk/prod/revenue/chat",
+    }
 
-    # Validation errors.
+    # Validation errors for projects (4-segment) and apps (5-segment, non-reserved).
     for bad, match in [
         ({"projects": {"data://acme/x": {"kind": "agent"}}}, "must start with project://"),
         ({"projects": {"project://acme/a/../b": {"kind": "agent"}}}, "invalid project URI"),
-        ({"projects": {"project://acme/x?at=branch:main": {"kind": "agent"}}}, "must not carry a \\?at= selector"),
-        ({"projects": {"project://acme": {"kind": "agent"}}}, "must include an org and name"),
-        ({"projects": {"project://acme/x": "not-a-dict"}}, "must be a mapping"),
+        (
+            {"projects": {"project://acme/x/dev/a?at=branch:main": {"kind": "agent"}}},
+            "must not carry a \\?at= selector",
+        ),
+        ({"projects": {"project://acme": {"kind": "agent"}}}, "must match project://org/team/env/project"),
+        ({"projects": {"project://acme/x/dev/a": "not-a-dict"}}, "must be a mapping"),
         (
             {"tenants": {"acme": {"projects": {"project://globex/x/dev/a": {"kind": "agent"}}}}},
             "is not a URI of acme",
@@ -147,6 +169,23 @@ def test_projects_config_section_validation_and_tenants(tmp_path: Path) -> None:
                 },
             },
             "duplicate project URI",
+        ),
+        ({"apps": {"app://acme/risk/prod/legacy4": {"name": "L"}}}, "must match app://org/team/env/project/app_name"),
+        ({"apps": {"app://acme/risk/prod/rev/overview": {"name": "Bad"}}}, "reserved name"),
+        (
+            {"tenants": {"acme": {"apps": {"app://globex/risk/prod/rev/chat": {"name": "Bad"}}}}},
+            "is not a URI of acme",
+        ),
+        (
+            {"tenants": {"acme": {"apps": {"app://acme/risk/prod/rev/chat": {"name": "${oc.env:HOME}"}}}}},
+            "must not contain",
+        ),
+        (
+            {
+                "apps": {"app://acme/risk/prod/rev/chat": {"name": "C"}},
+                "tenants": {"acme": {"apps": {"app://acme/risk/prod/rev/chat/": {"name": "C"}}}},
+            },
+            "is also named elsewhere",
         ),
     ]:
         with pytest.raises(ConfigError, match=match):
@@ -303,3 +342,43 @@ def test_lakefs_store_log(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(store, "_api", _not_found)
     with pytest.raises(NotFound, match="no branch, tag or commit"):
         store.log(parse("lakefs://repo/missing"))
+
+
+def test_config_delete_impact_tracks_config_backed_apps() -> None:
+    from provcat.config import config_delete_impact
+
+    raw = {
+        "stores": {"local-s3": {"driver": "s3"}},
+        "schemes": {
+            "experiment": {
+                "parts": ["org", "team", "env", "project", "name"],
+                "rest": "path",
+                "target": "local-s3://experiments/{ref}/{org}/{team}/{env}/{project}/{name}/{path}",
+                "ref": "main",
+            },
+            "profile": {
+                "parts": ["org", "team", "env", "name"],
+                "rest": "path",
+                "target": "local-s3://profiles/{ref}/{org}/{team}/{env}/{name}/{path}",
+                "ref": "main",
+            },
+        },
+        "entries": {
+            "profile://acme/risk/dev/base": {"target": "local-s3://profiles/main/acme/risk/dev/base"},
+        },
+        "apps": {
+            "app://acme/risk/dev/finqa/chat": {
+                "name": "Chat",
+                "profile_uri": "profile://acme/risk/dev/base",
+                "default_experiment": "experiment://acme/risk/dev/finqa/baseline",
+            }
+        },
+    }
+    store_impact = config_delete_impact(raw, "store", "local-s3")
+    assert store_impact["apps"] == ["app://acme/risk/dev/finqa/chat"]
+
+    scheme_impact = config_delete_impact(raw, "scheme", "experiment")
+    assert scheme_impact["apps"] == ["app://acme/risk/dev/finqa/chat"]
+
+    entry_impact = config_delete_impact(raw, "entry", "profile://acme/risk/dev/base")
+    assert entry_impact["apps"] == ["app://acme/risk/dev/finqa/chat"]

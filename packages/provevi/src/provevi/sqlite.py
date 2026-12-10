@@ -61,15 +61,10 @@ from .evals import (
 from .events import EvidenceEvent, canonical, now, sha256_bytes
 from .store import EvidenceStore, FileRunWriter, RunRecord, RunWriter
 
-__all__ = ["APP_STATUSES", "SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
+__all__ = ["SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
 
 #: The schema version that this provevi writes.
-SCHEMA_VERSION = 6
-
-#: Valid lifecycle statuses for user-facing apps stored in ``provevi_apps``.
-APP_STATUSES: tuple[str, ...] = ("draft", "active", "paused", "retired")
-
-_RESERVED_APP_NAMES = frozenset({"overview", "apps", "runs", "profile", "prompts", "skills", "answers", "permissions"})
+SCHEMA_VERSION = 7
 
 _V1 = """
 CREATE TABLE provevi_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -313,6 +308,12 @@ CREATE INDEX provevi_apps_project ON provevi_apps (project_uri)
 """
 
 
+_V7 = """
+DROP INDEX IF EXISTS provevi_apps_project;
+DROP TABLE IF EXISTS provevi_apps
+"""
+
+
 #: The steps that bring a schema to each version, from the one before it.
 #: Each is a list of statements, so a later step may hold a trigger. A step
 #: may also hold a function of the connection, which moves data and changes
@@ -324,6 +325,7 @@ MIGRATIONS = {
     4: [st.strip() for st in _V4.split(";") if st.strip()],
     5: [st.strip() for st in _V5.split(";") if st.strip()] + [_v5_run_kind_and_deps],
     6: [st.strip() for st in _V6.split(";") if st.strip()],
+    7: [st.strip() for st in _V7.split(";") if st.strip()],
 }
 
 #: The settings of a run kept in provevi_run_params, taken from run_created.
@@ -506,7 +508,7 @@ def derive(created: EvidenceEvent | None, ending: EvidenceEvent | None, sealed: 
     )
     exp_type = _text(d.get("experiment_type"))
     raw_kind = _text(d.get("run_kind"))
-    run_kind = raw_kind if raw_kind in ("agent", "dag") else "agent"
+    run_kind = raw_kind if raw_kind in ("agent", "dag", "judge") else "agent"
     raw_deps = d.get("depends_on_runs")
     depends_on_runs = (
         canonical(raw_deps)
@@ -912,200 +914,6 @@ class SqliteStore(EvidenceStore):
             "output_tokens": output_tokens,
             "cached_tokens": cached_tokens,
         }
-
-    def upsert_app(
-        self,
-        app_uri: str,  # Canonical app://org/team/env/project/app_name URI
-        project_uri: str,  # Owning project:// URI
-        *,
-        name: str,  # Display name of the user-facing app
-        description: str = "",  # Short description of what the app serves
-        owner: str = "",  # Owning team or email
-        profile_uri: str | None = None,  # Optional logical profile:// URI
-        profile_pin: str | None = None,  # Optional pinned profile://...?at=commit:... URI
-        surfaces: list[str] | tuple[str, ...] = (),  # Allowed entry UI surfaces (e.g. react_app, api)
-        entrypoints: list[str] | tuple[str, ...] = (),  # API or CLI entrypoints invoked by this app
-        status: str = "draft",  # Lifecycle status: draft, active, paused, retired
-    ) -> dict[str, Any]:  # Stored app row dictionary
-        """Insert or update one user-facing app linked to a project in ``provevi_apps``."""
-        from provcat import UriError
-        from provcat import parse as parse_uri
-
-        if not isinstance(app_uri, str) or not app_uri.startswith("app://"):
-            raise ProveviError(f"app_uri must start with app://, got {app_uri!r}")
-        try:
-            parsed_app = parse_uri(app_uri)
-        except UriError as exc:
-            raise ProveviError(f"app_uri is not a valid URI: {exc}") from exc
-        if parsed_app.selector is not None or "?" in app_uri:
-            raise ProveviError(f"app_uri must not carry a ?at= selector: {app_uri!r}")
-        if not parsed_app.authority or not parsed_app.segments:
-            raise ProveviError(f"app_uri must include an org and name: {app_uri!r}")
-        if len(parsed_app.segments) != 4:
-            raise ProveviError(f"app_uri must have 5 segments (app://org/team/env/project/app_name): {app_uri!r}")
-        if parsed_app.segments[-1] in _RESERVED_APP_NAMES:
-            raise ProveviError(
-                f"app_name {parsed_app.segments[-1]!r} is a reserved tab name and cannot be used in app_uri"
-            )
-        if not isinstance(status, str) or status not in APP_STATUSES:
-            raise ProveviError(f"status must be one of {', '.join(APP_STATUSES)}, got {status!r}")
-        canon_app = str(parsed_app).rstrip("/")
-
-        if not isinstance(project_uri, str) or not (
-            project_uri.startswith("project://") or project_uri.startswith("app://")
-        ):
-            raise ProveviError(f"project_uri must start with project://, got {project_uri!r}")
-        try:
-            parsed_proj = parse_uri(project_uri)
-        except UriError as exc:
-            raise ProveviError(f"project_uri is not a valid URI: {exc}") from exc
-        if parsed_proj.selector is not None or "?" in project_uri:
-            raise ProveviError(f"project_uri must not carry a ?at= selector: {project_uri!r}")
-        if not parsed_proj.authority or not parsed_proj.segments:
-            raise ProveviError(f"project_uri must include an org and name: {project_uri!r}")
-        canon_proj = str(parsed_proj).rstrip("/")
-        app_proj_parts = (parsed_app.authority, *parsed_app.segments[:3])
-        proj_parts = (parsed_proj.authority, *parsed_proj.segments)
-        if app_proj_parts != proj_parts:
-            raise ProveviError(f"app_uri {canon_app!r} does not match owning project_uri {canon_proj!r}")
-
-        if not isinstance(name, str) or not name.strip():
-            raise ProveviError("app name must be non-empty text")
-
-        clean_prof_uri: str | None = None
-        if profile_uri is not None and profile_uri.strip():
-            if not isinstance(profile_uri, str) or not profile_uri.startswith("profile://"):
-                raise ProveviError(f"profile_uri must start with profile://, got {profile_uri!r}")
-            try:
-                parsed_prof = parse_uri(profile_uri)
-            except UriError as exc:
-                raise ProveviError(f"profile_uri is not a valid URI: {exc}") from exc
-            if parsed_prof.selector is not None or "?" in profile_uri:
-                raise ProveviError(f"profile_uri must not carry a ?at= selector: {profile_uri!r}")
-            if not parsed_prof.authority or not parsed_prof.segments:
-                raise ProveviError(f"profile_uri must include an org and name: {profile_uri!r}")
-            clean_prof_uri = str(parsed_prof).rstrip("/")
-
-        clean_prof_pin: str | None = None
-        if profile_pin is not None and profile_pin.strip():
-            if not isinstance(profile_pin, str) or not profile_pin.startswith("profile://"):
-                raise ProveviError(f"profile_pin must start with profile://, got {profile_pin!r}")
-            try:
-                parsed_pin = parse_uri(profile_pin)
-            except UriError as exc:
-                raise ProveviError(f"profile_pin is not a valid URI: {exc}") from exc
-            if not parsed_pin.authority or not parsed_pin.segments:
-                raise ProveviError(f"profile_pin must include an org and name: {profile_pin!r}")
-            pin_base = str(parsed_pin.with_selector(None)).rstrip("/")
-            if clean_prof_uri is not None and pin_base != clean_prof_uri:
-                raise ProveviError(f"profile_pin {profile_pin!r} does not match profile_uri {clean_prof_uri!r}")
-            clean_prof_pin = str(parsed_pin)
-
-        ts = now()
-        surfaces_json = canonical(list(surfaces))
-        entrypoints_json = canonical(list(entrypoints))
-        self._execute_write(
-            [
-                (
-                    "INSERT INTO provevi_apps "
-                    "(app_uri, project_uri, name, description, owner, profile_uri, profile_pin, "
-                    "surfaces_json, entrypoints_json, status, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT (app_uri) DO UPDATE SET "
-                    "project_uri = excluded.project_uri, name = excluded.name, description = excluded.description, "
-                    "owner = excluded.owner, profile_uri = excluded.profile_uri, profile_pin = excluded.profile_pin, "
-                    "surfaces_json = excluded.surfaces_json, entrypoints_json = excluded.entrypoints_json, "
-                    "status = excluded.status, updated_at = excluded.updated_at",
-                    (
-                        canon_app,
-                        canon_proj,
-                        name.strip(),
-                        description,
-                        owner,
-                        clean_prof_uri,
-                        clean_prof_pin,
-                        surfaces_json,
-                        entrypoints_json,
-                        status,
-                        ts,
-                        ts,
-                    ),
-                )
-            ]
-        )
-        rec = self.app(canon_app)
-        assert rec is not None
-        return rec
-
-    def _app_row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
-        """Convert one provevi_apps row to a JSON-friendly dictionary."""
-        return {
-            "app_uri": row["app_uri"],
-            "project_uri": row["project_uri"],
-            "name": row["name"],
-            "description": row["description"],
-            "owner": row["owner"],
-            "profile_uri": row["profile_uri"],
-            "profile_pin": row["profile_pin"],
-            "surfaces": json.loads(row["surfaces_json"] or "[]"),
-            "entrypoints": json.loads(row["entrypoints_json"] or "[]"),
-            "status": row["status"],
-            "created_at": row["created_at"],
-            "updated_at": row["updated_at"],
-        }
-
-    def apps(
-        self,
-        *,
-        project_uri: str | None = None,  # Optional owning project:// URI filter
-        status: str | None = None,  # Optional lifecycle status filter
-        profile_uri: str | None = None,  # Optional bound profile:// URI filter
-    ) -> list[dict[str, Any]]:  # Matching user-facing app records, ordered by app_uri
-        """List user-facing apps stored in ``provevi_apps``."""
-        clauses: list[str] = []
-        args: list[Any] = []
-        if project_uri is not None:
-            clauses.append("project_uri = ?")
-            args.append(project_uri.split("?", 1)[0].rstrip("/"))
-        if status is not None:
-            clauses.append("status = ?")
-            args.append(status)
-        if profile_uri is not None:
-            clauses.append("profile_uri = ?")
-            args.append(profile_uri.split("?", 1)[0].rstrip("/"))
-        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        rows = self._query(f"SELECT * FROM provevi_apps {where}ORDER BY app_uri", tuple(args))
-        return [self._app_row_to_dict(r) for r in rows]
-
-    def app(
-        self,
-        app_uri: str,  # Canonical app:// URI
-    ) -> dict[str, Any] | None:  # App record dict or None when absent
-        """Return one user-facing app record from ``provevi_apps``."""
-        if not isinstance(app_uri, str) or "?" in app_uri:
-            return None
-        canon = app_uri.rstrip("/")
-        rows = self._query("SELECT * FROM provevi_apps WHERE app_uri = ?", (canon,))
-        return self._app_row_to_dict(rows[0]) if rows else None
-
-    def delete_app(
-        self,
-        app_uri: str,  # Canonical app:// URI to delete
-    ) -> bool:  # True when a row was removed
-        """Delete one user-facing app record from ``provevi_apps``."""
-        from provcat import UriError
-        from provcat import parse as parse_uri
-
-        if not isinstance(app_uri, str) or not app_uri.startswith("app://"):
-            raise ProveviError(f"app_uri must start with app://, got {app_uri!r}")
-        try:
-            parsed = parse_uri(app_uri)
-        except UriError as exc:
-            raise ProveviError(f"app_uri is not a valid URI: {exc}") from exc
-        if parsed.selector is not None or "?" in app_uri:
-            raise ProveviError(f"app_uri must not carry a ?at= selector: {app_uri!r}")
-        canon = str(parsed).rstrip("/")
-        return self._execute_write([("DELETE FROM provevi_apps WHERE app_uri = ?", (canon,))]) > 0
 
     def runs_of_experiments(
         self,
@@ -1565,8 +1373,8 @@ class SqliteStore(EvidenceStore):
         row_b = self._query("SELECT run_kind FROM provevi_runs WHERE run_id = ?", (run_b,))
         if not row_b:
             raise RunNotFound(f"no run {run_b!r} in {self.path}")
-        if row_a[0]["run_kind"] == "dag" or row_b[0]["run_kind"] == "dag":
-            raise ProveviError("cannot record pairwise vote on a DAG coordinator run")
+        if row_a[0]["run_kind"] in ("dag", "judge") or row_b[0]["run_kind"] in ("dag", "judge"):
+            raise ProveviError("cannot record pairwise vote on a DAG coordinator or judge run")
         exp_id = (
             experiment.split("?", 1)[0].removeprefix("experiment://").rstrip("/")
             if isinstance(experiment, str) and experiment.strip()
@@ -1677,7 +1485,7 @@ class SqliteStore(EvidenceStore):
         actor: str | None = None,  # Optional actor filter
     ) -> dict[str, Any]:  # Aggregated run counts, tokens, USD cost, latency percentiles, scores and agreement
         """Compute cross-run cost, token, latency, assessment score and Cohen's kappa rollups."""
-        clauses: list[str] = ["r.run_kind != 'dag'"]
+        clauses: list[str] = ["r.run_kind NOT IN ('dag', 'judge')"]
         args: list[Any] = []
         for col, val in (("r.org", org), ("r.domain", domain), ("r.env", env), ("r.actor", actor)):
             if val is not None:

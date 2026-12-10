@@ -681,7 +681,7 @@ def test_dag_coordinator_verifies_with_experiment_and_gapfill_respects_moving_pi
         # Cover runner run_kind != "agent" + app default_experiment inheritance in DagRunExecutor
         from provevi.sqlite import spec_sha256
 
-        proj_uri = "project://acme/eval/dev/demo-app"
+        proj_uri = "project://acme/eval/dev/proj"
         cat.config.setdefault("projects", {})[proj_uri] = {
             "kind": "agent",
             "description": "d",
@@ -718,6 +718,7 @@ def test_dag_coordinator_verifies_with_experiment_and_gapfill_respects_moving_pi
             store=store,
             runs_root=runs_root,
             mode="lenient",
+            experiment=exp_uri,
             run_kind="dag",
         ).execute_sync()
         assert store.run(dag_out.run_id)["run_kind"] == "dag"

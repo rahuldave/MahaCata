@@ -53,11 +53,20 @@ tenants:
         kind: agent
         description: Revenue Q&A assistant over quarterly filings.
         owner: risk-ml@example.com
-        default_experiment: experiment://acme/risk/prod/revenue/baseline
+        default_experiment: experiment://acme/risk/prod/revenue-assistant/baseline
         experiments:
-          - experiment://acme/risk/dev/revenue/eval-q4
+          - experiment://acme/risk/prod/revenue-assistant/eval-q4
         agents:
           - acme/risk/prod/revenue-agent
+    apps:
+      "app://acme/risk/prod/revenue-assistant/chat":
+        name: Revenue Chat
+        description: Web chat surface for quarterly revenue questions.
+        owner: risk-ml@example.com
+        status: active
+        surfaces:
+          - web
+        default_experiment: experiment://acme/risk/prod/revenue-assistant/baseline
   globex:
     stores:
       lakefs-globex:

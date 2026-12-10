@@ -813,13 +813,16 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                     },
                 },
             }
-            exp_uri2 = "experiment://acme/eval/dev/proj/cov"
+            exp_uri2 = "experiment://acme/eval/dev/covproj/cov"
             proj_uri2 = "project://acme/eval/dev/covproj"
             exp_cfg_doc["projects"] = {proj_uri2: {"kind": "agent", "description": "d", "default_experiment": exp_uri2}}
             cat2 = Catalog(exp_cfg_doc, cache_root=tmp_path / "cache2")
             fs2 = cat2.fs(register=False)
             write_experiment(
-                cat2, exp_uri2, Experiment(kind="agent-eval", description="d", inputs=(), metrics=("a",)), "e"
+                cat2,
+                exp_uri2,
+                Experiment(kind="agent-eval", description="d", inputs=(), metrics=("a",), project=proj_uri2),
+                "e",
             )
             with fs2.transaction(commit_folder="model://acme/eval/dev/openai/m1", message="m"):
                 fs2.pipe(
@@ -862,6 +865,8 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                 domain="eval",
                 env="dev",
                 actor="alice@example.com",
+                project=proj_uri2,
+                experiment=exp_uri2,
                 parent_run=q1_fast,
                 store=store,
                 runs_root=runs_root,

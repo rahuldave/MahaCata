@@ -282,10 +282,15 @@ def test_extended_judges_reference_agentic_and_elo(tmp_path: Path, s3_catalog):
     (ans_dir / "q1.txt").write_text("Revenue reached 42 million USD in Q4.", encoding="utf-8")
     ans_uri = "answer://acme/risk/dev/qa/q1.txt"
 
+    # Seed a committed experiment required by the experiment-configured catalog.
+    exp_uri = "experiment://acme/risk/dev/qa/eval"
+    write_experiment(cat, exp_uri, Experiment("agent-eval", "QA judge eval", (), ("ref_f1",)), "seed judge exp")
+
     # Run two candidate runs (with catalog bundle committed so AgenticJudge can stage pinned_bundle).
     def _run_cand(name: str, response: str) -> str:
         rf = RunFile.from_dict(
             {
+                "experiment": exp_uri,
                 "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice", "bundle_scheme": "run"},
                 "agent": {
                     "name": name,
@@ -383,6 +388,7 @@ def test_extended_judges_reference_agentic_and_elo(tmp_path: Path, s3_catalog):
         metric_name="agentic_audit",
         rubric="Verify groundedness",
         judge_spec=agentic_spec,
+        stage_candidate_bundle=False,
         catalog=cat,
         runs_root=runs_dir,
         on_assessment=seen_ag.append,
