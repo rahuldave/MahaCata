@@ -55,6 +55,7 @@ def run_worker_payload(
                 "parent_run",
                 "surface",
                 "external_facing",
+                "session_id",
             ):
                 if payload.get(key) is not None:
                     optional_kw[key] = payload[key]

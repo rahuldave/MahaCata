@@ -55,7 +55,7 @@ from .jobs import (
     _safe_execution_log_path,
     execution_to_public_dict,
 )
-from .noun_api import _normalize_exp_uri, _validate_run_id
+from .noun_api import _normalize_exp_uri, _validate_run_id, _validate_session_id
 from .tours import get_tour
 from .worker import (
     _BlockedFileStore,
@@ -81,6 +81,7 @@ class CreateRunPayload(BaseModel):
     experiment: str | None = None
     telemetry: dict[str, Any] | None = None
     parent_run: str | None = None
+    session_id: str | None = None
     profile_pin: str | None = None
     surface: str | None = None
     external_facing: bool = False
@@ -510,6 +511,32 @@ def _sse_frame(item: dict[str, Any]) -> str:
     return f"{head}data: {json.dumps(item)}\n\n"
 
 
+def _run_output_artifacts(store: SqliteStore | None, run_id: str) -> list[str]:
+    """Collect relative output artifact paths recorded for run_id from evidence events."""
+    if store is None:
+        return []
+    from .evidence_api import _event_output_rel_path
+
+    try:
+        record = store.read_run(run_id)
+    except Exception:  # pragma: no cover - defensive store read
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in record.lines():
+        try:
+            ev = EvidenceEvent.from_line(line)
+        except (ValueError, TypeError):
+            continue
+        if ev.type != "output_artifact_created":
+            continue
+        rel = _event_output_rel_path(ev, run_id)
+        if rel and rel not in seen:
+            seen.add(rel)
+            out.append(rel)
+    return out
+
+
 async def _tail_execution_sse(
     request: Request,
     supervisor: JobSupervisor,
@@ -582,6 +609,11 @@ async def _tail_execution_sse(
             synth: dict[str, Any] = {"n": last_n + 1, "type": "done", "status": handle.status}
             if handle.run_ids:
                 synth["run_id"] = handle.run_ids[0]
+                if level == "bodies":
+                    ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+                    arts = _run_output_artifacts(ev_store, handle.run_ids[0])
+                    if arts:
+                        synth["artifacts"] = arts
             yield _sse_frame(synth)
             return
         await asyncio.sleep(0.05)
@@ -904,6 +936,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if payload.live_level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"live_level must be one of {', '.join(LEVELS)}")
         parent_run = _validate_run_id(payload.parent_run) if payload.parent_run else None
+        session_id = _validate_session_id(payload.session_id) if payload.session_id is not None else None
         surface: str | None = None
         if payload.surface is not None:
             clean_surface = payload.surface.strip()
@@ -1079,6 +1112,17 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                         _assert_uri_confined(cat, p_uri)
             except ProvuiError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from None
+            if rf.agent.backend == "workflow":
+                if rf.agent.model.startswith("model://"):
+                    if "workflow" in rf.agent.settings:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="workflow backend: settings['workflow'] cannot override a cataloged model:// URI",
+                        )
+                else:
+                    from provrun.backends.workflow import resolve_workflow_name
+
+                    resolve_workflow_name(rf.agent)
             if eff_profile_pin:
                 from provevi.profiles import compile_profile_policy, read_profile_chain
                 from provrun.runner import _check_policy_surfaces
@@ -1109,6 +1153,43 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 )
                 pol.check_backend(rf.agent.backend)
                 pol.check_limits(rf.agent.limits)
+                if rf.agent.backend == "workflow":
+                    from provrun.backends.workflow import resolve_workflow_name
+
+                    if rf.agent.model.startswith("model://"):
+                        from dataclasses import replace as _replace
+
+                        from provrun.context import evidence_mode as _evidence_mode
+                        from provrun.models import ModelResolver as _ModelResolver
+                        from provrun.runner import _check_model_uri_preread
+
+                        _check_model_uri_preread(pol, rf.agent.model)
+                        wf_manifest = _ModelResolver().resolve_model(
+                            cat,
+                            rf.agent.model,
+                            env=rf.settings.env,
+                            mode=_evidence_mode(rf.settings.env, None),
+                        )
+                        if wf_manifest is not None:
+                            if wf_manifest.backend != "workflow":
+                                raise HTTPException(
+                                    status_code=400,
+                                    detail=(
+                                        f"model {rf.agent.model!r} targets backend "
+                                        f"{wf_manifest.backend!r}, not 'workflow'"
+                                    ),
+                                )
+                            wf_name = resolve_workflow_name(
+                                _replace(rf.agent, model=wf_manifest.backend_model_id("workflow"))
+                            )
+                            pol.check_model(
+                                f"workflow:{wf_name}",
+                                resolved_model_id=wf_name,
+                                pinned_model_uri=wf_manifest.pinned_uri,
+                            )
+                    else:
+                        wf_name = resolve_workflow_name(rf.agent)
+                        pol.check_model(f"workflow:{wf_name}", resolved_model_id=wf_name)
                 _check_policy_surfaces([pol], surface, external_facing=payload.external_facing)
             cred_refs: list[str] = []
             if rf.agent.model.startswith("model://") and (
@@ -1127,6 +1208,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     "dry_run": True,
                     "run_file": rf_dict,
                     "parent_run": parent_run,
+                    "session_id": session_id,
                     "profile_pin": eff_profile_pin,
                     "surface": surface,
                     "live_level": effective_live,
@@ -1145,6 +1227,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 app_uri=rf.app,
                 experiment_uri=rf.experiment or inherited_exp,
                 parent_run=parent_run,
+                session_id=session_id,
                 profile_pin=eff_profile_pin,
                 surface=surface,
                 external_facing=payload.external_facing,
@@ -1279,6 +1362,8 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             else:
                 feed_iter = replay(store, safe_id, level, folder=ev_folder, catalog=cat_opt, runs_root=runs_root)
 
+        replay_artifacts = _run_output_artifacts(store, safe_id) if level == "bodies" else []
+
         async def _replay_stream() -> AsyncIterator[str]:
             """Yield verified replay items after start_after as SSE frames."""
             for item in feed_iter:
@@ -1286,6 +1371,8 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     return
                 if item["n"] <= start_after:
                     continue
+                if item.get("type") == "done" and replay_artifacts and "artifacts" not in item:
+                    item = {**item, "artifacts": replay_artifacts}
                 yield _sse_frame(item)
 
         return StreamingResponse(

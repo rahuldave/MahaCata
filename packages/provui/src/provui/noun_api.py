@@ -38,6 +38,7 @@ from .web_guard import authorize_run_resources, can_access_run
 __all__ = ["noun_api_router"]
 
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _SAFE_EXP_PREFIX = "experiment://"
 
 
@@ -46,6 +47,13 @@ def _validate_run_id(run_id: str) -> str:
     if not _RUN_ID_RE.match(run_id) or ".." in run_id:
         raise HTTPException(status_code=400, detail=f"invalid run ID: {run_id!r}")
     return run_id
+
+
+def _validate_session_id(session_id: str) -> str:
+    """Ensure session_id contains only safe identifier characters with no path separators."""
+    if not isinstance(session_id, str) or not _SESSION_ID_RE.fullmatch(session_id) or ".." in session_id:
+        raise HTTPException(status_code=400, detail=f"invalid session ID: {session_id!r}")
+    return session_id
 
 
 def _sanitize_run_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -71,6 +79,7 @@ def _sanitize_run_row(row: dict[str, Any]) -> dict[str, Any]:
         "experiment_pin": row.get("experiment_pin"),
         "experiment_sha256": row.get("experiment_sha256"),
         "parent_run": row.get("parent_run"),
+        "session_id": row.get("session_id"),
         "started_at": row.get("started_at"),
         "ended_at": row.get("ended_at"),
         "pinned_bundle": row.get("pinned_bundle"),
@@ -663,6 +672,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         app: str | None = Query(default=None),
         experiment: str | None = Query(default=None),
         agent: str | None = Query(default=None),
+        session_id: str | None = Query(default=None),
         status: str | None = Query(default=None),
         include_internal: bool = Query(default=True),
         limit: int = Query(default=100, ge=1, le=500),
@@ -684,6 +694,8 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 candidate_sets.append(set(store.runs_of_experiment(_normalize_exp_uri(experiment))))
             if agent:
                 candidate_sets.append(set(store.runs_of_agent(agent)))
+            if session_id:
+                candidate_sets.append(set(store.runs_of_session(_validate_session_id(session_id))))
             all_ids = store.list_runs()
             if candidate_sets:
                 allowed = set.intersection(*candidate_sets)
@@ -761,6 +773,37 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
             "inputs": inputs,
             "access": access,
             "events": events_out,
+            "grant_id": grant.id,
+        }
+
+    @router.get("/sessions/{session_id}/runs")
+    @require("run.read", resource="*")
+    async def list_session_runs(
+        session_id: str,
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+        principal: Principal = Depends(current_principal),
+        grant: Grant = Depends(current_grant),
+    ) -> dict[str, Any]:
+        """List authorized runs belonging to session_id in chronological order."""
+        safe_sid = _validate_session_id(session_id)
+        store: SqliteStore | None = request.app.state.evidence_store
+        if store is None:
+            return {"configured": False, "session_id": safe_sid, "runs": [], "total": 0, "grant_id": grant.id}
+        broker: PermissionBroker = request.app.state.broker
+        with _domain_errors():
+            ordered_ids = store.runs_of_session(safe_sid)
+            visible_ids = [
+                rid for rid in ordered_ids if can_access_run(broker, principal, rid, store, action="run.read")
+            ]
+            rows = _load_sanitized_runs(store, visible_ids)
+            total = len(rows)
+            rows = rows[:limit]
+        return {
+            "configured": True,
+            "session_id": safe_sid,
+            "runs": rows,
+            "total": total,
             "grant_id": grant.id,
         }
 

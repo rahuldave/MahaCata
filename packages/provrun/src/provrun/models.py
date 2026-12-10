@@ -43,7 +43,7 @@ _MAX_MANIFEST_SCAN = 500
 _MAX_SCHEME_VISITS = 2000
 
 _VALID_PROVIDERS = frozenset({"anthropic", "openai", "azure-foundry", "aws-bedrock", "gcp-vertex", "local"})
-_VALID_BACKENDS = frozenset({"litellm", "pydantic-ai"})
+_VALID_BACKENDS = frozenset({"litellm", "pydantic-ai", "workflow"})
 _VALID_ENDPOINT_KINDS = frozenset({"direct", "azure_foundry", "bedrock", "vertex", "openai_compatible"})
 _VALID_CRED_PREFIXES = ("env:", "local-vault:", "azure-kv:", "vault:", "role:", "auth-file:")
 
@@ -188,9 +188,11 @@ class ModelManifest:
 
     def backend_model_id(
         self,
-        backend_name: str,  # Target backend ("litellm" or "pydantic-ai")
+        backend_name: str,  # Target backend ("litellm", "pydantic-ai" or "workflow")
     ) -> str:  # Model identifier formatted for backend_name
         """Format this manifest's provider and pinned_model_id for a provrun backend."""
+        if backend_name == "workflow":
+            return self.pinned_model_id
         if backend_name == "pydantic-ai":
             if ":" in self.pinned_model_id:
                 return self.pinned_model_id

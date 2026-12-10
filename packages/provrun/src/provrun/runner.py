@@ -68,6 +68,16 @@ from .telemetry import Telemetry, load_policy
 __all__ = ["RunOutcome", "run_agent", "run_file", "run_file_sync"]
 
 
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+
+
+def _valid_session_id(value: Any) -> bool:
+    """Return True if value is a safe multi-turn session identifier (<= 128 chars, no '..')."""
+    return (
+        isinstance(value, str) and len(value) <= 128 and ".." not in value and _SESSION_ID.fullmatch(value) is not None
+    )
+
+
 def _valid_run_id(value: Any) -> bool:
     """Return True if value is a valid root or dotted child run ID (<= 128 chars, no '..')."""
     return isinstance(value, str) and len(value) <= 128 and ".." not in value and _RUN_ID.fullmatch(value) is not None
@@ -153,6 +163,7 @@ async def run_agent(
     secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager for model credential_ref leases
     surface: str | None = None,  # Optional app access surface label (for example react_app, api or cli)
     external_facing: bool = False,  # Whether this invocation is exposed to external callers
+    session_id: str | None = None,  # Optional multi-turn session identifier grouping related runs
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -220,6 +231,12 @@ async def run_agent(
         if not isinstance(surface, str) or not surface.strip():
             raise RunSettingError("surface must be a non-empty string")
         surface = surface.strip()
+    if session_id is not None:
+        if not _valid_session_id(session_id.strip() if isinstance(session_id, str) else session_id):
+            raise RunSettingError(
+                f"session_id must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}} without '..'; got {session_id!r}"
+            )
+        session_id = session_id.strip()
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -266,6 +283,7 @@ async def run_agent(
                 secrets_manager=secrets_manager,
                 surface=surface,
                 external_facing=external_facing,
+                session_id=session_id,
             )
     finally:
         if tel.routes is not None:
@@ -623,6 +641,7 @@ async def _run_agent(
     secrets_manager: SecretsManager | None = None,
     surface: str | None = None,
     external_facing: bool = False,
+    session_id: str | None = None,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -853,8 +872,27 @@ async def _run_agent(
             if not early_denied and any(pol.bundle_required for pol in active_policies) and bundle_scheme is None:
                 raise RunSettingError("profile policy requires a catalog bundle_scheme")
             if not early_denied and not agent.model.startswith("model://"):
-                for pol in active_policies:
-                    _check_profile_model(pol, agent.model, None)
+                if agent.backend == "workflow":
+                    from .backends.workflow import resolve_workflow_name
+
+                    wf_name = resolve_workflow_name(agent)
+                    for pol in active_policies:
+                        _check_profile_model(pol, f"workflow:{wf_name}", wf_name)
+                else:
+                    for pol in active_policies:
+                        _check_profile_model(pol, agent.model, None)
+
+        # 2b. Validate workflow settings consistency even without a ProfilePolicy so misattribution is refused up front.
+        if not early_denied and agent.backend == "workflow":
+            if agent.model.startswith("model://"):
+                if "workflow" in agent.settings:
+                    raise RunSettingError(
+                        "workflow backend: settings['workflow'] cannot override a cataloged model:// URI"
+                    )
+            else:
+                from .backends.workflow import resolve_workflow_name
+
+                resolve_workflow_name(agent)
 
         # 3. Authorize and resolve registered model:// and prompt:// references through provcat.
         mres = ModelResolver()
@@ -870,14 +908,33 @@ async def _run_agent(
                     functools.partial(mres.resolve_model, catalog, agent.model, env=env, mode=eff_mode)
                 )
                 if model_manifest is not None:
-                    resolved_model_str = model_manifest.backend_model_id(agent.backend)
-                    for pol in active_policies:
-                        _check_profile_model(
-                            pol,
-                            agent.model,
-                            resolved_model_str,
-                            pinned_model_uri=model_manifest.pinned_uri,
+                    if agent.backend == "workflow":
+                        if model_manifest.backend != "workflow":
+                            raise RunSettingError(
+                                f"model {agent.model!r} targets backend {model_manifest.backend!r}, not 'workflow'"
+                            )
+                        from .backends.workflow import resolve_workflow_name
+
+                        wf_name = resolve_workflow_name(
+                            replace(exec_agent, model=model_manifest.backend_model_id("workflow"))
                         )
+                        resolved_model_str = f"workflow:{wf_name}"
+                        for pol in active_policies:
+                            _check_profile_model(
+                                pol,
+                                resolved_model_str,
+                                wf_name,
+                                pinned_model_uri=model_manifest.pinned_uri,
+                            )
+                    else:
+                        resolved_model_str = model_manifest.backend_model_id(agent.backend)
+                        for pol in active_policies:
+                            _check_profile_model(
+                                pol,
+                                agent.model,
+                                resolved_model_str,
+                                pinned_model_uri=model_manifest.pinned_uri,
+                            )
                     if model_manifest.endpoint.credential_ref is not None and isinstance(
                         broker, (ResourceBroker, _ProfileBoundBroker)
                     ):
@@ -941,6 +998,8 @@ async def _run_agent(
             extra_meta["agent_sha256"] = agent_sha256
         if surface is not None:
             extra_meta["surface"] = surface
+        if session_id is not None:
+            extra_meta["session_id"] = session_id
 
         # 4b. Resolve experiment: explicit -> app default -> project default -> default project/experiment.
         if not early_denied and experiment is None:

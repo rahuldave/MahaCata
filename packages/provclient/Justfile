@@ -1,0 +1,25 @@
+# provclient: package recipes. `just provclient` (or `just` here) lists them.
+set positional-arguments
+
+root := source_directory() / "../.."
+pkg := source_directory()
+
+[private]
+default:
+    @just --justfile {{quote(source_file())}} --list --unsorted
+
+# Format provclient Python code with ruff
+fmt *args:
+    uv run --project {{quote(root)}} ruff format {{quote(pkg)}} "$@"
+
+# Check provclient Python formatting without modifying files
+fmt-check:
+    uv run --project {{quote(root)}} ruff format --check {{quote(pkg)}}
+
+# Lint provclient Python code with ruff
+lint *args:
+    uv run --project {{quote(root)}} ruff check {{quote(pkg)}} "$@"
+
+# Run provclient pytest tests
+test *args:
+    uv run --project {{quote(root)}} pytest {{quote(pkg / "tests")}} "$@"

@@ -302,15 +302,30 @@ class LiteLLMBackend(InProcessBackend):
                 tokens["reasoning_tokens"] = details["reasoning_tokens"]
             cost_info = estimate_call_cost(agent.model, **details, custom_prices=getattr(ctx, "custom_prices", None))
             step.data.update(tokens, **cost_info, finish_reason=finish)
+            has_validated_json = False
+            validated_json: Any = None
             if agent.output_schema is not None:
                 try:
-                    parsed = json.loads(text)
+
+                    def _reject_nonfinite(constant: str) -> Any:
+                        """Reject non-standard NaN and Infinity JSON constants."""
+                        raise ValueError(f"non-standard JSON constant {constant!r}")
+
+                    parsed = json.loads(text, parse_constant=_reject_nonfinite)
                     import jsonschema
 
                     jsonschema.validate(instance=parsed, schema=agent.output_schema)
+                    json.dumps(parsed, allow_nan=False)
                     step.data["output_schema_valid"] = True
+                    validated_json = parsed
+                    has_validated_json = True
                 except Exception:
                     step.data["output_schema_valid"] = False
             step.payload = json.dumps({"request": shown, "response": text}, ensure_ascii=False)
         (run.output_dir / "response.txt").write_text(text, encoding="utf-8")
+        if has_validated_json:
+            (run.output_dir / "response.json").write_text(
+                json.dumps(validated_json, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
         return RunResult(text, 0.0, usage={**tokens, **cost_info})

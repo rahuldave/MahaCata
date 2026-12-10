@@ -217,6 +217,7 @@ def execution_to_public_dict(
         "app_uri": _sanitize_optional_str(raw_meta.get("app_uri"), redact_roots=redact_roots),
         "experiment_uri": _sanitize_optional_str(raw_meta.get("experiment_uri"), redact_roots=redact_roots),
         "parent_run": _sanitize_optional_str(raw_meta.get("parent_run"), redact_roots=redact_roots),
+        "session_id": _sanitize_optional_str(raw_meta.get("session_id"), redact_roots=redact_roots),
         "started_at": handle.started_at,
         "finished_at": handle.finished_at,
         "exit_code": handle.exit_code,
@@ -248,6 +249,7 @@ def _append_done_if_missing(
     status: str,
     run_id: str | None = None,
     exit_code: int | None = None,
+    artifacts: Iterable[str] | None = None,
 ) -> None:
     """Ensure a stream JSONL file terminates with a numbered done event."""
     stream_path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,6 +275,10 @@ def _append_done_if_missing(
         done_item["run_id"] = run_id
     if exit_code is not None:
         done_item["exit_code"] = exit_code
+    if artifacts is not None:
+        clean_arts = [str(a) for a in artifacts if isinstance(a, str) and a]
+        if clean_arts:
+            done_item["artifacts"] = clean_arts
     with stream_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(done_item) + "\n")
         handle.flush()
@@ -557,6 +563,7 @@ class JobSupervisor:
         app_uri: str | None = None,  # Optional cataloged app:// URI
         experiment_uri: str | None = None,  # Optional experiment:// URI
         parent_run: str | None = None,  # Optional parent run ID
+        session_id: str | None = None,  # Optional multi-turn session ID grouping related runs
         profile_pin: str | None = None,  # Optional resolved profile:// pin forwarded to start_run
         surface: str | None = None,  # Optional app access surface label forwarded to start_run
         external_facing: bool = False,  # Whether this invocation is exposed to external callers
@@ -584,6 +591,8 @@ class JobSupervisor:
             summary_params["profile_pin"] = profile_pin
         if surface:
             summary_params["surface"] = surface
+        if session_id:
+            summary_params["session_id"] = session_id
         clean_refs = [str(r).strip() for r in credential_refs if isinstance(r, str) and r.strip()]
         spec_payload: dict[str, Any] = {
             "run_file": dict(run_file_dict),
@@ -591,12 +600,19 @@ class JobSupervisor:
             "mock_response": mock_response,
             "live_level": live_level,
         }
+        if session_id:
+            spec_payload["session_id"] = session_id
         if profile_pin:
             spec_payload["profile_pin"] = profile_pin
         if surface:
             spec_payload["surface"] = surface
         if external_facing:
             spec_payload["external_facing"] = True
+        extra_meta: dict[str, Any] = {}
+        if clean_refs:
+            extra_meta["credential_refs"] = clean_refs
+        if session_id:
+            extra_meta["session_id"] = session_id
         return self._enqueue_handle(
             kind="single_run",
             actor=actor,
@@ -607,7 +623,7 @@ class JobSupervisor:
             scope=scope,
             params=summary_params,
             spec_payload=spec_payload,
-            extra_metadata={"credential_refs": clean_refs} if clean_refs else None,
+            extra_metadata=extra_meta or None,
             dispatch_now=dispatch_now,
         )
 
