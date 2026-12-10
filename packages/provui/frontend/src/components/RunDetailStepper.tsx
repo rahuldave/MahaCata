@@ -311,7 +311,20 @@ export function RunDetailStepper({
       setVerifyResult(res);
     } catch (err) {
       if (activeRunIdRef.current !== targetRunId) return;
-      if (err instanceof ApiError && err.status === 401) onAuthExpired();
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      setVerifyResult({
+        run_id: targetRunId,
+        ok: false,
+        problems: [err instanceof Error ? err.message : "Verification request failed."],
+        pinned: null,
+        experiment: null,
+        bundle: null,
+        require_bundle: false,
+        grant_id: "",
+      });
     } finally {
       if (activeRunIdRef.current === targetRunId) {
         setVerifying(false);
@@ -377,8 +390,8 @@ export function RunDetailStepper({
       .replace(/^experiment:\/\//, "")
       .replace(/^\/+|\/+$/g, "");
     const qSlug = (run.question_key || "answer").toLowerCase().replace(/[^a-z0-9._-]+/g, "-").slice(0, 48) || "answer";
-    const defaultPrefix = expCore ? `answer://${expCore}` : `answer://default/eval/dev`;
-    setRefUri(`${defaultPrefix}/${qSlug}.txt`);
+    const defaultPrefix = expCore ? `answer://${expCore}` : `answer://default/eval/dev/default/default`;
+    setRefUri(`${defaultPrefix}/${qSlug}/reference.txt`);
     setRefMessage(`save reference answer from ${run.run_id}`);
     setRefNotice(null);
     setShowRefForm((v) => !v);

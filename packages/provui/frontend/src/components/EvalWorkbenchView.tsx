@@ -42,7 +42,8 @@ import type {
   ModelSummaryItem,
   SavedFilterRecord,
 } from "../types";
-import { appUriToPath, evalWorkbenchPath, runPath } from "../urlState";
+import { appUriToPath, evalWorkbenchPath, expUriToPath, runPath } from "../urlState";
+import { HelpTip } from "./HelpTip";
 import { RunDetailStepper } from "./RunDetailStepper";
 import { ScopedAssetsPanel } from "./ScopedAssetsPanel";
 import { WorkflowDagDiagram } from "./WorkflowDagDiagram";
@@ -865,7 +866,15 @@ export function EvalWorkbenchView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Evaluation Workbench</p>
-          <h1 className="mt-1 text-2xl font-semibold text-white">Evaluations, Sweeps &amp; Blind Arena</h1>
+          <h1 className="mt-1 text-2xl font-semibold text-white">
+            Evaluations, Sweeps &amp; Blind Arena
+            <HelpTip
+              title="Evaluation Workbench"
+              body="Inspect experiment leaderboards, DAG sweeps, LLM/code/reference judge runs and Cohen's kappa agreement, blind Pairwise Arena votes, and experiment-scoped prompts, skills, and answers."
+              uri="experiment://org/domain/env/project/exp_name"
+              docPath="provui.html"
+            />
+          </h1>
           <p className="mt-1 text-sm text-slate-400">
             Compare model cost, cache savings, composite scores, human/judge agreement and Elo ratings over immutable
             runs.
@@ -873,6 +882,15 @@ export function EvalWorkbenchView({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {selectedExp && (
+            <button
+              type="button"
+              onClick={() => onNavigate(expUriToPath(selectedExp))}
+              className="rounded-lg border border-indigo-700/80 bg-indigo-950/60 px-3 py-1.5 text-xs font-medium text-indigo-200 hover:bg-indigo-900"
+            >
+              Version Diff &amp; Compare &rarr;
+            </button>
+          )}
           <label className="flex items-center gap-2 text-xs text-slate-400">
             <span>Experiment</span>
             <select
@@ -1169,7 +1187,14 @@ export function EvalWorkbenchView({
             </div>
 
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-2">
-              <h3 className="text-sm font-semibold text-white">Pairwise Win Matrix (Click to Filter Runs)</h3>
+              <h3 className="text-sm font-semibold text-white">
+                Pairwise Win Matrix (Click to Filter Runs)
+                <HelpTip
+                  title="Pairwise Win Matrix"
+                  body="Head-to-head win rates from blind human Arena votes and automated EloJudge runs. Click any cell to filter the runs table."
+                  docPath="provui.html"
+                />
+              </h3>
               {Object.keys(runsData?.win_matrix ?? {}).length === 0 ? (
                 <p className="text-xs text-slate-500">No pairwise votes recorded yet.</p>
               ) : (
@@ -1229,7 +1254,14 @@ export function EvalWorkbenchView({
           {/* Model x Setup Quick Filter Cards */}
           {(leaderboard?.rows.length ?? 0) > 0 && (
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-2">
-              <h3 className="text-sm font-semibold text-white">Model &times; Setup Filter Matrix</h3>
+              <h3 className="text-sm font-semibold text-white">
+                Model &times; Setup Filter Matrix
+                <HelpTip
+                  title="Model x Setup Matrix"
+                  body="Cross-tabulates runs by model and agent setup with average composite score and spend. Click any cell to slice runs."
+                  docPath="provui.html"
+                />
+              </h3>
               <div className="flex flex-wrap gap-2">
                 {filteredRows.map((row, i) => {
                   const setupShort = (row.agent_id ?? "").split("/").pop() ?? "";
@@ -1826,7 +1858,15 @@ export function EvalWorkbenchView({
           <div className="space-y-4 lg:col-span-2">
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-base font-semibold text-white">Sweep YAML Launcher</h2>
+                <h2 className="text-base font-semibold text-white">
+                  Sweep YAML Launcher
+                  <HelpTip
+                    title="DAG Sweep Launcher"
+                    body="Validate (lint) and execute a multi-setup, multi-question DAG sweep via provrun. Each cell becomes an immutable run committed to provcat."
+                    uri="experiment://org/domain/env/project/exp_name"
+                    docPath="provrun-features.html"
+                  />
+                </h2>
                 <label className="flex items-center gap-2 text-xs text-slate-300">
                   <input
                     type="checkbox"
@@ -1939,7 +1979,14 @@ export function EvalWorkbenchView({
               {Object.entries(assessmentsData?.agreement ?? {}).map(([metric, stat]) => (
                 <div key={metric} className="rounded-xl border border-slate-800 bg-slate-900 p-5">
                   <div className="flex items-baseline justify-between">
-                    <h3 className="text-sm font-semibold text-white">Agreement: {metric}</h3>
+                    <h3 className="text-sm font-semibold text-white">
+                      Agreement: {metric}
+                      <HelpTip
+                        title="Cohen's Kappa & Agreement"
+                        body="Measures inter-rater agreement between human reviewers and automated judge runs on this metric, including the full confusion matrix."
+                        docPath="provui.html"
+                      />
+                    </h3>
                     <span className="font-mono text-sm font-semibold text-emerald-400">
                       &kappa; = {stat.kappa !== null ? stat.kappa.toFixed(3) : "n/a"} (n={stat.n})
                     </span>
@@ -1990,7 +2037,14 @@ export function EvalWorkbenchView({
           {/* Automated Judge Pass + Inline Human Grade */}
           <div className="grid gap-4 lg:grid-cols-2">
             <form onSubmit={handleSubmitGrade} className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5">
-              <h3 className="text-sm font-semibold text-white">Record Human Assessment</h3>
+              <h3 className="text-sm font-semibold text-white">
+                Record Human Assessment
+                <HelpTip
+                  title="Human Assessments"
+                  body="Record a ground-truth human grade (numeric or boolean) with rationale on a run or span; used to calibrate automated LLM judges."
+                  docPath="provui.html"
+                />
+              </h3>
               <div className="grid gap-3 sm:grid-cols-3">
                 <select
                   aria-label="Target Run"
@@ -2036,7 +2090,14 @@ export function EvalWorkbenchView({
             </form>
 
             <div className="space-y-3 rounded-xl border border-slate-800 bg-slate-900 p-5">
-              <h3 className="text-sm font-semibold text-white">Run Automated Judge Pass</h3>
+              <h3 className="text-sm font-semibold text-white">
+                Run Automated Judge Pass
+                <HelpTip
+                  title="Automated Judges"
+                  body="Run deterministic rules (contains, regex), LLM RubricJudge, gold-answer ReferenceJudge, tool-capable AgenticJudge, or pairwise EloJudge. LLM judges create audited child runs with full Judge Traces."
+                  docPath="provrun-features.html"
+                />
+              </h3>
               <div className="grid gap-3 sm:grid-cols-3">
                 <input
                   type="text"
@@ -2138,7 +2199,14 @@ export function EvalWorkbenchView({
           {/* Judge Version Progression Table */}
           {progressionRows.length > 0 && (
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-              <h3 className="text-sm font-semibold text-white">Judge Version Progression</h3>
+              <h3 className="text-sm font-semibold text-white">
+                Judge Version Progression
+                <HelpTip
+                  title="Judge Version Progression"
+                  body="Tracks how automated judge accuracy and Cohen's kappa evolve as you iterate on judge prompts and models."
+                  docPath="provui.html"
+                />
+              </h3>
               <div className="mt-3 overflow-x-auto">
                 <table className="w-full text-left">
                   <thead className="border-b border-slate-800 text-slate-400">
@@ -2258,7 +2326,14 @@ export function EvalWorkbenchView({
         <div className="space-y-6">
           {/* Blind A/B voting card */}
           <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-            <h2 className="text-base font-semibold text-white">Blind Pairwise A/B Arena</h2>
+            <h2 className="text-base font-semibold text-white">
+              Blind Pairwise A/B Arena
+              <HelpTip
+                title="Blind Pairwise Arena"
+                body="Compare two anonymized answers to the same question side by side and vote A, B, Tie, or Both Bad to update live Elo rankings."
+                docPath="provui.html"
+              />
+            </h2>
             {!pairwiseData?.next_pair ? (
               <p className="mt-3 text-sm text-slate-400">
                 All eligible pairs in this scope have already been voted on. Run a new sweep or switch experiments to
@@ -2339,7 +2414,14 @@ export function EvalWorkbenchView({
           <div className="grid gap-6 lg:grid-cols-2">
             <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-white">Live Elo Rankings</h3>
+                <h3 className="text-sm font-semibold text-white">
+                  Live Elo Rankings
+                  <HelpTip
+                    title="Elo Rankings"
+                    body="Relative setup rankings computed from blind human pairwise votes and automated EloJudge runs."
+                    docPath="provui.html"
+                  />
+                </h3>
                 <div className="flex gap-1.5 text-xs">
                   {(["agent", "model", "run"] as const).map((g) => (
                     <button
@@ -2425,19 +2507,20 @@ export function EvalWorkbenchView({
       {(activeTab === "prompts" || activeTab === "skills" || activeTab === "answers") && (
         <div className="space-y-4">
           {(() => {
-            const linkedApp = experiments.find((e) => e.uri === selectedExp)?.app;
-            if (!linkedApp) return null;
+            const expItem = experiments.find((e) => e.uri === selectedExp);
+            const linkedProj = expItem?.project || expItem?.app;
+            if (!linkedProj) return null;
             return (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-900 px-4 py-3 text-xs">
                 <span className="text-slate-300">
-                  Owning application: <span className="font-mono text-emerald-300">{linkedApp}</span>
+                  Owning project: <span className="font-mono text-emerald-300">{linkedProj}</span>
                 </span>
                 <button
                   type="button"
-                  onClick={() => onNavigate(appUriToPath(linkedApp, activeTab))}
+                  onClick={() => onNavigate(appUriToPath(linkedProj, activeTab))}
                   className="rounded-lg border border-emerald-800 bg-emerald-950/60 px-3 py-1 font-medium text-emerald-200 hover:bg-emerald-900"
                 >
-                  Open App {activeTab} &rarr;
+                  Open Project {activeTab} &rarr;
                 </button>
               </div>
             );

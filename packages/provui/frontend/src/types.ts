@@ -20,16 +20,19 @@ export const SECTIONS: readonly { id: SectionId; label: string; path: string }[]
   { id: "projects", label: "Projects", path: "/projects" },
   { id: "apps", label: "Apps", path: "/apps" },
   { id: "experiments", label: "Experiments", path: "/experiments" },
-  { id: "evaluations", label: "Evaluations", path: "/evaluations" },
-  { id: "data", label: "Data", path: "/data" },
+  { id: "evaluations", label: "Eval Workbench", path: "/evaluations" },
   { id: "audit", label: "Audit & Runs", path: "/audit" },
-  { id: "systems", label: "Systems", path: "/systems" },
 ];
 
 export const REGISTRY_SECTIONS: readonly { id: SectionId; label: string; path: string }[] = [
+  { id: "data", label: "Data", path: "/data" },
   { id: "models", label: "Models", path: "/models" },
   { id: "agents", label: "Agents", path: "/agents" },
   { id: "profiles", label: "Profiles", path: "/profiles" },
+];
+
+export const PLATFORM_SECTIONS: readonly { id: SectionId; label: string; path: string }[] = [
+  { id: "systems", label: "Systems", path: "/systems" },
 ];
 
 export interface Principal {
@@ -316,17 +319,23 @@ export interface ProjectShowResponse {
 
 export interface ProjectAppRecord {
   app_uri: string;
+  uri?: string;
   project_uri: string;
   name: string;
   description: string;
   owner: string;
+  default_experiment?: string | null;
+  canary_experiments?: string[];
+  experiments?: string[];
   profile_uri: string | null;
   profile_pin: string | null;
   surfaces: string[];
   entrypoints: string[];
   status: string;
-  created_at: string;
-  updated_at: string;
+  sha256?: string;
+  tenant?: string | null;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface ProjectAppsListResponse {
@@ -369,6 +378,7 @@ export interface RegisterTourAppsResponse {
 
 export interface RunSummary {
   run_id: string;
+  run_kind?: string;
   status: string;
   actor: string | null;
   org: string | null;
@@ -397,6 +407,7 @@ export interface RunSummary {
 export interface ExperimentSummary {
   id: string;
   uri: string;
+  project?: string | null;
   app: string | null;
   type: string | null;
   first_run: string | null;
@@ -646,8 +657,10 @@ export interface RerunSpecResponse {
       stream?: boolean;
       [key: string]: unknown;
     };
+    project?: string;
     app?: string;
     experiment?: string;
+    profile_pin?: string;
   };
   yaml: string;
   grant_id: string;
@@ -713,6 +726,7 @@ export interface LiveFeedItem {
   status?: string;
   text?: string;
   component?: string;
+  refs?: string[];
   data?: Record<string, unknown>;
   exit_code?: number;
   setup?: string;
@@ -864,6 +878,8 @@ export interface EvidenceReplayResponse {
   items: LiveFeedItem[];
   total: number;
   truncated: boolean;
+  unsealed?: boolean;
+  warning?: string | null;
   grant_id: string;
 }
 

@@ -34,9 +34,9 @@ import math
 from pathlib import Path
 from typing import Any, Iterator
 
-from .checks import verify
+from .checks import _SHA256, read_bundle_file, verify
 from .errors import ProveviError
-from .events import EvidenceEvent
+from .events import EvidenceEvent, sha256_bytes
 from .store import EvidenceStore, RunRecord
 from .telemetry import (
     LEVELS,
@@ -229,12 +229,94 @@ def answer_of(
     return None
 
 
+class _FallbackRecord(RunRecord):
+    """Wrap a RunRecord to resolve missing payloads from runs_root or a pinned catalog bundle."""
+
+    def __init__(
+        self,
+        inner: RunRecord,
+        run_id: str,
+        *,
+        runs_root: Path | None = None,
+        catalog: Any = None,
+        pinned_bundle: str | None = None,
+    ) -> None:
+        self._inner = inner
+        self._run_id = run_id
+        self._runs_root = Path(runs_root) if runs_root is not None else None
+        self._catalog = catalog
+        self._pinned_bundle = pinned_bundle
+        self._cache: dict[str, bytes | None] = {}
+
+    def lines(self) -> list[str]:
+        """Delegate event lines to the wrapped record."""
+        return self._inner.lines()
+
+    def manifest_bytes(self) -> bytes | None:
+        """Delegate manifest bytes to the wrapped record."""
+        return self._inner.manifest_bytes()
+
+    def payload_files(self) -> tuple[set[str], list[str]]:
+        """Delegate recorded payload listing to the wrapped record."""
+        return self._inner.payload_files()
+
+    def problems(self) -> list[str]:
+        """Delegate store integrity checks to the wrapped record."""
+        return self._inner.problems()
+
+    def _fallback_bytes(self, name: str) -> bytes | None:
+        """Read a payload from runs_root/<run_id>/evidence/payloads or pinned_bundle."""
+        if not isinstance(name, str) or not _SHA256.fullmatch(name):
+            return None
+        if name in self._cache:
+            return self._cache[name]
+        raw: bytes | None = None
+        if self._runs_root is not None:
+            run_dir = self._runs_root / self._run_id
+            payloads_dir = run_dir / "evidence" / "payloads"
+            if (
+                not run_dir.is_symlink()
+                and not (run_dir / "evidence").is_symlink()
+                and not payloads_dir.is_symlink()
+                and payloads_dir.is_dir()
+            ):
+                cand = payloads_dir / name
+                if not cand.is_symlink():
+                    resolved = cand.resolve()
+                    if resolved.is_relative_to(payloads_dir.resolve()) and resolved.is_file():
+                        raw = resolved.read_bytes()
+        if raw is None and self._catalog is not None and self._pinned_bundle:
+            try:
+                raw = read_bundle_file(self._catalog, self._pinned_bundle, f"evidence/payloads/{name}")
+            except Exception:  # pragma: no cover - defensive bundle fallback
+                raw = None
+        self._cache[name] = raw
+        return raw
+
+    def payload_bytes(self, name: str) -> bytes | None:
+        """Read payload bytes from the primary record, falling back to runs_root and pinned_bundle."""
+        raw = self._inner.payload_bytes(name)
+        if raw is not None:
+            return raw
+        return self._fallback_bytes(name)
+
+    def payload_digest(self, name: str) -> str | None:
+        """Hash payload bytes from the primary record, falling back to runs_root and pinned_bundle."""
+        digest = self._inner.payload_digest(name)
+        if digest is not None:
+            return digest
+        raw = self._fallback_bytes(name)
+        return sha256_bytes(raw) if raw is not None else None
+
+
 def replay(
     store: EvidenceStore,  # The store that holds the run
     run_id: str,  # The run's ID
     level: str,  # The viewer's level, one of `LEVELS`
     *,
     folder: Path | None = None,  # The run's evidence folder; the file store finds it by itself when it is left out
+    catalog: Any = None,  # Optional provcat Catalog used to fetch payloads from pinned_bundle when local files moved
+    runs_root: Path | None = None,  # Optional runs root fallback when recorded payload paths moved
 ) -> Iterator[dict]:  # The feed's items, each with its `n` from 1
     """Give the feed of a run that has ended, from its evidence.
 
@@ -244,6 +326,20 @@ def replay(
     if level not in LEVELS:
         raise ProveviError(f"{level!r} is not a level; use one of {', '.join(LEVELS)}")
     record = store.read_run(run_id, folder)
+    if catalog is not None or runs_root is not None:
+        pinned_bundle: str | None = None
+        if catalog is not None and hasattr(store, "run"):
+            row = store.run(run_id)
+            raw_pin = row.get("pinned_bundle") if isinstance(row, dict) else None
+            if isinstance(raw_pin, str) and raw_pin.strip():
+                pinned_bundle = raw_pin.strip()
+        record = _FallbackRecord(
+            record,
+            run_id,
+            runs_root=runs_root,
+            catalog=catalog,
+            pinned_bundle=pinned_bundle,
+        )
     problems = verify(record, run_id)
     if problems:
         raise ProveviError(f"{run_id} does not verify, so it is not replayed: " + "; ".join(problems[:3]))

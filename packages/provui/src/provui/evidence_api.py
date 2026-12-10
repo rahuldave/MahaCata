@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from provcat import EmptyConfig
+from provcat import EmptyConfig, ProvcatError
 from provevi import (
     LEVELS,
     EvidenceEvent,
@@ -39,7 +39,6 @@ from .catalog_api import (
     _assert_safe_store,
     _canonical_uri_str,
     _domain_errors,
-    _open_catalog,
     _open_safe_catalog,
 )
 from .errors import AccessForbiddenError, ProvuiError
@@ -53,7 +52,7 @@ from .noun_api import (
     _validate_run_id,
 )
 from .web_guard import _run_resources, authorize_run_resources, can_access_run
-from .worker import _BlockedFileStore, _assert_uri_confined, _is_unrooted_file, _manifest_folder_and_file_uris
+from .worker import _assert_uri_confined, _manifest_folder_and_file_uris
 
 __all__ = ["evidence_api_router"]
 
@@ -260,18 +259,28 @@ def _safe_output_file(run_folder: Path | None, rel_path: str) -> Path | None:
     return resolved
 
 
-def _safe_run_folder(store: SqliteStore, run_id: str) -> Path | None:
-    """Return a validated, non-symlink run folder for run_id, or None if unavailable."""
-    folder = store.run_folder(run_id)
-    if (
-        folder is None
-        or folder.name != run_id
-        or folder.is_symlink()
-        or (folder / "evidence").is_symlink()
-        or not (folder / "evidence").is_dir()
-    ):
-        return None
-    return folder
+def _runs_root_from_request(request: Request) -> Path | None:
+    """Return the configured runs_root from job_supervisor when available."""
+    sup = getattr(request.app.state, "job_supervisor", None)
+    root = getattr(sup, "runs_root", None) if sup is not None else None
+    return Path(root) if root is not None else None
+
+
+def _safe_run_folder(store: SqliteStore, run_id: str, *, runs_root: Path | None = None) -> Path | None:
+    """Return a validated, non-symlink run folder for run_id (checking runs_root fallback), or None."""
+    candidates: list[Path | None] = [store.run_folder(run_id)]
+    if runs_root is not None:
+        candidates.append(runs_root / run_id)
+    for folder in candidates:
+        if (
+            folder is not None
+            and folder.name == run_id
+            and not folder.is_symlink()
+            and not (folder / "evidence").is_symlink()
+            and (folder / "evidence").is_dir()
+        ):
+            return folder
+    return None
 
 
 def _safe_payload_bytes(
@@ -280,23 +289,21 @@ def _safe_payload_bytes(
     sha256: str,
     *,
     catalog: Any = None,
+    runs_root: Path | None = None,
 ) -> bytes | None:
     """Read and SHA-256 verify one payload from local run_folder, falling back to pinned_bundle."""
-    run_folder = _safe_run_folder(store, run_id)
+    run_folder = _safe_run_folder(store, run_id, runs_root=runs_root)
     if run_folder is not None:
         payloads_dir = run_folder / "evidence" / "payloads"
-        if payloads_dir.is_symlink() or not payloads_dir.is_dir():
-            return None
-        target = payloads_dir / sha256
-        if target.is_symlink():
-            return None
-        resolved = target.resolve()
-        if not resolved.is_relative_to(payloads_dir.resolve()) or not resolved.is_file():
-            return None
-        raw = resolved.read_bytes()
-        if sha256_bytes(raw) != sha256:
-            raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
-        return raw
+        if not payloads_dir.is_symlink() and payloads_dir.is_dir():
+            target = payloads_dir / sha256
+            if not target.is_symlink():
+                resolved = target.resolve()
+                if resolved.is_relative_to(payloads_dir.resolve()) and resolved.is_file():
+                    raw = resolved.read_bytes()
+                    if sha256_bytes(raw) != sha256:
+                        raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
+                    return raw
     row = store.run(run_id)
     pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
     if isinstance(pinned, str) and pinned and catalog is not None:
@@ -311,6 +318,46 @@ def _safe_payload_bytes(
         except Exception:  # pragma: no cover - bundle read fallback
             pass
     return None
+
+
+def _unsealed_replay_items(
+    store: SqliteStore,
+    run_id: str,
+    level: str,
+    *,
+    runs_root: Path | None = None,
+    catalog: Any = None,
+) -> list[dict[str, Any]]:
+    """Build policy-filtered replay items for an open/unsealed run without requiring a sealed manifest."""
+    from provevi.live import _FallbackRecord, answer_of, payload_of
+
+    run_folder = _safe_run_folder(store, run_id, runs_root=runs_root)
+    ev_folder = (run_folder / "evidence") if run_folder is not None else None
+    record = store.read_run(run_id, ev_folder)
+    if catalog is not None or runs_root is not None:
+        row = store.run(run_id)
+        raw_pin = row.get("pinned_bundle") if isinstance(row, dict) else None
+        record = _FallbackRecord(
+            record,
+            run_id,
+            runs_root=runs_root,
+            catalog=catalog,
+            pinned_bundle=raw_pin.strip() if isinstance(raw_pin, str) and raw_pin.strip() else None,
+        )
+    items: list[dict[str, Any]] = []
+    for line in record.lines():
+        try:
+            ev = EvidenceEvent.from_line(line)
+        except (ValueError, TypeError):
+            continue
+        shown = shown_at(ev, level, record)
+        if shown is not None:
+            items.append(shown)
+        if level == "bodies" and ev.type in ("model_called", "step_failed") and ev.payload:
+            text = answer_of(payload_of(record, ev.payload))
+            if text:
+                items.append({"type": "text", "text": text})
+    return [{"n": idx, **item} for idx, item in enumerate(items, start=1)]
 
 
 def _decode_utf8_preview(chunk: bytes, *, max_bytes: int, truncated: bool) -> tuple[bool, str | None]:
@@ -336,12 +383,41 @@ def _content_disposition_attachment(filename: str) -> str:
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
 
 
-def _open_confined_catalog(request: Request, principal: Principal) -> Any:
-    """Open the configured provcat Catalog with any unrooted host file:// stores blocked."""
-    cat, _ = _open_catalog(request, principal)
-    for name, store_obj in list(cat.stores.items()):
-        if _is_unrooted_file(store_obj):
-            cat.stores[name] = _BlockedFileStore(name, {})
+def _open_bundle_catalog(
+    request: Request,
+    principal: Principal,
+    pinned_bundle: str | None,
+    *,
+    rel_paths: tuple[str, ...] = (),
+    raise_on_deny: bool = False,
+) -> Any:
+    """Open a tenant-scoped, broker-authorized, URI-confined Catalog for reading pinned_bundle."""
+    catalog_source = request.app.state.catalog_source
+    if catalog_source is None or not isinstance(pinned_bundle, str) or not pinned_bundle.strip():
+        return None
+    uri = pinned_bundle.strip()
+    broker_inst: PermissionBroker = request.app.state.broker
+    full_res = _canonical_uri_str(uri)
+    base_res = _canonical_uri_str(uri.split("?", 1)[0].rstrip("/"))
+    for res in dict.fromkeys((full_res, base_res)):
+        cat_grant = broker_inst.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=res))
+        if not cat_grant.granted:
+            if raise_on_deny:
+                raise AccessForbiddenError(cat_grant)
+            return None
+    cat_tenant = _resolve_principal_tenant(catalog_source, principal)
+    cat, _ = _open_safe_catalog(request, principal, tenant=cat_tenant)
+    u_base, u_sep, u_qs = uri.partition("?")
+    suffix = f"{u_sep}{u_qs}" if u_sep else ""
+    check_items = [uri] + [f"{u_base.rstrip('/')}/{p.lstrip('/')}{suffix}" for p in rel_paths]
+    for uri_item in check_items:
+        try:
+            _assert_uri_confined(cat, uri_item)
+            _assert_safe_store(cat, uri_item)
+        except ProvuiError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except ProvcatError:
+            return None
     return cat
 
 
@@ -494,7 +570,9 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             raw_inputs = store.inputs(safe_id)
             raw_access = store.access(safe_id)
             record = store.read_run(safe_id)
-            run_folder = _safe_run_folder(store, safe_id)
+            runs_root = _runs_root_from_request(request)
+            run_folder = _safe_run_folder(store, safe_id, runs_root=runs_root)
+            has_pinned_bundle = isinstance(row.get("pinned_bundle"), str) and bool(row["pinned_bundle"].strip())
             child_runs = _collect_child_runs(store, safe_id, broker=broker, principal=principal)
 
             parsed_events: list[EvidenceEvent] = []
@@ -557,7 +635,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                             "size": ev.data.get("size"),
                             "sha256": ev.data.get("sha256"),
                             "uri": ev.refs[0] if ev.refs else None,
-                            "available": file_path is not None,
+                            "available": file_path is not None or has_pinned_bundle,
                         }
                     )
                 elif ev.type in ("access_requested", "access_granted", "access_denied"):
@@ -654,14 +732,21 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         if denied is not None:
             raise AccessForbiddenError(denied)
         with _domain_errors():
-            if store.run(safe_id) is None:
+            row = store.run(safe_id)
+            if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
-            cat_opt = None
-            try:
-                cat_opt = _open_confined_catalog(request, principal)
-            except Exception:  # pragma: no cover - defensive catalog fallback
-                cat_opt = None
-            raw_bytes = _safe_payload_bytes(store, safe_id, clean_sha, catalog=cat_opt)
+            runs_root = _runs_root_from_request(request)
+            raw_bytes = _safe_payload_bytes(store, safe_id, clean_sha, catalog=None, runs_root=runs_root)
+            if raw_bytes is None:
+                cat_opt = _open_bundle_catalog(
+                    request,
+                    principal,
+                    row.get("pinned_bundle"),
+                    rel_paths=(f"evidence/payloads/{clean_sha}",),
+                    raise_on_deny=True,
+                )
+                if cat_opt is not None:
+                    raw_bytes = _safe_payload_bytes(store, safe_id, clean_sha, catalog=cat_opt, runs_root=runs_root)
         if raw_bytes is None:
             raise HTTPException(status_code=404, detail=f"no payload {clean_sha} for run {safe_id}")
         try:
@@ -725,17 +810,23 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                     break
             if recorded_meta is None:
                 raise HTTPException(status_code=404, detail=f"no recorded output {rel!r} for run {safe_id}")
-            run_folder = _safe_run_folder(store, safe_id)
+            runs_root = _runs_root_from_request(request)
+            run_folder = _safe_run_folder(store, safe_id, runs_root=runs_root)
             if run_folder is not None:
                 target = _safe_output_file(run_folder, rel)
-                if target is None:
-                    raise HTTPException(status_code=404, detail=f"output file {rel!r} is unavailable on this server")
+            if target is not None:
                 file_size = target.stat().st_size
             else:
                 pinned_bundle = row.get("pinned_bundle")
-                if isinstance(pinned_bundle, str) and pinned_bundle:
+                cat_opt = _open_bundle_catalog(
+                    request,
+                    principal,
+                    pinned_bundle,
+                    rel_paths=(f"output/{rel}",),
+                    raise_on_deny=True,
+                )
+                if cat_opt is not None and isinstance(pinned_bundle, str) and pinned_bundle:
                     try:
-                        cat_opt = _open_confined_catalog(request, principal)
                         bundle_bytes = read_bundle_file(cat_opt, pinned_bundle, f"output/{rel}")
                     except Exception:  # pragma: no cover - defensive bundle read fallback
                         bundle_bytes = None
@@ -803,14 +894,19 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             row = store.run(safe_id)
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+
+            def _is_unsafe_run_dir(cand: Path) -> bool:
+                """Return True if cand has a mismatched name or symlinked evidence/output/bundle paths."""
+                return (
+                    cand.name != safe_id
+                    or cand.is_symlink()
+                    or (cand / "evidence").is_symlink()
+                    or (cand / "output").is_symlink()
+                    or (cand / "bundle.json").is_symlink()
+                )
+
             raw_folder = store.run_folder(safe_id)
-            if raw_folder is not None and (
-                raw_folder.name != safe_id
-                or raw_folder.is_symlink()
-                or (raw_folder / "evidence").is_symlink()
-                or (raw_folder / "output").is_symlink()
-                or (raw_folder / "bundle.json").is_symlink()
-            ):
+            if raw_folder is not None and _is_unsafe_run_dir(raw_folder):
                 return {
                     "run_id": safe_id,
                     "ok": False,
@@ -822,6 +918,23 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                     "grant_id": grant.id,
                 }
             run_folder = raw_folder if (raw_folder is not None and (raw_folder / "evidence").is_dir()) else None
+            if run_folder is None:
+                runs_root = _runs_root_from_request(request)
+                if runs_root is not None:
+                    fb_folder = runs_root / safe_id
+                    if _is_unsafe_run_dir(fb_folder):
+                        return {
+                            "run_id": safe_id,
+                            "ok": False,
+                            "problems": ["run folder is unavailable on this server"],
+                            "pinned": None,
+                            "experiment": None,
+                            "bundle": bundle_uri,
+                            "require_bundle": body.require_bundle,
+                            "grant_id": grant.id,
+                        }
+                    if (fb_folder / "evidence").is_dir():
+                        run_folder = fb_folder
             catalog_source = getattr(request.app.state, "catalog_source", None)
             has_catalog = catalog_source is not None and not isinstance(catalog_source, EmptyConfig)
             raw_pinned = row.get("pinned_bundle")
@@ -970,7 +1083,8 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         with _domain_errors():
             if store.run(safe_id) is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
-            run_folder = _safe_run_folder(store, safe_id)
+            runs_root = _runs_root_from_request(request)
+            run_folder = _safe_run_folder(store, safe_id, runs_root=runs_root)
             evidence_folder = (run_folder / "evidence") if run_folder is not None else None
             policy = _build_mlflow_policy(tracking_uri, effective_level)
             try:
@@ -1030,9 +1144,31 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             if not bodies_grant.granted:
                 raise AccessForbiddenError(bodies_grant)
         with _domain_errors():
-            if store.run(safe_id) is None:
+            row = store.run(safe_id)
+            if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
-            all_items = list(replay(store, safe_id, level))
+            runs_root = _runs_root_from_request(request)
+            run_folder = _safe_run_folder(store, safe_id, runs_root=runs_root)
+            ev_folder = (run_folder / "evidence") if run_folder is not None else None
+            cat_opt = _open_bundle_catalog(
+                request,
+                principal,
+                row.get("pinned_bundle"),
+                rel_paths=("evidence/events.jsonl", "evidence/manifest.json"),
+                raise_on_deny=(run_folder is None),
+            )
+            record = store.read_run(safe_id, ev_folder)
+            if record.manifest_bytes() is None:
+                all_items = _unsealed_replay_items(store, safe_id, level, runs_root=runs_root, catalog=cat_opt)
+                unsealed = True
+                warning: str | None = (
+                    "Run is not sealed yet (status: "
+                    f"{row.get('status') or 'open'}); showing unverified recorded events."
+                )
+            else:
+                all_items = list(replay(store, safe_id, level, folder=ev_folder, catalog=cat_opt, runs_root=runs_root))
+                unsealed = False
+                warning = None
         truncated = len(all_items) > limit
         return {
             "run_id": safe_id,
@@ -1040,6 +1176,8 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             "items": all_items[:limit],
             "total": len(all_items),
             "truncated": truncated,
+            "unsealed": unsealed,
+            "warning": warning,
             "grant_id": grant.id,
         }
 

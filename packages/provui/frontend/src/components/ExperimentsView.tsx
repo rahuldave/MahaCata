@@ -14,6 +14,7 @@ import type {
   ExperimentsListResponse,
 } from "../types";
 import { appUriToPath, compareExpsPath, dataUriToPath, evalWorkbenchPath, expUriToPath, runPath } from "../urlState";
+import { HelpTip } from "./HelpTip";
 import { RunLauncher } from "./RunLauncher";
 
 interface ExperimentsViewProps {
@@ -707,11 +708,19 @@ export function ExperimentsView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Experiments</p>
-          <h1 className="mt-1 text-2xl font-semibold text-white">Experiments ({visibleExps.length})</h1>
+          <h1 className="mt-1 text-2xl font-semibold text-white">
+            Experiments ({visibleExps.length})
+            <HelpTip
+              title="Experiments"
+              body="5-segment versioned folders inside a Project holding experiment.yaml and sweep.yaml. Select two or more experiments with runs to compare side by side, or open any experiment for Version Diff and the Evaluation Workbench."
+              uri="experiment://org/domain/env/project/exp_name"
+              docPath="nouns-and-uris.html"
+            />
+          </h1>
           <p className="mt-1 text-xs text-slate-400">
-            Standalone or app-linked experiments. Filter by compatibility <span className="font-mono">type</span> (such
-            as <span className="font-mono">tutorial</span>, <span className="font-mono">tour</span> or domain tags) or
-            compare compatible experiments side by side.
+            Every experiment belongs to a Project. Filter by project or compatibility <span className="font-mono">type</span>{" "}
+            (such as <span className="font-mono">tutorial</span> or <span className="font-mono">tour</span>), compare
+            compatible experiments, or open the Evaluation Workbench.
           </p>
         </div>
 
@@ -789,12 +798,12 @@ export function ExperimentsView({
 
             {(listData?.apps.length ?? 0) > 0 && (
               <select
-                aria-label="Filter by app"
+                aria-label="Filter by project"
                 value={appFilter}
                 onChange={(e) => updateFilters({ app: e.target.value })}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
               >
-                <option value="">All apps (including standalone)</option>
+                <option value="">All projects</option>
                 {(listData?.apps ?? []).map((a) => (
                   <option key={a} value={a}>
                     {shortName(a)} ({a})
@@ -807,6 +816,8 @@ export function ExperimentsView({
           <div className="space-y-2.5">
             {visibleExps.map((exp) => {
               const checked = selectedForCompare.includes(exp.uri);
+              const canCompare = exp.runs > 0;
+              const ownerProj = exp.project || exp.app;
               return (
                 <div
                   key={exp.uri}
@@ -815,10 +826,12 @@ export function ExperimentsView({
                   <div className="flex items-start gap-3">
                     <input
                       type="checkbox"
+                      disabled={!canCompare}
+                      title={canCompare ? "Select to compare" : "Needs at least 1 recorded run to compare"}
                       aria-label={`Select ${shortName(exp.uri)} to compare`}
                       checked={checked}
                       onChange={() => toggleCompare(exp.uri)}
-                      className="mt-1 rounded border-slate-600 bg-slate-950"
+                      className="mt-1 rounded border-slate-600 bg-slate-950 disabled:cursor-not-allowed disabled:opacity-40"
                     />
                     <div>
                       <button
@@ -830,16 +843,14 @@ export function ExperimentsView({
                       </button>
                       <p className="mt-0.5 font-mono text-[11px] text-slate-400">{exp.uri}</p>
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-                        {exp.app ? (
+                        {ownerProj && (
                           <button
                             type="button"
-                            onClick={() => onNavigate(appUriToPath(exp.app!))}
+                            onClick={() => onNavigate(appUriToPath(ownerProj))}
                             className="rounded bg-emerald-950/60 px-2 py-0.5 text-emerald-300 hover:underline"
                           >
-                            app: {shortName(exp.app)}
+                            project: {shortName(ownerProj)}
                           </button>
-                        ) : (
-                          <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-400">standalone</span>
                         )}
                         {exp.type && (
                           <button
@@ -853,10 +864,17 @@ export function ExperimentsView({
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-center gap-3 font-mono text-[11px] text-slate-400">
+                  <div className="flex items-center gap-2 font-mono text-[11px] text-slate-400">
                     <span>
                       {exp.versions} ver &middot; {exp.runs} run{exp.runs === 1 ? "" : "s"}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate(evalWorkbenchPath(exp.uri, "info"))}
+                      className="rounded-lg border border-indigo-800 bg-indigo-950/60 px-2.5 py-1 text-indigo-200 hover:bg-indigo-900"
+                    >
+                      Workbench
+                    </button>
                     <button
                       type="button"
                       onClick={() => onNavigate(expUriToPath(exp.uri))}

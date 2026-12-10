@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import os
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,10 @@ from provevi import (
 )
 from provrun import (
     AgentSpec,
+    EloJudge,
     InputSpec,
+    ReferenceJudge,
+    RubricJudge,
     SweepSpec,
     run_agent,
     run_judge_pass_sync,
@@ -143,13 +147,16 @@ def seed_demo(
         prompt_bucket = f"{org}-demo-prompts"
         skill_bucket = f"{org}-demo-skills"
         answer_bucket = f"{org}-demo-answers"
-        if profile == "tutorial":
-            buckets.extend([prompt_bucket, skill_bucket, answer_bucket])
+        buckets.extend([prompt_bucket, skill_bucket, answer_bucket])
         for bucket in buckets:
             _ensure_versioned_bucket(s3, bucket)
 
         cache_root = root / "cache"
         runs_root = root / "runs"
+        local_notes_dir = root / "local_notes"
+        if local_notes_dir.exists():
+            shutil.rmtree(local_notes_dir)
+        local_notes_dir.mkdir(parents=True, exist_ok=True)
         db_path = root / "evidence.db"
         cfg_path = root / "provcat.yaml"
         if db_path.exists():
@@ -164,7 +171,12 @@ def seed_demo(
                 "s3-demo": {
                     "driver": "s3",
                     "endpoint_url": s3_endpoint,
-                }
+                },
+                "local-notes": {
+                    "driver": "file",
+                    "root": str(local_notes_dir),
+                    "versioned": True,
+                },
             },
             "schemes": {
                 "data": {
@@ -209,11 +221,41 @@ def seed_demo(
                     "ref": "main",
                     "tenant": "org",
                 },
+                "files": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": "local-notes:///{org}/{domain}/{env}/{path}",
+                    "tenant": "org",
+                },
+                "prompt": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": f"s3-demo://{prompt_bucket}/{{ref}}/{{org}}/{{domain}}/{{env}}/{{path}}",
+                    "ref": "main",
+                    "tenant": "org",
+                },
+                "skill": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": f"s3-demo://{skill_bucket}/{{ref}}/{{org}}/{{domain}}/{{env}}/{{path}}",
+                    "ref": "main",
+                    "tenant": "org",
+                },
+                "answer": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": f"s3-demo://{answer_bucket}/{{ref}}/{{org}}/{{domain}}/{{env}}/{{path}}",
+                    "ref": "main",
+                    "tenant": "org",
+                },
             },
             "entries": {
                 f"data://{org}/demo/{env}": {
                     "target": f"s3-demo://{data_bucket}/main/demo/{env}",
-                }
+                },
+                f"files://{org}/local/{env}/notes": {
+                    "target": f"local-notes:///{org}/local/{env}/notes",
+                },
             },
             "stages": {
                 f"data://{org}/demo/{env}/reports/revenue-q4.txt": {
@@ -258,18 +300,6 @@ def seed_demo(
                 }
             )
         if profile == "tutorial":
-            for scheme_name, bucket_name in (
-                ("prompt", prompt_bucket),
-                ("skill", skill_bucket),
-                ("answer", answer_bucket),
-            ):
-                base_cfg["schemes"][scheme_name] = {
-                    "parts": ["org", "domain", "env"],
-                    "rest": "path",
-                    "target": f"s3-demo://{bucket_name}/{{ref}}/{{org}}/{{domain}}/{{env}}/{{path}}",
-                    "ref": "main",
-                    "tenant": "org",
-                }
             base_cfg["entries"][f"data://{org}/finance/{env}"] = {
                 "target": f"s3-demo://{data_bucket}/main/finance/{env}",
             }
@@ -277,7 +307,34 @@ def seed_demo(
         source = YamlConfig(cfg_path, writable=True)
         cat = Catalog.open(source, cache_root=cache_root)
 
-        # 1. Commit real versioned datasets.
+        # 1. Commit real versioned datasets (S3 + rooted LocalStore with .provcat/ commits).
+        local_notes_folder = f"files://{org}/local/{env}/notes"
+        cat.put(
+            f"{local_notes_folder}/workspace-guide.md",
+            b"# Local Workspace Guide\n\nRooted LocalStore commits store snapshots under .provcat/.\n",
+        )
+        cat.commit(local_notes_folder, "Initial rooted LocalStore commit")
+
+        # Seed baseline project-scoped prompt, skill and answer so ScopedAssetsPanel is populated in all profiles.
+        rev_prompt_folder = f"prompt://{org}/risk/{env}/revenue-assistant/system"
+        cat.put(
+            f"{rev_prompt_folder}/analyst.md",
+            b"Answer quarterly revenue questions concisely using only staged filings with exact figures.\n",
+        )
+        cat.commit(rev_prompt_folder, "Seed baseline revenue-assistant system prompt")
+        rev_skill_folder = f"skill://{org}/risk/{env}/revenue-assistant/filing-check"
+        cat.put(
+            f"{rev_skill_folder}/SKILL.md",
+            b"---\nname: filing-check\n---\nVerify every dollar and margin figure against the restated filing.\n",
+        )
+        cat.commit(rev_skill_folder, "Seed baseline revenue-assistant skill")
+        rev_answer_folder = f"answer://{org}/risk/{env}/revenue-assistant/q1"
+        cat.put(
+            f"{rev_answer_folder}/revenue-q4.txt",
+            b"Restated Q4 2025 revenue was $45M with a 19% operating margin.\n",
+        )
+        cat.commit(rev_answer_folder, "Seed baseline revenue-assistant reference answer")
+
         report_uri = f"data://{org}/demo/{env}/reports/revenue-q4.txt"
         reports_folder = f"data://{org}/demo/{env}/reports"
         cat.put(report_uri, b"Revenue in Q4 2025 was 42 million.\nOperating margin was 18%.\n")
@@ -388,7 +445,7 @@ def seed_demo(
                 owner="risk-ml@example.com",
                 default_experiment=credit_exp_uri,
                 experiments=(credit_exp_uri,),
-                agents=(f"{org}/risk/{env}/revenue-agent",),
+                agents=(analyst_agent_uri,),
                 entrypoint="packages/provrun/examples/file-run.yaml",
                 supports_online=False,
             ),
@@ -410,7 +467,7 @@ def seed_demo(
                 default_experiment=base_exp_uri,
                 canary_experiments=(canary_exp_uri,),
                 experiments=(eval_exp_uri,),
-                agents=(f"{org}/risk/{env}/revenue-agent",),
+                agents=(analyst_agent_uri, f"{org}/risk/{env}/revenue-agent"),
                 entrypoint="packages/provrun/examples/file-run.yaml",
                 supports_online=False,
             ),
@@ -817,7 +874,7 @@ def seed_demo(
             )
             assessments_created += len(code_asmts)
 
-            # Record human + judge accuracy and grounded assessments with partial disagreement (non-trivial kappa).
+            # Record human reviews + real RubricJudge child runs (populating Judge Traces & non-trivial kappa).
             human_scores = [0.8, 0.9, 1.0, 1.0, 0.9, 0.8]
             judge_scores = [0.8, 0.7, 1.0, 1.0, 0.9, 0.6]
             human_grounded = [True, True, True, True, False, True]
@@ -833,16 +890,27 @@ def seed_demo(
                     created_by="bob@acme.example",
                     metadata={"scale_min": 0.0, "scale_max": 1.0, "rubric": rubric_uri},
                 )
-                store.record_assessment(
-                    target_kind="run",
-                    target_id=rid,
-                    name="accuracy",
-                    value=judge_scores[idx],
-                    rationale="Automated judge grading against accuracy rubric.",
-                    source="judge",
-                    created_by="openai/gpt-4o",
-                    metadata={"scale_min": 0.0, "scale_max": 1.0, "rubric": rubric_uri},
-                )
+                RubricJudge(
+                    store,
+                    run_ids=[rid],
+                    metric_name="accuracy",
+                    rubric="Score 0.0 to 1.0 on exact Q4 revenue ($45M) and operating margin (19%) citations.",
+                    judge_spec=AgentSpec(
+                        name="accuracy-judge",
+                        backend="litellm",
+                        model="openai/gpt-4o",
+                        prompt="Grade extracted filing figures against accuracy rubric.",
+                        settings={
+                            "mock_response": (
+                                f'{{"score": {judge_scores[idx]}, '
+                                f'"rationale": "Automated judge grading against {rubric_uri}."}}'
+                            )
+                        },
+                    ),
+                    catalog=cat,
+                    runs_root=runs_root,
+                    actor="openai/gpt-4o",
+                ).execute_sync()
                 store.record_assessment(
                     target_kind="run",
                     target_id=rid,
@@ -852,15 +920,27 @@ def seed_demo(
                     source="human",
                     created_by="bob@acme.example",
                 )
-                store.record_assessment(
-                    target_kind="run",
-                    target_id=rid,
-                    name="grounded",
-                    value=judge_grounded[idx],
-                    rationale="Automated groundedness check.",
-                    source="judge",
-                    created_by="openai/gpt-4o",
-                )
+                RubricJudge(
+                    store,
+                    run_ids=[rid],
+                    metric_name="grounded",
+                    rubric="Verify every numeric claim matches the staged source filing.",
+                    judge_spec=AgentSpec(
+                        name="groundedness-judge",
+                        backend="litellm",
+                        model="openai/gpt-4o",
+                        prompt="Verify groundedness against source filing.",
+                        settings={
+                            "mock_response": (
+                                f'{{"score": {"true" if judge_grounded[idx] else "false"}, '
+                                '"rationale": "Automated groundedness check."}'
+                            )
+                        },
+                    ),
+                    catalog=cat,
+                    runs_root=runs_root,
+                    actor="openai/gpt-4o",
+                ).execute_sync()
                 assessments_created += 4
 
             # Record blind pairwise votes across setups while leaving pairs open for live Arena voting!
@@ -942,6 +1022,18 @@ def seed_demo(
             )
             fc_skill_commit = str(cat.commit(fc_skill_folder, "Seed financial-calculator skill"))
             fc_skill_pin = f"{fc_skill_folder}?at={fc_skill_commit.split('?at=', 1)[1]}"
+
+            # Also commit project-scoped copies of key prompts and skills so Project asset tabs are populated.
+            proj_prompt_folder = f"prompt://{org}/finance/{env}/annual-report-analysis/system"
+            for p_file in sorted((assets_dir / "prompts" / "system").glob("*.txt")):
+                cat.put(f"{proj_prompt_folder}/{p_file.name}", p_file.read_bytes())
+            cat.commit(proj_prompt_folder, "Seed project-scoped financial analysis system prompts")
+            proj_skill_folder = f"skill://{org}/finance/{env}/annual-report-analysis/numerical-verification"
+            cat.put(
+                f"{proj_skill_folder}/SKILL.md",
+                (assets_dir / "skills" / "numerical-verification" / "SKILL.md").read_bytes(),
+            )
+            cat.commit(proj_skill_folder, "Seed project-scoped numerical-verification skill")
 
             # Commit all 8 manual reference answers under answer://.
             ans_root = f"answer://{org}/finance/{env}/{tut_scope_tail}"
@@ -1108,6 +1200,7 @@ def seed_demo(
                     "bundle_scheme": "run",
                 },
                 "project": tut_project_uri,
+                "app": tut_app_uri,
                 "experiment": tut_exp_uri,
                 "setups": [
                     {"name": "analyst-v1", "agent": analyst_v1_pin, "backend": "litellm"},
@@ -1197,7 +1290,7 @@ def seed_demo(
             )
             assessments_created += len(prec_asmts)
 
-            # Record human + LLM accuracy assessments (partial disagreement -> non-trivial Cohen's kappa).
+            # Record human reviews + real RubricJudge child runs (populating Judge Traces & Cohen's kappa).
             tut_human = [0.9, 1.0, 0.8, 0.9, 1.0, 1.0, 0.9, 1.0]
             tut_judge = [0.9, 0.8, 0.8, 0.9, 1.0, 1.0, 0.9, 0.8]
             for idx, rid in enumerate(tut_rids):
@@ -1211,23 +1304,75 @@ def seed_demo(
                     created_by="reviewer@acme.example",
                     metadata={"scale_min": 0.0, "scale_max": 1.0},
                 )
-                store.record_assessment(
-                    target_kind="run",
-                    target_id=rid,
-                    name="accuracy",
-                    value=tut_judge[idx],
-                    rationale="Automated accuracy judge comparing extracted figures against annual report.",
-                    source="judge",
-                    created_by="anthropic/claude-sonnet-4",
-                    metadata={"scale_min": 0.0, "scale_max": 1.0},
-                )
+                RubricJudge(
+                    store,
+                    run_ids=[rid],
+                    metric_name="accuracy",
+                    rubric="Grade financial extraction accuracy against Acme and Globex FY2025 annual reports.",
+                    judge_spec=AgentSpec(
+                        name="financial-accuracy-judge",
+                        backend="litellm",
+                        model="anthropic/claude-sonnet-4",
+                        prompt="Compare extracted financial figures against the staged annual reports.",
+                        settings={
+                            "mock_response": (
+                                f'{{"score": {tut_judge[idx]}, '
+                                '"rationale": "Automated accuracy judge comparing extracted figures '
+                                'against annual report."}'
+                            )
+                        },
+                    ),
+                    catalog=cat,
+                    runs_root=runs_root,
+                    actor="anthropic/claude-sonnet-4",
+                ).execute_sync()
                 assessments_created += 2
 
-            # Record blind pairwise votes on revenue_analysis and strategic_outlook (leaving others open).
+            # Run deterministic ReferenceJudge on revenue_analysis runs against committed gold answer://.
             by_q: dict[str, list[str]] = {}
             for cell in tut_res.cells:
                 if cell.run_id:
                     by_q.setdefault(cell.question, []).append(cell.run_id)
+            rev_q_runs = by_q.get("revenue_analysis", [])
+            if rev_q_runs:
+                ref_asmts = ReferenceJudge(
+                    store,
+                    run_ids=rev_q_runs,
+                    metric_name="reference_f1",
+                    rubric="Token overlap F1 against gold Acme FY2025 revenue analysis reference answer.",
+                    reference_uri=f"{ans_root}/revenue_analysis/acme_annual_report.txt",
+                    catalog=cat,
+                    runs_root=runs_root,
+                    actor="reference-judge@acme.example",
+                ).execute_sync()
+                assessments_created += len(ref_asmts)
+
+            # Run real LLM EloJudge on company_overview pair (populates automated pairwise judge trace!).
+            overview_runs = by_q.get("company_overview", [])
+            if len(overview_runs) >= 2:
+                EloJudge(
+                    store,
+                    run_ids=overview_runs[:2],
+                    metric_name="elo_overview",
+                    rubric="Pick the clearer, better-cited company overview.",
+                    judge_spec=AgentSpec(
+                        name="financial-elo-judge",
+                        backend="litellm",
+                        model="anthropic/claude-sonnet-4",
+                        prompt="Compare two company overview answers.",
+                        settings={
+                            "mock_response": (
+                                '{"winner": "b", "rationale": "Skilled v2 cites subsidiaries and executive names."}'
+                            )
+                        },
+                    ),
+                    catalog=cat,
+                    runs_root=runs_root,
+                    actor="anthropic/claude-sonnet-4",
+                ).execute_sync()
+                pairwise_created += 1
+
+            # Record human blind pairwise votes on revenue_analysis and strategic_outlook (leaving others open).
             for qk, winner, rationale in (
                 ("revenue_analysis", "b", "Skilled v2 cites audited Footnote 1 figure cleanly."),
                 ("strategic_outlook", "b", "Stronger quantified risk synthesis."),

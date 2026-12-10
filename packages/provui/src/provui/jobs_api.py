@@ -1151,7 +1151,8 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         store: SqliteStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
-        if store.run(safe_id) is None:
+        row = store.run(safe_id)
+        if row is None:
             raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
         denied_r = _check_execution_access(
             broker, principal, store, action="evidence.read", execution_id=safe_id, run_ids=(safe_id,)
@@ -1164,10 +1165,31 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             )
             if denied_b is not None:
                 raise AccessForbiddenError(denied_b)
-        try:
-            feed_iter = replay(store, safe_id, level)
-        except ProveviError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        from .evidence_api import (
+            _open_bundle_catalog,
+            _runs_root_from_request,
+            _safe_run_folder,
+            _unsealed_replay_items,
+        )
+
+        with _domain_errors():
+            runs_root = _runs_root_from_request(request)
+            run_folder = _safe_run_folder(store, safe_id, runs_root=runs_root)
+            ev_folder = (run_folder / "evidence") if run_folder is not None else None
+            cat_opt = _open_bundle_catalog(
+                request,
+                principal,
+                row.get("pinned_bundle"),
+                rel_paths=("evidence/events.jsonl", "evidence/manifest.json"),
+                raise_on_deny=(run_folder is None),
+            )
+            record = store.read_run(safe_id, ev_folder)
+            if record.manifest_bytes() is None:
+                feed_items = _unsealed_replay_items(store, safe_id, level, runs_root=runs_root, catalog=cat_opt)
+                feed_iter: Any = iter(feed_items)
+            else:
+                feed_iter = replay(store, safe_id, level, folder=ev_folder, catalog=cat_opt, runs_root=runs_root)
 
         async def _replay_stream() -> AsyncIterator[str]:
             """Yield verified replay items after start_after as SSE frames."""
@@ -1208,6 +1230,13 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             row = store.run(safe_id)
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
+            if row.get("run_kind") == "dag":
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "DAG coordinator runs cannot be re-run as a single RunFile; re-run the sweep from Experiments."
+                    ),
+                )
             run_file_doc = build_rerun_spec(
                 store,
                 safe_id,

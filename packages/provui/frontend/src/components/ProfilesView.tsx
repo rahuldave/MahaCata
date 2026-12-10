@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, fetchProfiles, previewProfile, saveProfile, showProfile } from "../api";
 import type { ProfilePreviewResponse, ProfileShowResponse, ProfilesListResponse } from "../types";
 import { profileUriToPath, runPath, userAppUriToPath } from "../urlState";
+import { HelpTip } from "./HelpTip";
 
 interface ProfilesViewProps {
   profileUri: string | null;
@@ -363,7 +364,14 @@ export function ProfilesView({
 
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-white">Field-by-Field Origins</h2>
+                <h2 className="text-sm font-semibold text-white">
+                  Field-by-Field Origins
+                  <HelpTip
+                    title="Profile Inheritance & Narrowing"
+                    body="Shows whether each governance field was inherited from a parent base profile, overridden, narrowed (stricter), or loosened (requires review)."
+                    docPath="nouns-and-uris.html"
+                  />
+                </h2>
                 <label className="flex items-center gap-2 text-slate-300">
                   <input
                     type="checkbox"
@@ -472,7 +480,15 @@ export function ProfilesView({
         {detail && activeTab === "bindings" && (
           <div className="space-y-4 text-xs">
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-              <h2 className="text-sm font-semibold text-white">Bound User-Facing Apps ({detail.bound_apps.length})</h2>
+              <h2 className="text-sm font-semibold text-white">
+                Bound User-Facing Apps ({detail.bound_apps.length})
+                <HelpTip
+                  title="Apps Bound to This Profile"
+                  body="Config-backed app:// instances pinned to this governance profile, with drift detection when a newer profile commit exists."
+                  uri="app://org/domain/env/project/app_name"
+                  docPath="nouns-and-uris.html"
+                />
+              </h2>
               {detail.bound_apps.length === 0 ? (
                 <p className="mt-3 text-slate-500">No apps currently bind this profile.</p>
               ) : (
@@ -573,7 +589,15 @@ export function ProfilesView({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Registries</p>
-          <h1 className="mt-1 text-2xl font-semibold text-white">Profiles ({profiles.length})</h1>
+          <h1 className="mt-1 text-2xl font-semibold text-white">
+            Profiles ({profiles.length})
+            <HelpTip
+              title="Governance Profiles"
+              body="Inheritable profile.yaml contracts defining allowed surfaces, authority levels, access broker hooks, data classification, sandbox rules, and evidence requirements."
+              uri="profile://org/domain/env/name"
+              docPath="nouns-and-uris.html"
+            />
+          </h1>
           <p className="mt-1 text-xs text-slate-400">
             Inheritable <span className="font-mono text-indigo-300">profile://</span> governance and runtime contracts
             with multi-hop override auditing.

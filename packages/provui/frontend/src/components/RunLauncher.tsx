@@ -44,9 +44,10 @@ export function RunLauncher({
 }: RunLauncherProps) {
   const [mode, setMode] = useState<"guided" | "yaml">(initial?.yaml ? "yaml" : "guided");
   const [org, setOrg] = useState(initial?.org ?? defaultOrg);
-  const [domain, setDomain] = useState(initial?.domain ?? "");
+  const [domain, setDomain] = useState(initial?.domain || "default");
   const [env, setEnv] = useState(initial?.env ?? "dev");
-  const [ownerUri, setOwnerUri] = useState(initial?.project ?? initial?.app ?? "");
+  const [projectUri, setProjectUri] = useState(initial?.project ?? "");
+  const [appUri, setAppUri] = useState(initial?.app ?? "");
   const [expUri, setExpUri] = useState(initial?.experiment ?? "");
   const [parentRun, setParentRun] = useState(initial?.parentRun ?? "");
   const [agentName, setAgentName] = useState(initial?.agentName ?? "");
@@ -91,13 +92,10 @@ export function RunLauncher({
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean);
-    const trimmedOwner = ownerUri.trim();
-    const projectVal = trimmedOwner.startsWith("project://") ? trimmedOwner : null;
-    const appVal = trimmedOwner.startsWith("app://") ? trimmedOwner : null;
     return {
       run: {
         org: org.trim(),
-        domain: domain.trim(),
+        domain: domain.trim() || "default",
         env: env.trim(),
         actor: defaultActor,
         ...(bundleScheme.trim() ? { bundle_scheme: bundleScheme.trim() } : {}),
@@ -112,8 +110,8 @@ export function RunLauncher({
         tools: parsedTools,
         stream: streamReply,
       },
-      project: projectVal,
-      app: appVal ?? (trimmedOwner && !projectVal ? trimmedOwner : null),
+      project: projectUri.trim() || null,
+      app: appUri.trim() || null,
       experiment: expUri.trim() || null,
       parent_run: parentRun.trim() || null,
       dry_run: dryRun,
@@ -209,11 +207,17 @@ export function RunLauncher({
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
             />
           </div>
-          <div className="grid gap-2 md:grid-cols-2">
+          <div className="grid gap-2 md:grid-cols-3">
             <input
-              value={ownerUri}
-              onChange={(e) => setOwnerUri(e.target.value)}
-              placeholder="Optional project:// or app:// URI"
+              value={projectUri}
+              onChange={(e) => setProjectUri(e.target.value)}
+              placeholder="Optional project://org/domain/env/project"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+            />
+            <input
+              value={appUri}
+              onChange={(e) => setAppUri(e.target.value)}
+              placeholder="Optional app://org/domain/env/project/app"
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
             />
             <input
@@ -369,7 +373,7 @@ export function RunLauncher({
       {activeJobId && (
         <LiveFeedPanel
           title={`Live Execution ${activeJobId}`}
-          streamUrl={`/api/v1/executions/${encodeURIComponent(activeJobId)}/events`}
+          streamUrl={`/api/v1/executions/${encodeURIComponent(activeJobId)}/events?level=${encodeURIComponent(liveLevel)}`}
           jobId={activeJobId}
           onNavigate={onNavigate}
           onAuthExpired={onAuthExpired}

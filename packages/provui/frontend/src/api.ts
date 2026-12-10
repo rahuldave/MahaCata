@@ -253,17 +253,21 @@ export function compareExperiments(uris: string[]): Promise<ExperimentCompareRes
 }
 
 export function fetchRuns(filters?: {
+  project?: string;
   app?: string;
   experiment?: string;
   agent?: string;
   status?: string;
+  include_internal?: boolean;
   limit?: number;
 }): Promise<RunsListResponse> {
   const params = new URLSearchParams();
+  if (filters?.project) params.set("project", filters.project);
   if (filters?.app) params.set("app", filters.app);
   if (filters?.experiment) params.set("experiment", filters.experiment);
   if (filters?.agent) params.set("agent", filters.agent);
   if (filters?.status) params.set("status", filters.status);
+  if (filters?.include_internal !== undefined) params.set("include_internal", String(filters.include_internal));
   if (filters?.limit) params.set("limit", String(filters.limit));
   const qs = params.toString() ? `?${params.toString()}` : "";
   return requestJson<RunsListResponse>(`/api/v1/runs${qs}`);
@@ -730,6 +734,9 @@ export function upsertProjectApp(payload: {
   name: string;
   description?: string;
   owner?: string;
+  default_experiment?: string | null;
+  canary_experiments?: string[];
+  experiments?: string[];
   profile_uri?: string | null;
   profile_pin?: string | null;
   surfaces?: string[];

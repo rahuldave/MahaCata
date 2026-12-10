@@ -8,8 +8,9 @@ import {
   resolveCatalogUri,
 } from "../api";
 import type { CatalogConfigResponse, CatalogDataItem, CatalogResolveResponse, DeleteElementResponse } from "../types";
-import { dataUriToPath, systemsPath } from "../urlState";
+import { appUriToPath, dataUriToPath, expUriToPath, systemsPath, userAppUriToPath } from "../urlState";
 import { ElementInspector } from "./ElementInspector";
+import { HelpTip } from "./HelpTip";
 
 type SystemsTab = "all" | "stores" | "schemes" | "entries" | "stages" | "files" | "policies";
 
@@ -231,7 +232,14 @@ export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAut
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-xs font-semibold uppercase tracking-widest text-indigo-400">Systems &amp; Implementation</p>
-          <h1 className="mt-1 text-2xl font-semibold text-white">Catalog Configuration &amp; Storage</h1>
+          <h1 className="mt-1 text-2xl font-semibold text-white">
+            Catalog Configuration &amp; Storage
+            <HelpTip
+              title="Systems & Catalog Configuration"
+              body="Inspect and edit provcat stores (S3, lakeFS, GCS, Azure, GitHub, Hugging Face, and rooted LocalStore .provcat/ commits), URI schemes, explicit entries, stage pointers, and governance hooks."
+              docPath="nouns-and-uris.html"
+            />
+          </h1>
           <p className="mt-1 text-xs text-slate-400">
             Backend: <span className="font-mono text-slate-300">{formatBackendLabel(config?.backend, config?.location)}</span>{" "}
             &middot; {config?.writable ? "writable" : "read-only"}
@@ -294,7 +302,14 @@ export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAut
       {/* Raw URI Resolver / Inspector */}
       {(activeTab === "all" || activeTab === "files") && (
       <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-        <h2 className="text-sm font-semibold text-white">Raw URI Resolver (including files:// &amp; physical stores)</h2>
+        <h2 className="text-sm font-semibold text-white">
+          Raw URI Resolver (including files:// &amp; physical stores)
+          <HelpTip
+            title="Logical-to-Physical URI Resolver"
+            body="Enter any logical URI (data://, files://, experiment://, run://, project://, app://) to see its resolved physical store URI, pinned version/commit, and storage driver."
+            docPath="nouns-and-uris.html"
+          />
+        </h2>
         <form onSubmit={(e) => void handleResolveRaw(e)} className="mt-3 flex flex-wrap gap-2">
           <input
             value={rawUriInput}
@@ -308,7 +323,18 @@ export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAut
           {rawUriInput.trim() && rawUriInput.includes("://") && (
             <button
               type="button"
-              onClick={() => onNavigate(dataUriToPath(rawUriInput.trim()))}
+              onClick={() => {
+                const target = rawUriInput.trim();
+                if (target.startsWith("project://")) {
+                  onNavigate(appUriToPath(target));
+                } else if (target.startsWith("app://")) {
+                  onNavigate(userAppUriToPath(target));
+                } else if (target.startsWith("experiment://")) {
+                  onNavigate(expUriToPath(target));
+                } else {
+                  onNavigate(dataUriToPath(target));
+                }
+              }}
               className="rounded-lg border border-slate-700 px-3 py-2 text-slate-200 hover:border-indigo-500"
             >
               Inspect Object
@@ -426,7 +452,14 @@ export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAut
       <div className={`grid gap-6 ${activeTab === "all" ? "lg:grid-cols-2" : ""}`}>
         {(activeTab === "all" || activeTab === "stores") && (
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <h2 className="text-sm font-semibold text-white">Stores ({config?.stores.length ?? 0})</h2>
+          <h2 className="text-sm font-semibold text-white">
+            Stores ({config?.stores.length ?? 0})
+            <HelpTip
+              title="Configured Stores"
+              body="Physical storage backends configured in provcat. Rooted file stores support .provcat/ commits by default."
+              docPath="nouns-and-uris.html"
+            />
+          </h2>
           <div className="mt-3 space-y-2 text-xs">
             {(config?.stores ?? [])
               .filter((s) => !q || s.name.toLowerCase().includes(q) || s.driver.toLowerCase().includes(q))
@@ -446,7 +479,7 @@ export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAut
                     <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[11px] text-slate-300">{s.driver}</span>
                     {s.supports_commits && (
                       <span className="ml-1 rounded bg-emerald-950/70 px-1.5 py-0.5 text-[11px] text-emerald-300">
-                        commits
+                        {s.driver === "file" ? ".provcat/ commits" : "commits"}
                       </span>
                     )}
                     <p className="mt-1 text-slate-400">{s.boundary}</p>
@@ -468,7 +501,14 @@ export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAut
 
         {(activeTab === "all" || activeTab === "schemes") && (
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <h2 className="text-sm font-semibold text-white">Schemes ({config?.schemes.length ?? 0})</h2>
+          <h2 className="text-sm font-semibold text-white">
+            Schemes ({config?.schemes.length ?? 0})
+            <HelpTip
+              title="Logical URI Schemes"
+              body="Template rules translating logical URIs (data://, experiment://, run://, model://, agent://, prompt://, skill://, answer://) into physical store targets."
+              docPath="nouns-and-uris.html"
+            />
+          </h2>
           <div className="mt-3 space-y-2 text-xs">
             {(config?.schemes ?? [])
               .filter((sc) => !q || sc.name.toLowerCase().includes(q) || sc.target.toLowerCase().includes(q))
@@ -504,7 +544,14 @@ export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAut
 
         {(activeTab === "all" || activeTab === "entries") && (
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <h2 className="text-sm font-semibold text-white">Entries ({config?.entries.length ?? 0})</h2>
+          <h2 className="text-sm font-semibold text-white">
+            Entries ({config?.entries.length ?? 0})
+            <HelpTip
+              title="Explicit Catalog Entries"
+              body="Direct logical-to-physical mappings that override scheme templates for a specific URI prefix."
+              docPath="nouns-and-uris.html"
+            />
+          </h2>
           <div className="mt-3 space-y-2 text-xs">
             {(config?.entries ?? [])
               .filter((en) => !q || en.prefix.toLowerCase().includes(q) || en.target.toLowerCase().includes(q))
@@ -550,7 +597,14 @@ export function SystemsView({ initialTab = "all", searchQuery, onNavigate, onAut
 
         {(activeTab === "all" || activeTab === "stages") && (
         <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
-          <h2 className="text-sm font-semibold text-white">Stages ({config?.stages.length ?? 0})</h2>
+          <h2 className="text-sm font-semibold text-white">
+            Stages ({config?.stages.length ?? 0})
+            <HelpTip
+              title="Stage Pointers (?at=stage:...)"
+              body="Named mutable pointers (such as prod or staging) resolved by provcat to an immutable commit or branch target."
+              docPath="provcat-features.html"
+            />
+          </h2>
           <div className="mt-3 space-y-2 text-xs">
             {(config?.stages ?? [])
               .filter((st) => !q || st.uri.toLowerCase().includes(q) || st.stage.toLowerCase().includes(q))
