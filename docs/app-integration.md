@@ -17,7 +17,7 @@ An external application connects to MahaCata through four pieces.
 
 ## Worked example (Benefits Navigator)
 
-`examples/benefits_navigator/` implements a complete public-safe staging application (`app://acme/benefits/staging/navigator/web`) that checks physical-therapy coverage across synthetic CSV tables and plan summary documents.
+`examples/benefits_navigator/` implements a complete public-safe staging application (`app://acme/benefits/staging/navigator/web`) that checks physical-therapy coverage across synthetic CSV tables and plan summary documents. For a visual step-by-step walkthrough with live screenshots of both the app and `provui`, read the [Benefits Navigator app tour](benefits-navigator-tour.md).
 
 | MahaCata noun | URI |
 |---|---|

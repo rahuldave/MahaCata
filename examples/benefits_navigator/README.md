@@ -37,3 +37,7 @@ Each interaction runs the deterministic `benefits_v1` workflow in `staging` (`st
    ```
 
 4. Open `http://127.0.0.1:8010`, sign in as `nav_user` (`demo-nav-pass-123`) and run any scenario. Click **Inspect run in provui** on any result to view the recorded evidence, steps and verified bundle.
+
+## Walkthrough
+
+Read [Benefits Navigator app tour](../../docs/benefits-navigator-tour.md) for a step-by-step visual guide with live screenshots of the app, canary routing, governance enforcement and `provui` audit views. See [External app integration](../../docs/app-integration.md) for the platform contract.
