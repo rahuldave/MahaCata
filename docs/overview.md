@@ -13,9 +13,9 @@ This page tells the story of one piece of work first. Then it draws the path of 
 | logical URI | A name that code uses, such as `data://acme/demo/dev/reports/report.txt`. It does not say where the data is. provcat's configuration turns it into a physical URI. |
 | physical URI | An address in one store, such as `local-s3://data/main/acme/demo/dev/reports/report.txt`. |
 | pinned URI | A URI with a fixed version, such as a physical URI that ends in `?at=version:ff132f17-...`. |
-| project | A 4-segment named agent suite, eval harness or workflow (`project://org/team/env/project`) registered in provcat's `projects` configuration (YAML or etcd). It can name a `default_experiment`, `canary_experiments` and eval `experiments`. |
-| app | A 5-segment user-facing instantiation (`app://org/team/env/project/app_name`) registered in provcat's `apps` configuration (YAML or etcd) under its owning project. It binds a `profile://` and one or more experiments (`default_experiment`, `canary_experiments`, `experiments`). |
-| experiment | A 5-segment versioned folder in the catalog (`experiment://org/team/env/project/exp_name`) holding `experiment.yaml`. Every experiment belongs to a project, and every run belongs to an experiment (explicit, inherited from its app or project, or the default experiment). See [Nouns and URIs](nouns-and-uris.md). |
+| project | A 4-segment named agent suite, eval harness or workflow (`project://org/domain/env/project`) registered in provcat's `projects` configuration (YAML or etcd). It can name a `default_experiment`, `canary_experiments` and eval `experiments`. |
+| app | A 5-segment user-facing instantiation (`app://org/domain/env/project/app_name`) registered in provcat's `apps` configuration (YAML or etcd) under its owning project. It binds a `profile://` and one or more experiments (`default_experiment`, `canary_experiments`, `experiments`). |
+| experiment | A 5-segment versioned folder in the catalog (`experiment://org/domain/env/project/exp_name`) holding `experiment.yaml`. Every experiment belongs to a project, and every run belongs to an experiment (explicit, inherited from its app or project, or the default experiment). See [Nouns and URIs](nouns-and-uris.md). |
 | cache | The folder where provcat keeps the files that it fetched. |
 | snapshot | A read-only copy of one pinned version, in a folder named by the SHA-256 of its content. |
 | evidence | The events of a run, each holding the SHA-256 of the one before, and the payloads they name, such as the prompt. |
@@ -64,7 +64,7 @@ the evidence of the run                            provevi keeps it, queries it 
 
 ## The path of the output
 
-The agent writes its answers in the output folder of the run. provrun hashes each file there, and commits the files with the evidence. The run's URI is `run://<org>/<domain>/<env>/<run ID>`, and each output has a URI under it.
+The agent writes its answers in the output folder of the run. provrun hashes each file there, and commits the files with the evidence. The run's URI is `run://<org>/<domain>/<env>/<project>/<experiment>/<run ID>`, and each output has a URI under it.
 
 ```text
 runs/<run ID>/output/response.txt                  the agent writes its answer here
@@ -72,10 +72,10 @@ runs/<run ID>/output/response.txt                  the agent writes its answer h
   |   with the SHA-256 of the file and its URI under the run
   | provrun records run_completed, and seals the evidence
   v
-run://acme/demo/dev/<run ID>/output/response.txt   the logical URI of the answer
+run://acme/demo/dev/default/default/<run ID>/output/response.txt   the logical URI of the answer
   | provcat writes evidence/ and output/ under the run's URI, and commits both in one commit
   v
-local-s3://runs/main/acme/demo/dev/<run ID>?at=commit:C   the pinned URI that provr run prints as pinned
+local-s3://runs/main/acme/demo/dev/default/default/<run ID>?at=commit:C   the pinned URI that provr run prints as pinned
   | prove verify hashes the output again, and compares the evidence with that commit
   v
 a check that the answer is the one the agent wrote
@@ -123,8 +123,8 @@ $ uv run provr run $TOUR_DIR/run.yaml | tee $TOUR_DIR/r1.json
   "run_id": "run-20261210T013107Z-4561f62c",
   "status": "completed",
   "folder": "/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c",
-  "bundle": "run://acme/demo/dev/run-20261210T013107Z-4561f62c",
-  "pinned": "local-s3://runs/main/acme/demo/dev/run-20261210T013107Z-4561f62c?at=commit:209791a23d7ac9919d0d6589de216da0eefdfeaf26d0a80ca81c5e289415dfb9",
+  "bundle": "run://acme/demo/dev/default/default/run-20261210T013107Z-4561f62c",
+  "pinned": "local-s3://runs/main/acme/demo/dev/default/default/run-20261210T013107Z-4561f62c?at=commit:209791a23d7ac9919d0d6589de216da0eefdfeaf26d0a80ca81c5e289415dfb9",
   "note": "",
   "error": null
 }

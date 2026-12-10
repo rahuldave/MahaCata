@@ -54,7 +54,7 @@ from provevi.telemetry import TelemetryPolicy
 from .access import AccessDenied, Broker, Grant, ResourceBroker, RunScope, StubBroker
 from .backends import Backend, RunResult, load_backend
 from . import otel
-from .context import Bundle, RunContext, check_segment, evidence_mode, new_run_id
+from .context import Bundle, RunContext, bundle_scope_for, check_segment, evidence_mode, new_run_id
 from .errors import RunSettingError
 from .models import ModelResolver
 from .outputs import Artifact, Outputter
@@ -138,7 +138,7 @@ async def run_agent(
     telemetry: dict | None = None,  # A run file's telemetry section, which narrows the policy
     feed: Any = None,  # LiveFeed receiving each event and streamed text piece; start_run creates one
     experiment: str | None = None,  # The URI of the experiment that the run belongs to
-    app: str | None = None,  # Optional 5-segment user-facing app://org/team/env/project/app_name URI
+    app: str | None = None,  # Optional 5-segment user-facing app://org/domain/env/project/app_name URI
     project: str | None = None,  # Optional cataloged project:// URI; inherits default_experiment
     profile_pin: str | None = None,  # Optional resolved profile:// pin recorded on the run
     parent_run: str | None = None,  # The ID of the run that started this one, which run_created records
@@ -817,6 +817,14 @@ async def _run_agent(
             if exp_grant is not None:
                 early_grants.append((exp_grant, "experiment"))
 
+        b_domain, b_env, b_project, b_experiment = bundle_scope_for(
+            lineage.get("experiment"),
+            lineage.get("project"),
+            org=org,
+            domain=domain,
+            env=env,
+        )
+
         # The root span of the run: each top-level step is its child, so the run is
         # one trace. run_created and the event that ends the run record its IDs.
         with otel.run(run_id, agent.name) as root:
@@ -839,6 +847,10 @@ async def _run_agent(
                     runs_root=runs_root,
                     mode=mode,
                     bundle_scheme=bundle_scheme,
+                    project_name=b_project,
+                    experiment_name=b_experiment,
+                    bundle_domain=b_domain,
+                    bundle_env=b_env,
                     store=store,
                     run_id=run_id,
                     trace=trace,
@@ -894,8 +906,8 @@ def _resolve_project_and_app(
 ) -> tuple[Any, Any, str | None]:
     """Resolve cataloged project record, optional config-backed app record, and 5-segment app URI.
 
-    When ``project`` is omitted and ``app`` is a 5-segment ``app://org/team/env/project/app_name``
-    URI, derives the owning ``project://org/team/env/project`` structurally, validates it in
+    When ``project`` is omitted and ``app`` is a 5-segment ``app://org/domain/env/project/app_name``
+    URI, derives the owning ``project://org/domain/env/project`` structurally, validates it in
     ``catalog``, looks up the app manifest in ``catalog`` config (when registered), and returns
     ``(project_record, app_record, app_instance_uri)``.
     """

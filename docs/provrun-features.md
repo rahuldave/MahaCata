@@ -52,8 +52,8 @@ $ uv run provr run $TOUR_DIR/run.yaml | tee $TOUR_DIR/r1.json
   "run_id": "run-20261210T013107Z-4561f62c",
   "status": "completed",
   "folder": "/tmp/provrun-tour/runs/run-20261210T013107Z-4561f62c",
-  "bundle": "run://acme/demo/dev/run-20261210T013107Z-4561f62c",
-  "pinned": "local-s3://runs/main/acme/demo/dev/run-20261210T013107Z-4561f62c?at=commit:209791a23d7ac9919d0d6589de216da0eefdfeaf26d0a80ca81c5e289415dfb9",
+  "bundle": "run://acme/demo/dev/default/default/run-20261210T013107Z-4561f62c",
+  "pinned": "local-s3://runs/main/acme/demo/dev/default/default/run-20261210T013107Z-4561f62c?at=commit:209791a23d7ac9919d0d6589de216da0eefdfeaf26d0a80ca81c5e289415dfb9",
   "note": "",
   "error": null
 }

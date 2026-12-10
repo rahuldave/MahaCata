@@ -365,7 +365,7 @@ export function UserAppsView({
     </form>
   );
 
-  // DETAIL VIEW (/apps/{org}/{team}/{env}/{project}/{app_name}[/{tab}])
+  // DETAIL VIEW (/apps/{org}/{domain}/{env}/{project}/{app_name}[/{tab}])
   if (appUri) {
     const app = detail?.app;
     const prof = detail?.profile;

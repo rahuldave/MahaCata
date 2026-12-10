@@ -28,9 +28,9 @@ def _profile_catalog(tmp_path: Path) -> Catalog:
                 "stores": {"local": {"driver": "file", "root": str(root)}},
                 "schemes": {
                     "profile": {
-                        "parts": ["org", "team", "env", "name"],
+                        "parts": ["org", "domain", "env", "name"],
                         "rest": "path",
-                        "target": "local:///profiles/{org}/{team}/{env}/{name}/{path}",
+                        "target": "local:///profiles/{org}/{domain}/{env}/{name}/{path}",
                     }
                 },
                 "cache": {"root": str(tmp_path / "cache")},

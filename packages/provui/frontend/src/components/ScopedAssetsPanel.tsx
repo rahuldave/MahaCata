@@ -459,7 +459,7 @@ export function ScopedAssetsPanel({
               required
               value={editorUri}
               onChange={(e) => setEditorUri(e.target.value)}
-              placeholder={`${scheme}://org/team/env/.../file.md`}
+              placeholder={`${scheme}://org/domain/env/.../file.md`}
               className="w-full rounded border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-white"
             />
             {editorPreviewMode ? (

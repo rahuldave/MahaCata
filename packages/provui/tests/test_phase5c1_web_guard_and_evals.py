@@ -97,9 +97,33 @@ def test_web_route_requirement_mapping_and_coverage() -> None:
     ]
     eval_run_reqs = resolve_web_route_requirements("/evaluations/acme/t/dev/p/e/runs/run-1")
     assert ("evidence.read", "experiment://acme/t/dev/p/e") in eval_run_reqs
-    assert ("evidence.read", "run://acme/t/dev/run-1") in eval_run_reqs
+    assert ("evidence.read", "run://acme/t/dev/p/e/run-1") in eval_run_reqs
     assert ("evidence.read", "run://run-1") in eval_run_reqs
     assert ("evidence.read", "run-1") in eval_run_reqs
+
+    # Verify canonical_run_uri covers bundle_uri, experiment_id, project_uri, org/domain/env, fallback, and None.
+    from provui.web_guard import canonical_run_uri
+
+    assert (
+        canonical_run_uri("r1", {"bundle_uri": "run://acme/risk/dev/credit/base/r1?at=commit:abc"})
+        == "run://acme/risk/dev/credit/base/r1"
+    )
+    assert (
+        canonical_run_uri("r1", {"experiment_id": "acme/risk/dev/credit/base"}) == "run://acme/risk/dev/credit/base/r1"
+    )
+    assert (
+        canonical_run_uri("r1", {"project_uri": "project://acme/risk/dev/credit"})
+        == "run://acme/risk/dev/credit/default/r1"
+    )
+    assert (
+        canonical_run_uri("r1", {"org": "acme", "domain": "risk", "env": "dev"})
+        == "run://acme/risk/dev/default/default/r1"
+    )
+    assert (
+        canonical_run_uri("r1", None, fallback_org_domain_env=("acme", "risk", "dev"))
+        == "run://acme/risk/dev/default/default/r1"
+    )
+    assert canonical_run_uri("r1", None) is None
     assert resolve_web_route_requirements("/runs") == [("run.read", "*")]
     assert resolve_web_route_requirements("/models") == [("catalog.read", "*")]
     assert resolve_web_route_requirements("/models/acme/eval/dev/anthropic/haiku") == [
@@ -717,11 +741,17 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                     )
                 ).status_code == 403
 
-            # MF-R4-1: broker policy targeting canonical run://{org}/{domain}/{env}/{run_id} blocks /api/v1/evals/*
+            # MF-R4-1 + PR1-R1 MF-1/MF-2: broker policy targeting canonical 6-segment run:// URI
+            # blocks /api/v1/evals/*, /api/v1/evidence/*, /api/v1/runs/*, rerun-spec, and filters list endpoints.
+            canon_fast = f"run://acme/eval/dev/default/default/{q1_fast}"
+            canon_pro = f"run://acme/eval/dev/default/default/{q1_pro}"
             canon_run_broker = SelectiveDenyBroker(
                 denied=[
-                    ("evidence.read", f"run://acme/eval/dev/{q1_fast}"),
-                    ("evidence.bodies", f"run://acme/eval/dev/{q1_pro}"),
+                    ("evidence.read", canon_fast),
+                    ("evidence.verify", canon_fast),
+                    ("evidence.export", canon_fast),
+                    ("run.read", canon_fast),
+                    ("evidence.bodies", canon_pro),
                 ]
             )
             r4_app = create_app(
@@ -731,6 +761,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                 catalog_source=YamlConfig(cfg_file),
                 catalog_cache=tmp_path / "ui_cache",
                 evidence_store=ro_store_2,
+                mlflow_tracking_uri=f"sqlite:///{tmp_path / 'mlflow.db'}",
             )
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=r4_app), base_url="http://test") as r4c:
                 assert (
@@ -743,6 +774,139 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                 r4_runs = (await r4c.get("/api/v1/evals/runs")).json()["runs"]
                 pro_item = next(r for r in r4_runs if r["run_id"] == q1_pro)
                 assert pro_item["bodies_redacted"] is True and pro_item["output"] is None
+
+                # evidence_api endpoints enforce canonical 6-segment run://
+                assert (await r4c.get(f"/api/v1/evidence/runs/{q1_fast}")).status_code == 403
+                assert (await r4c.get(f"/api/v1/evidence/runs/{q1_fast}/outputs/response.txt")).status_code == 403
+                assert (await r4c.get(f"/api/v1/evidence/runs/{q1_fast}/replay")).status_code == 403
+                assert (await r4c.post(f"/api/v1/evidence/runs/{q1_fast}/verify", json={})).status_code == 403
+                assert (await r4c.post(f"/api/v1/evidence/runs/{q1_fast}/mlflow", json={})).status_code == 403
+
+                # evidence.bodies denied on q1_pro redacts get_run_evidence and blocks payloads & bodies replay
+                ev_pro = await r4c.get(f"/api/v1/evidence/runs/{q1_pro}")
+                assert ev_pro.status_code == 200
+                assert ev_pro.json()["has_bodies_access"] is False
+                assert (await r4c.get(f"/api/v1/evidence/runs/{q1_pro}/payloads/{'a' * 64}")).status_code == 403
+                assert (await r4c.get(f"/api/v1/evidence/runs/{q1_pro}/replay?level=bodies")).status_code == 403
+
+                # noun_api and jobs_api:rerun-spec enforce canonical 6-segment run://
+                assert (await r4c.get(f"/api/v1/runs/{q1_fast}")).status_code == 403
+                assert (await r4c.get(f"/api/v1/runs/{q1_fast}/rerun-spec")).status_code == 403
+                listed = (await r4c.get("/api/v1/runs")).json()["runs"]
+                assert all(r["run_id"] != q1_fast for r in listed)
+                assert any(r["run_id"] == q1_pro for r in listed)
+
+            # Unit tests for canonical_run_uri normalization, custom bundle_scheme, traversal rejection,
+            # and jobs_api._execution_resources_and_scope fallback for queued/unrecorded runs.
+            from provui.jobs_api import _execution_resources_and_scope
+            from provui.web_guard import _run_resources, canonical_run_uri
+
+            assert (
+                canonical_run_uri(
+                    "run-1",
+                    {"bundle_uri": "customrun://acme/risk/dev/credit/base/run-1?at=commit:abc"},
+                )
+                == "run://acme/risk/dev/credit/base/run-1"
+            )
+            assert (
+                canonical_run_uri(
+                    "run-1",
+                    {
+                        "bundle_uri": "run://acme/risk/dev/onlyfour/run-1",
+                        "experiment_id": "experiment://acme/risk/dev/credit/base",
+                    },
+                )
+                == "run://acme/risk/dev/credit/base/run-1"
+            )
+            assert (
+                canonical_run_uri(
+                    "run-1",
+                    {
+                        "bundle_uri": "run://acme/risk/../../evil/run-1",
+                        "project_uri": "project://acme/risk/dev/credit",
+                    },
+                )
+                == "run://acme/risk/dev/credit/default/run-1"
+            )
+            assert (
+                canonical_run_uri(
+                    "run-1",
+                    {
+                        "bundle_uri": "run://acme/risk/dev/credit/base/wrong-id",
+                        "org": "acme",
+                        "domain": "d",
+                        "env": "e",
+                    },
+                )
+                == "run://acme/d/e/default/default/run-1"
+            )
+            assert canonical_run_uri("../evil", {"org": "acme", "domain": "d", "env": "e"}) is None
+            assert (
+                canonical_run_uri("run-1", None, fallback_exp_uri="experiment://acme/risk/dev/credit/base")
+                == "run://acme/risk/dev/credit/base/run-1"
+            )
+            assert (
+                canonical_run_uri("run-1", None, fallback_org_domain_env=("acme", "risk", "dev"))
+                == "run://acme/risk/dev/default/default/run-1"
+            )
+
+            class _FakeStore:
+                def run(self, _rid: str) -> dict[str, object]:
+                    return {
+                        "bundle_uri": "customrun://acme/risk/dev/credit/base/run-1?at=commit:abc",
+                        "experiment_id": "experiment://acme/risk/dev/credit/base?at=commit:xyz",
+                        "project_uri": "project://acme/risk/dev/credit",
+                        "app_uri": "app://acme/risk/dev/credit/portal",
+                    }
+
+            res_list = _run_resources("run-1", _FakeStore())  # type: ignore[arg-type]
+            assert "run://acme/risk/dev/credit/base/run-1" in res_list
+            assert "customrun://acme/risk/dev/credit/base/run-1" in res_list
+            assert "experiment://acme/risk/dev/credit/base" in res_list
+            assert "project://acme/risk/dev/credit" in res_list
+            assert "app://acme/risk/dev/credit/portal" in res_list
+
+            # PR1 R2 MF-1: _can_read_run and _can_read_run_id enforce custom bundle_scheme via web_guard.can_access_run
+            from provui.catalog_api import _can_read_run_id
+            from provui.identity import Principal
+            from provui.jobs_api import _can_read_run
+
+            custom_deny = SelectiveDenyBroker(
+                denied=[
+                    ("run.read", "customrun://acme/risk/dev/credit/base/run-1"),
+                    ("evidence.bodies", "customrun://acme/risk/dev/credit/base/run-1"),
+                ]
+            )
+            p_alice = Principal(
+                id="alice", actor="alice@example.com", display_name="Alice", org="acme", roles=("researcher",)
+            )
+            assert _can_read_run(custom_deny, p_alice, _FakeStore(), "run-1", "run.read") is False  # type: ignore[arg-type]
+            assert _can_read_run(custom_deny, p_alice, _FakeStore(), "run-1", "evidence.bodies") is False  # type: ignore[arg-type]
+            assert _can_read_run_id(custom_deny, p_alice, _FakeStore(), "run-1") is False  # type: ignore[arg-type]
+            # Cover blank/schemeless URI, invalid scope segment, and empty first_run helper branches
+            from provui.noun_api import _visible_first_run
+            from provui.web_guard import _parse_selectorless
+
+            assert _parse_selectorless("   ") is None
+            assert _parse_selectorless("no-scheme-here") is None
+            assert canonical_run_uri("run-1", {"org": "acme", "domain": "../bad", "env": "dev"}) is None
+            assert _visible_first_run(None, broker=custom_deny, principal=p_alice, store=_FakeStore()) is None  # type: ignore[arg-type]
+
+            queued_res, _ = _execution_resources_and_scope(
+                None,
+                execution_id="exec-queued",
+                run_ids=("run-queued",),
+                metadata={"org": "acme", "domain": "risk", "env": "dev"},
+                experiment_uri="experiment://acme/risk/dev/credit/base",
+            )
+            assert "run://acme/risk/dev/credit/base/run-queued" in queued_res
+            queued_ode_res, _ = _execution_resources_and_scope(
+                None,
+                execution_id="exec-queued-2",
+                run_ids=("run-queued-2",),
+                metadata={"org": "acme", "domain": "risk", "env": "dev"},
+            )
+            assert "run://acme/risk/dev/default/default/run-queued-2" in queued_ode_res
 
             # MF-R4-2: _try_open_catalog confines unrooted file:// stores so pinned_bundle cannot read host files
             host_secret_dir = tmp_path / "host_secret"

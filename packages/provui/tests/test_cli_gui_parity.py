@@ -125,9 +125,9 @@ def test_cli_to_gui_autovisibility_end_to_end(
                     "tenant": "org",
                 },
                 "experiment": {
-                    "parts": ["org", "team", "env", "project", "name"],
+                    "parts": ["org", "domain", "env", "project", "name"],
                     "rest": "path",
-                    "target": "s3://parity/experiments/{ref}/{team}/{env}/{project}/{name}/{path}",
+                    "target": "s3://parity/experiments/{ref}/{domain}/{env}/{project}/{name}/{path}",
                     "ref": "main",
                     "tenant": "org",
                 },

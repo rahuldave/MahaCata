@@ -15,14 +15,20 @@ from urllib.parse import quote, unquote
 from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from provcat import Uri, UriError, parse as parse_uri
 from provevi import SqliteStore
+from provrun.access import Grant
 
 from .broker import ActionRequest, PermissionBroker
 from .errors import ConfigError
+from .identity import Principal
 
 __all__ = [
     "DECLARED_SPA_PREFIXES",
     "PUBLIC_WEB_PATHS",
+    "authorize_run_resources",
+    "can_access_run",
+    "canonical_run_uri",
     "guard_web_request",
     "request_canonical_segments",
     "resolve_web_route_requirements",
@@ -78,13 +84,163 @@ def _strip_selector(text: str) -> str:
     return text.split("?", 1)[0].split("#", 1)[0].rstrip("/")
 
 
+def _parse_selectorless(raw: str, *, default_scheme: str | None = None) -> Uri | None:
+    """Parse a URI string (with optional default scheme) via provcat.parse, dropping selectors."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if "://" not in cleaned:
+        if default_scheme is None:
+            return None
+        cleaned = f"{default_scheme}://{cleaned.lstrip('/')}"
+    try:
+        parsed = parse_uri(cleaned)
+    except UriError:
+        return None
+    return parsed.without_selector()
+
+
+def _valid_uri_seg(val: Any) -> str | None:
+    """Return val if it is a single safe URI segment, else None."""
+    if not isinstance(val, str) or not val or val in (".", "..") or "/" in val or "\\" in val or "\0" in val:
+        return None
+    return val
+
+
+def _canonical_run_parts(
+    run_id: str,
+    row: Mapping[str, Any] | None = None,
+    *,
+    fallback_org_domain_env: tuple[str, str, str] | None = None,
+    fallback_exp_uri: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Return ``(canonical_run_uri, custom_bundle_uri)`` validated through ``provcat.parse``."""
+    safe_rid = _valid_uri_seg(run_id.strip()) if isinstance(run_id, str) else None
+    if safe_rid is None:
+        return None, None
+
+    def _build(org: Any, domain: Any, env: Any, project: Any, experiment: Any) -> str | None:
+        """Build a canonical 6-segment run:// URI from validated parts, or None."""
+        parts = [_valid_uri_seg(x) for x in (org, domain, env, project, experiment)]
+        if any(p is None for p in parts):
+            return None
+        return str(
+            Uri(
+                scheme="run",
+                authority=parts[0],  # type: ignore[arg-type]
+                segments=(parts[1], parts[2], parts[3], parts[4], safe_rid),  # type: ignore[arg-type]
+            )
+        )
+
+    if row is not None:
+        raw_bundle = row.get("bundle_uri")
+        if isinstance(raw_bundle, str) and raw_bundle.strip():
+            parsed = _parse_selectorless(raw_bundle)
+            if parsed is not None and parsed.authority and len(parsed.segments) == 5 and parsed.segments[4] == safe_rid:
+                canon = _build(
+                    parsed.authority,
+                    parsed.segments[0],
+                    parsed.segments[1],
+                    parsed.segments[2],
+                    parsed.segments[3],
+                )
+                if canon is not None:
+                    custom = str(parsed) if parsed.scheme != "run" else None
+                    return canon, custom
+        exp_id = row.get("experiment_id")
+        if isinstance(exp_id, str) and exp_id.strip():
+            parsed_exp = _parse_selectorless(exp_id, default_scheme="experiment")
+            if (
+                parsed_exp is not None
+                and parsed_exp.scheme == "experiment"
+                and parsed_exp.authority
+                and len(parsed_exp.segments) == 4
+            ):
+                canon = _build(
+                    parsed_exp.authority,
+                    parsed_exp.segments[0],
+                    parsed_exp.segments[1],
+                    parsed_exp.segments[2],
+                    parsed_exp.segments[3],
+                )
+                if canon is not None:
+                    return canon, None
+        proj_uri = row.get("project_uri")
+        if isinstance(proj_uri, str) and proj_uri.strip():
+            parsed_proj = _parse_selectorless(proj_uri)
+            if (
+                parsed_proj is not None
+                and parsed_proj.scheme == "project"
+                and parsed_proj.authority
+                and len(parsed_proj.segments) == 3
+            ):
+                canon = _build(
+                    parsed_proj.authority,
+                    parsed_proj.segments[0],
+                    parsed_proj.segments[1],
+                    parsed_proj.segments[2],
+                    "default",
+                )
+                if canon is not None:
+                    return canon, None
+        canon = _build(row.get("org"), row.get("domain"), row.get("env"), "default", "default")
+        if canon is not None:
+            return canon, None
+
+    if isinstance(fallback_exp_uri, str) and fallback_exp_uri.strip():
+        parsed_exp = _parse_selectorless(fallback_exp_uri, default_scheme="experiment")
+        if (
+            parsed_exp is not None
+            and parsed_exp.scheme == "experiment"
+            and parsed_exp.authority
+            and len(parsed_exp.segments) == 4
+        ):
+            canon = _build(
+                parsed_exp.authority,
+                parsed_exp.segments[0],
+                parsed_exp.segments[1],
+                parsed_exp.segments[2],
+                parsed_exp.segments[3],
+            )
+            if canon is not None:
+                return canon, None
+
+    if fallback_org_domain_env is not None:
+        org, domain, env = fallback_org_domain_env
+        canon = _build(org, domain, env, "default", "default")
+        if canon is not None:
+            return canon, None
+    return None, None
+
+
+def canonical_run_uri(
+    run_id: str,  # Run identifier segment
+    row: Mapping[str, Any] | None = None,  # Optional SQLite run row supplying bundle, experiment, project or org scope
+    *,
+    fallback_org_domain_env: tuple[str, str, str] | None = None,  # Optional (org, domain, env) fallback scope
+    fallback_exp_uri: str | None = None,  # Optional 5-segment experiment:// URI fallback when row lacks scope
+) -> str | None:  # Canonical 6-segment run:// URI, or None when insufficient valid scope exists
+    """Return the canonical 6-segment ``run://org/domain/env/project/experiment/<run_id>`` URI."""
+    canon, _ = _canonical_run_parts(
+        run_id,
+        row,
+        fallback_org_domain_env=fallback_org_domain_env,
+        fallback_exp_uri=fallback_exp_uri,
+    )
+    return canon
+
+
 def _run_resources(
-    run_id: str, store: SqliteStore | None, *, fallback_org_domain_env: tuple[str, str, str] | None = None
+    run_id: str,
+    store: SqliteStore | None,
+    *,
+    fallback_org_domain_env: tuple[str, str, str] | None = None,
+    fallback_exp_uri: str | None = None,
 ) -> list[str]:
-    """Build canonical run://{org}/{domain}/{env}/{run_id} plus Phase 3-5B aliases and owning exp/app."""
+    """Build canonical 6-segment run:// URI plus custom bundle, bare aliases and owning exp/project/app."""
     out: list[str] = []
 
-    def _add(res: str) -> None:
+    def _add(res: str | None) -> None:
         """Append one non-empty resource string without duplicates."""
         if res and res not in out:
             out.append(res)
@@ -96,26 +252,69 @@ def _run_resources(
         except Exception:  # pragma: no cover - defensive SQLite fallback
             row = None
 
-    if row is not None and row.get("org") and row.get("domain") and row.get("env"):
-        _add(f"run://{row['org']}/{row['domain']}/{row['env']}/{run_id}")
-    elif fallback_org_domain_env is not None:
-        org, domain, env = fallback_org_domain_env
-        _add(f"run://{org}/{domain}/{env}/{run_id}")
-
+    canon, custom = _canonical_run_parts(
+        run_id,
+        row,
+        fallback_org_domain_env=fallback_org_domain_env,
+        fallback_exp_uri=fallback_exp_uri,
+    )
+    _add(canon)
+    _add(custom)
     _add(f"run://{run_id}")
     _add(run_id)
 
     if row is not None:
         exp_id = row.get("experiment_id")
         if isinstance(exp_id, str) and exp_id.strip():
-            _add(f"experiment://{exp_id.strip().lstrip('/')}")
+            parsed_exp = _parse_selectorless(exp_id, default_scheme="experiment")
+            if parsed_exp is not None and parsed_exp.scheme == "experiment":
+                _add(str(parsed_exp))
         proj_uri = row.get("project_uri")
         if isinstance(proj_uri, str) and proj_uri.strip():
-            _add(_strip_selector(proj_uri.strip()))
+            parsed_proj = _parse_selectorless(proj_uri)
+            if parsed_proj is not None and parsed_proj.scheme == "project":
+                _add(str(parsed_proj))
         app_uri = row.get("app_uri")
         if isinstance(app_uri, str) and app_uri.strip():
-            _add(_strip_selector(app_uri.strip()))
+            parsed_app = _parse_selectorless(app_uri)
+            if parsed_app is not None and parsed_app.scheme == "app":
+                _add(str(parsed_app))
     return out
+
+
+def authorize_run_resources(
+    broker: PermissionBroker,  # Active PermissionBroker instance evaluating each resource
+    principal: Principal,  # Authenticated principal requesting access
+    run_id: str,  # Run identifier to authorize
+    store: SqliteStore | None,  # Optional read-only evidence store for run lineage lookup
+    *,
+    action: str,  # Broker action name, such as "evidence.read" or "run.read"
+    fallback_org_domain_env: tuple[str, str, str] | None = None,  # Optional (org, domain, env) fallback scope
+    fallback_exp_uri: str | None = None,  # Optional 5-segment experiment:// URI fallback for unrecorded runs
+) -> Grant | None:  # First denying Grant across canonical run and owning resources, or None if all grant
+    """Return the first denying Grant across canonical run:// and owning resources, or None if all grant."""
+    for res in _run_resources(
+        run_id,
+        store,
+        fallback_org_domain_env=fallback_org_domain_env,
+        fallback_exp_uri=fallback_exp_uri,
+    ):
+        grant = broker.decide_action(ActionRequest(principal=principal, action=action, resource=res))
+        if not grant.granted:
+            return grant
+    return None
+
+
+def can_access_run(
+    broker: PermissionBroker,  # Active PermissionBroker instance evaluating each resource
+    principal: Principal,  # Authenticated principal requesting access
+    run_id: str,  # Run identifier to check
+    store: SqliteStore | None,  # Optional read-only evidence store for run lineage lookup
+    *,
+    action: str,  # Broker action name, such as "run.read" or "evidence.bodies"
+) -> bool:  # True when every canonical run and owning resource grants action
+    """Return True when every canonical resource of run_id grants action."""
+    return authorize_run_resources(broker, principal, run_id, store, action=action) is None
 
 
 def _resolve_dot_segments(raw_parts: list[str]) -> list[str]:
@@ -194,7 +393,9 @@ def _eval_tab_checks(
         out: list[tuple[str, str]] = []
         if exp_uri:
             out.append(("evidence.read", exp_uri))
-        for res in _run_resources(run_id, store, fallback_org_domain_env=fallback_org_domain_env):
+        for res in _run_resources(
+            run_id, store, fallback_org_domain_env=fallback_org_domain_env, fallback_exp_uri=exp_uri
+        ):
             pair = ("evidence.read", res)
             if pair not in out:
                 out.append(pair)
@@ -296,11 +497,11 @@ def resolve_web_route_requirements(
 
     if head == "evaluations":
         if len(segs) >= 6:
-            org, team, env = segs[1:4]
+            org, domain, env = segs[1:4]
             exp_uri = f"experiment://{_encode_path(segs[1:6])}"
             rest = segs[6:]
             if len(rest) >= 2 and rest[0] == "runs":
-                return _eval_tab_checks(exp_uri, "runs", rest[1], store, fallback_org_domain_env=(org, team, env))
+                return _eval_tab_checks(exp_uri, "runs", rest[1], store, fallback_org_domain_env=(org, domain, env))
             if rest:
                 tab: str | None = rest[0].lower()
                 subpath = _encode_path(rest[1:])
@@ -308,7 +509,7 @@ def resolve_web_route_requirements(
                 tab, subpath = _split_tab_and_subpath(str(q.get("tab") or ""))
             q_run = str(q.get("run") or "").strip() or None if (tab is None or tab == "runs") else None
             return _eval_tab_checks(
-                exp_uri, tab, q_run, store, fallback_org_domain_env=(org, team, env), asset_subpath=subpath
+                exp_uri, tab, q_run, store, fallback_org_domain_env=(org, domain, env), asset_subpath=subpath
             )
         raw_exp = str(q.get("experiment") or "").strip()
         exp_uri = None

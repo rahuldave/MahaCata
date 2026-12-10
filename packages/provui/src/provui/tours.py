@@ -140,14 +140,14 @@ def tour_project_uri(
     entry: TourEntry,  # Allowlisted tutorial or tour entry
     *,
     org: str = "mahacata",  # Catalog org segment
-    team: str = "tours",  # Catalog team segment
+    domain: str = "tours",  # Catalog domain segment
     env: str = "dev",  # Catalog environment segment
 ) -> str:  # Logical project:// URI for this tutorial or tour
     """Build the logical ``project://`` URI for a MahaCata tutorial or tour."""
-    for label, value in (("org", org), ("team", team), ("env", env)):
+    for label, value in (("org", org), ("domain", domain), ("env", env)):
         if not isinstance(value, str) or not _APP_SEGMENT_RE.fullmatch(value):
             raise ValueError(f"invalid {label} segment {value!r}; expected lowercase letters, digits, '-' or '_'")
-    return f"project://{org}/{team}/{env}/{entry.id}"
+    return f"project://{org}/{domain}/{env}/{entry.id}"
 
 
 def tour_to_project_manifest(

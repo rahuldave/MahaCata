@@ -118,9 +118,9 @@ def test_provcat_projects_config_validation_and_views(tmp_path: Path) -> None:
     # 4-segment apps: entries are rejected, valid 5-segment apps: entries are accepted,
     # and app:// URIs are still rejected by project helpers.
     raw_with_bad_apps = {**source.raw(), "apps": {"app://acme/legacy/dev/old": {"name": "Old"}}}
-    with pytest.raises(ConfigError, match="must match app://org/team/env/project/app_name"):
+    with pytest.raises(ConfigError, match="must match app://org/domain/env/project/app_name"):
         check_config(raw_with_bad_apps, "bad")
-    with pytest.raises(ConfigError, match="must match app://org/team/env/project/app_name"):
+    with pytest.raises(ConfigError, match="must match app://org/domain/env/project/app_name"):
         source.save(raw_with_bad_apps)
     raw_with_valid_app = {
         **source.raw(),
@@ -146,8 +146,8 @@ def test_provcat_projects_config_validation_and_views(tmp_path: Path) -> None:
 
     # Admin-scoped catalog reading with tenant=, plus writing/deleting under new tenant & admin buckets
     assert [p.uri for p in list_projects(cat, tenant="acme")]
-    assert write_project(source, "project://beta/team/dev/newp", updated_proj, tenant="beta").tenant == "beta"
-    assert delete_project(source, "project://beta/team/dev/newp", tenant="beta") == "project://beta/team/dev/newp"
+    assert write_project(source, "project://beta/domain/dev/newp", updated_proj, tenant="beta").tenant == "beta"
+    assert delete_project(source, "project://beta/domain/dev/newp", tenant="beta") == "project://beta/domain/dev/newp"
     fresh_file = tmp_path / "fresh.yaml"
     fresh_file.write_text("{}", encoding="utf-8")
     fresh_src = YamlConfig(fresh_file, writable=True)
@@ -209,11 +209,11 @@ def test_provcat_projects_config_validation_and_views(tmp_path: Path) -> None:
         read_project(source, "project://acme/a/../b")
     with pytest.raises(ProveviError, match="must not carry a \\?at= selector"):
         read_project(source, "project://acme/a/dev/b?at=branch:main")
-    with pytest.raises(ProveviError, match="must match project://org/team/env/project"):
+    with pytest.raises(ProveviError, match="must match project://org/domain/env/project"):
         read_project(source, "project://acme")
-    with pytest.raises(ProveviError, match="must match project://org/team/env/project"):
+    with pytest.raises(ProveviError, match="must match project://org/domain/env/project"):
         read_project(source, "project://acme/a/dev")
-    with pytest.raises(ProveviError, match="must match project://org/team/env/project"):
+    with pytest.raises(ProveviError, match="must match project://org/domain/env/project"):
         read_project(source, "project://acme/a/dev/b/extra")
     with pytest.raises(ProveviError, match="kind must be one of"):
         ProjectManifest(kind="bad", description="x")
@@ -227,9 +227,9 @@ def test_provcat_projects_config_validation_and_views(tmp_path: Path) -> None:
         ProjectManifest(kind="agent", description="ok", default_experiment="experiment://acme/a/../b")
     with pytest.raises(ProveviError, match="must not carry a \\?at= selector"):
         ProjectManifest(kind="agent", description="ok", default_experiment="experiment://acme/t/d/p/e?at=branch:main")
-    with pytest.raises(ProveviError, match="must match experiment://org/team/env/project/exp_name"):
+    with pytest.raises(ProveviError, match="must match experiment://org/domain/env/project/exp_name"):
         ProjectManifest(kind="agent", description="ok", default_experiment="experiment://acme")
-    with pytest.raises(ProveviError, match="must match experiment://org/team/env/project/exp_name"):
+    with pytest.raises(ProveviError, match="must match experiment://org/domain/env/project/exp_name"):
         ProjectManifest(kind="agent", description="ok", default_experiment="experiment://acme/risk/dev/onlyfour")
     with pytest.raises(ProveviError, match="must be a list of texts"):
         ProjectManifest(kind="agent", description="ok", agents=("",))

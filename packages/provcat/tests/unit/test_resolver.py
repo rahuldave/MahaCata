@@ -13,7 +13,7 @@ SCHEMES = {
         "ref": "main",
     },
     "model": {
-        "parts": ["org", "team", "env", "project", "model_name"],
+        "parts": ["org", "domain", "env", "project", "model_name"],
         "target": "lakefs://model-{model_name}/main/{project}/versions/v{version}",
     },
     "code": {

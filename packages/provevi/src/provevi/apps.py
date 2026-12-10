@@ -1,7 +1,7 @@
-"""Config-backed user-facing applications (``app://org/team/env/project/app_name``).
+"""Config-backed user-facing applications (``app://org/domain/env/project/app_name``).
 
 Apps represent user-facing surfaces (web chat, CLI, API, MCP service) that live
-inside one cataloged project (``project://org/team/env/project``) and point to
+inside one cataloged project (``project://org/domain/env/project``) and point to
 one or more experiments inside that project. App records live in ``provcat``
 configuration (YAML or etcd) under the ``apps`` section (shared, per-tenant or
 ``admin``), never in ``evidence.db`` or data stores.
@@ -67,7 +67,7 @@ _KEYS = (
 
 
 def _canonical_app_uri(uri: str) -> str:
-    """Validate and canonicalize a 5-segment ``app://org/team/env/project/app_name`` URI."""
+    """Validate and canonicalize a 5-segment ``app://org/domain/env/project/app_name`` URI."""
     from provcat import UriError, parse
 
     if not isinstance(uri, str) or not uri.startswith("app://"):
@@ -79,16 +79,16 @@ def _canonical_app_uri(uri: str) -> str:
     if parsed.selector is not None or "?" in uri:
         raise ProveviError(f"{uri}: app URIs must not carry a ?at= selector")
     if not parsed.authority or len(parsed.segments) != 4:
-        raise ProveviError(f"{uri}: an app URI must match app://org/team/env/project/app_name")
+        raise ProveviError(f"{uri}: an app URI must match app://org/domain/env/project/app_name")
     if parsed.segments[-1].lower() in RESERVED_APP_NAMES:
         raise ProveviError(f"{uri}: app name {parsed.segments[-1]!r} is reserved")
     return str(parsed).rstrip("/")
 
 
 def project_of_app(
-    uri: str,  # 5-segment app://org/team/env/project/app_name URI
+    uri: str,  # 5-segment app://org/domain/env/project/app_name URI
 ) -> str:  # Owning canonical 4-segment project:// URI
-    """Return the owning ``project://org/team/env/project`` URI for a 5-segment ``app://`` URI."""
+    """Return the owning ``project://org/domain/env/project`` URI for a 5-segment ``app://`` URI."""
     from provcat import parse
 
     canon = _canonical_app_uri(uri)
@@ -240,8 +240,8 @@ class AppManifest:
 class AppRecord:
     """One cataloged user-facing app read from or written to provcat configuration."""
 
-    uri: str  # Canonical 5-segment app://org/team/env/project/app_name URI
-    project_uri: str  # Owning 4-segment project://org/team/env/project URI
+    uri: str  # Canonical 5-segment app://org/domain/env/project/app_name URI
+    project_uri: str  # Owning 4-segment project://org/domain/env/project URI
     sha256: str  # SHA-256 hex digest of the canonical manifest
     app: AppManifest  # Parsed AppManifest
     tenant: str | None = None  # Owning tenant name, "admin", or None when shared
@@ -350,7 +350,7 @@ def read_app(
 
 def write_app(
     source: Catalog | ConfigSource,  # Writable ConfigSource (YAML/etcd) or Catalog opened from one
-    uri: str,  # Canonical 5-segment app://org/team/env/project/app_name URI
+    uri: str,  # Canonical 5-segment app://org/domain/env/project/app_name URI
     app: AppManifest,  # Validated app manifest to store
     *,
     tenant: str | None = None,  # None for shared/existing owner, 'admin', or a tenant name

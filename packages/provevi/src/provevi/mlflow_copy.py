@@ -401,7 +401,7 @@ def _write(client, events: list[EvidenceEvent], record, level: str, sqlite_file:
     named = data.get("experiment")
     if isinstance(named, str) and named.startswith("experiment://"):
         parts = named.split("?", 1)[0].removeprefix("experiment://").split("/")
-        labels = ("org", "team", "env", "project", "name")
+        labels = ("org", "domain", "env", "project", "name")
     else:
         labels = ("org", "domain", "env", "agent")
         parts = [str(data.get(k, "")) for k in labels]

@@ -592,7 +592,7 @@ export function deleteProject(uri: string): Promise<{ deleted: string; grant_id:
 
 export function registerTourProjects(payload?: {
   org?: string;
-  team?: string;
+  domain?: string;
   env?: string;
   tour_ids?: string[];
 }): Promise<RegisterTourProjectsResponse> {

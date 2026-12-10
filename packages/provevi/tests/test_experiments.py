@@ -27,9 +27,9 @@ from provevi.sqlite import MIGRATIONS, connect, spec_sha256
 EXP = "experiment://acme/risk/dev/credit/q"
 SCHEMES = {
     "experiment": {
-        "parts": ["org", "team", "env", "project", "name"],
+        "parts": ["org", "domain", "env", "project", "name"],
         "rest": "path",
-        "target": "s3://exps/{ref}/{org}/{team}/{env}/{project}/{name}/{path}",
+        "target": "s3://exps/{ref}/{org}/{domain}/{env}/{project}/{name}/{path}",
         "ref": "main",
     }
 }
@@ -204,7 +204,7 @@ def test_an_experiment_in_a_store_without_versions_is_refused(tmp_path):
         (EXP + "/experiment.yaml", "folder, not its file"),
         (EXP + "?at=commit:abc", "no \\?at="),
         ("experiment://acme/a/../b/c/d", "not a valid experiment URI"),
-        ("experiment://acme/risk/dev/onlyfour", "must match experiment://org/team/env/project/exp_name"),
+        ("experiment://acme/risk/dev/onlyfour", "must match experiment://org/domain/env/project/exp_name"),
     ],
 )
 def test_write_refuses_a_uri_that_is_not_an_experiment_s_folder(catalog, uri, problem):
@@ -455,9 +455,9 @@ def test_experiment_app_type_comparability_v3_and_cli(catalog, tmp_path, capsys)
         ({"project": "app://acme/risk/prod/revenue-assistant"}, "must be a project:// URI"),
         ({"project": "project://acme/a/../b"}, "is not a valid URI"),
         ({"project": f"{project_uri}?at=branch:main"}, "must not carry a \\?at= selector"),
-        ({"project": "project://acme"}, "must match project://org/team/env/project"),
-        ({"project": "project://acme/risk/prod"}, "must match project://org/team/env/project"),
-        ({"project": "project://acme/risk/prod/a/b"}, "must match project://org/team/env/project"),
+        ({"project": "project://acme"}, "must match project://org/domain/env/project"),
+        ({"project": "project://acme/risk/prod"}, "must match project://org/domain/env/project"),
+        ({"project": "project://acme/risk/prod/a/b"}, "must match project://org/domain/env/project"),
         ({"type": "   "}, "non-empty single-line text"),
         ({"type": "a\nb"}, "non-empty single-line text"),
     ]:
@@ -1069,9 +1069,9 @@ def test_saved_filter_preset_helpers(catalog, tmp_path):
     # Unversioned file:// catalog exercises fallback_uri in _commit_if_supported.
     file_scheme = {
         "experiment": {
-            "parts": ["org", "team", "env", "project", "name"],
+            "parts": ["org", "domain", "env", "project", "name"],
             "rest": "path",
-            "target": f"file://{tmp_path}/local_exps/{{org}}/{{team}}/{{env}}/{{project}}/{{name}}/{{path}}",
+            "target": f"file://{tmp_path}/local_exps/{{org}}/{{domain}}/{{env}}/{{project}}/{{name}}/{{path}}",
         }
     }
     local_cat = Catalog({"schemes": file_scheme}, cache_root=tmp_path / "local_cache")

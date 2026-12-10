@@ -226,8 +226,11 @@ def _assert_uri_confined(cat: Catalog, uri: str) -> None:
             raise ProvuiError(_UNROOTED_MSG)
 
 
-def _assert_bundle_scheme_confined(cat: Catalog, rf: RunFile) -> None:
+def _assert_bundle_scheme_confined(cat: Catalog, rf: RunFile, *, inherited_exp: str | None = None) -> None:
     """Raise ProvuiError if rf.settings.bundle_scheme targets an unrooted host file:// store."""
+    from provrun.context import bundle_scope_for
+    from provrun.errors import RunSettingError
+
     scheme = rf.settings.bundle_scheme
     if not scheme:
         return
@@ -236,7 +239,23 @@ def _assert_bundle_scheme_confined(cat: Catalog, rf: RunFile) -> None:
     direct_store = cat.stores.get(scheme)
     if direct_store is not None and _is_unrooted_file(direct_store):
         raise ProvuiError(_UNROOTED_MSG)
-    known = {"org": rf.settings.org, "domain": rf.settings.domain, "env": rf.settings.env}
+    try:
+        b_dom, b_env, b_proj, b_exp = bundle_scope_for(
+            rf.experiment or inherited_exp,
+            rf.project,
+            org=rf.settings.org,
+            domain=rf.settings.domain,
+            env=rf.settings.env,
+        )
+    except RunSettingError as exc:
+        raise ProvuiError(str(exc)) from None
+    known = {
+        "org": rf.settings.org,
+        "domain": b_dom,
+        "env": b_env,
+        "project": b_proj,
+        "experiment": b_exp,
+    }
     cfg = cat.config if isinstance(cat.config, dict) else {}
     scheme_cfg = (cfg.get("schemes") or {}).get(scheme)
     if isinstance(scheme_cfg, dict) and _target_is_unrooted_file(cat, scheme_cfg.get("target"), known):
@@ -246,7 +265,7 @@ def _assert_bundle_scheme_confined(cat: Catalog, rf: RunFile) -> None:
             target = entry_val.get("target") if isinstance(entry_val, dict) else entry_val
             if _target_is_unrooted_file(cat, target, known):
                 raise ProvuiError(_UNROOTED_MSG)
-    probe = f"{scheme}://{rf.settings.org}/{rf.settings.domain}/{rf.settings.env}/run-20000101T000000Z-00000000"
+    probe = f"{scheme}://{rf.settings.org}/{b_dom}/{b_env}/{b_proj}/{b_exp}/run-20000101T000000Z-00000000"
     _assert_uri_confined(cat, probe)
     _assert_uri_confined(cat, f"{probe}/evidence/events.jsonl")
 
@@ -292,7 +311,7 @@ def _resolve_inherited_experiment(
 
 def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | None = None) -> None:
     """Raise ProvuiError if any URI or bundle_scheme in rf targets an unrooted host file:// store."""
-    _assert_bundle_scheme_confined(cat, rf)
+    _assert_bundle_scheme_confined(cat, rf, inherited_exp=inherited_exp)
     uris: list[str] = [inp.uri for inp in rf.agent.inputs]
     uris.extend(rf.settings.allow)
     uris.extend(rf.agent.skills)
@@ -409,8 +428,10 @@ def _assert_sweep_confined(
                 bundle_scheme=eff_scheme,
             ),
             agent=AgentSpec(name="probe", backend="litellm", model="openai/gpt-4o-mini", prompt="probe"),
+            project=spec.project,
+            experiment=spec.experiment,
         )
-        _assert_bundle_scheme_confined(cat, dummy_rf)
+        _assert_bundle_scheme_confined(cat, dummy_rf, inherited_exp=inherited_exp)
     uris: list[str] = list(spec.settings.allow)
     for owner_uri in (spec.project, spec.app):
         if owner_uri and "://" in owner_uri:
@@ -533,12 +554,20 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
     evidence_store = SqliteStore(Path(args.evidence_db), create=True) if args.evidence_db else None
     inherited_exp: str | None = None
+    default_proj_uri: str | None = None
     owner_project = _resolve_owner_project_uri(rf.project, rf.app)
     if rf.experiment is None:
-        inherited_exp = _resolve_inherited_experiment(catalog, owner_project, rf.app)
+        if owner_project is not None or rf.app is not None:
+            inherited_exp = _resolve_inherited_experiment(catalog, owner_project, rf.app)
+        elif catalog.resolver.handles("experiment"):
+            default_proj_uri = f"project://{rf.settings.org}/{rf.settings.domain}/{rf.settings.env}/default"
+            inherited_exp = (
+                _resolve_inherited_experiment(catalog, default_proj_uri, None)
+                or f"experiment://{rf.settings.org}/{rf.settings.domain}/{rf.settings.env}/default/default"
+            )
     try:
-        if owner_project:
-            _assert_uri_confined(catalog, owner_project)
+        for check_proj in dict.fromkeys(u for u in (owner_project, default_proj_uri) if u):
+            _assert_uri_confined(catalog, check_proj)
         _assert_run_file_confined(catalog, rf, inherited_exp=inherited_exp)
         if profile_pin:
             _assert_uri_confined(catalog, profile_pin)
@@ -774,19 +803,28 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
 
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
     evidence_store = SqliteStore(Path(args.evidence_db), create=True)
+    eff_app = spec_doc.get("app_uri") or spec.app
     owner_project = _resolve_owner_project_uri(
         spec_doc.get("project_uri") or spec.project,
-        spec_doc.get("app_uri") or spec.app,
+        eff_app,
     )
     inherited_exp: str | None = None
+    default_proj_uri: str | None = None
     if spec.experiment is None:
-        inherited_exp = _resolve_inherited_experiment(catalog, owner_project, spec_doc.get("app_uri") or spec.app)
+        if owner_project is not None or eff_app is not None:
+            inherited_exp = _resolve_inherited_experiment(catalog, owner_project, eff_app)
+        elif catalog.resolver.handles("experiment"):
+            default_proj_uri = f"project://{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/default"
+            inherited_exp = (
+                _resolve_inherited_experiment(catalog, default_proj_uri, None)
+                or f"experiment://{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/default/default"
+            )
     profile_pin: str | None = (
         spec_doc.get("profile_pin") or getattr(spec.settings, "profile_pin", None) or getattr(spec, "profile_pin", None)
     )
     try:
-        if owner_project:
-            _assert_uri_confined(catalog, owner_project)
+        for check_proj in dict.fromkeys(u for u in (owner_project, default_proj_uri) if u):
+            _assert_uri_confined(catalog, check_proj)
         _assert_sweep_confined(
             catalog,
             spec,

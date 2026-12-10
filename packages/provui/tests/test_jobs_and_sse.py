@@ -722,11 +722,11 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                         "  local-acme: {driver: file}\n"
                         "schemes:\n"
                         "  experiment:\n"
-                        "    parts: [org, team, env, project, name]\n"
+                        "    parts: [org, domain, env, project, name]\n"
                         "    rest: path\n"
-                        '    target: "file:///tmp/{org}/{team}/{env}/{project}/{name}/{path}"\n'
+                        '    target: "file:///tmp/{org}/{domain}/{env}/{project}/{name}/{path}"\n'
                         "  model:\n"
-                        "    parts: [org, team, env, project, name]\n"
+                        "    parts: [org, domain, env, project, name]\n"
                         '    target: "unrooted-local:///etc/{version}"\n'
                         "  run:\n"
                         "    parts: [org, domain, env]\n"
@@ -794,7 +794,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                             "  unrooted-local: {driver: file}\n"
                             "schemes:\n"
                             "  experiment:\n"
-                            "    parts: [org, team, env, project, name]\n"
+                            "    parts: [org, domain, env, project, name]\n"
                             "    rest: path\n"
                             '    target: "unrooted-local:///etc/{ref}/{path}"\n'
                             "entries:\n"
@@ -1189,9 +1189,9 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         unrooted_worker_cfg.write_text(
             "schemes:\n"
             "  experiment:\n"
-            "    parts: [org, team, env, project, name]\n"
+            "    parts: [org, domain, env, project, name]\n"
             "    rest: path\n"
-            '    target: "file:///tmp/{org}/{team}/{env}/{project}/{name}/{path}"\n'
+            '    target: "file:///tmp/{org}/{domain}/{env}/{project}/{name}/{path}"\n'
             "projects:\n"
             '  "project://acme/risk/dev/bad-proj":\n'
             "    kind: agent\n"

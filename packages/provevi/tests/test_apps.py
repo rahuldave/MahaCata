@@ -38,9 +38,9 @@ def test_app_uri_validation_and_project_of_app() -> None:
         ("app://acme/a/../b/c/d", "not a valid app URI"),
         ("app://acme/risk/prod/credit/portal?at=branch:main", r"must not carry a \?at= selector"),
         ("app://acme/risk/prod/credit/portal?", "not a valid app URI"),
-        ("app://acme", "must match app://org/team/env/project/app_name"),
-        ("app://acme/risk/prod/onlyfour", "must match app://org/team/env/project/app_name"),
-        ("app://acme/risk/prod/credit/portal/extra", "must match app://org/team/env/project/app_name"),
+        ("app://acme", "must match app://org/domain/env/project/app_name"),
+        ("app://acme/risk/prod/onlyfour", "must match app://org/domain/env/project/app_name"),
+        ("app://acme/risk/prod/credit/portal/extra", "must match app://org/domain/env/project/app_name"),
         ("app://acme/risk/prod/credit/runs", "is reserved"),
         ("app://acme/risk/prod/credit/Overview", "is reserved"),
         ("app://acme/risk/prod/credit/PERMISSIONS", "is reserved"),
@@ -113,11 +113,11 @@ def test_app_manifest_validation_and_serialization() -> None:
         ({"name": "Ok", "default_experiment": "data://acme/x"}, "must be an experiment:// URI"),
         (
             {"name": "Ok", "default_experiment": "experiment://acme/risk/prod/four"},
-            "experiment://org/team/env/project/exp_name",
+            "experiment://org/domain/env/project/exp_name",
         ),
         (
             {"name": "Ok", "canary_experiments": ("experiment://acme/risk/prod/four",)},
-            "experiment://org/team/env/project/exp_name",
+            "experiment://org/domain/env/project/exp_name",
         ),
         (
             {"name": "Ok", "experiments": ("experiment://acme/risk/prod/p/e?at=commit:1",)},

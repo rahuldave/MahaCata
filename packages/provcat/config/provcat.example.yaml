@@ -2,11 +2,12 @@
 # Copy it to ./provcat.yaml, or point PROVCAT_CONFIG at it.
 #
 # The org is the tenant, and it is the first part of every logical URI, as
-# the owner is on GitHub. For lakeFS, which has no orgs, each tenant gets its
-# own repositories, and each environment is a branch:
+# the owner is on GitHub. The second part, domain, is the sub-namespace inside
+# the tenant (a business area, team, or person). For lakeFS, which has no orgs,
+# each tenant gets its own repositories, and each environment is a branch:
 #
 #   data+table://ORG/DOMAIN/ENV/...        -> lakefs-ORG://ORG-data-DOMAIN/ENV/tables/...
-#   model://ORG/TEAM/ENV/PROJECT/...       -> lakefs-ORG://ORG-ml-PROJECT/ENV/TEAM/models/...
+#   model://ORG/DOMAIN/ENV/PROJECT/...     -> lakefs-ORG://ORG-ml-PROJECT/ENV/DOMAIN/models/...
 #   code://ORG/REPO/ENV/PATH               -> github://ORG/REPO/PATH, branch ENV
 #
 # lakeFS repository names have 3 to 63 lowercase letters, digits and "-",
@@ -92,12 +93,12 @@ schemes:
       env: "[a-z0-9][a-z0-9_-]{0,19}"
       domain: "[a-z0-9][a-z0-9-]{0,36}"    # {org}-data-{domain} stays within 63
 
-  # experiment://org/team/env/project/name, a folder that holds experiment.yaml;
+  # experiment://org/domain/env/project/name, a folder that holds experiment.yaml;
   # each commit of it is a version
   experiment:
-    parts: [org, team, env, project, name]
+    parts: [org, domain, env, project, name]
     rest: path
-    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{team}/experiments/{name}/{path}"
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/experiments/{name}/{path}"
     ref: "{env}"
     tenant: org
     match: &ml_names
@@ -105,24 +106,33 @@ schemes:
       env: "[a-z0-9][a-z0-9_-]{0,19}"
       project: "[a-z0-9][a-z0-9-]{0,38}"   # {org}-ml-{project} stays within 63
 
-  # model://org/team/env/project/model_name?at=version:N
-  model:
-    parts: [org, team, env, project, model_name]
-    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{team}/models/{model_name}/v{version}"
+  # run://org/domain/env/project/experiment/run_id, a committed run bundle folder
+  run:
+    parts: [org, domain, env, project, experiment, run_id]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/runs/{experiment}/{run_id}/{path}"
     ref: "{env}"
     tenant: org
     match: *ml_names
 
-  # artifact+prompt://org/team/env/project/name
+  # model://org/domain/env/project/model_name?at=version:N
+  model:
+    parts: [org, domain, env, project, model_name]
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/models/{model_name}/v{version}"
+    ref: "{env}"
+    tenant: org
+    match: *ml_names
+
+  # artifact+prompt://org/domain/env/project/name
   artifact+prompt:
-    parts: [org, team, env, project, name]
-    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{team}/prompts/{name}"
+    parts: [org, domain, env, project, name]
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/prompts/{name}"
     ref: "{env}"
     tenant: org
     match: *ml_names
   artifact+card:
-    parts: [org, team, env, project, name]
-    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{team}/cards/{name}"
+    parts: [org, domain, env, project, name]
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/cards/{name}"
     ref: "{env}"
     tenant: org
     match: *ml_names

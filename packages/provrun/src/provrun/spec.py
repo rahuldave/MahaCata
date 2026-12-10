@@ -187,12 +187,12 @@ def _check_named_uri(value: Any, label: str, scheme: str, where: str) -> str:
     if not parsed.authority or not parsed.segments:
         raise RunFileError(f"{where}: {label} must include an org and name")
     if scheme == "project" and len(parsed.segments) != 3:
-        raise RunFileError(f"{where}: {label} must be a 4-segment project://org/team/env/project URI")
+        raise RunFileError(f"{where}: {label} must be a 4-segment project://org/domain/env/project URI")
     if scheme == "app":
         from provevi import RESERVED_APP_NAMES
 
         if len(parsed.segments) != 4:
-            raise RunFileError(f"{where}: {label} must be a 5-segment app://org/team/env/project/app_name URI")
+            raise RunFileError(f"{where}: {label} must be a 5-segment app://org/domain/env/project/app_name URI")
         if parsed.segments[-1].lower() in RESERVED_APP_NAMES:
             raise RunFileError(f"{where}: {label} uses reserved app name {parsed.segments[-1]!r}")
     return str(parsed).rstrip("/")
@@ -227,7 +227,7 @@ def _parse_run_doc(doc: Any, where: str) -> tuple[dict, AgentSpec, Any, str | No
             raise RunFileError(f"{where}: experiment: {e}") from e
         if not parsed_exp.authority or len(parsed_exp.segments) != 4:
             raise RunFileError(
-                f"{where}: experiment must be a 5-segment experiment://org/team/env/project/exp_name URI"
+                f"{where}: experiment must be a 5-segment experiment://org/domain/env/project/exp_name URI"
             )
     app = _check_named_uri(doc["app"], "app", "app", where) if doc.get("app") is not None else None
     project = _check_named_uri(doc["project"], "project", "project", where) if doc.get("project") is not None else None
@@ -326,9 +326,9 @@ class RunFile:
     settings: RunSettings  # The run section
     agent: AgentSpec  # The agent section
     telemetry: dict | None = None  # The telemetry section, which narrows the operator's policy
-    experiment: str | None = None  # The experiment the run belongs to, experiment://org/team/env/project/name
-    app: str | None = None  # Optional 5-segment user-facing app://org/team/env/project/app_name URI
-    project: str | None = None  # Optional cataloged project URI, project://org/team/env/name
+    experiment: str | None = None  # The experiment the run belongs to, experiment://org/domain/env/project/name
+    app: str | None = None  # Optional 5-segment user-facing app://org/domain/env/project/app_name URI
+    project: str | None = None  # Optional cataloged project URI, project://org/domain/env/name
 
     @classmethod
     def from_dict(

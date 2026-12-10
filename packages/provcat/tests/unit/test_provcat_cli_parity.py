@@ -803,7 +803,7 @@ def test_config_set_preserves_interpolations_and_refuses_empty_config(
                 },
                 "cache": {"root": str(tmp_path / "cache")},
                 "projects": {
-                    "project://acme/team/dev/p1": {"kind": "eval", "description": "Kept project"},
+                    "project://acme/domain/dev/p1": {"kind": "eval", "description": "Kept project"},
                 },
             },
             sort_keys=False,
@@ -820,7 +820,7 @@ def test_config_set_preserves_interpolations_and_refuses_empty_config(
     raw = YamlConfig(cfg_path).raw()
     assert raw["stores"]["s3-env"]["endpoint_url"] == "${oc.env:UNSET_LAKEFS_ENDPOINT}"
     assert raw["cache"] == {"root": str(tmp_path / "cache")}
-    assert "project://acme/team/dev/p1" in raw["projects"]
+    assert "project://acme/domain/dev/p1" in raw["projects"]
 
     # No config file in cwd and no PROVCAT_CONFIG -> EmptyConfig is read-only
     empty_dir = tmp_path / "empty_cwd"

@@ -74,7 +74,7 @@ def _check_optional_project(value: Any) -> str | None:
     if parsed.selector is not None:
         raise ProveviError(f"an experiment's project must not carry a ?at= selector: {value!r}")
     if not parsed.authority or len(parsed.segments) != 3:
-        raise ProveviError(f"an experiment's project must match project://org/team/env/project: {value!r}")
+        raise ProveviError(f"an experiment's project must match project://org/domain/env/project: {value!r}")
     return str(parsed).rstrip("/")
 
 
@@ -213,7 +213,7 @@ def experiments_compatible(
 
 
 def _folder(uri: str) -> str:
-    """Validate and return a 5-segment experiment://org/team/env/project/exp_name folder URI with no selector."""
+    """Validate and return a 5-segment experiment://org/domain/env/project/exp_name folder URI with no selector."""
     from provcat import UriError, parse
 
     if not isinstance(uri, str) or not uri.startswith("experiment://"):
@@ -226,14 +226,14 @@ def _folder(uri: str) -> str:
     except UriError as exc:
         raise ProveviError(f"{uri!r} is not a valid experiment URI: {exc}") from exc
     if not parsed.authority or len(parsed.segments) != 4:
-        raise ProveviError(f"{uri}: an experiment URI must match experiment://org/team/env/project/exp_name")
+        raise ProveviError(f"{uri}: an experiment URI must match experiment://org/domain/env/project/exp_name")
     return str(parsed).rstrip("/")
 
 
 def project_of_experiment(
-    uri: str,  # 5-segment experiment://org/team/env/project/exp_name URI (optional ?at= selector)
+    uri: str,  # 5-segment experiment://org/domain/env/project/exp_name URI (optional ?at= selector)
 ) -> str:  # Owning canonical 4-segment project:// URI
-    """Return the owning ``project://org/team/env/project`` URI for a 5-segment ``experiment://`` URI."""
+    """Return the owning ``project://org/domain/env/project`` URI for a 5-segment ``experiment://`` URI."""
     from provcat import parse
 
     base = _folder(uri)

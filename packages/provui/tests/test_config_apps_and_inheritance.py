@@ -103,19 +103,19 @@ def app_workspace(tmp_path: Path) -> dict[str, Any]:
                 },
                 "schemes": {
                     "experiment": {
-                        "parts": ["org", "team", "env", "project", "name"],
+                        "parts": ["org", "domain", "env", "project", "name"],
                         "rest": "path",
-                        "target": "local:///experiments/{org}/{team}/{env}/{project}/{name}/{path}",
+                        "target": "local:///experiments/{org}/{domain}/{env}/{project}/{name}/{path}",
                     },
                     "profile": {
-                        "parts": ["org", "team", "env", "name"],
+                        "parts": ["org", "domain", "env", "name"],
                         "rest": "path",
-                        "target": "local:///profiles/{org}/{team}/{env}/{name}/{path}",
+                        "target": "local:///profiles/{org}/{domain}/{env}/{name}/{path}",
                     },
                     "run": {
-                        "parts": ["org", "team", "env", "run_id"],
+                        "parts": ["org", "domain", "env", "project", "experiment", "run_id"],
                         "rest": "path",
-                        "target": "local:///runs/{org}/{team}/{env}/{run_id}/{path}",
+                        "target": "local:///runs/{org}/{domain}/{env}/{project}/{experiment}/{run_id}/{path}",
                     },
                 },
                 "cache": {"root": str(cache_root)},
@@ -724,9 +724,9 @@ def test_mf3_mf5_mf6_readonly_redaction_experiment_rbac_and_judge_exclusion(
                 {
                     "schemes": {
                         "experiment": {
-                            "parts": ["org", "team", "env", "project", "name"],
+                            "parts": ["org", "domain", "env", "project", "name"],
                             "rest": "path",
-                            "target": "file:///tmp/unrooted/{org}/{team}/{env}/{project}/{name}/{path}",
+                            "target": "file:///tmp/unrooted/{org}/{domain}/{env}/{project}/{name}/{path}",
                         }
                     }
                 }
@@ -881,6 +881,62 @@ def test_mf3_mf5_mf6_readonly_redaction_experiment_rbac_and_judge_exclusion(
     assert jt.status_code == 200
     assert any(t["run_id"] == judge_rid for t in jt.json()["judge_traces"])
 
+    # PR1 R1 MF-1 + R2 MF-2: canonical 6-segment run:// denial filters project_runs, show_experiment,
+    # compare_experiments, evidence child_runs, AND redacts first_run + recomputes run counts everywhere.
+    canon_parent = f"run://acme/risk/dev/credit-qa/proj-default/{o_parent.run_id}"
+    canon_child = f"run://acme/risk/dev/credit-qa/proj-default/{o_child.run_id}"
+    canon_judge = f"run://acme/risk/dev/credit-qa/proj-default/{judge_rid}"
+    deny_broker = _DenyRuleBroker(
+        rules=[
+            ("run.read", canon_child),
+            ("evidence.read", canon_judge),
+        ]
+    )
+    filtered_app = create_app(
+        auth_provider=PasswordFileAuthProvider(users_file, SECRET),
+        broker=deny_broker,
+        catalog_source=app_workspace["source"],
+        catalog_cache=app_workspace["cache_root"],
+        evidence_store=store,
+    )
+    c_filt = TestClient(filtered_app)
+    _login(c_filt)
+    pr_payload = c_filt.get("/api/v1/projects/runs", params={"uri": proj_uri}).json()
+    pr_runs = pr_payload["runs"]
+    assert all(r["run_id"] != o_child.run_id for r in pr_runs)
+    assert any(r["run_id"] == o_parent.run_id for r in pr_runs)
+    exp_show = c_filt.get("/api/v1/experiments/show", params={"uri": proj_exp}).json()
+    assert all(r["run_id"] != o_child.run_id for r in exp_show["runs"])
+    exp_cmp = c_filt.get("/api/v1/experiments/compare", params={"uris": [proj_exp]}).json()
+    assert all(r["run_id"] != o_child.run_id for r in exp_cmp["runs"])
+    ev_parent = c_filt.get(f"/api/v1/evidence/runs/{o_parent.run_id}").json()
+    assert all(r["run_id"] != judge_rid for r in ev_parent["child_runs"])
+
+    # Deny run.read on first_run (o_parent) -> first_run redacted to None and runs count recomputed across endpoints
+    first_deny_broker = _DenyRuleBroker(rules=[("run.read", canon_parent)])
+    first_deny_app = create_app(
+        auth_provider=PasswordFileAuthProvider(users_file, SECRET),
+        broker=first_deny_broker,
+        catalog_source=app_workspace["source"],
+        catalog_cache=app_workspace["cache_root"],
+        evidence_store=store,
+    )
+    c_fd = TestClient(first_deny_app)
+    _login(c_fd)
+    fd_show = c_fd.get("/api/v1/experiments/show", params={"uri": proj_exp}).json()
+    assert fd_show["experiment"]["first_run"] is None
+    assert all(v["first_run"] is None for v in fd_show["versions"])
+    fd_list = c_fd.get("/api/v1/experiments", params={"project": proj_uri}).json()["experiments"]
+    fd_entry = next(e for e in fd_list if e["uri"] == proj_exp)
+    assert fd_entry["first_run"] is None and fd_entry["runs"] == 2  # o_child + judge_rid (o_parent excluded)
+    fd_pr = c_fd.get("/api/v1/projects/runs", params={"uri": proj_uri}).json()
+    fd_pr_exp = next(e for e in fd_pr["experiments"] if e["uri"] == proj_exp)
+    assert fd_pr_exp["first_run"] is None and fd_pr_exp["runs"] == 2
+    # Catalog-only sibling experiment in same project returns comparable_cat with redacted first_run
+    fd_cat_show = c_fd.get("/api/v1/experiments/show", params={"uri": app_workspace["canary_exp"]}).json()
+    fd_comp = next(c for c in fd_cat_show["comparable"] if c["uri"] == proj_exp)
+    assert fd_comp["first_run"] is None and fd_comp["runs"] == 2
+
     # R4 MF-2: PUT /api/v1/evals/config enforces 5-segment experiment URI and matching/auto-filled project.
     from provevi import read_experiment
 
@@ -916,3 +972,186 @@ def test_mf3_mf5_mf6_readonly_redaction_experiment_rbac_and_judge_exclusion(
     reloaded = read_experiment(cat, proj_exp)
     assert reloaded.experiment.project == proj_uri
     assert reloaded.experiment.description == "auto-filled project"
+
+
+def test_worker_confinement_sweep_project_cross_org_and_default_project(tmp_path: Path) -> None:
+    """PR1 R1 MF-3: sweep confinement checks project/experiment, rejects cross-org, and resolves default project."""
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from provrun import AgentSpec, ExecutionHandle, RunFile, RunSettings, SweepSpec
+    from provui.errors import ProvuiError
+    from provui.worker import (
+        _assert_bundle_scheme_confined,
+        _assert_sweep_confined,
+        _execute_run_job,
+        _execute_sweep_job,
+    )
+
+    store_root = tmp_path / "rooted"
+    store_root.mkdir()
+    cache_root = tmp_path / "cache"
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "stores": {
+                    "local": {"driver": "file", "root": str(store_root)},
+                    "rawfile": {"driver": "file"},
+                },
+                "schemes": {
+                    "experiment": {
+                        "parts": ["org", "domain", "env", "project", "name"],
+                        "rest": "path",
+                        "target": "local:///experiments/{org}/{domain}/{env}/{project}/{name}/{path}",
+                    },
+                    "run": {
+                        "parts": ["org", "domain", "env", "project", "experiment", "run_id"],
+                        "rest": "path",
+                        "target": "local:///runs/{org}/{domain}/{env}/{project}/{experiment}/{run_id}/{path}",
+                    },
+                },
+                "entries": {
+                    # Per-project entry routing 'escaped' project's runs to an unrooted file store!
+                    "run://acme/risk/dev/escaped/base/run-20000101T000000Z-00000000": {
+                        "target": "rawfile:///tmp/escaped",
+                    },
+                    "experiment://acme/risk/dev/default/unrooted-exp/experiment.yaml": {
+                        "target": "rawfile:///tmp/unrooted-exp/experiment.yaml",
+                    },
+                },
+                "projects": {
+                    "project://acme/risk/dev/default": {
+                        "kind": "agent",
+                        "description": "Default project with unrooted experiment",
+                        "default_experiment": "experiment://acme/risk/dev/default/unrooted-exp",
+                    }
+                },
+                "cache": {"root": str(cache_root)},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    cat = Catalog.open(YamlConfig(cfg_path), cache_root=cache_root)
+
+    # 1. _assert_sweep_confined passes project/experiment/inherited_exp to bundle confinement.
+    sweep_escaped = SweepSpec.from_dict(
+        {
+            "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice", "bundle_scheme": "run"},
+            "project": "project://acme/risk/dev/escaped",
+            "experiment": "experiment://acme/risk/dev/escaped/base",
+            "setups": [{"name": "s1", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
+            "questions": [{"id": "q1", "prompt": "hi"}],
+        },
+        where="test-escaped",
+    )
+    with pytest.raises(ProvuiError, match="unrooted"):
+        _assert_sweep_confined(cat, sweep_escaped)
+
+    sweep_inherited = SweepSpec.from_dict(
+        {
+            "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice", "bundle_scheme": "run"},
+            "project": "project://acme/risk/dev/escaped",
+            "setups": [{"name": "s1", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
+            "questions": [{"id": "q1", "prompt": "hi"}],
+        },
+        where="test-inherited",
+    )
+    with pytest.raises(ProvuiError, match="unrooted"):
+        _assert_sweep_confined(cat, sweep_inherited, inherited_exp="experiment://acme/risk/dev/escaped/base")
+
+    # 2. _assert_bundle_scheme_confined rejects cross-org experiment instead of swallowing RunSettingError.
+    rf_cross_org = RunFile(
+        settings=RunSettings(org="acme", domain="risk", env="dev", actor="alice", bundle_scheme="run"),
+        agent=AgentSpec(name="a1", backend="litellm", model="openai/gpt-4o-mini", prompt="hi"),
+        experiment="experiment://globex/risk/dev/p/e",
+    )
+    with pytest.raises(ProvuiError, match="experiment org"):
+        _assert_bundle_scheme_confined(cat, rf_cross_org)
+
+    # 3. Worker _execute_run_job and _execute_sweep_job resolve project://.../default's default_experiment
+    # and fail closed when it targets an unrooted file store.
+    exec_db = tmp_path / "exec.db"
+    exec_store = ExecutionStore(exec_db)
+    ev_db = tmp_path / "ev.db"
+    SqliteStore(ev_db, create=True)
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+
+    run_exec = exec_store.upsert(
+        ExecutionHandle(
+            execution_id="exec-run-default-unrooted",
+            kind="run",
+            orchestrator_name="local",
+            topology="in-process",
+            status="running",
+            requested_by="alice",
+        )
+    )
+    run_spec_file = tmp_path / "run_spec.json"
+    run_spec_file.write_text(
+        json.dumps(
+            {
+                "run_file": {
+                    "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
+                    "agent": {"name": "a1", "backend": "litellm", "model": "openai/gpt-4o-mini", "prompt": "hi"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    run_args = SimpleNamespace(
+        executions_db=str(exec_db),
+        execution_id=run_exec.execution_id,
+        stream_file=str(tmp_path / "run.jsonl"),
+        spec_file=str(run_spec_file),
+        catalog_config=str(cfg_path),
+        catalog_cache=str(cache_root),
+        evidence_db=str(ev_db),
+        runs_root=str(runs_root),
+    )
+    assert asyncio.run(_execute_run_job(run_args)) == 1
+    finished_run = exec_store.get(run_exec.execution_id)
+    assert finished_run is not None and finished_run.status == "failed"
+    assert "unrooted" in (finished_run.error or "").lower()
+
+    sweep_exec = exec_store.upsert(
+        ExecutionHandle(
+            execution_id="exec-sweep-default-unrooted",
+            kind="sweep",
+            orchestrator_name="local",
+            topology="in-process",
+            status="running",
+            requested_by="alice",
+        )
+    )
+    sweep_spec_file = tmp_path / "sweep_spec.json"
+    sweep_spec_file.write_text(
+        json.dumps(
+            {
+                "sweep": {
+                    "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
+                    "setups": [{"name": "s1", "backend": "litellm", "model": "openai/gpt-4o-mini"}],
+                    "questions": [{"id": "q1", "prompt": "hi"}],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    sweep_args = SimpleNamespace(
+        executions_db=str(exec_db),
+        execution_id=sweep_exec.execution_id,
+        stream_file=str(tmp_path / "sweep.jsonl"),
+        spec_file=str(sweep_spec_file),
+        catalog_config=str(cfg_path),
+        catalog_cache=str(cache_root),
+        evidence_db=str(ev_db),
+        runs_root=str(runs_root),
+    )
+    assert asyncio.run(_execute_sweep_job(sweep_args)) == 1
+    finished_sweep = exec_store.get(sweep_exec.execution_id)
+    assert finished_sweep is not None and finished_sweep.status == "failed"
+    assert "unrooted" in (finished_sweep.error or "").lower()

@@ -221,9 +221,9 @@ def test_the_tenant_part_must_pick_the_store():
             {
                 "schemes": {
                     "x": {
-                        "parts": ["org", "team"],
-                        "target": "s3-{org}://b/{team}",
-                        "tenant": "team",
+                        "parts": ["org", "domain"],
+                        "target": "s3-{org}://b/{domain}",
+                        "tenant": "domain",
                         "match": {"org": "[a-z]+"},
                     }
                 }

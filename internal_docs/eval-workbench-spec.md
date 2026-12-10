@@ -100,7 +100,7 @@ Phase 5B shipped the evaluation API, worker jobs, CLIs and a four-tab prototype.
 
 Every evaluation workflow lives under one experiment-scoped URL tree:
 
-`/evaluations/{org}/{team}/{env}/{project}/{name}/{tab}?<filters>`
+`/evaluations/{org}/{domain}/{env}/{project}/{name}/{tab}?<filters>`
 
 All filter axes (`question`, `model`, `setup`, `input`, `status`, `judge`, `verdict`, `disagree`, `elo_status`, `saved_filter`) serialize into the URL through `history.pushState`. Reloads and browser Back and Forward (`popstate`) restore them. Opening a run preserves the active filter query so next and previous navigation steps through the exact filtered slice.
 

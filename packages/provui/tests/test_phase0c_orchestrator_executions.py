@@ -598,10 +598,10 @@ async def test_cli_and_web_executions_unified_api_and_security(tmp_path: Path, m
     class SelectiveDenyBroker(AllowAllBroker):
         def decide_action(self, req: ActionRequest) -> Grant:
             deny_pairs = {
-                ("run.read", "run://beta/fin/prod/run-beta-1"),
-                ("evidence.read", "run://beta/fin/prod/run-beta-1"),
-                ("evidence.bodies", "run://alpha/fin/prod/run-alpha-1"),
-                ("run.cancel", "run://beta/fin/prod/run-beta-1"),
+                ("run.read", "run://beta/fin/prod/default/default/run-beta-1"),
+                ("evidence.read", "run://beta/fin/prod/default/default/run-beta-1"),
+                ("evidence.bodies", "run://alpha/fin/prod/default/default/run-alpha-1"),
+                ("run.cancel", "run://beta/fin/prod/default/default/run-beta-1"),
             }
             if (req.action, req.resource) in deny_pairs:
                 return Grant("g-deny", req.resource, "api", "deny", "selective deny", None, "selective")

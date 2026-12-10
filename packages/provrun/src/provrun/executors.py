@@ -30,7 +30,7 @@ from provevi import EvidenceStore, ProveviError, SqliteStore, open_store, read_b
 from provevi.sqlite import spec_sha256
 
 from .access import RunScope, StubBroker
-from .context import RunContext, default_runs_root, evidence_mode, new_run_id
+from .context import RunContext, bundle_scope_for, default_runs_root, evidence_mode, new_run_id
 from .errors import RunSettingError
 from .resolve import ProvcatResolver
 from .runner import (
@@ -302,6 +302,13 @@ class DagRunExecutor(RunExecutor):
             },
             **dag_lineage,
         }
+        dag_b_domain, dag_b_env, dag_b_project, dag_b_experiment = bundle_scope_for(
+            dag_lineage.get("experiment"),
+            dag_lineage.get("project"),
+            org=spec.settings.org,
+            domain=spec.settings.domain,
+            env=spec.settings.env,
+        )
         dag_ctx = RunContext.open(
             org=spec.settings.org,
             domain=spec.settings.domain,
@@ -313,6 +320,10 @@ class DagRunExecutor(RunExecutor):
             runs_root=eff_root,
             mode=eff_mode,
             bundle_scheme=eff_bundle,
+            project_name=dag_b_project,
+            experiment_name=dag_b_experiment,
+            bundle_domain=dag_b_domain,
+            bundle_env=dag_b_env,
             store=eff_store,
             run_id=dag_run_id,
             data=dag_data,
@@ -483,8 +494,8 @@ class DagRunExecutor(RunExecutor):
                         base = str(parsed_pin.without_selector())
                         if eff_bundle and upstream.run_id and not base.startswith(f"{eff_bundle}://"):
                             base = (
-                                f"{eff_bundle}://{spec.settings.org}/{spec.settings.domain}"
-                                f"/{spec.settings.env}/{upstream.run_id}"
+                                f"{eff_bundle}://{spec.settings.org}/{dag_b_domain}"
+                                f"/{dag_b_env}/{dag_b_project}/{dag_b_experiment}/{upstream.run_id}"
                             )
                         output_root = parse_uri(base).child("output")
 

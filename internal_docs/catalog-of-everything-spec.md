@@ -38,10 +38,10 @@ Every domain noun in MahaCata gets a logical URI scheme. Each scheme avoids name
 | Models | `model://org/domain/env/provider/name` | YAML manifest (`model.yaml`) | Registered LLM endpoints, pinned snapshots, pricing and tenant rules. |
 | Agents | `agent://org/domain/env/name` | YAML manifest (`agent.yaml`) | Pinned agent definitions referencing `model://`, `prompt://` and `skill://`. |
 | Profiles | `profile://org/domain/env/name` | Inheritable YAML contract (`profile.yaml`) | Base or child governance and runtime contract binding identity, surfaces, authority, hooks, data rules, sandbox and evidence expectations. |
-| Experiments | `experiment://org/team/env/project/name` | Folder (`experiment.yaml`, `sweep.yaml`) | Benchmark configs, question DAGs, criteria, judges and scoring weights. |
-| Projects | `project://org/team/env/name` | Catalog `projects:` config record | Top-level workspace owning default, canary and evaluation experiments, scoped assets and user-facing apps. |
-| Apps | `app://org/team/env/project/app_name` | Catalog `apps:` config record linked to `project://`, `profile://` and project experiments | User-facing, API-driven instantiation of a project that serves an entry UI or API surface under a resolved profile. |
-| Runs | `run://org/domain/env/run_id/path...` | Committed folder bundle | Sealed evidence (`evidence/`), pinned `inputs/` manifest and `output/` artifacts. |
+| Experiments | `experiment://org/domain/env/project/name` | Folder (`experiment.yaml`, `sweep.yaml`) | Benchmark configs, question DAGs, criteria, judges and scoring weights. |
+| Projects | `project://org/domain/env/name` | Catalog `projects:` config record | Top-level workspace owning default, canary and evaluation experiments, scoped assets and user-facing apps. |
+| Apps | `app://org/domain/env/project/app_name` | Catalog `apps:` config record linked to `project://`, `profile://` and project experiments | User-facing, API-driven instantiation of a project that serves an entry UI or API surface under a resolved profile. |
+| Runs | `run://org/domain/env/project/experiment/run_id/path...` | Committed folder bundle | Sealed evidence (`evidence/`), pinned `inputs/` manifest and `output/` artifacts. |
 
 Data URIs stay implementation-neutral. Do not encode storage formats (such as Delta, LanceDB or SQL) into logical scheme names; put those implementation targets in YAML or `etcd` mappings instead. A logical dataset name can then move from a folder to a Delta table, LanceDB store or database without changing callers. Because `fsspec` reserves bare `data:`, workspaces that register data schemes with `fsspec` use `dataset://`, while bare `data://` continues to work through `Catalog` methods and `cat.fs(register=False)`.
 
@@ -76,7 +76,7 @@ policy:
 Rules for `model://` entries:
 
 - **No raw secrets in manifests.** `credential_ref` names an environment variable, vault key or cloud identity role. Do not put an API key string in a manifest.
-- **Reconciliation with earlier `model://` examples.** Earlier examples in [the provcat design](../docs/design.md) and `provcat.example.yaml` used `model://ORG/TEAM/ENV/PROJECT/NAME?at=version:N` for raw ML weight artifacts. Under this specification, `model://org/domain/env/provider/name` registers LLM serving endpoints with `model.yaml` committed as a folder (`?at=commit:<sha256>`), while raw weight checkpoints belong under `dataset://`.
+- **Reconciliation with earlier `model://` examples.** Earlier examples in [the provcat design](../docs/design.md) and `provcat.example.yaml` used `model://ORG/DOMAIN/ENV/PROJECT/NAME?at=version:N` for raw ML weight artifacts. Under this specification, `model://org/domain/env/provider/name` registers LLM serving endpoints with `model.yaml` committed as a folder (`?at=commit:<sha256>`), while raw weight checkpoints belong under `dataset://`.
 - **Adapter boundary.** `provrun` adds a `ModelResolver` that loads `model://` through `provcat`, verifies `allowed_envs` and pins the manifest commit. It hands backend kwargs to `LiteLLMBackend`, `PydanticAIBackend` or future Bedrock and Azure Foundry adapters.
 - **Backward compatibility.** A raw string such as `openai/gpt-4o-mini` remains valid in development mode when the policy lets runs use unregistered models. Compliance mode requires a pinned `model://...?at=commit:<sha256>` URI.
 
@@ -157,20 +157,20 @@ Inheritance rules for `profile://`:
 
 MahaCata separates a **project** from its user-facing **apps**:
 
-- **Project (`project://org/team/env/name`).** Stored under `projects:` in `provcat` configuration (YAML or `etcd`). A project owns baseline (`default_experiment`), canary (`canary_experiments`) and evaluation `experiments`, project-scoped `prompts`, `skills` and `answers`, agent classes, and zero or more user-facing apps. Researchers and operators drive project work directly through the CLIs (`provc`, `provr`, `prove`) or through `provui` worker jobs.
-- **App (`app://org/team/env/project/app_name`).** Stored under `apps:` in `provcat` configuration (YAML or `etcd`, tenant-isolated on `org`) under its owning `project://org/team/env/project`, with optional `profile_uri` / `profile_pin` and associated project experiments (`default_experiment`, `canary_experiments`, `experiments`). An app models a user-facing instantiation of a project (such as a web portal, reviewer workbench, entry UI or API service) with **inversion of control**. External requests arrive at a web server or entry UI, which calls MahaCata's HTTP API entrypoints under the app's resolved profile and shares the same executors exposed on the CLI.
+- **Project (`project://org/domain/env/name`).** Stored under `projects:` in `provcat` configuration (YAML or `etcd`). A project owns baseline (`default_experiment`), canary (`canary_experiments`) and evaluation `experiments`, project-scoped `prompts`, `skills` and `answers`, agent classes, and zero or more user-facing apps. Researchers and operators drive project work directly through the CLIs (`provc`, `provr`, `prove`) or through `provui` worker jobs.
+- **App (`app://org/domain/env/project/app_name`).** Stored under `apps:` in `provcat` configuration (YAML or `etcd`, tenant-isolated on `org`) under its owning `project://org/domain/env/project`, with optional `profile_uri` / `profile_pin` and associated project experiments (`default_experiment`, `canary_experiments`, `experiments`). An app models a user-facing instantiation of a project (such as a web portal, reviewer workbench, entry UI or API service) with **inversion of control**. External requests arrive at a web server or entry UI, which calls MahaCata's HTTP API entrypoints under the app's resolved profile and shares the same executors exposed on the CLI.
 
 ### Run bundles as catalog objects (`run://`)
 
 Every sealed run lives at one committed logical prefix:
 
-- `run://org/domain/env/<run_id>/evidence/events.jsonl`
-- `run://org/domain/env/<run_id>/evidence/manifest.json`
-- `run://org/domain/env/<run_id>/evidence/payloads/<sha256>`
-- `run://org/domain/env/<run_id>/output/response.txt` (and any structured output files)
-- `run://org/domain/env/<run_id>/inputs/manifest.json` (list of pinned input URIs and SHA-256 digests)
+- `run://org/domain/env/<project>/<experiment>/<run_id>/evidence/events.jsonl`
+- `run://org/domain/env/<project>/<experiment>/<run_id>/evidence/manifest.json`
+- `run://org/domain/env/<project>/<experiment>/<run_id>/evidence/payloads/<sha256>`
+- `run://org/domain/env/<project>/<experiment>/<run_id>/output/response.txt` (and any structured output files)
+- `run://org/domain/env/<project>/<experiment>/<run_id>/inputs/manifest.json` (list of pinned input URIs and SHA-256 digests)
 
-After `run_agent()` seals `evidence/manifest.json`, uploads the folder to `run://org/domain/env/<run_id>` and commits it, `provevi_runs` stores the unpinned `bundle_uri` beside the committed `pinned_bundle` URI (`?at=commit:<id>`), and `bundle.json` records the commit pin outside `manifest.json`. All readers (`provui.eval_api`, `provui.evidence_api`, `provui.noun_api`, `provui.worker` and `provevi.mlflow_copy`) read run outputs, events and payloads from `pinned_bundle` through `cat.fs()`. They do not expect `--runs-root/<run_id>` on local disk. Local `--runs-root` is only an ephemeral scratch folder during an active run, plus an optional cache fallback for legacy unbundled runs.
+After `run_agent()` seals `evidence/manifest.json`, uploads the folder to `run://org/domain/env/<project>/<experiment>/<run_id>` and commits it, `provevi_runs` stores the unpinned `bundle_uri` beside the committed `pinned_bundle` URI (`?at=commit:<id>`), and `bundle.json` records the commit pin outside `manifest.json`. All readers (`provui.eval_api`, `provui.evidence_api`, `provui.noun_api`, `provui.worker` and `provevi.mlflow_copy`) read run outputs, events and payloads from `pinned_bundle` through `cat.fs()`. They do not expect `--runs-root/<run_id>` on local disk. Local `--runs-root` is only an ephemeral scratch folder during an active run, plus an optional cache fallback for legacy unbundled runs.
 
 ## `fsspec` folder contract and store adapters
 
@@ -207,7 +207,7 @@ Every run, sweep cell and judge pass follows four pinning rules:
 
 1. **Pin before read.** Before `run_agent()` stages inputs or loads prompts, skills, agent specs, model specs or experiment specs, it calls `cat.pin()` on every logical URI. It resolves unpinned moving branches (`?at=branch:main` or bare URIs) to concrete `?at=commit:<sha256>` or `?at=version:<id>` URIs before execution starts.
 2. **Record every pin in immutable evidence.** The `run_created` event and `access` events record both the requested logical URI and the resolved pinned URI for every dependency (`project`, `app`, `profile`, `experiment`, `agent`, `model`, `prompt`, `skill` and each `input`).
-3. **Commit every output bundle.** `run_agent()` seals `evidence/manifest.json` first, then uploads outputs, payloads and sealed evidence under `run://org/domain/env/<run_id>` through `cat.fs()`. It commits the folder and records the resulting pinned URI in `bundle.json` and `provevi_runs.pinned_bundle` (beside the unpinned `bundle_uri`), keeping `manifest.json` immutable after seal.
+3. **Commit every output bundle.** `run_agent()` seals `evidence/manifest.json` first, then uploads outputs, payloads and sealed evidence under `run://org/domain/env/<project>/<experiment>/<run_id>` through `cat.fs()`. It commits the folder and records the resulting pinned URI in `bundle.json` and `provevi_runs.pinned_bundle` (beside the unpinned `bundle_uri`), keeping `manifest.json` immutable after seal.
 4. **Fail closed in strict mode.** In `strict` compliance mode, any unversioned store, unpinned reference or missing bundle commit aborts the run before any model call happens. `verify_run(..., require_bundle=True)` checks that every recorded pin still resolves and matches its SHA-256 digest in `provcat`.
 
 ## Scope
