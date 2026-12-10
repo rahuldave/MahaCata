@@ -14,6 +14,7 @@ import json
 import os
 import signal
 import sqlite3
+import subprocess
 import sys
 import uuid
 from abc import ABC, abstractmethod
@@ -43,6 +44,7 @@ __all__ = [
     "Orchestrator",
     "RuntimeConfig",
     "TERMINAL_EXECUTION_STATUSES",
+    "build_worker_env",
     "default_executions_db",
     "new_execution_id",
 ]
@@ -888,15 +890,27 @@ def _is_handle_pid_alive(handle: ExecutionHandle) -> bool:
     return True
 
 
-def _build_worker_env(
-    runtime_config: RuntimeConfig,
-    leases: list[SecretLease],
+_NEVER_FORWARD_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PROVUI_SESSION_SECRET",
+        "PROVUI_USERS_FILE",
+        "PROVRUN_LEASED_REFS",
+        "PROVRUN_VAULT_PASSPHRASE",
+        "PROVRUN_VAULT_PATH",
+        "AZURE_CLIENT_SECRET",
+    }
+)
+
+
+def build_worker_env(
+    runtime_config: RuntimeConfig,  # Runtime config specifying explicit env_allowlist
+    leases: list[SecretLease],  # Active host SecretLeases whose env vars are injected
     *,
-    base_environ: Mapping[str, str] | None = None,
-) -> dict[str, str]:
+    base_environ: Mapping[str, str] | None = None,  # Optional host environment mapping override
+) -> dict[str, str]:  # Clean allowlisted worker environment without ambient secrets
     """Construct a clean allowlisted worker environment without forwarding ambient secrets."""
     src = os.environ if base_environ is None else base_environ
-    env: dict[str, str] = {}
+    env: dict[str, str] = {"PYTHONUNBUFFERED": "1"}
     for key in _SAFE_BASE_ENV_KEYS:
         if key in src:
             env[key] = src[key]
@@ -904,12 +918,26 @@ def _build_worker_env(
         if key in src:
             env[key] = src[key]
     for key in runtime_config.env_allowlist:
+        if key in _NEVER_FORWARD_ENV_KEYS:
+            continue
         if key in src:
             env[key] = src[key]
+    leased_map: dict[str, list[str]] = {}
     for lease in leases:
+        keys: list[str] = []
         for k, v in lease.env_vars.items():
+            if k in _NEVER_FORWARD_ENV_KEYS:
+                continue
             env[k] = v
+            keys.append(k)
+        if keys:
+            leased_map[lease.ref] = keys
+    if leased_map:
+        env["PROVRUN_LEASED_REFS"] = json.dumps(leased_map, sort_keys=True)
     return env
+
+
+_build_worker_env = build_worker_env
 
 
 class Orchestrator(ABC):
@@ -1002,14 +1030,41 @@ class LocalProcessOrchestrator(Orchestrator):
         """Extract the execution_id string from an ExecutionHandle or raw string."""
         return handle_or_id.execution_id if isinstance(handle_or_id, ExecutionHandle) else str(handle_or_id)
 
+    def _resolve_ref_list(self, refs: Iterable[str]) -> list[SecretLease]:
+        """Resolve credential references incrementally, revoking earlier leases on any error."""
+        leases: list[SecretLease] = []
+        try:
+            for ref in refs:
+                leases.append(self.secrets_manager.resolve(ref))
+        except BaseException:
+            for lease in leases:
+                try:
+                    self.secrets_manager.revoke(lease)
+                except Exception:  # pragma: no cover - defensive cleanup guard
+                    pass
+            raise
+        if any(lease.mount_paths for lease in leases):
+            for lease in leases:
+                try:
+                    self.secrets_manager.revoke(lease)
+                except Exception:  # pragma: no cover - defensive cleanup guard
+                    pass
+            raise RunSettingError(
+                "LocalProcessOrchestrator cannot mount auth-file: leases; use a container orchestrator"
+            )
+        return leases
+
     def _resolve_leases(self, plan: ExecutionPlan) -> list[SecretLease]:
         """Resolve all credential_refs declared on plan.runtime_config via host SecretsManager."""
-        return [self.secrets_manager.resolve(ref) for ref in plan.runtime_config.credential_refs]
+        return self._resolve_ref_list(plan.runtime_config.credential_refs)
 
     def _revoke_leases(self, execution_id: str) -> None:
-        """Revoke and discard any leases held for execution_id."""
+        """Revoke and discard any leases held for execution_id without aborting on individual errors."""
         for lease in self._leases.pop(execution_id, ()):
-            self.secrets_manager.revoke(lease)
+            try:
+                self.secrets_manager.revoke(lease)
+            except Exception:
+                pass
 
     @staticmethod
     def _is_recent_queued(handle: ExecutionHandle) -> bool:
@@ -1056,57 +1111,59 @@ class LocalProcessOrchestrator(Orchestrator):
                     "use 'subprocess' or a container topology"
                 )
         leases = self._resolve_leases(plan)
-        if any(lease.mount_paths for lease in leases):
-            for lease in leases:
-                self.secrets_manager.revoke(lease)
-            raise RunSettingError(
-                "LocalProcessOrchestrator cannot mount auth-file: leases; use a container orchestrator"
+        try:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            event_log = self.work_dir / f"{plan.execution_id}.ndjson"
+            lease_audit = [lease.redacted_dict() for lease in leases]
+            now = _utc_now()
+            base_meta: dict[str, Any] = {
+                "org": plan.run_settings.org,
+                "domain": plan.run_settings.domain,
+                "env": plan.run_settings.env,
+                "max_parallel": plan.max_parallel,
+                "nodes_count": len(plan.nodes),
+                "leases": lease_audit,
+            }
+            if plan.profile is not None:
+                if plan.profile.profile_pin:
+                    base_meta["profile_pin"] = plan.profile.profile_pin
+                if plan.profile.profile_sha256:
+                    base_meta["profile_sha256"] = plan.profile.profile_sha256
+            if topology == "in_process":
+                ticks = _pid_start_ticks(os.getpid())
+                if ticks is not None:
+                    base_meta["pid_start_ticks"] = ticks
+            handle = ExecutionHandle(
+                execution_id=plan.execution_id,
+                kind=plan.kind,
+                orchestrator_name=self.name,
+                topology=topology,
+                status="running" if topology == "in_process" else "queued",
+                run_ids=(),
+                external_ref=f"pid:{os.getpid()}" if topology == "in_process" else None,
+                requested_by=plan.requested_by or plan.run_settings.actor,
+                event_log_path=str(event_log),
+                started_at=now,
+                metadata=base_meta,
             )
-        self.work_dir.mkdir(parents=True, exist_ok=True)
-        event_log = self.work_dir / f"{plan.execution_id}.ndjson"
-        lease_audit = [lease.redacted_dict() for lease in leases]
-        now = _utc_now()
-        base_meta: dict[str, Any] = {
-            "org": plan.run_settings.org,
-            "domain": plan.run_settings.domain,
-            "env": plan.run_settings.env,
-            "max_parallel": plan.max_parallel,
-            "nodes_count": len(plan.nodes),
-            "leases": lease_audit,
-        }
-        if plan.profile is not None:
-            if plan.profile.profile_pin:
-                base_meta["profile_pin"] = plan.profile.profile_pin
-            if plan.profile.profile_sha256:
-                base_meta["profile_sha256"] = plan.profile.profile_sha256
-        if topology == "in_process":
-            ticks = _pid_start_ticks(os.getpid())
-            if ticks is not None:
-                base_meta["pid_start_ticks"] = ticks
-        handle = ExecutionHandle(
-            execution_id=plan.execution_id,
-            kind=plan.kind,
-            orchestrator_name=self.name,
-            topology=topology,
-            status="running" if topology == "in_process" else "queued",
-            run_ids=(),
-            external_ref=f"pid:{os.getpid()}" if topology == "in_process" else None,
-            requested_by=plan.requested_by or plan.run_settings.actor,
-            event_log_path=str(event_log),
-            started_at=now,
-            metadata=base_meta,
-        )
-        self.store.upsert(handle)
+            self.store.upsert(handle)
+            self.store.append_event(
+                event_log,
+                {
+                    "type": "execution_started",
+                    "execution_id": plan.execution_id,
+                    "kind": plan.kind,
+                    "topology": topology,
+                },
+            )
+        except BaseException:
+            for lease in leases:
+                try:
+                    self.secrets_manager.revoke(lease)
+                except Exception:  # pragma: no cover - defensive cleanup guard
+                    pass
+            raise
         self._leases[plan.execution_id] = leases
-        self.store.append_event(
-            event_log,
-            {
-                "type": "execution_started",
-                "execution_id": plan.execution_id,
-                "kind": plan.kind,
-                "topology": topology,
-            },
-        )
 
         if topology == "in_process":
             assert callable_fn is not None
@@ -1213,12 +1270,25 @@ class LocalProcessOrchestrator(Orchestrator):
         proc_ticks = _pid_start_ticks(proc.pid)
         if proc_ticks is not None:
             proc_meta["pid_start_ticks"] = proc_ticks
-        updated = self.store.update_status(
-            plan.execution_id,
-            "running",
-            external_ref=f"pid:{proc.pid}",
-            metadata=proc_meta or None,
-        )
+        try:
+            updated = self.store.update_status(
+                plan.execution_id,
+                "running",
+                external_ref=f"pid:{proc.pid}",
+                metadata=proc_meta or None,
+            )
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover - already exited
+                pass
+            try:
+                await proc.communicate()
+            except Exception:  # pragma: no cover - defensive cleanup guard
+                pass
+            self._procs.pop(plan.execution_id, None)
+            self._revoke_leases(plan.execution_id)
+            raise
         assert updated is not None
         if updated.status == "cancelled":
             try:
@@ -1231,6 +1301,79 @@ class LocalProcessOrchestrator(Orchestrator):
             return updated
         self._proc_waiters[plan.execution_id] = asyncio.create_task(self._watch_subprocess(plan.execution_id, proc))
         return updated
+
+    def release_leases(
+        self,
+        execution_id: str,  # Execution ID whose active SecretLeases should be revoked
+    ) -> None:  # Nothing; revokes and clears tracked leases for execution_id
+        """Revoke and discard any active SecretLeases held for execution_id."""
+        self._revoke_leases(execution_id)
+
+    def launch_claimed(
+        self,
+        handle: ExecutionHandle,  # Claimed ExecutionHandle already persisted in ExecutionStore
+        *,
+        cmd: list[str],  # Worker argv to launch in its own process group
+        runtime_config: RuntimeConfig | None = None,  # Runtime config carrying env_allowlist and credential_refs
+        log_path: Path,  # Confined stdout/stderr worker log file path
+        event_log_path: Path,  # Confined JSONL stream file path
+        extra_metadata: Mapping[str, Any] | None = None,  # Optional metadata merged on transition to running
+    ) -> tuple[subprocess.Popen[bytes], ExecutionHandle | None, bool]:  # (proc, updated_handle, transitioned)
+        """Resolve leases, build a clean allowlisted env, spawn cmd and transition handle to running."""
+        eid = handle.execution_id
+        rc = runtime_config or RuntimeConfig(topology="subprocess")
+        leases = self._resolve_ref_list(rc.credential_refs)
+        worker_env = build_worker_env(rc, leases, base_environ=self._environ)
+        log_handle = None
+        try:
+            log_handle = log_path.open("ab")
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                env=worker_env,
+                start_new_session=True,
+            )
+        except BaseException:
+            if log_handle is not None:
+                log_handle.close()
+            for lease in leases:
+                try:
+                    self.secrets_manager.revoke(lease)
+                except Exception:  # pragma: no cover - defensive cleanup guard
+                    pass
+            raise
+        log_handle.close()
+        if leases:
+            self._leases[eid] = leases
+        proc_meta: dict[str, Any] = dict(extra_metadata or {})
+        ticks = _pid_start_ticks(proc.pid)
+        if ticks is not None:
+            proc_meta["pid_start_ticks"] = ticks
+        if leases:
+            proc_meta["leases"] = [lease.redacted_dict() for lease in leases]
+        try:
+            updated, transitioned = self.store.transition_status(
+                eid,
+                "running",
+                external_ref=f"pid:{proc.pid}",
+                event_log_path=str(event_log_path),
+                log_path=str(log_path),
+                metadata=proc_meta or None,
+            )
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover - already exited
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:  # pragma: no cover - defensive cleanup guard
+                pass
+            self._revoke_leases(eid)
+            raise
+        return proc, updated, transitioned
 
     async def _watch_subprocess(self, execution_id: str, proc: asyncio.subprocess.Process) -> ExecutionHandle:
         """Single-flight drain of subprocess pipes and final handle reconciliation."""

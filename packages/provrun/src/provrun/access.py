@@ -42,7 +42,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from provcat import UriError, parse
 from provevi import ProfilePolicy, ProveviError
@@ -315,6 +315,27 @@ class StubBroker(Broker):
         return answer(True, "in the allow list; org and environment match")
 
 
+def check_mcp_uri(
+    u: Any,  # Parsed provcat Uri with scheme == "mcp"
+    ctx: RunContext | RunScope,  # RunContext or RunScope providing org and env boundaries
+    profile: ProfilePolicy | None = None,  # Optional ProfilePolicy enforcing allowed_mcp_servers
+) -> str | None:  # Denial reason string, or None when valid and allowed
+    """Validate canonical 4-segment mcp://org/domain/env/name shape, org/env scope and ProfilePolicy."""
+    if not u.authority or len(u.segments) != 3 or any(not seg for seg in u.segments):
+        return "mcp:// URI must have form mcp://org/domain/env/name"
+    if u.authority.lower() != ctx.org.lower():
+        return f"org {u.authority!r} is not this run's org {ctx.org!r}"
+    if u.segments[1].lower() != ctx.env.lower():
+        return f"env {u.segments[1]!r} is not this run's env {ctx.env!r}"
+    if profile is not None:
+        mcp_uri = str(u.without_selector()).rstrip("/")
+        try:
+            profile.check_uri_scheme("mcp", mcp_server=u.segments[2], mcp_uri=mcp_uri)
+        except ProveviError as exc:
+            return str(exc)
+    return None
+
+
 class ResourceBroker(Broker):
     """Profile-aware broker authorizing catalog URIs, MCP endpoints, tools and model credentials before reads."""
 
@@ -390,16 +411,19 @@ class ResourceBroker(Broker):
         except UriError as exc:
             return self._make_grant(uri, mode, False, f"invalid URI: {exc}")
 
-        if self.profile is not None:
+        if u.scheme == "mcp":
+            mcp_err = check_mcp_uri(u, ctx, self.profile)
+            if mcp_err is not None:
+                return self._make_grant(uri, mode, False, mcp_err)
+            if mode not in {"api", "retrieval"}:
+                return self._make_grant(uri, mode, False, f"mcp:// URIs require mode 'api' or 'retrieval', not {mode}")
+        elif self.profile is not None:
             try:
-                self.profile.check_uri_scheme(u.scheme, mcp_server=u.authority if u.scheme == "mcp" else None)
+                self.profile.check_uri_scheme(u.scheme)
                 if u.scheme == "model":
                     _check_model_uri_preread(self.profile, uri)
             except ProveviError as exc:
                 return self._make_grant(uri, mode, False, str(exc))
-
-        if u.scheme == "mcp" and mode not in {"api", "retrieval"}:
-            return self._make_grant(uri, mode, False, f"mcp:// URIs require mode 'api' or 'retrieval', not {mode}")
 
         if u.selector is not None:
             is_immutable_pin = (
@@ -425,9 +449,6 @@ class ResourceBroker(Broker):
                     f"physical {u.scheme} URI is allowed only in dev, not {ctx.env}",
                 )
             return self._make_grant(uri, mode, True, "allowed by resource broker (physical URI in dev)")
-
-        if u.scheme == "mcp":
-            return self._make_grant(uri, mode, True, "allowed by resource broker (mcp endpoint)")
 
         if len(u.segments) < 2:
             return self._make_grant(uri, mode, False, "logical URI must have form scheme://org/domain/env/...")

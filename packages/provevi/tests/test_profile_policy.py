@@ -433,3 +433,128 @@ def test_r1_alias_bypass_case_schemes_and_model_uri_matching() -> None:
             ProfilePolicy(allowed_models=("model://acme/fin/dev/only",)),
             "model://acme/fin/dev/other",
         )
+
+
+def test_phase_a_surfaces_mcp_uri_and_convert_wrapped_profile() -> None:
+    """ProfilePolicy enforces surfaces + canonical mcp:// URIs; convert_wrapped_profile unwraps metadata leaves."""
+    from provevi import convert_wrapped_profile
+
+    # 1. Surface allowlist & external_facing controls in compile_profile_policy + check_surface
+    pol = compile_profile_policy(
+        {
+            "surfaces": {
+                "allowed_surface_types": ["react_app", "cli"],
+                "external_facing_allowed": False,
+            },
+            "access": {
+                "allowed_mcp_servers": ["github", "mcp://acme/fin/dev/billing"],
+            },
+        }
+    )
+    assert pol.allowed_surface_types == ("react_app", "cli")
+    assert pol.external_facing_allowed is False
+    as_d = pol.as_dict()
+    assert as_d["allowed_surface_types"] == ["react_app", "cli"]
+    assert as_d["external_facing_allowed"] is False
+
+    pol.check_surface("react_app")
+    pol.check_surface("cli", external_facing=False)
+    with pytest.raises(ProveviError, match="non-empty string"):
+        pol.check_surface("   ")
+    with pytest.raises(ProveviError, match="forbids surface 'slack_bot'"):
+        pol.check_surface("slack_bot")
+    with pytest.raises(ProveviError, match="forbids external-facing surface"):
+        pol.check_surface("react_app", external_facing=True)
+
+    ext_ok = compile_profile_policy({"surfaces": {"external_facing_allowed": True}})
+    ext_ok.check_surface("react_app", external_facing=True)
+
+    # 2. Inheritance control-loosening check on surfaces.allowed_surface_types
+    parent = {
+        "inheritance": {"override_policy": "additive"},
+        "surfaces": {"allowed_surface_types": ["cli"]},
+    }
+    res_add = resolve_profile({"surfaces": {"allowed_surface_types": ["cli", "react_app"]}}, parent)
+    assert any("surfaces.allowed_surface_types allowlist widened" in w for w in res_add.warnings)
+
+    strict_parent = {
+        "inheritance": {"override_policy": "strict"},
+        "surfaces": {"allowed_surface_types": ["cli"]},
+    }
+    with pytest.raises(ProveviError, match="surfaces.allowed_surface_types"):
+        resolve_profile({"surfaces": {"allowed_surface_types": ["cli", "react_app"]}}, strict_parent)
+
+    # 3. Canonical mcp://org/domain/env/name matching alongside short server name matching
+    pol.check_uri_scheme("mcp", mcp_server="github", mcp_uri="mcp://acme/fin/dev/github")
+    pol.check_uri_scheme("mcp", mcp_server="billing", mcp_uri="mcp://acme/fin/dev/billing")
+    with pytest.raises(ProveviError, match="forbids mcp server"):
+        pol.check_uri_scheme("mcp", mcp_server="billing", mcp_uri="mcp://acme/fin/prod/billing")
+
+    # 4. convert_wrapped_profile unwraps {value, type, description, ...} leaves and warns on dropped sections
+    wrapped = {
+        "metadata": {"name": {"value": "Navigator Profile", "type": "string", "description": "Display name"}},
+        "sandbox": {
+            "network_mode": {"value": "none", "type": "string", "allowed_values": ["none", "internal"]},
+            "read_only_rootfs": {"value": True, "type": "boolean"},
+        },
+        "surfaces": {
+            "allowed_surface_types": {
+                "value": [{"value": "react_app", "type": "string"}, "api"],
+                "type": "list",
+            },
+            "external_facing_allowed": {"value": True, "type": "boolean"},
+        },
+        "custom_extra_section": {"foo": {"value": "bar", "type": "string"}},
+        "another_unknown": 42,
+    }
+    flat, warnings = convert_wrapped_profile(wrapped, where="imported.yaml")
+    assert flat["metadata"] == {"name": "Navigator Profile"}
+    assert flat["sandbox"] == {"network_mode": "none", "read_only_rootfs": True}
+    assert flat["surfaces"] == {
+        "allowed_surface_types": ["react_app", "api"],
+        "external_facing_allowed": True,
+    }
+    assert "custom_extra_section" not in flat
+    assert "another_unknown" not in flat
+    assert len(warnings) == 2
+    assert any("custom_extra_section" in w for w in warnings)
+    assert any("another_unknown" in w for w in warnings)
+
+    # 5. MF-5 & MF-9: external surface names, wrapper validation, and non-mapping section refusal
+    no_ext_only = compile_profile_policy({"surfaces": {"external_facing_allowed": False}})
+    with pytest.raises(ProveviError, match="forbids external-facing surface"):
+        no_ext_only.check_surface("public_web")
+    with pytest.raises(ProveviError, match="sandbox must be a mapping"):
+        convert_wrapped_profile({"sandbox": {"value": "disabled", "type": "string"}})
+    with pytest.raises(ProveviError, match="required profile field"):
+        convert_wrapped_profile({"sandbox": {"network_mode": {"value": None, "required": True}}})
+    with pytest.raises(ProveviError, match="declared wrapper type"):
+        convert_wrapped_profile({"sandbox": {"read_only_rootfs": {"value": "yes", "type": "boolean"}}})
+    with pytest.raises(ProveviError, match="not in allowed_values"):
+        convert_wrapped_profile(
+            {"sandbox": {"network_mode": {"value": "host", "type": "string", "allowed_values": ["none", "internal"]}}}
+        )
+    with pytest.raises(ProveviError, match="not in allowed_values"):
+        convert_wrapped_profile(
+            {
+                "surfaces": {
+                    "allowed_surface_types": {
+                        "value": ["cli", "evil"],
+                        "type": "list",
+                        "allowed_values": ["cli", "api"],
+                    }
+                }
+            }
+        )
+    with pytest.raises(ProveviError, match="unknown metadata keys"):
+        convert_wrapped_profile({"sandbox": {"network_mode": {"value": "none", "bogus_meta": 1}}})
+    flat_def, _ = convert_wrapped_profile(
+        {"sandbox": {"network_mode": {"value": None, "default": "none", "type": "string"}}}
+    )
+    assert flat_def["sandbox"]["network_mode"] == "none"
+    # Wrapped leaf without 'type' skips type checking cleanly
+    flat_notype, _ = convert_wrapped_profile({"sandbox": {"network_mode": {"value": "none"}}})
+    assert flat_notype["sandbox"]["network_mode"] == "none"
+
+    with pytest.raises(ProveviError, match="must be a mapping"):
+        convert_wrapped_profile(["not", "a", "mapping"])  # type: ignore[arg-type]

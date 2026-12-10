@@ -46,6 +46,7 @@ from .models import (
     ModelEndpoint,
     ModelManifest,
     ModelResolver,
+    collect_model_credential_refs,
     list_agents,
     list_models,
     parse_agent_manifest,
@@ -68,6 +69,7 @@ from .orchestrator import (
     LocalProcessOrchestrator,
     Orchestrator,
     RuntimeConfig,
+    build_worker_env,
     default_executions_db,
     new_execution_id,
 )
@@ -85,6 +87,7 @@ from .secrets import (
     SecretsManager,
     default_secrets_manager,
     parse_credential_ref,
+    worker_secrets_manager,
 )
 from .spec import AgentSpec, InputSpec, RunFile, RunSettings, build_rerun_spec
 from .stagers import InputCheckError, LocalBindStager, Stager
@@ -179,6 +182,8 @@ __all__ = [
     "VALID_CREDENTIAL_SCHEMES",
     "build_rerun_spec",
     "build_sweep_dag",
+    "build_worker_env",
+    "collect_model_credential_refs",
     "current_run",
     "default_executions_db",
     "default_runs_root",
@@ -211,4 +216,5 @@ __all__ = [
     "wavefront_questions",
     "write_agent",
     "write_model",
+    "worker_secrets_manager",
 ]

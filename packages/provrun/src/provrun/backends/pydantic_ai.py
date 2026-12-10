@@ -32,6 +32,8 @@ After the run, the whole message history is imported as one
 from __future__ import annotations
 
 import json
+import os
+import threading
 from typing import TYPE_CHECKING, Any
 
 from .. import otel, telemetry
@@ -234,6 +236,26 @@ def evidence_capability(
     return EvidenceCapability()
 
 
+_ENV_LOCK = threading.Lock()
+
+
+def _infer_model_with_env(infer_model_fn: Any, model_name: str, env: dict[str, str]) -> Any:
+    """Instantiate a PydanticAI model while temporarily overlaying leased run.env keys under a lock."""
+    if not env:
+        return infer_model_fn(model_name)
+    with _ENV_LOCK:
+        saved = {k: os.environ.get(k) for k in env}
+        try:
+            os.environ.update(env)
+            return infer_model_fn(model_name)
+        finally:
+            for k, old in saved.items():
+                if old is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = old
+
+
 class PydanticAIBackend(InProcessBackend):
     """A PydanticAI agent with a filesystem sandbox over the run's folders.
 
@@ -297,9 +319,8 @@ class PydanticAIBackend(InProcessBackend):
             raise ValueError("the pydantic-ai backend runs in_process tools only")
         if tools:
             toolsets.append(FunctionToolset([t.fn for t in tools]))
-        model = telemetry.pydantic_ai_model(
-            self._model if self._model is not None else infer_model(agent.model), getattr(ctx, "telemetry", None)
-        )
+        raw_model = self._model if self._model is not None else _infer_model_with_env(infer_model, agent.model, run.env)
+        model = telemetry.pydantic_ai_model(raw_model, getattr(ctx, "telemetry", None))
         pa = Agent(
             model,
             instructions=agent.instructions or None,

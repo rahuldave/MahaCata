@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from provevi import EvidenceError, open_store
 
 from .executors import DagRunExecutor, SingleRunExecutor
 from .orchestrator import ExecutionStore, _extract_run_ids, _utc_now
+from .secrets import worker_secrets_manager
 from .spec import RunFile
 from .sweep import SweepSpec
 
@@ -43,9 +45,25 @@ def run_worker_payload(
         if kind == "single_run":
             rf = RunFile.from_dict(payload["run_file"], where="worker-run")
             optional_kw: dict[str, Any] = {}
-            for key in ("mode", "bundle_scheme", "policy", "project", "app", "profile_pin", "parent_run"):
+            for key in (
+                "mode",
+                "bundle_scheme",
+                "policy",
+                "project",
+                "app",
+                "profile_pin",
+                "parent_run",
+                "surface",
+                "external_facing",
+            ):
                 if payload.get(key) is not None:
                     optional_kw[key] = payload[key]
+            if (
+                os.environ.get("PROVRUN_LEASED_REFS")
+                or payload.get("profile_pin") is not None
+                or payload.get("app") is not None
+            ):
+                optional_kw["secrets_manager"] = worker_secrets_manager()
             outcome = SingleRunExecutor(
                 rf,
                 catalog=cat,
@@ -73,6 +91,17 @@ def run_worker_payload(
                 skip_existing=payload.get("skip_existing"),
                 max_parallel=int(doc.get("max_parallel") or 1),
                 stage_all_outputs=bool(payload.get("stage_all_outputs", False)),
+                surface=payload.get("surface"),
+                external_facing=bool(payload.get("external_facing", False)),
+                secrets_manager=(
+                    worker_secrets_manager()
+                    if (
+                        os.environ.get("PROVRUN_LEASED_REFS")
+                        or payload.get("profile_pin") is not None
+                        or payload.get("app") is not None
+                    )
+                    else None
+                ),
             ).execute_sync()
             result_doc = sw_res.to_dict()
             run_ids = _extract_run_ids(sw_res)

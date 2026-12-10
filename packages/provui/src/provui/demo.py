@@ -29,6 +29,7 @@ from provrun import (
     AgentSpec,
     EloJudge,
     InputSpec,
+    LocalEnvSecretsManager,
     ReferenceJudge,
     RubricJudge,
     SweepSpec,
@@ -1269,7 +1270,17 @@ def seed_demo(
             cat.commit(tut_exp_uri, "Commit 4-question diamond DAG sweep.yaml")
 
             tut_sweep_spec = SweepSpec.from_dict(tut_sweep_doc, where="tutorial-dag")
-            tut_res = run_sweep_sync(tut_sweep_spec, catalog=cat, runs_root=runs_root, store=store)
+            tut_secrets = LocalEnvSecretsManager(
+                {"OPENAI_API_KEY": "demo-mock-key", "ANTHROPIC_API_KEY": "demo-mock-key"}
+            )
+            tut_res = run_sweep_sync(
+                tut_sweep_spec,
+                catalog=cat,
+                runs_root=runs_root,
+                store=store,
+                secrets_manager=tut_secrets,
+                surface="react_app",
+            )
             tut_rids: list[str] = []
             for cell in tut_res.cells:
                 if cell.status != "completed" or cell.run_id is None:  # pragma: no cover - defensive mock guard

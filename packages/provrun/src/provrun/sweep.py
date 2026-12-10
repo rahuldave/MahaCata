@@ -24,6 +24,7 @@ from provevi.telemetry import load_yaml
 
 from .errors import RunFileError
 from .executors import _parse_judge_score as _parse_judge_score
+from .secrets import SecretsManager
 from .spec import AgentSpec, InputSpec, RunSettings, _input, check_uri
 
 __all__ = [
@@ -985,6 +986,9 @@ async def run_sweep(
     max_parallel: int = 1,  # Maximum concurrent cells per topological wavefront (>= 1)
     stage_all_outputs: bool = False,  # When True, stage all upstream /output/ files beyond response.txt
     on_cell: Callable[[SweepCellResult], None] | None = None,  # Optional callback after each cell
+    secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for leasing model/MCP credentials
+    surface: str | None = None,  # Optional app access surface label (for example react_app, api or cli)
+    external_facing: bool = False,  # Whether this sweep invocation is exposed to external callers
 ) -> SweepResult:  # Aggregated sweep outcome
     """Execute a cartesian setups x questions DAG sweep through `DagRunExecutor`."""
     from .executors import DagRunExecutor
@@ -1004,6 +1008,9 @@ async def run_sweep(
         max_parallel=max_parallel,
         stage_all_outputs=stage_all_outputs,
         on_cell=on_cell,
+        secrets_manager=secrets_manager,
+        surface=surface,
+        external_facing=external_facing,
     ).execute()
 
 
@@ -1033,6 +1040,7 @@ async def run_judge_pass(
     scale_max: float = 1.0,  # Upper bound of numeric score scale
     max_response_bytes: int = 256 * 1024,  # Maximum bytes read from each run's output/response.txt
     on_assessment: Callable[[dict[str, Any]], None] | None = None,  # Optional progress callback per recorded assessment
+    secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for LLM judge model credentials
 ) -> list[dict[str, Any]]:  # Recorded provevi assessment rows
     """Score a batch of runs via ``CodeJudge`` or ``RubricJudge`` and write assessments."""
     from .executors import CodeJudge, RubricJudge
@@ -1071,6 +1079,7 @@ async def run_judge_pass(
         scale_max=scale_max,
         max_response_bytes=max_response_bytes,
         on_assessment=on_assessment,
+        secrets_manager=secrets_manager,
     ).execute()
 
 

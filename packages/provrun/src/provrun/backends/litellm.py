@@ -166,6 +166,36 @@ def guard_otel_span() -> None:
         )
 
 
+_PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "azure": ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"),
+    "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    "vertex_ai": ("GOOGLE_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "cohere": ("COHERE_API_KEY",),
+    "mistral": ("MISTRAL_API_KEY",),
+    "together_ai": ("TOGETHERAI_API_KEY", "TOGETHER_API_KEY"),
+}
+
+
+def _leased_api_key(model: str, env: dict[str, str]) -> str | None:
+    """Resolve a provider API key from RunSpec.env without mutating settings or evidence."""
+    if not env:
+        return None
+    provider = model.split("/", 1)[0].split(":", 1)[0].strip().lower()
+    for key_name in _PROVIDER_KEY_ENV.get(provider, ()):
+        val = env.get(key_name)
+        if isinstance(val, str) and val:
+            return val
+    if len(env) == 1:
+        sole = next(iter(env.values()))
+        return sole if isinstance(sole, str) and sole else None
+    return None
+
+
 class LiteLLMBackend(InProcessBackend):
     """One model call through litellm.acompletion, with the inputs in the message.
 
@@ -230,6 +260,10 @@ class LiteLLMBackend(InProcessBackend):
                 "type": "json_schema",
                 "json_schema": {"name": agent.name, "schema": agent.output_schema},
             }
+        auth_kwargs: dict[str, Any] = {}
+        leased_key = _leased_api_key(agent.model, run.env)
+        if leased_key is not None and "api_key" not in call_settings:
+            auth_kwargs["api_key"] = leased_key
         with ctx.recorder.step(
             "model_called",
             self.__class__.__name__,
@@ -239,13 +273,15 @@ class LiteLLMBackend(InProcessBackend):
             try:
                 if agent.stream:
                     try:
-                        text, usage, finish = await _streamed(ctx, call, agent, messages, pieces, call_settings)
+                        text, usage, finish = await _streamed(
+                            ctx, call, agent, messages, pieces, {**call_settings, **auth_kwargs}
+                        )
                     except BaseException:
                         pieces.failed(step)
                         raise
                     pieces.record(step.data)
                 else:
-                    response = await call(model=agent.model, messages=messages, **call_settings)
+                    response = await call(model=agent.model, messages=messages, **call_settings, **auth_kwargs)
                     text = response.choices[0].message.content or ""
                     usage = getattr(response, "usage", None)
                     finish = getattr(response.choices[0], "finish_reason", None)

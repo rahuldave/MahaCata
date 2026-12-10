@@ -550,6 +550,7 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
     profile_pin: str | None = (
         spec_doc.get("profile_pin") or getattr(rf.settings, "profile_pin", None) or getattr(rf, "profile_pin", None)
     )
+    surface: str | None = spec_doc.get("surface")
 
     catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
     evidence_store = SqliteStore(Path(args.evidence_db), create=True) if args.evidence_db else None
@@ -591,6 +592,14 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
     }
     if profile_pin:
         run_kwargs["profile_pin"] = profile_pin
+    if surface:
+        run_kwargs["surface"] = surface
+    if spec_doc.get("external_facing"):
+        run_kwargs["external_facing"] = True
+    if os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or rf.app:
+        from provrun.secrets import worker_secrets_manager
+
+        run_kwargs["secrets_manager"] = worker_secrets_manager()
     live = start_run(rf, **run_kwargs)
 
     loop = asyncio.get_running_loop()
@@ -881,6 +890,14 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
     }
     if profile_pin:
         sweep_kwargs["profile_pin"] = profile_pin
+    if spec_doc.get("surface"):
+        sweep_kwargs["surface"] = spec_doc["surface"]
+    if spec_doc.get("external_facing"):
+        sweep_kwargs["external_facing"] = True
+    if os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or spec_doc.get("app_uri") or spec.app:
+        from provrun.secrets import worker_secrets_manager
+
+        sweep_kwargs["secrets_manager"] = worker_secrets_manager()
 
     task = asyncio.create_task(run_sweep(spec, **sweep_kwargs))
     cancelled = False
@@ -1108,6 +1125,9 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             handle.write(json.dumps({"n": seq, "type": "assessment", "assessment": asmt}) + "\n")
             handle.flush()
 
+    from provrun.secrets import worker_secrets_manager
+
+    judge_sm = worker_secrets_manager() if os.environ.get("PROVRUN_LEASED_REFS") else None
     loop = asyncio.get_running_loop()
     if mode == "reference":
         coro = ReferenceJudge(
@@ -1125,6 +1145,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             scale_max=scale_max,
             max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
             on_assessment=_emit_asmt,
+            secrets_manager=judge_sm,
         ).execute()
     elif mode == "agentic":
         assert judge_spec is not None
@@ -1142,6 +1163,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             scale_max=scale_max,
             max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
             on_assessment=_emit_asmt,
+            secrets_manager=judge_sm,
         ).execute()
     elif mode == "elo":
         if judge_spec is not None:
@@ -1156,6 +1178,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
                 actor=actor,
                 max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
                 on_assessment=_emit_asmt,
+                secrets_manager=judge_sm,
             ).execute()
         else:
 
@@ -1193,6 +1216,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             scale_max=scale_max,
             max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
             on_assessment=_emit_asmt,
+            secrets_manager=judge_sm,
         )
     task = asyncio.create_task(coro)
     cancelled = False

@@ -82,6 +82,8 @@ class CreateRunPayload(BaseModel):
     telemetry: dict[str, Any] | None = None
     parent_run: str | None = None
     profile_pin: str | None = None
+    surface: str | None = None
+    external_facing: bool = False
     dry_run: bool = False
     mock_response: str | None = None
     live_level: str = "bodies"
@@ -902,6 +904,12 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if payload.live_level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"live_level must be one of {', '.join(LEVELS)}")
         parent_run = _validate_run_id(payload.parent_run) if payload.parent_run else None
+        surface: str | None = None
+        if payload.surface is not None:
+            clean_surface = payload.surface.strip()
+            if not clean_surface:
+                raise HTTPException(status_code=400, detail="surface must be a non-empty string")
+            surface = clean_surface
         rf, eff_profile_pin = _build_and_validate_run_file(payload, principal)
 
         # Forbid overriding server evidence store path from client run requests.
@@ -957,6 +965,44 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     )
                     if not owner_grant.granted:
                         raise AccessForbiddenError(owner_grant)
+            if rf.app is not None and rf.project is not None:
+                from provevi.apps import project_of_app as _project_of_app
+
+                try:
+                    app_proj = _project_of_app(rf.app)
+                except ProveviError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                if app_proj != rf.project.split("?", 1)[0].rstrip("/"):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"app {rf.app} belongs to project {app_proj}, not {rf.project}",
+                    )
+            if rf.app is not None:
+                from provevi.apps import AppNotFound, read_app as _read_app
+                from provrun.runner import validate_app_runtime as _validate_app_runtime
+
+                try:
+                    app_record = _read_app(cat, rf.app)
+                except AppNotFound:
+                    app_record = None
+                except ProveviError as exc:
+                    raise HTTPException(status_code=400, detail=f"invalid app manifest for {rf.app}: {exc}") from None
+                if app_record is not None:
+                    proj_def_exp: str | None = None
+                    if rf.experiment is None and app_record.app.default_experiment is None:
+                        proj_def_exp = _resolve_inherited_experiment(cat, derived_project, None)
+                    try:
+                        eff_profile_pin = _validate_app_runtime(
+                            app_record,
+                            env=rf.settings.env,
+                            experiment=rf.experiment,
+                            project_default_experiment=proj_def_exp,
+                            profile_pin=eff_profile_pin,
+                            surface=surface,
+                        )
+                    except ProvrunError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from None
+
             if rf.experiment is None:
                 if derived_project is not None or rf.app is not None:
                     inherited_exp = _resolve_inherited_experiment(cat, derived_project, rf.app)
@@ -1033,6 +1079,44 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                         _assert_uri_confined(cat, p_uri)
             except ProvuiError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from None
+            if eff_profile_pin:
+                from provevi.profiles import compile_profile_policy, read_profile_chain
+                from provrun.runner import _check_policy_surfaces
+
+                def _check_profile_hop(hop_uri: str) -> None:
+                    """Authorize and confine every ancestor profile URI (folder and profile.yaml) before reading."""
+                    h_folder, h_file_sel, h_file_base = _manifest_folder_and_file_uris(hop_uri, "profile.yaml")
+                    for res_u in dict.fromkeys(
+                        (
+                            h_folder.split("?", 1)[0].rstrip("/"),
+                            h_file_base.split("?", 1)[0].rstrip("/"),
+                        )
+                    ):
+                        hop_grant = broker.decide_action(
+                            ActionRequest(principal=principal, action="catalog.read", resource=res_u)
+                        )
+                        if not hop_grant.granted:
+                            raise AccessForbiddenError(hop_grant)
+                    for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
+                        try:
+                            _assert_uri_confined(cat, h_u)
+                        except ProvuiError as exc:
+                            raise HTTPException(status_code=403, detail=str(exc)) from None
+
+                pol = compile_profile_policy(
+                    read_profile_chain(cat, eff_profile_pin, on_visit=_check_profile_hop),
+                    profile_pin=eff_profile_pin,
+                )
+                pol.check_backend(rf.agent.backend)
+                pol.check_limits(rf.agent.limits)
+                _check_policy_surfaces([pol], surface, external_facing=payload.external_facing)
+            cred_refs: list[str] = []
+            if rf.agent.model.startswith("model://") and (
+                payload.mock_response is None or eff_profile_pin is not None or rf.app is not None
+            ):
+                from provrun.models import collect_model_credential_refs
+
+                cred_refs = collect_model_credential_refs(cat, [rf.agent.model])
 
         rf_dict = _run_file_to_dict(rf)
         effective_live = effective_policy.live_level()
@@ -1044,6 +1128,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     "run_file": rf_dict,
                     "parent_run": parent_run,
                     "profile_pin": eff_profile_pin,
+                    "surface": surface,
                     "live_level": effective_live,
                     "telemetry_policy_sha256": effective_policy.digest(),
                     "grants": preflight_grants,
@@ -1061,6 +1146,9 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 experiment_uri=rf.experiment or inherited_exp,
                 parent_run=parent_run,
                 profile_pin=eff_profile_pin,
+                surface=surface,
+                external_facing=payload.external_facing,
+                credential_refs=cred_refs,
                 mock_response=payload.mock_response,
                 live_level=effective_live,
             )

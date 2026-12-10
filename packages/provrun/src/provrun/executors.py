@@ -36,13 +36,16 @@ from .resolve import ProvcatResolver
 from .runner import (
     _RUN_ID,
     RunOutcome,
+    _check_policy_surfaces,
     _lineage,
     _own_experiment,
     _resolve_project_and_app,
     input_name,
     run_agent,
     run_file,
+    validate_app_runtime,
 )
+from .secrets import SecretsManager
 from .spec import AgentSpec, InputSpec, RunFile
 
 __all__ = [
@@ -186,9 +189,16 @@ class DagRunExecutor(RunExecutor):
         max_parallel: int = 1,  # Maximum concurrent cells per topological wavefront (>= 1)
         stage_all_outputs: bool = False,  # When True, stage every upstream /output/ file beyond response.txt
         on_cell: Callable[[Any], None] | None = None,  # Optional callback after each cell
+        secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for leasing model/MCP credentials
+        surface: str | None = None,  # Optional app access surface label (for example react_app, api or cli)
+        external_facing: bool = False,  # Whether this sweep invocation is exposed to external callers
     ) -> None:
         if max_parallel < 1:
             raise RunSettingError(f"max_parallel must be >= 1; got {max_parallel!r}")
+        if surface is not None:
+            if not isinstance(surface, str) or not surface.strip():
+                raise RunSettingError("surface must be a non-empty string")
+            surface = surface.strip()
         self.spec = spec
         self.catalog = catalog
         self.runs_root = runs_root
@@ -203,6 +213,9 @@ class DagRunExecutor(RunExecutor):
         self.max_parallel = max_parallel
         self.stage_all_outputs = stage_all_outputs
         self.on_cell = on_cell
+        self.secrets_manager = secrets_manager
+        self.surface = surface
+        self.external_facing = external_facing
 
     async def execute(self) -> Any:  # SweepResult with coordinator dag_run_id and per-cell results
         """Open a DAG coordinator run, execute topological wavefront cells as child runs, and seal the coordinator."""
@@ -238,6 +251,28 @@ class DagRunExecutor(RunExecutor):
         app_instance_uri: str | None = None
         if raw_project is not None or raw_app is not None:
             project_record, app_record, app_instance_uri = _resolve_project_and_app(eff_catalog, raw_project, raw_app)
+        if app_record is not None:
+            eff_profile_pin = validate_app_runtime(
+                app_record,
+                env=spec.settings.env,
+                mode=eff_mode,
+                experiment=spec.experiment,
+                project_default_experiment=(
+                    project_record.project.default_experiment if project_record is not None else None
+                ),
+                profile_pin=eff_profile_pin,
+                surface=self.surface,
+            )
+        if eff_profile_pin is not None:
+            from provevi import compile_profile_policy, read_profile_chain
+
+            try:
+                pol = compile_profile_policy(
+                    read_profile_chain(eff_catalog, eff_profile_pin), profile_pin=eff_profile_pin
+                )
+                _check_policy_surfaces([pol], self.surface, external_facing=self.external_facing)
+            except (ProveviError, ProvcatError, OSError) as exc:
+                raise RunSettingError(str(exc)) from exc
         eff_exp = spec.experiment
         if eff_exp is None and app_record is not None and app_record.app.default_experiment is not None:
             eff_exp = app_record.app.default_experiment
@@ -690,6 +725,9 @@ class DagRunExecutor(RunExecutor):
                     agent_uri=resolved_agent.uri if resolved_agent is not None else None,
                     agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
                     agent_sha256=resolved_agent.sha256 if resolved_agent is not None else None,
+                    secrets_manager=self.secrets_manager,
+                    surface=self.surface,
+                    external_facing=self.external_facing,
                 ).execute()
                 resp_path = _safe_response_path(outcome.folder)
                 c_usd = _run_cost_usd(eff_store, outcome.run_id)
@@ -780,6 +818,7 @@ class JudgeExecutor(RunExecutor):
         scale_max: float = 1.0,  # Maximum score scale bound
         max_response_bytes: int = 256 * 1024,  # Maximum bytes read from candidate response.txt
         on_assessment: Callable[[dict[str, Any]], None] | None = None,  # Optional per-assessment callback
+        secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for LLM judge model credentials
     ) -> None:
         if not isinstance(metric_name, str) or not metric_name.strip():
             raise ProveviError("metric_name must be a non-empty string")
@@ -794,6 +833,7 @@ class JudgeExecutor(RunExecutor):
         self.scale_max = scale_max
         self.max_response_bytes = max_response_bytes
         self.on_assessment = on_assessment
+        self.secrets_manager = secrets_manager
 
     def _load_candidate(self, rid: str, eff_catalog: Catalog | None) -> tuple[dict[str, Any], str]:
         """Load candidate row and response text catalog-first, rejecting DAG coordinators."""
@@ -1094,6 +1134,7 @@ class RubricJudge(JudgeExecutor):
                 experiment=judge_exp,
                 parent_run=rid,
                 run_kind="judge",
+                secrets_manager=self.secrets_manager,
             ).execute()
             if outcome.status != "completed":
                 raise ProveviError(f"judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1289,6 +1330,7 @@ class ReferenceJudge(JudgeExecutor):
                     experiment=judge_exp,
                     parent_run=rid,
                     run_kind="judge",
+                    secrets_manager=self.secrets_manager,
                 ).execute()
                 if outcome.status != "completed":
                     raise ProveviError(f"reference judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1381,6 +1423,7 @@ class AgenticJudge(JudgeExecutor):
                 experiment=judge_exp,
                 parent_run=rid,
                 run_kind="judge",
+                secrets_manager=self.secrets_manager,
             ).execute()
             if outcome.status != "completed":
                 raise ProveviError(f"agentic judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1508,6 +1551,7 @@ class EloJudge(JudgeExecutor):
                     experiment=judge_exp,
                     parent_run=rid_a,
                     run_kind="judge",
+                    secrets_manager=self.secrets_manager,
                 ).execute()
                 if outcome.status != "completed":
                     raise ProveviError(

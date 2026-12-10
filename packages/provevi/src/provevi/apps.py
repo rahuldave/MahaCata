@@ -35,6 +35,7 @@ __all__ = [
     "APP_STATUSES",
     "RESERVED_APP_NAMES",
     "AppManifest",
+    "AppNotFound",
     "AppRecord",
     "delete_app",
     "list_apps",
@@ -42,6 +43,11 @@ __all__ = [
     "read_app",
     "write_app",
 ]
+
+
+class AppNotFound(ProveviError):
+    """Raised when a cataloged 5-segment app:// entry does not exist in configuration."""
+
 
 #: Valid lifecycle statuses for cataloged user-facing apps.
 APP_STATUSES: tuple[str, ...] = ("draft", "active", "paused", "retired")
@@ -345,7 +351,7 @@ def read_app(
         if _safe_canon_app(raw_uri) == canon:
             manifest = AppManifest.from_dict(raw_manifest, canon)
             return AppRecord(canon, project_of_app(canon), manifest.digest(), manifest, tenant=_app_owner(raw, canon))
-    raise ProveviError(f"no app {canon} in catalog configuration")
+    raise AppNotFound(f"no app {canon} in catalog configuration")
 
 
 def write_app(
@@ -425,7 +431,7 @@ def delete_app(
             if not apps_map and "apps" in container:
                 del container["apps"]
         if not removed:
-            raise ProveviError(f"no app {canon} in catalog configuration")
+            raise AppNotFound(f"no app {canon} in catalog configuration")
         cfg_source.save(updated)
     if isinstance(source, Catalog):
         source.config = cfg_source.load(source.tenant)

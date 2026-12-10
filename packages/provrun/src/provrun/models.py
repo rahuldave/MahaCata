@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -27,6 +27,7 @@ __all__ = [
     "ModelEndpoint",
     "ModelManifest",
     "ModelResolver",
+    "collect_model_credential_refs",
     "list_agents",
     "list_models",
     "parse_agent_manifest",
@@ -621,3 +622,29 @@ class ModelResolver:
         except (FileNotFoundError, NotFound, UnicodeDecodeError, ProvcatError) as e:
             raise RunSettingError(f"cannot read prompt {prompt_ref!r}: {e}") from e
         return text, pinned
+
+
+def collect_model_credential_refs(
+    catalog: Catalog,  # Open catalog used to read model:// and agent:// manifests
+    model_uris: Iterable[str | None] = (),  # Candidate model identifiers or model:// URIs
+    agent_uris: Iterable[str | None] = (),  # Candidate agent:// URIs whose model.yaml may define credential_ref
+) -> list[str]:  # Deduplicated ordered list of credential_ref strings
+    """Extract unique ``endpoint.credential_ref`` strings from ``model://`` and ``agent://`` manifests."""
+    models_to_check: list[str] = []
+    for raw_agent in agent_uris:
+        if isinstance(raw_agent, str) and raw_agent.strip().startswith("agent://"):
+            a_rec = read_agent(catalog, raw_agent.strip())
+            if a_rec.model.startswith("model://"):
+                models_to_check.append(a_rec.model)
+    for raw_model in model_uris:
+        if isinstance(raw_model, str) and raw_model.strip().startswith("model://"):
+            models_to_check.append(raw_model.strip())
+    refs: list[str] = []
+    seen: set[str] = set()
+    for m_uri in dict.fromkeys(models_to_check):
+        m_rec = read_model(catalog, m_uri)
+        cref = m_rec.endpoint.credential_ref
+        if isinstance(cref, str) and cref.strip() and cref.strip() not in seen:
+            seen.add(cref.strip())
+            refs.append(cref.strip())
+    return refs

@@ -1397,7 +1397,7 @@ async def test_single_store_r4_adversarial_regressions(tmp_path: Path, capsys: p
         assert any(item["execution_id"] == eid for item in out)
 
     # --- R5 MUST-FIX 1a: _spawn_locked terminates worker when cancel_requested arrives mid-spawn ---
-    import provui.jobs as jobs_mod
+    import provrun.orchestrator as orch_mod
 
     rf_dict = {
         "run": {"org": "alpha", "domain": "fin", "env": "prod", "actor": "alice@example.com"},
@@ -1410,7 +1410,7 @@ async def test_single_store_r4_adversarial_regressions(tmp_path: Path, capsys: p
         },
     }
     enq = sup.enqueue_run(actor="alice@example.com", run_file_dict=rf_dict, dispatch_now=False)
-    orig_ticks = jobs_mod._pid_start_ticks
+    orig_ticks = orch_mod._pid_start_ticks
     fired = {"done": False}
 
     def _racy_ticks(p: int) -> int | None:
@@ -1419,11 +1419,11 @@ async def test_single_store_r4_adversarial_regressions(tmp_path: Path, capsys: p
             exec_store.mark_cancel_requested(enq.execution_id)
         return orig_ticks(p)
 
-    jobs_mod._pid_start_ticks = _racy_ticks  # type: ignore[assignment]
+    orch_mod._pid_start_ticks = _racy_ticks  # type: ignore[assignment]
     try:
         started = sup.dispatch()
     finally:
-        jobs_mod._pid_start_ticks = orig_ticks  # type: ignore[assignment]
+        orch_mod._pid_start_ticks = orig_ticks  # type: ignore[assignment]
     assert enq.execution_id not in started
     assert enq.execution_id not in sup._procs
     assert exec_store.get(enq.execution_id).status == "cancelled"  # type: ignore[union-attr]

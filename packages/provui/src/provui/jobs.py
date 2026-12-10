@@ -23,8 +23,8 @@ from provrun.orchestrator import (
     ExecutionStore,
     LocalProcessOrchestrator,
     Orchestrator,
+    RuntimeConfig,
     _is_pid_alive as _orch_pid_alive,
-    _pid_start_ticks,
     _utc_now,
     default_executions_db,
     new_execution_id,
@@ -42,7 +42,14 @@ __all__ = [
 ]
 
 _EXEC_ID_RE = re.compile(r"^exec-\d{8}T\d{6}Z-[0-9a-f]{8}\Z")
-_STRIP_ENV_KEYS = frozenset({"PROVUI_SESSION_SECRET", "PROVUI_USERS_FILE"})
+_S3_ENV_KEYS: tuple[str, ...] = (
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "AWS_ENDPOINT_URL",
+)
 _HIDDEN_META_TOKENS = (
     "secret",
     "token",
@@ -287,6 +294,7 @@ class JobSupervisor:
         repo_root: Path | None = None,  # Repository root containing allowlisted tours/*/run.sh scripts
         cancel_grace_seconds: float = 5.0,  # Seconds between SIGTERM and SIGKILL on cancel
         orchestrator: Orchestrator | None = None,  # Optional provrun Orchestrator driver
+        worker_env_allowlist: Iterable[str] = (),  # Extra host env var names explicitly allowlisted for workers
     ) -> None:
         if max_concurrent_jobs < 1:
             raise ProvuiError("max_concurrent_jobs must be at least 1")
@@ -300,6 +308,9 @@ class JobSupervisor:
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self.repo_root = Path(repo_root).resolve() if repo_root else None
         self.cancel_grace_seconds = cancel_grace_seconds
+        self.worker_env_allowlist: tuple[str, ...] = tuple(
+            k.strip() for k in worker_env_allowlist if isinstance(k, str) and k.strip()
+        )
         if execution_store is not None:
             self.execution_store = execution_store
         elif orchestrator is not None and isinstance(getattr(orchestrator, "store", None), ExecutionStore):
@@ -388,11 +399,61 @@ class JobSupervisor:
         lines = text.splitlines()
         return lines[-max(1, min(max_lines, 1000)) :]
 
-    def _worker_env(self) -> dict[str, str]:
-        """Build a sanitized child environment without server auth secrets."""
-        env = {k: v for k, v in os.environ.items() if k not in _STRIP_ENV_KEYS}
-        env.setdefault("PYTHONUNBUFFERED", "1")
-        return env
+    def _storage_env_allowlist(self, *, org: str | None = None) -> tuple[str, ...]:
+        """Return storage env var names needed by configured catalog drivers without forwarding LLM secrets."""
+        if not self.catalog_config:
+            return ()
+        cfg_path = Path(self.catalog_config)
+        if not cfg_path.is_file():
+            return ()
+        try:
+            from provcat import YamlConfig
+
+            raw = YamlConfig(cfg_path).raw()
+        except Exception:  # pragma: no cover - defensive catalog inspection guard
+            return ()
+        store_blocks: list[Mapping[str, Any]] = []
+        if isinstance(raw.get("stores"), Mapping):
+            store_blocks.append(raw["stores"])
+        if org:
+            tenants = raw.get("tenants")
+            if isinstance(tenants, Mapping):
+                t_doc = tenants.get(org)
+                if isinstance(t_doc, Mapping) and isinstance(t_doc.get("stores"), Mapping):
+                    store_blocks.append(t_doc["stores"])
+        else:
+            if isinstance(raw.get("admin"), Mapping) and isinstance(raw["admin"].get("stores"), Mapping):
+                store_blocks.append(raw["admin"]["stores"])
+            if isinstance(raw.get("tenants"), Mapping):
+                for t_doc in raw["tenants"].values():
+                    if isinstance(t_doc, Mapping) and isinstance(t_doc.get("stores"), Mapping):
+                        store_blocks.append(t_doc["stores"])
+        drivers = {
+            str(spec.get("driver", "")).strip().lower()
+            for block in store_blocks
+            for spec in block.values()
+            if isinstance(spec, Mapping)
+        }
+        return _S3_ENV_KEYS if "s3" in drivers else ()
+
+    def _worker_runtime_config(self, handle: ExecutionHandle) -> RuntimeConfig:
+        """Build a clean RuntimeConfig for a worker with explicit allowlisted env and leased credential_refs."""
+        env_extra = tuple(k.strip() for k in os.environ.get("PROVUI_WORKER_ENV_ALLOWLIST", "").split(",") if k.strip())
+        org = (handle.metadata or {}).get("org")
+        storage_env = self._storage_env_allowlist(org=org if isinstance(org, str) and org.strip() else None)
+        allowlist = tuple(dict.fromkeys((*storage_env, *self.worker_env_allowlist, *env_extra)))
+        raw_refs = (handle.metadata or {}).get("credential_refs")
+        cred_refs = (
+            tuple(str(r).strip() for r in raw_refs if isinstance(r, str) and r.strip())
+            if isinstance(raw_refs, list)
+            else ()
+        )
+        return RuntimeConfig(topology="subprocess", env_allowlist=allowlist, credential_refs=cred_refs)
+
+    def _release_orchestrator_leases(self, execution_id: str) -> None:
+        """Revoke any host SecretLeases tracked for execution_id on LocalProcessOrchestrator."""
+        if isinstance(self.orchestrator, LocalProcessOrchestrator):
+            self.orchestrator.release_leases(execution_id)
 
     def _exec_dir(self, execution_id: str) -> Path:
         """Return and create the server-local working directory for one execution."""
@@ -440,6 +501,7 @@ class JobSupervisor:
         params: Mapping[str, Any] | None = None,
         spec_payload: Mapping[str, Any] | None = None,
         spec_chmod: int | None = 0o600,
+        extra_metadata: Mapping[str, Any] | None = None,
         dispatch_now: bool = True,
     ) -> ExecutionHandle:
         """Persist a queued ExecutionHandle in executions.db, write optional spec.json and dispatch."""
@@ -452,6 +514,7 @@ class JobSupervisor:
             "experiment_uri": experiment_uri,
             "parent_run": parent_run,
             "params": dict(params or {}),
+            **dict(extra_metadata or {}),
         }
         if scope:
             for key in ("org", "domain", "env"):
@@ -495,6 +558,9 @@ class JobSupervisor:
         experiment_uri: str | None = None,  # Optional experiment:// URI
         parent_run: str | None = None,  # Optional parent run ID
         profile_pin: str | None = None,  # Optional resolved profile:// pin forwarded to start_run
+        surface: str | None = None,  # Optional app access surface label forwarded to start_run
+        external_facing: bool = False,  # Whether this invocation is exposed to external callers
+        credential_refs: Iterable[str] = (),  # Optional SecretsManager credential_refs leased to the worker
         mock_response: str | None = None,  # Optional offline mock response for litellm runs
         live_level: str | None = "bodies",  # Live telemetry visibility level, or None for no live feed
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
@@ -516,6 +582,9 @@ class JobSupervisor:
         }
         if profile_pin:
             summary_params["profile_pin"] = profile_pin
+        if surface:
+            summary_params["surface"] = surface
+        clean_refs = [str(r).strip() for r in credential_refs if isinstance(r, str) and r.strip()]
         spec_payload: dict[str, Any] = {
             "run_file": dict(run_file_dict),
             "parent_run": parent_run,
@@ -524,6 +593,10 @@ class JobSupervisor:
         }
         if profile_pin:
             spec_payload["profile_pin"] = profile_pin
+        if surface:
+            spec_payload["surface"] = surface
+        if external_facing:
+            spec_payload["external_facing"] = True
         return self._enqueue_handle(
             kind="single_run",
             actor=actor,
@@ -534,6 +607,7 @@ class JobSupervisor:
             scope=scope,
             params=summary_params,
             spec_payload=spec_payload,
+            extra_metadata={"credential_refs": clean_refs} if clean_refs else None,
             dispatch_now=dispatch_now,
         )
 
@@ -577,6 +651,9 @@ class JobSupervisor:
         mode: str | None = None,  # Optional mode override ("dev" or "strict")
         bundle_scheme: str | None = None,  # Optional bundle_scheme override
         profile_pin: str | None = None,  # Optional resolved profile:// pin forwarded to run_sweep
+        surface: str | None = None,  # Optional app access surface label forwarded to run_sweep
+        external_facing: bool = False,  # Whether this sweep invocation is exposed to external callers
+        credential_refs: Iterable[str] = (),  # Optional SecretsManager credential_refs leased to the worker
         skip_existing: bool | None = None,  # Optional gap-fill override
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
     ) -> ExecutionHandle:  # Enqueued or newly started ExecutionHandle
@@ -592,6 +669,9 @@ class JobSupervisor:
         }
         if profile_pin:
             summary_params["profile_pin"] = profile_pin
+        if surface:
+            summary_params["surface"] = surface
+        clean_refs = [str(r).strip() for r in credential_refs if isinstance(r, str) and r.strip()]
         spec_payload: dict[str, Any] = {
             "sweep": dict(sweep_dict),
             "app_uri": app_uri,
@@ -603,6 +683,10 @@ class JobSupervisor:
         }
         if profile_pin:
             spec_payload["profile_pin"] = profile_pin
+        if surface:
+            spec_payload["surface"] = surface
+        if external_facing:
+            spec_payload["external_facing"] = True
         run_block = sweep_dict.get("run") if isinstance(sweep_dict, Mapping) else {}
         scope = (
             {k: str(run_block[k]) for k in ("org", "domain", "env") if isinstance(run_block.get(k), str)}
@@ -618,6 +702,7 @@ class JobSupervisor:
             scope=scope,
             params=summary_params,
             spec_payload=spec_payload,
+            extra_metadata={"credential_refs": clean_refs} if clean_refs else None,
             dispatch_now=dispatch_now,
         )
 
@@ -642,6 +727,8 @@ class JobSupervisor:
         scale_min: float = 0.0,  # Minimum score scale
         scale_max: float = 1.0,  # Maximum score scale
         experiment_uri: str | None = None,  # Optional experiment:// URI
+        scope: Mapping[str, str] | None = None,  # Optional org/domain/env scope metadata for tenant storage isolation
+        credential_refs: Iterable[str] = (),  # Optional SecretsManager credential_refs leased to the judge worker
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
     ) -> ExecutionHandle:  # Enqueued or newly started ExecutionHandle
         """Persist a queued judge_pass execution, write its spec file and dispatch if capacity allows."""
@@ -650,6 +737,7 @@ class JobSupervisor:
         target_rids = tuple(str(r) for r in run_ids if str(r).strip())
         if not target_rids:
             raise ProvuiError("judge execution requires at least one run_id")
+        clean_refs = [str(r).strip() for r in credential_refs if isinstance(r, str) and r.strip()]
         spec_payload: dict[str, Any] = {
             "actor": actor,
             "run_ids": list(target_rids),
@@ -679,8 +767,10 @@ class JobSupervisor:
             actor=actor,
             experiment_uri=experiment_uri,
             run_ids=target_rids,
+            scope=scope,
             params=summary_params,
             spec_payload=spec_payload,
+            extra_metadata={"credential_refs": clean_refs} if clean_refs else None,
             dispatch_now=dispatch_now,
         )
 
@@ -851,28 +941,28 @@ class JobSupervisor:
         raise ProvuiError(f"execution kind {handle.kind!r} has no worker dispatcher")
 
     def _spawn_locked(self, handle: ExecutionHandle) -> bool:
-        """Launch one worker subprocess for a claimed ExecutionHandle while holding self._lock."""
+        """Launch one worker subprocess via LocalProcessOrchestrator while holding self._lock."""
         eid = handle.execution_id
         stream_path: Path | None = None
-        log_handle = None
         try:
             exec_dir = self._exec_dir(eid)
             log_path = Path(handle.log_path) if handle.log_path else (exec_dir / "worker.log")
             stream_path = Path(handle.event_log_path) if handle.event_log_path else (exec_dir / "stream.jsonl")
             stream_path.touch(exist_ok=True)
             cmd = self._build_worker_cmd(handle, exec_dir, log_path, stream_path)
-            log_handle = log_path.open("ab")
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                env=self._worker_env(),
-                start_new_session=True,
+            if not isinstance(self.orchestrator, LocalProcessOrchestrator):
+                raise ProvuiError(f"orchestrator {type(self.orchestrator).__name__} cannot spawn local workers")
+            rc = self._worker_runtime_config(handle)
+            proc, updated, transitioned = self.orchestrator.launch_claimed(
+                handle,
+                cmd=cmd,
+                runtime_config=rc,
+                log_path=log_path,
+                event_log_path=stream_path,
+                extra_metadata={"queued_for_dispatch": False},
             )
-        except (ProvuiError, OSError, ValueError) as exc:
-            if log_handle is not None:
-                log_handle.close()
+        except Exception as exc:
+            self._release_orchestrator_leases(eid)
             _, transitioned = self.execution_store.transition_status(
                 eid,
                 "failed",
@@ -884,20 +974,7 @@ class JobSupervisor:
                 if safe is not None:
                     _append_done_if_missing(safe, status="failed")
             return False
-        log_handle.close()
 
-        ticks = _pid_start_ticks(proc.pid)
-        proc_meta: dict[str, Any] = {"queued_for_dispatch": False}
-        if ticks is not None:
-            proc_meta["pid_start_ticks"] = ticks
-        updated, transitioned = self.execution_store.transition_status(
-            eid,
-            "running",
-            external_ref=f"pid:{proc.pid}",
-            event_log_path=str(stream_path),
-            log_path=str(log_path),
-            metadata=proc_meta,
-        )
         cancel_requested = bool(updated is not None and (updated.metadata or {}).get("cancel_requested"))
         if not transitioned or updated is None or cancel_requested:
             # Cancelled externally between claim and spawn: stop the worker immediately.
@@ -913,6 +990,7 @@ class JobSupervisor:
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:  # pragma: no cover - immediate kill guard
                 pass
+            self._release_orchestrator_leases(eid)
             term_status = updated.status if updated is not None else "cancelled"
             safe = _safe_execution_log_path(str(stream_path), self.allowed_log_roots())
             if safe is not None:
@@ -929,8 +1007,9 @@ class JobSupervisor:
         return True
 
     def _watch_process(self, execution_id: str, proc: subprocess.Popen[bytes], stream_path: Path) -> None:
-        """Wait for a worker subprocess to exit, finalize unrecorded crashes and dispatch next."""
+        """Wait for a worker subprocess to exit, revoke leases, finalize unrecorded crashes and dispatch next."""
         exit_code = proc.wait()
+        self._release_orchestrator_leases(execution_id)
         with self._lock:
             self._procs.pop(execution_id, None)
             was_cancelled = execution_id in self._cancelling
@@ -992,6 +1071,7 @@ class JobSupervisor:
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
+            self._release_orchestrator_leases(execution_id)
             updated, transitioned = self.execution_store.transition_status(
                 execution_id,
                 "cancelled",
@@ -1086,6 +1166,7 @@ class JobSupervisor:
                 proc.wait(timeout=1.0)
             except subprocess.TimeoutExpired:
                 pass
+            self._release_orchestrator_leases(eid)
             updated, transitioned = self.execution_store.transition_status(
                 eid,
                 "cancelled",

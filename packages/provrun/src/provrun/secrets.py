@@ -36,6 +36,7 @@ __all__ = [
     "VALID_CREDENTIAL_SCHEMES",
     "default_secrets_manager",
     "parse_credential_ref",
+    "worker_secrets_manager",
 ]
 
 VALID_CREDENTIAL_SCHEMES: frozenset[str] = frozenset({"env", "local-vault", "azure-kv", "vault", "role", "auth-file"})
@@ -145,15 +146,27 @@ class LocalEnvSecretsManager(SecretsManager):
         environ: Mapping[str, str] | None = None,  # Optional environment mapping; None reads os.environ
         *,
         allowed_auth_roots: Sequence[Path] | None = None,  # Optional allowed host roots for auth-file: mounts
+        preleased_refs: Mapping[str, Sequence[str]] | None = None,  # Optional ref -> env var names leased by host
+        restrict_to_preleased: bool = False,  # When True, refuse any ref not explicitly listed in preleased_refs
     ) -> None:
         self._environ = environ
         self._allowed_auth_roots = tuple(Path(p).expanduser().resolve() for p in (allowed_auth_roots or ()))
+        self._restrict_to_preleased = bool(restrict_to_preleased)
+        self._preleased_refs: dict[str, tuple[str, ...]] = {
+            str(ref).strip(): tuple(str(k).strip() for k in keys if isinstance(k, str) and k.strip())
+            for ref, keys in (preleased_refs or {}).items()
+            if isinstance(ref, str) and ref.strip()
+        }
 
     def supports(
         self,
         ref: str,  # Credential reference string to check
-    ) -> bool:  # True for env: and auth-file: references
-        """Return True for `env:` and `auth-file:` credential references."""
+    ) -> bool:  # True for env:, auth-file:, or host pre-leased references
+        """Return True for `env:`, `auth-file:`, or explicitly pre-leased credential references."""
+        if isinstance(ref, str) and ref.strip() in self._preleased_refs:
+            return True
+        if self._restrict_to_preleased:
+            return False
         try:
             scheme, _ = parse_credential_ref(ref)
         except SecretError:
@@ -162,14 +175,36 @@ class LocalEnvSecretsManager(SecretsManager):
 
     def resolve(
         self,
-        ref: str,  # Credential reference string (env:<VAR> or auth-file:<PATH>)
+        ref: str,  # Credential reference string (env:<VAR>, auth-file:<PATH>, or pre-leased ref)
         *,
         target_env: str | None = None,  # Optional env variable name overriding the default target
         ttl_seconds: int = 900,  # Lease lifetime in seconds
     ) -> SecretLease:  # Time-bounded SecretLease carrying env_vars or read-only mount_paths
-        """Resolve an `env:` variable or validate a host `auth-file:` path for read-only mounting."""
+        """Resolve an `env:` variable, a host pre-leased ref, or validate an `auth-file:` path."""
         scheme, target = parse_credential_ref(ref)
         expires = _lease_expiry(ttl_seconds)
+        clean_ref = ref.strip()
+        if clean_ref in self._preleased_refs:
+            env = os.environ if self._environ is None else self._environ
+            keys = self._preleased_refs[clean_ref]
+            found: dict[str, str] = {}
+            for key in keys:
+                val = env.get(key)
+                if not val:
+                    raise SecretError(f"pre-leased environment variable {key!r} for {ref!r} is not set or empty")
+                dest = (
+                    target_env.strip() if len(keys) == 1 and isinstance(target_env, str) and target_env.strip() else key
+                )
+                found[dest] = val
+            return SecretLease(
+                ref=ref,
+                scheme=scheme,
+                env_vars=found,
+                expires_at=expires,
+                backend=self.name,
+            )
+        if self._restrict_to_preleased:
+            raise SecretError(f"credential reference {ref!r} was not pre-leased by the host orchestrator")
         if scheme == "env":
             env = os.environ if self._environ is None else self._environ
             val = env.get(target)
@@ -516,3 +551,24 @@ def default_secrets_manager(
         managers.append(LocalEncryptedSecretsManager(eff_vault, eff_pass))
     managers.append(AzureKeyVaultSecretsManager(client_factory=azure_client_factory))
     return ChainedSecretsManager(managers)
+
+
+def worker_secrets_manager(
+    environ: Mapping[str, str] | None = None,  # Optional worker environment mapping; None reads os.environ
+) -> LocalEnvSecretsManager:  # LocalEnvSecretsManager backed only by the worker's sanitized leased env
+    """Build a worker-side SecretsManager restricted to pre-leased and sanitized worker env vars."""
+    env = os.environ if environ is None else environ
+    raw = env.get("PROVRUN_LEASED_REFS")
+    preleased: dict[str, list[str]] = {}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            parsed = {}
+        if isinstance(parsed, dict):
+            for ref, keys in parsed.items():
+                if isinstance(ref, str) and ref.strip() and isinstance(keys, list):
+                    clean_keys = [k.strip() for k in keys if isinstance(k, str) and k.strip()]
+                    if clean_keys:
+                        preleased[ref.strip()] = clean_keys
+    return LocalEnvSecretsManager(environ=env, preleased_refs=preleased, restrict_to_preleased=True)
