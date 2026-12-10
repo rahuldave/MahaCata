@@ -374,9 +374,13 @@ def _build_job_supervisor(cfg: AppConfig) -> JobSupervisor | None:
         return None
     base_dir = cfg.evidence_db.parent if cfg.evidence_db is not None else exec_db.parent
     runs_root = cfg.runs_root or (base_dir / "runs")
+    from provrun.secrets import default_secrets_manager
+
     exec_store = ExecutionStore(exec_db)
     work_dir = exec_store.path.parent / "executions_work"
-    orchestrator = LocalProcessOrchestrator(exec_store, work_dir=work_dir / "cli")
+    orchestrator = LocalProcessOrchestrator(
+        exec_store, work_dir=work_dir / "cli", secrets_manager=default_secrets_manager()
+    )
     return JobSupervisor(
         exec_store,
         work_dir=work_dir,

@@ -166,7 +166,7 @@ class RunSpec:
     agent_input: str = "/input"  # Where the agent sees input_dir
     agent_output: str = "/output"  # Where the agent sees output_dir
     agent_scratch: str = "/scratch"  # Where the agent sees scratch_dir
-    env: dict[str, str] = field(default_factory=dict)  # Environment variables for the agent; no backend reads them yet
+    env: dict[str, str] = field(default_factory=dict, repr=False)  # Leased env vars for backends; excluded from repr
     skills: list[StagedInput] = field(default_factory=list)  # Staged skill:// folders, read-only
     skills_dir: Path | None = None  # Folder holding staged skills, read-only when present
     agent_skills: str = "/skills"  # Where the agent sees skills_dir

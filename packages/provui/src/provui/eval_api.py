@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from urllib.parse import unquote
 
-from provcat import NotFound, StoreError, UriError, parse
+from provcat import NotFound, ProvcatError, StoreError, UriError, parse
 from provevi import (
     FILTER_NAME_RE,
     LEVELS,
@@ -120,6 +120,8 @@ class EnqueueSweepPayload(BaseModel):
     bundle_scheme: str | None = None
     skip_existing: bool | None = None
     profile_pin: str | None = None
+    surface: str | None = None
+    external_facing: bool = False
 
 
 class EnqueueJudgePayload(BaseModel):
@@ -1652,6 +1654,49 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             canon_derived = _canon_no_sel(derived_project)
             _broker_check(request, principal, action="catalog.read", resource=canon_derived)
             _broker_check(request, principal, action="run.create", resource=canon_derived)
+        sweep_surface: str | None = None
+        if payload.surface is not None:
+            if not payload.surface.strip():
+                raise HTTPException(status_code=400, detail="surface must be a non-empty string")
+            sweep_surface = payload.surface.strip()
+        if spec.app is not None and spec.project is not None:
+            from provevi.apps import project_of_app as _project_of_app
+
+            try:
+                app_proj = _project_of_app(spec.app)
+            except ProveviError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            if app_proj != spec.project.split("?", 1)[0].rstrip("/"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"app {spec.app} belongs to project {app_proj}, not {spec.project}",
+                )
+        if spec.app is not None:
+            from provevi.apps import AppNotFound, read_app as _read_app
+            from provrun.runner import validate_app_runtime as _validate_app_runtime
+
+            try:
+                app_record = _read_app(cat, spec.app)
+            except AppNotFound:
+                app_record = None
+            except ProveviError as exc:
+                raise HTTPException(status_code=400, detail=f"invalid app manifest for {spec.app}: {exc}") from None
+            if app_record is not None:
+                proj_def_exp: str | None = None
+                if spec.experiment is None and app_record.app.default_experiment is None:
+                    proj_def_exp = _resolve_inherited_experiment(cat, derived_project, None)
+                try:
+                    eff_profile_pin = _validate_app_runtime(
+                        app_record,
+                        env=spec.settings.env,
+                        mode=payload.mode,
+                        experiment=spec.experiment,
+                        project_default_experiment=proj_def_exp,
+                        profile_pin=eff_profile_pin,
+                        surface=sweep_surface,
+                    )
+                except ProvrunError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
         if spec.experiment is None:
             if derived_project is not None or spec.app is not None:
                 inherited_exp = _resolve_inherited_experiment(cat, derived_project, spec.app)
@@ -1732,12 +1777,28 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _broker_check(request, principal, action="run.create", resource=res_u)
 
         if eff_profile_pin:
-            prof_folder, prof_file_sel, prof_file_base = _manifest_folder_and_file_uris(eff_profile_pin, "profile.yaml")
+            from provevi.profiles import compile_profile_policy, read_profile_chain
+            from provrun.runner import _check_policy_surfaces
+
+            def _check_sweep_profile_hop(hop_uri: str) -> None:
+                """Authorize and confine every ancestor profile URI before reading it."""
+                for res_u in _broker_resources_for_ref(hop_uri):
+                    _broker_check(request, principal, action="catalog.read", resource=res_u)
+                h_folder, h_file_sel, h_file_base = _manifest_folder_and_file_uris(hop_uri, "profile.yaml")
+                try:
+                    for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
+                        _assert_uri_confined(cat, h_u)
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+
             try:
-                for p_uri in dict.fromkeys((eff_profile_pin, prof_folder, prof_file_sel, prof_file_base)):
-                    _assert_uri_confined(cat, p_uri)
-            except ProvuiError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                pol = compile_profile_policy(
+                    read_profile_chain(cat, eff_profile_pin, on_visit=_check_sweep_profile_hop),
+                    profile_pin=eff_profile_pin,
+                )
+                _check_policy_surfaces([pol], sweep_surface, external_facing=payload.external_facing)
+            except (ProveviError, ProvcatError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
 
         try:
             _assert_sweep_confined(
@@ -1748,6 +1809,17 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             )
         except ProvuiError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        from provrun.models import collect_model_credential_refs
+
+        try:
+            sweep_cred_refs = collect_model_credential_refs(
+                cat,
+                [s.model for s in spec.setups],
+                [s.agent for s in spec.setups if not s.model.strip()],
+            )
+        except (ProvrunError, ProvcatError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
 
         try:
             rec = sup.enqueue_sweep(
@@ -1760,6 +1832,9 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 bundle_scheme=payload.bundle_scheme,
                 skip_existing=payload.skip_existing,
                 profile_pin=eff_profile_pin,
+                surface=sweep_surface,
+                external_facing=payload.external_facing,
+                credential_refs=sweep_cred_refs,
             )
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1853,6 +1928,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _authorize_eval_target(
                     request, principal, action="run.create", store=store, run_ids=pre_ids, experiment=explicit_exp
                 )
+        judge_cred_refs: list[str] = []
         if judge_assets:
             with _domain_errors(source=request.app.state.catalog_source):
                 j_cat, _ = _open_catalog(request, principal)
@@ -1864,6 +1940,13 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                     _assert_uri_confined(j_cat, j_uri)
                 except ProvuiError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if uses_llm and clean_model and clean_model.startswith("model://") and payload.mock_response is None:
+                from provrun.models import collect_model_credential_refs
+
+                try:
+                    judge_cred_refs = collect_model_credential_refs(j_cat, [clean_model])
+                except (ProvrunError, ProvcatError) as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
         target_ids = _resolve_target_run_ids(store, payload.run_ids, query_exp)
         if payload.mode == "elo" and len(target_ids) < 2:
             raise HTTPException(status_code=400, detail="elo mode requires at least two completed runs")
@@ -1877,6 +1960,13 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             _authorize_eval_target(
                 request, principal, action="run.create", store=store, run_ids=target_ids, experiment=explicit_exp
             )
+        target_orgs = {
+            str(r.get("org")).strip()
+            for rid in target_ids
+            for r in (store.run(rid),)
+            if isinstance(r, dict) and isinstance(r.get("org"), str) and str(r.get("org")).strip()
+        }
+        judge_org = next(iter(target_orgs)) if len(target_orgs) == 1 else principal.org
         try:
             rec = sup.enqueue_judge(
                 actor=principal.actor,
@@ -1897,6 +1987,8 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 scale_min=payload.scale_min,
                 scale_max=payload.scale_max,
                 experiment_uri=explicit_exp,
+                scope={"org": judge_org} if judge_org else None,
+                credential_refs=judge_cred_refs,
             )
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
             raise HTTPException(status_code=400, detail=str(exc)) from exc

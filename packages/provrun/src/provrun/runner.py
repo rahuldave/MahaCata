@@ -41,6 +41,7 @@ from typing import Any, Literal
 
 from provcat import Catalog, ProvcatError, UriError, parse
 from provevi import (
+    AppNotFound,
     EvidenceStore,
     ProfilePolicy,
     ProveviError,
@@ -51,7 +52,7 @@ from provevi import (
 from provevi.profiles import _check_model_uri_preread
 from provevi.telemetry import TelemetryPolicy
 
-from .access import AccessDenied, Broker, Grant, ResourceBroker, RunScope, StubBroker
+from .access import AccessDenied, Broker, Grant, ResourceBroker, RunScope, StubBroker, check_mcp_uri
 from .backends import Backend, RunResult, load_backend
 from . import otel
 from .context import Bundle, RunContext, bundle_scope_for, check_segment, evidence_mode, new_run_id
@@ -150,6 +151,8 @@ async def run_agent(
     agent_sha256: str | None = None,  # Optional SHA-256 of the resolved agent.yaml manifest
     profile: ProfilePolicy | None = None,  # Optional compiled ProfilePolicy enforced before reads and execution
     secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager for model credential_ref leases
+    surface: str | None = None,  # Optional app access surface label (for example react_app, api or cli)
+    external_facing: bool = False,  # Whether this invocation is exposed to external callers
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -213,6 +216,10 @@ async def run_agent(
         raise RunSettingError(f"profile must be a ProfilePolicy; got {type(profile).__name__}")
     if secrets_manager is not None and not isinstance(secrets_manager, SecretsManager):
         raise RunSettingError(f"secrets_manager must be a SecretsManager; got {type(secrets_manager).__name__}")
+    if surface is not None:
+        if not isinstance(surface, str) or not surface.strip():
+            raise RunSettingError("surface must be a non-empty string")
+        surface = surface.strip()
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -257,6 +264,8 @@ async def run_agent(
                 agent_sha256=agent_sha256,
                 profile=profile,
                 secrets_manager=secrets_manager,
+                surface=surface,
+                external_facing=external_facing,
             )
     finally:
         if tel.routes is not None:
@@ -347,14 +356,18 @@ class _ProfileBoundBroker(Broker):
         return Grant(f"grant-{secrets.token_hex(6)}", uri, mode, "deny", reason, None, "profile_policy")
 
     def decide(self, ctx: RunContext | RunScope, uri: str, mode: str, purpose: str) -> Grant:
-        """Enforce ProfilePolicy scheme and model pre-read rules before delegating to inner."""
-        if self.profile is not None:
+        """Enforce MCP URI invariants and ProfilePolicy scheme/model pre-read rules before delegating to inner."""
+        try:
+            u = parse(uri)
+        except UriError as exc:
+            return self._deny(uri, mode, f"invalid URI: {exc}")
+        if u.scheme == "mcp":
+            mcp_err = check_mcp_uri(u, ctx, self.profile)
+            if mcp_err is not None:
+                return self._deny(uri, mode, mcp_err)
+        elif self.profile is not None:
             try:
-                u = parse(uri)
-            except UriError as exc:
-                return self._deny(uri, mode, f"invalid URI: {exc}")
-            try:
-                self.profile.check_uri_scheme(u.scheme, mcp_server=u.authority if u.scheme == "mcp" else None)
+                self.profile.check_uri_scheme(u.scheme)
                 if u.scheme == "model":
                     _check_model_uri_preread(self.profile, uri)
             except ProveviError as exc:
@@ -444,6 +457,138 @@ class _ProfileBoundBroker(Broker):
         ), None
 
 
+def _canon_uri(uri: str) -> str:
+    """Canonicalize a URI string via provcat.parse(), falling back to stripped input."""
+    try:
+        return str(parse(uri))
+    except UriError:
+        return uri.strip()
+
+
+def _canon_uri_base(uri: str) -> str:
+    """Canonicalize a URI string without its selector and trailing slash."""
+    try:
+        return str(parse(uri).without_selector()).rstrip("/")
+    except UriError:
+        return uri.split("?", 1)[0].rstrip("/")
+
+
+def validate_app_runtime(
+    app_record: Any,  # Catalog AppRecord loaded via provevi.read_app
+    *,
+    env: str,  # Execution environment (dev, staging, prod)
+    mode: str | None = None,  # Optional explicit evidence mode override ("strict" or "lenient")
+    experiment: str | None = None,  # Explicit experiment URI passed by caller (None inherits default)
+    project_default_experiment: str | None = None,  # Optional fallback default_experiment from owning project
+    profile_pin: str | None = None,  # Explicit profile_pin passed by caller (None inherits app.profile_pin)
+    profile: ProfilePolicy | None = None,  # Optional explicit ProfilePolicy passed alongside profile_pin
+    surface: str | None = None,  # Access surface label (for example react_app, api, cli)
+) -> str | None:  # Canonical effective profile_pin after app inheritance and validation
+    """Validate app status, surface, profile_pin/profile_uri binding and experiment allowlist."""
+    app_manifest = app_record.app
+    if app_manifest.status in {"paused", "retired"}:
+        raise RunSettingError(f"app {app_record.uri} has status {app_manifest.status!r} and cannot accept runs")
+    if app_manifest.status == "draft" and env != "dev":
+        raise RunSettingError(f"app {app_record.uri} has status 'draft' and is allowed only in dev, not {env!r}")
+    if app_manifest.surfaces:
+        if surface is None:
+            raise RunSettingError(
+                f"app {app_record.uri} declares surfaces {list(app_manifest.surfaces)}; pass an explicit surface"
+            )
+        if surface not in app_manifest.surfaces:
+            raise RunSettingError(
+                f"app {app_record.uri} does not allow surface {surface!r}; allowed: {list(app_manifest.surfaces)}"
+            )
+
+    app_pin = _canon_uri(app_manifest.profile_pin) if app_manifest.profile_pin else None
+    req_pin = _canon_uri(profile_pin) if profile_pin else None
+    if app_pin is not None:
+        if req_pin is None:
+            req_pin = app_pin
+        elif req_pin != app_pin:
+            raise RunSettingError(
+                f"profile_pin {profile_pin!r} does not match app {app_record.uri} "
+                f"profile_pin {app_manifest.profile_pin!r}"
+            )
+        if profile is not None and profile.profile_pin is not None and _canon_uri(profile.profile_pin) != app_pin:
+            raise RunSettingError(
+                f"profile.profile_pin {profile.profile_pin!r} does not match app profile_pin {app_pin!r}"
+            )
+    elif app_manifest.profile_uri:
+        if evidence_mode(env, None) == "strict" or evidence_mode(env, mode) == "strict":
+            raise RunSettingError(
+                f"app {app_record.uri} binds profile_uri {app_manifest.profile_uri!r} "
+                "without a committed profile_pin in strict mode"
+            )
+        if req_pin is not None and _canon_uri_base(req_pin) != _canon_uri_base(app_manifest.profile_uri):
+            raise RunSettingError(
+                f"profile_pin {profile_pin!r} does not match app {app_record.uri} "
+                f"profile_uri {app_manifest.profile_uri!r}"
+            )
+
+    allowed_exps: dict[str, set[str | None]] = {}
+    for raw_u in (
+        app_manifest.default_experiment,
+        *app_manifest.canary_experiments,
+        *app_manifest.experiments,
+    ):
+        if not isinstance(raw_u, str) or not raw_u.strip():
+            continue
+        try:
+            pu = parse(raw_u.strip())
+            base = str(pu.without_selector()).rstrip("/")
+            sel_str = str(pu.selector) if pu.selector is not None else None
+        except UriError:
+            base = raw_u.split("?", 1)[0].rstrip("/")
+            sel_str = None
+        allowed_exps.setdefault(base, set()).add(sel_str)
+
+    effective_exp = (
+        experiment if experiment is not None else (app_manifest.default_experiment or project_default_experiment)
+    )
+    if effective_exp is not None and allowed_exps:
+        try:
+            exp_u = parse(effective_exp.strip())
+        except UriError as exc:
+            raise RunSettingError(f"experiment {effective_exp!r} is not a valid URI: {exc}") from exc
+        exp_base = str(exp_u.without_selector()).rstrip("/")
+        if exp_base not in allowed_exps:
+            raise RunSettingError(
+                f"experiment {effective_exp!r} is not linked to app {app_record.uri}; allowed: {sorted(allowed_exps)}"
+            )
+        if exp_u.selector is not None:
+            exp_sel = str(exp_u.selector)
+            listed_sels = allowed_exps[exp_base]
+            is_valid_commit = exp_u.selector.kind == "commit" and _COMMIT_ID.fullmatch(exp_u.selector.value) is not None
+            if exp_sel not in listed_sels and not is_valid_commit:
+                raise RunSettingError(
+                    f"experiment {effective_exp!r} uses disallowed moving selector '?at={exp_sel}' "
+                    f"for app {app_record.uri}"
+                )
+    return req_pin
+
+
+def _check_policy_surfaces(
+    policies: list[ProfilePolicy],
+    surface: str | None,
+    *,
+    external_facing: bool = False,
+) -> None:
+    """Enforce ProfilePolicy surface allowlists and external_facing_allowed across active policies."""
+    for pol in policies:
+        if surface is not None:
+            pol.check_surface(surface, external_facing=external_facing)
+        else:
+            if pol.allowed_surface_types:
+                raise ProveviError(
+                    f"profile policy requires an explicit surface; allowed: {list(pol.allowed_surface_types)}"
+                )
+            if external_facing and not pol.external_facing_allowed:
+                raise ProveviError(
+                    "profile policy forbids external-facing invocations (surfaces.external_facing_allowed is false)"
+                )
+
+
 async def _run_agent(
     agent: AgentSpec,
     tel: Telemetry,
@@ -476,6 +621,8 @@ async def _run_agent(
     agent_sha256=None,
     profile: ProfilePolicy | None = None,
     secrets_manager: SecretsManager | None = None,
+    surface: str | None = None,
+    external_facing: bool = False,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -549,8 +696,81 @@ async def _run_agent(
         broker = _ProfileBoundBroker(broker, eff_profile, secrets_manager=secrets_manager)
 
     try:
+        # 0. Authorize and resolve project:// and app:// BEFORE profile_pin so apps inherit profile_pin and invariants.
+        project_record = None
+        app_record = None
+        app_instance_uri = None
+        if project is not None:
+            proj_grant = await _decide_early_uri(broker, scope, project, "pinned_read", "project")
+            early_grants.append((proj_grant, "project"))
+            if not proj_grant.granted:
+                early_denied = True
+        if not early_denied and app is not None:
+            app_grant = await _decide_early_uri(broker, scope, app, "pinned_read", "app")
+            early_grants.append((app_grant, "app"))
+            if not app_grant.granted:
+                early_denied = True
+        if not early_denied and (project is not None or app is not None):
+
+            def _authorize_derived_project(derived_uri: str) -> None:
+                """Authorize a derived project:// URI through the broker before reading it."""
+                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
+                    broker.allow.extend(_own_resource_uri(derived_uri))
+                d_grant = _decide_early_uri_sync(broker, scope, derived_uri, "pinned_read", "project")
+                early_grants.append((d_grant, "project"))
+                if not d_grant.granted:
+                    raise AccessDenied(d_grant)
+
+            try:
+                project_record, app_record, app_instance_uri = await _off_loop(
+                    functools.partial(
+                        _resolve_project_and_app,
+                        catalog,
+                        project,
+                        app,
+                        on_derived_project=_authorize_derived_project,
+                    )
+                )
+            except AccessDenied:
+                early_denied = True
+
+        if not early_denied and app_record is not None:
+            had_pin = profile_pin is not None
+            profile_pin = validate_app_runtime(
+                app_record,
+                env=env,
+                mode=mode,
+                experiment=experiment,
+                project_default_experiment=(
+                    project_record.project.default_experiment if project_record is not None else None
+                ),
+                profile_pin=profile_pin,
+                profile=profile,
+                surface=surface,
+            )
+            if not had_pin and profile_pin is not None and broker_is_default:
+                upgraded_allow = (
+                    list(allow or [])
+                    + [u for i in agent.inputs for u in _own_resource_uri(i.uri)]
+                    + [u for s in agent.skills for u in _own_resource_uri(s)]
+                    + _own_experiment(experiment)
+                    + _own_resource_uri(profile_pin)
+                    + _own_resource_uri(project)
+                    + _own_resource_uri(app)
+                    + (_own_resource_uri(project_record.uri) if project_record is not None else [])
+                    + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
+                    + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
+                    + (_own_resource_uri(agent.prompt) if agent.prompt.startswith("prompt://") else [])
+                )
+                broker = ResourceBroker(
+                    upgraded_allow,
+                    physical_schemes=catalog.stores.keys(),
+                    profile=profile,
+                    secrets_manager=secrets_manager,
+                )
+
         # 1. Authorize profile:// before reading and compiling the profile chain.
-        if profile_pin is not None:
+        if not early_denied and profile_pin is not None:
             prof_grant = await _decide_early_uri(broker, scope, profile_pin, "pinned_read", "profile")
             early_grants.append((prof_grant, "profile"))
             if not prof_grant.granted:
@@ -613,6 +833,10 @@ async def _run_agent(
                     pol.check_limits(agent.limits)
                 except ProveviError as e:
                     raise RunSettingError(str(e)) from e
+            try:
+                _check_policy_surfaces(active_policies, surface, external_facing=external_facing)
+            except ProveviError as e:
+                raise RunSettingError(str(e)) from e
             for tool_name in agent.tools:
                 if isinstance(broker, (ResourceBroker, _ProfileBoundBroker)):
                     t_grant = broker.authorize_tool(scope, tool_name)
@@ -715,44 +939,8 @@ async def _run_agent(
             extra_meta["agent_pinned"] = agent_pinned
         if agent_sha256:
             extra_meta["agent_sha256"] = agent_sha256
-
-        # 4. Authorize project:// and app:// before reading manifests from catalog.
-        project_record = None
-        app_record = None
-        app_instance_uri = None
-        if not early_denied and project is not None:
-            proj_grant = await _decide_early_uri(broker, scope, project, "pinned_read", "project")
-            early_grants.append((proj_grant, "project"))
-            if not proj_grant.granted:
-                early_denied = True
-        if not early_denied and app is not None:
-            app_grant = await _decide_early_uri(broker, scope, app, "pinned_read", "app")
-            early_grants.append((app_grant, "app"))
-            if not app_grant.granted:
-                early_denied = True
-        if not early_denied and (project is not None or app is not None):
-
-            def _authorize_derived_project(derived_uri: str) -> None:
-                """Authorize a derived project:// URI through the broker before reading it."""
-                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
-                    broker.allow.extend(_own_resource_uri(derived_uri))
-                d_grant = _decide_early_uri_sync(broker, scope, derived_uri, "pinned_read", "project")
-                early_grants.append((d_grant, "project"))
-                if not d_grant.granted:
-                    raise AccessDenied(d_grant)
-
-            try:
-                project_record, app_record, app_instance_uri = await _off_loop(
-                    functools.partial(
-                        _resolve_project_and_app,
-                        catalog,
-                        project,
-                        app,
-                        on_derived_project=_authorize_derived_project,
-                    )
-                )
-            except AccessDenied:
-                early_denied = True
+        if surface is not None:
+            extra_meta["surface"] = surface
 
         # 4b. Resolve experiment: explicit -> app default -> project default -> default project/experiment.
         if not early_denied and experiment is None:
@@ -874,6 +1062,7 @@ async def _run_agent(
                 feed.writer = ctx.recorder.writer
                 ctx.on_text = feed.text
             tel.attach(ctx.recorder, trace.get("trace_id"))
+            lease_env = {k: v for lease in active_leases for k, v in lease.env_vars.items()}
             outcome, error = await _steps(
                 ctx,
                 exec_agent,
@@ -881,6 +1070,7 @@ async def _run_agent(
                 backend,
                 early_grants,
                 cancelled_opening=cancelled,
+                lease_env=lease_env,
             )
             if error is not None:
                 root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
@@ -930,8 +1120,10 @@ def _resolve_project_and_app(
             raise RunSettingError(f"app {canon_app} belongs to project {derived_project}, not {canon_project}")
         try:
             app_record = read_app(catalog, canon_app)
-        except (ProveviError, ProvcatError):
+        except AppNotFound:
             app_record = None
+        except (ProveviError, ProvcatError) as e:
+            raise RunSettingError(f"invalid app manifest for {canon_app}: {e}") from e
         return project_record, app_record, canon_app
 
     if app is None:
@@ -950,8 +1142,10 @@ def _resolve_project_and_app(
         raise RunSettingError(f"cannot read the project {derived_project} for app {canon_app}: {e}") from e
     try:
         app_record = read_app(catalog, canon_app)
-    except (ProveviError, ProvcatError):
+    except AppNotFound:
         app_record = None
+    except (ProveviError, ProvcatError) as e:
+        raise RunSettingError(f"invalid app manifest for {canon_app}: {e}") from e
     return project_record, app_record, canon_app
 
 
@@ -1123,6 +1317,7 @@ async def _steps(
     early_grants: list[tuple[Grant, str]] | None = None,
     *,
     cancelled_opening: bool = False,
+    lease_env: dict[str, str] | None = None,
 ) -> tuple[RunOutcome, BaseException | None]:
     """Run staging, backend execution, verification, output collection, and run sealing."""
     stager = stager or LocalBindStager()
@@ -1139,6 +1334,8 @@ async def _steps(
         snapshots = await _off_loop(_snapshots, ctx, agent)
         skill_snapshots = await _off_loop(_skill_snapshots, ctx, agent)
         run = await _off_loop(stager.stage, ctx, snapshots)
+        if lease_env:
+            run.env.update(lease_env)
         if skill_snapshots:
             skill_stager = stager if isinstance(stager, LocalBindStager) else LocalBindStager()
             await _off_loop(skill_stager.stage_skills, ctx, run, skill_snapshots)

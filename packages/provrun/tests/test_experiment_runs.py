@@ -861,7 +861,7 @@ def test_app_default_experiment_precedence_and_app_sha256(tmp_path, docs, catalo
     app_rec = write_app(
         cat,
         app_uri,
-        AppManifest(name="Fin Chat", default_experiment=app_exp),
+        AppManifest(name="Fin Chat", default_experiment=app_exp, experiments=(explicit_exp,)),
     )
 
     store = SqliteStore(tmp_path / "app-prec.db")

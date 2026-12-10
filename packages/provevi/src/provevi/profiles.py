@@ -31,6 +31,7 @@ __all__ = [
     "ProfilePolicy",
     "ProfileResolution",
     "compile_profile_policy",
+    "convert_wrapped_profile",
     "read_profile",
     "read_profile_chain",
     "resolve_profile",
@@ -92,6 +93,24 @@ def _canonical_profile_uri(uri: str) -> str:
     return str(parsed)
 
 
+_MAPPING_SECTIONS = frozenset(
+    {
+        "inheritance",
+        "surfaces",
+        "authority",
+        "data",
+        "access",
+        "tools",
+        "execution",
+        "sandbox",
+        "human_in_loop",
+        "evidence",
+        "telemetry",
+    }
+)
+_EXTERNAL_SURFACE_TYPES = frozenset({"public_web", "public_api", "external_web", "external_api"})
+
+
 def _validate_profile_doc(doc: Any, where: str) -> dict[str, Any]:
     """Check that doc is a valid profile mapping with known top-level sections."""
     if not isinstance(doc, Mapping):
@@ -99,10 +118,12 @@ def _validate_profile_doc(doc: Any, where: str) -> dict[str, Any]:
     unknown = sorted(set(doc) - _ALLOWED_TOP_KEYS, key=str)
     if unknown:
         raise ProveviError(f"{where}: unknown profile sections: {', '.join(map(str, unknown))}")
+    for sec in _MAPPING_SECTIONS:
+        sec_val = doc.get(sec)
+        if sec_val is not None and not isinstance(sec_val, Mapping):
+            raise ProveviError(f"{where}: {sec} must be a mapping")
     inh = doc.get("inheritance")
     if inh is not None:
-        if not isinstance(inh, Mapping):
-            raise ProveviError(f"{where}: inheritance must be a mapping")
         parent = inh.get("parent")
         if parent is not None:
             if not isinstance(parent, str) or not parent.strip():
@@ -208,6 +229,7 @@ def _check_control_loosening(
                 warnings.append(f"{dotted} raised from {p_cap!r} to {r_cap!r}")
 
     allowlist_paths = (
+        ("surfaces", "allowed_surface_types"),
         ("tools", "allowed_tools"),
         ("execution", "allowed_models"),
         ("execution", "allowed_backends"),
@@ -502,7 +524,9 @@ class ProfilePolicy:
     allowed_backends: tuple[str, ...] = ()  # Non-empty allowlist of permitted backend names
     allowed_schemes: tuple[str, ...] = ()  # Non-empty allowlist of permitted URI schemes
     denied_schemes: tuple[str, ...] = ()  # Denylist of forbidden URI schemes
-    allowed_mcp_servers: tuple[str, ...] = ()  # Non-empty allowlist of permitted mcp:// authorities
+    allowed_mcp_servers: tuple[str, ...] = ()  # Non-empty allowlist of permitted mcp:// server names or URIs
+    allowed_surface_types: tuple[str, ...] = ()  # Non-empty allowlist of permitted app surface types
+    external_facing_allowed: bool = True  # Allow external-facing web or API surfaces
     max_timeout: float | None = None  # Maximum allowed agent timeout in seconds
     max_request_limit: int | None = None  # Maximum allowed agent request_limit
     profile_pin: str | None = None  # Pinned profile:// URI this policy came from
@@ -587,9 +611,10 @@ class ProfilePolicy:
         self,
         scheme: str,  # URI scheme such as data, file, s3 or mcp
         *,
-        mcp_server: str | None = None,  # Optional mcp:// server authority name
+        mcp_server: str | None = None,  # Optional mcp:// server name segment
+        mcp_uri: str | None = None,  # Optional canonical mcp://org/domain/env/name URI
     ) -> None:  # Nothing; raises ProveviError if scheme or mcp_server is forbidden
-        """Verify that a URI scheme and optional MCP server authority satisfy profile access rules."""
+        """Verify that a URI scheme and optional MCP server satisfy profile access rules."""
         clean = scheme.strip().lower()
         denied = {s.strip().lower() for s in self.denied_schemes}
         allowed = {s.strip().lower() for s in self.allowed_schemes}
@@ -598,10 +623,34 @@ class ProfilePolicy:
         if allowed and clean not in allowed:
             raise ProveviError(f"profile policy forbids URI scheme {clean!r}; allowed: {sorted(allowed)}")
         if clean == "mcp" and self.allowed_mcp_servers:
-            if not mcp_server or mcp_server not in self.allowed_mcp_servers:
+            allowed_norm = {s.strip().rstrip("/").lower() for s in self.allowed_mcp_servers if isinstance(s, str)}
+            srv_norm = mcp_server.strip().lower() if isinstance(mcp_server, str) and mcp_server.strip() else None
+            uri_norm = mcp_uri.strip().rstrip("/").lower() if isinstance(mcp_uri, str) and mcp_uri.strip() else None
+            matched = (srv_norm is not None and srv_norm in allowed_norm) or (
+                uri_norm is not None and uri_norm in allowed_norm
+            )
+            if not matched:
                 raise ProveviError(
                     f"profile policy forbids mcp server {mcp_server!r}; allowed: {list(self.allowed_mcp_servers)}"
                 )
+
+    def check_surface(
+        self,
+        surface: str,  # App surface type such as react_app, api, cli or internal_ui
+        *,
+        external_facing: bool = False,  # Whether this surface is exposed to external callers
+    ) -> None:  # Nothing; raises ProveviError if the surface is forbidden
+        """Verify that an app surface type satisfies surface allowlist and external-facing controls."""
+        clean = surface.strip()
+        if not clean:
+            raise ProveviError("surface must be a non-empty string")
+        if self.allowed_surface_types and clean not in self.allowed_surface_types:
+            raise ProveviError(f"profile policy forbids surface {clean!r}; allowed: {list(self.allowed_surface_types)}")
+        is_external = external_facing or (clean.lower() in _EXTERNAL_SURFACE_TYPES)
+        if is_external and not self.external_facing_allowed:
+            raise ProveviError(
+                f"profile policy forbids external-facing surface {clean!r} (surfaces.external_facing_allowed is false)"
+            )
 
     def check_limits(
         self,
@@ -643,6 +692,8 @@ class ProfilePolicy:
             "allowed_schemes": list(self.allowed_schemes),
             "denied_schemes": list(self.denied_schemes),
             "allowed_mcp_servers": list(self.allowed_mcp_servers),
+            "allowed_surface_types": list(self.allowed_surface_types),
+            "external_facing_allowed": self.external_facing_allowed,
             "max_timeout": self.max_timeout,
             "max_request_limit": self.max_request_limit,
             "profile_pin": self.profile_pin,
@@ -709,6 +760,8 @@ def compile_profile_policy(
         allowed_schemes=allowed_schemes,
         denied_schemes=denied_schemes,
         allowed_mcp_servers=_as_str_tuple(doc, ("access", "allowed_mcp_servers")),
+        allowed_surface_types=_as_str_tuple(doc, ("surfaces", "allowed_surface_types")),
+        external_facing_allowed=_as_bool_opt(doc, ("surfaces", "external_facing_allowed"), True),
         max_timeout=_as_pos_float_opt(doc, ("execution", "max_timeout")),
         max_request_limit=_as_pos_int_opt(doc, ("execution", "max_request_limit")),
         profile_pin=eff_pin,
@@ -869,3 +922,81 @@ def write_profile(
             fh.write(raw_bytes)
     pinned = txn.committed_uri or clean_folder
     return pinned, digest
+
+
+_WRAPPER_META_KEYS = frozenset({"value", "type", "description", "allowed_values", "required", "default", "notes"})
+
+
+def _check_wrapper_type(val: Any, type_name: Any, path: str) -> None:
+    """Validate an unwrapped leaf value against a wrapper's declared type name."""
+    if not isinstance(type_name, str) or not type_name.strip():
+        return
+    t = type_name.strip().lower()
+    checks: dict[str, bool] = {
+        "string": isinstance(val, str),
+        "str": isinstance(val, str),
+        "boolean": isinstance(val, bool),
+        "bool": isinstance(val, bool),
+        "integer": isinstance(val, int) and not isinstance(val, bool),
+        "int": isinstance(val, int) and not isinstance(val, bool),
+        "number": isinstance(val, (int, float)) and not isinstance(val, bool),
+        "float": isinstance(val, (int, float)) and not isinstance(val, bool),
+        "list": isinstance(val, list),
+        "array": isinstance(val, list),
+        "object": isinstance(val, Mapping),
+        "dict": isinstance(val, Mapping),
+        "mapping": isinstance(val, Mapping),
+    }
+    if t in checks and not checks[t]:
+        raise ProveviError(f"{path}: value {val!r} does not match declared wrapper type {type_name!r}")
+
+
+def _unwrap_leaf(node: Any, path: str) -> Any:
+    """Recursively unwrap and validate typed ``{value, type, ...}`` profile leaf wrappers."""
+    if isinstance(node, Mapping):
+        keys = set(node.keys())
+        if "value" in keys:
+            extra = sorted(keys - _WRAPPER_META_KEYS, key=str)
+            if extra:
+                raise ProveviError(f"{path}: wrapped profile field has unknown metadata keys: {', '.join(extra)}")
+            raw_val = node["value"]
+            if raw_val is None and "default" in node and node["default"] is not None:
+                raw_val = node["default"]
+            if node.get("required") is True and raw_val is None:
+                raise ProveviError(f"{path}: required profile field is missing a value")
+            unwrapped = _unwrap_leaf(raw_val, path)
+            if unwrapped is not None:
+                _check_wrapper_type(unwrapped, node.get("type"), path)
+                allowed = node.get("allowed_values")
+                if isinstance(allowed, list) and allowed:
+                    if isinstance(unwrapped, list):
+                        bad = [item for item in unwrapped if item not in allowed]
+                        if bad:
+                            raise ProveviError(f"{path}: value(s) {bad!r} not in allowed_values {allowed!r}")
+                    elif unwrapped not in allowed:
+                        raise ProveviError(f"{path}: value {unwrapped!r} not in allowed_values {allowed!r}")
+            return unwrapped
+        return {k: _unwrap_leaf(v, f"{path}.{k}") for k, v in node.items()}
+    if isinstance(node, list):
+        return [_unwrap_leaf(item, f"{path}[{idx}]") for idx, item in enumerate(node)]
+    return copy.deepcopy(node)
+
+
+def convert_wrapped_profile(
+    doc: Mapping[str, Any],  # External profile document using typed {value, type, ...} leaf wrappers
+    *,
+    where: str = "wrapped profile",  # Label included in validation error messages
+) -> tuple[dict[str, Any], tuple[str, ...]]:  # (flat_profile_doc, dropped_section_warnings)
+    """Convert a typed-wrapper profile mapping into MahaCata's flat ``profile.yaml`` schema."""
+    if not isinstance(doc, Mapping):
+        raise ProveviError(f"{where}: profile document must be a mapping")
+    flat: dict[str, Any] = {}
+    warnings: list[str] = []
+    for key, val in doc.items():
+        if key not in _ALLOWED_TOP_KEYS:
+            warnings.append(f"dropped unsupported top-level section {key!r}")
+            continue
+        flat[key] = _unwrap_leaf(val, f"{where}.{key}")
+    validated = _validate_profile_doc(flat, where)
+    compile_profile_policy(validated)
+    return validated, tuple(warnings)

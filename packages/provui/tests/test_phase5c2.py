@@ -331,7 +331,7 @@ def test_projects_apps_profiles_and_noun_apis(env5c2):
             "spec": {
                 "inheritance": {"parent": base_prof, "override_policy": "additive"},
                 "metadata": {"name": "child"},
-                "surfaces": ["web"],
+                "surfaces": {"allowed_surface_types": ["web"]},
             },
             "message": "seed child profile",
         },

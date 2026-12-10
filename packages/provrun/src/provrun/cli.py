@@ -318,11 +318,14 @@ def cmd_run(args) -> int:
     )
 
     if args.isolated:
+        from .models import collect_model_credential_refs
+
+        cred_refs = tuple(collect_model_credential_refs(catalog, [rf.agent.model]))
         plan = ExecutionPlan(
             kind="single_run",
             run_settings=rf.settings,
             nodes=(node,),
-            runtime_config=RuntimeConfig(topology="subprocess"),
+            runtime_config=RuntimeConfig(topology="subprocess", credential_refs=cred_refs),
             requested_by=rf.settings.actor,
             payload={
                 "run_file": _run_file_to_payload_dict(rf),
@@ -428,12 +431,21 @@ def cmd_sweep(args) -> int:
     )
 
     if args.isolated:
+        from .models import collect_model_credential_refs
+
         sweep_doc = load_yaml(Path(args.sweepfile).read_text(encoding="utf-8"))
+        cred_refs = tuple(
+            collect_model_credential_refs(
+                catalog,
+                [s.model for s in spec.setups],
+                [s.agent for s in spec.setups if not s.model.strip()],
+            )
+        )
         plan = ExecutionPlan(
             kind="dag_sweep",
             run_settings=spec.settings,
             nodes=nodes,
-            runtime_config=RuntimeConfig(topology="subprocess"),
+            runtime_config=RuntimeConfig(topology="subprocess", credential_refs=cred_refs),
             requested_by=spec.settings.actor,
             max_parallel=args.max_parallel,
             payload={

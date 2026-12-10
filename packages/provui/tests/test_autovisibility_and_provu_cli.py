@@ -605,12 +605,12 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
     source = YamlConfig(cfg_path)
     cat = Catalog(source.load(None), cache_root=tmp_path / "cache")
     prof_uri = "profile://acme/finance/dev/strict-tier"
-    # Write a profile file on disk so confinement checks pass.
-    p_dir = profiles_root / "acme" / "finance" / "dev" / "strict-tier"
-    p_dir.mkdir(parents=True)
-    (p_dir / "profile.yaml").write_text("name: strict-tier\nauthority_level: L2\n", encoding="utf-8")
-    _ = cat
-    _ = write_profile
+    pin_uri, _ = write_profile(
+        cat,
+        prof_uri,
+        {"metadata": {"name": "strict-tier"}, "authority": {"default_level": "L2_RECOMMEND"}},
+        message="seed strict-tier profile",
+    )
 
     store = SqliteStore(tmp_path / "evidence.db", create=True)
     exec_store = ExecutionStore(tmp_path / "executions.db")
@@ -630,7 +630,6 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
         evidence_store=store,
         job_supervisor=sup,
     )
-    pin_uri = f"{prof_uri}?at=commit:abc123"
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         # 1. Dry-run and enqueue single run with profile_pin
@@ -1331,6 +1330,9 @@ async def test_profile_pin_conflict_rejected_and_profile_yaml_acl(
         encoding="utf-8",
     )
     source = YamlConfig(cfg_path)
+    cat = Catalog(source.load(None), cache_root=tmp_path / "cache")
+    p1, _ = write_profile(cat, "profile://acme/finance/dev/p1", {"metadata": {"name": "p1"}}, message="seed p1")
+    p2, _ = write_profile(cat, "profile://acme/finance/dev/p2", {"metadata": {"name": "p2"}}, message="seed p2")
     store = SqliteStore(tmp_path / "evidence.db", create=True)
     sup = JobSupervisor(
         ExecutionStore(tmp_path / "executions.db"),
@@ -1341,9 +1343,6 @@ async def test_profile_pin_conflict_rejected_and_profile_yaml_acl(
         runs_root=tmp_path / "runs",
     )
     monkeypatch.setattr(sup, "dispatch", lambda: None)
-
-    p1 = "profile://acme/finance/dev/p1?at=commit:111"
-    p2 = "profile://acme/finance/dev/p2?at=commit:222"
 
     app = create_app(auth_provider=provider, catalog_source=source, evidence_store=store, job_supervisor=sup)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:

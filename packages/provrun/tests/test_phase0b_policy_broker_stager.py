@@ -217,8 +217,11 @@ def test_resource_broker_unit_decisions_and_model_leases(monkeypatch: pytest.Mon
         allow=[
             "dataset://acme/fin/dev/",
             "model://acme/fin/dev/m1",
+            "mcp://acme/fin/dev/github",
+            "mcp://acme/fin/dev/slack",
+            "mcp://other/fin/dev/github",
+            "mcp://acme/fin/prod/github",
             "mcp://github/repos",
-            "mcp://slack/channels",
             "file:///tmp/dev.txt",
             "s3://bucket/key",
             "dataset://acme/fin/dev/exact.txt?at=branch:main",
@@ -257,11 +260,14 @@ def test_resource_broker_unit_decisions_and_model_leases(monkeypatch: pytest.Mon
     assert not short_broker.decide(dev_scope, "dataset://other/fin/dev/x", "pinned_read", "test").granted
     assert not short_broker.decide(dev_scope, "dataset://acme/fin/prod/x", "pinned_read", "test").granted
 
-    # MCP server checks and mode enforcement
-    assert broker.decide(dev_scope, "mcp://github/repos", "api", "mcp").granted
-    assert broker.decide(dev_scope, "mcp://github/repos", "retrieval", "mcp").granted
-    assert not broker.decide(dev_scope, "mcp://github/repos", "mounted_snapshot", "mcp").granted
-    assert not broker.decide(dev_scope, "mcp://slack/channels", "api", "mcp").granted
+    # MCP server checks, org/env scoping, and mode enforcement
+    assert broker.decide(dev_scope, "mcp://acme/fin/dev/github", "api", "mcp").granted
+    assert broker.decide(dev_scope, "mcp://acme/fin/dev/github", "retrieval", "mcp").granted
+    assert not broker.decide(dev_scope, "mcp://acme/fin/dev/github", "mounted_snapshot", "mcp").granted
+    assert not broker.decide(dev_scope, "mcp://acme/fin/dev/slack", "api", "mcp").granted
+    assert not broker.decide(dev_scope, "mcp://other/fin/dev/github", "api", "mcp").granted
+    assert not broker.decide(dev_scope, "mcp://acme/fin/prod/github", "api", "mcp").granted
+    assert not broker.decide(dev_scope, "mcp://github/repos", "api", "mcp").granted
 
     # Tool authorization
     assert broker.authorize_tool(dev_scope, "grep_file").granted
