@@ -164,6 +164,9 @@ async def run_agent(
     surface: str | None = None,  # Optional app access surface label (for example react_app, api or cli)
     external_facing: bool = False,  # Whether this invocation is exposed to external callers
     session_id: str | None = None,  # Optional multi-turn session identifier grouping related runs
+    runtime: str | None = None,  # Optional execution runtime label (for example in_process, bwrap or single_container)
+    code_pin: str | None = None,  # Optional pinned code+pkg:// URI recorded on run_created
+    image_digest: str | None = None,  # Optional OCI image digest recorded on run_created
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -237,6 +240,15 @@ async def run_agent(
                 f"session_id must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}} without '..'; got {session_id!r}"
             )
         session_id = session_id.strip()
+    for field_name, field_val in (("runtime", runtime), ("code_pin", code_pin), ("image_digest", image_digest)):
+        if field_val is not None and (not isinstance(field_val, str) or not field_val.strip()):
+            raise RunSettingError(f"{field_name} must be a non-empty string")
+    if runtime is not None:
+        runtime = runtime.strip()
+    if code_pin is not None:
+        code_pin = code_pin.strip()
+    if image_digest is not None:
+        image_digest = image_digest.strip()
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -284,6 +296,9 @@ async def run_agent(
                 surface=surface,
                 external_facing=external_facing,
                 session_id=session_id,
+                runtime=runtime,
+                code_pin=code_pin,
+                image_digest=image_digest,
             )
     finally:
         if tel.routes is not None:
@@ -642,6 +657,9 @@ async def _run_agent(
     surface: str | None = None,
     external_facing: bool = False,
     session_id: str | None = None,
+    runtime: str | None = None,
+    code_pin: str | None = None,
+    image_digest: str | None = None,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -1000,6 +1018,12 @@ async def _run_agent(
             extra_meta["surface"] = surface
         if session_id is not None:
             extra_meta["session_id"] = session_id
+        if runtime is not None:
+            extra_meta["runtime"] = runtime
+        if code_pin is not None:
+            extra_meta["code_pin"] = code_pin
+        if image_digest is not None:
+            extra_meta["image_digest"] = image_digest
 
         # 4b. Resolve experiment: explicit -> app default -> project default -> default project/experiment.
         if not early_denied and experiment is None:
@@ -1208,7 +1232,7 @@ def _resolve_project_and_app(
     return project_record, app_record, canon_app
 
 
-_RUN_ID = re.compile(r"run-\d{8}T\d{6}Z-[0-9a-f]{8}(?:\.[a-z0-9_-]{1,64}){0,2}")
+_RUN_ID = re.compile(r"run-\d{8}T\d{6}Z-[0-9a-f]{8}(?:\.[a-z0-9_-]{1,64})*")
 
 
 async def _lineage(
@@ -1396,8 +1420,7 @@ async def _steps(
         if lease_env:
             run.env.update(lease_env)
         if skill_snapshots:
-            skill_stager = stager if isinstance(stager, LocalBindStager) else LocalBindStager()
-            await _off_loop(skill_stager.stage_skills, ctx, run, skill_snapshots)
+            await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
         outcome.result = await backend.run(ctx, agent, run)
         if ctx.telemetry is not None:
             await _off_loop(ctx.telemetry.end)  # the full scan; a strict run with a problem fails here

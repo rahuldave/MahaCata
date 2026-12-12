@@ -279,6 +279,37 @@ class LakefsStore(S3Store):
         self._check_selector(uri)
         return self.pin(uri, cache) if uri.selector is not None else uri
 
+    def issue_presigned_read(
+        self,
+        uri: Uri,  # Physical lakeFS URI of a file (branch, commit, or ?at=ts:TIME)
+        cache: LocalCache,  # Cache used when pinning the ref or timestamp
+        *,
+        expires_seconds: int = 300,  # Lifetime of the presigned URL in seconds (1 to 86400)
+    ) -> str:  # Short-lived presigned GET URL against the pinned lakeFS commit
+        """Pin uri to its immutable lakeFS commit and return a short-lived presigned S3 GET URL."""
+        if (
+            isinstance(expires_seconds, bool)
+            or not isinstance(expires_seconds, int)
+            or not (1 <= expires_seconds <= 86400)
+        ):
+            raise StoreError(f"{uri}: expires_seconds must be an integer between 1 and 86400")
+        self._online(uri)
+        self._check_selector(uri)
+        if len(uri.segments) < 2:
+            raise UriError(f"{uri}: presigned read URLs require a file path under repository/ref/")
+        pinned = self.pin(uri, cache)
+        bucket, key = self.locate(pinned)
+        self._head(pinned, bucket, key)
+        return str(
+            self._call(
+                pinned,
+                "generate_presigned_url",
+                ClientMethod="get_object",
+                Params={"Bucket": bucket, "Key": key},
+                ExpiresIn=expires_seconds,
+            )
+        )
+
     # The Store interface
 
     def _branches(self, uri: Uri) -> list[Entry]:

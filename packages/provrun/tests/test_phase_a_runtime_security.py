@@ -30,7 +30,7 @@ from provrun import (
     AgentSpec,
     DagRunExecutor,
     ExecutionHandle,
-    ExecutionStore,
+    SqliteExecutionStore,
     LocalEnvSecretsManager,
     LocalProcessOrchestrator,
     ResourceBroker,
@@ -1017,7 +1017,7 @@ def test_build_worker_env_worker_secrets_and_launch_claimed(tmp_path: Path) -> N
     auth_file = tmp_path / "auth.json"
     auth_file.write_text("{}", encoding="utf-8")
     sm = _TrackingSM({"LEASED_KEY": "sk-secret-123"}, allowed_auth_roots=[tmp_path])
-    exec_store = ExecutionStore(tmp_path / "executions.db")
+    exec_store = SqliteExecutionStore(tmp_path / "executions.db")
     orch = LocalProcessOrchestrator(
         exec_store, work_dir=tmp_path / "work", secrets_manager=sm, environ={"PATH": os.environ.get("PATH", "")}
     )
@@ -1190,7 +1190,7 @@ def test_build_worker_env_worker_secrets_and_launch_claimed(tmp_path: Path) -> N
     w_ev = tmp_path / "wev.db"
     SqliteStore(w_ev, create=True)
     w_exec_db = tmp_path / "wexec.db"
-    w_store = ExecutionStore(w_exec_db)
+    w_store = SqliteExecutionStore(w_exec_db)
     w_eid = "exec-20260101T000004Z-dddddddd"
     w_store.upsert(
         ExecutionHandle(

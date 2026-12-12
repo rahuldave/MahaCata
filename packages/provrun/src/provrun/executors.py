@@ -32,6 +32,7 @@ from provevi.sqlite import spec_sha256
 from .access import RunScope, StubBroker
 from .context import RunContext, bundle_scope_for, default_runs_root, evidence_mode, new_run_id
 from .errors import RunSettingError
+from .orchestrator import DagNodePlan, ExecutionPlan, Orchestrator, RuntimeConfig
 from .resolve import ProvcatResolver
 from .runner import (
     _RUN_ID,
@@ -192,6 +193,11 @@ class DagRunExecutor(RunExecutor):
         secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for leasing model/MCP credentials
         surface: str | None = None,  # Optional app access surface label (for example react_app, api or cli)
         external_facing: bool = False,  # Whether this sweep invocation is exposed to external callers
+        orchestrator: Orchestrator | None = None,  # Optional Orchestrator scheduling each wavefront cell via submit()
+        runtime_config: RuntimeConfig | None = None,  # Optional RuntimeConfig attached to cell ExecutionPlans
+        runtime: str | None = None,  # Optional runtime label recorded on cell runs and matched by gap-fill
+        code_pin: str | None = None,  # Optional pinned code+pkg:// URI recorded on cell runs and matched by gap-fill
+        image_digest: str | None = None,  # Optional OCI image digest recorded on cell runs and matched by gap-fill
     ) -> None:
         if max_parallel < 1:
             raise RunSettingError(f"max_parallel must be >= 1; got {max_parallel!r}")
@@ -199,6 +205,10 @@ class DagRunExecutor(RunExecutor):
             if not isinstance(surface, str) or not surface.strip():
                 raise RunSettingError("surface must be a non-empty string")
             surface = surface.strip()
+        if orchestrator is not None and not isinstance(orchestrator, Orchestrator):
+            raise RunSettingError(f"orchestrator must be an Orchestrator; got {type(orchestrator).__name__}")
+        if runtime_config is not None and not isinstance(runtime_config, RuntimeConfig):
+            raise RunSettingError(f"runtime_config must be a RuntimeConfig; got {type(runtime_config).__name__}")
         self.spec = spec
         self.catalog = catalog
         self.runs_root = runs_root
@@ -216,6 +226,11 @@ class DagRunExecutor(RunExecutor):
         self.secrets_manager = secrets_manager
         self.surface = surface
         self.external_facing = external_facing
+        self.orchestrator = orchestrator
+        self.runtime_config = runtime_config
+        self.runtime = runtime
+        self.code_pin = code_pin
+        self.image_digest = image_digest
 
     async def execute(self) -> Any:  # SweepResult with coordinator dag_run_id and per-cell results
         """Open a DAG coordinator run, execute topological wavefront cells as child runs, and seal the coordinator."""
@@ -263,16 +278,19 @@ class DagRunExecutor(RunExecutor):
                 profile_pin=eff_profile_pin,
                 surface=self.surface,
             )
+        compiled_profile = None
         if eff_profile_pin is not None:
             from provevi import compile_profile_policy, read_profile_chain
 
             try:
-                pol = compile_profile_policy(
+                compiled_profile = compile_profile_policy(
                     read_profile_chain(eff_catalog, eff_profile_pin), profile_pin=eff_profile_pin
                 )
-                _check_policy_surfaces([pol], self.surface, external_facing=self.external_facing)
+                _check_policy_surfaces([compiled_profile], self.surface, external_facing=self.external_facing)
             except (ProveviError, ProvcatError, OSError) as exc:
                 raise RunSettingError(str(exc)) from exc
+        eff_runtime = self.runtime or (self.runtime_config.topology if self.runtime_config is not None else None)
+        eff_image_digest = self.image_digest or (self.runtime_config.image if self.runtime_config is not None else None)
         eff_exp = spec.experiment
         if eff_exp is None and app_record is not None and app_record.app.default_experiment is not None:
             eff_exp = app_record.app.default_experiment
@@ -673,6 +691,9 @@ class DagRunExecutor(RunExecutor):
                         agent_spec=agent_spec,
                         expected_agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
                         expected_agent_sha=resolved_agent.sha256 if resolved_agent is not None else None,
+                        expected_runtime=eff_runtime,
+                        expected_code_pin=self.code_pin,
+                        expected_image_digest=eff_image_digest,
                     )
 
                 if reused is not None:
@@ -701,7 +722,7 @@ class DagRunExecutor(RunExecutor):
 
                 allow_list = list(spec.settings.allow) + dep_allow
                 child_run_id = make_child_run_id(dag_run_id, setup.name, question.id)
-                outcome = await SingleRunExecutor(
+                single_exec = SingleRunExecutor(
                     agent_spec,
                     catalog=eff_catalog,
                     runs_root=eff_root,
@@ -728,7 +749,133 @@ class DagRunExecutor(RunExecutor):
                     secrets_manager=self.secrets_manager,
                     surface=self.surface,
                     external_facing=self.external_facing,
-                ).execute()
+                    runtime=eff_runtime,
+                    code_pin=self.code_pin,
+                    image_digest=eff_image_digest,
+                )
+                if self.orchestrator is not None:
+                    cfg_src = getattr(eff_catalog, "config_source", None)
+                    cat_cfg_ref: str | None = None
+                    if cfg_src is not None:
+                        src_path = getattr(cfg_src, "path", None)
+                        src_uri = getattr(cfg_src, "uri", None)
+                        if src_path is not None:
+                            cat_cfg_ref = str(src_path)
+                        elif src_uri is not None:
+                            cat_cfg_ref = str(src_uri)
+                    ev_store_ref = (
+                        f"sqlite:///{eff_store.path}"
+                        if isinstance(eff_store, SqliteStore)
+                        else (spec.settings.store if isinstance(spec.settings.store, str) else None)
+                    )
+                    run_block: dict[str, Any] = {
+                        "org": spec.settings.org,
+                        "domain": spec.settings.domain,
+                        "env": spec.settings.env,
+                        "actor": spec.settings.actor,
+                    }
+                    if allow_list:
+                        run_block["allow"] = list(allow_list)
+                    if eff_bundle:
+                        run_block["bundle_scheme"] = eff_bundle
+                    if ev_store_ref:
+                        run_block["store"] = ev_store_ref
+                    if eff_profile_pin:
+                        run_block["profile_pin"] = eff_profile_pin
+                    rf_doc: dict[str, Any] = {"run": run_block, "agent": agent_spec.to_dict()}
+                    if spec.experiment:
+                        rf_doc["experiment"] = spec.experiment
+                    if spec.telemetry:
+                        rf_doc["telemetry"] = spec.telemetry
+                    cell_payload: dict[str, Any] = {
+                        "run_file": rf_doc,
+                        "catalog_config": cat_cfg_ref,
+                        "tenant": getattr(eff_catalog, "tenant", None),
+                        "evidence_store": ev_store_ref,
+                        "runs_root": str(eff_root),
+                        "mode": eff_mode,
+                        "bundle_scheme": eff_bundle,
+                        "policy": str(self.policy) if isinstance(self.policy, (str, Path)) else None,
+                        "project": raw_project,
+                        "app": raw_app,
+                        "profile_pin": eff_profile_pin,
+                        "parent_run": dag_run_id,
+                        "run_id": child_run_id,
+                        "depends_on_runs": dep_run_ids or None,
+                        "agent_uri": resolved_agent.uri if resolved_agent is not None else None,
+                        "agent_pinned": resolved_agent.pinned_uri if resolved_agent is not None else None,
+                        "agent_sha256": resolved_agent.sha256 if resolved_agent is not None else None,
+                        "surface": self.surface,
+                        "external_facing": self.external_facing,
+                        "runtime": eff_runtime,
+                        "code_pin": self.code_pin,
+                        "image_digest": eff_image_digest,
+                    }
+                    cell_plan = ExecutionPlan(
+                        kind="single_run",
+                        run_settings=spec.settings,
+                        nodes=(
+                            DagNodePlan(
+                                node_id=f"{setup.name}:{question.id}",
+                                setup_name=setup.name,
+                                question_id=question.id,
+                                depends_on=tuple(question.depends_on),
+                                inputs=tuple(inp.uri for inp in all_inputs),
+                            ),
+                        ),
+                        profile=compiled_profile,
+                        runtime_config=self.runtime_config or RuntimeConfig(topology="in_process"),
+                        requested_by=spec.settings.actor,
+                        max_parallel=1,
+                        payload=cell_payload,
+                    )
+                    cell_handle = await self.orchestrator.submit(cell_plan, callable_fn=single_exec.execute)
+                    try:
+                        cell_exec_outcome = await self.orchestrator.wait(cell_handle)
+                    except asyncio.CancelledError:
+                        await self.orchestrator.cancel(cell_handle)
+                        raise
+                    res_obj = cell_exec_outcome.result
+                    if isinstance(res_obj, RunOutcome):
+                        outcome = res_obj
+                    elif isinstance(res_obj, dict) and isinstance(res_obj.get("run_id"), str):
+                        r_id = res_obj["run_id"]
+                        r_status = str(res_obj.get("status") or cell_exec_outcome.handle.status)
+                        r_folder = Path(res_obj["folder"]) if res_obj.get("folder") else None
+                        resp_path = _safe_response_path(r_folder)
+                        c_usd = _run_cost_usd(eff_store, r_id)
+                        cell = SweepCellResult(
+                            setup=setup.name,
+                            model=eff_model,
+                            question=question.id,
+                            status=r_status,
+                            run_id=r_id,
+                            skipped=False,
+                            parent_run=dag_run_id,
+                            depends_on_runs=tuple(dep_run_ids),
+                            pinned_bundle=res_obj.get("pinned"),
+                            output_path=str(resp_path) if resp_path is not None else None,
+                            cost_usd=c_usd,
+                            error=res_obj.get("error") or cell_exec_outcome.error,
+                        )
+                        comp_inc = 1 if r_status == "completed" else 0
+                        fail_inc = 0 if r_status == "completed" else 1
+                        return cell, 1, 0, comp_inc, fail_inc, 0, float(c_usd or 0.0)
+                    else:
+                        cell = SweepCellResult(
+                            setup=setup.name,
+                            model=eff_model,
+                            question=question.id,
+                            status="failed",
+                            run_id=cell_exec_outcome.handle.run_ids[0] if cell_exec_outcome.handle.run_ids else None,
+                            skipped=False,
+                            parent_run=dag_run_id,
+                            depends_on_runs=tuple(dep_run_ids),
+                            error=cell_exec_outcome.error or f"execution {cell_exec_outcome.handle.status}",
+                        )
+                        return cell, 1, 0, 0, 1, 0, 0.0
+                else:
+                    outcome = await single_exec.execute()
                 resp_path = _safe_response_path(outcome.folder)
                 c_usd = _run_cost_usd(eff_store, outcome.run_id)
                 cell = SweepCellResult(

@@ -16,7 +16,7 @@ from moto.server import ThreadedMotoServer
 
 from provcat import EmptyConfig, YamlConfig
 from provevi import SqliteStore
-from provrun import ExecutionHandle, ExecutionStore, RunFile, RunSettingError, new_execution_id
+from provrun import ExecutionHandle, ExecutionStore, SqliteExecutionStore, RunFile, RunSettingError, new_execution_id
 from provrun.access import Grant
 from provui import (
     AppConfig,
@@ -167,7 +167,7 @@ def test_job_store_helpers_reconcile_and_config(tmp_path: Path, monkeypatch: pyt
     assert len(lines) == 2 and lines[-1]["type"] == "done" and lines[-1]["status"] == "completed"
 
     # ExecutionStore + JobSupervisor CRUD, validation, log tailing and reconciliation
-    store = ExecutionStore(tmp_path / "executions.db")
+    store = SqliteExecutionStore(tmp_path / "executions.db")
     missing_eid = "exec-20260101T000000Z-00000000"
     with pytest.raises(RunSettingError, match="invalid execution status"):
         store.transition_status(missing_eid, "bogus")
@@ -394,7 +394,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         provider, headers, _ = _make_auth(tmp_path)
         source = YamlConfig(Path(summary["catalog"]), writable=True)
         ev_store = SqliteStore(Path(summary["evidence_db"]), create=False)
-        exec_store = ExecutionStore(tmp_path / "executions.db")
+        exec_store = SqliteExecutionStore(tmp_path / "executions.db")
         supervisor = JobSupervisor(
             exec_store,
             work_dir=tmp_path / "jobs-work",
@@ -1102,7 +1102,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
         asyncio.run(_check())
 
         # 9. In-process worker.main() checks for run + tour (ensures full coverage of worker.py).
-        w_store = ExecutionStore(tmp_path / "worker-inproc.db")
+        w_store = SqliteExecutionStore(tmp_path / "worker-inproc.db")
         w_run = _seed_exec(w_store, kind="single_run", status="running", actor="alice@example.com")
         spec_f = tmp_path / "inproc-spec.json"
         spec_f.write_text(
@@ -1354,7 +1354,7 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     monkeypatch.undo()
 
     # 2. JobSupervisor edge branches: _terminate_pid, _watch_process, shutdown.
-    store = ExecutionStore(tmp_path / "edge-executions.db")
+    store = SqliteExecutionStore(tmp_path / "edge-executions.db")
     sup = JobSupervisor(store, work_dir=tmp_path / "edge-work", max_concurrent_jobs=2, cancel_grace_seconds=0.05)
 
     # _terminate_pid ProcessLookupError / PermissionError (with _pid_alive mocked True)
@@ -1971,7 +1971,7 @@ def test_r1_fixes_app_derived_project_broker_symlinks_and_legacy_rejections(tmp_
 
     provider, headers, _ = _make_auth(tmp_path)
     sup = JobSupervisor(
-        execution_store=ExecutionStore(tmp_path / "executions.db"),
+        execution_store=SqliteExecutionStore(tmp_path / "executions.db"),
         work_dir=tmp_path / "work",
         runs_root=runs_root,
         evidence_db=tmp_path / "r1_ev.db",

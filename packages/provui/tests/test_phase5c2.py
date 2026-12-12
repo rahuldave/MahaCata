@@ -24,7 +24,7 @@ from provevi import (
     write_experiment,
     write_project,
 )
-from provrun import ExecutionHandle, ExecutionStore, RunFile, new_execution_id, run_file_sync
+from provrun import ExecutionHandle, SqliteExecutionStore, RunFile, new_execution_id, run_file_sync
 from provrun.access import Grant
 from provui.app import create_app
 from provui.auth import PasswordFileAuthProvider, add_user
@@ -376,7 +376,7 @@ def test_eval_config_assets_answers_saved_filters_progression_and_judges(env5c2)
     auth = PasswordFileAuthProvider(users_file=env5c2["users_file"], session_secret=SECRET)
     ro_store = SqliteStore(env5c2["db_path"], create=False)
     sup = JobSupervisor(
-        ExecutionStore(env5c2["executions_db"]),
+        SqliteExecutionStore(env5c2["executions_db"]),
         work_dir=env5c2["tmp_path"] / "jobs",
         catalog_config=str(env5c2["cfg_path"]),
         catalog_cache=env5c2["tmp_path"] / "cache",
@@ -665,7 +665,7 @@ def test_phase5c2_adversarial_regressions(env5c2):
             return super().decide_action(req)
 
     sup = JobSupervisor(
-        ExecutionStore(env5c2["executions_db"]),
+        SqliteExecutionStore(env5c2["executions_db"]),
         work_dir=env5c2["tmp_path"] / "jobs2",
         catalog_config=str(env5c2["cfg_path"]),
         catalog_cache=env5c2["tmp_path"] / "cache",
@@ -853,7 +853,7 @@ def test_phase5c2_r2_adversarial_regressions(env5c2, tmp_path: Path):
     tour_script.parent.mkdir(parents=True, exist_ok=True)
     tour_script.write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
     sup = JobSupervisor(
-        ExecutionStore(env5c2["tmp_path"] / "executions_r2.db"),
+        SqliteExecutionStore(env5c2["tmp_path"] / "executions_r2.db"),
         work_dir=env5c2["tmp_path"] / "job_logs_r2",
         catalog_config=str(env5c2["cfg_path"]),
         catalog_cache=env5c2["tmp_path"] / "cache",
@@ -1318,7 +1318,7 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
     env5c2["source"].save(raw_cfg)
 
     sup = JobSupervisor(
-        ExecutionStore(tmp_path / "cov_executions.db"),
+        SqliteExecutionStore(tmp_path / "cov_executions.db"),
         work_dir=tmp_path / "cov_work",
         catalog_config=str(env5c2["cfg_path"]),
         catalog_cache=env5c2["tmp_path"] / "cache",
@@ -1737,7 +1737,7 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
         sup.shutdown()
 
     # 4. worker.py:_execute_judge_job branches (reference, agentic, elo, unknown mode)
-    exec_store = ExecutionStore(tmp_path / "w_executions.db")
+    exec_store = SqliteExecutionStore(tmp_path / "w_executions.db")
     r_a, r_b = env5c2["run_ids"][0], env5c2["run_ids"][1]
     ans_uri = "answer://acme/risk/dev/credit-qa/baseline/ref_w.txt"
     ans_path = (

@@ -312,12 +312,12 @@ A run file has two required sections, and four optional ones:
 
 ### Orchestrator and SecretsManager
 
-`Orchestrator` in `provrun.orchestrator` is the shared control plane for submitting, tracking, streaming, cancelling and reconciling executions. `LocalProcessOrchestrator` implements two local topologies:
+`Orchestrator` in `provrun.orchestrator` is the shared control plane for submitting, tracking, streaming, cancelling and reconciling executions. It exposes `submit()`, `status()`, `list_executions()`, `stream_events()`, `cancel()`, `wait()`, `reconcile(predicate=..., skip_ids=...)`, `launch_claimed()`, `release_leases()` and `storage_roots()` so `provui` and other callers work against any orchestrator without binding to a concrete driver. `LocalProcessOrchestrator` implements two local topologies:
 
-- `in_process` runs an async callable in the current event loop and records its lifecycle in the sibling SQLite registry (`executions.db`).
-- `subprocess` serializes an `ExecutionPlan` payload and spawns `python -m provrun.orchestrator_worker` in a clean process group built by `build_worker_env()`. Ambient host secrets such as `OPENAI_API_KEY` are stripped unless leased explicitly through `RuntimeConfig.credential_refs` or listed in `RuntimeConfig.env_allowlist`. Server authentication secrets (`PROVUI_SESSION_SECRET`, `PROVUI_USERS_FILE` and `PROVRUN_LEASED_REFS`) are never forwarded even when named in an allowlist. `LocalProcessOrchestrator.launch_claimed()` lets `provui` spawn claimed worker subprocesses through the same lease-resolution and clean-environment boundary, and `release_leases()` revokes active leases on exit or cancel.
+- `in_process` runs an async callable in the current event loop and records its lifecycle in an `ExecutionStore` (`SqliteExecutionStore` backed by `executions.db` by default).
+- `subprocess` serializes an `ExecutionPlan` payload and spawns `python -m provrun.orchestrator_worker` in a clean process group built by `build_worker_env()`. Ambient host secrets such as `OPENAI_API_KEY` are stripped unless leased explicitly through `RuntimeConfig.credential_refs` or listed in `RuntimeConfig.env_allowlist`. Server authentication secrets (`PROVUI_SESSION_SECRET`, `PROVUI_USERS_FILE` and `PROVRUN_LEASED_REFS`) are never forwarded even when named in an allowlist. `Orchestrator.launch_claimed()` lets `provui` spawn claimed workers through the same lease-resolution and clean-environment boundary, and `release_leases()` revokes active leases on exit or cancel.
 
-Mutable execution state (`ExecutionHandle` rows and NDJSON event logs) lives in `executions.db`, separate from immutable `provevi` evidence (`evidence.db`). `default_executions_db()` resolves `PROVEVI_EXECUTIONS_DB`, then places `executions.db` beside `PROVEVI_STORE`, and otherwise falls back to the runs root.
+Mutable execution state (`ExecutionHandle` rows and NDJSON event logs) lives behind the `ExecutionStore` abstract interface, separate from immutable `provevi` evidence (`evidence.db`). `SqliteExecutionStore` persists rows in `executions.db`, exposing `storage_dir()` and `db_path()`. `default_executions_db()` resolves `PROVEVI_EXECUTIONS_DB`, then places `executions.db` beside `PROVEVI_STORE`, and otherwise falls back to the runs root.
 
 `SecretsManager` in `provrun.secrets` resolves credential references strictly on the host into time-bounded `SecretLease` handles whose `repr()` and `redacted_dict()` never expose secret values. Supported schemes are `env:`, `local-vault:`, `azure-kv:`, `vault:`, `role:` and `auth-file:`:
 
@@ -336,14 +336,14 @@ When a run targets a registered `app://` manifest, `run_agent()` enforces app ru
 
 When a resolved `model://` manifest declares `endpoint.credential_ref` and a `SecretsManager` is configured, `ResourceBroker.authorize_model()` leases the credential host-side and records only redacted `lease_id` and `lease_ref` fields on the `Grant`. The runner copies leased env vars into `RunSpec.env` (excluded from `repr()` and never written to evidence or payloads). `LiteLLMBackend` receives per-call `api_key`, `PydanticAIBackend` wraps model inference in a lock-guarded env overlay, and `run_agent()` revokes the lease when the run finishes. `ExecutionPlan(profile=...)` enforces `ProfilePolicy.check_runtime()` and `ambient_credentials_allowed` in `LocalProcessOrchestrator.submit()`.
 
-`LocalBindStager` in `provrun.stagers` stages both `/input` and `/skills` snapshots read-only (`0555` directories), exposes `mount_specs(run)` returning `(host_path, container_path, read_only)` bind mounts for container runtimes, and checks both staged inputs and staged skills in `verify_inputs()`.
+`Stager` in `provrun.stagers` defines `stage()`, `stage_skills()`, `mount_specs()` and `verify_inputs()`. `LocalBindStager` stages both `/input` and `/skills` snapshots read-only (`0555` directories), reserves the input names `_request.json` and `_paged` for isolated worker runtimes, returns `(host_path, container_path, read_only)` bind mounts from `mount_specs(run)`, and checks both staged inputs and staged skills in `verify_inputs()`.
 
 ### Executors and catalog asset URIs
 
 Every `provrun` execution flows through a `RunExecutor` subclass in `provrun.executors`:
 
-- `SingleRunExecutor` executes one agent run and records `run_kind="agent"`.
-- `DagRunExecutor` opens one coordinator run (`run_kind="dag"`), groups questions into topological wavefronts (`wavefront_questions()`), bounds concurrent cells per wavefront with `max_parallel`, supports cross-setup `depends_on` references (`setup_name:question_id`) and can stage every upstream `/output/` artifact when `stage_all_outputs=True`.
+- `SingleRunExecutor` executes one agent run and records `run_kind="agent"`, including optional `runtime`, `code_pin` and `image_digest` metadata on `run_created`.
+- `DagRunExecutor` opens one coordinator run (`run_kind="dag"`), groups questions into topological wavefronts (`wavefront_questions()`), bounds concurrent cells per wavefront with `max_parallel`, supports cross-setup `depends_on` references (`setup_name:question_id`) and can stage every upstream `/output/` artifact when `stage_all_outputs=True`. When given an `orchestrator`, each wavefront cell submits an `ExecutionPlan` through `Orchestrator.submit()` and awaits `Orchestrator.wait()`. Gap-fill matches on `runtime`, `code_pin` and `image_digest` alongside input and asset digests so runtime or code changes invalidate stale cells.
 - `JudgeExecutor` (`CodeJudge`, `RubricJudge`, `ReferenceJudge`, `AgenticJudge` and `EloJudge`) scores target runs or pairwise matches and writes structured assessments or Elo votes to `provevi`.
 
 `ModelResolver` in `provrun.models` resolves `model://`, `agent://`, `prompt://` and `skill://` URIs from the catalog, applies offline pricing overrides and stages read-only `/skills` assets. `lint_sweep_spec()` validates a sweep YAML spec before execution without calling any model.

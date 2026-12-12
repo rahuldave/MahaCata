@@ -16,7 +16,7 @@ import yaml
 
 from provcat import Catalog, EmptyConfig, Entry, NotFound, Store, Uri, YamlConfig, parse
 from provevi import Experiment, SqliteStore, write_profile
-from provrun import AgentSpec, ExecutionStore, RunFile, run_agent
+from provrun import AgentSpec, SqliteExecutionStore, RunFile, run_agent
 from provrun.access import Grant
 from provui import (
     ActionRequest,
@@ -613,7 +613,7 @@ async def test_worker_and_api_profile_pin_forwarding(tmp_path: Path, monkeypatch
     )
 
     store = SqliteStore(tmp_path / "evidence.db", create=True)
-    exec_store = ExecutionStore(tmp_path / "executions.db")
+    exec_store = SqliteExecutionStore(tmp_path / "executions.db")
     sup = JobSupervisor(
         exec_store,
         work_dir=tmp_path / "work",
@@ -1335,7 +1335,7 @@ async def test_profile_pin_conflict_rejected_and_profile_yaml_acl(
     p2, _ = write_profile(cat, "profile://acme/finance/dev/p2", {"metadata": {"name": "p2"}}, message="seed p2")
     store = SqliteStore(tmp_path / "evidence.db", create=True)
     sup = JobSupervisor(
-        ExecutionStore(tmp_path / "executions.db"),
+        SqliteExecutionStore(tmp_path / "executions.db"),
         work_dir=tmp_path / "work",
         catalog_config=str(cfg_path),
         catalog_cache=tmp_path / "cache",
@@ -1625,7 +1625,7 @@ async def test_profile_pin_validation_unrooted_and_saved_filters_provcat(
     source = YamlConfig(cfg_path)
     store = SqliteStore(tmp_path / "evidence.db", create=True)
     sup = JobSupervisor(
-        ExecutionStore(tmp_path / "executions.db"),
+        SqliteExecutionStore(tmp_path / "executions.db"),
         work_dir=tmp_path / "work",
         catalog_config=str(cfg_path),
         catalog_cache=tmp_path / "cache",

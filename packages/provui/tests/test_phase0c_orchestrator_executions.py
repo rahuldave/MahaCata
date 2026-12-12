@@ -20,10 +20,10 @@ from provevi import SqliteStore, verify_run
 from provrun import (
     ExecutionHandle,
     ExecutionPlan,
-    ExecutionStore,
     LocalProcessOrchestrator,
     RunSettings,
     RuntimeConfig,
+    SqliteExecutionStore,
 )
 from provrun.access import Grant
 from provrun.cli import main as provr_main
@@ -131,7 +131,7 @@ def test_single_store_execution_store_and_supervisor(tmp_path: Path) -> None:
     )
     conn.commit()
     conn.close()
-    migrated_store = ExecutionStore(old_db)
+    migrated_store = SqliteExecutionStore(old_db)
     assert migrated_store.count_running() == 0
     assert migrated_store.find_by_run_id("run-missing") is None
     assert migrated_store.attach_run_id("exec-missing", "run-1") is None
@@ -141,7 +141,7 @@ def test_single_store_execution_store_and_supervisor(tmp_path: Path) -> None:
     ev_db = tmp_path / "evidence.db"
     SqliteStore(ev_db, create=True)
 
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     orch = LocalProcessOrchestrator(exec_store, work_dir=work_dir / "executions")
 
     # Orchestrator-injected store derivation when execution_store=None
@@ -155,7 +155,7 @@ def test_single_store_execution_store_and_supervisor(tmp_path: Path) -> None:
     assert sup_default.execution_store.path == (tmp_path / "isolated" / "executions.db").resolve()
 
     # Read-only nonexistent store guards
-    ro_missing = ExecutionStore(tmp_path / "nope" / "executions.db", create=False)
+    ro_missing = SqliteExecutionStore(tmp_path / "nope" / "executions.db", create=False)
     assert ro_missing.count_running() == 0
     assert ro_missing.find_by_run_id("run-1") is None
     assert ro_missing.list_reconcilable() == []
@@ -393,7 +393,7 @@ async def test_cli_and_web_executions_unified_api_and_security(tmp_path: Path, m
     )
     assert rc == 0
 
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     cli_handles = exec_store.list(limit=10)
     assert len(cli_handles) == 1
     cli_eid = cli_handles[0].execution_id
@@ -758,7 +758,7 @@ def test_phase0c_examples_verification_gate(tmp_path: Path, capsys: pytest.Captu
 
     runs_dir = tmp_path / "runs"
     ev_store = SqliteStore(tmp_path / "evidence.db", create=True)
-    exec_store = ExecutionStore(tmp_path / "executions.db")
+    exec_store = SqliteExecutionStore(tmp_path / "executions.db")
     orch = LocalProcessOrchestrator(exec_store)
 
     csv_exec = csv_mod.CsvRetrieverExecutor(
@@ -825,7 +825,7 @@ async def test_single_store_r1_adversarial_regressions(tmp_path: Path) -> None:
     work_dir = tmp_path / "work"
     runs_dir = tmp_path / "runs"
 
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     orch = LocalProcessOrchestrator(exec_store, work_dir=work_dir / "executions")
     sup = JobSupervisor(exec_store, work_dir=work_dir, evidence_db=ev_db, runs_root=runs_dir, orchestrator=orch)
 
@@ -1027,7 +1027,7 @@ async def test_single_store_r2_adversarial_regressions(tmp_path: Path) -> None:
     rid_a = out_a.run_id
     _seed_evidence_run(ev_store, runs_dir, rid="run-prod-b", org="alpha", exp="alpha/fin/prod/exp-a")
 
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     sup = JobSupervisor(exec_store, work_dir=work_dir, evidence_db=ev_db, runs_root=runs_dir)
 
     # --- R2 MUST-FIX 3: spec.json is 0o600 for run, sweep, judge, and mlflow_copy ---
@@ -1165,7 +1165,7 @@ async def test_single_store_r3_adversarial_regressions(tmp_path: Path, monkeypat
     from provui.worker import _execute_tour_job
 
     exec_db = tmp_path / "executions.db"
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
 
     # --- R3 MUST-FIX 1a: cross-process cancel vs owning LocalProcessOrchestrator._watch_subprocess ---
     owner_orch = LocalProcessOrchestrator(exec_store, work_dir=tmp_path / "owner_work")
@@ -1284,7 +1284,7 @@ async def test_single_store_r3_adversarial_regressions(tmp_path: Path, monkeypat
 async def test_single_store_r4_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """Regression suite covering Single-Store Round 4 adversarial findings 1-3."""
     exec_db = tmp_path / "executions.db"
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     orch = LocalProcessOrchestrator(exec_store, work_dir=tmp_path / "work")
 
     # --- R4 MUST-FIX 1a: mark_cancel_requested never overwrites status ---
@@ -1484,7 +1484,7 @@ async def test_single_store_edge_branch_coverage(tmp_path: Path) -> None:
     work_dir = tmp_path / "work"
     runs_dir = tmp_path / "runs"
 
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     orch = LocalProcessOrchestrator(exec_store, work_dir=work_dir / "executions")
     sup = JobSupervisor(exec_store, work_dir=work_dir, evidence_db=ev_db, runs_root=runs_dir, orchestrator=orch)
 
@@ -1576,11 +1576,14 @@ async def test_single_store_edge_branch_coverage(tmp_path: Path) -> None:
     alias_root = root_alias / "sub"
     assert jobs_mod._safe_execution_log_path(str(alias_root / "plain.jsonl"), [alias_root]) == plain_file.resolve()
 
-    # 5. JobSupervisor.reconcile fallback when orchestrator has plain reconcile() signature
+    # 5. JobSupervisor.reconcile forwards predicate and skip_ids to any Orchestrator implementation
+    seen_reconcile: list[tuple[object, tuple[str, ...]]] = []
+
     class _PlainOrch:
         name = "plain"
 
-        async def reconcile(self) -> list[ExecutionHandle]:
+        async def reconcile(self, *, predicate=None, skip_ids=()) -> list[ExecutionHandle]:
+            seen_reconcile.append((predicate, tuple(skip_ids)))
             return []
 
     sup_plain = JobSupervisor(
@@ -1591,6 +1594,7 @@ async def test_single_store_edge_branch_coverage(tmp_path: Path) -> None:
         orchestrator=_PlainOrch(),  # type: ignore[arg-type]
     )
     assert sup_plain.reconcile() == []
+    assert seen_reconcile == [(None, ())]
 
     # 6. enqueue_mlflow_copy URL redaction branches (http host:port and bare string)
     m_http = sup.enqueue_mlflow_copy(

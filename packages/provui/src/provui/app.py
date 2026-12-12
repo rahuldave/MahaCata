@@ -18,7 +18,7 @@ from provcat import ConfigError as ProvcatConfigError
 from provcat import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
 from provevi import LEVELS, ProveviError, SqliteStore
 from provrun.access import Grant
-from provrun.orchestrator import ExecutionStore, LocalProcessOrchestrator, default_executions_db
+from provrun.orchestrator import LocalProcessOrchestrator, SqliteExecutionStore, default_executions_db
 
 from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
@@ -376,7 +376,7 @@ def _build_job_supervisor(cfg: AppConfig) -> JobSupervisor | None:
     runs_root = cfg.runs_root or (base_dir / "runs")
     from provrun.secrets import default_secrets_manager
 
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     work_dir = exec_store.path.parent / "executions_work"
     orchestrator = LocalProcessOrchestrator(
         exec_store, work_dir=work_dir / "cli", secrets_manager=default_secrets_manager()

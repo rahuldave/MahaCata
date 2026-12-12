@@ -31,8 +31,11 @@ class InputCheckError(ProvrunError):
     """A staged input or skill changed during the run."""
 
 
+_RESERVED_INPUT_NAMES: frozenset[str] = frozenset({"_request.json", "_paged"})
+
+
 def _validate_stage_names(items: Sequence[tuple[str, Snapshot]], label: str) -> None:
-    """Reject empty, repeated, control-char, multi-segment or case-colliding names before staging."""
+    """Reject empty, repeated, reserved, control-char, multi-segment or case-colliding names before staging."""
     names = [name for name, _ in items]
     for name in names:
         if (
@@ -43,6 +46,8 @@ def _validate_stage_names(items: Sequence[tuple[str, Snapshot]], label: str) -> 
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
         ):
             raise ValueError(f"{label} name {name!r} is empty, repeated or not a single name")
+        if label == "input" and name.casefold() in _RESERVED_INPUT_NAMES:
+            raise ValueError(f"{label} name {name!r} is reserved")
     twins = find_twins((n,) for n in names)
     if twins is not None:
         raise ValueError(f"{label} names {twins[0]!r} and {twins[1]!r} collide under case/Unicode folding")
@@ -58,6 +63,27 @@ class Stager(ABC):
         inputs: list[tuple[str, Snapshot]],  # Each input's name under /input, and its snapshot
     ) -> RunSpec:  # The staged inputs and the run's folders, as the backend gets them
         """Stage (name, snapshot) pairs for one run."""
+
+    def stage_skills(
+        self,
+        ctx: RunContext,  # The run; its folder holds the skills folder, and its recorder takes input_staged
+        run: RunSpec,  # The RunSpec to populate with skills and skills_dir
+        skills: Sequence[tuple[str, Snapshot]],  # Each skill's name and verified snapshot
+    ) -> list[StagedInput]:  # The staged skill entries mounted read-only under run.agent_skills
+        """Stage granted skill snapshots onto run; defaults to read-only local bind staging."""
+        return LocalBindStager().stage_skills(ctx, run, skills)
+
+    def mount_specs(
+        self,
+        run: RunSpec,  # The RunSpec produced by stage
+    ) -> tuple[tuple[Path, str, bool], ...]:  # Tuples of (host_path, container_path, read_only)
+        """Return read-only and read-write bind-mount specifications for local or container runtimes."""
+        mounts: list[tuple[Path, str, bool]] = [(run.input_dir, run.agent_input, True)]
+        if run.skills_dir is not None:
+            mounts.append((run.skills_dir, run.agent_skills, True))
+        mounts.append((run.output_dir, run.agent_output, False))
+        mounts.append((run.scratch_dir, run.agent_scratch, False))
+        return tuple(mounts)
 
     def verify_inputs(
         self,
@@ -157,15 +183,3 @@ class LocalBindStager(Stager):
         run.skills = staged
         run.skills_dir = skills_dir
         return staged
-
-    def mount_specs(
-        self,
-        run: RunSpec,  # The RunSpec produced by stage
-    ) -> tuple[tuple[Path, str, bool], ...]:  # Tuples of (host_path, container_path, read_only)
-        """Return read-only and read-write bind-mount specifications for local or container runtimes."""
-        mounts: list[tuple[Path, str, bool]] = [(run.input_dir, run.agent_input, True)]
-        if run.skills_dir is not None:
-            mounts.append((run.skills_dir, run.agent_skills, True))
-        mounts.append((run.output_dir, run.agent_output, False))
-        mounts.append((run.scratch_dir, run.agent_scratch, False))
-        return tuple(mounts)

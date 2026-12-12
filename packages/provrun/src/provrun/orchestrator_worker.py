@@ -12,7 +12,7 @@ from provcat import Catalog
 from provevi import EvidenceError, open_store
 
 from .executors import DagRunExecutor, SingleRunExecutor
-from .orchestrator import ExecutionStore, _extract_run_ids, _utc_now
+from .orchestrator import SqliteExecutionStore, _extract_run_ids, _utc_now
 from .secrets import worker_secrets_manager
 from .spec import RunFile
 from .sweep import SweepSpec
@@ -32,7 +32,7 @@ def run_worker_payload(
     doc = json.loads(Path(payload_path).read_text(encoding="utf-8"))
     execution_id = str(doc["execution_id"])
     kind = str(doc["kind"])
-    store = ExecutionStore(Path(doc["executions_db"]))
+    store = SqliteExecutionStore(Path(doc["executions_db"]))
     event_log = Path(doc["event_log_path"])
     result_path = Path(doc["result_path"])
     payload: dict[str, Any] = dict(doc.get("payload") or {})
@@ -53,9 +53,17 @@ def run_worker_payload(
                 "app",
                 "profile_pin",
                 "parent_run",
+                "run_id",
+                "depends_on_runs",
+                "agent_uri",
+                "agent_pinned",
+                "agent_sha256",
                 "surface",
                 "external_facing",
                 "session_id",
+                "runtime",
+                "code_pin",
+                "image_digest",
             ):
                 if payload.get(key) is not None:
                     optional_kw[key] = payload[key]
