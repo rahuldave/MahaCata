@@ -73,7 +73,29 @@ class AzureStore(ObjectStore):
         if account not in self._clients:
             BlobServiceClient, _ = _sdk()
             env = self.options.get("connection_string_env")
-            if env:
+            if self.credential_provider is not None:
+                creds = self._provided_credentials()
+                injected_conn = creds.get("connection_string") or (creds.get(env) if env else None)
+                injected_cred = creds.get("credential")
+                if injected_conn:
+                    try:
+                        client = BlobServiceClient.from_connection_string(str(injected_conn))
+                    except ValueError:
+                        raise ConfigError(
+                            f"stores.{self.name}: injected Azure connection string is not valid"
+                        ) from None
+                    if client.account_name != account:
+                        raise ConfigError(
+                            f"stores.{self.name}: injected Azure connection string is for account "
+                            f"{client.account_name!r}, not {account!r}"
+                        )
+                    self._clients[account] = client
+                elif injected_cred is not None:
+                    url = self.options.get("account_url", _DEFAULT_URL).replace("{account}", account)
+                    self._clients[account] = BlobServiceClient(url, credential=injected_cred)
+                else:
+                    raise StoreError(f"store {self.name}: credential_provider returned no Azure credentials")
+            elif env:
                 conn = os.environ.get(env)
                 if not conn:
                     raise ConfigError(f"stores.{self.name}: the environment variable {env} is not set")

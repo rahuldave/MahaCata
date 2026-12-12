@@ -125,6 +125,8 @@ Each cloud driver uses that cloud's Python SDK and takes credentials from the us
 
 Do not put keys in the provcat configuration. The GitHub driver reads a token from `GITHUB_TOKEN` or `GH_TOKEN`. If neither is set, it runs `gh auth token`. The Hugging Face driver lets `huggingface_hub` find a token, in `HF_TOKEN` or in the file that `hf auth login` writes.
 
+Callers can also pass `credential_provider=fn` to `Catalog.open()` or `Catalog()` so stores receive per-store credentials dynamically without reading ambient host environment variables or CLI tokens. On S3-compatible and lakeFS stores, `Catalog.issue_presigned_read(uri, expires_seconds=300)` returns a short-lived read URL for a pinned file (`?at=version:` or `?at=commit:` on S3, or a pinned commit on lakeFS) so remote workers can stage inputs without holding store credentials.
+
 ## Configuration
 
 provcat reads its configuration from the first of these sources that exists:

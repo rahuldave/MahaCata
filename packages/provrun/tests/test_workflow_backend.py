@@ -16,7 +16,7 @@ from provevi import ProfilePolicy, SqliteStore, read_events, verify_run
 from provrun import (
     AgentSpec,
     ExecutionPlan,
-    ExecutionStore,
+    SqliteExecutionStore,
     InputSpec,
     LocalProcessOrchestrator,
     RunSettingError,
@@ -934,7 +934,7 @@ def test_orchestrator_worker_forwards_session_id(tmp_path: Path) -> None:
 
     from provrun import RunSettings, RuntimeConfig
 
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     orch = LocalProcessOrchestrator(exec_store, work_dir=tmp_path / "work")
     plan = ExecutionPlan(
         kind="single_run",

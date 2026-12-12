@@ -267,7 +267,7 @@ def test_sessions_endpoint_unconfigured_store_and_worker_helpers(tmp_path: Path)
     import asyncio
     from types import SimpleNamespace
 
-    from provrun import ExecutionHandle, ExecutionStore
+    from provrun import ExecutionHandle, SqliteExecutionStore
     from provui.jobs_api import _run_output_artifacts
     from provui.worker import _artifact_rel_paths, _execute_run_job
 
@@ -358,7 +358,7 @@ def test_sessions_endpoint_unconfigured_store_and_worker_helpers(tmp_path: Path)
         Experiment(kind="agent-eval", description="Default dev"),
         message="seed",
     )
-    exec_store = ExecutionStore(tmp_path / "inproc_exec.db")
+    exec_store = SqliteExecutionStore(tmp_path / "inproc_exec.db")
     eid = "exec-20261210T000000Z-abcdef01"
     inproc_stream = tmp_path / "inproc_stream.jsonl"
     exec_store.upsert(

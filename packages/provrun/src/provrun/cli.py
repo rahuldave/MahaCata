@@ -209,7 +209,7 @@ def _open_cli_orchestrator(
     create: bool = True,
 ) -> Any:
     """Open a LocalProcessOrchestrator backed by the resolved sibling executions.db."""
-    from .orchestrator import ExecutionStore, LocalProcessOrchestrator, default_executions_db
+    from .orchestrator import LocalProcessOrchestrator, SqliteExecutionStore, default_executions_db
 
     env_explicit = (os.environ.get("PROVEVI_EXECUTIONS_DB") or "").strip()
     if executions_db:
@@ -222,7 +222,7 @@ def _open_cli_orchestrator(
         db_path = Path(runs_root).expanduser().resolve() / "executions.db"
     else:
         db_path = default_executions_db()
-    return LocalProcessOrchestrator(ExecutionStore(db_path, create=create))
+    return LocalProcessOrchestrator(SqliteExecutionStore(db_path, create=create))
 
 
 def _run_file_to_payload_dict(rf: Any) -> dict[str, Any]:

@@ -306,7 +306,12 @@ class HfStore(Store):
         """Return the lazily constructed Hub client for this store."""
         if self._hub is None:
             token: str | bool | None = None
-            if "token_env" in self.options:
+            if self.credential_provider is not None:
+                creds = self._provided_credentials()
+                names = self.options.get("token_env", ["HF_TOKEN"])
+                injected = creds.get("token") or next((creds.get(n) for n in names if creds.get(n)), None)
+                token = str(injected).strip() or False if injected else False
+            elif "token_env" in self.options:
                 token = next((os.environ[n] for n in self.options["token_env"] if os.environ.get(n)), False)
             self._hub = Hub(self.options.get("endpoint"), token, self.timeout)
         return self._hub

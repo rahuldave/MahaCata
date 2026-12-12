@@ -15,7 +15,7 @@ from moto.server import ThreadedMotoServer
 from provcat import EmptyConfig, YamlConfig
 from provevi import EvidenceEvent, ProveviError, SqliteStore, build_span_waterfall
 from provevi.events import sha256_bytes
-from provrun import ExecutionStore
+from provrun import SqliteExecutionStore
 from provrun.access import Grant
 from provui import (
     AppConfig,
@@ -354,7 +354,7 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
         (fake_repo / "tours" / "provcat-tutorial" / "run.sh").write_text(
             "#!/usr/bin/env bash\necho ok\n", encoding="utf-8"
         )
-        exec_store = ExecutionStore(tmp_path / "executions.db")
+        exec_store = SqliteExecutionStore(tmp_path / "executions.db")
         sup = JobSupervisor(
             exec_store,
             work_dir=tmp_path / "jobs-work",
@@ -1021,7 +1021,7 @@ def test_phase0d2b_replay_fallbacks_unsealed_include_internal_and_dag_rerun_guar
         org="acme",
         roles=["researcher"],
     )
-    exec_store = ExecutionStore(tmp_path / "executions.db")
+    exec_store = SqliteExecutionStore(tmp_path / "executions.db")
     sup = JobSupervisor(
         exec_store,
         work_dir=tmp_path / "jobs-work",

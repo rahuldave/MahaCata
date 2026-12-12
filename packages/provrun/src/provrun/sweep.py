@@ -754,6 +754,9 @@ def _find_existing_cell_run(
     profile_pin: str | None = None,
     expected_agent_pinned: str | None = None,
     expected_agent_sha: str | None = None,
+    expected_runtime: str | None = None,
+    expected_code_pin: str | None = None,
+    expected_image_digest: str | None = None,
 ) -> dict[str, Any] | None:
     """Find an already-completed sealed matching run in store for provenance-native gap-fill."""
 
@@ -912,6 +915,12 @@ def _find_existing_cell_run(
                     or ev_data.get("agent_sha256") != expected_agent_sha
                 ):
                     break
+                if ev_data.get("runtime") != expected_runtime:
+                    break
+                if ev_data.get("code_pin") != expected_code_pin:
+                    break
+                if ev_data.get("image_digest") != expected_image_digest:
+                    break
                 matched_created = True
                 break
         if matched_created:
@@ -989,6 +998,11 @@ async def run_sweep(
     secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for leasing model/MCP credentials
     surface: str | None = None,  # Optional app access surface label (for example react_app, api or cli)
     external_facing: bool = False,  # Whether this sweep invocation is exposed to external callers
+    orchestrator: Any = None,  # Optional Orchestrator scheduling each wavefront cell via submit()
+    runtime_config: Any = None,  # Optional RuntimeConfig attached to cell ExecutionPlans
+    runtime: str | None = None,  # Optional runtime label recorded on cell runs and matched by gap-fill
+    code_pin: str | None = None,  # Optional pinned code+pkg:// URI recorded on cell runs and matched by gap-fill
+    image_digest: str | None = None,  # Optional OCI image digest recorded on cell runs and matched by gap-fill
 ) -> SweepResult:  # Aggregated sweep outcome
     """Execute a cartesian setups x questions DAG sweep through `DagRunExecutor`."""
     from .executors import DagRunExecutor
@@ -1011,6 +1025,11 @@ async def run_sweep(
         secrets_manager=secrets_manager,
         surface=surface,
         external_facing=external_facing,
+        orchestrator=orchestrator,
+        runtime_config=runtime_config,
+        runtime=runtime,
+        code_pin=code_pin,
+        image_digest=image_digest,
     ).execute()
 
 

@@ -30,7 +30,7 @@ from provevi import (
     write_profile,
     write_project,
 )
-from provrun import ExecutionStore
+from provrun import SqliteExecutionStore
 from provui.auth import UserRecord, hash_password, save_users_file
 from provui.identity import Principal
 
@@ -345,7 +345,7 @@ def bootstrap_workspace(
 
     # 4. Initialize SQLite evidence/executions stores and scrypt-hashed users.yaml (atomic, mode 0600).
     SqliteStore(evidence_db, create=True)
-    ExecutionStore(executions_db)
+    SqliteExecutionStore(executions_db)
     save_users_file(
         users_file,
         {

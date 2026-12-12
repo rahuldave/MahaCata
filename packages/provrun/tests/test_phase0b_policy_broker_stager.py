@@ -23,7 +23,7 @@ from provrun import (
     AccessDenied,
     AgentSpec,
     ExecutionPlan,
-    ExecutionStore,
+    SqliteExecutionStore,
     InputCheckError,
     InputSpec,
     LocalBindStager,
@@ -110,7 +110,7 @@ def _make_catalog(tmp_path: Path, *, include_experiment: bool = False) -> Catalo
 
 def test_orchestrator_enforces_profile_policy(tmp_path: Path) -> None:
     """LocalProcessOrchestrator.submit enforces ProfilePolicy runtime and ambient credential controls."""
-    exec_store = ExecutionStore(tmp_path / "executions.db")
+    exec_store = SqliteExecutionStore(tmp_path / "executions.db")
     orch = LocalProcessOrchestrator(exec_store)
 
     strict_pol = compile_profile_policy(

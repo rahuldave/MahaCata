@@ -17,7 +17,7 @@ from provrun import (
     CodeJudge,
     DagRunExecutor,
     ExecutionHandle,
-    ExecutionStore,
+    SqliteExecutionStore,
     RubricJudge,
     SweepSpec,
     new_execution_id,
@@ -537,7 +537,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             from provui.jobs import JobSupervisor
 
             r2_sup = JobSupervisor(
-                ExecutionStore(tmp_path / "r2_executions.db"),
+                SqliteExecutionStore(tmp_path / "r2_executions.db"),
                 work_dir=tmp_path / "r2_work",
                 evidence_db=db_path,
                 runs_root=runs_root,
@@ -1113,7 +1113,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             cfg_file2 = tmp_path / "provcat2.yaml"
             cfg_file2.write_text(yaml.safe_dump(exp_cfg_doc), encoding="utf-8")
             sup2 = JobSupervisor(
-                ExecutionStore(tmp_path / "cov_executions.db"),
+                SqliteExecutionStore(tmp_path / "cov_executions.db"),
                 work_dir=tmp_path / "cov_work",
                 evidence_db=db_path,
                 runs_root=runs_root,
@@ -1249,7 +1249,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
             unr_file = tmp_path / "unr.yaml"
             unr_file.write_text(yaml.safe_dump(unr_doc), encoding="utf-8")
             unr_sup = JobSupervisor(
-                ExecutionStore(tmp_path / "unr_executions.db"),
+                SqliteExecutionStore(tmp_path / "unr_executions.db"),
                 work_dir=tmp_path / "unr_work",
                 evidence_db=db_path,
                 runs_root=runs_root,
@@ -1331,7 +1331,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                     }
                 ),
             )
-            exec_store_w = ExecutionStore(tmp_path / "w_executions.db")
+            exec_store_w = SqliteExecutionStore(tmp_path / "w_executions.db")
             eid_w = new_execution_id()
             exec_store_w.upsert(
                 ExecutionHandle(

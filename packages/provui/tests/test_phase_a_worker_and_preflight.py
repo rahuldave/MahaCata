@@ -26,7 +26,7 @@ from provevi import (
 )
 from provrun import (
     ExecutionHandle,
-    ExecutionStore,
+    SqliteExecutionStore,
     LocalEnvSecretsManager,
     LocalProcessOrchestrator,
     write_model,
@@ -146,7 +146,7 @@ def test_worker_env_isolation_and_storage_allowlist(tmp_path: Path) -> None:
     local_cfg, _ = _make_catalog_yaml(tmp_path, include_s3=False)
     s3_cfg, _ = _make_catalog_yaml(tmp_path / "s3", include_s3=True)
 
-    exec_store = ExecutionStore(tmp_path / "executions.db")
+    exec_store = SqliteExecutionStore(tmp_path / "executions.db")
     sm = LocalEnvSecretsManager({"LEASED_LLM_KEY": "sk-leased-only"})
     orch = LocalProcessOrchestrator(exec_store, work_dir=tmp_path / "orch_work", secrets_manager=sm)
 
@@ -604,7 +604,7 @@ def test_jobs_api_phase_a_app_preflight_surface_and_worker_execution(tmp_path: P
             )
             assert r_sw_ok.status_code == 202, r_sw_ok.text
             sw_eid = r_sw_ok.json()["execution"]["execution_id"]
-            sw_h = ExecutionStore(exec_db).get(sw_eid)
+            sw_h = SqliteExecutionStore(exec_db).get(sw_eid)
             assert sw_h is not None and sw_h.metadata.get("credential_refs") == ["env:OPENAI_API_KEY"]
 
             # Sweep overriding setup.model does NOT over-lease agent.yaml model's credential_ref (R2 MF-1)
@@ -638,7 +638,7 @@ def test_jobs_api_phase_a_app_preflight_surface_and_worker_execution(tmp_path: P
                 headers=headers,
             )
             assert r_sw_override.status_code == 202, r_sw_override.text
-            sw_ov_h = ExecutionStore(exec_db).get(r_sw_override.json()["execution"]["execution_id"])
+            sw_ov_h = SqliteExecutionStore(exec_db).get(r_sw_override.json()["execution"]["execution_id"])
             assert sw_ov_h is not None and not sw_ov_h.metadata.get("credential_refs")
 
             # 8c. Ancestor profile broker check via on_visit (MF-10 / R2 MF-2):
@@ -852,7 +852,7 @@ def test_jobs_api_phase_a_app_preflight_surface_and_worker_execution(tmp_path: P
             )
             assert r_judge.status_code == 202, r_judge.text
             j_eid = r_judge.json()["execution"]["execution_id"]
-            j_h = ExecutionStore(exec_db).get(j_eid)
+            j_h = SqliteExecutionStore(exec_db).get(j_eid)
             assert j_h is not None and j_h.metadata.get("org") == "acme"
 
             # Missing model:// in LLM judge returns 400 cleanly

@@ -15,7 +15,7 @@ from moto.server import ThreadedMotoServer
 
 from provcat import Catalog, YamlConfig
 from provevi import SqliteStore
-from provrun import ExecutionHandle, ExecutionStore, SweepSpec, new_execution_id
+from provrun import ExecutionHandle, ExecutionStore, SqliteExecutionStore, SweepSpec, new_execution_id
 from provrun.access import Grant
 from provui import (
     ActionRequest,
@@ -105,7 +105,7 @@ def _auth_client(
     sup: JobSupervisor | None = None
     if executions_db is not None and runs_root is not None:
         sup = JobSupervisor(
-            ExecutionStore(executions_db),
+            SqliteExecutionStore(executions_db),
             work_dir=executions_db.parent / "jobs",
             max_concurrent_jobs=2,
             catalog_config=str(catalog_path) if catalog_path else None,
@@ -1139,7 +1139,7 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
     SqliteStore(ev_db)
 
     sup_no_ev = JobSupervisor(
-        ExecutionStore(executions_db), work_dir=tmp_path / "w1", runs_root=runs_root, evidence_db=None
+        SqliteExecutionStore(executions_db), work_dir=tmp_path / "w1", runs_root=runs_root, evidence_db=None
     )
     with pytest.raises(ProvuiError, match="evidence_db"):
         sup_no_ev.enqueue_sweep(actor="a@example.com", sweep_dict={}, dispatch_now=False)
@@ -1150,7 +1150,9 @@ def test_worker_and_supervisor_edge_branches(tmp_path: Path, monkeypatch: pytest
             actor="a@example.com", run_ids=["r1"], tracking_uri="sqlite:///x.db", dispatch_now=False
         )
 
-    sup = JobSupervisor(ExecutionStore(executions_db), work_dir=tmp_path / "w2", runs_root=runs_root, evidence_db=ev_db)
+    sup = JobSupervisor(
+        SqliteExecutionStore(executions_db), work_dir=tmp_path / "w2", runs_root=runs_root, evidence_db=ev_db
+    )
     with pytest.raises(ProvuiError, match="at least one run_id"):
         sup.enqueue_judge(actor="a@example.com", run_ids=[], metric_name="m", dispatch_now=False)
     with pytest.raises(ProvuiError, match="at least one run_id"):

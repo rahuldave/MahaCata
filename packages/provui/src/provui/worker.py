@@ -42,7 +42,7 @@ from provrun import (
     start_run,
 )
 
-from provrun.orchestrator import ExecutionStore, _utc_now
+from provrun.orchestrator import ExecutionStore, SqliteExecutionStore, _utc_now
 
 from .errors import ProvuiError
 from .jobs import _append_done_if_missing
@@ -559,7 +559,7 @@ def _finish_execution(
 
 async def _execute_run_job(args: argparse.Namespace) -> int:
     """Run one validated RunFile inside this isolated worker and stream LiveFeed items to JSONL."""
-    exec_store = ExecutionStore(Path(args.executions_db))
+    exec_store = SqliteExecutionStore(Path(args.executions_db))
     eid = args.execution_id
     stream_path = Path(args.stream_file)
     stream_path.parent.mkdir(parents=True, exist_ok=True)
@@ -723,7 +723,7 @@ def _free_loopback_port() -> int:
 
 def _execute_tour_job(args: argparse.Namespace) -> int:
     """Execute one allowlisted tutorial or tour shell script in an isolated scratch directory."""
-    exec_store = ExecutionStore(Path(args.executions_db))
+    exec_store = SqliteExecutionStore(Path(args.executions_db))
     eid = args.execution_id
     stream_path = Path(args.stream_file)
     log_path = Path(args.log_file)
@@ -835,7 +835,7 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
 
 async def _execute_sweep_job(args: argparse.Namespace) -> int:
     """Run one validated SweepSpec inside this isolated worker and stream per-cell JSONL progress."""
-    exec_store = ExecutionStore(Path(args.executions_db))
+    exec_store = SqliteExecutionStore(Path(args.executions_db))
     eid = args.execution_id
     stream_path = Path(args.stream_file)
     stream_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1003,7 +1003,7 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
 
 async def _execute_judge_job(args: argparse.Namespace) -> int:
     """Run one deterministic or LLM judge pass inside this isolated worker and stream progress."""
-    exec_store = ExecutionStore(Path(args.executions_db))
+    exec_store = SqliteExecutionStore(Path(args.executions_db))
     eid = args.execution_id
     stream_path = Path(args.stream_file)
     stream_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1329,7 +1329,7 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
     from urllib.parse import urlsplit
 
     os.environ.setdefault("MLFLOW_LOGGING_LEVEL", "WARNING")
-    exec_store = ExecutionStore(Path(args.executions_db))
+    exec_store = SqliteExecutionStore(Path(args.executions_db))
     eid = args.execution_id
     stream_path = Path(args.stream_file)
     stream_path.parent.mkdir(parents=True, exist_ok=True)

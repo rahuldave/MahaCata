@@ -23,7 +23,6 @@ from provrun import (
     DagRunExecutor,
     ExecutionHandle,
     ExecutionPlan,
-    ExecutionStore,
     LocalEncryptedSecretsManager,
     LocalEnvSecretsManager,
     LocalProcessOrchestrator,
@@ -33,6 +32,7 @@ from provrun import (
     RunSettingError,
     RunSettings,
     RuntimeConfig,
+    SqliteExecutionStore,
     SecretError,
     SecretLease,
     SweepQuestion,
@@ -405,7 +405,7 @@ def test_execution_store_and_helper_functions(tmp_path: Path) -> None:
         ExecutionPlan(kind="single_run", run_settings=settings, max_parallel=0)
 
     # Store CRUD
-    store = ExecutionStore(tmp_path / "executions.db")
+    store = SqliteExecutionStore(tmp_path / "executions.db")
     h1 = ExecutionHandle(
         execution_id="exec-1",
         kind="single_run",
@@ -530,7 +530,7 @@ def test_local_process_orchestrator_in_process_lifecycle(tmp_path: Path) -> None
     """LocalProcessOrchestrator tracks in_process submit, stream_events, wait, fail, cancel and redacts secrets."""
 
     async def _scenario() -> None:
-        store = ExecutionStore(tmp_path / "executions.db")
+        store = SqliteExecutionStore(tmp_path / "executions.db")
         sm = LocalEnvSecretsManager(environ={"MODEL_TOKEN": "secret-tok-xyz"})
         orch = LocalProcessOrchestrator(store, work_dir=tmp_path / "work", secrets_manager=sm)
         settings = RunSettings(org="acme", domain="demo", env="dev", actor="tester@local")
@@ -625,7 +625,7 @@ def test_local_process_orchestrator_subprocess_isolation_cancel_and_reconcile(
     _, cfg_path = _make_catalog(tmp_path)
     ev_db = tmp_path / "evidence.db"
     runs_root = tmp_path / "runs"
-    store = ExecutionStore(tmp_path / "executions.db")
+    store = SqliteExecutionStore(tmp_path / "executions.db")
 
     # Put an ambient secret in os.environ and confirm the isolated subprocess does NOT receive it.
     monkeypatch.setenv("OPENAI_API_KEY", "sk-ambient-secret-do-not-leak")
@@ -1233,7 +1233,7 @@ def test_cli_orchestrator_wiring_and_executions_commands(
     assert first_id in capsys.readouterr().out
 
     # 8. provr executions cancel & reconcile (JSON & text)
-    store = ExecutionStore(exec_db)
+    store = SqliteExecutionStore(exec_db)
     store.upsert(
         ExecutionHandle(
             execution_id="exec-cli-cancel",
@@ -1278,7 +1278,7 @@ def test_orchestrator_worker_direct_in_process_coverage(tmp_path: Path, monkeypa
     ev_db = tmp_path / "evidence.db"
     exec_db = tmp_path / "executions.db"
     runs_root = tmp_path / "runs"
-    store = ExecutionStore(exec_db)
+    store = SqliteExecutionStore(exec_db)
 
     monkeypatch.setenv("PROVCAT_CONFIG", str(cfg_path))
     p_single = tmp_path / "worker_single.json"
@@ -1431,7 +1431,7 @@ def test_phase0a_adversarial_r1_regressions(
     monkeypatch.delenv("PROVEVI_EXECUTIONS_DB", raising=False)
 
     # 3. Atomic update_status refuses to clobber terminal rows unless allow_from_terminal=True
-    store = ExecutionStore(tmp_path / "executions.db")
+    store = SqliteExecutionStore(tmp_path / "executions.db")
     store.upsert(
         ExecutionHandle(
             execution_id="exec-term",
@@ -1671,7 +1671,7 @@ def test_phase0a_adversarial_r1_regressions(
 
     # Worker exit code 2 on EvidenceError
     ev_err_payload = tmp_path / "ev_err.payload.json"
-    store_iso = ExecutionStore(exec_db_iso)
+    store_iso = SqliteExecutionStore(exec_db_iso)
     store_iso.upsert(
         ExecutionHandle(
             execution_id="exec-ev-err",
@@ -1843,7 +1843,7 @@ def test_phase0a_adversarial_r2_regressions(tmp_path: Path, monkeypatch: pytest.
             az.resolve(bad_secret)
 
     # MF-1 & MF-2: Orchestrator immediate cancel, cancel vs _watch_subprocess race, queued-cancel orphan guard
-    store = ExecutionStore(tmp_path / "r2_exec.db")
+    store = SqliteExecutionStore(tmp_path / "r2_exec.db")
     sm = LocalEnvSecretsManager(environ={"TOK": "secret-val"})
 
     async def _orch_r2() -> None:
@@ -2160,7 +2160,7 @@ def test_phase0a_coverage_edges(
     assert rc_custom == 0 and '"custom": true' in capsys.readouterr().out
 
     # 4. orchestrator.py:1064, 1065, 1068 — cancel() on managed proc without _proc_waiters entry
-    store = ExecutionStore(tmp_path / "cov_orch.db")
+    store = SqliteExecutionStore(tmp_path / "cov_orch.db")
 
     async def _cancel_no_waiter() -> None:
         orch = LocalProcessOrchestrator(store, work_dir=tmp_path / "cov_work")

@@ -24,6 +24,7 @@ from provrun.orchestrator import (
     LocalProcessOrchestrator,
     Orchestrator,
     RuntimeConfig,
+    SqliteExecutionStore,
     _is_pid_alive as _orch_pid_alive,
     _utc_now,
     default_executions_db,
@@ -327,7 +328,7 @@ class JobSupervisor:
                 if self.evidence_db is not None
                 else self.work_dir.parent / "executions.db"
             )
-            self.execution_store = ExecutionStore(default_exec_path)
+            self.execution_store = SqliteExecutionStore(default_exec_path)
         self.orchestrator: Orchestrator = (
             orchestrator
             if orchestrator is not None
@@ -367,10 +368,13 @@ class JobSupervisor:
 
     def allowed_log_roots(self) -> tuple[Path, ...]:  # Confined roots permitted for log and event-stream reads
         """Return the confined directory roots allowed for execution event logs and worker logs."""
-        roots = [self.work_dir, self.execution_store.path.parent]
-        orch_work = getattr(self.orchestrator, "work_dir", None)
-        if isinstance(orch_work, Path):
-            roots.append(orch_work)
+        roots = [self.work_dir]
+        store_dir = self.execution_store.storage_dir()
+        if store_dir is not None:
+            roots.append(store_dir)
+        roots_fn = getattr(self.orchestrator, "storage_roots", None)
+        if callable(roots_fn):
+            roots.extend(roots_fn())
         return tuple(dict.fromkeys(r.resolve() for r in roots))
 
     def redact_roots(self) -> tuple[Path, ...]:  # Server-local paths scrubbed from public responses and logs
@@ -457,9 +461,10 @@ class JobSupervisor:
         return RuntimeConfig(topology="subprocess", env_allowlist=allowlist, credential_refs=cred_refs)
 
     def _release_orchestrator_leases(self, execution_id: str) -> None:
-        """Revoke any host SecretLeases tracked for execution_id on LocalProcessOrchestrator."""
-        if isinstance(self.orchestrator, LocalProcessOrchestrator):
-            self.orchestrator.release_leases(execution_id)
+        """Revoke any host SecretLeases tracked for execution_id on the configured Orchestrator."""
+        release_fn = getattr(self.orchestrator, "release_leases", None)
+        if callable(release_fn):
+            release_fn(execution_id)
 
     def _exec_dir(self, execution_id: str) -> Path:
         """Return and create the server-local working directory for one execution."""
@@ -477,10 +482,7 @@ class JobSupervisor:
         """Reconcile orphaned web and CLI executions through Orchestrator, then dispatch queued work."""
         with self._lock:
             active_ids = tuple(set(self._procs.keys()) | self._spawning)
-        if isinstance(self.orchestrator, LocalProcessOrchestrator):
-            reconciled = _run_coro_sync(self.orchestrator.reconcile(predicate=allow_execution, skip_ids=active_ids))
-        else:
-            reconciled = _run_coro_sync(self.orchestrator.reconcile())
+        reconciled = _run_coro_sync(self.orchestrator.reconcile(predicate=allow_execution, skip_ids=active_ids))
         for handle in reconciled:
             if handle.event_log_path and (handle.metadata or {}).get("source") == "provui":
                 safe = _safe_execution_log_path(handle.event_log_path, self.allowed_log_roots())
@@ -869,6 +871,12 @@ class JobSupervisor:
     ) -> list[str]:
         """Construct the isolated python -m provui.worker command line for handle."""
         eid = handle.execution_id
+        exec_db = self.execution_store.db_path()
+        if exec_db is None:
+            raise ProvuiError(
+                f"execution store {type(self.execution_store).__name__} does not expose a local database path"
+            )
+        exec_db_str = str(exec_db)
         params = (handle.metadata or {}).get("params") if isinstance(handle.metadata, Mapping) else {}
         params = params if isinstance(params, Mapping) else {}
         if handle.kind == "single_run":
@@ -879,7 +887,7 @@ class JobSupervisor:
                 "provui.worker",
                 "run",
                 "--executions-db",
-                str(self.execution_store.path),
+                exec_db_str,
                 "--execution-id",
                 eid,
                 "--spec-file",
@@ -908,7 +916,7 @@ class JobSupervisor:
                 "provui.worker",
                 "tour",
                 "--executions-db",
-                str(self.execution_store.path),
+                exec_db_str,
                 "--execution-id",
                 eid,
                 "--tour-id",
@@ -936,7 +944,7 @@ class JobSupervisor:
                 "provui.worker",
                 sub_map[handle.kind],
                 "--executions-db",
-                str(self.execution_store.path),
+                exec_db_str,
                 "--execution-id",
                 eid,
                 "--spec-file",
@@ -957,7 +965,7 @@ class JobSupervisor:
         raise ProvuiError(f"execution kind {handle.kind!r} has no worker dispatcher")
 
     def _spawn_locked(self, handle: ExecutionHandle) -> bool:
-        """Launch one worker subprocess via LocalProcessOrchestrator while holding self._lock."""
+        """Launch one worker through the configured Orchestrator while holding self._lock."""
         eid = handle.execution_id
         stream_path: Path | None = None
         try:
@@ -966,17 +974,23 @@ class JobSupervisor:
             stream_path = Path(handle.event_log_path) if handle.event_log_path else (exec_dir / "stream.jsonl")
             stream_path.touch(exist_ok=True)
             cmd = self._build_worker_cmd(handle, exec_dir, log_path, stream_path)
-            if not isinstance(self.orchestrator, LocalProcessOrchestrator):
+            launcher = getattr(self.orchestrator, "launch_claimed", None)
+            if not callable(launcher):
                 raise ProvuiError(f"orchestrator {type(self.orchestrator).__name__} cannot spawn local workers")
             rc = self._worker_runtime_config(handle)
-            proc, updated, transitioned = self.orchestrator.launch_claimed(
-                handle,
-                cmd=cmd,
-                runtime_config=rc,
-                log_path=log_path,
-                event_log_path=stream_path,
-                extra_metadata={"queued_for_dispatch": False},
-            )
+            try:
+                proc, updated, transitioned = launcher(
+                    handle,
+                    cmd=cmd,
+                    runtime_config=rc,
+                    log_path=log_path,
+                    event_log_path=stream_path,
+                    extra_metadata={"queued_for_dispatch": False},
+                )
+            except NotImplementedError as exc:
+                raise ProvuiError(
+                    f"orchestrator {type(self.orchestrator).__name__} cannot spawn local workers"
+                ) from exc
         except Exception as exc:
             self._release_orchestrator_leases(eid)
             _, transitioned = self.execution_store.transition_status(

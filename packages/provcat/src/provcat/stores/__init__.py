@@ -29,8 +29,10 @@ pointed at, and offline mode reads only the cache.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from ..cache import LocalCache
 from ..errors import ConfigError, StoreError
@@ -96,10 +98,12 @@ class Store(ABC):
         options: dict | None = None,  # Store options without driver, checked against option_types
         *,
         offline: bool = False,  # Read only from cache; missing items raise OfflineMiss
+        credential_provider: Callable[[str], Mapping[str, Any] | None] | None = None,  # Optional store credentials
     ):
         self.name = name
         self.options = dict(options or {})
         self.offline = offline
+        self.credential_provider = credential_provider
         types = self.option_types()
         unknown = set(self.options) - set(types)
         if unknown:
@@ -168,6 +172,33 @@ class Store(ABC):
         """Write a local file at uri. A store that cannot be written, as this base, raises StoreError."""
         raise StoreError(f"{uri}: store {self.name} ({self.driver}) cannot be written")
 
+    def _provided_credentials(self) -> Mapping[str, Any]:
+        """Return injected credentials for this store from credential_provider, or an empty mapping."""
+        if self.credential_provider is None:
+            return {}
+        creds = self.credential_provider(self.name)
+        if creds is None:
+            return {}
+        if not isinstance(creds, Mapping):
+            raise StoreError(f"stores.{self.name}: credential_provider must return a mapping or None")
+        return creds
+
+    def issue_presigned_read(
+        self,
+        uri: Uri,  # Physical URI of a file in this store
+        cache: LocalCache,  # Cache used when resolving a commit selector
+        *,
+        expires_seconds: int = 300,  # Lifetime of the presigned URL in seconds (1 to 86400)
+    ) -> str:  # Short-lived HTTPS read URL for remote worker staging
+        """Return a short-lived presigned read URL for uri, or raise StoreError when unsupported."""
+        if (
+            isinstance(expires_seconds, bool)
+            or not isinstance(expires_seconds, int)
+            or not (1 <= expires_seconds <= 86400)
+        ):
+            raise StoreError(f"{uri}: expires_seconds must be an integer between 1 and 86400")
+        raise StoreError(f"{uri}: store {self.name} ({self.driver}) does not support presigned read URLs")
+
     def delete(
         self,
         uri: Uri,  # The physical URI of the file to delete
@@ -193,7 +224,13 @@ def register_driver(
     return cls
 
 
-def make_store(name: str, raw: dict, *, offline: bool = False) -> Store:
+def make_store(
+    name: str,  # Store name in configuration
+    raw: dict,  # Raw store configuration mapping
+    *,
+    offline: bool = False,  # Read only from cache when True
+    credential_provider: Callable[[str], Mapping[str, Any] | None] | None = None,  # Optional store credential lookup
+) -> Store:  # Instantiated Store driver
     """Validate raw store configuration and instantiate its registered driver."""
     if not isinstance(raw, dict):
         raise ConfigError(f"stores.{name} must be a mapping")
@@ -202,7 +239,7 @@ def make_store(name: str, raw: dict, *, offline: bool = False) -> Store:
     cls = DRIVERS.get(driver)
     if cls is None:
         raise ConfigError(f"stores.{name}: unknown driver {driver!r}; known: {', '.join(sorted(DRIVERS))}")
-    return cls(name, options, offline=offline)
+    return cls(name, options, offline=offline, credential_provider=credential_provider)
 
 
 DEFAULT_STORES = {

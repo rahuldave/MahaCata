@@ -182,21 +182,26 @@ class GithubStore(Store):
 
     @property
     def token(self) -> str | None:
-        """Return the cached GitHub authentication token from environment or gh CLI."""
+        """Return the cached GitHub authentication token from credential_provider, environment, or gh CLI."""
         if self._token is False:
             names = self.options.get("token_env", ["GITHUB_TOKEN", "GH_TOKEN"])
-            self._token = next((os.environ[n] for n in names if os.environ.get(n)), None)
-            if self._token is None and self.options.get("use_gh_cli", True) and shutil.which("gh"):
-                try:
-                    out = subprocess.run(
-                        ["gh", "auth", "token", "--hostname", self._gh_host()],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-                    self._token = (out.stdout.strip() or None) if out.returncode == 0 else None
-                except (OSError, subprocess.SubprocessError):
-                    self._token = None
+            if self.credential_provider is not None:
+                creds = self._provided_credentials()
+                injected = creds.get("token") or next((creds.get(n) for n in names if creds.get(n)), None)
+                self._token = str(injected).strip() or None if injected else None
+            else:
+                self._token = next((os.environ[n] for n in names if os.environ.get(n)), None)
+                if self._token is None and self.options.get("use_gh_cli", True) and shutil.which("gh"):
+                    try:
+                        out = subprocess.run(
+                            ["gh", "auth", "token", "--hostname", self._gh_host()],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                        self._token = (out.stdout.strip() or None) if out.returncode == 0 else None
+                    except (OSError, subprocess.SubprocessError):
+                        self._token = None
         return self._token or None
 
     def _open(self, uri: Uri, path: str, accept: str):

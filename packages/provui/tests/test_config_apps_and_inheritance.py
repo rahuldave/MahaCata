@@ -22,7 +22,7 @@ from provevi import (
     write_profile,
     write_project,
 )
-from provrun import ExecutionStore
+from provrun import SqliteExecutionStore
 from provrun.access import Grant
 from provui.app import create_app
 from provui.auth import PasswordFileAuthProvider, add_user
@@ -460,7 +460,7 @@ def test_app_default_experiment_inheritance_across_worker_jobs_and_eval_apis(app
     auth = PasswordFileAuthProvider(users_file=app_workspace["users_file"], session_secret=SECRET)
     ro_store = SqliteStore(app_workspace["db_path"], create=False)
     sup = JobSupervisor(
-        ExecutionStore(app_workspace["executions_db"]),
+        SqliteExecutionStore(app_workspace["executions_db"]),
         work_dir=app_workspace["tmp_path"] / "jobs",
         catalog_config=str(app_workspace["cfg_path"]),
         catalog_cache=app_workspace["cache_root"],
@@ -684,7 +684,7 @@ def test_mf3_mf5_mf6_readonly_redaction_experiment_rbac_and_judge_exclusion(
 
     # Bare run and bare sweep denied when project://acme/risk/dev/default is denied.
     sup = JobSupervisor(
-        ExecutionStore(tmp_path / "mf5_exec.db"),
+        SqliteExecutionStore(tmp_path / "mf5_exec.db"),
         work_dir=tmp_path / "mf5_jobs",
         catalog_config=str(cfg_path),
         catalog_cache=app_workspace["cache_root"],
@@ -1075,7 +1075,7 @@ def test_worker_confinement_sweep_project_cross_org_and_default_project(tmp_path
     # 3. Worker _execute_run_job and _execute_sweep_job resolve project://.../default's default_experiment
     # and fail closed when it targets an unrooted file store.
     exec_db = tmp_path / "exec.db"
-    exec_store = ExecutionStore(exec_db)
+    exec_store = SqliteExecutionStore(exec_db)
     ev_db = tmp_path / "ev.db"
     SqliteStore(ev_db, create=True)
     runs_root = tmp_path / "runs"

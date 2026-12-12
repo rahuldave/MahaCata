@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -86,6 +87,7 @@ class Catalog:
         app: str | None = None,  # App name for hooks; None uses PROVCAT_APP
         hooks: Hooks | Proxy | dict | None = None,  # Caller hooks run before process hooks
         principal: str | None = None,  # Principal name seen by hooks; None uses the process user
+        credential_provider: Callable[[str], Mapping[str, Any] | None] | None = None,  # Optional store credentials
     ):
         tenant = tenant or None
         if hooks is not None or principal is not None:
@@ -109,8 +111,12 @@ class Catalog:
         self.config = cfg
         self.config_source: ConfigSource | None = None
         self.offline = offline
+        self.credential_provider = credential_provider
         stores = {**DEFAULT_STORES, **cfg.get("stores", {})}
-        self.stores: dict[str, Store] = {n: make_store(n, s or {}, offline=offline) for n, s in stores.items()}
+        self.stores: dict[str, Store] = {
+            n: make_store(n, s or {}, offline=offline, credential_provider=credential_provider)
+            for n, s in stores.items()
+        }
         self.resolver = resolver or TemplateResolver(
             cfg.get("schemes"), cfg.get("stages"), tenant, cfg.get("entries"), self._refs_in_path
         )
@@ -236,6 +242,23 @@ class Catalog:
     ) -> Uri:  # Physical URI pinned to a fixed version; StoreError if not pinnable
         """Resolve uri and replace its moving name with a fixed version. It runs the pin spot."""
         return self._pin(*self._store(uri))
+
+    def issue_presigned_read(
+        self,
+        uri: str | Uri,  # Logical or physical URI of one file
+        *,
+        expires_seconds: int = 300,  # Lifetime of the presigned URL in seconds (1 to 86400)
+    ) -> str:  # Short-lived HTTPS read URL issued by the backing store
+        """Resolve uri and return a short-lived presigned read URL from its backing store. It runs the fetch spot."""
+        logical, u = self._store(uri)
+        return self._run(
+            "fetch",
+            logical,
+            u,
+            lambda r: self._driver(r.physical).issue_presigned_read(
+                r.physical, self.cache, expires_seconds=expires_seconds
+            ),
+        )
 
     def stat(
         self,

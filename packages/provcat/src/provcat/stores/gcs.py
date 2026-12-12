@@ -63,6 +63,11 @@ class GcsStore(ObjectStore):
 
             kw["credentials"] = AnonymousCredentials()
             kw["project"] = kw["project"] or "anonymous"
+        elif self.credential_provider is not None:
+            creds = self._provided_credentials()
+            if creds.get("credentials") is None:
+                raise StoreError(f"store {self.name}: credential_provider returned no GCS credentials")
+            kw["credentials"] = creds["credentials"]
         return storage.Client(**kw)
 
     def locate(self, uri: Uri) -> tuple[str, str]:

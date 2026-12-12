@@ -61,21 +61,90 @@ class S3Store(ObjectStore):
         return session.client(
             "s3",
             endpoint_url=o.get("endpoint_url"),
-            region_name=o.get("region", "us-east-1"),
+            region_name=o.get("region") or session.region_name or "us-east-1",
             config=Config(s3={"addressing_style": style}, retries={"max_attempts": 3}),
         )
 
     def _session(self):
-        """A boto3 session with the store's profile, or a clear error."""
+        """A boto3 session with injected credentials or the store's AWS profile."""
         import boto3
         from botocore.exceptions import ProfileNotFound
 
+        if self.credential_provider is not None:
+            import botocore.session
+
+            creds = self._provided_credentials()
+            access_key = creds.get("AWS_ACCESS_KEY_ID") or creds.get("aws_access_key_id")
+            secret_key = creds.get("AWS_SECRET_ACCESS_KEY") or creds.get("aws_secret_access_key")
+            session_token = creds.get("AWS_SESSION_TOKEN") or creds.get("aws_session_token")
+            region = (
+                self.options.get("region")
+                or creds.get("AWS_DEFAULT_REGION")
+                or creds.get("AWS_REGION")
+                or creds.get("region")
+            )
+            if not (access_key and secret_key):
+                raise StoreError(f"store {self.name}: credential_provider returned no S3 credentials")
+            bc_session = botocore.session.Session(
+                session_vars={
+                    "profile": (None, None, None, None),
+                    "region": (None, None, None, None),
+                }
+            )
+            return boto3.session.Session(
+                aws_access_key_id=str(access_key),
+                aws_secret_access_key=str(secret_key),
+                aws_session_token=str(session_token) if session_token else None,
+                region_name=str(region) if region else "us-east-1",
+                botocore_session=bc_session,
+            )
         try:
             return boto3.session.Session(profile_name=self.options.get("profile"))
         except ProfileNotFound:
             raise StoreError(
                 f"store {self.name}: no AWS profile named {self.options.get('profile')!r}; add it to ~/.aws/credentials"
             ) from None
+
+    def issue_presigned_read(
+        self,
+        uri: Uri,  # Physical S3 URI of a pinned file (?at=version: or ?at=commit:)
+        cache,  # Cache used when resolving a ?at=commit: selector
+        *,
+        expires_seconds: int = 300,  # Lifetime of the presigned URL in seconds (1 to 86400)
+    ) -> str:  # Short-lived presigned GET URL for remote worker staging
+        """Return a short-lived presigned S3 GET URL for one pinned object version."""
+        if (
+            isinstance(expires_seconds, bool)
+            or not isinstance(expires_seconds, int)
+            or not (1 <= expires_seconds <= 86400)
+        ):
+            raise StoreError(f"{uri}: expires_seconds must be an integer between 1 and 86400")
+        self._online(uri)
+        bucket, key = self.locate(uri)
+        if not key:
+            raise UriError(f"{uri}: presigned read URLs require a file key, not a bucket root")
+        if uri.selector is None:
+            raise UriError(f"{uri}: presigned read URLs require a pinned ?at=version: or ?at=commit: selector")
+        sel = self._selector(uri)
+        if sel.kind == "version":
+            self._head_version(uri, bucket, key, sel.value)
+            version_id = sel.value
+        else:
+            manifest, rel = self._commit_view(uri, cache)
+            file_info = manifest["files"].get(rel)
+            if file_info is None:
+                raise NotFound(f"{uri}: file not found in commit {sel.value}")
+            version_id = file_info["version"]
+        params: dict[str, str] = {"Bucket": bucket, "Key": key, "VersionId": version_id}
+        return str(
+            self._call(
+                uri,
+                "generate_presigned_url",
+                ClientMethod="get_object",
+                Params=params,
+                ExpiresIn=expires_seconds,
+            )
+        )
 
     def locate(self, uri: Uri) -> tuple[str, str]:
         """Parse an S3 URI into its bucket name and object key."""

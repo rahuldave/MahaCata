@@ -43,6 +43,7 @@ __all__ = [
     "LocalProcessOrchestrator",
     "Orchestrator",
     "RuntimeConfig",
+    "SqliteExecutionStore",
     "TERMINAL_EXECUTION_STATUSES",
     "build_worker_env",
     "default_executions_db",
@@ -249,7 +250,179 @@ class ExecutionOutcome:
     error: str | None = None  # Optional error summary when handle.status != "completed"
 
 
-class ExecutionStore:
+class ExecutionStore(ABC):
+    """Abstract persistence seam for mutable ExecutionHandle records and execution events."""
+
+    def storage_dir(self) -> Path | None:  # Local directory holding store artifacts, or None for remote stores
+        """Return the local directory associated with this store, or None when non-local."""
+        return None
+
+    def db_path(self) -> Path | None:  # Local SQLite database path, or None for non-SQLite stores
+        """Return the local database file path if backed by a local file, or None otherwise."""
+        return None
+
+    @abstractmethod
+    def upsert(
+        self,
+        handle: ExecutionHandle,  # ExecutionHandle to insert or replace
+        *,
+        preserve_terminal: bool = False,  # When True, refuse to overwrite an already-terminal row
+    ) -> ExecutionHandle:  # The persisted ExecutionHandle
+        """Insert or replace an ExecutionHandle record."""
+
+    @abstractmethod
+    def get(
+        self,
+        execution_id: str,  # Execution ID to look up
+    ) -> ExecutionHandle | None:  # Stored ExecutionHandle or None
+        """Fetch one ExecutionHandle by execution_id."""
+
+    @abstractmethod
+    def list(
+        self,
+        *,
+        status: str | None = None,  # Optional status filter
+        kind: str | None = None,  # Optional kind filter
+        limit: int = 100,  # Maximum handles returned
+    ) -> list[ExecutionHandle]:  # Matching ExecutionHandle rows ordered most-recent first
+        """List ExecutionHandle records with optional status and kind filters."""
+
+    @abstractmethod
+    def list_reconcilable(
+        self,
+        *,
+        limit: int = 500,  # Maximum non-terminal rows returned for crash reconciliation
+    ) -> list[ExecutionHandle]:  # Running rows and non-dispatch-queued rows ordered most-recent first
+        """List running rows plus stale queued rows eligible for crash reconciliation."""
+
+    @abstractmethod
+    def count_running(
+        self,
+        *,
+        orchestrator_name: str | None = None,  # Optional orchestrator_name filter
+    ) -> int:  # Number of currently running executions in the store
+        """Return the number of executions currently in status='running'."""
+
+    @abstractmethod
+    def find_by_run_id(
+        self,
+        run_id: str,  # provevi run_id to search inside run_ids
+        *,
+        kinds: Iterable[str] | None = None,  # Optional execution kind filter (e.g. ("single_run", "dag_sweep"))
+    ) -> ExecutionHandle | None:  # Most recent ExecutionHandle linked to run_id, or None
+        """Return the most recent ExecutionHandle whose run_ids include run_id."""
+
+    @abstractmethod
+    def attach_run_id(
+        self,
+        execution_id: str,  # Execution ID to update
+        run_id: str,  # provevi run_id to append if not already linked
+    ) -> ExecutionHandle | None:  # Updated ExecutionHandle or None when execution_id is absent
+        """Atomically append run_id to an execution's run_ids list."""
+
+    @abstractmethod
+    def mark_cancel_requested(
+        self,
+        execution_id: str,  # Execution ID to flag for cancellation
+    ) -> ExecutionHandle | None:  # Latest persisted ExecutionHandle, or None when absent
+        """Atomically record cancel_requested=True in metadata without changing status."""
+
+    @abstractmethod
+    def claim_next_queued(
+        self,
+        *,
+        orchestrator_name: str,  # Orchestrator name owning the bounded queue
+        max_concurrent: int,  # Maximum concurrent running rows allowed for this orchestrator
+    ) -> ExecutionHandle | None:  # Claimed ExecutionHandle transitioned to running, or None
+        """Atomically claim the oldest queued dispatchable execution when running count < max_concurrent."""
+
+    @abstractmethod
+    def transition_status(
+        self,
+        execution_id: str,  # Execution ID to update
+        status: str,  # New status value from EXECUTION_STATUSES
+        *,
+        run_ids: tuple[str, ...] | list[str] | None = None,  # Optional updated run IDs
+        external_ref: str | None = None,  # Optional updated external_ref
+        event_log_path: str | None = None,  # Optional updated event_log_path
+        log_path: str | None = None,  # Optional updated server-internal worker log path
+        started_at: str | None = None,  # Optional updated start timestamp
+        finished_at: str | None = None,  # Optional terminal timestamp
+        exit_code: int | None = None,  # Optional process exit code
+        result: Any = _UNSET,  # Optional JSON-serializable summary result
+        error: str | None = None,  # Optional error message
+        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
+        expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
+        allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+    ) -> tuple[ExecutionHandle | None, bool]:  # (ExecutionHandle or None, True if row was updated)
+        """Atomically update status and report whether a state transition occurred."""
+
+    def update_status(
+        self,
+        execution_id: str,  # Execution ID to update
+        status: str,  # New status value from EXECUTION_STATUSES
+        *,
+        run_ids: tuple[str, ...] | list[str] | None = None,  # Optional updated run IDs
+        external_ref: str | None = None,  # Optional updated external_ref
+        event_log_path: str | None = None,  # Optional updated event_log_path
+        log_path: str | None = None,  # Optional updated server-internal worker log path
+        started_at: str | None = None,  # Optional updated start timestamp
+        finished_at: str | None = None,  # Optional terminal timestamp
+        exit_code: int | None = None,  # Optional process exit code
+        result: Any = _UNSET,  # Optional JSON-serializable summary result
+        error: str | None = None,  # Optional error message
+        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
+        expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
+        allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+    ) -> ExecutionHandle | None:  # Updated ExecutionHandle or None when execution_id is unknown
+        """Atomically update status and optional fields via transition_status."""
+        updated, _ = self.transition_status(
+            execution_id,
+            status,
+            run_ids=run_ids,
+            external_ref=external_ref,
+            event_log_path=event_log_path,
+            log_path=log_path,
+            started_at=started_at,
+            finished_at=finished_at,
+            exit_code=exit_code,
+            result=result,
+            error=error,
+            metadata=metadata,
+            expected_status=expected_status,
+            allow_from_terminal=allow_from_terminal,
+        )
+        return updated
+
+    @abstractmethod
+    def append_event(
+        self,
+        event_log_path: str | Path,  # Event stream path or identifier
+        event: Mapping[str, Any],  # Event dictionary to record
+    ) -> None:  # Nothing
+        """Append one execution lifecycle event."""
+
+    @abstractmethod
+    def read_events(
+        self,
+        event_log_path: str | Path | None,  # Event stream path or identifier
+        *,
+        offset: int = 0,  # 0-based event offset to resume reading from
+    ) -> list[dict[str, Any]]:  # Parsed event dictionaries from offset onward
+        """Read execution events starting at offset."""
+
+    def read_events_with_offset(
+        self,
+        event_log_path: str | Path | None,  # Event stream path or identifier
+        *,
+        offset: int = 0,  # 0-based offset to resume reading from
+    ) -> tuple[list[dict[str, Any]], int]:  # (events, next_offset)
+        """Read execution events starting at offset and return the next resume offset."""
+        events = self.read_events(event_log_path, offset=offset)
+        return events, offset + len(events)
+
+
+class SqliteExecutionStore(ExecutionStore):
     """SQLite registry persisting mutable ExecutionHandle state in sibling `executions.db`."""
 
     def __init__(
@@ -272,6 +445,14 @@ class ExecutionStore:
                 ):
                     if col not in cols:
                         conn.execute(f"ALTER TABLE provrun_executions ADD COLUMN {col} {ddl}")
+
+    def storage_dir(self) -> Path | None:  # Parent directory of executions.db
+        """Return the local directory containing executions.db."""
+        return self.path.parent
+
+    def db_path(self) -> Path | None:  # Resolved Path to executions.db
+        """Return the resolved path to executions.db."""
+        return self.path
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         """Open a SQLite connection with row factory enabled (WAL for writers, read-only URI when requested)."""
@@ -701,43 +882,6 @@ class ExecutionStore:
                 conn.execute("ROLLBACK")
                 raise
 
-    def update_status(
-        self,
-        execution_id: str,  # Execution ID to update
-        status: str,  # New status value from EXECUTION_STATUSES
-        *,
-        run_ids: tuple[str, ...] | list[str] | None = None,  # Optional updated run IDs
-        external_ref: str | None = None,  # Optional updated external_ref
-        event_log_path: str | None = None,  # Optional updated event_log_path
-        log_path: str | None = None,  # Optional updated server-internal worker log path
-        started_at: str | None = None,  # Optional updated start timestamp
-        finished_at: str | None = None,  # Optional terminal timestamp
-        exit_code: int | None = None,  # Optional process exit code
-        result: Any = _UNSET,  # Optional JSON-serializable summary result
-        error: str | None = None,  # Optional error message
-        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
-        expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
-        allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
-    ) -> ExecutionHandle | None:  # Updated ExecutionHandle or None when execution_id is unknown
-        """Atomically update status and optional fields inside a single IMMEDIATE transaction."""
-        updated, _ = self.transition_status(
-            execution_id,
-            status,
-            run_ids=run_ids,
-            external_ref=external_ref,
-            event_log_path=event_log_path,
-            log_path=log_path,
-            started_at=started_at,
-            finished_at=finished_at,
-            exit_code=exit_code,
-            result=result,
-            error=error,
-            metadata=metadata,
-            expected_status=expected_status,
-            allow_from_terminal=allow_from_terminal,
-        )
-        return updated
-
     @staticmethod
     def append_event(
         event_log_path: str | Path,  # NDJSON log file path
@@ -789,8 +933,17 @@ class ExecutionStore:
         offset: int = 0,  # 0-based line offset to resume reading from
     ) -> list[dict[str, Any]]:  # Parsed event dictionaries from offset onward
         """Read NDJSON events starting at line index offset."""
-        events, _ = ExecutionStore._read_events_raw(event_log_path, offset=offset)
+        events, _ = SqliteExecutionStore._read_events_raw(event_log_path, offset=offset)
         return events
+
+    def read_events_with_offset(
+        self,
+        event_log_path: str | Path | None,  # NDJSON log file path
+        *,
+        offset: int = 0,  # 0-based line offset to resume reading from
+    ) -> tuple[list[dict[str, Any]], int]:  # (events, next_raw_line_offset)
+        """Read NDJSON events and return the exact raw line offset for subsequent polling."""
+        return self._read_events_raw(event_log_path, offset=offset)
 
 
 def _extract_run_ids(result: Any) -> tuple[str, ...]:
@@ -993,8 +1146,37 @@ class Orchestrator(ABC):
         """Wait until the execution reaches a terminal status and return its outcome."""
 
     @abstractmethod
-    async def reconcile(self) -> list[ExecutionHandle]:  # Handles transitioned during crash reconciliation
-        """Detect orphaned running executions whose backing process died and mark them failed."""
+    async def reconcile(
+        self,
+        *,
+        predicate: Callable[[ExecutionHandle], bool] | None = None,  # Optional per-handle filter
+        skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
+    ) -> list[ExecutionHandle]:  # Handles transitioned during crash reconciliation
+        """Detect orphaned running executions whose backing worker died and mark them failed."""
+
+    def release_leases(
+        self,
+        execution_id: str,  # Execution ID whose active SecretLeases should be revoked
+    ) -> None:  # Nothing
+        """Revoke any host SecretLeases tracked for execution_id (no-op by default)."""
+        return None
+
+    def storage_roots(self) -> tuple[Path, ...]:  # Local working directories owned by this orchestrator
+        """Return local storage roots owned by this orchestrator for confined log reads."""
+        return ()
+
+    def launch_claimed(
+        self,
+        handle: ExecutionHandle,  # Claimed ExecutionHandle already persisted in ExecutionStore
+        *,
+        cmd: list[str],  # Worker argv to launch
+        runtime_config: RuntimeConfig | None = None,  # Runtime config carrying env_allowlist and credential_refs
+        log_path: Path,  # Confined stdout/stderr worker log file path
+        event_log_path: Path,  # Confined JSONL stream file path
+        extra_metadata: Mapping[str, Any] | None = None,  # Optional metadata merged on transition to running
+    ) -> tuple[Any, ExecutionHandle | None, bool]:  # (worker_handle, updated_handle, transitioned)
+        """Launch a pre-claimed worker handle when supported by this orchestrator."""
+        raise NotImplementedError(f"orchestrator {type(self).__name__} cannot spawn local workers")
 
 
 class LocalProcessOrchestrator(Orchestrator):
@@ -1010,10 +1192,11 @@ class LocalProcessOrchestrator(Orchestrator):
         secrets_manager: SecretsManager | None = None,  # Host-side SecretsManager for credential_refs
         environ: Mapping[str, str] | None = None,  # Optional host environment mapping
     ) -> None:
-        self.store = store if store is not None else ExecutionStore(default_executions_db(environ=environ))
-        self.work_dir = (
-            Path(work_dir).expanduser().resolve() if work_dir is not None else self.store.path.parent / "executions"
-        )
+        self.store = store if store is not None else SqliteExecutionStore(default_executions_db(environ=environ))
+        base_dir = self.store.storage_dir()
+        if base_dir is None:
+            base_dir = default_executions_db(environ=environ).parent
+        self.work_dir = Path(work_dir).expanduser().resolve() if work_dir is not None else base_dir / "executions"
         self.secrets_manager = (
             secrets_manager if secrets_manager is not None else default_secrets_manager(environ=environ)
         )
@@ -1094,6 +1277,14 @@ class LocalProcessOrchestrator(Orchestrator):
             raise RunSettingError("in_process topology requires callable_fn")
         if topology == "subprocess" and not plan.payload:
             raise RunSettingError("subprocess topology requires a non-empty plan.payload")
+        store_db: Path | None = None
+        if topology == "subprocess":
+            store_db = self.store.db_path()
+            if store_db is None:
+                raise RunSettingError(
+                    "subprocess topology requires a local ExecutionStore with db_path(); "
+                    f"got {type(self.store).__name__}"
+                )
         if plan.profile is not None:
             try:
                 plan.profile.check_runtime(
@@ -1226,12 +1417,13 @@ class LocalProcessOrchestrator(Orchestrator):
             return handle
 
         # Subprocess topology: serialize plan payload and spawn isolated worker in its own process group.
+        assert store_db is not None
         payload_path = self.work_dir / f"{plan.execution_id}.payload.json"
         result_path = self.work_dir / f"{plan.execution_id}.result.json"
         worker_doc = {
             "execution_id": plan.execution_id,
             "kind": plan.kind,
-            "executions_db": str(self.store.path),
+            "executions_db": str(store_db),
             "event_log_path": str(event_log),
             "result_path": str(result_path),
             "max_parallel": plan.max_parallel,
@@ -1301,6 +1493,10 @@ class LocalProcessOrchestrator(Orchestrator):
             return updated
         self._proc_waiters[plan.execution_id] = asyncio.create_task(self._watch_subprocess(plan.execution_id, proc))
         return updated
+
+    def storage_roots(self) -> tuple[Path, ...]:  # Tuple containing this orchestrator's work_dir
+        """Return this orchestrator's working directory for confined log reads."""
+        return (self.work_dir,)
 
     def release_leases(
         self,
@@ -1459,12 +1655,12 @@ class LocalProcessOrchestrator(Orchestrator):
         offset = 0
         while True:
             cur = await self.status(eid)
-            batch, offset = self.store._read_events_raw(cur.event_log_path, offset=offset)
+            batch, offset = self.store.read_events_with_offset(cur.event_log_path, offset=offset)
             for item in batch:
                 yield item
             if cur.status in TERMINAL_EXECUTION_STATUSES:
                 # One final drain after observing terminal status so no trailing line is ever dropped.
-                tail, offset = self.store._read_events_raw(cur.event_log_path, offset=offset)
+                tail, offset = self.store.read_events_with_offset(cur.event_log_path, offset=offset)
                 for item in tail:  # pragma: no cover - concurrent tail race guard
                     yield item
                 break
@@ -1610,12 +1806,21 @@ class LocalProcessOrchestrator(Orchestrator):
         task = self._tasks.get(eid)
         if task is not None:
             try:
-                await task
-            except (asyncio.CancelledError, Exception):
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cur_task = asyncio.current_task()
+                if cur_task is not None and cur_task.cancelling() > 0:
+                    raise
+            except Exception:
                 pass
         waiter = self._proc_waiters.get(eid)
         if waiter is not None:
-            await waiter
+            try:
+                await asyncio.shield(waiter)
+            except asyncio.CancelledError:
+                cur_task = asyncio.current_task()
+                if cur_task is not None and cur_task.cancelling() > 0:
+                    raise
         else:
             # Cross-process wait: poll until terminal or the backing process exits.
             while True:
