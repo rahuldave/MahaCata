@@ -860,7 +860,11 @@ def _find_existing_cell_run(
             bundle_uri = str(row.get("bundle_uri") or "")
             if not row.get("pinned_bundle") or not bundle_uri.startswith(f"{bundle_scheme}://"):
                 continue
-        raw_staged = store.inputs(rid)
+        raw_staged = [
+            inp
+            for inp in store.inputs(rid)
+            if not str(inp.get("agent_path") or "").startswith(("/context/packs/", "/paged/", "paged:"))
+        ]
         if expected_input_digests is not None:
             staged_digests = tuple(
                 (inp["uri"], inp["agent_path"], inp.get("pinned"), inp.get("sha256")) for inp in raw_staged

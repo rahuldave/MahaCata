@@ -144,6 +144,16 @@ from .secrets import (
 )
 from .spec import AgentSpec, InputSpec, RunFile, RunSettings, build_rerun_spec
 from .stagers import InputCheckError, LocalBindStager, Stager
+from .staging_transport import (
+    STAGING_MANIFEST_VERSION,
+    STAGING_ROLES,
+    RemoteStagingTransport,
+    StagingEntry,
+    StagingFileRef,
+    StagingManifest,
+    build_staging_manifest,
+    redact_presigned_url,
+)
 from .sweep import (
     LintIssue,
     LintResult,
@@ -234,6 +244,7 @@ __all__ = [
     "ProvrunError",
     "RESOURCE_SCHEMES",
     "ReferenceJudge",
+    "RemoteStagingTransport",
     "Resolver",
     "ResourceBroker",
     "RubricJudge",
@@ -246,6 +257,8 @@ __all__ = [
     "RunSettingError",
     "RunSettings",
     "RuntimeConfig",
+    "STAGING_MANIFEST_VERSION",
+    "STAGING_ROLES",
     "SandboxExecProbeResult",
     "SecretError",
     "SecretLease",
@@ -254,6 +267,9 @@ __all__ = [
     "Snapshot",
     "SqliteExecutionStore",
     "Stager",
+    "StagingEntry",
+    "StagingFileRef",
+    "StagingManifest",
     "StubBroker",
     "SweepCellResult",
     "SweepQuestion",
@@ -274,6 +290,7 @@ __all__ = [
     "build_docker_run_command",
     "build_rerun_spec",
     "build_sandbox_exec_command",
+    "build_staging_manifest",
     "build_sweep_dag",
     "build_worker_env",
     "collect_model_credential_refs",
@@ -310,6 +327,7 @@ __all__ = [
     "read_code_pkg",
     "read_events",
     "read_model",
+    "redact_presigned_url",
     "resolve_code_pkg_uri",
     "resolve_local_sandbox",
     "resolve_workflow_name",

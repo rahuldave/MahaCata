@@ -24,7 +24,7 @@ provcat follows the Perl `URI` module, in which the scheme of a URI picks the cl
 | `ConfigSource` | `YamlConfig`, `EtcdConfig`, `EmptyConfig` | `packages/provcat/src/provcat/config.py` |
 | `Resolver` | `TemplateResolver` | `packages/provcat/src/provcat/resolver.py` |
 | `Store` | `LocalStore`, `GithubStore`, `HfStore`, `LakefsStore`, and the object stores `S3Store`, `GcsStore`, `AzureStore` | `packages/provcat/src/provcat/stores/` |
-| `Cache` | `LocalCache` | `packages/provcat/src/provcat/cache.py` |
+| `Cache` | `LocalCache`, `NodeBlobCache` | `packages/provcat/src/provcat/cache.py`, `node_cache.py` |
 | File system | `CatalogFileSystem`, an fsspec file system over a `Catalog` | `packages/provcat/src/provcat/fs.py` and `files.py` |
 | Hook | `provcat.log`, `provcat.logical_only`, and any function in the entry point group `provcat.hooks` | `packages/provcat/src/provcat/hooks.py` |
 
@@ -98,6 +98,8 @@ Each driver uses its cloud's Python SDK, never a command-line tool. The version 
 - **`done`:** a folder that was fetched whole.
 - **`refs`:** a branch, tag or default branch pinned to a commit. The record includes the kind, so `tag:v1` and `branch:v1/x` do not touch each other.
 - **`locks`:** one lock file for each folder and each file. Fetches of one folder, and writes of one file, run one at a time, in threads and in processes.
+
+`NodeBlobCache` is a lock-free content-addressed `Cache` implementation for worker nodes and shared container hosts. It drops host `fcntl.flock` locks in favor of atomic writes into unique temporary paths under `.provcat-node/tmp` and `os.replace`. File blobs live once under `blobs/sha256/<ab>/<cd>/<sha256>` at mode `0444`, and verified snapshots live under `trees/<kind>/<digest>/<name>`. `project_readonly` and `project_writable` clone files into per-run folders via copy-on-write when the disk supports it, and `assert_distinct_inodes` rejects hardlinks so no run can share an inode with the cache or a sibling run.
 
 Some disks, for example the default disks of macOS and Windows, store `Guide.md` and `guide.md` as one file. The same is true of one name in two Unicode forms. The GitHub and Hugging Face drivers and the object stores refuse to fetch a folder that holds two such names. They compare every level of each path.
 

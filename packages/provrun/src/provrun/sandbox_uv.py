@@ -411,6 +411,9 @@ def build_bwrap_command(
     scratch_dir: Path,  # Host /scratch directory mounted read-write at /scratch
     events_dir: Path,  # Host writable directory mounted at /run/provrun-events for PROVRUN_EVENTS_OUT
     skills_dir: Path | None = None,  # Optional host staged /skills directory mounted read-only at /skills
+    paged_dir: Path | None = None,  # Optional host sibling /paged directory mounted read-only at /paged
+    context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
+    workspace_dir: Path | None = None,  # Optional host mutable /workspace directory mounted read-write
     venv_dir: Path | None = None,  # Optional cached uv virtualenv mounted read-only
     extra_env: Mapping[str, str] | None = None,  # Optional non-secret / leased env vars for the worker
     bwrap_bin: str = "bwrap",  # Path to the bwrap binary
@@ -439,12 +442,18 @@ def build_bwrap_command(
 
     cmd.extend(["--ro-bind", str(code_dir.resolve()), "/code"])
     cmd.extend(["--ro-bind", str(input_dir.resolve()), "/input"])
+    if paged_dir is not None:
+        cmd.extend(["--ro-bind", str(paged_dir.resolve()), "/paged"])
     if skills_dir is not None:
         cmd.extend(["--ro-bind", str(skills_dir.resolve()), "/skills"])
+    if context_packs_dir is not None:
+        cmd.extend(["--ro-bind", str(context_packs_dir.resolve()), "/context/packs"])
     events_path = events_dir.resolve() / "events.ndjson"
     if not events_path.exists():
         events_path.parent.mkdir(parents=True, exist_ok=True)
         events_path.touch()
+    if workspace_dir is not None:
+        cmd.extend(["--bind", str(workspace_dir.resolve()), "/workspace"])
     cmd.extend(["--bind", str(output_dir.resolve()), "/output"])
     cmd.extend(["--bind", str(scratch_dir.resolve()), "/scratch"])
     cmd.extend(["--tmpfs", "/run/provrun-events"])
@@ -467,6 +476,12 @@ def build_bwrap_command(
     }
     if skills_dir is not None:
         env_vars["PROVRUN_SKILLS_DIR"] = "/skills"
+    if paged_dir is not None:
+        env_vars["PROVRUN_PAGED_DIR"] = "/paged"
+    if context_packs_dir is not None:
+        env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = "/context/packs"
+    if workspace_dir is not None:
+        env_vars["PROVRUN_WORKSPACE_DIR"] = "/workspace"
     if extra_env:
         for k, v in extra_env.items():
             if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
@@ -573,6 +588,9 @@ def build_sandbox_exec_command(
     scratch_dir: Path,  # Host scratch directory allowed read-write
     events_dir: Path,  # Host directory containing events.ndjson (only that file is writable)
     skills_dir: Path | None = None,  # Optional staged skills directory allowed read-only
+    paged_dir: Path | None = None,  # Optional sibling paged directory allowed read-only
+    context_packs_dir: Path | None = None,  # Optional staged context packs directory allowed read-only
+    workspace_dir: Path | None = None,  # Optional mutable workspace directory allowed read-write
     venv_dir: Path | None = None,  # Optional cached uv virtualenv allowed read-only
     extra_env: Mapping[str, str] | None = None,  # Optional non-secret / leased env vars for the worker
     sandbox_exec_bin: str = "/usr/bin/sandbox-exec",  # Path to macOS sandbox-exec
@@ -593,8 +611,9 @@ def build_sandbox_exec_command(
 
     home_dir = Path.home().resolve()
     worker_roots = [code_dir.resolve(), input_dir.resolve(), output_dir.resolve(), scratch_dir.resolve()]
-    if skills_dir is not None:
-        worker_roots.append(skills_dir.resolve())
+    for opt_root in (skills_dir, paged_dir, context_packs_dir, workspace_dir):
+        if opt_root is not None:
+            worker_roots.append(opt_root.resolve())
     for worker_root in worker_roots:
         if _is_broad_read_root(worker_root, home_dir):
             raise RunSettingError(f"sandbox-exec refuses overly broad worker root: {worker_root}")
@@ -625,6 +644,8 @@ def build_sandbox_exec_command(
     read_rules = "\n".join(read_rules_lines)
 
     rw_subpaths = [output_dir, scratch_dir]
+    if workspace_dir is not None:
+        rw_subpaths.append(workspace_dir)
     rw_rules = "\n".join(f'  (subpath "{_sbpl_quote(p)}")' for p in rw_subpaths)
     profile = (
         "(version 1)\n"
@@ -658,6 +679,12 @@ def build_sandbox_exec_command(
     }
     if skills_dir is not None:
         env_vars["PROVRUN_SKILLS_DIR"] = str(skills_dir.resolve())
+    if paged_dir is not None:
+        env_vars["PROVRUN_PAGED_DIR"] = str(paged_dir.resolve())
+    if context_packs_dir is not None:
+        env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = str(context_packs_dir.resolve())
+    if workspace_dir is not None:
+        env_vars["PROVRUN_WORKSPACE_DIR"] = str(workspace_dir.resolve())
     if extra_env:
         for k, v in extra_env.items():
             if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
@@ -675,6 +702,9 @@ def _build_unisolated_command(
     scratch_dir: Path,
     events_dir: Path,
     skills_dir: Path | None,
+    paged_dir: Path | None = None,
+    context_packs_dir: Path | None = None,
+    workspace_dir: Path | None = None,
     venv_dir: Path | None,
     extra_env: Mapping[str, str] | None,
     python_executable: Path | None,
@@ -698,6 +728,12 @@ def _build_unisolated_command(
     }
     if skills_dir is not None:
         env_vars["PROVRUN_SKILLS_DIR"] = str(skills_dir.resolve())
+    if paged_dir is not None:
+        env_vars["PROVRUN_PAGED_DIR"] = str(paged_dir.resolve())
+    if context_packs_dir is not None:
+        env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = str(context_packs_dir.resolve())
+    if workspace_dir is not None:
+        env_vars["PROVRUN_WORKSPACE_DIR"] = str(workspace_dir.resolve())
     if extra_env:
         for k, v in extra_env.items():
             if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
@@ -772,6 +808,9 @@ async def run_sandboxed_worker(
             scratch_dir=run.scratch_dir,
             events_dir=events_dir,
             skills_dir=run.skills_dir,
+            paged_dir=run.paged_dir,
+            context_packs_dir=run.context_packs_dir,
+            workspace_dir=run.workspace_dir,
             venv_dir=venv_dir,
             extra_env=extra_env,
             bwrap_bin=probe.binary,
@@ -790,6 +829,9 @@ async def run_sandboxed_worker(
             scratch_dir=run.scratch_dir,
             events_dir=events_dir,
             skills_dir=run.skills_dir,
+            paged_dir=run.paged_dir,
+            context_packs_dir=run.context_packs_dir,
+            workspace_dir=run.workspace_dir,
             venv_dir=venv_dir,
             extra_env=extra_env,
             sandbox_exec_bin=sb_probe.binary,
@@ -804,6 +846,9 @@ async def run_sandboxed_worker(
             scratch_dir=run.scratch_dir,
             events_dir=events_dir,
             skills_dir=run.skills_dir,
+            paged_dir=run.paged_dir,
+            context_packs_dir=run.context_packs_dir,
+            workspace_dir=run.workspace_dir,
             venv_dir=venv_dir,
             extra_env=extra_env,
             python_executable=None,

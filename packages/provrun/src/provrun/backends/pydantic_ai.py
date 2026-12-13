@@ -309,8 +309,22 @@ class PydanticAIBackend(InProcessBackend):
                 read_approval=False,
             ),
         ]
+        if run.paged_dir is not None and run.paged_dir.is_dir():
+            mounts.append(Mount(host_path=run.paged_dir, mount_point=run.agent_paged, mode="ro"))
         if run.skills_dir is not None and run.skills_dir.is_dir():
             mounts.append(Mount(host_path=run.skills_dir, mount_point=run.agent_skills, mode="ro"))
+        if run.context_packs_dir is not None and run.context_packs_dir.is_dir():
+            mounts.append(Mount(host_path=run.context_packs_dir, mount_point=run.agent_context_packs, mode="ro"))
+        if run.workspace_dir is not None and run.workspace_dir.is_dir():
+            mounts.append(
+                Mount(
+                    host_path=run.workspace_dir,
+                    mount_point=run.agent_workspace,
+                    mode="rw",
+                    write_approval=False,
+                    read_approval=False,
+                )
+            )
         sandbox = Sandbox(SandboxConfig(mounts=mounts))
         registry = self._registry or ToolRegistry()
         toolsets = [FileSystemToolset(sandbox)]

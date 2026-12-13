@@ -151,7 +151,10 @@ class WorkflowContext:
         self.input_dir: Path = run.input_dir  # Staged read-only input folder
         self.output_dir: Path = run.output_dir  # Writable output folder collected into artifacts
         self.scratch_dir: Path = run.scratch_dir  # Writable scratch folder excluded from artifacts
+        self.paged_dir: Path | None = run.paged_dir  # Optional sibling read-only paged artifacts folder
         self.skills_dir: Path | None = run.skills_dir  # Optional staged read-only skills folder
+        self.context_packs_dir: Path | None = run.context_packs_dir  # Optional read-only context packs folder
+        self.workspace_dir: Path | None = run.workspace_dir  # Optional mutable workspace folder separate from /output
         self.inputs: tuple[StagedInput, ...] = tuple(run.inputs)  # Staged input descriptors
         self._env: Mapping[str, str] = MappingProxyType(dict(run.env))
 

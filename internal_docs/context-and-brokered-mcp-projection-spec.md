@@ -182,10 +182,9 @@ Before building the lock-free node cache, Broker Gateway, and swappable trace ba
 
 ## 8. Phased implementation plan
 
-1. **Step 1 (Interface leak fixes, uniform sandbox layout, and node blob cache).**
-   - Fix the Section 7 leaks for `Cache(ABC)`, `PayloadStore(ABC)`, `Broker(ABC)`, and `QueryableEvidenceStore` (removing raw SQL in `provui` and local-file checks in `provrun/evidence.py`).
-   - Implement a lock-free content-addressed node blob cache (`blobs/sha256/`), CoW staging (`reflink`, OverlayFS, or verified copy, with hardlinks forbidden), `/paged` and `/context/packs` `:ro` mountpoints, and `/workspace` separation from `/output`.
-   - Add `Store.issue_presigned_read()` and `RemoteStagingTransport` for remote VM staging.
+1. **Step 1 (Interface leak fixes, uniform sandbox layout, and node blob cache; implemented).**
+   - Step 1A (done): Fixed the Section 7 leaks for `Cache(ABC)`, `PayloadStore(ABC)`, `Broker(ABC)`, and `QueryableEvidenceStore` (removing raw SQL in `provui` and local-file checks in `provrun/evidence.py`).
+   - Step 1B (done): Implemented lock-free content-addressed `NodeBlobCache` (`blobs/sha256/` and `trees/<kind>/<digest>/<name>`) and CoW staging with hardlink rejection (`project_readonly`, `project_writable`, `assert_distinct_inodes`). Wired uniform `/input`, `/paged`, `/skills`, `/context/packs`, `/workspace`, `/output`, and `/scratch` mounts across `LocalBindStager`, `PydanticAIBackend`, `WorkflowContext`, `bwrap`, `sandbox-exec`, and Docker, plus credential-free `StagingManifest` / `RemoteStagingTransport` over `Catalog.issue_presigned_read()`.
 2. **Step 2 (`mcp.yaml` catalog manifest and Broker Gateway core).**
    - Add unified `mcp://` manifest discovery and validation (`external_mcp`, `agent_mcp`, `builtin_mcp`) in `provcat`.
    - Implement the host Broker Gateway (`Streamable HTTP` / WebMCP) with `ProfilePolicy` checks, `SecretsManager` injection, `max_rows`/`max_response_bytes`/`rate_limit_rpm` caps, signed provenance header propagation, and `observed` `provevi` logging.
