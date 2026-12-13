@@ -30,7 +30,7 @@ import tempfile
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from provcat.cache import default_root as default_provcat_cache
@@ -409,6 +409,53 @@ def _pythonpath_entries(code_mount: str, code_dir: Path) -> str:
     return ":".join(entries)
 
 
+_RESERVED_MOUNT_PREFIXES: tuple[str, ...] = (
+    "/code",
+    "/input",
+    "/output",
+    "/scratch",
+    "/paged",
+    "/skills",
+    "/context",
+    "/workspace",
+    "/proc",
+    "/dev",
+    "/tmp",
+    "/usr",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+    "/run/provrun-events",
+)
+
+
+def _paths_overlap(a: str, b: str) -> bool:
+    """Return True when two normalized POSIX paths are equal or one nests inside the other."""
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def _validate_sandbox_mount_target(raw: str, *, label: str) -> str:
+    """Validate an absolute POSIX mount destination path inside a sandbox or container."""
+    if not isinstance(raw, str):
+        raise ProvrunError(f"{label} must be a safe absolute POSIX path without '..' or ':', got {raw!r}")
+    clean = raw.strip()
+    if (
+        not clean.startswith("/")
+        or clean.startswith("//")
+        or any(ord(ch) <= 32 or ord(ch) == 127 or ch == ":" for ch in clean)
+    ):
+        raise ProvrunError(f"{label} must be a safe absolute POSIX path without '..' or ':', got {raw!r}")
+    raw_parts = [p for p in clean.split("/") if p]
+    if not raw_parts or any(p in (".", "..") for p in raw_parts):
+        raise ProvrunError(f"{label} must be a safe absolute POSIX path without '..' or ':', got {raw!r}")
+    norm = "/" + "/".join(raw_parts)
+    if any(_paths_overlap(norm, reserved) for reserved in _RESERVED_MOUNT_PREFIXES):
+        raise ProvrunError(f"{label} collides with reserved sandbox mount path: {norm!r}")
+    return norm
+
+
 def build_bwrap_command(
     *,
     entrypoint: tuple[str, ...],  # Worker command argv
@@ -422,7 +469,9 @@ def build_bwrap_command(
     context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
     workspace_dir: Path | None = None,  # Optional host mutable /workspace directory mounted read-write
     tools_bin_dir: Path | None = None,  # Optional host read-only /tools/bin helper directory
+    agent_tools_bin: str = "/tools/bin",  # Sandbox mount target for tools_bin_dir
     broker_socket_path: Path | None = None,  # Host Broker Gateway UDS bound at /run/mahacata/broker.sock
+    agent_broker_socket: str = "/run/mahacata/broker.sock",  # Sandbox mount target for broker_socket_path
     broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
     broker_token_file: Path | None = None,  # Read-only host token file bound at /run/mahacata/broker.token
     execution_id: str | None = None,  # Optional execution ID exposed via PROVRUN_EXECUTION_ID
@@ -460,8 +509,28 @@ def build_bwrap_command(
         cmd.extend(["--ro-bind", str(skills_dir.resolve()), "/skills"])
     if context_packs_dir is not None:
         cmd.extend(["--ro-bind", str(context_packs_dir.resolve()), "/context/packs"])
-    if tools_bin_dir is not None:
-        cmd.extend(["--ro-bind", str(tools_bin_dir.resolve()), "/tools/bin"])
+    clean_tools_bin = _validate_sandbox_mount_target(agent_tools_bin, label="agent_tools_bin")
+    clean_broker_sock = _validate_sandbox_mount_target(agent_broker_socket, label="agent_broker_socket")
+    if (
+        tools_bin_dir is not None
+        and broker_socket_path is not None
+        and _paths_overlap(clean_tools_bin, clean_broker_sock)
+    ):
+        raise ProvrunError(
+            f"agent_tools_bin ({clean_tools_bin!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
+        )
+    if (
+        broker_socket_path is not None
+        and broker_token_file is not None
+        and _paths_overlap(clean_broker_sock, "/run/mahacata/broker.token")
+    ):
+        raise ProvrunError("agent_broker_socket must not collide with /run/mahacata/broker.token")
+    if tools_bin_dir is not None and tools_bin_dir.is_symlink():
+        raise ProvrunError(f"tools_bin_dir must not be a symlink: {tools_bin_dir}")
+    if broker_socket_path is not None and broker_socket_path.is_symlink():
+        raise ProvrunError(f"broker_socket_path must not be a symlink: {broker_socket_path}")
+    if broker_token_file is not None and broker_token_file.is_symlink():
+        raise ProvrunError(f"broker_token_file must not be a symlink: {broker_token_file}")
     events_path = events_dir.resolve() / "events.ndjson"
     if not events_path.exists():
         events_path.parent.mkdir(parents=True, exist_ok=True)
@@ -472,21 +541,34 @@ def build_bwrap_command(
     cmd.extend(["--bind", str(scratch_dir.resolve()), "/scratch"])
     cmd.extend(["--tmpfs", "/run/provrun-events"])
     cmd.extend(["--bind", str(events_path), "/run/provrun-events/events.ndjson"])
-    if broker_socket_path is not None or broker_token_file is not None:
-        cmd.extend(["--tmpfs", "/run/mahacata"])
+    tmpfs_dirs: list[str] = []
     if broker_socket_path is not None:
-        if broker_socket_path.is_symlink():
-            raise ProvrunError(f"broker_socket_path must not be a symlink: {broker_socket_path}")
-        cmd.extend(["--bind", str(broker_socket_path.resolve()), "/run/mahacata/broker.sock"])
+        sock_parent = str(PurePosixPath(clean_broker_sock).parent)
+        if sock_parent != "/" and sock_parent not in tmpfs_dirs:
+            if any(_paths_overlap(sock_parent, reserved) for reserved in _RESERVED_MOUNT_PREFIXES):
+                raise ProvrunError(f"agent_broker_socket parent ({sock_parent!r}) overlaps reserved sandbox mount path")
+            if tools_bin_dir is not None and _paths_overlap(sock_parent, clean_tools_bin):
+                raise ProvrunError(
+                    f"agent_broker_socket parent ({sock_parent!r}) overlaps agent_tools_bin ({clean_tools_bin!r})"
+                )
+            tmpfs_dirs.append(sock_parent)
+    if broker_token_file is not None and "/run/mahacata" not in tmpfs_dirs:
+        if tools_bin_dir is not None and _paths_overlap("/run/mahacata", clean_tools_bin):
+            raise ProvrunError(f"agent_tools_bin ({clean_tools_bin!r}) overlaps /run/mahacata")
+        tmpfs_dirs.append("/run/mahacata")
+    for td in sorted(tmpfs_dirs, key=lambda p: (len(PurePosixPath(p).parts), p)):
+        cmd.extend(["--tmpfs", td])
+    if tools_bin_dir is not None:
+        cmd.extend(["--ro-bind", str(tools_bin_dir.resolve()), clean_tools_bin])
+    if broker_socket_path is not None:
+        cmd.extend(["--bind", str(broker_socket_path.resolve()), clean_broker_sock])
     if broker_token_file is not None:
-        if broker_token_file.is_symlink():
-            raise ProvrunError(f"broker_token_file must not be a symlink: {broker_token_file}")
         cmd.extend(["--ro-bind", str(broker_token_file.resolve()), "/run/mahacata/broker.token"])
     cmd.extend(["--chdir", "/code"])
 
     path_parts = [str(py_bin.parent)]
     if tools_bin_dir is not None:
-        path_parts.append("/tools/bin")
+        path_parts.append(clean_tools_bin)
     path_parts.extend(["/usr/bin", "/bin"])
     path_env = ":".join(path_parts)
     env_vars: dict[str, str] = {
@@ -511,9 +593,9 @@ def build_bwrap_command(
     if workspace_dir is not None:
         env_vars["PROVRUN_WORKSPACE_DIR"] = "/workspace"
     if tools_bin_dir is not None:
-        env_vars["PROVRUN_TOOLS_BIN_DIR"] = "/tools/bin"
+        env_vars["PROVRUN_TOOLS_BIN_DIR"] = clean_tools_bin
     if broker_socket_path is not None:
-        env_vars["PROVRUN_BROKER_SOCKET"] = "/run/mahacata/broker.sock"
+        env_vars["PROVRUN_BROKER_SOCKET"] = clean_broker_sock
     if broker_url:
         env_vars["PROVRUN_BROKER_URL"] = broker_url
     if broker_token_file is not None:
@@ -653,6 +735,8 @@ def build_sandbox_exec_command(
     events_path = events_path.resolve()
 
     home_dir = Path.home().resolve()
+    if tools_bin_dir is not None and tools_bin_dir.is_symlink():
+        raise ProvrunError(f"tools_bin_dir must not be a symlink: {tools_bin_dir}")
     worker_roots = [code_dir.resolve(), input_dir.resolve(), output_dir.resolve(), scratch_dir.resolve()]
     for opt_root in (skills_dir, paged_dir, context_packs_dir, workspace_dir, tools_bin_dir):
         if opt_root is not None:
@@ -908,7 +992,9 @@ async def run_sandboxed_worker(
                 context_packs_dir=run.context_packs_dir,
                 workspace_dir=run.workspace_dir,
                 tools_bin_dir=run.tools_bin_dir,
+                agent_tools_bin=run.agent_tools_bin,
                 broker_socket_path=run.broker_socket_path,
+                agent_broker_socket=run.agent_broker_socket,
                 broker_url=run.broker_url,
                 broker_token_file=tok_file,
                 execution_id=request.execution_id or run.execution_id,

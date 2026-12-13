@@ -46,7 +46,7 @@ import yaml
 
 from .discover import discover_manifest_folders
 from .errors import ConfigError, NotFound, ProvcatError, StoreError, UriError
-from .uri import Uri, parse
+from .uri import Selector, Uri, parse
 
 if TYPE_CHECKING:
     from .catalog import Catalog
@@ -257,8 +257,9 @@ class McpPolicyConfig:
             or not isinstance(self.timeout_seconds, (int, float))
             or not math.isfinite(self.timeout_seconds)
             or self.timeout_seconds <= 0
+            or self.timeout_seconds > 3600.0
         ):
-            raise ConfigError("mcp.yaml policy.timeout_seconds must be a finite positive number")
+            raise ConfigError("mcp.yaml policy.timeout_seconds must be a finite number in (0, 3600]")
         object.__setattr__(self, "allowed_tools", allowed_tools)
         object.__setattr__(self, "allowed_callers", allowed_callers)
         object.__setattr__(self, "timeout_seconds", float(self.timeout_seconds))
@@ -349,10 +350,15 @@ class AgentMcpBoundContext:
         inputs = _check_str_tuple(self.inputs, field_name="bound_context.inputs")
         skills = _check_str_tuple(self.skills, field_name="bound_context.skills")
         mcps = _check_str_tuple(self.mcps, field_name="bound_context.mcps")
+        for inp in inputs:
+            try:
+                parse(inp)
+            except UriError as exc:
+                raise ConfigError(f"mcp.yaml bound_context.inputs has invalid URI {inp!r}: {exc}") from None
         for s in skills:
             _check_uri_scheme(s, allowed_schemes=("skill",), field_name="bound_context.skills")
         for m in mcps:
-            _check_uri_scheme(m, allowed_schemes=("mcp",), field_name="bound_context.mcps")
+            validate_mcp_uri(m)
         object.__setattr__(self, "inputs", inputs)
         object.__setattr__(self, "skills", skills)
         object.__setattr__(self, "mcps", mcps)
@@ -374,12 +380,26 @@ class AgentMcpSignature:
         if not isinstance(self.tool_name, str) or not _NAME_RE.fullmatch(self.tool_name.strip()):
             raise ConfigError(f"mcp.yaml signature.tool_name must match {_NAME_RE.pattern}, got {self.tool_name!r}")
         object.__setattr__(self, "tool_name", self.tool_name.strip())
-        if self.input_schema is not None and (not isinstance(self.input_schema, str) or not self.input_schema.strip()):
-            raise ConfigError("mcp.yaml signature.input_schema must be a non-empty string or null")
-        if self.output_schema is not None and (
-            not isinstance(self.output_schema, str) or not self.output_schema.strip()
-        ):
-            raise ConfigError("mcp.yaml signature.output_schema must be a non-empty string or null")
+        if self.input_schema is not None:
+            if not isinstance(self.input_schema, str) or not self.input_schema.strip():
+                raise ConfigError("mcp.yaml signature.input_schema must be a non-empty URI or null")
+            try:
+                parse(self.input_schema.strip())
+            except UriError as exc:
+                raise ConfigError(
+                    f"mcp.yaml signature.input_schema has invalid URI {self.input_schema!r}: {exc}"
+                ) from None
+            object.__setattr__(self, "input_schema", self.input_schema.strip())
+        if self.output_schema is not None:
+            if not isinstance(self.output_schema, str) or not self.output_schema.strip():
+                raise ConfigError("mcp.yaml signature.output_schema must be a non-empty URI or null")
+            try:
+                parse(self.output_schema.strip())
+            except UriError as exc:
+                raise ConfigError(
+                    f"mcp.yaml signature.output_schema has invalid URI {self.output_schema!r}: {exc}"
+                ) from None
+            object.__setattr__(self, "output_schema", self.output_schema.strip())
 
     def to_dict(self) -> dict[str, Any]:  # YAML-serializable tool signature mapping
         """Return a dictionary representation of this tool signature."""
@@ -429,6 +449,12 @@ class McpManifest:
         if self.kind == "external_mcp":
             if self.url is None:
                 raise ConfigError("mcp.yaml url is required for kind 'external_mcp'")
+            if any(
+                x is not None for x in (self.builtin, self.hosting, self.target, self.bound_context, self.signature)
+            ):
+                raise ConfigError(
+                    "mcp.yaml external_mcp forbids builtin, hosting, target, bound_context, and signature"
+                )
             object.__setattr__(self, "url", _check_http_url(self.url, field_name="url"))
         elif self.kind == "builtin_mcp":
             if not isinstance(self.builtin, str) or not _NAME_RE.fullmatch(self.builtin.strip()):
@@ -436,6 +462,8 @@ class McpManifest:
             object.__setattr__(self, "builtin", self.builtin.strip())
             if self.url is not None:
                 raise ConfigError("mcp.yaml url must be null for kind 'builtin_mcp'")
+            if any(x is not None for x in (self.auth, self.hosting, self.target, self.bound_context, self.signature)):
+                raise ConfigError("mcp.yaml builtin_mcp forbids auth, hosting, target, bound_context, and signature")
         else:  # agent_mcp
             if self.hosting is None:
                 raise ConfigError("mcp.yaml hosting is required for kind 'agent_mcp'")
@@ -445,6 +473,8 @@ class McpManifest:
                 raise ConfigError("mcp.yaml signature is required for kind 'agent_mcp'")
             if self.url is not None:
                 raise ConfigError("mcp.yaml url must be set under hosting.url, not top-level, for kind 'agent_mcp'")
+            if self.builtin is not None:
+                raise ConfigError("mcp.yaml agent_mcp forbids builtin")
 
     @property
     def effective_url(self) -> str | None:  # Upstream HTTP endpoint URL, or None for broker-hosted/builtin services
@@ -503,10 +533,8 @@ def validate_mcp_uri(
         parsed_folder = parsed.without_selector()
     if not parsed_folder.authority or len(parsed_folder.segments) != 3:
         raise ConfigError(f"mcp URI must use 4 segments mcp://org/domain/env/name, got {uri!r}")
-    file_base = f"{folder}/mcp.yaml"
-    if parsed.selector is not None:
-        return folder, f"{file_base}?at={parsed.selector}"
-    return folder, file_base
+    file_uri = str(parsed_folder.child("mcp.yaml").with_selector(parsed.selector))
+    return folder, file_uri
 
 
 def parse_mcp_manifest(
@@ -615,9 +643,9 @@ def parse_mcp_manifest(
             output_schema=raw_s.get("output_schema"),
         )
 
-    raw_api_version = doc.get("api_version")
+    raw_api_version = doc["api_version"] if "api_version" in doc else MCP_API_VERSION
     return McpManifest(
-        api_version=MCP_API_VERSION if raw_api_version is None else raw_api_version,
+        api_version=raw_api_version,
         kind=doc.get("kind", ""),
         name=doc.get("name", ""),
         description=doc.get("description", ""),
@@ -642,10 +670,11 @@ _HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
 
 def _preserve_pin_selector(folder: str, pinned_physical: Uri) -> str:
     """Attach the pinned version/commit selector from a physical URI onto a logical folder URI."""
+    parsed_folder = parse(folder)
     if pinned_physical.selector is not None:
-        return f"{folder}?at={pinned_physical.selector}"
+        return str(parsed_folder.with_selector(pinned_physical.selector))
     if pinned_physical.segments and _HEX_COMMIT_RE.fullmatch(pinned_physical.segments[0]):
-        return f"{folder}?at=commit:{pinned_physical.segments[0]}"
+        return str(parsed_folder.with_selector(Selector(kind="commit", value=pinned_physical.segments[0])))
     return folder
 
 
@@ -664,7 +693,10 @@ def read_mcp(
     pinned = _preserve_pin_selector(folder, snap.pinned)
     if strict and "?at=" not in pinned:
         raise ConfigError(f"strict mode requires a pinned commit or version for mcp manifest {uri}")
-    raw_bytes = Path(snap.path).read_bytes()
+    snap_path = Path(snap.path)
+    if not snap_path.is_file():
+        raise ConfigError(f"mcp manifest {uri} is not a regular file")
+    raw_bytes = snap_path.read_bytes()
     digest = hashlib.sha256(raw_bytes).hexdigest()
     return parse_mcp_manifest(raw_bytes, uri=folder, pinned_uri=pinned, sha256=digest)
 
@@ -681,6 +713,9 @@ def write_mcp(
     if "?at=" in file_uri:
         raise ConfigError(f"write_mcp requires a selectorless URI, got {uri!r}")
     parsed = manifest if isinstance(manifest, McpManifest) else parse_mcp_manifest(manifest, uri=folder)
+    leaf = parse(folder).segments[-1]
+    if parsed.name != leaf:
+        raise ConfigError(f"mcp.yaml name {parsed.name!r} must match URI leaf segment {leaf!r}")
     raw_bytes = yaml.safe_dump(parsed.to_dict(), sort_keys=False, allow_unicode=True).encode("utf-8")
     digest = hashlib.sha256(raw_bytes).hexdigest()
     catalog.put(file_uri, raw_bytes)
@@ -703,5 +738,13 @@ def list_mcps(
     *,
     prefix: str | None = None,  # Optional logical mcp:// URI prefix filter
 ) -> list[str]:  # Sorted canonical mcp:// folder URIs containing mcp.yaml
-    """Discover registered ``mcp://`` folders holding an ``mcp.yaml`` manifest."""
-    return list(discover_manifest_folders(catalog, "mcp", "mcp.yaml", prefix=prefix))
+    """Discover registered 4-segment ``mcp://`` folders holding an ``mcp.yaml`` manifest."""
+    found = discover_manifest_folders(catalog, "mcp", "mcp.yaml", prefix=prefix)
+    canonical: list[str] = []
+    for folder in found:
+        try:
+            norm, _ = validate_mcp_uri(folder)
+        except ConfigError:
+            continue
+        canonical.append(norm)
+    return canonical
