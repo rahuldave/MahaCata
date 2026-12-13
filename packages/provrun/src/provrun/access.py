@@ -223,6 +223,176 @@ class Broker(ABC):
     ) -> Grant:  # The decision, a grant or a deny; it writes nothing and raises nothing for a deny
         """Make the decision for one request, and write nothing."""
 
+    @property
+    def secrets_manager(self) -> SecretsManager | None:
+        """Optional SecretsManager associated with this broker; None by default."""
+        return None
+
+    @property
+    def active_profile(self) -> ProfilePolicy | None:
+        """Optional ProfilePolicy currently enforced by this broker; None by default."""
+        return None
+
+    def allow_uris(
+        self,
+        uris: Iterable[str],  # Additional URIs or folder prefixes to permit on mutable dev brokers
+    ) -> None:  # Base brokers ignore dynamic allow-list additions
+        """Extend this broker's run-scoped allow list when supported; base implementation is a no-op."""
+
+    def with_profile(
+        self,
+        profile: ProfilePolicy | None,  # Governance ProfilePolicy to enforce for the run
+        *,
+        secrets_manager: SecretsManager | None = None,  # Optional SecretsManager to bind alongside the profile
+    ) -> Broker:  # A broker enforcing profile and optional secrets_manager on top of self
+        """Return a broker that enforces ``profile`` and optional ``secrets_manager`` without mutating ``self``."""
+        if profile is None and secrets_manager is None:
+            return self
+        return _ProfileBoundBroker(self, profile, secrets_manager=secrets_manager)
+
+    def authorize_tool(
+        self,
+        ctx: RunContext | RunScope,  # RunContext or RunScope requesting tool usage
+        tool_name: str,  # Logical tool name to check against active_profile
+    ) -> Grant:  # Grant or deny decision for tool://<tool_name>
+        """Authorize a named tool against ``active_profile`` without raising."""
+        uri = f"tool://{tool_name}"
+        policy = self.__class__.__name__
+        if self.active_profile is not None:
+            try:
+                self.active_profile.check_tool(tool_name)
+            except ProveviError as exc:
+                return Grant(f"grant-{secrets.token_hex(6)}", uri, "api", "deny", str(exc), None, policy)
+        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
+        return Grant(f"grant-{secrets.token_hex(6)}", uri, "api", "grant", "tool allowed", expires, policy)
+
+    def authorize_model(
+        self,
+        ctx: RunContext | RunScope,  # RunContext or RunScope requesting model access
+        model_ref: str,  # Model identifier or model:// catalog URI
+        *,
+        backend: str | None = None,  # Optional backend name to validate against active_profile
+        credential_ref: str | None = None,  # Optional credential_ref resolved via secrets_manager
+        resolved_model_id: str | None = None,  # Optional resolved backend model ID for model:// manifests
+        pinned_model_uri: str | None = None,  # Optional pinned model:// URI returned by ModelResolver
+    ) -> tuple[Grant, SecretLease | None]:  # (Grant, optional SecretLease when credential_ref was leased)
+        """Authorize a model, optional backend, and optional credential_ref before invoking it."""
+        uri = model_ref if "://" in model_ref else f"model-id://{model_ref}"
+        policy = self.__class__.__name__
+        if self.active_profile is not None:
+            try:
+                if model_ref.startswith("model://"):
+                    self.active_profile.check_uri_scheme("model")
+                    _check_model_uri_preread(self.active_profile, model_ref)
+                if backend is not None:
+                    self.active_profile.check_backend(backend)
+                self.active_profile.check_model(
+                    model_ref, resolved_model_id=resolved_model_id, pinned_model_uri=pinned_model_uri
+                )
+            except ProveviError as exc:
+                return Grant(f"grant-{secrets.token_hex(6)}", uri, "pinned_read", "deny", str(exc), None, policy), None
+        if model_ref.startswith("model://"):
+            uri_grant = self.decide(ctx, model_ref, "pinned_read", "model")
+            if not uri_grant.granted:
+                return uri_grant, None
+        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
+        if credential_ref is not None:
+            sm = self.secrets_manager
+            if sm is not None:
+                try:
+                    lease = sm.resolve(credential_ref)
+                except SecretError as exc:
+                    return (
+                        Grant(
+                            f"grant-{secrets.token_hex(6)}",
+                            uri,
+                            "pinned_read",
+                            "deny",
+                            f"credential resolution failed: {exc}",
+                            None,
+                            policy,
+                        ),
+                        None,
+                    )
+                return (
+                    Grant(
+                        f"grant-{secrets.token_hex(6)}",
+                        uri,
+                        "pinned_read",
+                        "grant",
+                        "model and credential lease authorized",
+                        expires,
+                        policy,
+                        lease_id=lease.lease_id,
+                        lease_ref=lease.ref,
+                    ),
+                    lease,
+                )
+            if self.active_profile is not None:
+                return (
+                    Grant(
+                        f"grant-{secrets.token_hex(6)}",
+                        uri,
+                        "pinned_read",
+                        "deny",
+                        "no SecretsManager configured for credential_ref",
+                        None,
+                        policy,
+                    ),
+                    None,
+                )
+        return (
+            Grant(f"grant-{secrets.token_hex(6)}", uri, "pinned_read", "grant", "model allowed", expires, policy),
+            None,
+        )
+
+    def authorize_mcp(
+        self,
+        ctx: RunContext | RunScope,  # RunContext or RunScope requesting MCP access
+        mcp_uri: str,  # Logical mcp://org/domain/env/name URI to authorize
+        *,
+        mode: str = "api",  # Access mode: "api" or "retrieval"
+        tool_name: str | None = None,  # Optional MCP tool name to authorize via authorize_tool
+        purpose: str = "mcp",  # Caller purpose label recorded when deciding access
+    ) -> Grant:  # Grant or deny decision for the MCP endpoint and optional tool
+        """Authorize an MCP server URI (and optional tool name) against scope, profile, and broker policy."""
+        policy = self.__class__.__name__
+        try:
+            u = parse(mcp_uri)
+        except UriError as exc:
+            return Grant(f"grant-{secrets.token_hex(6)}", mcp_uri, mode, "deny", f"invalid URI: {exc}", None, policy)
+        if u.scheme != "mcp":
+            return Grant(
+                f"grant-{secrets.token_hex(6)}",
+                mcp_uri,
+                mode,
+                "deny",
+                f"expected mcp:// URI, got scheme {u.scheme!r}",
+                None,
+                policy,
+            )
+        if mode not in {"api", "retrieval"}:
+            return Grant(
+                f"grant-{secrets.token_hex(6)}",
+                mcp_uri,
+                mode,
+                "deny",
+                f"mcp:// URIs require mode 'api' or 'retrieval', not {mode}",
+                None,
+                policy,
+            )
+        mcp_err = check_mcp_uri(u, ctx, self.active_profile)
+        if mcp_err is not None:
+            return Grant(f"grant-{secrets.token_hex(6)}", mcp_uri, mode, "deny", mcp_err, None, policy)
+        grant = self.decide(ctx, mcp_uri, mode, purpose)
+        if not grant.granted:
+            return grant
+        if tool_name is not None:
+            tool_grant = self.authorize_tool(ctx, tool_name)
+            if not tool_grant.granted:
+                return tool_grant
+        return grant
+
 
 def expiry(grant: Grant) -> datetime | None:
     """When grant expires, or None if it does not. A time with no time zone
@@ -261,6 +431,13 @@ class StubBroker(Broker):
         self.allow = [a for a in allow]
         self.physical = set(physical_schemes)
         self.ttl = ttl
+
+    def allow_uris(
+        self,
+        uris: Iterable[str],  # Additional URIs or folder prefixes to permit for this run
+    ) -> None:  # Appends entries to self.allow
+        """Append additional URIs to the stub broker's allow list."""
+        self.allow.extend(uris)
 
     def _allowed(self, plain: str) -> bool:
         """Return True when plain matches an entry or folder prefix in the allow list."""
@@ -351,8 +528,46 @@ class ResourceBroker(Broker):
         self.allow = [a for a in allow]
         self.physical = set(physical_schemes)
         self.profile = profile
-        self.secrets_manager = secrets_manager
+        self._secrets_manager = secrets_manager
         self.ttl = ttl
+
+    @property
+    def secrets_manager(self) -> SecretsManager | None:
+        """Return the SecretsManager configured on this broker, if any."""
+        return self._secrets_manager
+
+    @property
+    def active_profile(self) -> ProfilePolicy | None:
+        """Return the compiled ProfilePolicy enforced by this broker, if any."""
+        return self.profile
+
+    def allow_uris(
+        self,
+        uris: Iterable[str],  # Additional URIs or folder prefixes to permit for this run
+    ) -> None:  # Appends entries to self.allow
+        """Append additional URIs to the resource broker's allow list."""
+        self.allow.extend(uris)
+
+    def with_profile(
+        self,
+        profile: ProfilePolicy | None,  # Governance ProfilePolicy to bind for the run
+        *,
+        secrets_manager: SecretsManager | None = None,  # Optional SecretsManager to bind alongside the profile
+    ) -> Broker:  # ResourceBroker or wrapped broker enforcing the requested profile
+        """Return a broker enforcing ``profile`` without mutating ``self``."""
+        if profile is None and secrets_manager is None:
+            return self
+        if self.profile is None and (
+            secrets_manager is None or self._secrets_manager is None or self._secrets_manager is secrets_manager
+        ):
+            return ResourceBroker(
+                self.allow,
+                physical_schemes=self.physical,
+                profile=profile,
+                secrets_manager=secrets_manager if secrets_manager is not None else self._secrets_manager,
+                ttl=self.ttl,
+            )
+        return _ProfileBoundBroker(self, profile, secrets_manager=secrets_manager)
 
     def _allowed(self, plain: str) -> bool:
         """Return True when plain matches a selectorless entry or folder prefix in the allow list."""
@@ -529,3 +744,180 @@ def _is_valid_uri(raw: str) -> bool:
         return True
     except UriError:
         return False
+
+
+class _ProfileBoundBroker(Broker):
+    """Wraps a caller-supplied Broker so ProfilePolicy and SecretsManager rules always apply before reads."""
+
+    def __init__(
+        self,
+        inner: Broker,
+        profile: ProfilePolicy | None,
+        *,
+        secrets_manager: SecretsManager | None = None,
+    ) -> None:
+        self.inner = inner
+        self.profile = profile
+        self._secrets_manager = secrets_manager
+
+    @property
+    def secrets_manager(self) -> SecretsManager | None:
+        """Return the effective SecretsManager for this run."""
+        if self._secrets_manager is not None:
+            return self._secrets_manager
+        return self.inner.secrets_manager
+
+    @property
+    def active_profile(self) -> ProfilePolicy | None:
+        """Return the bound ProfilePolicy, or the inner broker's active_profile."""
+        return self.profile if self.profile is not None else self.inner.active_profile
+
+    def allow_uris(self, uris: Iterable[str]) -> None:
+        """Delegate run-scoped allow-list additions to the wrapped broker."""
+        self.inner.allow_uris(uris)
+
+    def with_profile(
+        self,
+        profile: ProfilePolicy | None,
+        *,
+        secrets_manager: SecretsManager | None = None,
+    ) -> Broker:
+        """Bind a profile or secrets manager without dropping an existing outer policy."""
+        if profile is None and secrets_manager is None:
+            return self
+        if self.profile is None and (
+            secrets_manager is None or self._secrets_manager is None or self._secrets_manager is secrets_manager
+        ):
+            return _ProfileBoundBroker(
+                self.inner,
+                profile,
+                secrets_manager=secrets_manager if secrets_manager is not None else self._secrets_manager,
+            )
+        return _ProfileBoundBroker(self, profile, secrets_manager=secrets_manager)
+
+    def _deny(self, uri: str, mode: str, reason: str) -> Grant:
+        """Build a profile_policy deny Grant."""
+        return Grant(f"grant-{secrets.token_hex(6)}", uri, mode, "deny", reason, None, "profile_policy")
+
+    def decide(self, ctx: RunContext | RunScope, uri: str, mode: str, purpose: str) -> Grant:
+        """Enforce MCP URI invariants and ProfilePolicy scheme/model pre-read rules before delegating to inner."""
+        try:
+            u = parse(uri)
+        except UriError as exc:
+            return self._deny(uri, mode, f"invalid URI: {exc}")
+        if u.scheme == "mcp":
+            mcp_err = check_mcp_uri(u, ctx, self.profile)
+            if mcp_err is not None:
+                return self._deny(uri, mode, mcp_err)
+        elif self.profile is not None:
+            try:
+                self.profile.check_uri_scheme(u.scheme)
+                if u.scheme == "model":
+                    _check_model_uri_preread(self.profile, uri)
+            except ProveviError as exc:
+                return self._deny(uri, mode, str(exc))
+        return self.inner.decide(ctx, uri, mode, purpose)
+
+    def authorize_tool(self, ctx: RunContext | RunScope, tool_name: str) -> Grant:
+        """Authorize a named tool against ProfilePolicy and inner broker."""
+        uri = f"tool://{tool_name}"
+        if self.profile is not None:
+            try:
+                self.profile.check_tool(tool_name)
+            except ProveviError as exc:
+                return self._deny(uri, "api", str(exc))
+        return self.inner.authorize_tool(ctx, tool_name)
+
+    def authorize_model(
+        self,
+        ctx: RunContext | RunScope,
+        model_ref: str,
+        *,
+        backend: str | None = None,
+        credential_ref: str | None = None,
+        resolved_model_id: str | None = None,
+        pinned_model_uri: str | None = None,
+    ) -> tuple[Grant, SecretLease | None]:
+        """Authorize model access and optional credential_ref lease through ProfilePolicy and SecretsManager."""
+        uri = model_ref if "://" in model_ref else f"model-id://{model_ref}"
+        if self.profile is not None:
+            try:
+                if model_ref.startswith("model://"):
+                    self.profile.check_uri_scheme("model")
+                    _check_model_uri_preread(self.profile, model_ref)
+                if backend is not None:
+                    self.profile.check_backend(backend)
+                self.profile.check_model(
+                    model_ref, resolved_model_id=resolved_model_id, pinned_model_uri=pinned_model_uri
+                )
+            except ProveviError as exc:
+                return self._deny(uri, "pinned_read", str(exc)), None
+        if credential_ref is None or (self._secrets_manager is None and self.inner.secrets_manager is not None):
+            return self.inner.authorize_model(
+                ctx,
+                model_ref,
+                backend=backend,
+                credential_ref=credential_ref,
+                resolved_model_id=resolved_model_id,
+                pinned_model_uri=pinned_model_uri,
+            )
+        inner_grant, _ = self.inner.authorize_model(
+            ctx,
+            model_ref,
+            backend=backend,
+            credential_ref=None,
+            resolved_model_id=resolved_model_id,
+            pinned_model_uri=pinned_model_uri,
+        )
+        if not inner_grant.granted:
+            return inner_grant, None
+        sm = self.secrets_manager
+        if sm is None:
+            return self._deny(uri, "pinned_read", "no SecretsManager configured for credential_ref"), None
+        try:
+            lease = sm.resolve(credential_ref)
+        except SecretError as exc:
+            return self._deny(uri, "pinned_read", f"credential resolution failed: {exc}"), None
+        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
+        return (
+            Grant(
+                f"grant-{secrets.token_hex(6)}",
+                uri,
+                "pinned_read",
+                "grant",
+                "model and credential lease authorized",
+                expires,
+                "profile_policy",
+                lease_id=lease.lease_id,
+                lease_ref=lease.ref,
+            ),
+            lease,
+        )
+
+    def authorize_mcp(
+        self,
+        ctx: RunContext | RunScope,
+        mcp_uri: str,
+        *,
+        mode: str = "api",
+        tool_name: str | None = None,
+        purpose: str = "mcp",
+    ) -> Grant:
+        """Enforce outer ProfilePolicy MCP and tool rules before delegating to inner.authorize_mcp()."""
+        try:
+            u = parse(mcp_uri)
+        except UriError as exc:
+            return self._deny(mcp_uri, mode, f"invalid URI: {exc}")
+        if u.scheme != "mcp":
+            return self._deny(mcp_uri, mode, f"expected mcp:// URI, got scheme {u.scheme!r}")
+        if mode not in {"api", "retrieval"}:
+            return self._deny(mcp_uri, mode, f"mcp:// URIs require mode 'api' or 'retrieval', not {mode}")
+        mcp_err = check_mcp_uri(u, ctx, self.profile)
+        if mcp_err is not None:
+            return self._deny(mcp_uri, mode, mcp_err)
+        if tool_name is not None and self.profile is not None:
+            try:
+                self.profile.check_tool(tool_name)
+            except ProveviError as exc:
+                return self._deny(f"tool://{tool_name}", "api", str(exc))
+        return self.inner.authorize_mcp(ctx, mcp_uri, mode=mode, tool_name=tool_name, purpose=purpose)

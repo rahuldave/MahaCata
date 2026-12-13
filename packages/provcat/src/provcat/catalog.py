@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import hooks as _hooks
-from .cache import LocalCache, snapshot
+from .cache import Cache, LocalCache
 from .config import ConfigSource, View, check, open_config, view
 from .errors import ConfigError, ResolveError, StoreError, UriError
 from .files import CatalogReader, CatalogWriter
@@ -80,6 +80,7 @@ class Catalog:
         self,
         config: dict | None = None,  # Configuration mapping; None uses default stores alone
         *,
+        cache: Cache | None = None,  # Custom cache implementation; cannot be combined with cache_root
         cache_root: str | Path | None = None,  # Cache folder; None uses app, config, or default root
         offline: bool = False,  # Work from the cache alone; missing entries raise OfflineMiss
         resolver: Resolver | None = None,  # Logical URI resolver; None builds a TemplateResolver
@@ -130,8 +131,12 @@ class Catalog:
         unknown = set(cache_cfg) - {"root"}
         if unknown:
             raise ConfigError(f"cache: unknown keys {sorted(unknown)}")
-        # The --cache argument, then the app's cache_root, then cache.root.
-        self.cache = LocalCache(cache_root or proxy.cache_root or cache_cfg.get("root"))
+        if cache is not None and cache_root is not None:
+            raise ConfigError("pass cache or cache_root, not both")
+        # An explicit Cache, else LocalCache over --cache, app cache_root, or cache.root.
+        self.cache: Cache = (
+            cache if cache is not None else LocalCache(cache_root or proxy.cache_root or cache_cfg.get("root"))
+        )
         self.hooks = proxy.hooks
         self.context = _hooks.context(proxy.app, tenant, principal)
         self._run("session", None, None, lambda r: None, event="open")
@@ -303,7 +308,7 @@ class Catalog:
             pinned = self._pin(logical, r.physical)
             src = self._fetch(logical, pinned, pinned=True)
             name = pinned.segments[-1] if pinned.segments else (pinned.authority or "root")
-            path, digest = snapshot(self.cache, src, name)
+            path, digest = self.cache.snapshot(src, name)
             return Snapshot(u, pinned, path, digest, "folder" if path.is_dir() else "file")
 
         return self._run("snapshot", logical, physical, work)

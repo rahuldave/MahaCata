@@ -383,17 +383,17 @@ def build_rerun_spec(
     store: Any,  # Open provevi EvidenceStore (SqliteStore or FileStore)
     run_id: str,  # Recorded leaf run ID to reconstruct a run file from
     *,
-    runs_dir: Path | None = None,  # Runs root folder when store is not a SqliteStore
+    runs_dir: Path | None = None,  # Runs root folder when store is not queryable
     actor_override: str | None = None,  # Optional actor string replacing the original run's actor
     org_fallback: str = "default",  # Fallback org when missing from recorded run_created data
 ) -> dict[str, Any]:  # Validated plain run-file mapping ready for RunFile.from_dict or YAML export
     """Reconstruct a validated ``RunFile`` mapping from a recorded run's ``run_created`` event."""
-    from provevi import EvidenceEvent, ProveviError, SqliteStore, find_run
+    from provevi import EvidenceEvent, ProveviError, QueryableEvidenceStore, find_run
     from provevi.store import FolderRecord
 
     row: dict[str, Any] | None = None
     staged_inputs: list[dict[str, Any]] = []
-    if isinstance(store, SqliteStore):
+    if isinstance(store, QueryableEvidenceStore):
         row = store.run(run_id)
         if row is None:
             raise ProveviError(f"no run {run_id!r} in evidence store")

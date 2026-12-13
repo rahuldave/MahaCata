@@ -27,7 +27,7 @@ from provcat import (
     UriError,
     open_config,
 )
-from provevi import ProveviError, SqliteStore, project_of_app, read_app, read_project
+from provevi import ProveviError, QueryableEvidenceStore, SqliteStore, project_of_app, read_app, read_project
 from provevi.mlflow_copy import copy_run
 from provevi.telemetry import TelemetryPolicy, normal_endpoint
 from provrun import (
@@ -274,7 +274,7 @@ def _assert_bundle_scheme_confined(cat: Catalog, rf: RunFile, *, inherited_exp: 
 def _resolve_owner_project_uri(
     project_uri: str | None,
     app_uri: str | None,
-    store: SqliteStore | None = None,  # Retained as optional unused arg for call-site convenience
+    store: QueryableEvidenceStore | None = None,  # Retained as optional unused arg for call-site convenience
 ) -> str | None:
     """Return the owning ``project://`` URI from ``project_uri`` or a 5-segment ``app://`` URI."""
     del store
@@ -1433,9 +1433,10 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
             }
             copied_count += 1
         except Exception as exc:
+            ev_path = evidence_store.storage_path()
             extra_paths: list[Path | str | None] = [
-                evidence_store.path,
-                evidence_store.path.parent,
+                ev_path,
+                ev_path.parent if ev_path is not None else None,
                 runs_root,
                 runs_root.parent,
                 args.executions_db,

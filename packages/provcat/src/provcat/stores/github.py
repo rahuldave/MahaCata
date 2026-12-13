@@ -80,7 +80,7 @@ import functools
 import hashlib
 from datetime import UTC, datetime
 
-from ..cache import LocalCache, find_twins
+from ..cache import Cache, find_twins
 from ..errors import ConfigError, NotFound, OfflineMiss, StoreError, UriError
 from ..timestamps import parse_ts
 from ..uri import Selector, Uri
@@ -439,7 +439,7 @@ class GithubStore(Store):
         )
 
     @_reply_guard
-    def pin(self, uri: Uri, cache: LocalCache) -> Uri:
+    def pin(self, uri: Uri, cache: Cache) -> Uri:
         """Pin a GitHub branch, tag, or timestamp URI to a full 40-character commit SHA."""
         owner, repo, _ = self.locate(uri)
         sel = uri.selector
@@ -481,14 +481,14 @@ class GithubStore(Store):
         """Return the cache key segments for a pinned GitHub URI."""
         return [pinned.authority, *pinned.segments[:1], pinned.selector.value, *pinned.segments[1:]]
 
-    def _cached(self, pinned: Uri, cache: LocalCache) -> Path | None:
+    def _cached(self, pinned: Uri, cache: Cache) -> Path | None:
         """Return the cached file or folder path for a pinned GitHub URI, or None."""
         key, version = self._key(pinned), pinned.selector.value + _CACHE_TAG
         return cache.get(self.name, key, version) or cache.covered(self.name, key, version, min_len=3)
 
     # Store interface
 
-    def stat(self, uri: Uri, cache: LocalCache) -> Entry:
+    def stat(self, uri: Uri, cache: Cache) -> Entry:
         """Describe a file or folder in a GitHub repository."""
         pinned = self.pin(uri, cache)
         if self.offline:
@@ -517,7 +517,7 @@ class GithubStore(Store):
             )
         return Entry(pinned, "file", out.get("size"), sha)
 
-    def list(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+    def list(self, uri: Uri, cache: Cache) -> list[Entry]:
         """List direct entries inside a GitHub repository folder."""
         pinned = self.pin(uri, cache)
         if self.offline:
@@ -545,7 +545,7 @@ class GithubStore(Store):
             entries.append(Entry(child, kind, item.get("size") if kind == "file" else None, sha))
         return entries
 
-    def fetch(self, uri: Uri, cache: LocalCache) -> Path:
+    def fetch(self, uri: Uri, cache: Cache) -> Path:
         """Fetch a GitHub file or folder into the cache, resolving Git LFS pointers."""
         pinned = self.pin(uri, cache)
         hit = self._cached(pinned, cache)
@@ -565,7 +565,7 @@ class GithubStore(Store):
 
         return cache.install_folder(self.name, key, sha + _CACHE_TAG, fill)
 
-    def _download_file(self, pinned: Uri, key: list[str], cache: LocalCache) -> Path:
+    def _download_file(self, pinned: Uri, key: list[str], cache: Cache) -> Path:
         """Download a single file from GitHub and hydrate it if it is a Git LFS pointer."""
         owner, repo, path = self.locate(pinned)
         sha = pinned.selector.value

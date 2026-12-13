@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from provcat import Catalog
-from provevi import EvidenceStore, ProveviError, RunNotFound, SqliteStore, find_run
+from provevi import EvidenceStore, ProveviError, QueryableEvidenceStore, RunNotFound, find_run
 from provevi.telemetry import load_yaml
 
 from .errors import RunFileError
@@ -430,7 +430,7 @@ class SweepSpec:
     app: str | None = None  # Optional 5-segment app:// URI
     experiment: str | None = None  # Optional experiment:// URI
     telemetry: dict[str, Any] | None = None  # Optional telemetry narrowing section
-    skip_existing: bool = True  # Reuse matching completed runs from SqliteStore when True
+    skip_existing: bool = True  # Reuse matching completed runs from QueryableEvidenceStore when True
     project: str | None = None  # Optional cataloged project:// URI
 
     @classmethod
@@ -736,7 +736,7 @@ class SweepResult:
 
 
 def _find_existing_cell_run(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     *,
     agent_id: str,
     spec_hash: str,
@@ -930,7 +930,7 @@ def _find_existing_cell_run(
 
 def _run_cost_usd(store: EvidenceStore | None, run_id: str) -> float | None:
     """Sum recorded cost_usd across model_called events for run_id when available."""
-    if not isinstance(store, SqliteStore):
+    if not isinstance(store, QueryableEvidenceStore):
         return None
     rec = store.read_run(run_id)
     total = 0.0
@@ -948,7 +948,9 @@ def _run_cost_usd(store: EvidenceStore | None, run_id: str) -> float | None:
     return round(total, 8) if found else None
 
 
-def _resolve_run_folder(store: SqliteStore, run_id: str, runs_root: Path, *, confine_to_root: bool) -> Path | None:
+def _resolve_run_folder(
+    store: QueryableEvidenceStore, run_id: str, runs_root: Path, *, confine_to_root: bool
+) -> Path | None:
     """Locate a run's folder safely via find_run(ids_only=True), falling back to store.run_folder."""
     try:
         return find_run(run_id, runs_root, ids_only=True)
@@ -984,7 +986,7 @@ async def run_sweep(
     *,
     catalog: Catalog | None = None,  # Catalog for staging inputs and committing bundles
     runs_root: str | Path | None = None,  # Root folder for per-run directories
-    store: EvidenceStore | None = None,  # Evidence store (SqliteStore enables gap-fill)
+    store: EvidenceStore | None = None,  # Evidence store (QueryableEvidenceStore enables gap-fill)
     mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
     bundle_scheme: str | None = None,  # Optional bundle scheme override
     policy: Any = None,  # Optional operator TelemetryPolicy or file path
@@ -1042,7 +1044,7 @@ def run_sweep_sync(
 
 
 async def run_judge_pass(
-    store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+    store: QueryableEvidenceStore,  # Writable SQLite evidence store receiving assessments
     *,
     run_ids: list[str] | tuple[str, ...],  # Target run IDs to evaluate
     metric_name: str,  # Rubric / assessment metric name
@@ -1103,7 +1105,7 @@ async def run_judge_pass(
 
 
 def run_judge_pass_sync(
-    store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+    store: QueryableEvidenceStore,  # Writable SQLite evidence store receiving assessments
     **kwargs: Any,  # Forwarded to run_judge_pass()
 ) -> list[dict[str, Any]]:  # Recorded provevi assessment rows
     """Synchronous wrapper around ``run_judge_pass()`` for CLI and scripting use."""

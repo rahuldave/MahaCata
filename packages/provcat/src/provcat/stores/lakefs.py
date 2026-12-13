@@ -46,7 +46,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from ..cache import LocalCache
+from ..cache import Cache
 from ..errors import NotFound, OfflineMiss, StoreError, UriError
 from ..timestamps import parse_ts
 from ..uri import Uri
@@ -244,7 +244,7 @@ class LakefsStore(S3Store):
 
     # Pinning
 
-    def pin(self, uri: Uri, cache: LocalCache) -> Uri:
+    def pin(self, uri: Uri, cache: Cache) -> Uri:
         """Pin a lakeFS branch, tag, or timestamp URI to its commit ID."""
         self._check_selector(uri)
         repo, ref = uri.authority, uri.segments[0]
@@ -274,7 +274,7 @@ class LakefsStore(S3Store):
             cache.set_ref(self.name, name, commit)
         return Uri(uri.scheme, repo, (commit, *uri.segments[1:]))
 
-    def _plain(self, uri: Uri, cache: LocalCache) -> Uri:
+    def _plain(self, uri: Uri, cache: Cache) -> Uri:
         """The URI to read: pinned when it has a ts: selector."""
         self._check_selector(uri)
         return self.pin(uri, cache) if uri.selector is not None else uri
@@ -282,7 +282,7 @@ class LakefsStore(S3Store):
     def issue_presigned_read(
         self,
         uri: Uri,  # Physical lakeFS URI of a file (branch, commit, or ?at=ts:TIME)
-        cache: LocalCache,  # Cache used when pinning the ref or timestamp
+        cache: Cache,  # Cache used when pinning the ref or timestamp
         *,
         expires_seconds: int = 300,  # Lifetime of the presigned URL in seconds (1 to 86400)
     ) -> str:  # Short-lived presigned GET URL against the pinned lakeFS commit
@@ -331,7 +331,7 @@ class LakefsStore(S3Store):
             if not pagination.get("has_more") or not after:
                 return out
 
-    def stat(self, uri: Uri, cache: LocalCache) -> Entry:
+    def stat(self, uri: Uri, cache: Cache) -> Entry:
         """Describe a repository, ref root, folder, or object in lakeFS."""
         if uri.authority and not uri.segments and not self.offline:
             self._branches(uri)
@@ -344,7 +344,7 @@ class LakefsStore(S3Store):
             raise self._missing(plain, plain.authority, plain.segments[0])
         return super().stat(plain, cache)
 
-    def list(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+    def list(self, uri: Uri, cache: Cache) -> list[Entry]:
         """List branches of a repository or direct entries inside a lakeFS folder."""
         if uri.authority and not uri.segments:
             self._online(uri)
@@ -364,7 +364,7 @@ class LakefsStore(S3Store):
                 return []  # an empty branch
             raise
 
-    def fetch(self, uri: Uri, cache: LocalCache):
+    def fetch(self, uri: Uri, cache: Cache):
         """Fetch a lakeFS file or folder into the cache, pinning ts selectors first."""
         return super().fetch(self._plain(uri, cache), cache)
 
@@ -393,14 +393,14 @@ class LakefsStore(S3Store):
             raise StoreError(f"{uri}: {ref!r} is not a branch of {repo}; lakeFS writes only to a branch") from None
         return repo, ref
 
-    def put(self, uri: Uri, src: Path, cache: LocalCache) -> Entry:
+    def put(self, uri: Uri, src: Path, cache: Cache) -> Entry:
         """Upload a local file to a lakeFS branch."""
         self._branch_of(uri)
         if len(uri.segments) < 2:
             raise UriError(f"{uri}: name an object on the branch to write")
         return super().put(uri, src, cache)
 
-    def delete(self, uri: Uri, cache: LocalCache) -> None:
+    def delete(self, uri: Uri, cache: Cache) -> None:
         """Delete an object from a lakeFS branch."""
         self._branch_of(uri)
         if len(uri.segments) < 2:

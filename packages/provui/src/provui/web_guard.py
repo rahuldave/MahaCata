@@ -16,7 +16,7 @@ from fastapi import Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from provcat import Uri, UriError, parse as parse_uri
-from provevi import SqliteStore
+from provevi import QueryableEvidenceStore
 from provrun.access import Grant
 
 from .broker import ActionRequest, PermissionBroker
@@ -232,7 +232,7 @@ def canonical_run_uri(
 
 def _run_resources(
     run_id: str,
-    store: SqliteStore | None,
+    store: QueryableEvidenceStore | None,
     *,
     fallback_org_domain_env: tuple[str, str, str] | None = None,
     fallback_exp_uri: str | None = None,
@@ -286,7 +286,7 @@ def authorize_run_resources(
     broker: PermissionBroker,  # Active PermissionBroker instance evaluating each resource
     principal: Principal,  # Authenticated principal requesting access
     run_id: str,  # Run identifier to authorize
-    store: SqliteStore | None,  # Optional read-only evidence store for run lineage lookup
+    store: QueryableEvidenceStore | None,  # Optional read-only evidence store for run lineage lookup
     *,
     action: str,  # Broker action name, such as "evidence.read" or "run.read"
     fallback_org_domain_env: tuple[str, str, str] | None = None,  # Optional (org, domain, env) fallback scope
@@ -309,7 +309,7 @@ def can_access_run(
     broker: PermissionBroker,  # Active PermissionBroker instance evaluating each resource
     principal: Principal,  # Authenticated principal requesting access
     run_id: str,  # Run identifier to check
-    store: SqliteStore | None,  # Optional read-only evidence store for run lineage lookup
+    store: QueryableEvidenceStore | None,  # Optional read-only evidence store for run lineage lookup
     *,
     action: str,  # Broker action name, such as "run.read" or "evidence.bodies"
 ) -> bool:  # True when every canonical run and owning resource grants action
@@ -384,7 +384,7 @@ def _eval_tab_checks(
     exp_uri: str | None,
     tab: str | None,
     run_id: str | None,
-    store: SqliteStore | None,
+    store: QueryableEvidenceStore | None,
     fallback_org_domain_env: tuple[str, str, str] | None = None,
     asset_subpath: str = "",
 ) -> list[tuple[str, str]]:
@@ -417,7 +417,7 @@ def _eval_tab_checks(
 def resolve_web_route_requirements(
     path: str,  # Request URL path, e.g. "/evaluations/acme/risk/dev/credit/qa/runs/run-1"
     query_params: Mapping[str, str] | None = None,  # Optional request query parameters
-    store: SqliteStore | None = None,  # Optional read-only evidence store for run lineage lookup
+    store: QueryableEvidenceStore | None = None,  # Optional read-only evidence store for run lineage lookup
 ) -> list[tuple[str, str]]:  # Ordered list of (action, canonical_resource) broker checks
     """Map a non-public SPA web path to its required PermissionBroker (action, resource) checks."""
     q = query_params or {}
@@ -627,7 +627,7 @@ async def guard_web_request(
         return JSONResponse(status_code=401, content={"detail": "authentication required"})
 
     broker: PermissionBroker = request.app.state.broker
-    store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+    store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
     checks = resolve_web_route_requirements(norm_path, request.query_params, store)
     for action, resource in checks:
         grant = broker.decide_action(ActionRequest(principal=principal, action=action, resource=resource))

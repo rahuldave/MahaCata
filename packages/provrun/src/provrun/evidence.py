@@ -36,6 +36,7 @@ from provevi import (
     ENDINGS,
     EvidenceEvent,
     EvidenceStore,
+    FilePayloadStore,
     FileStore,
     JsonlSink,
     PayloadStore,
@@ -58,6 +59,7 @@ __all__ = [
     "EvidenceError",
     "EvidenceEvent",
     "EvidenceRecorder",
+    "FilePayloadStore",
     "JsonlSink",
     "PayloadStore",
     "Sink",
@@ -308,9 +310,11 @@ class EvidenceRecorder:
                 # With no manifest nothing can verify the run, so this fails
                 # it in both modes.
                 raise EvidenceError("; ".join([*self.problems, f"cannot seal the evidence: {e}"])) from e
-            # provevi's checks and the bundle read the files in the evidence
-            # folder, so a store must keep them there, in both modes.
-            if not all((self.folder / n).is_file() for n in ("events.jsonl", "manifest.json")):
+            # Local file-backed writers mirror events.jsonl and manifest.json in
+            # the evidence folder so offline checks and bundles can read them.
+            if self.writer.writes_local_files and not all(
+                (self.folder / n).is_file() for n in ("events.jsonl", "manifest.json")
+            ):
                 raise EvidenceError(
                     f"the store kept no events.jsonl and manifest.json in {self.folder}; nothing can verify the run"
                 )

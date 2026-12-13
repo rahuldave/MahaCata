@@ -116,11 +116,8 @@ class TraceImporter:
 
     def _authorize_tool(self, tool_name: str) -> None:
         """Authorize a worker-reported tool name against the run's broker and ProfilePolicy."""
-        broker = getattr(self.ctx, "broker", None)
-        auth_fn = getattr(broker, "authorize_tool", None)
-        if callable(auth_fn):
-            grant = auth_fn(self.ctx, tool_name)
-            self.ctx.broker.record(self.ctx, grant, purpose="worker_step")
+        grant = self.ctx.broker.authorize_tool(self.ctx, tool_name)
+        self.ctx.broker.record(self.ctx, grant, purpose="worker_step")
 
     def _ingest_line(self, raw_line: bytes) -> dict[str, Any]:
         """Validate one worker NDJSON line and write its parsed evidence event."""

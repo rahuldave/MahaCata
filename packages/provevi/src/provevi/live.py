@@ -329,8 +329,10 @@ def replay(
         raise ProveviError(f"{level!r} is not a level; use one of {', '.join(LEVELS)}")
     record = store.read_run(run_id, folder)
     if catalog is not None or runs_root is not None:
+        from .store import QueryableEvidenceStore
+
         pinned_bundle: str | None = None
-        if catalog is not None and hasattr(store, "run"):
+        if catalog is not None and isinstance(store, QueryableEvidenceStore):
             row = store.run(run_id)
             raw_pin = row.get("pinned_bundle") if isinstance(row, dict) else None
             if isinstance(raw_pin, str) and raw_pin.strip():

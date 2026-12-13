@@ -351,7 +351,9 @@ def test_a_seal_that_fails_is_reported(tmp_path):
 def test_a_store_that_keeps_no_files_is_refused_at_close(tmp_path):
     from provevi import EvidenceStore, RunWriter
 
-    class Memory(RunWriter):
+    class BrokenLocalWriter(RunWriter):
+        writes_local_files = True
+
         def __init__(self):
             self.lines, self.blobs, self.sealed = [], {}, None
 
@@ -378,15 +380,29 @@ def test_a_store_that_keeps_no_files_is_refused_at_close(tmp_path):
         def manifest(self):
             return self.sealed
 
-    class Store(EvidenceStore):
+    class RemoteWriter(BrokenLocalWriter):
+        writes_local_files = False
+
+    class BrokenStore(EvidenceStore):
         def open_run(self, run_id, folder):
-            return Memory()
+            return BrokenLocalWriter()
+
+    class RemoteStore(EvidenceStore):
+        def open_run(self, run_id, folder):
+            return RemoteWriter()
 
     for mode in ("strict", "lenient"):
-        r = EvidenceRecorder("run-x", "t", tmp_path / mode, mode=mode, store=Store())
+        r = EvidenceRecorder("run-x", "t", tmp_path / mode, mode=mode, store=BrokenStore())
         r.emit("run_created", "test")
         with pytest.raises(EvidenceError, match="kept no events.jsonl"):
             r.close()
+
+        # Non-file writers (writes_local_files=False) seal cleanly without local disk files.
+        rr = EvidenceRecorder("run-r", "t", tmp_path / f"remote-{mode}", mode=mode, store=RemoteStore())
+        rr.emit("run_created", "test")
+        manifest = rr.close()
+        assert manifest["complete"] is True
+        assert manifest["events"] == 1
 
 
 def test_the_recorder_still_has_its_payload_store(tmp_path):

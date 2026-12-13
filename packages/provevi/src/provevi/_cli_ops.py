@@ -38,7 +38,7 @@ from .live import replay
 from .profiles import read_profile, read_profile_chain, write_profile
 from .projects import ProjectManifest, delete_project, list_projects, read_project, write_project
 from .runs import find_run
-from .store import EvidenceStore, FileStore, open_store, resolve_store_uri
+from .store import EvidenceStore, QueryableEvidenceStore, open_store, resolve_store_uri
 from .telemetry import LEVELS, TelemetryPolicy
 
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
@@ -67,20 +67,20 @@ def open_cli_store(args: Any, *, create: bool = False) -> EvidenceStore:
     return open_store(uri, args.runs, create=create)
 
 
-def require_sqlite(store: EvidenceStore, what: str) -> Any:
-    """Require a SQLite store for queries that the file store cannot answer."""
-    if isinstance(store, FileStore):
+def require_sqlite(store: EvidenceStore, what: str) -> QueryableEvidenceStore:
+    """Require a queryable evidence store for queries that the file store cannot answer."""
+    if not isinstance(store, QueryableEvidenceStore):
         raise ProveviError(f"the file store cannot answer {what}; give --store sqlite:///path")
     return store
 
 
-def require_writable_sqlite(args: Any, what: str) -> Any:
-    """Open the resolved SQLite store in writable mode for mutations."""
+def require_writable_sqlite(args: Any, what: str) -> QueryableEvidenceStore:
+    """Open the resolved queryable evidence store in writable mode for mutations."""
     uri = resolve_store_uri(getattr(args, "store", None))
     if not uri:
         raise ProveviError(f"recording {what} requires --store sqlite:///path")
     store = open_store(uri, args.runs, create=True)
-    if isinstance(store, FileStore):
+    if not isinstance(store, QueryableEvidenceStore):
         raise ProveviError(f"the file store cannot store {what}; give --store sqlite:///path")
     return store
 
@@ -100,16 +100,16 @@ def resolve_run_folder(args: Any, store: EvidenceStore) -> Path | None:
     try:
         return find_run(args.run, args.runs)
     except RunNotFound:
-        folder = None if isinstance(store, FileStore) else store.run_folder(str(args.run))
+        folder = store.run_folder(str(args.run)) if isinstance(store, QueryableEvidenceStore) else None
         if folder is not None and (folder / "evidence").is_dir():
             return folder
         return None
 
 
 def load_run_events(args: Any, store: EvidenceStore | None = None) -> list[EvidenceEvent]:
-    """Load the EvidenceEvents of ``args.run`` from SQLite or the local run folder."""
+    """Load the EvidenceEvents of ``args.run`` from the store or the local run folder."""
     st = store if store is not None else open_cli_store(args, create=False)
-    if isinstance(st, FileStore) or st.run(str(args.run)) is None:
+    if not isinstance(st, QueryableEvidenceStore) or st.run(str(args.run)) is None:
         folder = resolve_run_folder(args, st)
         if folder is None:
             raise RunNotFound(f"no run {args.run!r}")
@@ -124,8 +124,8 @@ def load_run_events(args: Any, store: EvidenceStore | None = None) -> list[Evide
 
 
 def _pinned_bundle_for(args: Any, store: EvidenceStore, folder: Path | None) -> str | None:
-    """Return the committed ``pinned_bundle`` URI for ``args.run`` from SQLite or ``bundle.json``."""
-    if not isinstance(store, FileStore):
+    """Return the committed ``pinned_bundle`` URI for ``args.run`` from the store or ``bundle.json``."""
+    if isinstance(store, QueryableEvidenceStore):
         row = store.run(str(args.run))
         if isinstance(row, dict) and isinstance(row.get("pinned_bundle"), str) and row["pinned_bundle"]:
             return row["pinned_bundle"]
@@ -1169,7 +1169,7 @@ def cmd_trace(args: Any) -> int:
     """Print a structured span and LLM-call trace tree for one run."""
     store = open_cli_store(args, create=False)
     events = load_run_events(args, store)
-    row = None if isinstance(store, FileStore) else store.run(str(args.run))
+    row = store.run(str(args.run)) if isinstance(store, QueryableEvidenceStore) else None
     trace = _build_trace(str(args.run), events, row)
     if args.json:
         print(json.dumps(trace, indent=2))
@@ -1215,7 +1215,7 @@ def cmd_replay(args: Any) -> int:
 
     store = open_cli_store(args, create=False)
     folder = None
-    if isinstance(store, FileStore):
+    if not isinstance(store, QueryableEvidenceStore):
         found = resolve_run_folder(args, store)
         if found is None:
             raise RunNotFound(f"no run {args.run!r}")
@@ -1451,9 +1451,9 @@ def cmd_payloads(args: Any) -> int:
 
     raw: bytes | None = record.payload_bytes(target_sha) if record is not None else None
     if raw is None and folder is not None:
-        p = folder / "evidence" / "payloads" / target_sha
-        if p.is_file() and not p.is_symlink():
-            raw = p.read_bytes()
+        from .store import FolderRecord
+
+        raw = FolderRecord(folder / "evidence").payload_bytes(target_sha)
     if raw is None and args.config:
         pinned = _pinned_bundle_for(args, store, folder)
         if pinned:

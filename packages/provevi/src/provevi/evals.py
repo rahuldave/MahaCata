@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from .errors import ProveviError
 
 if TYPE_CHECKING:
-    from .sqlite import SqliteStore
+    from .store import QueryableEvidenceStore
 
 __all__ = [
     "ASSESSMENT_SOURCES",
@@ -206,7 +206,7 @@ def compute_elo(
 
 
 def run_model_name(
-    store: SqliteStore,  # Evidence store holding the run events
+    store: QueryableEvidenceStore,  # Evidence store holding the run events
     run_id: str,  # Run identifier to inspect
 ) -> str:  # Model identifier from run_created or model_called, or "unknown"
     """Return the model name recorded in ``run_created`` or ``model_called`` events for ``run_id``."""
@@ -231,11 +231,11 @@ def run_model_name(
 
 
 def elo_ratings_from_votes(
-    store: SqliteStore,  # Evidence store used to resolve agent or model player names
+    store: QueryableEvidenceStore,  # Evidence store used to resolve agent or model player names
     votes: Sequence[dict[str, Any]],  # Pairwise vote rows containing run_a, run_b and winner
     *,
     group_by: str = "agent",  # Grouping key: "agent", "model" or "run"
-    model_resolver: Callable[[SqliteStore, str], str] | None = None,  # Optional custom model lookup
+    model_resolver: Callable[[QueryableEvidenceStore, str], str] | None = None,  # Optional custom model lookup
 ) -> list[dict[str, Any]]:  # Sorted Elo leaderboard rows
     """Compute Elo ratings over a pre-filtered list of pairwise comparison votes."""
     resolve_model = model_resolver or run_model_name
@@ -277,12 +277,12 @@ def _agreement_label(val: Any) -> str:
 
 
 def summarize_eval_runs(
-    store: SqliteStore,  # Evidence store holding run events and assessments
+    store: QueryableEvidenceStore,  # Evidence store holding run events and assessments
     rows: Sequence[dict[str, Any]],  # Pre-filtered run row dicts to aggregate
     *,
     experiment: str | None = None,  # Optional experiment URI scope for loading assessments
-    model_resolver: Callable[[SqliteStore, str], str] | None = None,  # Optional custom model lookup
-) -> dict[str, Any]:  # Summary dict matching SqliteStore.summary()
+    model_resolver: Callable[[QueryableEvidenceStore, str], str] | None = None,  # Optional custom model lookup
+) -> dict[str, Any]:  # Summary dict matching QueryableEvidenceStore.summary()
     """Aggregate status counts, tokens, cost, latency, metric means and kappa over selected runs."""
     allowed_ids = {r["run_id"] for r in rows}
     if not allowed_ids:

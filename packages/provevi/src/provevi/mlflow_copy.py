@@ -61,7 +61,7 @@ from typing import Any, Mapping
 from .checks import verify
 from .errors import ProveviError
 from .events import EvidenceEvent, sha256_bytes
-from .store import EvidenceStore, FileStore
+from .store import EvidenceStore
 from .telemetry import (
     RUN_MODEL_KEYS,
     TelemetryPolicy,
@@ -165,8 +165,8 @@ def tracking_target(
         where = f"MLFLOW_TRACKING_URI {_shown(url)}" if url else "the store's own file (MLFLOW_TRACKING_URI is unset)"
         raise ProveviError(f"the telemetry policy approves no mlflow destination for {where}")
     if url is None:
-        path = getattr(store, "path", None)
-        if isinstance(store, FileStore) or path is None:
+        path = store.storage_path()
+        if path is None:
             raise ProveviError(
                 "the file store has no file for MLflow's tables; set MLFLOW_TRACKING_URI, or use a sqlite store"
             )
@@ -281,13 +281,14 @@ def refuse_redirects(
 def _lock(store: EvidenceStore):
     """One copy at a time from a store, so that two copies of a run do not
     both survive."""
-    path = getattr(store, "path", None)
+    path = store.storage_path()
     if path is not None:
         lock = Path(path).with_name(Path(path).name + ".mlflow-lock")
     else:
         from .runs import default_runs_root
 
-        lock = Path(store.root if store.root is not None else default_runs_root()) / ".mlflow-lock"
+        store_root = getattr(store, "root", None)
+        lock = Path(store_root if store_root is not None else default_runs_root()) / ".mlflow-lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a") as f:
         fcntl.flock(f, fcntl.LOCK_EX)

@@ -421,7 +421,9 @@ def verify_store_copy(
             return problems
         events = "".join(f"{line}\n" for line in record.lines()).encode()
         manifest = record.manifest_bytes()
-        stored = store.run(run_id) if hasattr(store, "run") else None
+        from .store import QueryableEvidenceStore
+
+        stored = store.run(run_id) if isinstance(store, QueryableEvidenceStore) else None
     except ProveviError as e:
         return [f"in the store: {e}"]
     for name, want in (("events.jsonl", events), ("manifest.json", manifest)):
@@ -462,9 +464,7 @@ def _verify_folder(
     check = RunCheck(run_folder.name)
     check.problems = verify(run_folder / "evidence", run_id=run_folder.name)
     if store is not None and not check.problems:
-        from .store import FileStore
-
-        if not isinstance(store, FileStore):
+        if store.storage_uri() != "file":
             check.problems = verify_store_copy(run_folder, store, verified_pinned=verified_pinned)
     if check.problems:
         return check
@@ -505,7 +505,9 @@ def verify_run(
         catalog = _once(catalog)
     if not (run_folder / "evidence").is_dir():
         pinned = bundle
-        if pinned is None and store is not None and hasattr(store, "run"):
+        from .store import QueryableEvidenceStore
+
+        if pinned is None and isinstance(store, QueryableEvidenceStore):
             stored = store.run(run_folder.name)
             if isinstance(stored, dict) and isinstance(stored.get("pinned_bundle"), str):
                 pinned = stored["pinned_bundle"]

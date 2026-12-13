@@ -16,7 +16,7 @@ from provevi import (
     EvidenceEvent,
     Experiment,
     ProveviError,
-    SqliteStore,
+    QueryableEvidenceStore,
     read_experiment,
     shown_at,
 )
@@ -159,7 +159,7 @@ def _exp_uri_resource(request: Request) -> str:
     return _canonical_uri_str(clean)
 
 
-def _load_sanitized_runs(store: SqliteStore, run_ids: Iterable[str]) -> list[dict[str, Any]]:
+def _load_sanitized_runs(store: QueryableEvidenceStore, run_ids: Iterable[str]) -> list[dict[str, Any]]:
     """Load and sanitize run rows, skipping any run ID absent from the runs table."""
     out: list[dict[str, Any]] = []
     for rid in run_ids:
@@ -174,7 +174,7 @@ def _visible_first_run(
     *,
     broker: PermissionBroker,
     principal: Principal,
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
 ) -> str | None:
     """Return raw_first_run only when the principal has run.read on its canonical resources, else None."""
     if not isinstance(raw_first_run, str) or not raw_first_run:
@@ -187,7 +187,7 @@ def _redact_experiment_summary(
     *,
     broker: PermissionBroker,
     principal: Principal,
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
 ) -> dict[str, Any]:
     """Redact denied first_run and recompute authorized run counts on one SQLite experiment summary row."""
     out = dict(row)
@@ -236,7 +236,7 @@ def _sanitize_problems(
     problems: list[str],
     *,
     run_folder: Path,
-    store_path: Path,
+    store_path: Path | None,
     catalog_source: Any,
     catalog_cache: Path | None = None,
 ) -> list[str]:
@@ -246,11 +246,16 @@ def _sanitize_problems(
         (str(run_folder), "<run>"),
         (str(run_folder.parent.resolve()), "<runs-root>"),
         (str(run_folder.parent), "<runs-root>"),
-        (str(store_path.resolve()), "<evidence-db>"),
-        (str(store_path), "<evidence-db>"),
-        (str(store_path.parent.resolve()), "<evidence-dir>"),
-        (str(store_path.parent), "<evidence-dir>"),
     ]
+    if store_path is not None:
+        replacements.extend(
+            [
+                (str(store_path.resolve()), "<evidence-db>"),
+                (str(store_path), "<evidence-db>"),
+                (str(store_path.parent.resolve()), "<evidence-dir>"),
+                (str(store_path.parent), "<evidence-dir>"),
+            ]
+        )
     if catalog_cache is not None:
         replacements.append((str(catalog_cache.resolve()), "<cache>"))
         replacements.append((str(catalog_cache), "<cache>"))
@@ -287,7 +292,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         """List experiments and runs belonging to one cataloged project."""
         with _domain_errors():
             canon = _canonical_project_uri(uri)
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             return {
                 "uri": canon,
@@ -330,7 +335,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """List experiments from SQLite and catalog experiment.yaml folders, with optional filters."""
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         catalog_source = getattr(request.app.state, "catalog_source", None)
         has_catalog = catalog_source is not None and not isinstance(catalog_source, EmptyConfig)
         if store is None and not has_catalog:
@@ -457,7 +462,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
     ) -> dict[str, Any]:
         """Inspect one experiment, its versions, runs, live manifest and comparable experiments."""
         canon_uri = _normalize_exp_uri(uri)
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         catalog_source = getattr(request.app.state, "catalog_source", None)
         has_catalog = catalog_source is not None and not isinstance(catalog_source, EmptyConfig)
         if store is None and not has_catalog:
@@ -620,7 +625,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """Compare runs across compatible experiments (enforcing experiments_compatible)."""
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         normalized = list(dict.fromkeys(_normalize_exp_uri(u) for u in uris))
@@ -680,7 +685,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """List runs from SQLite with optional project, app, experiment, agent and status filters."""
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             return {"configured": False, "runs": [], "total": 0, "grant_id": grant.id}
         broker: PermissionBroker = request.app.state.broker
@@ -724,7 +729,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
     ) -> dict[str, Any]:
         """Inspect one run's metadata, inputs, access decisions and usage-level event timeline."""
         safe_id = _validate_run_id(run_id)
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.read")
@@ -787,7 +792,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
     ) -> dict[str, Any]:
         """List authorized runs belonging to session_id in chronological order."""
         safe_sid = _validate_session_id(session_id)
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             return {"configured": False, "session_id": safe_sid, "runs": [], "total": 0, "grant_id": grant.id}
         broker: PermissionBroker = request.app.state.broker

@@ -71,11 +71,11 @@ from provrun import RunFile, run_file_sync
 outcome = run_file_sync(RunFile.load("run.yaml"), catalog=Catalog.open(), store=SqliteStore("evidence.db"))
 ```
 
-A store is a subclass of `EvidenceStore`. Its `open_run(run_id, folder)` returns a `RunWriter`, which appends lines, stores payloads by their SHA-256, and seals the run with its manifest.
+A store is a subclass of `EvidenceStore`. Stores that answer cross-run lineage, evaluation, assessment and Elo queries subclass `QueryableEvidenceStore`. Its `open_run(run_id, folder)` returns a `RunWriter`, which appends lines, stores payloads by their SHA-256 through a `PayloadStore` (`FilePayloadStore` by default), and seals the run with its manifest.
 
 `open_store(uri)` gives the store of a store URI, and `resolve_store_uri(uri)` resolves an explicit URI or falls back to `PROVEVI_STORE`. A store can also read a run back, with `read_run(run_id)`, which returns a `RunRecord`. The checks read a run through a `RunRecord`.
 
-Every store must also keep `events.jsonl`, `payloads/` and `manifest.json` in `folder`. provrun commits that folder as the bundle. A store that keeps no `events.jsonl` and `manifest.json` fails the run when it closes, in both modes, because no check could verify the run without them. A seal that fails also fails the run in both modes.
+Local file-backed writers (`FileRunWriter` and `SqliteRunWriter`, which set `writes_local_files = True`) keep `events.jsonl` and `manifest.json` in `folder`, and by default store payloads under `folder/payloads/`. provrun commits that folder as the bundle. If a writer with `writes_local_files = True` keeps no `events.jsonl` and `manifest.json`, closing fails the run in both modes. Non-file writers (`writes_local_files = False`, the default on `RunWriter`) seal without local files in `folder`. A seal that fails always fails the run in both modes.
 
 Before the seal, provrun treats any error from a writer as a lost event. The strict mode stops the run, and the lenient mode records the loss in the manifest.
 
@@ -90,7 +90,7 @@ Before the seal, provrun treats any error from a writer as a lost event. The str
 How the store writes:
 
 - **Each event is a row as it happens.** The row is committed only once the line is also in the run's `events.jsonl`. If the file write or the commit fails, both are taken back, and the recorder counts the event as lost. If the process dies between the two, the file holds one more line than the rows, and the check against the store reports it.
-- **The run folder holds the same files as the `file` store.** So the bundle that provrun commits is the same in both stores. The payload bytes live only in the run's `payloads/` folder, and the table records their hash, size and place.
+- **The run folder holds the same files as the `file` store.** So the bundle that provrun commits is the same in both stores. By default, payload bytes live in the run's `payloads/` folder through `FilePayloadStore`, and the table records their hash, size and place. Passing `payload_store=` to `SqliteStore` routes payload writes and reads through that `PayloadStore` instead, and records its location descriptor in `provevi_payloads`.
 - **Many runs can write one file at once,** from threads or from processes. A writer waits up to a minute for another one.
 - **The file records its schema version.** Opening a file to write brings an older version up to date, one step at a time. A file of a newer provevi is refused. Version 1 called each agent class an experiment. Version 2 moves those rows to the agent tables, and fills each run's agent version from its events. Version 3 adds optional `app_uri` and `app_sha256` on runs, and `app_uri` and `exp_type` on experiments and experiment versions. Version 4 adds `provevi_assessment_meta` and `provevi_pairwise` for structured assessment metadata and blind A/B pairwise comparisons. Version 5 adds `run_kind` (`agent`, `dag`, `judge`, `script`, `tool`) and `depends_on_runs` on `provevi_runs`. `summary()` excludes `run_kind='dag'` coordinator runs, and `record_pairwise()` refuses them. Versions 6 and 7 add project, profile and 5-segment `app_uri` columns. Version 8 adds `session_id` on `provevi_runs` with `runs_of_session()`, backfilling older rows from `run_created` and checking `session_id` against tampering.
 - **`SqliteStore(path, create=False)` only reads.** It writes nothing, and refuses a missing file, a file that holds no provevi evidence, and a file of another schema version. `prove` opens the store this way.

@@ -48,19 +48,21 @@ import errno
 import fcntl
 import hashlib
 import json
-import unicodedata
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager
 from pathlib import Path
 
 from .errors import StoreError
 from .uri import _check_segment
 
-__all__ = ["LocalCache", "tree_digest"]
+__all__ = ["Cache", "LocalCache", "tree_digest"]
 
 META = ".provcat"
 
@@ -118,7 +120,129 @@ def _bytes_of(meta: dict | None) -> tuple | None:
     return meta.get("version"), f.get("size"), f.get("sha256")
 
 
-class LocalCache:
+class Cache(ABC):
+    """Abstract interface for a cache of fetched files, folders, refs, and read-only snapshots.
+
+    Store drivers read and write cached objects through this interface rather than
+    depending on a concrete host-disk cache layout."""
+
+    @abstractmethod
+    def path(
+        self,
+        store: str,  # The store's name
+        key: Iterable[str],  # The path segments under the store
+    ) -> Path:  # Local path where the cached file or folder lives
+        """Return the cache path of a key, whether or not anything is there."""
+
+    @abstractmethod
+    def get(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments under the store
+        version: str | None,  # The version wanted; None accepts any cached version
+    ) -> Path | None:  # The cached file; None when missing, changed, or of another version
+        """Return the cached file if present, unchanged, and matching version."""
+
+    @abstractmethod
+    def put(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments under the store
+        fill: Callable[[Path], str | None],  # Writes the temporary file and may return its version
+        version: str | None = None,  # The version to record when fill returns None
+    ) -> Path:  # The cached file
+        """Write a file using fill and record its version."""
+
+    @abstractmethod
+    def folder_done(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments of the folder
+        version: str | None,  # The version wanted; None accepts any
+    ) -> Path | None:  # The cached folder when fetched whole at that version; else None
+        """Find a folder that was fetched whole."""
+
+    @abstractmethod
+    def covered(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments of the file or folder
+        version: str,  # The version the whole folder must have been fetched at
+        min_len: int,  # The shortest key prefix to check
+    ) -> Path | None:  # The cached file or folder; None when no covering folder exists
+        """Return the cached file or folder if an enclosing folder was fetched whole."""
+
+    @abstractmethod
+    def mark_folder(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments of the folder
+        version: str,  # The version it was fetched at
+    ) -> None:  # Records the folder completion marker
+        """Record that a folder was fetched whole at a version."""
+
+    @abstractmethod
+    def unmark_folder(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments of the folder
+    ) -> None:  # Deletes the completion marker if present
+        """Forget that a folder was fetched whole."""
+
+    @abstractmethod
+    def prune(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments of the folder
+        keep: set[tuple[str, ...]],  # Relative path tuples under the folder to keep
+    ) -> None:  # Removes stale cached files and empty folders
+        """Delete cached files under key whose relative paths are not in keep."""
+
+    @abstractmethod
+    def lock(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments to lock
+    ) -> AbstractContextManager[None]:  # Context manager holding the lock while its block runs
+        """Hold an exclusive lock for one key."""
+
+    @abstractmethod
+    def install_folder(
+        self,
+        store: str,  # The store's name
+        key: list[str],  # The path segments of the folder
+        version: str,  # The version of the folder recorded once installed
+        fill: Callable[[Path], None],  # Populates the temporary folder before atomic install
+    ) -> Path:  # The cached folder
+        """Build a folder with fill(tmp_dir) and install it atomically."""
+
+    @abstractmethod
+    def get_ref(
+        self,
+        store: str,  # The store's name
+        name: list[str],  # The moving name segments
+    ) -> str | None:  # The version it was pinned to; None when never pinned
+        """Read the version that a moving name was last pinned to."""
+
+    @abstractmethod
+    def set_ref(
+        self,
+        store: str,  # The store's name
+        name: list[str],  # The moving name segments
+        value: str,  # The fixed version it now points to
+    ) -> None:  # Records the pinned ref
+        """Record the version that a moving name points at."""
+
+    @abstractmethod
+    def snapshot(
+        self,
+        src: Path,  # Local file or folder to copy into a read-only snapshot
+        name: str,  # Final path segment for the snapshot entry
+    ) -> tuple[Path, str]:  # (read-only snapshot path, SHA-256 tree digest)
+        """Copy src into an immutable read-only snapshot and return its path and digest."""
+
+
+class LocalCache(Cache):
     """The local cache of fetched files and folders, their versions, the pinned refs and the snapshots.
 
     A store driver calls it to find and to write what it fetches. Each key is a
@@ -430,6 +554,40 @@ class LocalCache:
         """Record the version that a moving name points at."""
         self._write_json(self._record("refs", store, name), {"store": store, "name": name, "value": value})
 
+    def snapshot(
+        self,
+        src: Path,  # Local file or folder to snapshot
+        name: str,  # Final path segment for the read-only copy
+    ) -> tuple[Path, str]:  # (read-only snapshot path, SHA-256 tree digest)
+        """Copy src into .provcat/snapshots as name, freeze permissions, and return its path and digest."""
+        _check_segment(name)
+        try:
+            tmp = Path(tempfile.mkdtemp(dir=self._tmpdir(), prefix="s-"))
+        except OSError as e:
+            raise StoreError(f"cannot write a snapshot in the cache: {e}") from e
+        try:
+            _clone(src, tmp / name)
+            kind = kind_of(tmp / name)
+            digest = tree_digest(tmp / name)
+            dest = self.root / META / "snapshots" / kind / digest / name
+            with self.lock("snapshots", [kind, digest, name]):
+                if dest.exists() or dest.is_symlink():
+                    if kind_of(dest) == kind and not dest.is_symlink() and tree_digest_or_none(dest) == digest:
+                        return dest, digest
+                    _remove(dest)  # changed since it was made; replace it
+                _freeze(tmp / name, top=False)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                os.rename(tmp / name, dest)
+                if dest.is_dir():
+                    dest.chmod(0o555)
+                return dest, digest
+        except OSError as e:
+            raise StoreError(f"cannot write a snapshot of {src} in the cache: {e}") from e
+        finally:
+            if (tmp / name).exists():
+                _thaw(tmp / name)
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 def tree_digest(
     p: Path,  # A file or a folder
@@ -520,45 +678,14 @@ def _remove(p: Path) -> None:
         p.unlink()
 
 
-def snapshot(cache: LocalCache, src: Path, name: str) -> tuple[Path, str]:
+def snapshot(cache: Cache, src: Path, name: str) -> tuple[Path, str]:
     """Copy src into the snapshots of the cache as name, make the copy
     read-only, and return its path and its digest.
 
-    A snapshot lives at ``.provcat/snapshots/<kind>/<digest>/<name>``, where
-    the kind is file or folder, so a file never stands for a folder with the
-    same digest. The digest is taken from the copy, so it describes exactly the
-    bytes that the snapshot holds, even if src changes during the copy. Two
-    snapshots with the same kind, content and name share one folder. Before a
-    snapshot is used again, its digest is checked; a snapshot that someone
-    changed is replaced. One lock for each digest keeps two processes apart.
+    Delegates to ``cache.snapshot(src, name)`` so custom ``Cache``
+    implementations control their own snapshot layout and locking.
     """
-    _check_segment(name)
-    try:
-        tmp = Path(tempfile.mkdtemp(dir=cache._tmpdir(), prefix="s-"))
-    except OSError as e:
-        raise StoreError(f"cannot write a snapshot in the cache: {e}") from e
-    try:
-        _clone(src, tmp / name)
-        kind = kind_of(tmp / name)
-        digest = tree_digest(tmp / name)
-        dest = cache.root / META / "snapshots" / kind / digest / name
-        with cache.lock("snapshots", [kind, digest, name]):
-            if dest.exists() or dest.is_symlink():
-                if kind_of(dest) == kind and not dest.is_symlink() and tree_digest_or_none(dest) == digest:
-                    return dest, digest
-                _remove(dest)  # changed since it was made; replace it
-            _freeze(tmp / name, top=False)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            os.rename(tmp / name, dest)
-            if dest.is_dir():
-                dest.chmod(0o555)
-            return dest, digest
-    except OSError as e:
-        raise StoreError(f"cannot write a snapshot of {src} in the cache: {e}") from e
-    finally:
-        if (tmp / name).exists():
-            _thaw(tmp / name)
-        shutil.rmtree(tmp, ignore_errors=True)
+    return cache.snapshot(src, name)
 
 
 def tree_digest_or_none(p: Path) -> str | None:

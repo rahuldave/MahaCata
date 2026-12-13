@@ -55,7 +55,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-from ..cache import LocalCache, find_twins
+from ..cache import Cache, find_twins
 from ..errors import ConfigError, NotFound, OfflineMiss, StoreError, UriError
 from ..uri import Selector, Uri
 from . import Entry, Store, register_driver
@@ -334,7 +334,7 @@ class HfStore(Store):
             raise UriError(f"{uri}: Hugging Face selectors are branch:, tag:, commit: or ts:")
         return kind, f"{uri.segments[0]}/{uri.segments[1]}", "/".join(uri.segments[2:])
 
-    def pin(self, uri: Uri, cache: LocalCache) -> Uri:
+    def pin(self, uri: Uri, cache: Cache) -> Uri:
         """Pin a Hugging Face URI selector to a full 40-character commit SHA."""
         kind, repo, _ = self.locate(uri)
         sel = uri.selector
@@ -406,14 +406,14 @@ class HfStore(Store):
         """Return the cache key segments for a pinned Hugging Face URI."""
         return [pinned.authority, *pinned.segments[:2], pinned.selector.value, *pinned.segments[2:]]
 
-    def _cached(self, pinned: Uri, cache: LocalCache) -> Path | None:
+    def _cached(self, pinned: Uri, cache: Cache) -> Path | None:
         """Return the cached file or folder path for a pinned URI, or None."""
         key, version = self._key(pinned), pinned.selector.value
         return cache.get(self.name, key, version) or cache.covered(self.name, key, version, min_len=4)
 
     # Store interface
 
-    def stat(self, uri: Uri, cache: LocalCache) -> Entry:
+    def stat(self, uri: Uri, cache: Cache) -> Entry:
         """Describe a file or folder in a Hugging Face repository."""
         pinned = self.pin(uri, cache)
         sha = pinned.selector.value
@@ -445,7 +445,7 @@ class HfStore(Store):
             raise StoreError(f"{pinned}: the Hub answered for {item.path!r}, not {path!r}")
         return item
 
-    def list(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+    def list(self, uri: Uri, cache: Cache) -> list[Entry]:
         """List direct entries inside a Hugging Face repository folder."""
         pinned = self.pin(uri, cache)
         if self.offline:
@@ -466,7 +466,7 @@ class HfStore(Store):
             entries.append(Entry(child, item.kind, item.size, pinned.selector.value))
         return entries
 
-    def fetch(self, uri: Uri, cache: LocalCache) -> Path:
+    def fetch(self, uri: Uri, cache: Cache) -> Path:
         """Fetch a Hugging Face file or folder into the cache and verify digests."""
         pinned = self.pin(uri, cache)
         hit = self._cached(pinned, cache)

@@ -57,7 +57,7 @@ from .experiments import KINDS as EXPERIMENT_KINDS
 from .projects import PROJECT_KINDS
 from .runs import default_runs_root, find_run
 from .apps import APP_STATUSES
-from .store import EvidenceStore, FileStore, open_store, resolve_store_uri
+from .store import EvidenceStore, QueryableEvidenceStore, open_store, resolve_store_uri
 from .telemetry import LEVELS
 
 __all__ = ["main", "add_verify_arguments", "verify_command", "cmd_show"]
@@ -74,26 +74,26 @@ def run_folder(args, store: EvidenceStore) -> Path:
     try:
         return find_run(args.run, args.runs)
     except RunNotFound:
-        folder = None if isinstance(store, FileStore) else store.run_folder(str(args.run))
+        folder = store.run_folder(str(args.run)) if isinstance(store, QueryableEvidenceStore) else None
         if folder is not None and (folder / "evidence").is_dir():
             return folder
         raise
 
 
-def _sqlite(store: EvidenceStore, what: str):
-    """Require a SQLite store for queries that the file store cannot answer."""
-    if isinstance(store, FileStore):
+def _sqlite(store: EvidenceStore, what: str) -> QueryableEvidenceStore:
+    """Require a queryable evidence store for queries that the file store cannot answer."""
+    if not isinstance(store, QueryableEvidenceStore):
         raise ProveviError(f"the file store cannot answer {what}; give --store sqlite:///path")
     return store
 
 
-def _writable_sqlite(args, what: str):
-    """Open the configured SQLite store in writable mode for evaluation mutations."""
+def _writable_sqlite(args, what: str) -> QueryableEvidenceStore:
+    """Open the configured queryable evidence store in writable mode for evaluation mutations."""
     uri = resolve_store_uri(getattr(args, "store", None))
     if not uri:
         raise ProveviError(f"recording {what} requires --store sqlite:///path")
     store = open_store(uri, args.runs, create=True)
-    if isinstance(store, FileStore):
+    if not isinstance(store, QueryableEvidenceStore):
         raise ProveviError(f"the file store cannot store {what}; give --store sqlite:///path")
     return store
 
@@ -130,7 +130,7 @@ def cmd_runs(args) -> int:
         if args.limit is not None:
             runs = runs[: args.limit]
         if args.json:
-            if isinstance(store, FileStore):
+            if not isinstance(store, QueryableEvidenceStore):
                 print(json.dumps([{"run_id": rid} for rid in runs], indent=2))
             else:
                 out_rows: list[dict[str, Any]] = []
@@ -225,7 +225,7 @@ def cmd_experiments(args) -> int:
     """List experiments from SQLite, optionally merged with zero-run catalog experiments."""
     store = store_of(args)
     if args.config:
-        rows = [] if isinstance(store, FileStore) else store.experiments(app=args.app, exp_type=args.type)
+        rows = store.experiments(app=args.app, exp_type=args.type) if isinstance(store, QueryableEvidenceStore) else []
         by_uri: dict[str, dict[str, Any]] = {r["uri"]: dict(r) for r in rows}
         cat = open_cli_catalog(args.config, args.tenant, writable=False)
         from provcat import ProvcatError
@@ -281,7 +281,7 @@ def cmd_experiments(args) -> int:
 def cmd_experiment(args) -> int:
     """Show the versions and runs of one experiment, falling back to the catalog when ``--config`` is given."""
     store = store_of(args)
-    if isinstance(store, FileStore):
+    if not isinstance(store, QueryableEvidenceStore):
         if not args.config:
             _sqlite(store, "what an experiment holds")
         e = None
@@ -395,7 +395,7 @@ def cmd_show(
 def _events(args) -> list[EvidenceEvent]:
     """The events of args.run, from the store if it holds the run, else from its folder."""
     store = store_of(args)
-    if isinstance(store, FileStore) or store.run(str(args.run)) is None:
+    if not isinstance(store, QueryableEvidenceStore) or store.run(str(args.run)) is None:
         return read_events(run_folder(args, store) / "evidence")
     events = []
     for n, line in enumerate(store.read_run(str(args.run)).lines()):
@@ -488,7 +488,7 @@ def cmd_mlflow(args) -> int:
 
     effective_policy = clamp_mlflow_policy(policy, store, args.level) if args.level is not None else policy
     folder = None
-    if isinstance(store, FileStore):
+    if not isinstance(store, QueryableEvidenceStore):
         folder = run_folder(args, store) / "evidence"
     c = copy_run(store, str(args.run), effective_policy, folder=folder)
     if args.json:
@@ -528,12 +528,13 @@ def cmd_ui(args) -> int:
     from .mlflow_copy import ui_command
 
     store = store_of(args)
-    if isinstance(store, FileStore):
+    store_path = store.storage_path()
+    if store_path is None:
         raise ProveviError("prove ui opens the store's own file; give --store sqlite:///path")
-    command, env = ui_command(store.path, args.port)
+    command, env = ui_command(store_path, args.port)
     if shutil.which(command[0]) is None:
         raise ProveviError("prove ui needs MLflow; install provevi[mlflow]")
-    print(f"MLflow's viewer on {store.path}: http://127.0.0.1:{args.port}", flush=True)
+    print(f"MLflow's viewer on {store_path}: http://127.0.0.1:{args.port}", flush=True)
     return subprocess.call(command, env=env)
 
 
@@ -685,7 +686,7 @@ def _can_verify_bundle_without_folder(args: argparse.Namespace, store: EvidenceS
         return False
     if getattr(args, "bundle", None):
         return True
-    if not isinstance(store, FileStore):
+    if isinstance(store, QueryableEvidenceStore):
         row = store.run(run_id)
         if isinstance(row, dict) and isinstance(row.get("pinned_bundle"), str) and row["pinned_bundle"]:
             return True
@@ -711,7 +712,7 @@ def verify_command(
             try:
                 folder = find_run(args.run, args.runs, ids_only=True)
             except RunNotFound:
-                stored_folder = None if isinstance(store, FileStore) else store.run_folder(run_text)
+                stored_folder = store.run_folder(run_text) if isinstance(store, QueryableEvidenceStore) else None
                 if stored_folder is not None and (stored_folder / "evidence").is_dir():
                     folder = stored_folder
                 elif _can_verify_bundle_without_folder(args, store, run_text):
