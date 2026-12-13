@@ -1235,10 +1235,14 @@ class SqliteStore(QueryableEvidenceStore):
     def inputs(
         self,
         run_id: str,  # The run's ID
-    ) -> list[dict]:  # `seq`, `uri`, `pinned`, `sha256` and `agent_path` of each
+    ) -> list[dict]:  # `seq`, `uri`, `pinned`, `sha256`, `agent_path` and optional `role` of each
         """The inputs a run staged, in order."""
         rows = self._query(
-            "SELECT seq, uri, pinned, sha256, agent_path FROM provevi_inputs WHERE run_id = ? ORDER BY seq", (run_id,)
+            "SELECT i.seq, i.uri, i.pinned, i.sha256, i.agent_path, json_extract(e.data, '$.role') AS role "
+            "FROM provevi_inputs i "
+            "JOIN provevi_events e ON e.run_id = i.run_id AND e.seq = i.seq "
+            "WHERE i.run_id = ? ORDER BY i.seq",
+            (run_id,),
         )
         return [dict(r) for r in rows]
 

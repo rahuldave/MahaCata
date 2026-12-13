@@ -461,7 +461,9 @@ def build_rerun_spec(
     rerun_inputs: list[dict[str, Any]] = []
     for inp in raw_inputs:
         agent_path = str(inp.get("agent_path") or "")
-        if agent_path.startswith(("/skills/", "/context/packs/", "/paged/", "paged:")):
+        if inp.get("role") in ("skill", "context_pack", "paged") or agent_path.startswith(
+            ("/skills/", "/context/packs/", "/paged/", "paged:")
+        ):
             continue
         logical_uri = inp.get("uri")
         pinned_uri = inp.get("pinned")

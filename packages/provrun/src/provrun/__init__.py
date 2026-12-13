@@ -143,6 +143,19 @@ from .orchestrator import (
     new_execution_id,
 )
 from .outputs import Artifact, Outputter
+from .provcat_mcp import (
+    DEFAULT_GREP_MAX_FILE_BYTES,
+    DEFAULT_GREP_MAX_FILES,
+    DEFAULT_GREP_MAX_MATCHES,
+    DEFAULT_GREP_TIMEOUT_SECONDS,
+    DEFAULT_READ_RANGE_MAX_BYTES,
+    DEFAULT_READ_RANGE_MAX_LINES,
+    DEFAULT_STAGE_MAX_BYTES,
+    PROVCAT_RO_BUILTIN_NAME,
+    PROVCAT_RO_TOOLS,
+    ProvcatReadOnlyMcp,
+    default_provcat_ro_manifest,
+)
 from .resolve import ProvcatResolver, Resolver, Snapshot
 from .runner import RunOutcome, run_agent, run_file, run_file_sync
 from .sandbox_uv import (
@@ -234,6 +247,13 @@ __all__ = [
     "CodeManifest",
     "CodeSource",
     "ContainerRuntime",
+    "DEFAULT_GREP_MAX_FILES",
+    "DEFAULT_GREP_MAX_FILE_BYTES",
+    "DEFAULT_GREP_MAX_MATCHES",
+    "DEFAULT_GREP_TIMEOUT_SECONDS",
+    "DEFAULT_READ_RANGE_MAX_BYTES",
+    "DEFAULT_READ_RANGE_MAX_LINES",
+    "DEFAULT_STAGE_MAX_BYTES",
     "DOCKER_LABEL_EXECUTION_ID",
     "DOCKER_LABEL_MANAGED",
     "DOCKER_LABEL_RUN_ID",
@@ -275,6 +295,8 @@ __all__ = [
     "ModelResolver",
     "Orchestrator",
     "Outputter",
+    "PROVCAT_RO_BUILTIN_NAME",
+    "PROVCAT_RO_TOOLS",
     "PROVENANCE_HEADER_APP_URI",
     "PROVENANCE_HEADER_EXP",
     "PROVENANCE_HEADER_EXPERIMENT_ID",
@@ -284,6 +306,7 @@ __all__ = [
     "PROVENANCE_HEADER_PARENT_RUN",
     "PROVENANCE_HEADER_PROFILE_PIN",
     "PROVENANCE_HEADER_SIG",
+    "ProvcatReadOnlyMcp",
     "ProvcatResolver",
     "ProvenanceContext",
     "ProvrunError",
@@ -343,6 +366,7 @@ __all__ = [
     "collect_worker_output",
     "current_run",
     "default_executions_db",
+    "default_provcat_ro_manifest",
     "default_runs_root",
     "default_secrets_manager",
     "default_venv_cache_root",
