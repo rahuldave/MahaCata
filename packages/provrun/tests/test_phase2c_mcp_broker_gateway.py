@@ -2345,3 +2345,218 @@ def test_phase2c_hardening_r1_regressions(tmp_path: Path, monkeypatch: pytest.Mo
                 agent_broker_socket=bad_tok_overlap,
                 broker_token_file=tok_f,
             )
+
+
+def test_minor_hardening_pr_gateway_cli_and_docker_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify minor hardening follow-ups across BrokerGateway, mcp_cli, and Docker orchestrator."""
+    _, broker, _, ctx = _open_ctx(tmp_path)
+    gw = BrokerGateway(builtin_handlers={"echo": _EchoBuiltin()})
+    echo_m = McpManifest(
+        name="echo",
+        kind="builtin_mcp",
+        builtin="echo",
+        policy=McpPolicyConfig(allowed_tools=("ping",)),
+    )
+    sess = gw.register_session("exec-mh", ctx, broker, {"mcp://acme/finance/dev/echo": echo_m})
+
+    # 1. yrkkvkxq: Non-ASCII Authorization header returns clean 401 (never TypeError)
+    with pytest.raises(McpGatewayError) as exc_nonascii:
+        gw.authenticate("exec-mh", "Bearer café-non-ascii")
+    assert exc_nonascii.value.status_code == 401
+
+    # 2. qxrxzvmx: Duplicate Content-Length headers rejected with 400
+    import socket as _sock
+
+    with BrokerGatewayServer(gw) as srv:
+        assert srv.url is not None
+        parsed_u = urllib.parse.urlsplit(srv.url)
+        with _sock.create_connection((parsed_u.hostname, parsed_u.port), timeout=5) as s:
+            raw_req = (
+                f"POST /api/v1/broker/exec-mh/mcp HTTP/1.1\r\n"
+                f"Host: {parsed_u.hostname}:{parsed_u.port}\r\n"
+                f"Authorization: Bearer {sess.bearer_token}\r\n"
+                f"Content-Length: 2\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n"
+                "{}"
+            ).encode("ascii")
+            s.sendall(raw_req)
+            chunks_r: list[bytes] = []
+            while True:
+                part = s.recv(4096)
+                if not part:
+                    break
+                chunks_r.append(part)
+            resp_bytes = b"".join(chunks_r)
+        assert b"400" in resp_bytes and b"duplicate Content-Length" in resp_bytes
+
+    # 3. uywtlrrs: unix_socket.is_symlink() checked BEFORE AF_UNIX length check
+    deep_dir = tmp_path / ("a" * 50) / ("b" * 50)
+    deep_dir.mkdir(parents=True)
+    long_sym = deep_dir / "broker.sock"
+    long_sym.symlink_to(tmp_path)
+    assert len(str(long_sym).encode("utf-8")) > 103
+    with pytest.raises(McpGatewayError, match="must not be a symlink"):
+        BrokerGatewayServer(gw, unix_socket=long_sym).start()
+
+    # 4. vwnpyqkt: max_seen_jtis <= 0 or bool rejected; _JTI_EXPIRIES reconciles stale keys & caps tracked sets
+    secret = b"0123456789abcdef-hmac-key"
+    prov = ProvenanceContext(parent_run=ctx.run_id)
+    hdrs = sign_provenance_headers(prov, grant_id="g1", secret=secret, ttl_seconds=60, now=1000.0, jti="j1")
+    seen_bad: set[str] = set()
+    for bad_cap in (0, -5, True):
+        with pytest.raises(McpGatewayError, match="max_seen_jtis must be a positive integer"):
+            verify_provenance_headers(hdrs, secret, now=1005.0, seen_jtis=seen_bad, max_seen_jtis=bad_cap)  # type: ignore[arg-type]
+
+    import provrun.mcp_gateway as gw_mod
+
+    monkeypatch.setattr(gw_mod, "_MAX_TRACKED_JTI_SETS", 2)
+    # R1 MUST-FIX #1 PoC: evicting a long-lived set's expiry metadata must fail closed (503) and NEVER allow replay!
+    long_lived_seen: set[str] = set()
+    h_ll0 = sign_provenance_headers(prov, grant_id="gll0", secret=secret, ttl_seconds=3600, now=1000.0, jti="n0")
+    h_ll1 = sign_provenance_headers(prov, grant_id="gll1", secret=secret, ttl_seconds=3600, now=1000.0, jti="n1")
+    h_ll2 = sign_provenance_headers(prov, grant_id="gll2", secret=secret, ttl_seconds=3600, now=1000.0, jti="n2")
+    verify_provenance_headers(h_ll0, secret, now=1005.0, seen_jtis=long_lived_seen, max_seen_jtis=2)
+    verify_provenance_headers(h_ll1, secret, now=1005.0, seen_jtis=long_lived_seen, max_seen_jtis=2)
+
+    # First exercise expired-set purging before LRU eviction
+    short_lived_seen: set[str] = set()
+    h_short = sign_provenance_headers(prov, grant_id="gs", secret=secret, ttl_seconds=10, now=1000.0, jti="ns")
+    verify_provenance_headers(h_short, secret, now=1005.0, seen_jtis=short_lived_seen, max_seen_jtis=2)
+    # At now=1020, short_lived_seen is expired and purged first when a new set arrives
+    sets = [set(), set(), set()]
+    for idx, st in enumerate(sets):
+        h_i = sign_provenance_headers(
+            prov, grant_id=f"g{idx}", secret=secret, ttl_seconds=3600, now=1000.0, jti=f"ji-{idx}"
+        )
+        verify_provenance_headers(h_i, secret, now=1020.0, seen_jtis=st)
+    assert len(gw_mod._JTI_EXPIRIES) <= 2
+    # long_lived_seen was evicted from _JTI_EXPIRIES, so next call MUST fail closed 503 (never wipe n0/n1!)
+    with pytest.raises(McpGatewayError, match="capacity exceeded") as exc_cap:
+        verify_provenance_headers(h_ll2, secret, now=1025.0, seen_jtis=long_lived_seen, max_seen_jtis=2)
+    assert exc_cap.value.status_code == 503
+    # And immediate replay of h_ll0 is STILL rejected with 401!
+    with pytest.raises(McpGatewayError, match="replayed"):
+        verify_provenance_headers(h_ll0, secret, now=1025.0, seen_jtis=long_lived_seen, max_seen_jtis=2)
+
+    # Simulate stale key in _JTI_EXPIRIES for an existing set id
+    s_reuse: set[str] = set()
+    gw_mod._JTI_EXPIRIES[id(s_reuse)] = {"ghost-jti": 999999}
+    h_reuse = sign_provenance_headers(prov, grant_id="gr", secret=secret, ttl_seconds=60, now=1000.0, jti="j-fresh")
+    verify_provenance_headers(h_reuse, secret, now=1005.0, seen_jtis=s_reuse)
+    assert "ghost-jti" not in gw_mod._JTI_EXPIRIES[id(s_reuse)]
+
+    # 5. vozputkv: JSON TypeError caught alongside ValueError in _sha256_json, list_tools, and call_tool
+    from provrun.mcp_gateway import _apply_max_rows, _sha256_json
+
+    with pytest.raises(McpGatewayError, match="non-standard float or unserializable"):
+        _sha256_json({(1, 2): "bad-key"})
+
+    class _BadJsonBuiltin(BuiltinMcpHandler):
+        def list_tools(self, session, manifest):
+            return [{"name": "t1", "schema": {(1, 2): "bad"}}]
+
+        def call_tool(self, session, manifest, tool_name, arguments):
+            return {"data": {(1, 2): "bad"}}
+
+    gw_bj = BrokerGateway(builtin_handlers={"bj": _BadJsonBuiltin()})
+    bj_m = McpManifest(name="bj", kind="builtin_mcp", builtin="bj")
+    s_bj = gw_bj.register_session("exec-bj", ctx, broker, {"mcp://acme/finance/dev/bj": bj_m})
+    with pytest.raises(McpGatewayError, match="non-standard float"):
+        gw_bj.list_tools(s_bj)
+    with pytest.raises(McpGatewayError, match="non-standard float"):
+        gw_bj.call_tool(s_bj, server="bj", tool_name="t1", arguments={})
+
+    # 6. _cap_value caps entries/matches and recurses into non-text content dicts, lists, and extra keys
+    capped_payload = _apply_max_rows(
+        {
+            "entries": [1, 2, 3, 4],
+            "matches": [1, 2, 3],
+            "content": [
+                {"type": "text", "text": '{"rows": [1, 2, 3]}', "extra": {"records": [1, 2, 3]}},
+                {"type": "resource", "resource": {"items": [1, 2, 3]}},
+                [{"rows": [1, 2, 3]}],
+                "plain-str",
+            ],
+        },
+        max_rows=2,
+    )
+    assert len(capped_payload["entries"]) == 2
+    assert len(capped_payload["matches"]) == 2
+    assert len(json.loads(capped_payload["content"][0]["text"])["rows"]) == 2
+    assert len(capped_payload["content"][0]["extra"]["records"]) == 2
+    assert len(capped_payload["content"][1]["resource"]["items"]) == 2
+    assert len(capped_payload["content"][2][0]["rows"]) == 2
+    assert capped_payload["content"][3] == "plain-str"
+
+    # 7. uxywpuvp: BrokerGatewaySession.emit_observed / request_access reject closed sessions
+    gw.unregister_session("exec-mh")
+    with pytest.raises(McpGatewayError, match="session is closed"):
+        sess.emit_observed("context_resolved", "test", refs=[], data={})
+    with pytest.raises(McpGatewayError, match="session is closed"):
+        sess.request_access("file:///tmp", "pinned_read", purpose="test")
+
+    # 8. szqvspvx: mcp_cli guards 1e1000 overflow, allow_nan=False, and port 0 (both main and standalone)
+    from provrun.mcp_cli import _broker_request, render_mcp_call_script
+
+    with pytest.raises(Exception, match="valid JSON"):
+        parse_cli_arguments([], '{"x": 1e1000}')
+    assert parse_cli_arguments(["x=1e1000", "f=1.5"]) == {"x": "1e1000", "f": 1.5}
+    with pytest.raises(Exception, match="valid finite JSON"):
+        _broker_request(
+            "POST",
+            "/x",
+            env={"PROVRUN_BROKER_TOKEN": "t", "PROVRUN_BROKER_URL": "http://127.0.0.1:8080"},
+            body={"bad": float("nan")},
+        )
+    with pytest.raises(Exception, match="port must be between 1 and 65535"):
+        _broker_request("GET", "/x", env={"PROVRUN_BROKER_TOKEN": "t", "PROVRUN_BROKER_URL": "http://127.0.0.1:0"})
+
+    # Verify standalone script parity for 1e1000 and port 0
+    script_path = tmp_path / "mcp-call-test"
+    script_path.write_text(render_mcp_call_script(), encoding="utf-8")
+    p_inf = subprocess.run(
+        [sys.executable, str(script_path), "echo", "ping", "--json", '{"x": 1e1000}'],
+        env={
+            "PROVRUN_EXECUTION_ID": "e",
+            "PROVRUN_BROKER_TOKEN": "t",
+            "PROVRUN_BROKER_URL": "http://127.0.0.1:1",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_inf.returncode == 1 and "valid JSON" in p_inf.stderr
+    p_port0 = subprocess.run(
+        [sys.executable, str(script_path), "list"],
+        env={
+            "PROVRUN_EXECUTION_ID": "e",
+            "PROVRUN_BROKER_TOKEN": "t",
+            "PROVRUN_BROKER_URL": "http://127.0.0.1:0",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_port0.returncode == 1 and "port must be between 1 and 65535" in p_port0.stderr
+
+    # 9. snopvvns: Docker container_path rejects CR, LF, and NUL
+    tb_dir = tmp_path / "tb_cpath"
+    tb_dir.mkdir()
+    ev_f = tmp_path / "ev_cpath.ndjson"
+    ev_f.write_text("", encoding="utf-8")
+    for bad_path in ("/usr/bin\n/evil", "/usr/bin\r/evil", "/usr/bin\x00/evil"):
+        with pytest.raises(Exception, match="container_path must not contain control characters"):
+            build_docker_run_command(
+                image="ghcr.io/example/w@sha256:" + "a" * 64,
+                entrypoint=("python", "/code/main.py"),
+                container_name="provrun-cpath-test",
+                execution_id="exec-cp",
+                run_id=ctx.run_id,
+                input_dir=tmp_path,
+                output_dir=tmp_path,
+                scratch_dir=tmp_path,
+                events_file=ev_f,
+                tools_bin_dir=tb_dir,
+                container_path=bad_path,
+            )

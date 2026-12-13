@@ -1565,6 +1565,181 @@ def test_provcat_ro_round3_pin_resolver_and_symlink_traversal_guards(
     assert grep_pub["match_count"] == 0
 
 
+def test_provcat_ro_minor_hardening_followups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify all Phase 2D minor hardening follow-ups (caps, grants, EOF, O_NOFOLLOW, CLI filter, refs_in_path)."""
+    cat, store_root = _make_catalog(tmp_path)
+    uris = _seed_corpus(store_root, cat)
+    db_store = SqliteStore(tmp_path / "mh_evidence.db")
+    broker, resolver, ctx = _open_ctx(tmp_path, cat, evidence_store=db_store)
+    paged_dir = tmp_path / "paged_mh"
+    paged_dir.mkdir()
+    manifest = default_provcat_ro_manifest()
+
+    # wryonqlp: default max_read_bytes (196_608) stays safely below manifest max_response_bytes (262_144)
+    h_def = ProvcatReadOnlyMcp(cat, paged_dirs={"e-mh": paged_dir})
+    assert h_def.max_read_bytes == 196_608 < manifest.policy.max_response_bytes
+
+    # skvvprut: max_list_entries and max_grep_folders truncate cleanly
+    h_cap = ProvcatReadOnlyMcp(cat, paged_dirs={"e-cap": paged_dir}, max_list_entries=1, max_grep_folders=1)
+    gw_cap = BrokerGateway(builtin_handlers={PROVCAT_RO_BUILTIN_NAME: h_cap})
+    s_cap = gw_cap.register_session("e-cap", ctx, broker, {"mcp://acme/finance/dev/provcat-ro": manifest})
+    lst = gw_cap.call_tool(
+        s_cap, server="provcat-ro", tool_name="provcat.list", arguments={"uri_prefix": uris["corpus"]}
+    )
+    assert lst["count"] == 1 and lst["truncated"] is True
+    grp_fcap = gw_cap.call_tool(
+        s_cap,
+        server="provcat-ro",
+        tool_name="provcat.grep",
+        arguments={"uri_prefix": uris["corpus"], "pattern": "Revenue"},
+    )
+    assert grp_fcap["truncated"] is True
+
+    # lypppoww: provcat.grep emits authoritative access_granted for matched child URIs
+    gw = BrokerGateway(builtin_handlers={PROVCAT_RO_BUILTIN_NAME: h_def})
+    sess = gw.register_session("e-mh", ctx, broker, {"mcp://acme/finance/dev/provcat-ro": manifest})
+    grp = gw.call_tool(
+        sess,
+        server="provcat-ro",
+        tool_name="provcat.grep",
+        arguments={"uri_prefix": uris["corpus"], "pattern": "guidance"},
+    )
+    assert grp["match_count"] == 1
+    evts_after_grep = read_events(ctx.folder / "evidence")
+    assert any(e.type == "access_granted" and uris["notes"] in (e.refs or []) for e in evts_after_grep)
+
+    # qqxrvwtl + xysqsmum: empty read_range past EOF & max_bytes < 3 on multibyte skip input_staged
+    mb_path = store_root / "data" / "acme" / "finance" / "dev" / "corpus" / "mb_only.txt"
+    mb_path.write_bytes(b"\xff\xff\n")
+    cat.commit("data://acme/finance/dev/corpus", "add mb_only")
+    mb_uri = "data://acme/finance/dev/corpus/mb_only.txt"
+    before_staged = len([e for e in read_events(ctx.folder / "evidence") if e.type == "input_staged"])
+    rr_eof = gw.call_tool(
+        sess, server="provcat-ro", tool_name="provcat.read_range", arguments={"uri": mb_uri, "offset_line": 50}
+    )
+    assert rr_eof["lines_returned"] == 0 and rr_eof["text"] == ""
+    rr_tiny = gw.call_tool(
+        sess, server="provcat-ro", tool_name="provcat.read_range", arguments={"uri": mb_uri, "max_bytes": 2}
+    )
+    assert rr_tiny["lines_returned"] == 0 and rr_tiny["bytes_returned"] == 0 and rr_tiny["next_offset_line"] == 2
+    after_staged = len([e for e in read_events(ctx.folder / "evidence") if e.type == "input_staged"])
+    assert after_staged == before_staged
+
+    # mvtvzmsu: _normalize_uri_arg returns canonical URI and _prefix_matches strips ?at=... from prefix
+    assert _prefix_matches("data://acme/a/b?at=commit:123", "data://acme/a?at=commit:999") is True
+
+    # wnwputls: _open_regular_readonly rejects non-regular file (directory) and symlink
+    from provrun.provcat_mcp import _open_regular_readonly
+
+    with pytest.raises(OSError, match="not a regular file"):
+        _open_regular_readonly(tmp_path)
+
+    # uvvnqkxv: _REGEX_GREP_WORKER skips OSError files and runs with minimal env={}
+    snap_missing = Snapshot(
+        parse(uris["report"]), parse(uris["report"]), tmp_path / "vanished_worker.txt", "a" * 64, "file"
+    )
+    snap_ok = cat.snapshot(uris["report"])
+    hits, scanned, trunc = h_def._grep_regex_isolated(
+        [snap_missing, snap_ok], pattern="Revenue Q1", case_sensitive=True, max_matches=5
+    )
+    assert len(hits) == 1 and scanned == 1 and trunc is False
+
+    # nkvzxtyt: .provcat segment blocked in _check_scope_policy; os.walk onerror fails closed; kind/path mismatch -> 500
+    with pytest.raises(McpGatewayError, match=r"\.provcat") as exc_pc:
+        gw.call_tool(
+            sess,
+            server="provcat-ro",
+            tool_name="provcat.stat",
+            arguments={"uri": "data://acme/finance/dev/.provcat/commits/abc.json"},
+        )
+    assert exc_pc.value.status_code == 403
+
+    unreadable = tmp_path / "unreadable_dir"
+    unreadable.mkdir()
+    unreadable.chmod(0o000)
+    try:
+        with pytest.raises(McpGatewayError, match="failed to inspect snapshot bytes"):
+            _path_total_bytes(unreadable)
+        with pytest.raises(McpGatewayError, match="failed to inspect snapshot folder"):
+            h_def._verify_snapshot_tree_allowed(sess, unreadable, parse(uris["corpus"]))
+    finally:
+        unreadable.chmod(0o755)
+
+    # snap.kind mismatch with snap.path.is_dir() -> 500
+    class _MismatchCat:
+        def pin(self, u: str) -> Any:
+            raise ProvcatError("no")
+
+        def stat(self, u: str) -> Entry:
+            return Entry(uri=parse(u), kind="file", size=10, version="v1")
+
+        def snapshot(self, u: str) -> Snapshot:
+            return Snapshot(parse(u), parse(u), tmp_path, "a" * 64, "file")
+
+    h_mm = ProvcatReadOnlyMcp(_MismatchCat(), paged_dirs={"e-mm": paged_dir})  # type: ignore[arg-type]
+    gw_mm = BrokerGateway(builtin_handlers={PROVCAT_RO_BUILTIN_NAME: h_mm})
+    s_mm = gw_mm.register_session("e-mm", ctx, broker, {"mcp://acme/finance/dev/provcat-ro": manifest})
+    with pytest.raises(McpGatewayError, match="does not match path type"):
+        gw_mm.call_tool(s_mm, server="provcat-ro", tool_name="provcat.stage", arguments={"uri": uris["report"]})
+
+    # ttlnkrvy: post-os.replace os.chmod(dest, 0o555) OSError cleans up dest so no writable dir leaks
+    import os as _os
+
+    real_chmod = _os.chmod
+
+    def _fail_post_replace_chmod(p: Any, mode: int, **kw: Any) -> None:
+        if mode == 0o555 and Path(p).parent == paged_dir:
+            raise OSError("chmod refused")
+        real_chmod(p, mode, **kw)
+
+    monkeypatch.setattr("provrun.provcat_mcp.os.chmod", _fail_post_replace_chmod)
+    with pytest.raises(McpGatewayError, match="projection failed"):
+        gw.call_tool(sess, server="provcat-ro", tool_name="provcat.stage", arguments={"uri": uris["sub"]})
+    monkeypatch.setattr("provrun.provcat_mcp.os.chmod", real_chmod)
+    assert list(paged_dir.iterdir()) == []
+
+    # vpvszyyq: _resolve_stage_pin handles refs_in_path=True stores (e.g. lakefs://repo/<commit>/...)
+    commit_id = "b" * 64
+    pinned_phys = parse(f"lakefs://repo/{commit_id}/data/doc.txt")
+
+    class _FakeLakeStore:
+        refs_in_path = True
+
+        def commit(self, *a: Any, **kw: Any) -> Any:
+            return None
+
+    class _FakeLakeRes:
+        def resolve(self, u: Any) -> Any:
+            return type("R", (), {"physical": pinned_phys})()
+
+    class _FakeLakeCat:
+        stores: dict[str, Any] = {"lakefs": _FakeLakeStore()}
+        resolver = _FakeLakeRes()
+
+        def pin(self, u: str) -> Any:
+            return pinned_phys
+
+    h_lake = ProvcatReadOnlyMcp(_FakeLakeCat())  # type: ignore[arg-type]
+    pin_u, _ = h_lake._resolve_stage_pin("data://acme/doc.txt", parse("data://acme/doc.txt"))
+    assert pin_u == f"data://acme/doc.txt?at=commit:{commit_id}"
+
+    # mrnywqzr: provr judge _extract_run_question_and_inputs skips role='paged' even with custom agent_path
+    from provrun.cli import _extract_run_question_and_inputs
+
+    snap_up = resolver.snapshot(ctx, broker.request(ctx, uris["report"], "mounted_snapshot"))
+    LocalBindStager().stage(ctx, [("report.txt", snap_up)])
+    ctx.recorder.emit(
+        "input_staged",
+        "ProvcatReadOnlyMcp",
+        refs=[uris["notes"], str(cat.pin(uris["notes"]))],
+        data={"name": "custom_lazy", "sha256": "0" * 64, "role": "paged", "agent_path": "/custom/lazy.md"},
+        confidence="observed",
+    )
+    ctx.finish()
+    _, inp_names, _, _ = _extract_run_question_and_inputs(db_store, ctx.run_id)
+    assert inp_names == ["report.txt"]
+
+
 def test_live_bwrap_demand_pages_and_reads_from_paged_mount(tmp_path: Path) -> None:
     """Prove a --unshare-net bwrap worker calls provcat-ro over UDS, stages into /paged/<digest>, and reads it."""
     if not probe_bwrap().ok:

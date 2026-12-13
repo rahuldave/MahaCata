@@ -111,13 +111,13 @@ Any interactive tool whose arguments leave the sandbox creates a narrow covert e
 
 ### 5.1 Demand paging for large catalog corpora
 
-A full copy of a 50 GB repository or data lake into `/input` wastes disk and startup time. Whole files in prompts also waste tokens. MahaCata includes a built-in, broker-hosted `provcat` read-only MCP server (`mcp://<org>/platform/<env>/provcat-ro`) scoped to the run's `ProfilePolicy.allowed_schemes` and URI prefixes.
+A full copy of a 50 GB repository or data lake into `/input` wastes disk and startup time. Whole files in prompts also waste tokens. MahaCata includes a built-in, broker-hosted `provcat` read-only MCP server (`mcp://<org>/<domain>/<env>/provcat-ro`, such as `platform`) scoped to the run's `ProfilePolicy.allowed_schemes` and URI prefixes.
 
 | Tool | Behavior | Provenance recorded |
 |---|---|---|
 | `provcat.list(uri_prefix)` | Lists catalog entries and commit pins matching allowed prefixes | `observed` catalog list event |
 | `provcat.stat(uri)` | Returns size, `sha256`, commit pin, and metadata without fetching bytes | `observed` stat event |
-| `provcat.read_range(uri, offset_line, limit_lines)` | Returns bounded line or byte slices from a pinned commit | `access_granted` + `input_staged` (`role: "paged"`, `agent_path: "paged:read_range"`, pinned `sha256`) indexed by `SqliteStore.runs_reading()` |
+| `provcat.read_range(uri, offset_line, limit_lines, max_bytes)` | Returns bounded line slices capped by `max_bytes` from a pinned artifact | `access_granted` + `input_staged` (`role: "paged"`, `agent_path: "paged:read_range"`, pinned `sha256`) indexed by `SqliteStore.runs_reading()` |
 | `provcat.grep(uri_prefix, pattern, max_matches)` | Searches pinned text files host-side and returns matching file/line citations | `observed` query + `input_staged` (`role: "paged"`, `agent_path: "paged:grep"`) lineage edges for matched pinned URIs |
 | `provcat.stage(uri)` | Materializes a pinned artifact into `/paged/<digest>` (read-only mountpoint) for heavy local Python/DuckDB/pandas processing | `access_granted` + `input_staged` (`role: "paged"`, `agent_path: "/paged/<digest>"`) indexed by `SqliteStore.runs_reading()` |
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import os
 import socket
 import sys
@@ -62,6 +63,14 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"non-standard JSON constant {token!r}")
 
 
+def _parse_finite_float(token: str) -> float:
+    """Parse a JSON float token and reject finite-range overflow such as 1e1000."""
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return val
+
+
 def parse_cli_arguments(
     pairs: Sequence[str],  # Repeated key=value strings from --arg options
     json_payload: str | None = None,  # Optional JSON object string from --json
@@ -70,7 +79,7 @@ def parse_cli_arguments(
     args: dict[str, Any] = {}
     if json_payload is not None:
         try:
-            loaded = json.loads(json_payload, parse_constant=_reject_json_constant)
+            loaded = json.loads(json_payload, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
         except ValueError as exc:
             raise ProvrunError(f"--json must be valid JSON: {exc}") from None
         if not isinstance(loaded, dict):
@@ -82,7 +91,7 @@ def parse_cli_arguments(
             raise ProvrunError(f"--arg must have form key=value, got {item!r}")
         k = key.strip()
         try:
-            val: Any = json.loads(raw_val, parse_constant=_reject_json_constant)
+            val: Any = json.loads(raw_val, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
         except ValueError:
             val = raw_val
         args[k] = val
@@ -121,7 +130,10 @@ def _broker_request(
         headers["X-Mahacata-Mcp-Server"] = server_header
     raw_body: bytes | None = None
     if body is not None:
-        raw_body = json.dumps(body).encode("utf-8")
+        try:
+            raw_body = json.dumps(body, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError) as exc:
+            raise ProvrunError(f"request body must be valid finite JSON: {exc}") from None
         headers["Content-Type"] = "application/json"
 
     sock_path = env.get("PROVRUN_BROKER_SOCKET", "").strip()
@@ -138,7 +150,9 @@ def _broker_request(
             raise ProvrunError(f"invalid PROVRUN_BROKER_URL: {exc}") from None
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ProvrunError("PROVRUN_BROKER_URL must be an http:// or https:// URL")
-        port = parsed_port or (443 if parsed.scheme == "https" else 80)
+        if parsed_port is not None and parsed_port == 0:
+            raise ProvrunError("invalid PROVRUN_BROKER_URL: port must be between 1 and 65535")
+        port = parsed_port if parsed_port is not None else (443 if parsed.scheme == "https" else 80)
         if parsed.scheme == "https":
             conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout)
         else:
@@ -251,6 +265,7 @@ _STANDALONE_SCRIPT = '''#!/usr/bin/env python3
 """Standalone sandbox CLI helper calling the MahaCata Broker Gateway."""
 import http.client
 import json
+import math
 import os
 import socket
 import sys
@@ -289,11 +304,18 @@ def _no_const(tok):
     raise ValueError(tok)
 
 
+def _finite_float(tok):
+    v = float(tok)
+    if not math.isfinite(v):
+        raise ValueError(tok)
+    return v
+
+
 def _parse_args(pairs, json_raw):
     args = {}
     if json_raw is not None:
         try:
-            loaded = json.loads(json_raw, parse_constant=_no_const)
+            loaded = json.loads(json_raw, parse_constant=_no_const, parse_float=_finite_float)
         except ValueError as exc:
             raise RuntimeError(f"--json must be valid JSON: {exc}") from None
         if not isinstance(loaded, dict):
@@ -304,7 +326,7 @@ def _parse_args(pairs, json_raw):
         if not sep or not k.strip():
             raise RuntimeError(f"--arg must have form key=value, got {item!r}")
         try:
-            args[k.strip()] = json.loads(v, parse_constant=_no_const)
+            args[k.strip()] = json.loads(v, parse_constant=_no_const, parse_float=_finite_float)
         except ValueError:
             args[k.strip()] = v
     return args
@@ -316,7 +338,10 @@ def _req(method, path, body=None, server=None):
         headers["X-Mahacata-Mcp-Server"] = server
     raw = None
     if body is not None:
-        raw = json.dumps(body).encode("utf-8")
+        try:
+            raw = json.dumps(body, allow_nan=False).encode("utf-8")
+        except (ValueError, TypeError) as exc:
+            raise RuntimeError(f"request body must be valid finite JSON: {exc}") from None
         headers["Content-Type"] = "application/json"
     sock = os.environ.get("PROVRUN_BROKER_SOCKET", "").strip()
     url = os.environ.get("PROVRUN_BROKER_URL", "").strip()
@@ -331,7 +356,9 @@ def _req(method, path, body=None, server=None):
             raise RuntimeError(f"invalid PROVRUN_BROKER_URL: {exc}") from None
         if u.scheme not in ("http", "https") or not u.hostname:
             raise RuntimeError("PROVRUN_BROKER_URL must be an http:// or https:// URL")
-        port = u_port or (443 if u.scheme == "https" else 80)
+        if u_port is not None and u_port == 0:
+            raise RuntimeError("invalid PROVRUN_BROKER_URL: port must be between 1 and 65535")
+        port = u_port if u_port is not None else (443 if u.scheme == "https" else 80)
         cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         conn = cls(u.hostname, port, timeout=30.0)
         base = u.path.rstrip("/")
