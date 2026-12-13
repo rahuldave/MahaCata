@@ -863,7 +863,8 @@ def _find_existing_cell_run(
         raw_staged = [
             inp
             for inp in store.inputs(rid)
-            if not str(inp.get("agent_path") or "").startswith(("/context/packs/", "/paged/", "paged:"))
+            if inp.get("role") not in ("context_pack", "paged")
+            and not str(inp.get("agent_path") or "").startswith(("/context/packs/", "/paged/", "paged:"))
         ]
         if expected_input_digests is not None:
             staged_digests = tuple(
