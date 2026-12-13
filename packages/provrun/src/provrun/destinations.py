@@ -531,13 +531,14 @@ class _NoExporter(Exception):
 
 def _copy_in_process(run_id: str, store: Any, folder: Path, policy: Any, environ: Mapping[str, str]) -> dict:
     """Copy a sealed run into MLflow in a separate Python subprocess."""
-    from provevi import FileStore, SqliteStore
-
-    if isinstance(store, SqliteStore):
-        where = {"kind": "sqlite", "path": str(Path(store.path).resolve())}
-    elif store is None or isinstance(store, FileStore):
+    store_path = store.storage_path() if store is not None else None
+    store_uri = store.storage_uri() if store is not None else None
+    if store_path is not None:
+        where = {"kind": "sqlite", "path": str(Path(store_path).resolve())}
+    elif store is None or store_uri == "file":
         # The runs root of this run, so that the copy's lock file is beside its runs.
-        root = store.root if store is not None and store.root is not None else folder.parent.parent
+        store_root = getattr(store, "root", None) if store is not None else None
+        root = store_root if store_root is not None else folder.parent.parent
         where = {"kind": "file", "root": str(Path(root).resolve())}
     else:
         return {"error": f"the copy reads only the file and sqlite stores, not {store.__class__.__name__}"}

@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..cache import LocalCache
+from ..cache import Cache
 from ..errors import ConfigError, StoreError
 from ..uri import Uri
 
@@ -123,7 +123,7 @@ class Store(ABC):
     def pin(
         self,
         uri: Uri,  # A physical URI in this store
-        cache: LocalCache,  # The cache, which records what a moving name pointed at
+        cache: Cache,  # The cache, which records what a moving name pointed at
     ) -> Uri:  # The URI with any moving name replaced by a fixed version
         """Replace a moving name, such as a branch, with a fixed version. A store without versions returns uri."""
         return uri
@@ -132,7 +132,7 @@ class Store(ABC):
     def stat(
         self,
         uri: Uri,  # A physical URI in this store
-        cache: LocalCache,  # The cache, which offline mode reads
+        cache: Cache,  # The cache, which offline mode reads
     ) -> Entry:  # The file or the folder at uri; NotFound when there is none
         """Describe one file or folder."""
 
@@ -140,7 +140,7 @@ class Store(ABC):
     def list(
         self,
         uri: Uri,  # A physical URI of a folder in this store
-        cache: LocalCache,  # The cache, which offline mode reads
+        cache: Cache,  # The cache, which offline mode reads
     ) -> list[Entry]:  # The files and folders directly inside it
         """List a folder, one level deep."""
 
@@ -148,7 +148,7 @@ class Store(ABC):
     def fetch(
         self,
         uri: Uri,  # A physical URI in this store
-        cache: LocalCache,  # The cache, where a remote store copies the file or folder
+        cache: Cache,  # The cache, where a remote store copies the file or folder
     ) -> Path:  # A local path that holds the file or folder
         """Return a local path holding a file or folder.
 
@@ -158,7 +158,7 @@ class Store(ABC):
     def read(
         self,
         uri: Uri,  # A physical URI of a file in this store
-        cache: LocalCache,  # The cache, as for fetch
+        cache: Cache,  # The cache, as for fetch
     ) -> bytes:  # The bytes of the file
         """Fetch a file and return its bytes."""
         return self.fetch(uri, cache).read_bytes()
@@ -167,7 +167,7 @@ class Store(ABC):
         self,
         uri: Uri,  # The physical URI to write
         src: Path,  # The local file to write
-        cache: LocalCache,  # The cache
+        cache: Cache,  # The cache
     ) -> Entry:  # The file written
         """Write a local file at uri. A store that cannot be written, as this base, raises StoreError."""
         raise StoreError(f"{uri}: store {self.name} ({self.driver}) cannot be written")
@@ -186,7 +186,7 @@ class Store(ABC):
     def issue_presigned_read(
         self,
         uri: Uri,  # Physical URI of a file in this store
-        cache: LocalCache,  # Cache used when resolving a commit selector
+        cache: Cache,  # Cache used when resolving a commit selector
         *,
         expires_seconds: int = 300,  # Lifetime of the presigned URL in seconds (1 to 86400)
     ) -> str:  # Short-lived HTTPS read URL for remote worker staging
@@ -202,7 +202,7 @@ class Store(ABC):
     def delete(
         self,
         uri: Uri,  # The physical URI of the file to delete
-        cache: LocalCache,  # The cache
+        cache: Cache,  # The cache
     ) -> None:  # Nothing
         """Delete the object at uri. A store that cannot be written, as this base, raises StoreError."""
         raise StoreError(f"{uri}: store {self.name} ({self.driver}) cannot be written")

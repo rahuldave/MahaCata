@@ -218,11 +218,8 @@ class WorkflowContext:
         """Enforce broker tool authorization (and ProfilePolicy tool rules) before running a workflow step."""
         if not isinstance(name, str) or not name.strip():
             raise ValueError("workflow step name must be a non-empty string")
-        broker = getattr(self._ctx, "broker", None)
-        auth_fn = getattr(broker, "authorize_tool", None)
-        if callable(auth_fn):
-            grant = auth_fn(self._ctx, name.strip())
-            self._ctx.broker.record(self._ctx, grant, purpose="workflow_step")
+        grant = self._ctx.broker.authorize_tool(self._ctx, name.strip())
+        self._ctx.broker.record(self._ctx, grant, purpose="workflow_step")
 
     def step(
         self,

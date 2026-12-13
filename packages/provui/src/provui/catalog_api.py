@@ -44,7 +44,7 @@ from provevi import (
     AppManifest,
     ProjectManifest,
     ProveviError,
-    SqliteStore,
+    QueryableEvidenceStore,
     delete_app,
     delete_project,
     list_apps as list_config_apps,
@@ -1561,14 +1561,16 @@ def _list_commits_if_supported(cat: Catalog, store: Store, folder_uri: str, *, l
         return []
 
 
-def _can_read_run_id(broker: PermissionBroker, principal: Principal, store: SqliteStore, run_id: str) -> bool:
+def _can_read_run_id(
+    broker: PermissionBroker, principal: Principal, store: QueryableEvidenceStore, run_id: str
+) -> bool:
     """Check PermissionBroker run.read across a run's canonical URI, custom bundle and owning resources."""
     from .web_guard import can_access_run
 
     return can_access_run(broker, principal, run_id, store, action="run.read")
 
 
-def _sanitized_run_summary(store: SqliteStore, run_id: str) -> dict[str, Any] | None:
+def _sanitized_run_summary(store: QueryableEvidenceStore, run_id: str) -> dict[str, Any] | None:
     """Return a non-secret run summary dict from SQLite without host folder paths."""
     row = store.run(run_id)
     if row is None:
@@ -2495,7 +2497,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             except ProveviError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
         row = app_rec.as_dict()
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         actual_proj = derived_proj
 
         project_summary: dict[str, Any] | None = None
@@ -2751,7 +2753,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
     ) -> dict[str, Any]:
         """List registered model:// manifests with pricing, policy and broker-filtered usage stats."""
         broker: PermissionBroker = request.app.state.broker
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         source: ConfigSource = request.app.state.catalog_source
         warnings: list[str] = []
         with _domain_errors(source=source):
@@ -2942,7 +2944,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             "output_tokens": 0,
             "cached_tokens": 0,
         }
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is not None:
             m_org = parsed_folder.authority
             m_env = parsed_folder.segments[1] if len(parsed_folder.segments) >= 2 else None
@@ -3215,24 +3217,13 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         writable = not caps["read_only"]
 
         runs_out: list[dict[str, Any]] = []
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is not None:
             class_id = f"{parsed_folder.authority}/{'/'.join(parsed_folder.segments)}"
             matched_rids: set[str] = set()
             with _domain_errors(cat=cat, source=source):
                 matched_rids.update(store.runs_of_agent(class_id))
-                for ev_row in store._query("SELECT run_id, data FROM provevi_events WHERE type = 'run_created'"):
-                    try:
-                        ev_data = json.loads(ev_row["data"]) if isinstance(ev_row["data"], str) else {}
-                    except ValueError:
-                        continue
-                    if isinstance(ev_data, dict):
-                        au = ev_data.get("agent_uri")
-                        ap = ev_data.get("agent_pinned")
-                        if (isinstance(au, str) and au.split("?", 1)[0].rstrip("/") == folder_uri) or (
-                            isinstance(ap, str) and ap.split("?", 1)[0].rstrip("/") == folder_uri
-                        ):
-                            matched_rids.add(str(ev_row["run_id"]))
+                matched_rids.update(store.runs_of_agent_uri(folder_uri))
                 for rid in sorted(matched_rids, reverse=True):
                     if _can_read_run_id(broker, principal, store, rid):
                         row_s = _sanitized_run_summary(store, rid)
@@ -3550,7 +3541,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                             "pin_drift": bool(pinned_val and latest_pin and pinned_val != latest_pin),
                         }
                     )
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is not None:
             with _domain_errors(cat=cat, source=source):
                 for rid in reversed(store.runs_of_profile(folder_uri)):
@@ -3787,7 +3778,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """List runs from the SQLite evidence store that read uri or a pinned version of it."""
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             return {
                 "uri": uri,

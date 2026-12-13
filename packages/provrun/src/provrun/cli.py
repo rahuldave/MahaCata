@@ -1110,7 +1110,7 @@ def cmd_judge(args) -> int:
     """Execute the provr judge subcommand through LocalProcessOrchestrator across all judge modes."""
     import asyncio
 
-    from provevi import ProveviError, SqliteStore
+    from provevi import ProveviError, QueryableEvidenceStore
 
     from .orchestrator import ExecutionPlan, RuntimeConfig
     from .spec import RunSettings
@@ -1119,8 +1119,8 @@ def cmd_judge(args) -> int:
     if not store_uri:
         raise ProveviError("provr judge requires --store sqlite:///path (or PROVEVI_STORE)")
     store = provevi.open_store(store_uri, create=True)
-    if not isinstance(store, SqliteStore):
-        raise ProveviError("provr judge requires a SQLite store (--store sqlite:///path)")
+    if not isinstance(store, QueryableEvidenceStore):
+        raise ProveviError("provr judge requires a queryable evidence store (--store sqlite:///path)")
 
     target_runs: list[str] = list(args.run_ids or [])
     if args.experiment:

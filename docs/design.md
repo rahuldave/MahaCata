@@ -24,7 +24,7 @@ provcat follows the Perl `URI` module, in which the scheme of a URI picks the cl
 | `ConfigSource` | `YamlConfig`, `EtcdConfig`, `EmptyConfig` | `packages/provcat/src/provcat/config.py` |
 | `Resolver` | `TemplateResolver` | `packages/provcat/src/provcat/resolver.py` |
 | `Store` | `LocalStore`, `GithubStore`, `HfStore`, `LakefsStore`, and the object stores `S3Store`, `GcsStore`, `AzureStore` | `packages/provcat/src/provcat/stores/` |
-| Cache | `LocalCache` | `packages/provcat/src/provcat/cache.py` |
+| `Cache` | `LocalCache` | `packages/provcat/src/provcat/cache.py` |
 | File system | `CatalogFileSystem`, an fsspec file system over a `Catalog` | `packages/provcat/src/provcat/fs.py` and `files.py` |
 | Hook | `provcat.log`, `provcat.logical_only`, and any function in the entry point group `provcat.hooks` | `packages/provcat/src/provcat/hooks.py` |
 
@@ -90,7 +90,9 @@ Each driver uses its cloud's Python SDK, never a command-line tool. The version 
 
 ### The cache
 
-`LocalCache` writes every file to a temporary name under `.provcat/tmp` and then renames it, so a reader never sees half a file. The records under `.provcat` are named by a hash of the store and the key, so two keys never share or block a record:
+`Cache` defines the abstract cache interface that store drivers and `Catalog(..., cache=...)` use, including file caching, folder installation, ref pinning and `snapshot(src, name)`.
+
+`LocalCache` is the default host-disk `Cache` implementation. It writes every file to a temporary name under `.provcat/tmp` and then renames it, so a reader never sees half a file. The records under `.provcat` are named by a hash of the store and the key, so two keys never share or block a record:
 
 - **`meta`:** the version of each cached file, with its size, modification time, inode and SHA-256. If the time or the inode changed, as after a copy of the cache, provcat hashes the file and keeps it if the hash matches. If the size or the hash differs, provcat fetches the file again. provcat does not notice a rewrite in place that keeps the size, the time and the inode. It hashes the file only when the time or the inode changed. On Linux a tick of the clock can be a few milliseconds, so the inode tells apart two files of one size from one tick. Two writes of one file take turns, so its record describes the last one. If the record changes while a read checks the file, the read gets no file and fetches it again.
 - **`done`:** a folder that was fetched whole.

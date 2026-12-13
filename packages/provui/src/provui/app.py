@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 
 from provcat import ConfigError as ProvcatConfigError
 from provcat import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
-from provevi import LEVELS, ProveviError, SqliteStore
+from provevi import LEVELS, ProveviError, QueryableEvidenceStore, SqliteStore
 from provrun.access import Grant
 from provrun.orchestrator import LocalProcessOrchestrator, SqliteExecutionStore, default_executions_db
 
@@ -342,7 +342,7 @@ def _open_catalog_source(cfg: AppConfig) -> ConfigSource:
         raise ConfigError(f"invalid PROVUI_CATALOG_CONFIG: {exc}") from exc
 
 
-def _open_evidence_store(cfg: AppConfig) -> SqliteStore | None:
+def _open_evidence_store(cfg: AppConfig) -> QueryableEvidenceStore | None:
     """Open the configured provevi SQLite evidence store in read-only mode."""
     if cfg.evidence_db is None:
         return None
@@ -377,7 +377,7 @@ def _build_job_supervisor(cfg: AppConfig) -> JobSupervisor | None:
     from provrun.secrets import default_secrets_manager
 
     exec_store = SqliteExecutionStore(exec_db)
-    work_dir = exec_store.path.parent / "executions_work"
+    work_dir = exec_store.storage_dir() / "executions_work"
     orchestrator = LocalProcessOrchestrator(
         exec_store, work_dir=work_dir / "cli", secrets_manager=default_secrets_manager()
     )
@@ -401,7 +401,7 @@ def create_app(
     frontend_dist: Path | None = None,  # Optional built frontend dist folder
     catalog_source: ConfigSource | None = None,  # Optional provcat ConfigSource; None uses EmptyConfig
     catalog_cache: Path | None = None,  # Optional provcat local cache root directory
-    evidence_store: SqliteStore | None = None,  # Optional provevi SQLite evidence store for lineage
+    evidence_store: QueryableEvidenceStore | None = None,  # Optional provevi queryable evidence store for lineage
     job_supervisor: JobSupervisor | None = None,  # Optional out-of-process JobSupervisor for Phase 3 jobs
     mlflow_tracking_uri: str | None = None,  # Optional server-approved MLflow tracking URI
     mlflow_level: str = "usage",  # Maximum visibility level for MLflow copies (names, usage, bodies)

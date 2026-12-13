@@ -59,7 +59,15 @@ from .evals import (
     percentile,
 )
 from .events import EvidenceEvent, canonical, now, sha256_bytes
-from .store import EvidenceStore, FileRunWriter, RunRecord, RunWriter
+from .store import (
+    FilePayloadStore,
+    FileRunWriter,
+    PayloadStore,
+    QueryableEvidenceStore,
+    RunRecord,
+    RunWriter,
+    _safe_local_payload_path,
+)
 
 __all__ = ["SCHEMA_VERSION", "SqliteRecord", "SqliteRunWriter", "SqliteStore"]
 
@@ -647,7 +655,7 @@ def _agent_rows(want: dict, run_id: str, event: EvidenceEvent) -> list[tuple[str
     return out
 
 
-class SqliteStore(EvidenceStore):
+class SqliteStore(QueryableEvidenceStore):
     """The evidence of many runs in one SQLite file, and the files of each run in its evidence folder.
 
     Two runs, in one process or in two, can write the same file at once. A store opened to read raises
@@ -660,9 +668,11 @@ class SqliteStore(EvidenceStore):
         path: str | Path,  # The SQLite file; `~` is the home folder, and a relative path is from the current folder
         *,
         create: bool = True,  # Make the file, or bring its schema up to date, to write runs; False only reads
+        payload_store: PayloadStore | None = None,  # Optional PayloadStore overriding per-run disk payload folders
     ):
         self.path = Path(path).expanduser().resolve()
         self.create = create
+        self.payload_store = payload_store
         try:
             if create:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -698,6 +708,22 @@ class SqliteStore(EvidenceStore):
     def __repr__(self) -> str:
         return f"SqliteStore({str(self.path)!r})"
 
+    def storage_path(self) -> Path | None:  # Resolved local SQLite database path
+        """Return the resolved path of the SQLite evidence file."""
+        return self.path
+
+    def storage_uri(self) -> str | None:  # Canonical sqlite:/// URI pointing at this file
+        """Return the sqlite:/// store URI for this SQLite evidence file."""
+        return f"sqlite:///{self.path}"
+
+    def uses_external_payloads(self) -> bool:  # True when an injected PayloadStore holds payloads
+        """Return True when this SqliteStore reads payloads through an injected PayloadStore."""
+        return self.payload_store is not None
+
+    def open_writable(self) -> SqliteStore:  # Writable SqliteStore handle for this database file
+        """Open a writable SqliteStore handle pointing at this SQLite database file."""
+        return SqliteStore(self.path, create=True, payload_store=self.payload_store)
+
     def _query(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         """Run a SQL query against the store and return all rows."""
         try:
@@ -720,7 +746,7 @@ class SqliteStore(EvidenceStore):
         Raises ProveviError for a store opened to read, and EvidenceError for a run already in the file."""
         if not self.create:
             raise ProveviError(f"{self!r} was opened to read; open it with create=True to write runs")
-        return SqliteRunWriter(self, run_id, folder)
+        return SqliteRunWriter(self, run_id, folder, payloads=self.payload_store)
 
     def read_run(
         self,
@@ -999,6 +1025,39 @@ class SqliteStore(EvidenceStore):
         else:
             rows = self._query("SELECT run_id FROM provevi_runs WHERE agent_id = ? ORDER BY run_id", (agent,))
         return [r[0] for r in rows]
+
+    def runs_of_agent_uri(
+        self,
+        agent_uri: str,  # Logical agent:// folder URI (selector and trailing slash ignored)
+    ) -> list[str]:  # Matching run IDs, sorted
+        """List runs whose run_created event references agent_uri or agent_pinned."""
+        target = agent_uri.split("?", 1)[0].rstrip("/")
+        matched: set[str] = set()
+        for ev_row in self._query("SELECT run_id, data FROM provevi_events WHERE type = 'run_created'"):
+            raw = ev_row["data"]
+            if not isinstance(raw, str):
+                continue
+            try:
+                ev_data = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(ev_data, dict):
+                continue
+            au = ev_data.get("agent_uri")
+            ap = ev_data.get("agent_pinned")
+            if (isinstance(au, str) and au.split("?", 1)[0].rstrip("/") == target) or (
+                isinstance(ap, str) and ap.split("?", 1)[0].rstrip("/") == target
+            ):
+                matched.add(str(ev_row["run_id"]))
+        return sorted(matched)
+
+    def runs_of_span(
+        self,
+        span_id: str,  # OpenTelemetry or evidence span identifier
+    ) -> list[str]:  # Distinct owning run IDs, sorted
+        """List distinct run IDs that recorded events with span_id."""
+        rows = self._query("SELECT DISTINCT run_id FROM provevi_events WHERE span_id = ? ORDER BY run_id", (span_id,))
+        return [str(r[0]) for r in rows if r[0]]
 
     def experiments(
         self,
@@ -1372,6 +1431,16 @@ class SqliteStore(EvidenceStore):
                 }
             )
         return out
+
+    def assessment_target(
+        self,
+        assessment_id: str,  # Assessment identifier
+    ) -> tuple[str, str] | None:  # `(target_kind, target_id)` tuple, or None when absent
+        """Return `(target_kind, target_id)` for assessment_id, or None when absent."""
+        rows = self._query("SELECT target_kind, target_id FROM provevi_assessments WHERE id = ?", (assessment_id,))
+        if not rows:
+            return None
+        return str(rows[0][0]), str(rows[0][1])
 
     def delete_assessment(
         self,
@@ -1796,6 +1865,8 @@ class SqliteRunWriter(RunWriter):
         store: SqliteStore,  # The store to write to
         run_id: str,  # The new run's ID; a run already in the file raises EvidenceError
         folder: Path,  # The run's evidence folder
+        *,
+        payloads: PayloadStore | None = None,  # Custom payload store; None uses FilePayloadStore under folder/payloads
     ):
         self.store = store
         self.run_id = run_id
@@ -1818,7 +1889,12 @@ class SqliteRunWriter(RunWriter):
             raise
         self._conn: sqlite3.Connection | None = conn
         self._sealed = False
-        self.files = FileRunWriter(self.folder)
+        self.files = FileRunWriter(self.folder, payloads=payloads)
+
+    @property
+    def writes_local_files(self) -> bool:
+        """True because SqliteRunWriter mirrors events.jsonl and manifest.json to disk."""
+        return True
 
     def _reconnect(self, conn: sqlite3.Connection) -> None:
         """The rollback failed, so the connection is still in a transaction.
@@ -1969,22 +2045,24 @@ class SqliteRunWriter(RunWriter):
         self,
         data: bytes | str,  # The payload; a text is stored as UTF-8
     ) -> str:  # The payload's SHA-256
-        """Store a payload once in the run folder's payloads/, and record its hash, size and place."""
+        """Store a payload once through the configured PayloadStore, and record its hash, size and place."""
         raw = data.encode() if isinstance(data, str) else data
         digest = sha256_bytes(raw)
-        dest = self.folder / "payloads" / digest
+        ps = self.files.payloads
+        file_dest = (ps.root / digest) if isinstance(ps, FilePayloadStore) else None
+        location = ps.location(digest)
 
         def write_file(undo):
-            """Write the payload file and register its rollback if newly created."""
-            if not dest.exists():
-                undo.append(lambda: dest.unlink(missing_ok=True))
+            """Write the payload and register file rollback when backed by FilePayloadStore."""
+            if file_dest is not None and not file_dest.exists():
+                undo.append(lambda: file_dest.unlink(missing_ok=True))
             self.files.put_payload(raw)
 
         self._write(
             [
                 (
                     "INSERT OR IGNORE INTO provevi_payloads VALUES (?, ?, ?, ?)",
-                    (self.run_id, digest, len(raw), str(dest.resolve())),
+                    (self.run_id, digest, len(raw), location),
                 )
             ],
             then=write_file,
@@ -2102,9 +2180,14 @@ class SqliteRecord(RunRecord):
         self,
         name: str,  # The payload's SHA-256, as an event names it
     ) -> str | None:  # The SHA-256 of its file's bytes; `None` when the file does not record it or its file is missing
-        """Hash the payload file called name, if the file records the payload. May raise OSError."""
+        """Hash the payload called name, if the store records the payload. May raise OSError."""
         if not self._q("SELECT 1 FROM provevi_payloads WHERE run_id = ? AND sha256 = ?", (self.run_id, name)):
             return None
+        if self.store.payload_store is not None:
+            try:
+                return sha256_bytes(self.store.payload_store.get(name))
+            except (KeyError, FileNotFoundError):
+                return None
         p = self._payload_path(name)
         if p is None or not p.exists():
             return None
@@ -2128,11 +2211,24 @@ class SqliteRecord(RunRecord):
         self,
         name: str,  # The payload's SHA-256
     ) -> bytes | None:  # Its file's bytes; `None` when the file does not record it or it is not a regular file
-        """Read the payload called name, if the file records it."""
+        """Read the payload called name, if the file records it, rejecting symlinks and path traversal."""
+        if not name or "/" in name or "\\" in name or name in {".", ".."}:
+            return None
         if not self._q("SELECT 1 FROM provevi_payloads WHERE run_id = ? AND sha256 = ?", (self.run_id, name)):
             return None
+        if self.store.payload_store is not None:
+            try:
+                return self.store.payload_store.get(name)
+            except (KeyError, OSError):
+                return None
+        if self.folder is not None:
+            resolved = _safe_local_payload_path(self.folder / "payloads", name, check_evidence_ancestors=True)
+            return resolved.read_bytes() if resolved is not None else None
         p = self._payload_path(name)
-        return p.read_bytes() if p is not None and p.is_file() else None
+        if p is None:
+            return None
+        resolved = _safe_local_payload_path(p.parent, p.name, check_evidence_ancestors=True)
+        return resolved.read_bytes() if resolved is not None else None
 
     def payload_files(self) -> tuple[set[str], list[str]]:  # The digests, and no problems
         """The payloads the file records for the run."""

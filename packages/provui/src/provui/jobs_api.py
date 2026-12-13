@@ -20,7 +20,7 @@ from provevi import (
     EvidenceEvent,
     Experiment,
     ProveviError,
-    SqliteStore,
+    QueryableEvidenceStore,
     list_projects,
     read_experiment,
     replay,
@@ -194,7 +194,7 @@ def _normalize_resource_uri(raw: str | None, *, default_scheme: str | None = Non
 
 
 def _execution_resources_and_scope(
-    store: SqliteStore | None,
+    store: QueryableEvidenceStore | None,
     *,
     execution_id: str,
     run_ids: Iterable[str] = (),
@@ -274,7 +274,7 @@ def _execution_resources_and_scope(
 def _check_execution_access(
     broker: PermissionBroker,
     principal: Principal,
-    store: SqliteStore | None,
+    store: QueryableEvidenceStore | None,
     *,
     action: str,
     execution_id: str,
@@ -306,7 +306,7 @@ def _check_execution_access(
 def _check_handle_access(
     broker: PermissionBroker,
     principal: Principal,
-    store: SqliteStore | None,
+    store: QueryableEvidenceStore | None,
     handle: ExecutionHandle,
     *,
     action: str,
@@ -323,7 +323,9 @@ def _check_handle_access(
     )
 
 
-def _can_read_run(broker: PermissionBroker, principal: Principal, store: SqliteStore, run_id: str, action: str) -> bool:
+def _can_read_run(
+    broker: PermissionBroker, principal: Principal, store: QueryableEvidenceStore, run_id: str, action: str
+) -> bool:
     """Check PermissionBroker action on a run's canonical URI, custom bundle and owning resources."""
     from .web_guard import can_access_run
 
@@ -346,7 +348,7 @@ def _match_agent_version(versions: list[dict[str, Any]], raw_sha: str, label: st
     return matches[0]
 
 
-def _load_run_created_spec(store: SqliteStore, run_id: str | None) -> dict[str, Any]:
+def _load_run_created_spec(store: QueryableEvidenceStore, run_id: str | None) -> dict[str, Any]:
     """Extract the spec mapping from a run's run_created event in SQLite."""
     if not run_id:
         return {}
@@ -511,7 +513,7 @@ def _sse_frame(item: dict[str, Any]) -> str:
     return f"{head}data: {json.dumps(item)}\n\n"
 
 
-def _run_output_artifacts(store: SqliteStore | None, run_id: str) -> list[str]:
+def _run_output_artifacts(store: QueryableEvidenceStore | None, run_id: str) -> list[str]:
     """Collect relative output artifact paths recorded for run_id from evidence events."""
     if store is None:
         return []
@@ -610,7 +612,7 @@ async def _tail_execution_sse(
             if handle.run_ids:
                 synth["run_id"] = handle.run_ids[0]
                 if level == "bodies":
-                    ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+                    ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
                     arts = _run_output_artifacts(ev_store, handle.run_ids[0])
                     if arts:
                         synth["artifacts"] = arts
@@ -786,7 +788,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if clean_kind is not None and clean_kind not in EXECUTION_KINDS:
             raise HTTPException(status_code=400, detail=f"unknown execution kind {kind!r}")
         broker: PermissionBroker = request.app.state.broker
-        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         roots = sup.redact_roots()
         handles = sup.list_executions(status=clean_status, kind=clean_kind, limit=min(limit * 4, 1000))
         visible = [
@@ -813,7 +815,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         """Reconcile orphaned web and CLI executions whose processes have exited."""
         sup = _require_supervisor(request)
         broker: PermissionBroker = request.app.state.broker
-        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         roots = sup.redact_roots()
 
         def _allow_exec(handle: ExecutionHandle) -> bool:
@@ -842,7 +844,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if handle is None:
             raise HTTPException(status_code=404, detail=f"no execution {safe_id}")
         broker: PermissionBroker = request.app.state.broker
-        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         denied = _check_handle_access(broker, principal, ev_store, handle, action="run.read")
         if denied is not None:
             raise AccessForbiddenError(denied)
@@ -868,7 +870,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
         broker: PermissionBroker = request.app.state.broker
-        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         if level == "bodies":
             b_grant = broker.decide_action(
                 ActionRequest(principal=principal, action="evidence.bodies", resource=safe_id)
@@ -908,7 +910,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if existing is None:
             raise HTTPException(status_code=404, detail=f"no execution {safe_id}")
         broker: PermissionBroker = request.app.state.broker
-        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         denied = _check_handle_access(broker, principal, ev_store, existing, action="run.cancel")
         if denied is not None:
             raise AccessForbiddenError(denied)
@@ -976,7 +978,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
 
             inherited_exp: str | None = None
             default_proj_uri: str | None = None
-            ev_store: SqliteStore | None = request.app.state.evidence_store
+            ev_store: QueryableEvidenceStore | None = request.app.state.evidence_store
             for owner_uri in dict.fromkeys(u for u in (rf.project, rf.app) if u):
                 canon_owner = _canonical_uri_str(owner_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(
                     owner_uri
@@ -1263,9 +1265,9 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     if rf.agent.model.startswith("model://"):
                         from dataclasses import replace as _replace
 
+                        from provevi.profiles import _check_model_uri_preread
                         from provrun.context import evidence_mode as _evidence_mode
                         from provrun.models import ModelResolver as _ModelResolver
-                        from provrun.runner import _check_model_uri_preread
 
                         _check_model_uri_preread(pol, rf.agent.model)
                         wf_manifest = _ModelResolver().resolve_model(
@@ -1366,7 +1368,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if existing is None:
             raise HTTPException(status_code=404, detail=f"no execution recorded for run {safe_id}")
         broker: PermissionBroker = request.app.state.broker
-        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         denied = _check_handle_access(broker, principal, ev_store, existing, action="run.cancel")
         if denied is not None:
             raise AccessForbiddenError(denied)
@@ -1397,7 +1399,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
         broker: PermissionBroker = request.app.state.broker
-        ev_store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         if level == "bodies":
             b_grant = broker.decide_action(
                 ActionRequest(principal=principal, action="evidence.bodies", resource=safe_id)
@@ -1423,7 +1425,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
                 )
 
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         row = store.run(safe_id)
@@ -1495,7 +1497,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
     ) -> dict[str, Any]:
         """Build a reproducible RunFile spec from a past run with full spec and pinned inputs."""
         safe_id = _validate_run_id(run_id)
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         from .web_guard import authorize_run_resources
@@ -1633,7 +1635,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
         """List recorded agent classes with version counts and broker-filtered run counts from SQLite."""
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             return {"configured": False, "agents": [], "grant_id": grant.id}
         broker: PermissionBroker = request.app.state.broker
@@ -1683,7 +1685,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             chk = broker.decide_action(ActionRequest(principal=principal, action="run.read", resource=res_u))
             if not chk.granted:
                 raise AccessForbiddenError(chk)
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         with _domain_errors():
@@ -1791,7 +1793,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             chk = broker.decide_action(ActionRequest(principal=principal, action="run.read", resource=res_u))
             if not chk.granted:
                 raise AccessForbiddenError(chk)
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         with _domain_errors():

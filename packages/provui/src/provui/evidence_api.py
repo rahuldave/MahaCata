@@ -20,8 +20,10 @@ from provcat import EmptyConfig, ProvcatError
 from provevi import (
     LEVELS,
     EvidenceEvent,
+    FolderRecord,
     ProveviError,
-    SqliteStore,
+    QueryableEvidenceStore,
+    RunNotFound,
     TelemetryPolicy,
     build_span_waterfall,
     read_bundle_file,
@@ -130,7 +132,7 @@ def _sanitize_mlflow_error(
     message: str,
     *,
     tracking_uri: str,
-    store_path: Path,
+    store_path: Path | None,
     run_folder: Path | None,
 ) -> str:
     """Scrub local filesystem paths and raw MLflow credentials from an error message."""
@@ -138,11 +140,16 @@ def _sanitize_mlflow_error(
     replacements: list[tuple[str, str]] = [
         (tracking_uri, redacted_uri),
         (normal_endpoint(tracking_uri), redacted_uri),
-        (str(store_path.resolve()), "<evidence-db>"),
-        (str(store_path), "<evidence-db>"),
-        (str(store_path.parent.resolve()), "<evidence-dir>"),
-        (str(store_path.parent), "<evidence-dir>"),
     ]
+    if store_path is not None:
+        replacements.extend(
+            [
+                (str(store_path.resolve()), "<evidence-db>"),
+                (str(store_path), "<evidence-db>"),
+                (str(store_path.parent.resolve()), "<evidence-dir>"),
+                (str(store_path.parent), "<evidence-dir>"),
+            ]
+        )
     parts = urlsplit(normal_endpoint(tracking_uri))
     if parts.scheme == "sqlite":
         sqlite_path = Path(parts.path[1:]) if parts.path.startswith("//") else Path(parts.path)
@@ -266,7 +273,7 @@ def _runs_root_from_request(request: Request) -> Path | None:
     return Path(root) if root is not None else None
 
 
-def _safe_run_folder(store: SqliteStore, run_id: str, *, runs_root: Path | None = None) -> Path | None:
+def _safe_run_folder(store: QueryableEvidenceStore, run_id: str, *, runs_root: Path | None = None) -> Path | None:
     """Return a validated, non-symlink run folder for run_id (checking runs_root fallback), or None."""
     candidates: list[Path | None] = [store.run_folder(run_id)]
     if runs_root is not None:
@@ -284,26 +291,33 @@ def _safe_run_folder(store: SqliteStore, run_id: str, *, runs_root: Path | None 
 
 
 def _safe_payload_bytes(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     run_id: str,
     sha256: str,
     *,
     catalog: Any = None,
     runs_root: Path | None = None,
 ) -> bytes | None:
-    """Read and SHA-256 verify one payload from local run_folder, falling back to pinned_bundle."""
+    """Read and SHA-256 verify one payload through the evidence store, falling back to pinned_bundle."""
     run_folder = _safe_run_folder(store, run_id, runs_root=runs_root)
+    raw: bytes | None = None
     if run_folder is not None:
-        payloads_dir = run_folder / "evidence" / "payloads"
-        if not payloads_dir.is_symlink() and payloads_dir.is_dir():
-            target = payloads_dir / sha256
-            if not target.is_symlink():
-                resolved = target.resolve()
-                if resolved.is_relative_to(payloads_dir.resolve()) and resolved.is_file():
-                    raw = resolved.read_bytes()
-                    if sha256_bytes(raw) != sha256:
-                        raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
-                    return raw
+        ev_folder = run_folder / "evidence"
+        try:
+            raw = store.read_run(run_id, folder=ev_folder).payload_bytes(sha256)
+        except RunNotFound:
+            raw = None
+        if raw is None:
+            raw = FolderRecord(ev_folder).payload_bytes(sha256)
+    elif store.uses_external_payloads():
+        try:
+            raw = store.read_run(run_id).payload_bytes(sha256)
+        except RunNotFound:
+            raw = None
+    if raw is not None:
+        if sha256_bytes(raw) != sha256:
+            raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
+        return raw
     row = store.run(run_id)
     pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
     if isinstance(pinned, str) and pinned and catalog is not None:
@@ -321,7 +335,7 @@ def _safe_payload_bytes(
 
 
 def _unsealed_replay_items(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     run_id: str,
     level: str,
     *,
@@ -506,7 +520,7 @@ def _extract_telemetry_governance(
 
 
 def _collect_child_runs(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     parent_run_id: str,
     *,
     broker: PermissionBroker | None = None,
@@ -529,7 +543,7 @@ def _collect_child_runs(
 def _check_bodies_permission(request: Request, principal: Principal, run_id: str) -> Grant:
     """Evaluate broker permission for evidence.bodies across canonical run:// and owning resources."""
     broker: PermissionBroker = request.app.state.broker
-    store: SqliteStore | None = getattr(request.app.state, "evidence_store", None)
+    store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
     last_grant: Grant | None = None
     for res in _run_resources(run_id, store):
         last_grant = broker.decide_action(ActionRequest(principal=principal, action="evidence.bodies", resource=res))
@@ -553,7 +567,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
     ) -> dict[str, Any]:
         """Return full structured workspace data for all seven Evidence tabs of one run."""
         safe_id = _validate_run_id(run_id)
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         broker: PermissionBroker = request.app.state.broker
@@ -725,7 +739,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         clean_sha = sha256.strip().lower()
         if not _SHA256_RE.fullmatch(clean_sha):
             raise HTTPException(status_code=400, detail="payload sha256 must be 64 lowercase hex characters")
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.bodies")
@@ -786,7 +800,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         rel = _request_output_rel_path(artifact_path)
         if rel is None:
             raise HTTPException(status_code=400, detail=f"invalid output path: {artifact_path!r}")
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.read")
@@ -874,7 +888,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         """Run verify_run() with optional external bundle URI and require_bundle zero-trust check."""
         safe_id = _validate_run_id(run_id)
         body = payload or VerifyEvidencePayload()
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.verify")
@@ -1038,7 +1052,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                 out["problems"] = _sanitize_problems(
                     out["problems"],
                     run_folder=verify_target,
-                    store_path=store.path,
+                    store_path=store.storage_path(),
                     catalog_source=getattr(request.app.state, "catalog_source", None),
                     catalog_cache=getattr(request.app.state, "catalog_cache", None),
                 )
@@ -1062,7 +1076,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         server_level: str = getattr(request.app.state, "mlflow_level", "usage")
         if not tracking_uri:
             raise HTTPException(status_code=503, detail="MLflow destination is not configured on this server")
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.export")
@@ -1100,7 +1114,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                 safe_detail = _sanitize_mlflow_error(
                     str(exc),
                     tracking_uri=tracking_uri,
-                    store_path=store.path,
+                    store_path=store.storage_path(),
                     run_folder=run_folder,
                 )
                 raise HTTPException(status_code=400, detail=safe_detail) from None
@@ -1133,7 +1147,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         safe_id = _validate_run_id(run_id)
         if level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"level must be one of {', '.join(LEVELS)}")
-        store: SqliteStore | None = request.app.state.evidence_store
+        store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             raise HTTPException(status_code=404, detail="no evidence database configured")
         denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.read")

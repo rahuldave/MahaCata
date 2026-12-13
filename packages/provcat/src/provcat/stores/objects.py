@@ -83,7 +83,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import quote
 
-from ..cache import LocalCache, find_twins
+from ..cache import Cache, find_twins
 from ..errors import NotFound, OfflineMiss, StoreError, UriError
 from ..uri import Selector, Uri
 from . import CommitInfo, Entry, Store
@@ -246,7 +246,7 @@ class ObjectStore(Store):
     def stat(
         self,
         uri: Uri,  # A physical URI of this store, with or without ?at=
-        cache: LocalCache,  # The cache, which holds the commits read
+        cache: Cache,  # The cache, which holds the commits read
     ) -> Entry:  # The file or the folder; NotFound when there is neither
         """Describe one file or folder. A key with keys below it is a folder; a bucket always is.
 
@@ -273,7 +273,7 @@ class ObjectStore(Store):
     def list(
         self,
         uri: Uri,  # A physical URI of a folder, with or without ?at=
-        cache: LocalCache,  # The cache, which holds the commits read
+        cache: Cache,  # The cache, which holds the commits read
     ) -> list[Entry]:  # The files and folders directly inside it; NotFound for a file or nothing
         """List a folder, one level deep. Without ?at=, offline mode raises OfflineMiss."""
         if uri.selector is not None:
@@ -346,7 +346,7 @@ class ObjectStore(Store):
             )
         return files
 
-    def _download(self, entry: Entry, cache: LocalCache) -> Path:
+    def _download(self, entry: Entry, cache: Cache) -> Path:
         """Download one file entry into the cache and return its local path."""
         bucket, key = self.locate(entry.uri)
 
@@ -360,7 +360,7 @@ class ObjectStore(Store):
     def fetch(
         self,
         uri: Uri,  # A physical URI of a file or a folder, with or without ?at=
-        cache: LocalCache,  # The cache to copy it into
+        cache: Cache,  # The cache to copy it into
     ) -> Path:  # The file or folder in the cache
         """Copy a file or a whole folder into the cache, or find it there current.
 
@@ -409,7 +409,7 @@ class ObjectStore(Store):
         self,
         uri: Uri,  # The physical URI of the object to write, without ?at=
         src: Path,  # The local file to write
-        cache: LocalCache,  # The cache; a put does not use it
+        cache: Cache,  # The cache; a put does not use it
     ) -> Entry:  # The file written, with its size and version
         """Write a local file as one object. A bucket, a folder, or a key under .provcat is refused."""
         bucket, key = self._write_target(uri)
@@ -422,7 +422,7 @@ class ObjectStore(Store):
     def delete(
         self,
         uri: Uri,  # The physical URI of the object to delete, without ?at=
-        cache: LocalCache,  # The cache; a delete does not use it
+        cache: Cache,  # The cache; a delete does not use it
     ) -> None:  # Nothing; NotFound when there is no such object, StoreError for a folder
         """Delete one object."""
         bucket, key = self._write_target(uri)
@@ -433,7 +433,7 @@ class ObjectStore(Store):
                 raise StoreError(f"{uri}: a folder; delete the objects in it") from None
             raise
 
-    def _fetch_folder(self, uri: Uri, key: list[str], cache: LocalCache) -> Path:
+    def _fetch_folder(self, uri: Uri, key: list[str], cache: Cache) -> Path:
         """Synchronize every file under a folder into the cache and prune deleted ones."""
         cache.unmark_folder(self.name, key)
         files = self.walk(uri)
@@ -469,7 +469,7 @@ class ObjectStore(Store):
             out = out.child(n)
         return out
 
-    def _manifest(self, uri: Uri, cid: str, cache: LocalCache | None) -> dict:
+    def _manifest(self, uri: Uri, cid: str, cache: Cache | None) -> dict:
         """The file list of commit cid. Its bytes must hash to cid, so cached
         bytes that hash right are good without a network call. With no cache,
         it reads the commit straight from the store."""
@@ -503,7 +503,7 @@ class ObjectStore(Store):
             raise StoreError(f"{where} is not a provcat commit")
         return m
 
-    def _commit_view(self, uri: Uri, cache: LocalCache) -> tuple[dict, str]:
+    def _commit_view(self, uri: Uri, cache: Cache) -> tuple[dict, str]:
         """The commit's file list and the path of uri inside the committed folder."""
         sel = self._selector(uri)
         bucket, key = self.locate(uri)
@@ -533,7 +533,7 @@ class ObjectStore(Store):
         """The cache folder for one fixed version, apart from the moving names."""
         return f"{self.name}@{sel.kind}-{quote(sel.value, safe='')}"
 
-    def _stat_at(self, uri: Uri, cache: LocalCache) -> Entry:
+    def _stat_at(self, uri: Uri, cache: Cache) -> Entry:
         """Describe a file or folder pinned to a version or commit selector."""
         sel = self._selector(uri)
         if sel.kind == "version":
@@ -550,7 +550,7 @@ class ObjectStore(Store):
             return Entry(uri, "folder")
         raise NotFound(f"{uri}: not in commit {sel.value}")
 
-    def _list_at(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+    def _list_at(self, uri: Uri, cache: Cache) -> list[Entry]:
         """List direct entries inside a committed folder."""
         entry = self._stat_at(uri, cache)
         if entry.kind == "file":
@@ -570,7 +570,7 @@ class ObjectStore(Store):
                 out.append(Entry(uri.child(first), "file", f["size"], f["version"]))
         return out
 
-    def _fetch_at(self, uri: Uri, cache: LocalCache) -> Path:
+    def _fetch_at(self, uri: Uri, cache: Cache) -> Path:
         """Fetch a file or folder pinned to a fixed version or commit selector."""
         sel = self._selector(uri)
         store, key = self._pinned_store(sel), self._key(uri)
@@ -598,7 +598,7 @@ class ObjectStore(Store):
 
         return cache.put(store, key, fill)
 
-    def _fetch_commit_folder(self, uri: Uri, m: dict, rel: str, cache: LocalCache) -> Path:
+    def _fetch_commit_folder(self, uri: Uri, m: dict, rel: str, cache: Cache) -> Path:
         """Fetch every file in a committed folder into the pinned cache namespace."""
         sel = self._selector(uri)
         store, key = self._pinned_store(sel), self._key(uri)
@@ -652,7 +652,7 @@ class ObjectStore(Store):
         self._get(uri, bucket, key, buf)
         return buf.getvalue()
 
-    def _commit_time(self, uri: Uri, cid: str, cache: LocalCache | None) -> datetime:
+    def _commit_time(self, uri: Uri, cid: str, cache: Cache | None) -> datetime:
         """Read and validate the UTC timestamp recorded in a commit manifest."""
         text = self._manifest(uri, cid, cache).get("time")
         if text is None:
@@ -683,7 +683,7 @@ class ObjectStore(Store):
     def pin(
         self,
         uri: Uri,  # A physical URI of a file or a folder
-        cache: LocalCache,  # The cache, which holds the commits read
+        cache: Cache,  # The cache, which holds the commits read
     ) -> Uri:  # URI with ?at=version:ID for a file or ?at=commit:ID for a folder
         """Pin a file to its version, and a folder to the newest commit that holds it.
 

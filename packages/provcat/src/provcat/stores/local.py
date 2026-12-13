@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote
 
-from ..cache import LocalCache, find_twins
+from ..cache import Cache, find_twins
 from ..errors import NotFound, StoreError, UriError
 from ..uri import Selector, Uri
 from . import CommitInfo, Entry, Store, register_driver
@@ -237,7 +237,7 @@ class LocalStore(Store):
                 out.append(Entry(uri.child(first), "file", f["size"], f["version"]))
         return out
 
-    def _fetch_at(self, uri: Uri, cache: LocalCache) -> Path:
+    def _fetch_at(self, uri: Uri, cache: Cache) -> Path:
         """Materialize a committed file or folder into the pinned cache namespace."""
         sel = self._selector(uri)
         m, rel = self._commit_view(uri)
@@ -259,7 +259,7 @@ class LocalStore(Store):
             return cache.put(store_ns, key, fill)
         return self._fetch_commit_folder(uri, m, rel, cache)
 
-    def _fetch_commit_folder(self, uri: Uri, m: dict, rel: str, cache: LocalCache) -> Path:
+    def _fetch_commit_folder(self, uri: Uri, m: dict, rel: str, cache: Cache) -> Path:
         """Materialize every file in a committed folder into the pinned cache namespace."""
         sel = self._selector(uri)
         store_ns = self._pinned_store(sel)
@@ -332,7 +332,7 @@ class LocalStore(Store):
             raise StoreError(f"{uri}: commit {cid} has a time without a zone")
         return made
 
-    def stat(self, uri: Uri, cache: LocalCache) -> Entry:
+    def stat(self, uri: Uri, cache: Cache) -> Entry:
         """Describe one local file or folder (working tree or pinned commit)."""
         if uri.selector is not None:
             return self._stat_at(uri)
@@ -343,7 +343,7 @@ class LocalStore(Store):
             raise NotFound(f"{uri}: {p} does not exist")
         return self._entry(uri, p)
 
-    def list(self, uri: Uri, cache: LocalCache) -> list[Entry]:
+    def list(self, uri: Uri, cache: Cache) -> list[Entry]:
         """List direct entries inside a local folder (working tree or pinned commit)."""
         if uri.selector is not None:
             return self._list_at(uri)
@@ -365,7 +365,7 @@ class LocalStore(Store):
                 continue  # a broken link, or a link out of the root
         return entries
 
-    def fetch(self, uri: Uri, cache: LocalCache) -> Path:
+    def fetch(self, uri: Uri, cache: Cache) -> Path:
         """Return the local path directly for working tree, or a cached snapshot for ?at=commit:."""
         if uri.selector is not None:
             return self._fetch_at(uri, cache)
@@ -376,7 +376,7 @@ class LocalStore(Store):
             raise NotFound(f"{uri}: {p} does not exist")
         return p
 
-    def pin(self, uri: Uri, cache: LocalCache) -> Uri:
+    def pin(self, uri: Uri, cache: Cache) -> Uri:
         """Pin a committed local folder or file to its newest commit, or return uri if uncommitted."""
         if not self._is_versioned():
             if uri.selector is not None:
@@ -580,7 +580,7 @@ class LocalStore(Store):
             )
         return out
 
-    def put(self, uri: Uri, src: Path, cache: LocalCache) -> Entry:
+    def put(self, uri: Uri, src: Path, cache: Cache) -> Entry:
         """Atomically copy a local source file to the URI destination."""
         p = self.locate(uri)
         if not uri.segments:
@@ -613,7 +613,7 @@ class LocalStore(Store):
             raise StoreError(f"{uri}: cannot write {p}: {e.strerror or e}") from e
         return self._entry(uri, p)
 
-    def delete(self, uri: Uri, cache: LocalCache) -> None:
+    def delete(self, uri: Uri, cache: Cache) -> None:
         """Delete a local file, refusing folders."""
         p = self.locate(uri)
         if self._is_versioned() and (_in_meta(self._rel_key(uri)) or self._path_in_meta(p)):

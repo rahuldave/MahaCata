@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from provcat import Catalog, NotFound, ProvcatError, parse as parse_uri
-from provevi import EvidenceStore, ProveviError, SqliteStore, open_store, read_bundle_file
+from provevi import EvidenceStore, ProveviError, QueryableEvidenceStore, open_store, read_bundle_file
 from provevi.sqlite import spec_sha256
 
 from .access import RunScope, StubBroker
@@ -96,7 +96,7 @@ def make_child_run_id(
 
 
 def _read_candidate_response(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     run_id: str,
     row: dict[str, Any],
     *,
@@ -179,7 +179,7 @@ class DagRunExecutor(RunExecutor):
         *,
         catalog: Catalog | None = None,  # Catalog for staging inputs and committing bundles
         runs_root: str | Path | None = None,  # Root folder for per-run directories
-        store: EvidenceStore | None = None,  # Evidence store (SqliteStore enables gap-fill)
+        store: EvidenceStore | None = None,  # Evidence store (QueryableEvidenceStore enables gap-fill)
         mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
         bundle_scheme: str | None = None,  # Optional bundle scheme override
         policy: Any = None,  # Optional operator TelemetryPolicy or file path
@@ -652,7 +652,7 @@ class DagRunExecutor(RunExecutor):
 
                 # Provenance-native cross-sweep gap-fill keyed on current pinned asset/input/skill revisions.
                 reused: dict[str, Any] | None = None
-                if eff_skip and isinstance(eff_store, SqliteStore):
+                if eff_skip and isinstance(eff_store, QueryableEvidenceStore):
                     expected_inputs = tuple(
                         [
                             *((inp.uri, f"/input/{input_name(inp.uri, inp.name)}") for inp in all_inputs),
@@ -700,7 +700,7 @@ class DagRunExecutor(RunExecutor):
                     rid = reused["run_id"]
                     rfolder = (
                         _resolve_run_folder(eff_store, rid, eff_root, confine_to_root=explicit_root)
-                        if isinstance(eff_store, SqliteStore)
+                        if isinstance(eff_store, QueryableEvidenceStore)
                         else None
                     )
                     resp_path = _safe_response_path(rfolder)
@@ -764,8 +764,8 @@ class DagRunExecutor(RunExecutor):
                         elif src_uri is not None:
                             cat_cfg_ref = str(src_uri)
                     ev_store_ref = (
-                        f"sqlite:///{eff_store.path}"
-                        if isinstance(eff_store, SqliteStore)
+                        eff_store.storage_uri()
+                        if eff_store is not None and eff_store.storage_uri() is not None
                         else (spec.settings.store if isinstance(spec.settings.store, str) else None)
                     )
                     run_block: dict[str, Any] = {
@@ -953,7 +953,7 @@ class JudgeExecutor(RunExecutor):
 
     def __init__(
         self,
-        store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+        store: QueryableEvidenceStore,  # Writable SQLite evidence store receiving assessments
         *,
         run_ids: list[str] | tuple[str, ...],  # Target leaf run IDs to evaluate
         metric_name: str,  # Assessment metric name
@@ -1045,7 +1045,7 @@ class CodeJudge(JudgeExecutor):
 
     def __init__(
         self,
-        store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+        store: QueryableEvidenceStore,  # Writable SQLite evidence store receiving assessments
         *,
         evaluator: Callable[[str, dict[str, Any]], Any],  # Callable returning (score, rationale[, criteria]) or dict
         **kwargs: Any,  # Forwarded to JudgeExecutor.__init__
@@ -1226,7 +1226,7 @@ class RubricJudge(JudgeExecutor):
 
     def __init__(
         self,
-        store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+        store: QueryableEvidenceStore,  # Writable SQLite evidence store receiving assessments
         *,
         judge_spec: AgentSpec,  # AgentSpec template used for each LLM judge run
         org: str | None = None,  # Optional organization override for judge runs
@@ -1368,7 +1368,7 @@ class ReferenceJudge(JudgeExecutor):
 
     def __init__(
         self,
-        store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+        store: QueryableEvidenceStore,  # Writable SQLite evidence store receiving assessments
         *,
         reference_uri: str | None = None,  # Catalog URI (e.g. answer://...) holding the gold answer
         reference_text: str | None = None,  # Inline reference answer text (mutually exclusive with reference_uri)
@@ -1508,7 +1508,7 @@ class AgenticJudge(JudgeExecutor):
 
     def __init__(
         self,
-        store: SqliteStore,  # Writable SQLite evidence store receiving assessments
+        store: QueryableEvidenceStore,  # Writable SQLite evidence store receiving assessments
         *,
         judge_spec: AgentSpec,  # Tool-capable AgentSpec template used for each judge run
         stage_candidate_bundle: bool = True,  # Stage each candidate's pinned_bundle under /input/candidate when present
@@ -1617,7 +1617,7 @@ class EloJudge(JudgeExecutor):
 
     def __init__(
         self,
-        store: SqliteStore,  # Writable SQLite evidence store receiving pairwise votes
+        store: QueryableEvidenceStore,  # Writable SQLite evidence store receiving pairwise votes
         *,
         comparator: _PairwiseComparator | None = None,  # Optional deterministic pairwise comparator
         judge_spec: AgentSpec | None = None,  # Optional LLM pairwise judge AgentSpec

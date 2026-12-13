@@ -1,6 +1,6 @@
 """provcat: resolve, read and write catalog URIs, with a local cache."""
 
-from .cache import LocalCache
+from .cache import Cache, LocalCache
 from .catalog import Catalog, Snapshot
 from .config import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
 from .discover import ManifestDiscovery, discover_manifest_folders, discover_manifest_folders_detailed
@@ -12,6 +12,7 @@ from .uri import Selector, Uri, parse
 
 __all__ = [
     "AccessDenied",
+    "Cache",
     "Catalog",
     "CommitInfo",
     "ConfigError",

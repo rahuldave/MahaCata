@@ -22,7 +22,7 @@ from provevi import (
     LEVELS,
     Experiment,
     ProveviError,
-    SqliteStore,
+    QueryableEvidenceStore,
     delete_saved_filter,
     list_saved_filters as provevi_list_saved_filters,
     project_of_experiment,
@@ -37,7 +37,6 @@ from provevi.evals import (
     run_model_name as _run_model_name,
     summarize_eval_runs,
 )
-from provevi.sqlite import connect as sqlite_connect
 from provrun import ProvrunError, SweepSpec, build_sweep_dag, format_sweep_dag_mermaid, lint_sweep_spec
 from provrun.access import Grant
 from provrun.executors import _child_slug
@@ -544,21 +543,27 @@ def _clean_exp_query(raw: str | None) -> tuple[str | None, str | None]:
     return canonical, lookup
 
 
-def _require_evidence(request: Request) -> SqliteStore:
-    """Return the configured read-only SQLite evidence store or raise HTTP 503."""
-    store: SqliteStore | None = request.app.state.evidence_store
+def _require_evidence(request: Request) -> QueryableEvidenceStore:
+    """Return the configured read-only evidence store or raise HTTP 503."""
+    store: QueryableEvidenceStore | None = request.app.state.evidence_store
     if store is None:
         raise HTTPException(status_code=503, detail="evidence store is not configured")
     return store
 
 
-def _require_writable_evidence(request: Request) -> SqliteStore:
-    """Open the configured SQLite evidence store in writable mode or raise HTTP 503."""
+def _scrub_store_error(exc: Exception, store: QueryableEvidenceStore) -> str:
+    """Scrub local store paths from an error message when the store is file-backed."""
+    path = store.storage_path()
+    return _scrub_paths(str(exc), path, path.parent) if path is not None else str(exc)
+
+
+def _require_writable_evidence(request: Request) -> QueryableEvidenceStore:
+    """Open the configured evidence store in writable mode or raise HTTP 503."""
     ro = _require_evidence(request)
     try:
-        return SqliteStore(ro.path, create=True)
+        return ro.open_writable()
     except ProveviError as exc:  # pragma: no cover - defensive open failure
-        raise HTTPException(status_code=503, detail=_scrub_paths(str(exc), ro.path, ro.path.parent)) from exc
+        raise HTTPException(status_code=503, detail=_scrub_store_error(exc, ro)) from exc
 
 
 def _require_supervisor(request: Request) -> JobSupervisor:
@@ -569,31 +574,19 @@ def _require_supervisor(request: Request) -> JobSupervisor:
     return sup
 
 
-def _owning_run_ids_for_target(store: SqliteStore, target_kind: str, target_id: str) -> list[str]:
+def _owning_run_ids_for_target(store: QueryableEvidenceStore, target_kind: str, target_id: str) -> list[str]:
     """Return the run IDs that own a run or span assessment target."""
     if target_kind == "run":
         return [target_id]
-    conn = sqlite_connect(store.path, readonly=not store.create)
-    try:
-        rows = conn.execute("SELECT DISTINCT run_id FROM provevi_events WHERE span_id = ?", (target_id,)).fetchall()
-    finally:
-        conn.close()
-    return [str(r[0]) for r in rows if r[0]]
+    return store.runs_of_span(target_id)
 
 
-def _lookup_assessment_target(store: SqliteStore, assessment_id: str) -> tuple[str, str] | None:
+def _lookup_assessment_target(store: QueryableEvidenceStore, assessment_id: str) -> tuple[str, str] | None:
     """Return (target_kind, target_id) for assessment_id, or None if absent."""
-    conn = sqlite_connect(store.path, readonly=not store.create)
-    try:
-        row = conn.execute(
-            "SELECT target_kind, target_id FROM provevi_assessments WHERE id = ?", (assessment_id,)
-        ).fetchone()
-    finally:
-        conn.close()
-    return (str(row[0]), str(row[1])) if row is not None else None
+    return store.assessment_target(assessment_id)
 
 
-def _run_experiment_uris(store: SqliteStore, run_ids: list[str]) -> list[str]:
+def _run_experiment_uris(store: QueryableEvidenceStore, run_ids: list[str]) -> list[str]:
     """Collect distinct normalized experiment:// URIs referenced by the given run IDs."""
     seen: list[str] = []
     for rid in run_ids:
@@ -607,7 +600,7 @@ def _run_experiment_uris(store: SqliteStore, run_ids: list[str]) -> list[str]:
 
 
 def _collect_target_resources(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     *,
     run_ids: list[str] | tuple[str, ...] = (),
     experiment: str | None = None,
@@ -671,7 +664,7 @@ def _authorize_eval_target(
     principal: Principal,
     *,
     action: str,
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     run_ids: list[str] | tuple[str, ...] = (),
     experiment: str | None = None,
     app: str | None = None,
@@ -687,7 +680,7 @@ def _can_eval_target(
     principal: Principal,
     *,
     action: str,
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     run_ids: list[str] | tuple[str, ...] = (),
     experiment: str | None = None,
     app: str | None = None,
@@ -705,7 +698,7 @@ def _can_eval_target(
 def _filtered_elo(
     request: Request,
     principal: Principal,
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     *,
     experiment: str | None = None,
     group_by: str = "agent",
@@ -733,7 +726,7 @@ def _filtered_elo(
 def _filtered_summary(
     request: Request,
     principal: Principal,
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     *,
     org: str | None = None,
     domain: str | None = None,
@@ -795,7 +788,7 @@ def _try_open_catalog(request: Request, principal: Principal) -> Any:
 
 
 def _read_run_output_and_prompt(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     runs_root: Path | None,
     run_id: str,
     *,
@@ -859,7 +852,7 @@ def _read_run_output_and_prompt(
 
 
 def _read_payload_json(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     runs_root: Path | None,
     run_id: str,
     digest: str,
@@ -876,11 +869,28 @@ def _read_payload_json(
         except Exception:  # pragma: no cover - fallback to local payload
             raw = None
     if raw is None:
-        try:
-            rec = store.read_run(run_id, folder=(runs_root / run_id / "evidence") if runs_root else None)
-            raw = rec.payload_bytes(digest)
-        except Exception:  # pragma: no cover - fallback to local payload
-            raw = None
+        ev_folder: Path | None = None
+        allow_store_read = runs_root is None
+        if runs_root is not None:
+            if not run_id or "/" in run_id or "\\" in run_id or run_id in {".", ".."}:
+                return None
+            run_dir = runs_root / run_id
+            ev_dir = run_dir / "evidence"
+            if run_dir.is_symlink() or ev_dir.is_symlink():
+                return None
+            if ev_dir.is_dir():
+                if not ev_dir.resolve().is_relative_to(runs_root.resolve()):
+                    return None
+                ev_folder = ev_dir
+                allow_store_read = True
+            elif not run_dir.exists() and store.uses_external_payloads():
+                allow_store_read = True
+        if allow_store_read:
+            try:
+                rec = store.read_run(run_id, folder=ev_folder)
+                raw = rec.payload_bytes(digest)
+            except Exception:  # pragma: no cover - fallback to local payload
+                raw = None
     if raw is None:
         return None
     text = raw[: _MAX_SNIPPET_BYTES * 2].decode("utf-8", errors="replace")
@@ -893,7 +903,7 @@ def _read_payload_json(
 def _build_run_trace(
     request: Request,
     principal: Principal,
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     runs_root: Path | None,
     run_id: str,
     *,
@@ -1004,7 +1014,7 @@ def _build_run_trace(
 
 
 def _resolve_target_run_ids(
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     run_ids: list[str],
     experiment_lookup: str | None,
 ) -> list[str]:
@@ -1042,7 +1052,7 @@ def _resolve_target_run_ids(
 def _select_next_pair(
     request: Request,
     principal: Principal,
-    store: SqliteStore,
+    store: QueryableEvidenceStore,
     runs_root: Path | None,
     *,
     experiment_lookup: str | None,
@@ -1442,7 +1452,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 metadata=payload.metadata,
             )
         except ProveviError as exc:
-            raise HTTPException(status_code=400, detail=_scrub_paths(str(exc), store.path, store.path.parent)) from exc
+            raise HTTPException(status_code=400, detail=_scrub_store_error(exc, store)) from exc
         return {"assessment": row, "grant_id": grant.id}
 
     @router.delete("/assessments/{assessment_id}")
@@ -1567,7 +1577,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 created_by=principal.actor,
             )
         except ProveviError as exc:
-            raise HTTPException(status_code=400, detail=_scrub_paths(str(exc), store.path, store.path.parent)) from exc
+            raise HTTPException(status_code=400, detail=_scrub_store_error(exc, store)) from exc
         elo_exp = explicit_exp or (f"experiment://{vote['experiment_id']}" if vote.get("experiment_id") else None)
         elo = _filtered_elo(request, principal, store, experiment=elo_exp, action="evidence.read")
         return {"vote": vote, "elo": elo, "grant_id": grant.id}

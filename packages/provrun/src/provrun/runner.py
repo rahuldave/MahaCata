@@ -31,11 +31,9 @@ import contextlib
 import functools
 import hashlib
 import re
-import secrets
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,10 +47,17 @@ from provevi import (
     default_runs_root,
     read_profile_chain,
 )
-from provevi.profiles import _check_model_uri_preread
 from provevi.telemetry import TelemetryPolicy
 
-from .access import AccessDenied, Broker, Grant, ResourceBroker, RunScope, StubBroker, check_mcp_uri
+from .access import (
+    AccessDenied,
+    Broker,
+    Grant,
+    ResourceBroker,
+    RunScope,
+    StubBroker,
+    _ProfileBoundBroker as _ProfileBoundBroker,
+)
 from .backends import Backend, RunResult, load_backend
 from . import otel
 from .context import Bundle, RunContext, bundle_scope_for, check_segment, evidence_mode, new_run_id
@@ -60,7 +65,7 @@ from .errors import RunSettingError
 from .models import ModelResolver
 from .outputs import Artifact, Outputter
 from .resolve import ProvcatResolver, Resolver
-from .secrets import SecretError, SecretLease, SecretsManager
+from .secrets import SecretLease, SecretsManager
 from .spec import AgentSpec, RunFile
 from .stagers import LocalBindStager, Stager
 from .telemetry import Telemetry, load_policy
@@ -432,133 +437,6 @@ def _check_profile_model(
         raise RunSettingError(str(e)) from e
 
 
-class _ProfileBoundBroker(Broker):
-    """Per-run wrapper enforcing ProfilePolicy and SecretsManager ahead of a caller-supplied Broker."""
-
-    def __init__(
-        self,
-        inner: Broker,
-        profile: ProfilePolicy | None,
-        *,
-        secrets_manager: SecretsManager | None = None,
-    ) -> None:
-        self.inner = inner
-        self.profile = profile
-        self._secrets_manager = secrets_manager
-
-    @property
-    def secrets_manager(self) -> SecretsManager | None:
-        """Return the effective SecretsManager for this run."""
-        if self._secrets_manager is not None:
-            return self._secrets_manager
-        return self.inner.secrets_manager if isinstance(self.inner, ResourceBroker) else None
-
-    def _deny(self, uri: str, mode: str, reason: str) -> Grant:
-        """Build a profile_policy deny Grant."""
-        return Grant(f"grant-{secrets.token_hex(6)}", uri, mode, "deny", reason, None, "profile_policy")
-
-    def decide(self, ctx: RunContext | RunScope, uri: str, mode: str, purpose: str) -> Grant:
-        """Enforce MCP URI invariants and ProfilePolicy scheme/model pre-read rules before delegating to inner."""
-        try:
-            u = parse(uri)
-        except UriError as exc:
-            return self._deny(uri, mode, f"invalid URI: {exc}")
-        if u.scheme == "mcp":
-            mcp_err = check_mcp_uri(u, ctx, self.profile)
-            if mcp_err is not None:
-                return self._deny(uri, mode, mcp_err)
-        elif self.profile is not None:
-            try:
-                self.profile.check_uri_scheme(u.scheme)
-                if u.scheme == "model":
-                    _check_model_uri_preread(self.profile, uri)
-            except ProveviError as exc:
-                return self._deny(uri, mode, str(exc))
-        return self.inner.decide(ctx, uri, mode, purpose)
-
-    def authorize_tool(self, ctx: RunContext | RunScope, tool_name: str) -> Grant:
-        """Authorize a named tool against ProfilePolicy and inner broker."""
-        uri = f"tool://{tool_name}"
-        if self.profile is not None:
-            try:
-                self.profile.check_tool(tool_name)
-            except ProveviError as exc:
-                return self._deny(uri, "api", str(exc))
-        if isinstance(self.inner, ResourceBroker):
-            return self.inner.authorize_tool(ctx, tool_name)
-        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
-        return Grant(f"grant-{secrets.token_hex(6)}", uri, "api", "grant", "tool allowed", expires, "profile_policy")
-
-    def authorize_model(
-        self,
-        ctx: RunContext | RunScope,
-        model_ref: str,
-        *,
-        backend: str | None = None,
-        credential_ref: str | None = None,
-        resolved_model_id: str | None = None,
-        pinned_model_uri: str | None = None,
-    ) -> tuple[Grant, SecretLease | None]:
-        """Authorize model access and optional credential_ref lease through ProfilePolicy and SecretsManager."""
-        uri = model_ref if "://" in model_ref else f"model-id://{model_ref}"
-        if self.profile is not None:
-            try:
-                if backend is not None:
-                    self.profile.check_backend(backend)
-                self.profile.check_model(
-                    model_ref, resolved_model_id=resolved_model_id, pinned_model_uri=pinned_model_uri
-                )
-            except ProveviError as exc:
-                return self._deny(uri, "pinned_read", str(exc)), None
-        if isinstance(self.inner, ResourceBroker):
-            if self.inner.secrets_manager is not None or credential_ref is None:
-                return self.inner.authorize_model(
-                    ctx,
-                    model_ref,
-                    backend=backend,
-                    credential_ref=credential_ref,
-                    resolved_model_id=resolved_model_id,
-                    pinned_model_uri=pinned_model_uri,
-                )
-            inner_grant, _ = self.inner.authorize_model(
-                ctx,
-                model_ref,
-                backend=backend,
-                credential_ref=None,
-                resolved_model_id=resolved_model_id,
-                pinned_model_uri=pinned_model_uri,
-            )
-            if not inner_grant.granted:
-                return inner_grant, None
-        if credential_ref is not None:
-            sm = self.secrets_manager
-            if sm is None:
-                return self._deny(uri, "pinned_read", "no SecretsManager configured for credential_ref"), None
-            try:
-                lease = sm.resolve(credential_ref)
-            except SecretError as exc:
-                return self._deny(uri, "pinned_read", f"credential resolution failed: {exc}"), None
-            expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
-            return (
-                Grant(
-                    f"grant-{secrets.token_hex(6)}",
-                    uri,
-                    "pinned_read",
-                    "grant",
-                    "model and credential lease authorized",
-                    expires,
-                    "profile_policy",
-                    lease_id=lease.lease_id,
-                    lease_ref=lease.ref,
-                ),
-                lease,
-            )
-        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
-        return Grant(
-            f"grant-{secrets.token_hex(6)}", uri, "pinned_read", "grant", "model allowed", expires, "profile_policy"
-        ), None
-
-
 def _canon_uri(uri: str) -> str:
     """Canonicalize a URI string via provcat.parse(), falling back to stripped input."""
     try:
@@ -797,23 +675,20 @@ async def _run_agent(
             broker = StubBroker(default_allow, physical_schemes=catalog.stores.keys())
 
     if (
-        isinstance(broker, ResourceBroker)
-        and broker.secrets_manager is not None
+        broker.secrets_manager is not None
         and secrets_manager is not None
         and broker.secrets_manager is not secrets_manager
     ):
         raise RunSettingError("conflicting secrets_manager passed alongside broker.secrets_manager")
 
-    broker_profile: ProfilePolicy | None = (
-        broker.profile if (not broker_is_default and isinstance(broker, ResourceBroker)) else None
-    )
+    broker_profile: ProfilePolicy | None = broker.active_profile if not broker_is_default else None
     early_grants: list[tuple[Grant, str]] = []
     early_denied = False
     active_leases: list[SecretLease] = []
     extra_meta: dict[str, Any] = {}
     eff_profile: ProfilePolicy | None = profile
     if not broker_is_default and (eff_profile is not None or secrets_manager is not None):
-        broker = _ProfileBoundBroker(broker, eff_profile, secrets_manager=secrets_manager)
+        broker = broker.with_profile(eff_profile, secrets_manager=secrets_manager)
 
     try:
         # 0. Authorize and resolve project:// and app:// BEFORE profile_pin so apps inherit profile_pin and invariants.
@@ -834,8 +709,8 @@ async def _run_agent(
 
             def _authorize_derived_project(derived_uri: str) -> None:
                 """Authorize a derived project:// URI through the broker before reading it."""
-                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
-                    broker.allow.extend(_own_resource_uri(derived_uri))
+                if broker_is_default:
+                    broker.allow_uris(_own_resource_uri(derived_uri))
                 d_grant = _decide_early_uri_sync(broker, scope, derived_uri, "pinned_read", "project")
                 early_grants.append((d_grant, "project"))
                 if not d_grant.granted:
@@ -905,8 +780,8 @@ async def _run_agent(
                     if not visited_leaf:
                         visited_leaf = True
                         return
-                    if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
-                        broker.allow.extend(_own_resource_uri(canon))
+                    if broker_is_default:
+                        broker.allow_uris(_own_resource_uri(canon))
                     hop_grant = _decide_early_uri_sync(broker, scope, canon, "pinned_read", "profile")
                     early_grants.append((hop_grant, "profile"))
                     if not hop_grant.granted:
@@ -935,13 +810,7 @@ async def _run_agent(
             active_policies.append(broker_profile)
 
         if not early_denied and eff_profile is not None:
-            if broker_is_default and isinstance(broker, ResourceBroker):
-                broker.profile = eff_profile
-            elif not broker_is_default:
-                if isinstance(broker, _ProfileBoundBroker):
-                    broker.profile = eff_profile
-                else:
-                    broker = _ProfileBoundBroker(broker, eff_profile, secrets_manager=secrets_manager)
+            broker = broker.with_profile(eff_profile, secrets_manager=secrets_manager)
             if eff_profile.profile_sha256 is not None:
                 extra_meta["profile_sha256"] = eff_profile.profile_sha256
         elif not early_denied and broker_profile is not None and broker_profile.profile_sha256 is not None:
@@ -959,18 +828,11 @@ async def _run_agent(
             except ProveviError as e:
                 raise RunSettingError(str(e)) from e
             for tool_name in agent.tools:
-                if isinstance(broker, (ResourceBroker, _ProfileBoundBroker)):
-                    t_grant = broker.authorize_tool(scope, tool_name)
-                    if not t_grant.granted:
-                        early_grants.append((t_grant, "tool"))
-                        early_denied = True
-                        break
-                else:  # pragma: no cover - active_policies always wraps non-ResourceBroker in _ProfileBoundBroker
-                    for pol in active_policies:
-                        try:
-                            pol.check_tool(tool_name)
-                        except ProveviError as e:
-                            raise RunSettingError(str(e)) from e
+                t_grant = broker.authorize_tool(scope, tool_name)
+                if not t_grant.granted:
+                    early_grants.append((t_grant, "tool"))
+                    early_denied = True
+                    break
             if not early_denied and any(pol.bundle_required for pol in active_policies) and bundle_scheme is None:
                 raise RunSettingError("profile policy requires a catalog bundle_scheme")
             if not early_denied and not agent.model.startswith("model://"):
@@ -1045,9 +907,7 @@ async def _run_agent(
                                 resolved_model_str,
                                 pinned_model_uri=model_manifest.pinned_uri,
                             )
-                    if model_manifest.endpoint.credential_ref is not None and isinstance(
-                        broker, (ResourceBroker, _ProfileBoundBroker)
-                    ):
+                    if model_manifest.endpoint.credential_ref is not None:
                         cred_grant, lease = await _off_loop(
                             functools.partial(
                                 broker.authorize_model,
@@ -1157,8 +1017,8 @@ async def _run_agent(
                         extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
                     elif need_source_snapshot:
                         src_uri = resolved_code_manifest.source.pinned_source_uri()
-                        if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
-                            broker.allow.extend(_own_resource_uri(src_uri))
+                        if broker_is_default:
+                            broker.allow_uris(_own_resource_uri(src_uri))
                         src_grant = await _decide_early_uri(broker, scope, src_uri, "pinned_read", "code_source")
                         early_grants.append((src_grant, "code_source"))
                         if not src_grant.granted:
@@ -1280,12 +1140,12 @@ async def _run_agent(
         if not early_denied and experiment is None:
             if app_record is not None and app_record.app.default_experiment is not None:
                 experiment = app_record.app.default_experiment
-                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
-                    broker.allow.extend(_own_experiment(experiment))
+                if broker_is_default:
+                    broker.allow_uris(_own_experiment(experiment))
             elif project_record is not None and project_record.project.default_experiment is not None:
                 experiment = project_record.project.default_experiment
-                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
-                    broker.allow.extend(_own_experiment(experiment))
+                if broker_is_default:
+                    broker.allow_uris(_own_experiment(experiment))
             elif project_record is not None:
                 raise RunSettingError(
                     f"project {project_record.uri} has no default_experiment; "
@@ -1294,8 +1154,8 @@ async def _run_agent(
             elif catalog.resolver.handles("experiment"):
                 default_proj_uri = f"project://{org}/{domain}/{env}/default"
                 default_exp_uri = f"experiment://{org}/{domain}/{env}/default/default"
-                if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
-                    broker.allow.extend(_own_resource_uri(default_proj_uri))
+                if broker_is_default:
+                    broker.allow_uris(_own_resource_uri(default_proj_uri))
                 dp_grant = await _decide_early_uri(broker, scope, default_proj_uri, "pinned_read", "project")
                 early_grants.append((dp_grant, "project"))
                 if not dp_grant.granted:
@@ -1313,8 +1173,8 @@ async def _run_agent(
                         experiment = default_proj_rec.project.default_experiment or default_exp_uri
                     else:
                         experiment = default_exp_uri
-                    if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
-                        broker.allow.extend(_own_experiment(experiment))
+                    if broker_is_default:
+                        broker.allow_uris(_own_experiment(experiment))
 
         # 5. Authorize and pin experiment:// and verify parent_run.
         if early_denied:
@@ -1422,7 +1282,7 @@ async def _run_agent(
             raise error  # a cancel or an interrupt goes on after the run is recorded
         return outcome
     finally:
-        sm = getattr(broker, "secrets_manager", None)
+        sm = broker.secrets_manager
         if sm is not None:
             for lease in active_leases:
                 try:
@@ -1586,7 +1446,7 @@ def _check_parent(parent_run: str, store: EvidenceStore | None, runs_root: Path 
     from provevi import CannotReadBack, FileStore, ProveviError, RunNotFound
 
     # The file store writes each run under runs_root, so that is where to look.
-    if store is None or isinstance(store, FileStore):
+    if store is None or store.storage_uri() == "file":
         store = FileStore(runs_root if runs_root is not None else default_runs_root())
     try:
         store.read_run(parent_run)
