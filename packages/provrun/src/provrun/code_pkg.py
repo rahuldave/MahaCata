@@ -57,6 +57,11 @@ ALLOWED_CODE_SOURCE_SCHEMES: tuple[str, ...] = ("code+pkg", "code", "github", "h
 _GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z")
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}\Z|^[0-9a-f]{64}\Z")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_OCI_IMAGE_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?/)?"
+    r"[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?"
+    r"(?:@sha256:[0-9a-f]{64})?\Z"
+)
 _IMAGE_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}\Z")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _SKIP_TREE_DIRS = frozenset({".git", "__pycache__", ".venv", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
@@ -173,6 +178,22 @@ class LocalUvRuntime:
         return {"python": self.python, "entrypoint": list(self.entrypoint), "sandbox": self.sandbox}
 
 
+def _validate_oci_image_ref(raw: Any, *, field_name: str = "code.yaml runtime.container.image") -> str:
+    """Validate an OCI image reference and reject CLI flag injection, control chars, or traversal."""
+    img = raw.strip() if isinstance(raw, str) else ""
+    if (
+        not img
+        or img.startswith("-")
+        or ".." in img
+        or "//" in img
+        or ":@" in img
+        or img.endswith("/")
+        or not _OCI_IMAGE_RE.fullmatch(img)
+    ):
+        raise RunSettingError(f"{field_name} must be a valid image ref, not {raw!r}")
+    return img
+
+
 @dataclass(frozen=True)
 class ContainerRuntime:
     """Immutable OCI container runtime settings for staging and production."""
@@ -183,9 +204,7 @@ class ContainerRuntime:
     user: str = "1000:1000"  # Non-root UID:GID passed to the container runtime
 
     def __post_init__(self) -> None:
-        img = self.image.strip() if isinstance(self.image, str) else ""
-        if not img or "\x00" in img or any(ch.isspace() for ch in img):
-            raise RunSettingError(f"code.yaml runtime.container.image must be a valid image ref, not {self.image!r}")
+        img = _validate_oci_image_ref(self.image)
         ep = _check_entrypoint(self.entrypoint, field_name="runtime.container.entrypoint")
         att = self.attestation.strip().lower() if isinstance(self.attestation, str) else ""
         if att not in ATTESTATION_MODES:

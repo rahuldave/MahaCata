@@ -173,9 +173,12 @@ class RunSpec:
     code_dir: Path | None = None  # Resolved code package directory mounted read-only at /code
     code_manifest: Any = None  # Resolved CodeManifest for code+pkg:// execution
     code_dirty: bool = False  # True when running an unpinned local --code-dir in dev mode
+    runtime: str | None = None  # Effective execution runtime (bwrap, sandbox_exec, none, single_container)
+    network_mode: str = "none"  # Container network mode (none, internal, host)
     profile: Any = field(default=None, repr=False)  # Optional compiled ProfilePolicy enforced by worker runtimes
     session_id: str | None = None  # Optional multi-turn session ID forwarded to worker request
     parent_run: str | None = None  # Optional parent run ID forwarded to worker request
+    execution_id: str | None = None  # Optional orchestration execution ID propagated to container labels
 
 
 def _check_named_uri(value: Any, label: str, scheme: str, where: str) -> str:

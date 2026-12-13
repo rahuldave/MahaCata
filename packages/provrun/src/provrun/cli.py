@@ -66,14 +66,22 @@ def _dry_run_preflight(
     project: str | None,
     profile_pin: str | None,
     code_dir: str | None = None,
+    runtime: str | None = None,
 ) -> dict[str, Any]:
     """Validate RunFile and resolve model, code+pkg, prompt, input, skill, project, experiment and profile pins."""
     from provevi import ProveviError, read_experiment
 
     from .backends import load_backend
-    from .code_pkg import read_code_pkg, resolve_code_pkg_uri, resolve_local_sandbox
+    from .code_pkg import read_code_pkg, resolve_code_pkg_uri
+    from .docker_orchestrator import _validate_network_mode, extract_image_digest
     from .models import ModelResolver
-    from .runner import _resolve_project_and_app, input_name
+    from .runner import (
+        _normalize_runtime_name,
+        _parse_settings_runtime,
+        _resolve_project_and_app,
+        _select_code_runtime,
+        input_name,
+    )
 
     s = rf.settings
     eff_mode = evidence_mode(s.env, mode)
@@ -98,10 +106,29 @@ def _dry_run_preflight(
     mres = ModelResolver()
     model_manifest = None
     code_manifest = None
+    eff_runtime = _normalize_runtime_name(runtime)
+    settings_rt = _parse_settings_runtime(rf.agent.settings)
+    raw_net_mode = rf.agent.settings.get("network_mode", "none")
+    if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
+        raise RunSettingError(f"agent.settings['network_mode'] must be a non-empty string, got {raw_net_mode!r}")
+    eff_net_mode = _validate_network_mode(raw_net_mode)
+    if eff_mode == "strict" and eff_net_mode != "none" and not (profile_pin or s.profile_pin):
+        raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
     if code_pkg_uri is not None:
         code_manifest = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
-        resolve_local_sandbox(code_manifest, rf.agent.settings, mode=eff_mode)
+        eff_runtime = _select_code_runtime(
+            code_manifest, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
+        )
+        if eff_runtime == "single_container" and eff_mode == "strict":
+            assert code_manifest.container is not None
+            if extract_image_digest(code_manifest.container.image) is None:
+                raise RunSettingError(
+                    f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); "
+                    f"got {code_manifest.container.image!r}"
+                )
     elif code_dir is None:
+        if eff_runtime == "single_container" or settings_rt == "single_container":
+            raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
         model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode)
     instructions_pinned: str | None = None
     if rf.agent.instructions.startswith("prompt://"):
@@ -213,6 +240,21 @@ def _dry_run_preflight(
             "code_pin": code_manifest.pinned_uri if code_manifest is not None else None,
             "code_sha256": code_manifest.sha256 if code_manifest is not None else None,
             "code_dirty": code_dir is not None,
+            "runtime": eff_runtime,
+            "container_image": (
+                code_manifest.container.image
+                if code_manifest is not None
+                and code_manifest.container is not None
+                and eff_runtime == "single_container"
+                else None
+            ),
+            "image_digest": (
+                extract_image_digest(code_manifest.container.image)
+                if code_manifest is not None
+                and code_manifest.container is not None
+                and eff_runtime == "single_container"
+                else None
+            ),
             "prompt_pinned": prompt_pinned,
             "instructions_pinned": instructions_pinned,
             "inputs": resolved_inputs,
@@ -296,8 +338,10 @@ def cmd_run(args) -> int:
     """Execute the provr run subcommand through LocalProcessOrchestrator and print JSON."""
     import asyncio
 
+    from .code_pkg import read_code_pkg, resolve_code_pkg_uri
+    from .docker_orchestrator import LocalDockerOrchestrator, _validate_network_mode
     from .orchestrator import DagNodePlan, ExecutionPlan, RuntimeConfig
-    from .runner import run_file
+    from .runner import _normalize_runtime_name, _parse_settings_runtime, _select_code_runtime, run_file
     from .spec import RunFile
 
     rf = RunFile.load(args.runfile)
@@ -305,6 +349,7 @@ def cmd_run(args) -> int:
         rf = replace(rf, agent=replace(rf.agent, settings={**rf.agent.settings, "mock_response": args.mock_response}))
     catalog = Catalog.open(args.config, tenant=args.tenant)
     store_uri = _resolve_store_uri(args.store, rf.settings.store)
+    eff_runtime = _normalize_runtime_name(getattr(args, "runtime", None))
 
     if args.dry_run:
         store = None
@@ -327,11 +372,33 @@ def cmd_run(args) -> int:
             project=args.project,
             profile_pin=args.profile_pin,
             code_dir=args.code_dir,
+            runtime=eff_runtime,
         )
         print(json.dumps(summary, indent=2))
         return 0
 
-    orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs)
+    eff_mode = evidence_mode(rf.settings.env, args.mode)
+    code_pkg_uri = resolve_code_pkg_uri(
+        rf.agent.backend,
+        rf.agent.model,
+        rf.agent.settings,
+        has_code_dir=(args.code_dir is not None),
+    )
+    settings_rt = _parse_settings_runtime(rf.agent.settings)
+    resolved_rt = eff_runtime
+    plan_image: str | None = None
+    if code_pkg_uri is not None:
+        resolved_cm = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
+        resolved_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode)
+        if resolved_rt == "single_container" and resolved_cm.container is not None:
+            plan_image = resolved_cm.container.image
+    elif args.code_dir is None:
+        if eff_runtime == "single_container" or settings_rt == "single_container":
+            raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
+
+    use_docker_orch = (resolved_rt == "single_container" or settings_rt == "single_container") and not args.isolated
+    proc_orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs)
+    orch: Any = LocalDockerOrchestrator(proc_orch.store) if use_docker_orch else proc_orch
     node = DagNodePlan(
         node_id="single",
         setup_name=rf.agent.name,
@@ -363,13 +430,14 @@ def cmd_run(args) -> int:
                 "profile_pin": args.profile_pin,
                 "parent_run": args.parent_run,
                 "code_dir": str(args.code_dir) if args.code_dir is not None else None,
+                "runtime": eff_runtime,
             },
         )
 
         async def _run_sub() -> Any:
             """Submit and wait on an isolated single_run subprocess."""
-            handle = await orch.submit(plan)
-            return await orch.wait(handle)
+            handle = await proc_orch.submit(plan)
+            return await proc_orch.wait(handle)
 
         exec_out = asyncio.run(_run_sub())
         if exec_out.result is None:
@@ -388,16 +456,25 @@ def cmd_run(args) -> int:
         extra["profile_pin"] = args.profile_pin
     if args.code_dir is not None:
         extra["code_dir"] = str(args.code_dir)
+    if eff_runtime is not None:
+        extra["runtime"] = eff_runtime
+    plan_topology = "single_container" if use_docker_orch else "in_process"
+    raw_net = rf.agent.settings.get("network_mode", "none")
+    if not isinstance(raw_net, str) or not raw_net.strip():
+        raise RunSettingError(f"agent.settings['network_mode'] must be a non-empty string, got {raw_net!r}")
+    plan_net = _validate_network_mode(raw_net)
+    plan_payload: dict[str, Any] = {"mode": args.mode} if args.mode is not None else {}
     plan = ExecutionPlan(
         kind="single_run",
         run_settings=rf.settings,
         nodes=(node,),
-        runtime_config=RuntimeConfig(topology="in_process"),
+        runtime_config=RuntimeConfig(topology=plan_topology, image=plan_image, network_mode=plan_net),
         requested_by=rf.settings.actor,
+        payload=plan_payload,
     )
 
     async def _run_inproc() -> Any:
-        """Submit and wait on an in-process single_run execution."""
+        """Submit and wait on an in-process or single_container single_run execution."""
         exc_box: list[BaseException] = []
 
         async def _body() -> Any:
@@ -412,6 +489,7 @@ def cmd_run(args) -> int:
                     store=store,
                     policy=args.policy,
                     parent_run=args.parent_run,
+                    execution_id=plan.execution_id,
                     **extra,
                 )
             except BaseException as exc:
@@ -580,14 +658,24 @@ def cmd_executions(args) -> int:
         return 0
 
     if args.exec_cmd == "cancel":
-        handle = asyncio.run(orch.cancel(args.execution_id))
+        from .docker_orchestrator import LocalDockerOrchestrator
+
+        existing = asyncio.run(orch.status(args.execution_id))
+        target_orch: Any = (
+            LocalDockerOrchestrator(orch.store) if existing.orchestrator_name == LocalDockerOrchestrator.name else orch
+        )
+        handle = asyncio.run(target_orch.cancel(args.execution_id))
         if args.json:
             print(json.dumps(handle.to_dict(), indent=2))
         else:
             print(f"{handle.execution_id}: {handle.status}")
         return 0
 
-    reconciled = asyncio.run(orch.reconcile())
+    from .docker_orchestrator import LocalDockerOrchestrator
+
+    reconciled = list(asyncio.run(orch.reconcile()))
+    docker_orch = LocalDockerOrchestrator(orch.store)
+    reconciled.extend(asyncio.run(docker_orch.reconcile()))
     if args.json:
         print(json.dumps([h.to_dict() for h in reconciled], indent=2))
     else:
@@ -1456,6 +1544,11 @@ def main(
         "--code-dir",
         type=Path,
         help="dev-only local working tree directory for running an uncommitted code+pkg:// package",
+    )
+    r.add_argument(
+        "--runtime",
+        choices=["bwrap", "sandbox_exec", "none", "single_container", "docker"],
+        help="execution runtime for code+pkg:// runs (docker is an alias for single_container)",
     )
     r.set_defaults(fn=cmd_run)
 

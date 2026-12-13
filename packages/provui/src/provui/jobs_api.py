@@ -1117,31 +1117,64 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                         _assert_uri_confined(cat, p_uri)
             except ProvuiError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from None
-            from provrun.code_pkg import read_code_pkg, resolve_code_pkg_uri, resolve_local_sandbox
+            from provrun.code_pkg import read_code_pkg, resolve_code_pkg_uri
             from provrun.context import evidence_mode as _evidence_mode
+            from provrun.docker_orchestrator import _validate_network_mode, extract_image_digest
+            from provrun.runner import _parse_settings_runtime, _select_code_runtime
 
             code_pkg_uri = resolve_code_pkg_uri(rf.agent.backend, rf.agent.model, rf.agent.settings)
             eff_run_mode = _evidence_mode(rf.settings.env, None)
+            req_rt = _parse_settings_runtime(rf.agent.settings)
+            raw_net_mode = rf.agent.settings.get("network_mode", "none")
+            if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"agent.settings['network_mode'] must be a non-empty string, got {raw_net_mode!r}",
+                )
+            eff_net_mode = _validate_network_mode(raw_net_mode)
+            if eff_run_mode == "strict" and eff_net_mode != "none" and eff_profile_pin is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="strict mode requires a governance profile allowing network_mode != 'none'",
+                )
             resolved_cm = None
-            eff_code_sb: str | None = None
+            eff_code_rt: str | None = req_rt
             if code_pkg_uri is not None:
                 resolved_cm = read_code_pkg(cat, code_pkg_uri, mode=eff_run_mode)
-                eff_code_sb = resolve_local_sandbox(resolved_cm, rf.agent.settings, mode=eff_run_mode)
-                src_repo_uri = resolved_cm.source.repo
-                src_pinned_uri = resolved_cm.source.pinned_source_uri()
-                for src_u in dict.fromkeys((src_repo_uri, src_pinned_uri)):
-                    canon_src = _canonical_uri_str(src_u).split("?", 1)[0].rstrip("/") or _canonical_uri_str(src_u)
-                    src_grant = broker.decide_action(
-                        ActionRequest(principal=principal, action="catalog.read", resource=canon_src)
-                    )
-                    if not src_grant.granted:
-                        raise AccessForbiddenError(src_grant)
-                    try:
-                        _assert_uri_confined(cat, src_u)
-                    except ProvuiError as exc:
-                        raise HTTPException(status_code=403, detail=str(exc)) from None
-                if eff_run_mode == "strict" and eff_code_sb is not None:
-                    if eff_code_sb == "none":
+                eff_code_rt = _select_code_runtime(
+                    resolved_cm, rf.agent.settings, explicit_runtime=req_rt, mode=eff_run_mode
+                )
+                if eff_code_rt == "single_container" and eff_run_mode == "strict":
+                    assert resolved_cm.container is not None
+                    if extract_image_digest(resolved_cm.container.image) is None:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                "strict mode requires a SHA-256 digest-pinned container image (@sha256:...); "
+                                f"got {resolved_cm.container.image!r}"
+                            ),
+                        )
+                need_src_read = (
+                    eff_code_rt != "single_container"
+                    or resolved_cm.container is None
+                    or resolved_cm.container.attestation == "mounted_source"
+                )
+                if need_src_read:
+                    src_repo_uri = resolved_cm.source.repo
+                    src_pinned_uri = resolved_cm.source.pinned_source_uri()
+                    for src_u in dict.fromkeys((src_repo_uri, src_pinned_uri)):
+                        canon_src = _canonical_uri_str(src_u).split("?", 1)[0].rstrip("/") or _canonical_uri_str(src_u)
+                        src_grant = broker.decide_action(
+                            ActionRequest(principal=principal, action="catalog.read", resource=canon_src)
+                        )
+                        if not src_grant.granted:
+                            raise AccessForbiddenError(src_grant)
+                        try:
+                            _assert_uri_confined(cat, src_u)
+                        except ProvuiError as exc:
+                            raise HTTPException(status_code=403, detail=str(exc)) from None
+                if eff_run_mode == "strict" and eff_code_rt in ("bwrap", "sandbox_exec", "none"):
+                    if eff_code_rt == "none":
                         raise HTTPException(
                             status_code=400,
                             detail="sandbox='none' is dev-only and forbidden in strict mode",
@@ -1150,10 +1183,15 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                         raise HTTPException(
                             status_code=400,
                             detail=(
-                                f"local_uv runtime ({eff_code_sb!r}) is not allowed in strict mode without explicit "
+                                f"local_uv runtime ({eff_code_rt!r}) is not allowed in strict mode without explicit "
                                 "profile execution.allowed_runtimes; use a digest-pinned container runtime"
                             ),
                         )
+            elif req_rt == "single_container":
+                raise HTTPException(
+                    status_code=400,
+                    detail="runtime='single_container' requires a code+pkg:// manifest",
+                )
             elif rf.agent.backend == "workflow":
                 if rf.agent.model.startswith("model://"):
                     if "workflow" in rf.agent.settings:
@@ -1195,24 +1233,31 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 )
                 pol.check_backend(rf.agent.backend)
                 pol.check_limits(rf.agent.limits)
+                pol.check_network_mode(eff_net_mode)
                 if code_pkg_uri is not None:
                     assert resolved_cm is not None
                     pol.check_code_pkg(code_pkg_uri, dirty=False)
-                    if eff_run_mode == "strict" and eff_code_sb is not None and eff_code_sb not in pol.allowed_runtimes:
+                    if (
+                        eff_run_mode == "strict"
+                        and eff_code_rt in ("bwrap", "sandbox_exec", "none")
+                        and eff_code_rt not in pol.allowed_runtimes
+                    ):
                         raise HTTPException(
                             status_code=400,
                             detail=(
-                                f"local_uv runtime ({eff_code_sb!r}) is not allowed in strict mode without explicit "
+                                f"local_uv runtime ({eff_code_rt!r}) is not allowed in strict mode without explicit "
                                 "profile execution.allowed_runtimes; use a digest-pinned container runtime"
                             ),
                         )
                     pol.check_code_pkg(
                         resolved_cm.pinned_uri,
                         dirty=False,
-                        runtime=eff_code_sb,
+                        runtime=eff_code_rt,
                         image=resolved_cm.container.image if resolved_cm.container is not None else None,
                     )
-                elif rf.agent.backend == "workflow":
+                elif eff_code_rt is not None:
+                    pol.check_code_pkg(runtime=eff_code_rt)
+                if code_pkg_uri is None and rf.agent.backend == "workflow":
                     from provrun.backends.workflow import resolve_workflow_name
 
                     if rf.agent.model.startswith("model://"):

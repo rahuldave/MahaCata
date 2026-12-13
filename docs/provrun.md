@@ -103,6 +103,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | `--executions-db PATH` | Path to the sibling `executions.db` registry. Defaults to `PROVEVI_EXECUTIONS_DB`, alongside the SQLite evidence store, or under the runs root. |
 | `--isolated` | Runs the execution in an isolated subprocess worker with an allowlisted environment that strips ambient credentials. |
 | `--code-dir DIR` | Dev-only local directory override for a `code+pkg://` worker. Marks the run `code_dirty: true`, records `code_tree_sha256`, and fails in `strict` mode. |
+| `--runtime NAME` | Selects the `code+pkg://` execution runtime: `bwrap`, `sandbox_exec`, `none`, `single_container`, or `docker` (alias for `single_container`). |
 
 `provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--project`, `--app`, `--profile-pin`, `--no-skip-existing`, `--max-parallel N`, `--executions-db PATH` and `--isolated` after the sweep file. `--max-parallel` bounds concurrent cells inside each topological wavefront (default `1`). `--profile-pin` is recorded on both the coordinator run and every cell run. A 5-segment `--app` URI auto-resolves its parent project the same way as `provr run`. The command prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
 
@@ -128,10 +129,11 @@ When `agent.model` or `agent.settings["code_pkg"]` names a `code+pkg://` URI, `W
 
 - `ensure_uv_venv()` caches dependencies per `<python_abi>-<lockfile_sha256>` with `uv sync --frozen --no-install-project` and sets `PYTHONPATH=/code/src:/code`, so two commits sharing one lockfile never collide.
 - On Linux, `bwrap` mounts `/code`, `/input`, and `/skills` read-only, mounts `/output` and `/scratch` read-write, and runs with `--unshare-user --unshare-net --unshare-pid --die-with-parent --clearenv`. On macOS, `sandbox-exec` denies network access and restricts writes to `/output`, `/scratch`, and the worker event file.
+- For hardened OCI containers (`--runtime docker` or `runtime="single_container"`), `LocalDockerOrchestrator` and `run_container_worker()` launch each worker with `--rm`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit`, a numeric non-root `--user`, and `--network=none` by default. They bind `/input` and `/skills` read-only (plus `/code` for `attestation: mounted_source`), `/output` and `/scratch` read-write, and `/run/provrun-events/events.ndjson` as a single file. Labels (`com.mahacata.managed=true`, `com.mahacata.execution_id`, `com.mahacata.run_id`) support `cancel()` and `reconcile()`. In `strict` mode, the container image must be digest-pinned (`image@sha256:...`) and pass `mounted_source`, `cosign`, or `slsa` attestation verification.
 - `write_worker_request()` writes `/input/_request.json` read-only before launch. `TraceImporter` tails `PROVRUN_EVENTS_OUT` live, authorizes each reported tool step through the run broker and `ProfilePolicy`, and records imported events with `confidence="parsed"`.
 - `collect_worker_output()` rejects symlinks, enforces strict JSON (no `NaN` or `Infinity`), and checks `agent.output_schema` before `Outputter.collect()` seals the run bundle.
 
-Running the seeded `benefits-v1` package from `examples/benefits_navigator/` inside `bwrap` prints:
+Both `examples/benefits_navigator/` and `examples/financial_analysis/` include `code.yaml` manifests and non-root `Dockerfile` definitions runnable under either `bwrap` or `--runtime docker`. Running the seeded `benefits-v1` package from `examples/benefits_navigator/` inside `bwrap` prints:
 
 ```json
 {
@@ -767,4 +769,4 @@ If the store for bundles is an unrooted `file` store (or a rooted `file` store w
 | The scan finds a patch only on a library that was loaded when the run started. `provr run` starts with no backend loaded. So a library that is loaded during the run, and patched by an import hook as it loads, is not found. Only MLflow's patches are found then, by their marks. | Load the backend's libraries before the run, in a program that calls provrun, or use a container. |
 | A warning from a step that runs in a thread names Python's thread code as its place, not provrun. A filter on the warning's module does not match it. | Filter provrun's warnings by their text. Each one starts with `provrun:`. |
 | After a run, MLflow's autolog and tracing stay off for the rest of the process. | Turn them on again after the run, if the program needs them. |
-| Only the in-process backends exist. | Docker and Foundry backends are planned. See [provrun-plan.md](provrun-plan.md). |
+| Only local (`in_process`, `subprocess`, `bwrap`/`sandbox-exec`) and single-container Docker (`--runtime docker`) runtimes exist today. | Multi-container Compose and remote backends are planned. See [provrun-plan.md](provrun-plan.md). |
