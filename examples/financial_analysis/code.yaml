@@ -1,0 +1,20 @@
+api_version: provrun.code/v1
+kind: workflow
+name: financial-analysis-v1
+description: Deterministic annual report extraction and financial ratio calculation over staged filings
+source:
+  repo: code+pkg://acme/finance/dev/financial-analysis-v1
+  commit: "0000000000000000000000000000000000000000"
+  subdir: .
+  lockfile: ""
+runtime:
+  local_uv:
+    python: ">=3.11"
+    entrypoint: ["python", "-m", "worker"]
+    sandbox: bwrap
+  container:
+    image: mahacata/financial-analysis-worker:local
+    entrypoint: ["python", "-m", "worker"]
+    attestation: mounted_source
+    user: "1000:1000"
+wire_protocol: provrun-worker-v1

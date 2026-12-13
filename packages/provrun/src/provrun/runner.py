@@ -128,6 +128,71 @@ def input_name(uri: str, given: str | None) -> str:
     return u.segments[-1] if u.segments else u.authority
 
 
+_CODE_RUNTIMES: tuple[str, ...] = ("bwrap", "sandbox_exec", "none", "single_container")
+
+
+def _normalize_runtime_name(runtime: str | None) -> str | None:
+    """Normalize runtime aliases such as ``'docker'`` to ``'single_container'``."""
+    if runtime is None:
+        return None
+    clean = runtime.strip()
+    if clean.lower() == "docker":
+        return "single_container"
+    return clean
+
+
+def _parse_settings_runtime(settings: dict[str, Any]) -> str | None:
+    """Validate optional ``agent.settings['runtime']`` and normalize aliases."""
+    if "runtime" not in settings or settings["runtime"] is None:
+        return None
+    raw = settings["runtime"]
+    if not isinstance(raw, str) or not raw.strip():
+        raise RunSettingError(f"agent.settings['runtime'] must be a non-empty string, got {raw!r}")
+    norm = _normalize_runtime_name(raw)
+    assert norm is not None
+    if norm not in _CODE_RUNTIMES:
+        raise RunSettingError(f"agent.settings['runtime'] must be one of {(*_CODE_RUNTIMES, 'docker')}, got {raw!r}")
+    return norm
+
+
+def _select_code_runtime(
+    manifest: Any,
+    settings: dict[str, Any],
+    *,
+    explicit_runtime: str | None,
+    mode: str,
+) -> str:
+    """Select the effective code+pkg:// runtime (local sandbox or ``single_container``)."""
+    from .code_pkg import resolve_local_sandbox
+
+    settings_rt = _parse_settings_runtime(settings)
+    if explicit_runtime is not None and settings_rt is not None and explicit_runtime != settings_rt:
+        raise RunSettingError(
+            f"explicit runtime ({explicit_runtime!r}) conflicts with agent.settings['runtime'] ({settings_rt!r})"
+        )
+    requested_rt = explicit_runtime or settings_rt
+
+    if requested_rt == "single_container":
+        if manifest.container is None:
+            raise RunSettingError(f"code package {manifest.name!r} has no runtime.container section")
+        return "single_container"
+    if requested_rt is not None:
+        sb = resolve_local_sandbox(manifest, settings, mode=mode)
+        if sb is None:
+            raise RunSettingError(
+                f"code package {manifest.name!r} has no runtime.local_uv section for runtime {requested_rt!r}"
+            )
+        if requested_rt != sb:
+            raise RunSettingError(f"explicit runtime ({requested_rt!r}) conflicts with resolved code runtime ({sb!r})")
+        return sb
+    if manifest.local_uv is not None and (mode == "lenient" or manifest.container is None):
+        sb = resolve_local_sandbox(manifest, settings, mode=mode)
+        assert sb is not None
+        return sb
+    assert manifest.container is not None
+    return "single_container"
+
+
 async def run_agent(
     agent: AgentSpec,  # The agent to run
     *,
@@ -168,6 +233,7 @@ async def run_agent(
     code_pin: str | None = None,  # Optional pinned code+pkg:// URI recorded on run_created
     image_digest: str | None = None,  # Optional OCI image digest recorded on run_created
     code_dir: str | Path | None = None,  # Optional dev-only local code directory for code+pkg:// worker runs
+    execution_id: str | None = None,  # Optional orchestration execution ID propagated to container labels
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -301,6 +367,7 @@ async def run_agent(
                 code_pin=code_pin,
                 image_digest=image_digest,
                 code_dir=code_dir,
+                execution_id=execution_id,
             )
     finally:
         if tel.routes is not None:
@@ -663,6 +730,7 @@ async def _run_agent(
     code_pin: str | None = None,
     image_digest: str | None = None,
     code_dir: str | Path | None = None,
+    execution_id: str | None = None,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -680,10 +748,12 @@ async def _run_agent(
         raise RunSettingError(f"profile.profile_pin {profile.profile_pin!r} does not match profile_pin {profile_pin!r}")
 
     eff_mode = evidence_mode(env, mode)
+    norm_runtime = _normalize_runtime_name(runtime)
     run_id = run_id if run_id is not None else new_run_id()
     scope = RunScope(run_id, org, domain, env, actor)
 
-    from .code_pkg import resolve_code_pkg_uri, resolve_local_sandbox
+    from .code_pkg import resolve_code_pkg_uri
+    from .docker_orchestrator import _validate_network_mode, extract_image_digest
 
     code_pkg_uri = resolve_code_pkg_uri(
         agent.backend,
@@ -1030,6 +1100,7 @@ async def _run_agent(
         resolved_code_manifest: Any = None
         resolved_code_dir: Path | None = None
         eff_code_runtime: str | None = None
+        eff_network_mode = "none"
         is_code_dirty = code_dir is not None
         if not early_denied and (code_pkg_uri is not None or code_dir is not None):
             from .code_pkg import hash_code_tree, parse_code_manifest, read_code_pkg
@@ -1045,7 +1116,12 @@ async def _run_agent(
                     resolved_code_manifest = await _off_loop(
                         functools.partial(read_code_pkg, catalog, code_pkg_uri, mode=eff_mode)
                     )
-                    eff_code_runtime = resolve_local_sandbox(resolved_code_manifest, agent.settings, mode=eff_mode)
+                    eff_code_runtime = _select_code_runtime(
+                        resolved_code_manifest,
+                        agent.settings,
+                        explicit_runtime=norm_runtime,
+                        mode=eff_mode,
+                    )
                     for pol in active_policies:
                         try:
                             pol.check_code_pkg(
@@ -1063,14 +1139,23 @@ async def _run_agent(
                     extra_meta["code_uri"] = resolved_code_manifest.uri
                     extra_meta["code_pin"] = resolved_code_manifest.pinned_uri
                     extra_meta["code_sha256"] = resolved_code_manifest.sha256
-                    if eff_code_runtime is not None and runtime is None:
-                        extra_meta.setdefault("runtime", eff_code_runtime)
+                    extra_meta["runtime"] = eff_code_runtime
+                    if eff_code_runtime == "single_container" and resolved_code_manifest.container is not None:
+                        extra_meta["container_image"] = resolved_code_manifest.container.image
+                        extracted_digest = extract_image_digest(resolved_code_manifest.container.image)
+                        if extracted_digest:
+                            extra_meta["image_digest"] = extracted_digest
+                    need_source_snapshot = (
+                        eff_code_runtime != "single_container"
+                        or resolved_code_manifest.container is None
+                        or resolved_code_manifest.container.attestation == "mounted_source"
+                    )
                     if is_code_dirty:
                         assert code_dir is not None
                         resolved_code_dir = Path(code_dir).expanduser().resolve()
                         extra_meta["code_dirty"] = True
                         extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
-                    else:
+                    elif need_source_snapshot:
                         src_uri = resolved_code_manifest.source.pinned_source_uri()
                         if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
                             broker.allow.extend(_own_resource_uri(src_uri))
@@ -1103,7 +1188,12 @@ async def _run_agent(
                     raw_manifest_doc,
                     sha256=hashlib.sha256(raw_manifest_bytes).hexdigest(),
                 )
-                eff_code_runtime = resolve_local_sandbox(resolved_code_manifest, agent.settings, mode=eff_mode)
+                eff_code_runtime = _select_code_runtime(
+                    resolved_code_manifest,
+                    agent.settings,
+                    explicit_runtime=norm_runtime,
+                    mode=eff_mode,
+                )
                 for pol in active_policies:
                     try:
                         pol.check_code_pkg(
@@ -1121,8 +1211,31 @@ async def _run_agent(
                 extra_meta["code_dirty"] = True
                 extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
                 extra_meta["code_sha256"] = resolved_code_manifest.sha256
-                if eff_code_runtime is not None and runtime is None:
-                    extra_meta.setdefault("runtime", eff_code_runtime)
+                extra_meta["runtime"] = eff_code_runtime
+                if eff_code_runtime == "single_container" and resolved_code_manifest.container is not None:
+                    extra_meta["container_image"] = resolved_code_manifest.container.image
+                    extracted_digest = extract_image_digest(resolved_code_manifest.container.image)
+                    if extracted_digest:
+                        extra_meta["image_digest"] = extracted_digest
+
+        raw_net_mode = agent.settings.get("network_mode", "none")
+        if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
+            raise RunSettingError(f"agent.settings['network_mode'] must be a non-empty string, got {raw_net_mode!r}")
+        eff_network_mode = _validate_network_mode(raw_net_mode)
+        if eff_mode == "strict" and eff_network_mode != "none" and not active_policies:
+            raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
+        for pol in active_policies:
+            _validate_network_mode(eff_network_mode, profile=pol)
+
+        settings_runtime = _parse_settings_runtime(agent.settings)
+        if (
+            code_pkg_uri is None
+            and code_dir is None
+            and code_pin is None
+            and image_digest is None
+            and (norm_runtime == "single_container" or settings_runtime == "single_container")
+        ):
+            raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
 
         if run_kind != "agent":
             extra_meta["run_kind"] = run_kind
@@ -1138,17 +1251,13 @@ async def _run_agent(
             extra_meta["surface"] = surface
         if session_id is not None:
             extra_meta["session_id"] = session_id
-        if runtime is not None:
-            if eff_code_runtime is not None and runtime != eff_code_runtime:
-                raise RunSettingError(
-                    f"explicit runtime ({runtime!r}) conflicts with resolved code runtime ({eff_code_runtime!r})"
-                )
+        if norm_runtime is not None:
             for pol in active_policies:
                 try:
-                    pol.check_code_pkg(runtime=runtime)
+                    pol.check_code_pkg(runtime=norm_runtime)
                 except ProveviError as e:
                     raise RunSettingError(str(e)) from e
-            extra_meta["runtime"] = runtime
+            extra_meta["runtime"] = norm_runtime
         if code_pin is not None:
             if "code_pin" in extra_meta and extra_meta["code_pin"] != code_pin:
                 raise RunSettingError(
@@ -1156,6 +1265,15 @@ async def _run_agent(
                 )
             extra_meta["code_pin"] = code_pin
         if image_digest is not None:
+            if eff_code_runtime == "single_container" and "image_digest" not in extra_meta:
+                raise RunSettingError(
+                    "explicit image_digest cannot be set when the container image is not SHA-256 digest-pinned"
+                )
+            if "image_digest" in extra_meta and extra_meta["image_digest"] != image_digest:
+                raise RunSettingError(
+                    f"explicit image_digest ({image_digest!r}) conflicts with container image digest "
+                    f"({extra_meta['image_digest']!r})"
+                )
             extra_meta["image_digest"] = image_digest
 
         # 4b. Resolve experiment: explicit -> app default -> project default -> default project/experiment.
@@ -1291,9 +1409,12 @@ async def _run_agent(
                 code_manifest=resolved_code_manifest,
                 code_dir=resolved_code_dir,
                 code_dirty=is_code_dirty,
+                runtime=eff_code_runtime or norm_runtime,
+                network_mode=eff_network_mode,
                 profile=eff_policy_for_run,
                 session_id=session_id,
                 parent_run=parent_run,
+                execution_id=execution_id,
             )
             if error is not None:
                 root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
@@ -1544,9 +1665,12 @@ async def _steps(
     code_manifest: Any = None,
     code_dir: Path | None = None,
     code_dirty: bool = False,
+    runtime: str | None = None,
+    network_mode: str = "none",
     profile: ProfilePolicy | None = None,
     session_id: str | None = None,
     parent_run: str | None = None,
+    execution_id: str | None = None,
 ) -> tuple[RunOutcome, BaseException | None]:
     """Run staging, backend execution, verification, output collection, and run sealing."""
     stager = stager or LocalBindStager()
@@ -1569,9 +1693,12 @@ async def _steps(
             run.code_manifest = code_manifest
             run.code_dir = code_dir
             run.code_dirty = code_dirty
+        run.runtime = runtime
+        run.network_mode = network_mode
         run.profile = profile
         run.session_id = session_id
         run.parent_run = parent_run
+        run.execution_id = execution_id
         if skill_snapshots:
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
         outcome.result = await backend.run(ctx, agent, run)

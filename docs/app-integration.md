@@ -11,7 +11,7 @@ Every user interaction executes inside an isolated MahaCata worker, inherits the
 An external application connects to MahaCata through four pieces.
 
 1. **Governance nouns in the catalog** define what the application is allowed to run. A 4-segment `project://` owns one or more `experiment://` folders, a 5-segment `app://` declares lifecycle status, allowed access surfaces (`react_app`, `api`, `cli`), linked experiments and a committed `profile://` pin.
-2. **A cataloged code package (`code+pkg://`)** runs isolated under `provrun`. Each package stores a `code.yaml` manifest in the catalog pinning its source commit and runtime. `WorkflowBackend` (`backend: workflow`) launches the package inside a Linux `bwrap` or macOS `sandbox-exec` sandbox with a cached `uv` environment, passes `/input/_request.json`, imports `provrun-worker-v1` NDJSON events into `provevi` (`confidence="parsed"`), and checks every reported tool step against `ProfilePolicy`. Worker code imports zero MahaCata packages.
+2. **A cataloged code package (`code+pkg://`)** runs isolated under `provrun`. Each package stores a `code.yaml` manifest in the catalog pinning its source commit and runtime. `WorkflowBackend` (`backend: workflow`) launches the package inside a Linux `bwrap` or macOS `sandbox-exec` sandbox with a cached `uv` environment, or inside a hardened OCI container through `LocalDockerOrchestrator` (`--runtime docker`). It passes `/input/_request.json`, imports `provrun-worker-v1` NDJSON events into `provevi` (`confidence="parsed"`), and checks every reported tool step against `ProfilePolicy`. Worker code imports zero MahaCata packages.
 3. **A thin stateless adapter** calls `provui` exclusively through `provclient.AsyncPlatformClient` (or `PlatformClient`). It authenticates callers against `POST /auth/token`, submits runs to `POST /api/v1/runs` with `app`, `surface`, `session_id` and `parent_run`, streams SSE progress, downloads `/output/response.json` and checks integrity via `verify_run(require_bundle=True)`.
 4. **Evidence and multi-turn history** live solely in MahaCata's SQLite evidence store (`provevi` Schema v8) and committed `run://` catalog bundles. The external app keeps no shadow database.
 
@@ -26,7 +26,7 @@ An external application connects to MahaCata through four pieces.
 | Online staging experiment | `experiment://acme/benefits/staging/navigator/online-staging` |
 | Canary experiment | `experiment://acme/benefits/staging/navigator/canary-staging` |
 | Governance profile | `profile://acme/benefits/staging/navigator-app` (inherits `base-app`) |
-| Code package | `code+pkg://acme/benefits/staging/benefits-v1` (`provrun-worker-v1` in `bwrap`) |
+| Code package | `code+pkg://acme/benefits/staging/benefits-v1` (`provrun-worker-v1` in `bwrap` or hardened Docker) |
 
 ### Bootstrap and run locally
 

@@ -1,0 +1,1169 @@
+"""Single-container Docker runtime and ``LocalDockerOrchestrator`` over ``provrun-worker-v1``.
+
+Runs ``code+pkg://`` packages inside hardened OCI containers with read-only
+root filesystems, dropped capabilities, non-root users, and ``--network=none``
+by default. Enforces immutable ``image@sha256:...`` digest pins and source
+attestation (``mounted_source``, ``cosign``, or ``slsa``) in ``strict`` mode.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from provevi import ProfilePolicy, ProveviError
+
+from .code_pkg import CodeManifest, _validate_oci_image_ref
+from .context import evidence_mode
+from .errors import ProvrunError, RunSettingError
+from .orchestrator import (
+    _NEVER_FORWARD_ENV_KEYS,
+    _QUEUED_RECONCILE_GRACE_SECONDS,
+    TERMINAL_EXECUTION_STATUSES,
+    ExecutionHandle,
+    ExecutionOutcome,
+    ExecutionPlan,
+    ExecutionStore,
+    Orchestrator,
+    SqliteExecutionStore,
+    _extract_run_ids,
+    _utc_now,
+    default_executions_db,
+)
+from .sandbox_uv import _BLOCKED_EXTRA_ENV, WorkerRunResult, _pythonpath_entries
+from .secrets import SecretLease, SecretsManager, default_secrets_manager
+from .worker_protocol import (
+    TraceImporter,
+    WorkerRequest,
+    collect_worker_output,
+    write_worker_request,
+)
+
+if TYPE_CHECKING:
+    from .context import RunContext
+    from .spec import RunSpec
+
+__all__ = [
+    "DOCKER_LABEL_EXECUTION_ID",
+    "DOCKER_LABEL_MANAGED",
+    "DOCKER_LABEL_RUN_ID",
+    "DOCKER_NETWORK_MODES",
+    "DockerProbeResult",
+    "LocalDockerOrchestrator",
+    "build_docker_run_command",
+    "extract_image_digest",
+    "probe_docker",
+    "run_container_worker",
+    "verify_container_attestation",
+]
+
+DOCKER_LABEL_EXECUTION_ID = "com.mahacata.execution_id"
+DOCKER_LABEL_RUN_ID = "com.mahacata.run_id"
+DOCKER_LABEL_MANAGED = "com.mahacata.managed"
+DOCKER_NETWORK_MODES: tuple[str, ...] = ("none", "internal", "host")
+
+_IMAGE_DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})\Z")
+_UID_GID_RE = re.compile(r"^([0-9]+):([0-9]+)\Z")
+_CONTAINER_NAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_CONTAINER_NAME_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_LABEL_ID_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_MEMORY_LIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[bBkKmMgG]?\Z")
+_CPU_LIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+_RESERVED_CONTAINER_ENV = (
+    frozenset(_BLOCKED_EXTRA_ENV) | frozenset(_NEVER_FORWARD_ENV_KEYS) | frozenset({"PYTHONPATH", "PYTHONHOME"})
+)
+_NETWORK_ORDER: dict[str, int] = {"none": 0, "internal": 1, "host": 2}
+_DEFAULT_CONTAINER_TIMEOUT = 120.0
+_DEFAULT_PIDS_LIMIT = 256
+
+
+@dataclass(frozen=True)
+class DockerProbeResult:
+    """Result of probing the local Docker daemon."""
+
+    ok: bool  # True when the Docker CLI and daemon respond to docker info
+    binary: str | None = None  # Resolved path to the docker binary if found
+    version: str | None = None  # Docker daemon server version when reachable
+    error: str | None = None  # Failure reason when ok is False
+    remediation: str | None = None  # Actionable steps for the operator
+
+
+def extract_image_digest(
+    image: str,  # OCI image reference (for example ghcr.io/acme/worker@sha256:...)
+) -> str | None:  # Digest string shaped sha256:<64 hex>, or None if unpinned or invalid
+    """Extract the trailing ``sha256:<64 hex>`` digest from a validated OCI image reference."""
+    try:
+        clean = _validate_oci_image_ref(image, field_name="container image")
+    except RunSettingError:
+        return None
+    match = _IMAGE_DIGEST_RE.search(clean)
+    return match.group(1) if match else None
+
+
+def _validate_container_user(user: str, *, mode: str) -> str:
+    """Validate non-root ``uid:gid`` format for container execution."""
+    clean = user.strip()
+    match = _UID_GID_RE.fullmatch(clean)
+    if not match:
+        raise RunSettingError(
+            f"container user must use numeric 'uid:gid' format (for example '1000:1000'), got {user!r}"
+        )
+    uid = int(match.group(1))
+    gid = int(match.group(2))
+    if mode == "strict" and (uid == 0 or gid == 0):
+        raise RunSettingError(f"strict mode forbids running container as root user {clean!r}")
+    return clean
+
+
+def _validate_network_mode(network_mode: str, *, profile: ProfilePolicy | None = None) -> str:
+    """Validate container network mode against allowed modes and ProfilePolicy."""
+    clean = network_mode.strip().lower()
+    if clean not in DOCKER_NETWORK_MODES:
+        raise RunSettingError(f"container network_mode must be one of {DOCKER_NETWORK_MODES}, got {network_mode!r}")
+    if profile is not None and profile.network_mode in _NETWORK_ORDER:
+        if _NETWORK_ORDER[clean] > _NETWORK_ORDER[profile.network_mode]:
+            raise RunSettingError(
+                f"profile policy forbids network_mode {clean!r}; maximum allowed is {profile.network_mode!r}"
+            )
+    return clean
+
+
+def _validate_cli_token(value: str, *, pattern: re.Pattern[str], label: str) -> str:
+    """Validate a Docker CLI identifier or limit token against flag injection."""
+    clean = value.strip()
+    if not clean or not pattern.fullmatch(clean):
+        raise RunSettingError(f"invalid container {label} {value!r}")
+    return clean
+
+
+def _validate_safe_option(value: str, *, label: str) -> str:
+    """Reject leading dashes, NUL bytes, or newlines on CLI option values."""
+    clean = value.strip()
+    if not clean or clean.startswith("-") or any(ch in clean for ch in ("\x00", "\n", "\r")):
+        raise RunSettingError(f"invalid {label} {value!r}")
+    return clean
+
+
+def _validate_mount_path(path: Path, *, label: str, reject_symlink: bool = False) -> Path:
+    """Validate and resolve a host bind-mount path, rejecting mount-syntax delimiters and symlinks."""
+    if reject_symlink and path.is_symlink():
+        raise RunSettingError(f"container {label} path must not be a symlink: {path}")
+    resolved = path.resolve()
+    raw = str(resolved)
+    if any(ch in raw for ch in (":", ",", "\x00", "\n", "\r")):
+        raise RunSettingError(f"container {label} path {raw!r} contains disallowed bind-mount characters")
+    return resolved
+
+
+def _safe_container_name(execution_id: str | None, run_id: str) -> str:
+    """Build a deterministic, Docker-valid container name for one worker launch."""
+    base = execution_id or run_id or uuid.uuid4().hex[:8]
+    cleaned = _CONTAINER_NAME_SAFE_RE.sub("-", base).strip(".-") or "worker"
+    suffix = uuid.uuid4().hex[:6]
+    return f"mahacata-{cleaned[:40]}-{suffix}"
+
+
+def _extract_slsa_commit_matches(stdout: str, expected_commit: str) -> bool:
+    """Verify that verified cosign SLSA provenance JSON output binds expected_commit."""
+    needle = expected_commit.strip().lower()
+    if not needle:
+        return False
+    for line in stdout.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        payload_b64 = doc.get("payload") if isinstance(doc, dict) else None
+        if isinstance(payload_b64, str):
+            try:
+                decoded = base64.b64decode(payload_b64).decode("utf-8", errors="replace").lower()
+            except ValueError:
+                continue
+            if needle in decoded:
+                return True
+        elif needle in json.dumps(doc).lower():
+            return True
+    return False
+
+
+def probe_docker(
+    *,
+    docker_bin: str | None = None,  # Optional explicit path to the docker CLI binary
+) -> DockerProbeResult:  # Probe result with daemon version or remediation guidance
+    """Check whether the local Docker CLI and daemon are accessible."""
+    binary = docker_bin or shutil.which("docker")
+    if not binary:
+        return DockerProbeResult(
+            ok=False,
+            binary=None,
+            error="docker binary not found on PATH",
+            remediation="Install Docker (or OrbStack/Colima on macOS) and ensure `docker info` succeeds.",
+        )
+    try:
+        proc = subprocess.run(
+            [binary, "info", "--format", "{{.ServerVersion}}"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return DockerProbeResult(
+            ok=False,
+            binary=binary,
+            error=str(exc),
+            remediation="Verify Docker CLI permissions and daemon status.",
+        )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"docker info exited with code {proc.returncode}").strip()
+        return DockerProbeResult(
+            ok=False,
+            binary=binary,
+            error=err,
+            remediation=(
+                "Start the Docker daemon and ensure your user can access /var/run/docker.sock "
+                "(for example `sudo usermod -aG docker $USER` and start a new login shell)."
+            ),
+        )
+    return DockerProbeResult(ok=True, binary=binary, version=proc.stdout.strip() or None)
+
+
+def verify_container_attestation(
+    manifest: CodeManifest,  # Validated CodeManifest declaring runtime.container
+    *,
+    mode: str = "lenient",  # Evidence mode: "strict" enforces digest pin and verified source correspondence
+    code_dir: Path | None = None,  # Verified local code snapshot directory for mounted_source attestation
+    dirty: bool = False,  # Whether code_dir is an uncommitted working tree
+    attestation_verifier: Callable[[CodeManifest], bool] | None = None,  # Optional custom cosign/slsa verifier hook
+    cosign_bin: str | None = None,  # Optional explicit path to the cosign binary
+    cosign_key: str | None = None,  # Optional public key path or URI for cosign --key verification
+    certificate_identity: str | None = None,  # Optional OIDC certificate identity for keyless cosign verification
+    certificate_oidc_issuer: str | None = None,  # Optional OIDC issuer URL for keyless cosign verification
+) -> str:  # Verified image digest string (sha256:<64 hex>) or empty string in lenient untagged mode
+    """Verify container image digest pinning and source-correspondence attestation."""
+    if manifest.container is None:
+        raise RunSettingError(f"code package {manifest.name!r} has no runtime.container section")
+    clean_img = _validate_oci_image_ref(manifest.container.image, field_name="runtime.container.image")
+    digest = extract_image_digest(clean_img)
+    if mode == "strict":
+        if dirty:
+            raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
+        if digest is None:
+            raise RunSettingError(
+                f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); got {clean_img!r}"
+            )
+        att = manifest.container.attestation
+        if att == "mounted_source":
+            if code_dir is None or not Path(code_dir).is_dir():
+                raise RunSettingError(
+                    f"container attestation 'mounted_source' requires a verified source snapshot for {manifest.name!r}"
+                )
+        elif att in ("cosign", "slsa"):
+            if attestation_verifier is not None:
+                if not attestation_verifier(manifest):
+                    raise RunSettingError(f"container {att} attestation verification failed for {clean_img!r}")
+            else:
+                cb = cosign_bin or shutil.which("cosign")
+                if not cb:
+                    raise RunSettingError(
+                        f"strict mode requires verified {att} attestation for {clean_img!r}, "
+                        "but cosign is not installed; install cosign or use attestation: mounted_source"
+                    )
+                id_flags: list[str] = []
+                if cosign_key:
+                    id_flags.extend(["--key", _validate_safe_option(cosign_key, label="cosign_key")])
+                elif certificate_identity and certificate_oidc_issuer:
+                    id_flags.extend(
+                        [
+                            "--certificate-identity",
+                            _validate_safe_option(certificate_identity, label="certificate_identity"),
+                            "--certificate-oidc-issuer",
+                            _validate_safe_option(certificate_oidc_issuer, label="certificate_oidc_issuer"),
+                        ]
+                    )
+                else:
+                    raise RunSettingError(
+                        f"strict mode {att} verification for {clean_img!r} requires cosign_key, "
+                        "certificate_identity + certificate_oidc_issuer, or an explicit attestation_verifier"
+                    )
+                if att == "cosign":
+                    cmd = [cb, "verify", *id_flags, clean_img]
+                else:
+                    cmd = [cb, "verify-attestation", "--type", "slsaprovenance", *id_flags, clean_img]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                    raise RunSettingError(f"container {att} attestation failed for {clean_img!r}: {detail}")
+                if att == "slsa" and not _extract_slsa_commit_matches(proc.stdout or "", manifest.source.commit):
+                    raise RunSettingError(
+                        f"container slsa provenance for {clean_img!r} does not match "
+                        f"source.commit {manifest.source.commit!r}"
+                    )
+    return digest or ""
+
+
+def _create_internal_network(docker_bin: str, execution_id: str) -> str:
+    """Create a dedicated ephemeral ``--internal`` Docker bridge network for one execution."""
+    net_name = f"mahacata-net-{uuid.uuid4().hex[:12]}"
+    proc = subprocess.run(
+        [
+            docker_bin,
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--internal",
+            "--label",
+            f"{DOCKER_LABEL_MANAGED}=true",
+            "--label",
+            f"{DOCKER_LABEL_EXECUTION_ID}={execution_id}",
+            net_name,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise ProvrunError(f"failed to create --internal docker network: {detail}")
+    return net_name
+
+
+def _remove_internal_network(docker_bin: str, net_name: str) -> None:
+    """Remove an ephemeral ``--internal`` Docker bridge network cleanly."""
+    try:
+        subprocess.run(
+            [docker_bin, "network", "rm", net_name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):  # pragma: no cover - defensive cleanup
+        pass
+
+
+def build_docker_run_command(
+    *,
+    image: str,  # OCI image reference
+    entrypoint: tuple[str, ...],  # Worker command argv executed inside the container
+    container_name: str,  # Unique container name for cancellation and tracking
+    execution_id: str,  # Orchestration execution ID attached as com.mahacata.execution_id label
+    run_id: str,  # Provevi run ID attached as com.mahacata.run_id label
+    input_dir: Path,  # Host staged /input directory mounted read-only at /input
+    output_dir: Path,  # Host /output directory mounted read-write at /output
+    scratch_dir: Path,  # Host /scratch directory mounted read-write at /scratch
+    events_file: Path,  # Host pre-created events.ndjson file bind-mounted at /run/provrun-events/events.ndjson
+    code_dir: Path | None = None,  # Optional host verified code directory mounted read-only at /code
+    skills_dir: Path | None = None,  # Optional host staged /skills directory mounted read-only at /skills
+    network_mode: str = "none",  # Container network mode (none, internal, host)
+    internal_network_name: str | None = None,  # Verified --internal Docker network name when network_mode="internal"
+    user: str = "1000:1000",  # Non-root uid:gid passed to --user
+    mode: str = "lenient",  # Evidence mode controlling non-root enforcement
+    memory_limit: str | None = None,  # Optional Docker --memory cap (for example "1g")
+    cpu_limit: str | None = None,  # Optional Docker --cpus cap (for example "2")
+    pids_limit: int = _DEFAULT_PIDS_LIMIT,  # Maximum PIDs inside the container
+    extra_env: Mapping[str, str] | None = None,  # Optional non-secret environment variables
+    docker_bin: str = "docker",  # Path to the docker binary
+) -> list[str]:  # Complete docker run argv ready for subprocess execution
+    """Construct a hardened ``docker run`` command enforcing read-only rootfs and dropped capabilities."""
+    clean_img = _validate_oci_image_ref(image, field_name="container image")
+    if not entrypoint:
+        raise RunSettingError("container entrypoint must be non-empty")
+    ep0 = _validate_safe_option(entrypoint[0], label="container entrypoint[0]")
+    clean_name = _validate_cli_token(container_name, pattern=_CONTAINER_NAME_VALID_RE, label="name")
+    clean_exec_id = _validate_cli_token(execution_id, pattern=_LABEL_ID_VALID_RE, label="execution_id")
+    clean_run_id = _validate_cli_token(run_id, pattern=_LABEL_ID_VALID_RE, label="run_id")
+    clean_user = _validate_container_user(user, mode=mode)
+    clean_net = _validate_network_mode(network_mode)
+
+    if clean_net == "internal":
+        if not internal_network_name:
+            raise RunSettingError(
+                "network_mode='internal' requires a verified --internal Docker bridge network name; "
+                "pass internal_network_name or use network_mode='none'"
+            )
+        docker_net = _validate_cli_token(
+            internal_network_name, pattern=_CONTAINER_NAME_VALID_RE, label="internal_network_name"
+        )
+    else:
+        docker_net = clean_net
+
+    if events_file.is_symlink():
+        raise RunSettingError(f"container events_file must not be a symlink: {events_file}")
+    if events_file.exists() and not events_file.is_file():
+        raise RunSettingError(f"container events_file must be a regular file: {events_file}")
+    if not events_file.exists():
+        events_file.parent.mkdir(parents=True, exist_ok=True)
+        events_file.touch()
+
+    host_in = _validate_mount_path(input_dir, label="input_dir")
+    host_out = _validate_mount_path(output_dir, label="output_dir")
+    host_scratch = _validate_mount_path(scratch_dir, label="scratch_dir")
+    host_events = _validate_mount_path(events_file, label="events_file", reject_symlink=True)
+    host_skills = _validate_mount_path(skills_dir, label="skills_dir") if skills_dir is not None else None
+    host_code = _validate_mount_path(code_dir, label="code_dir") if code_dir is not None else None
+
+    cmd: list[str] = [
+        docker_bin,
+        "run",
+        "--rm",
+        "--name",
+        clean_name,
+        "--label",
+        f"{DOCKER_LABEL_MANAGED}=true",
+        "--label",
+        f"{DOCKER_LABEL_EXECUTION_ID}={clean_exec_id}",
+        "--label",
+        f"{DOCKER_LABEL_RUN_ID}={clean_run_id}",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        f"--pids-limit={max(16, int(pids_limit))}",
+        "--user",
+        clean_user,
+        "--network",
+        docker_net,
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=256m",
+        "--tmpfs",
+        "/run/provrun-events:rw,noexec,nosuid,size=16m",
+    ]
+    if memory_limit is not None:
+        clean_mem = _validate_cli_token(str(memory_limit), pattern=_MEMORY_LIMIT_RE, label="memory_limit")
+        cmd.extend(["--memory", clean_mem])
+    if cpu_limit is not None:
+        clean_cpu = _validate_cli_token(str(cpu_limit), pattern=_CPU_LIMIT_RE, label="cpu_limit")
+        if float(clean_cpu) <= 0:
+            raise RunSettingError(f"invalid container cpu_limit {cpu_limit!r}")
+        cmd.extend(["--cpus", clean_cpu])
+
+    cmd.extend(["-v", f"{host_in}:/input:ro"])
+    if host_skills is not None:
+        cmd.extend(["-v", f"{host_skills}:/skills:ro"])
+    if host_code is not None:
+        cmd.extend(["-v", f"{host_code}:/code:ro"])
+    cmd.extend(["-v", f"{host_out}:/output:rw"])
+    cmd.extend(["-v", f"{host_scratch}:/scratch:rw"])
+    cmd.extend(["-v", f"{host_events}:/run/provrun-events/events.ndjson:rw"])
+    cmd.extend(["--workdir", "/code" if host_code is not None else "/scratch"])
+
+    env_vars: dict[str, str] = {
+        "HOME": "/scratch",
+        "TMPDIR": "/tmp",
+        "PYTHONUNBUFFERED": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PROVRUN_INPUT_DIR": "/input",
+        "PROVRUN_OUTPUT_DIR": "/output",
+        "PROVRUN_SCRATCH_DIR": "/scratch",
+        "PROVRUN_REQUEST_PATH": "/input/_request.json",
+        "PROVRUN_EVENTS_OUT": "/run/provrun-events/events.ndjson",
+    }
+    if host_skills is not None:
+        env_vars["PROVRUN_SKILLS_DIR"] = "/skills"
+    if host_code is not None:
+        env_vars["PYTHONPATH"] = _pythonpath_entries("/code", host_code)
+    if extra_env:
+        for k, v in extra_env.items():
+            if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
+                raise RunSettingError(f"invalid container extra_env key {k!r}")
+            if k not in env_vars and k not in _RESERVED_CONTAINER_ENV:
+                env_vars[k] = str(v)
+    for k, v in sorted(env_vars.items()):
+        cmd.extend(["-e", f"{k}={v}"])
+
+    cmd.extend(["--entrypoint", ep0, clean_img, *entrypoint[1:]])
+    return cmd
+
+
+def _force_remove_container(docker_bin: str, container_name: str) -> None:
+    """Stop and remove a running container cleanly on timeout, abort, or cancellation."""
+    try:
+        subprocess.run(
+            [docker_bin, "rm", "-f", container_name],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):  # pragma: no cover - defensive docker cleanup
+        pass
+
+
+async def run_container_worker(
+    ctx: RunContext,  # Active RunContext receiving imported provrun-worker-v1 events
+    run: RunSpec,  # Staged RunSpec with input_dir, output_dir, scratch_dir, and optional skills_dir
+    request: WorkerRequest,  # WorkerRequest serialized to /input/_request.json
+    *,
+    manifest: CodeManifest,  # Validated CodeManifest declaring runtime.container
+    code_dir: Path | None = None,  # Optional verified source directory mounted read-only at /code
+    mode: str = "lenient",  # Effective evidence mode ("lenient" or "strict")
+    dirty: bool = False,  # Whether code_dir is an unpinned local working tree
+    profile: ProfilePolicy | None = None,  # Optional compiled ProfilePolicy enforced before launch
+    network_mode: str = "none",  # Container network policy (none, internal, host)
+    timeout: float = _DEFAULT_CONTAINER_TIMEOUT,  # Maximum container runtime in seconds
+    execution_id: str | None = None,  # Optional orchestration execution ID for container labels
+    on_event: Callable[[dict[str, Any]], None] | None = None,  # Optional live worker event callback
+    docker_bin: str | None = None,  # Optional explicit path to the docker CLI binary
+    attestation_verifier: Callable[[CodeManifest], bool] | None = None,  # Optional custom cosign/slsa verifier
+    cosign_key: str | None = None,  # Optional public key path or URI for cosign --key verification
+    certificate_identity: str | None = None,  # Optional OIDC certificate identity for keyless cosign verification
+    certificate_oidc_issuer: str | None = None,  # Optional OIDC issuer URL for keyless cosign verification
+) -> WorkerRunResult:  # Validated output summary, parsed JSON, usage, and imported event count
+    """Run one ``provrun-worker-v1`` process inside a hardened single OCI container."""
+    if manifest.container is None:
+        raise RunSettingError(f"code package {manifest.name!r} has no runtime.container section")
+    clean_net = _validate_network_mode(network_mode, profile=profile)
+    if mode == "strict" and clean_net != "none" and profile is None:
+        raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
+    if profile is not None:
+        try:
+            profile.check_code_pkg(
+                manifest.pinned_uri or manifest.uri or None,
+                dirty=dirty,
+                runtime="single_container",
+                image=manifest.container.image,
+            )
+        except ProveviError as exc:
+            raise RunSettingError(str(exc)) from exc
+
+    mount_code_dir = code_dir if (manifest.container.attestation == "mounted_source" or dirty) else None
+    verify_container_attestation(
+        manifest,
+        mode=mode,
+        code_dir=mount_code_dir,
+        dirty=dirty,
+        attestation_verifier=attestation_verifier,
+        cosign_key=cosign_key,
+        certificate_identity=certificate_identity,
+        certificate_oidc_issuer=certificate_oidc_issuer,
+    )
+
+    probe = await asyncio.to_thread(probe_docker, docker_bin=docker_bin)
+    if not probe.ok or not probe.binary:
+        raise ProvrunError(f"docker preflight failed: {probe.error}. {probe.remediation}")
+
+    events_dir = ctx.folder / "worker_events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    events_dir.chmod(0o700)
+    events_path = events_dir / "events.ndjson"
+    events_path.write_bytes(b"")
+    run.output_dir.mkdir(parents=True, exist_ok=True)
+    run.scratch_dir.mkdir(parents=True, exist_ok=True)
+
+    req_path = await asyncio.to_thread(write_worker_request, run.input_dir, request)
+
+    # Keep input_dir frozen read-only (0o555/0o444) and isolate host worker_events at 0o700.
+    # When container UID differs from host UID (for example 1000:1000 on a UID-1001 CI runner),
+    # temporarily apply sticky 0o1777 on output/scratch and 0o666 on the 0o700-guarded events file.
+    uid_differs = manifest.container.user.strip() != f"{os.getuid()}:{os.getgid()}"
+    events_path.chmod(0o666 if uid_differs else 0o600)
+    if uid_differs:
+        with contextlib.suppress(OSError):
+            req_path.chmod(0o444)
+        run.output_dir.chmod(0o1777)
+        run.scratch_dir.chmod(0o1777)
+
+    eff_exec_id = execution_id or request.execution_id or f"run-{ctx.run_id}"
+    container_name = _safe_container_name(eff_exec_id, ctx.run_id)
+    internal_net: str | None = None
+    try:
+        if clean_net == "internal":
+            internal_net = await asyncio.to_thread(_create_internal_network, probe.binary, eff_exec_id)
+
+        argv = build_docker_run_command(
+            image=manifest.container.image,
+            entrypoint=manifest.container.entrypoint,
+            container_name=container_name,
+            execution_id=eff_exec_id,
+            run_id=ctx.run_id,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_file=events_path,
+            code_dir=mount_code_dir,
+            skills_dir=run.skills_dir,
+            network_mode=clean_net,
+            internal_network_name=internal_net,
+            user=manifest.container.user,
+            mode=mode,
+            docker_bin=probe.binary,
+        )
+
+        importer = TraceImporter(ctx, events_path, on_event=on_event)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        comm_task = asyncio.create_task(proc.communicate())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, float(timeout))
+
+        try:
+            while not comm_task.done():
+                importer.poll(final=False)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    await asyncio.to_thread(_force_remove_container, probe.binary, container_name)
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:  # pragma: no cover - already exited
+                        pass
+                    await comm_task
+                    raise ProvrunError(f"container worker timed out after {timeout}s")
+                try:
+                    await asyncio.wait_for(asyncio.shield(comm_task), timeout=min(0.05, remaining))
+                except TimeoutError:
+                    pass
+            _, stderr_bytes = await comm_task
+            if proc.returncode != 0:
+                importer.poll(final=False)
+                err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+                raise ProvrunError(f"container worker exited with code {proc.returncode}: {err_msg or 'no stderr'}")
+            importer.poll(final=True)
+        except BaseException:
+            if not comm_task.done():
+                await asyncio.to_thread(_force_remove_container, probe.binary, container_name)
+                try:
+                    proc.kill()
+                except ProcessLookupError:  # pragma: no cover - already exited
+                    pass
+                try:
+                    await comm_task
+                except Exception:  # pragma: no cover - defensive cleanup on abort
+                    pass
+            raise
+    finally:
+        if internal_net is not None:
+            await asyncio.to_thread(_remove_internal_network, probe.binary, internal_net)
+        if uid_differs:
+            with contextlib.suppress(OSError):
+                run.output_dir.chmod(0o755)
+            with contextlib.suppress(OSError):
+                run.scratch_dir.chmod(0o755)
+            with contextlib.suppress(OSError):
+                events_path.chmod(0o644)
+
+    try:
+        text_val, json_val = await asyncio.to_thread(
+            collect_worker_output,
+            run.output_dir,
+            output_schema=request.output_schema,
+        )
+    except PermissionError as exc:
+        raise ProvrunError(
+            f"cannot read container output written by user {manifest.container.user!r}: {exc}; "
+            "ensure container writes world-readable artifacts or matches the host UID:GID"
+        ) from exc
+    return WorkerRunResult(
+        text=text_val,
+        data=json_val,
+        usage=dict(importer.usage),
+        events_imported=importer.imported_count,
+        runtime="single_container",
+        exit_code=0,
+    )
+
+
+class LocalDockerOrchestrator(Orchestrator):
+    """Local single-container OCI orchestrator backed by Docker labels and ``ExecutionStore``."""
+
+    name = "local_docker"
+
+    def __init__(
+        self,
+        store: ExecutionStore | None = None,  # Optional ExecutionStore; None opens default_executions_db()
+        *,
+        work_dir: str | Path | None = None,  # Folder storing NDJSON execution event logs
+        secrets_manager: SecretsManager | None = None,  # Host-side SecretsManager for credential_refs
+        docker_bin: str | None = None,  # Optional explicit path to the docker CLI binary
+        environ: Mapping[str, str] | None = None,  # Optional host environment mapping
+    ) -> None:
+        self.store = store if store is not None else SqliteExecutionStore(default_executions_db(environ=environ))
+        base_dir = self.store.storage_dir()
+        if base_dir is None:
+            base_dir = default_executions_db(environ=environ).parent
+        self.work_dir = Path(work_dir).expanduser().resolve() if work_dir is not None else base_dir / "executions"
+        self.secrets_manager = (
+            secrets_manager if secrets_manager is not None else default_secrets_manager(environ=environ)
+        )
+        self._docker_bin = docker_bin
+        self._tasks: dict[str, asyncio.Task[ExecutionHandle]] = {}
+        self._results: dict[str, Any] = {}
+        self._leases: dict[str, list[SecretLease]] = {}
+        self._cancelling: set[str] = set()
+
+    @staticmethod
+    def _id_of(handle_or_id: ExecutionHandle | str) -> str:
+        """Extract the execution_id string from an ExecutionHandle or raw ID."""
+        return handle_or_id.execution_id if isinstance(handle_or_id, ExecutionHandle) else str(handle_or_id)
+
+    @staticmethod
+    def _is_within_startup_grace(handle: ExecutionHandle, *, grace_seconds: float) -> bool:
+        """Return True when a newly submitted handle is still inside the container startup grace window."""
+        if grace_seconds <= 0 or not handle.started_at:
+            return False
+        if bool((handle.metadata or {}).get("cancel_requested")):
+            return False
+        try:
+            started = datetime.strptime(handle.started_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
+        except ValueError:  # pragma: no cover - legacy timestamp format guard
+            return False
+        return (datetime.now(timezone.utc) - started).total_seconds() < grace_seconds
+
+    def storage_roots(self) -> tuple[Path, ...]:  # Local storage roots owned by this orchestrator
+        """Return local storage roots owned by this orchestrator for confined log reads."""
+        return (self.work_dir,)
+
+    def release_leases(
+        self,
+        execution_id: str,  # Execution identifier whose host SecretLeases should be revoked
+    ) -> None:  # Nothing; revokes and drops tracked leases for execution_id
+        """Revoke any host SecretLeases tracked for execution_id."""
+        for lease in self._leases.pop(execution_id, ()):
+            try:
+                self.secrets_manager.revoke(lease)
+            except Exception:  # pragma: no cover - defensive lease cleanup
+                pass
+
+    def _resolve_docker_bin(self) -> str:
+        """Return the configured or discovered docker binary path, raising ProvrunError if absent."""
+        binary = self._docker_bin or shutil.which("docker")
+        if not binary:
+            raise ProvrunError("docker binary not found on PATH")
+        return binary
+
+    def _validate_plan(self, plan: ExecutionPlan) -> None:
+        """Validate topology, ProfilePolicy, network mode, and image digest pinning for plan."""
+        if plan.runtime_config.topology != "single_container":
+            raise RunSettingError(
+                f"LocalDockerOrchestrator supports topology='single_container', got {plan.runtime_config.topology!r}"
+            )
+        clean_net = _validate_network_mode(plan.runtime_config.network_mode, profile=plan.profile)
+        eff_mode = evidence_mode(
+            plan.run_settings.env,
+            plan.payload.get("mode") if isinstance(plan.payload.get("mode"), str) else None,
+        )
+        if eff_mode == "strict" and clean_net != "none" and plan.profile is None:
+            raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
+        if plan.runtime_config.image is not None:
+            _validate_oci_image_ref(plan.runtime_config.image, field_name="runtime_config.image")
+            if eff_mode == "strict" and extract_image_digest(plan.runtime_config.image) is None:
+                raise RunSettingError(
+                    f"strict mode requires a digest-pinned image (@sha256:...); got {plan.runtime_config.image!r}"
+                )
+        if plan.profile is not None:
+            if plan.profile.allowed_image_registries and not plan.runtime_config.image:
+                raise RunSettingError(
+                    "profile policy restricts allowed_image_registries and requires an explicit runtime_config.image"
+                )
+            try:
+                plan.profile.check_runtime(
+                    topology="single_container",
+                    network_mode=clean_net,
+                    read_only_rootfs=True,
+                    privileged=False,
+                    node_count=max(1, len(plan.nodes)),
+                )
+                plan.profile.check_code_pkg(
+                    runtime="single_container",
+                    image=plan.runtime_config.image,
+                )
+            except ProveviError as exc:
+                raise RunSettingError(str(exc)) from exc
+
+    async def submit(
+        self,
+        plan: ExecutionPlan,  # Declarative execution plan targeting single_container topology
+        *,
+        callable_fn: Callable[[], Awaitable[Any]] | None = None,  # Coroutine executing the container run
+    ) -> ExecutionHandle:  # Persistent ExecutionHandle tracked in ExecutionStore
+        """Validate plan, record an execution handle, and launch the container execution task."""
+        self._validate_plan(plan)
+        if callable_fn is None:
+            raise RunSettingError("LocalDockerOrchestrator.submit() requires callable_fn for single_container runs")
+
+        leases: list[SecretLease] = []
+        try:
+            for ref in plan.runtime_config.credential_refs:
+                leases.append(self.secrets_manager.resolve(ref))
+            if leases:
+                self._leases[plan.execution_id] = leases
+
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            event_log = self.work_dir / f"{plan.execution_id}.events.jsonl"
+            now = _utc_now()
+            container_ref = f"docker:mahacata-{_CONTAINER_NAME_SAFE_RE.sub('-', plan.execution_id)[:40]}"
+            handle = ExecutionHandle(
+                execution_id=plan.execution_id,
+                kind=plan.kind,
+                orchestrator_name=self.name,
+                topology="single_container",
+                status="running",
+                external_ref=container_ref,
+                requested_by=plan.requested_by or plan.run_settings.actor,
+                event_log_path=str(event_log),
+                started_at=now,
+                metadata={
+                    "org": plan.run_settings.org,
+                    "domain": plan.run_settings.domain,
+                    "env": plan.run_settings.env,
+                    "image": plan.runtime_config.image,
+                    "network_mode": plan.runtime_config.network_mode,
+                },
+            )
+            self.store.upsert(handle)
+            self.store.append_event(
+                event_log,
+                {
+                    "type": "execution_started",
+                    "execution_id": plan.execution_id,
+                    "topology": "single_container",
+                    "ts": now,
+                },
+            )
+        except BaseException:
+            if plan.execution_id in self._leases:
+                self.release_leases(plan.execution_id)
+            else:
+                for lease in leases:
+                    try:
+                        self.secrets_manager.revoke(lease)
+                    except Exception:  # pragma: no cover - defensive cleanup
+                        pass
+            raise
+
+        async def _runner() -> ExecutionHandle:
+            """Execute callable_fn, persist terminal status, and release leases."""
+            try:
+                res = await callable_fn()
+            except asyncio.CancelledError:
+                fin = _utc_now()
+                self.store.append_event(
+                    event_log,
+                    {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
+                )
+                updated = self.store.update_status(
+                    plan.execution_id,
+                    "cancelled",
+                    finished_at=fin,
+                    error="cancelled",
+                )
+                return updated or handle
+            except Exception as exc:
+                if plan.execution_id in self._cancelling:
+                    fin = _utc_now()
+                    self.store.append_event(
+                        event_log,
+                        {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
+                    )
+                    updated = self.store.update_status(
+                        plan.execution_id,
+                        "cancelled",
+                        finished_at=fin,
+                        error="cancelled",
+                    )
+                    return updated or handle
+                fin = _utc_now()
+                err_text = f"{type(exc).__name__}: {exc}"
+                self.store.append_event(
+                    event_log,
+                    {"type": "execution_failed", "execution_id": plan.execution_id, "error": err_text, "ts": fin},
+                )
+                updated = self.store.update_status(
+                    plan.execution_id,
+                    "failed",
+                    finished_at=fin,
+                    error=err_text,
+                )
+                return updated or handle
+            else:
+                fin = _utc_now()
+                self._results[plan.execution_id] = res
+                run_ids = _extract_run_ids(res)
+                res_json = (
+                    res.to_dict() if hasattr(res, "to_dict") else (res if isinstance(res, (dict, list)) else None)
+                )
+                if plan.execution_id in self._cancelling:
+                    self.store.append_event(
+                        event_log,
+                        {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
+                    )
+                    updated = self.store.update_status(
+                        plan.execution_id,
+                        "cancelled",
+                        run_ids=run_ids,
+                        finished_at=fin,
+                        error="cancelled",
+                        result=res_json,
+                    )
+                    return updated or handle
+                outcome_status = getattr(res, "status", None)
+                if outcome_status in ("failed", "cancelled"):
+                    err_obj = getattr(res, "error", None)
+                    err_text = str(err_obj) if err_obj is not None else f"execution {outcome_status}"
+                    ev_type = "execution_cancelled" if outcome_status == "cancelled" else "execution_failed"
+                    self.store.append_event(
+                        event_log,
+                        {
+                            "type": ev_type,
+                            "execution_id": plan.execution_id,
+                            "run_ids": list(run_ids),
+                            "error": err_text,
+                            "ts": fin,
+                        },
+                    )
+                    updated = self.store.update_status(
+                        plan.execution_id,
+                        outcome_status,
+                        run_ids=run_ids,
+                        finished_at=fin,
+                        exit_code=1,
+                        error=err_text,
+                        result=res_json,
+                    )
+                    return updated or handle
+                self.store.append_event(
+                    event_log,
+                    {
+                        "type": "execution_completed",
+                        "execution_id": plan.execution_id,
+                        "run_ids": list(run_ids),
+                        "ts": fin,
+                    },
+                )
+                updated = self.store.update_status(
+                    plan.execution_id,
+                    "completed",
+                    run_ids=run_ids,
+                    finished_at=fin,
+                    exit_code=0,
+                    result=res_json,
+                )
+                return updated or handle
+            finally:
+                self._cancelling.discard(plan.execution_id)
+                self.release_leases(plan.execution_id)
+
+        self._tasks[plan.execution_id] = asyncio.create_task(_runner())
+        return handle
+
+    async def status(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Latest persisted ExecutionHandle
+        """Return the latest persisted status for execution_id."""
+        eid = self._id_of(handle_or_id)
+        found = self.store.get(eid)
+        if found is None:
+            raise ProvrunError(f"execution {eid!r} not found")
+        return found
+
+    async def list_executions(
+        self,
+        *,
+        status: str | None = None,  # Optional status filter
+        kind: str | None = None,  # Optional execution kind filter
+        limit: int = 100,  # Maximum handles returned
+    ) -> list[ExecutionHandle]:  # Matching handles ordered most-recent first
+        """List tracked executions from the backing ExecutionStore."""
+        return self.store.list(status=status, kind=kind, limit=limit)
+
+    async def stream_events(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding event dicts until terminal status
+        """Stream NDJSON execution events until the execution reaches a terminal status."""
+        eid = self._id_of(handle_or_id)
+        offset = 0
+        while True:
+            cur = await self.status(eid)
+            events, offset = self.store.read_events_with_offset(cur.event_log_path, offset=offset)
+            for item in events:
+                yield item
+            if cur.status in TERMINAL_EXECUTION_STATUSES:
+                break
+            await asyncio.sleep(0.05)
+
+    def _stop_containers_by_label(self, execution_id: str) -> None:
+        """Stop and remove managed Docker containers carrying ``com.mahacata.execution_id=<execution_id>``."""
+        docker_bin = self._resolve_docker_bin()
+        ps = subprocess.run(
+            [
+                docker_bin,
+                "ps",
+                "-aq",
+                "--filter",
+                f"label={DOCKER_LABEL_MANAGED}=true",
+                "--filter",
+                f"label={DOCKER_LABEL_EXECUTION_ID}={execution_id}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if ps.returncode != 0:
+            err = (ps.stderr or ps.stdout or f"docker ps exited {ps.returncode}").strip()
+            raise ProvrunError(f"docker cancel query failed for {execution_id}: {err}")
+        for cid in (line.strip() for line in ps.stdout.splitlines() if line.strip()):
+            subprocess.run(
+                [docker_bin, "stop", "-t", "5", cid], capture_output=True, text=True, timeout=15, check=False
+            )
+            rm = subprocess.run([docker_bin, "rm", "-f", cid], capture_output=True, text=True, timeout=10, check=False)
+            if rm.returncode != 0:
+                detail = (rm.stderr or rm.stdout or f"exit {rm.returncode}").strip()
+                lower = detail.lower()
+                # Containers started with --rm are auto-removed by Docker immediately after stop.
+                if "no such container" not in lower and "already in progress" not in lower:
+                    raise ProvrunError(f"docker rm failed for container {cid}: {detail}")
+
+    async def cancel(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Updated ExecutionHandle after cancellation
+        """Cancel a running container execution and stop its labeled Docker container(s)."""
+        eid = self._id_of(handle_or_id)
+        cur = await self.status(eid)
+        if cur.status in TERMINAL_EXECUTION_STATUSES:
+            return cur
+        self._cancelling.add(eid)
+        self.store.mark_cancel_requested(eid)
+        await asyncio.to_thread(self._stop_containers_by_label, eid)
+        task = self._tasks.get(eid)
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        cur_after = await self.status(eid)
+        if cur_after.status in TERMINAL_EXECUTION_STATUSES:
+            self.release_leases(eid)
+            return cur_after
+        fin = _utc_now()
+        if cur_after.event_log_path:
+            self.store.append_event(
+                cur_after.event_log_path,
+                {"type": "execution_cancelled", "execution_id": eid, "ts": fin},
+            )
+        updated = self.store.update_status(eid, "cancelled", finished_at=fin, error="cancelled")
+        self.release_leases(eid)
+        return updated or await self.status(eid)
+
+    async def wait(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionOutcome:  # Terminal ExecutionOutcome with result or error
+        """Wait until the execution finishes and return its ExecutionOutcome."""
+        eid = self._id_of(handle_or_id)
+        task = self._tasks.get(eid)
+        if task is not None and not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cur_task = asyncio.current_task()
+                if cur_task is not None and cur_task.cancelling() > 0:
+                    raise
+        while True:
+            cur = await self.status(eid)
+            if cur.status in TERMINAL_EXECUTION_STATUSES:
+                return ExecutionOutcome(
+                    handle=cur,
+                    result=self._results.get(eid, cur.result),
+                    error=cur.error,
+                )
+            if task is None:
+                await self.reconcile(predicate=lambda h: h.execution_id == eid)
+                cur = await self.status(eid)
+                if cur.status in TERMINAL_EXECUTION_STATUSES:
+                    return ExecutionOutcome(
+                        handle=cur,
+                        result=self._results.get(eid, cur.result),
+                        error=cur.error,
+                    )
+            await asyncio.sleep(0.05)
+
+    def _list_live_container_eids(self) -> set[str]:
+        """Query Docker for execution IDs of currently running managed containers."""
+        docker_bin = self._resolve_docker_bin()
+        proc = subprocess.run(
+            [
+                docker_bin,
+                "ps",
+                "--filter",
+                f"label={DOCKER_LABEL_MANAGED}=true",
+                "--format",
+                f'{{{{.Label "{DOCKER_LABEL_EXECUTION_ID}"}}}}',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"docker ps exited {proc.returncode}").strip()
+            raise ProvrunError(f"docker reconcile query failed: {err}")
+        return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+    async def reconcile(
+        self,
+        *,
+        predicate: Callable[[ExecutionHandle], bool] | None = None,  # Optional per-handle filter
+        skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
+        grace_seconds: float = _QUEUED_RECONCILE_GRACE_SECONDS,  # Startup grace window before marking missing
+    ) -> list[ExecutionHandle]:  # Handles marked failed/cancelled because their container is no longer running
+        """Inspect Docker container labels and mark orphaned executions as failed or cancelled."""
+        skip_set = set(skip_ids) | {eid for eid, t in self._tasks.items() if not t.done()}
+        candidates = [
+            h
+            for h in self.store.list_reconcilable()
+            if h.orchestrator_name == self.name
+            and h.execution_id not in skip_set
+            and not self._is_within_startup_grace(h, grace_seconds=grace_seconds)
+            and (predicate is None or predicate(h))
+        ]
+        if not candidates:
+            return []
+        live_eids = await asyncio.to_thread(self._list_live_container_eids)
+        transitioned: list[ExecutionHandle] = []
+        now = _utc_now()
+        for handle in candidates:
+            if handle.execution_id in live_eids:
+                continue
+            cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
+            target_status = "cancelled" if cancel_requested else "failed"
+            err_msg = "cancelled" if cancel_requested else "reconciled: container no longer running"
+            if handle.event_log_path:
+                ev_type = "execution_cancelled" if cancel_requested else "execution_failed"
+                ev_doc: dict[str, Any] = {"type": ev_type, "execution_id": handle.execution_id, "ts": now}
+                if not cancel_requested:
+                    ev_doc["error"] = err_msg
+                self.store.append_event(handle.event_log_path, ev_doc)
+            updated = self.store.update_status(
+                handle.execution_id,
+                target_status,
+                finished_at=now,
+                error=err_msg,
+            )
+            if updated is not None:
+                transitioned.append(updated)
+            self.release_leases(handle.execution_id)
+        return transitioned

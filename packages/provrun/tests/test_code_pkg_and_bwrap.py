@@ -1691,6 +1691,7 @@ def test_runner_cli_and_provui_confinement_for_code_pkg(tmp_path: Path) -> None:
                         scratch_dir=wf_ctx.folder / "scratch",
                         code_manifest=container_only,
                         code_dir=pkg_dir,
+                        runtime="bwrap",
                     ),
                 )
             )

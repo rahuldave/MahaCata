@@ -53,6 +53,19 @@ from .code_pkg import (
 )
 from .context import RunContext, current_run, default_runs_root, find_run
 from .cost import BUNDLED_MODEL_PRICES, estimate_call_cost, extract_usage_details, lookup_model_prices
+from .docker_orchestrator import (
+    DOCKER_LABEL_EXECUTION_ID,
+    DOCKER_LABEL_MANAGED,
+    DOCKER_LABEL_RUN_ID,
+    DOCKER_NETWORK_MODES,
+    DockerProbeResult,
+    LocalDockerOrchestrator,
+    build_docker_run_command,
+    extract_image_digest,
+    probe_docker,
+    run_container_worker,
+    verify_container_attestation,
+)
 from .errors import ProvrunError, RunFileError, RunNotFound, RunSettingError
 from .evidence import EvidenceError, read_events
 from .executors import (
@@ -177,8 +190,13 @@ __all__ = [
     "CodeManifest",
     "CodeSource",
     "ContainerRuntime",
+    "DOCKER_LABEL_EXECUTION_ID",
+    "DOCKER_LABEL_MANAGED",
+    "DOCKER_LABEL_RUN_ID",
+    "DOCKER_NETWORK_MODES",
     "DagNodePlan",
     "DagRunExecutor",
+    "DockerProbeResult",
     "EXECUTION_KINDS",
     "EXECUTION_STATUSES",
     "EXECUTION_TOPOLOGIES",
@@ -198,6 +216,7 @@ __all__ = [
     "LintResult",
     "LiveRun",
     "LocalBindStager",
+    "LocalDockerOrchestrator",
     "LocalEncryptedSecretsManager",
     "LocalEnvSecretsManager",
     "LocalProcessOrchestrator",
@@ -249,6 +268,7 @@ __all__ = [
     "WorkflowContext",
     "WorkflowResult",
     "build_bwrap_command",
+    "build_docker_run_command",
     "build_rerun_spec",
     "build_sandbox_exec_command",
     "build_sweep_dag",
@@ -262,6 +282,7 @@ __all__ = [
     "default_venv_cache_root",
     "ensure_uv_venv",
     "estimate_call_cost",
+    "extract_image_digest",
     "extract_usage_details",
     "find_run",
     "format_sweep_dag_mermaid",
@@ -280,6 +301,7 @@ __all__ = [
     "parse_credential_ref",
     "parse_model_manifest",
     "probe_bwrap",
+    "probe_docker",
     "read_agent",
     "read_code_pkg",
     "read_events",
@@ -288,6 +310,7 @@ __all__ = [
     "resolve_local_sandbox",
     "resolve_workflow_name",
     "run_agent",
+    "run_container_worker",
     "run_file",
     "run_file_sync",
     "run_judge_pass",
@@ -297,6 +320,7 @@ __all__ = [
     "run_sweep_sync",
     "start_run",
     "topological_questions",
+    "verify_container_attestation",
     "wavefront_questions",
     "write_agent",
     "write_code_pkg",

@@ -12,4 +12,9 @@ runtime:
     python: ">=3.11"
     entrypoint: ["python", "-m", "benefits_navigator.worker"]
     sandbox: bwrap
+  container:
+    image: mahacata/benefits-navigator-worker:local
+    entrypoint: ["python", "-m", "benefits_navigator.worker"]
+    attestation: mounted_source
+    user: "1000:1000"
 wire_protocol: provrun-worker-v1

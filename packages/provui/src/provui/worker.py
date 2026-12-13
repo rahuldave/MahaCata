@@ -661,6 +661,7 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         "store": evidence_store,
         "parent_run": parent_run,
         "policy": _live_policy(live_level),
+        "execution_id": eid,
     }
     if profile_pin:
         run_kwargs["profile_pin"] = profile_pin
