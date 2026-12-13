@@ -102,6 +102,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | `--dry-run` | Validates the run file, backend, model, `prompt://` assets, inputs, skills, project, app, experiment and profile pins through the catalog without running the model or making a run folder, and prints the resolved summary as JSON. |
 | `--executions-db PATH` | Path to the sibling `executions.db` registry. Defaults to `PROVEVI_EXECUTIONS_DB`, alongside the SQLite evidence store, or under the runs root. |
 | `--isolated` | Runs the execution in an isolated subprocess worker with an allowlisted environment that strips ambient credentials. |
+| `--code-dir DIR` | Dev-only local directory override for a `code+pkg://` worker. Marks the run `code_dirty: true`, records `code_tree_sha256`, and fails in `strict` mode. |
 
 `provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--project`, `--app`, `--profile-pin`, `--no-skip-existing`, `--max-parallel N`, `--executions-db PATH` and `--isolated` after the sweep file. `--max-parallel` bounds concurrent cells inside each topological wavefront (default `1`). `--profile-pin` is recorded on both the coordinator run and every cell run. A 5-segment `--app` URI auto-resolves its parent project the same way as `provr run`. The command prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
 
@@ -119,9 +120,32 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 
 `provr verify` takes `--config`, `--tenant`, `--bundle URI` and `--require-bundle` after the run, as `prove verify` does. [provevi's page](provevi.md#the-command-prove) says what each one does.
 
-## Deterministic workflows, structured outputs and sessions
+## Code packages, workflows, structured outputs and sessions
 
-`WorkflowBackend` (`backend: workflow`) runs allowlisted Python callables registered under the `provrun.workflows` entry-point group or passed in an explicit registry. It never imports arbitrary module paths from a run request. Each workflow receives a `WorkflowContext` with path-confined helpers over `/input` and `/output`, and records each domain step as a hash-chained `tool_called` event checked against `ProfilePolicy`.
+Custom workflows and coded agents ship as cataloged `code+pkg://org/domain/env/name` packages instead of host Python entry points. Each package folder commits a `code.yaml` manifest (`api_version: provrun.code/v1`) that pins a source commit, lockfile digest, and runtime (`local_uv` for local `bwrap` / `sandbox-exec` isolation or `container` for OCI images).
+
+When `agent.model` or `agent.settings["code_pkg"]` names a `code+pkg://` URI, `WorkflowBackend` (`backend: workflow`) runs the worker over the language-agnostic `provrun-worker-v1` contract:
+
+- `ensure_uv_venv()` caches dependencies per `<python_abi>-<lockfile_sha256>` with `uv sync --frozen --no-install-project` and sets `PYTHONPATH=/code/src:/code`, so two commits sharing one lockfile never collide.
+- On Linux, `bwrap` mounts `/code`, `/input`, and `/skills` read-only, mounts `/output` and `/scratch` read-write, and runs with `--unshare-user --unshare-net --unshare-pid --die-with-parent --clearenv`. On macOS, `sandbox-exec` denies network access and restricts writes to `/output`, `/scratch`, and the worker event file.
+- `write_worker_request()` writes `/input/_request.json` read-only before launch. `TraceImporter` tails `PROVRUN_EVENTS_OUT` live, authorizes each reported tool step through the run broker and `ProfilePolicy`, and records imported events with `confidence="parsed"`.
+- `collect_worker_output()` rejects symlinks, enforces strict JSON (no `NaN` or `Infinity`), and checks `agent.output_schema` before `Outputter.collect()` seals the run bundle.
+
+Running the seeded `benefits-v1` package from `examples/benefits_navigator/` inside `bwrap` prints:
+
+```json
+{
+  "run_id": "run-20261212T230013Z-4a2e4b49",
+  "status": "completed",
+  "folder": "/tmp/demo/runs/run-20261212T230013Z-4a2e4b49",
+  "bundle": "run://acme/benefits/staging/navigator/online-staging/run-20261212T230013Z-4a2e4b49",
+  "pinned": "local:///runs/acme/benefits/staging/navigator/online-staging/run-20261212T230013Z-4a2e4b49?at=commit:2e535f3b08288a0385dc60b927322b9b90098da943b691f81e97574666575638",
+  "note": "",
+  "error": null
+}
+```
+
+In `dev` (`lenient` mode), pass `--code-dir PATH` to iterate on an uncommitted working tree; `provrun` records `code_dirty: true` and `code_tree_sha256` on `run_created` and refuses `--code-dir` in `strict` mode. Explicit in-memory registries passed to `WorkflowBackend(workflows=...)` remain available for unit tests.
 
 Both `WorkflowBackend` and `LiteLLMBackend` write structured JSON to `/output/response.json` alongside `/output/response.txt` when structured data or a validated `output_schema` result is produced. Programmatic callers can pass `session_id` to `run_agent()` to link multi-turn interactions in `run_created` and `provevi`'s `SqliteStore`.
 

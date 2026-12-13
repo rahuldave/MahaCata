@@ -49,6 +49,7 @@ Five rules keep the hierarchy consistent across CLIs, Python APIs, and the web U
 | Skill bundle | `skill://org/domain/env/project/<name>` | 5+ | Catalog folder (`SKILL.md` + files) | `local:///skills/{org}/{domain}/{env}/{project}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Reference answer | `answer://org/domain/env/project/<path>` | 5+ | Catalog file | `local:///answers/{org}/{domain}/{env}/{project}/{path}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Governance profile | `profile://org/domain/env/name` | 4 | Catalog folder (`profile.yaml`) | `local:///profiles/{org}/{domain}/{env}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Code package | `code+pkg://org/domain/env/name` | 4 | Catalog folder (`code.yaml`) | `local:///code/{org}/{domain}/{env}/{name}` or `lakefs-{org}://{org}-ml-{domain}/{env}/code/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Code path | `code://org/repo/env/<path>` | 3+ | Remote Git / Hub repo | `github://{org}/{repo}/{path}?at=branch:{env}` or `hf://models/...` | `github`, `hf` (read-only) |
 
 Two operational identifiers are not catalog URIs:

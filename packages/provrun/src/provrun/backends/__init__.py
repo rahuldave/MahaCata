@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
@@ -181,7 +182,17 @@ class InProcessBackend(Backend):
         )
         start = time.monotonic()
         with ctx.active():
-            timeout = agent.limits.get("timeout")
+            raw_timeout = agent.limits.get("timeout")
+            timeout: float | None = None
+            if raw_timeout is not None:
+                if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+                    raise ValueError(f"agent.limits['timeout'] must be a positive number, got {raw_timeout!r}")
+                t_val = float(raw_timeout)
+                if not math.isfinite(t_val) or t_val <= 0:
+                    raise ValueError(f"agent.limits['timeout'] must be a positive finite number, got {raw_timeout!r}")
+                # Give isolated code+pkg workers a small grace margin so run_sandboxed_worker
+                # kills the process group and raises ProvrunError instead of racing on CancelledError.
+                timeout = t_val + 2.0 if run.code_manifest is not None else t_val
             try:
                 result = await asyncio.wait_for(self.execute(ctx, agent, run), timeout)
             except BaseException as e:

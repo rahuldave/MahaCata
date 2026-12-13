@@ -167,6 +167,7 @@ async def run_agent(
     runtime: str | None = None,  # Optional execution runtime label (for example in_process, bwrap or single_container)
     code_pin: str | None = None,  # Optional pinned code+pkg:// URI recorded on run_created
     image_digest: str | None = None,  # Optional OCI image digest recorded on run_created
+    code_dir: str | Path | None = None,  # Optional dev-only local code directory for code+pkg:// worker runs
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -299,6 +300,7 @@ async def run_agent(
                 runtime=runtime,
                 code_pin=code_pin,
                 image_digest=image_digest,
+                code_dir=code_dir,
             )
     finally:
         if tel.routes is not None:
@@ -660,6 +662,7 @@ async def _run_agent(
     runtime: str | None = None,
     code_pin: str | None = None,
     image_digest: str | None = None,
+    code_dir: str | Path | None = None,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -680,6 +683,15 @@ async def _run_agent(
     run_id = run_id if run_id is not None else new_run_id()
     scope = RunScope(run_id, org, domain, env, actor)
 
+    from .code_pkg import resolve_code_pkg_uri, resolve_local_sandbox
+
+    code_pkg_uri = resolve_code_pkg_uri(
+        agent.backend,
+        agent.model,
+        agent.settings,
+        has_code_dir=(code_dir is not None),
+    )
+
     broker_is_default = broker is None
     if broker is None:
         use_resource_broker = profile is not None or profile_pin is not None or secrets_manager is not None
@@ -699,6 +711,7 @@ async def _run_agent(
             + _own_resource_uri(profile_pin)
             + _own_resource_uri(project)
             + _own_resource_uri(app)
+            + _own_resource_uri(code_pkg_uri)
             + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
             + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
             + (_own_resource_uri(agent.prompt) if agent.prompt.startswith("prompt://") else [])
@@ -794,6 +807,7 @@ async def _run_agent(
                     + _own_resource_uri(profile_pin)
                     + _own_resource_uri(project)
                     + _own_resource_uri(app)
+                    + _own_resource_uri(code_pkg_uri)
                     + (_own_resource_uri(project_record.uri) if project_record is not None else [])
                     + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
                     + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
@@ -890,7 +904,13 @@ async def _run_agent(
             if not early_denied and any(pol.bundle_required for pol in active_policies) and bundle_scheme is None:
                 raise RunSettingError("profile policy requires a catalog bundle_scheme")
             if not early_denied and not agent.model.startswith("model://"):
-                if agent.backend == "workflow":
+                if code_pkg_uri is not None or code_dir is not None:
+                    for pol in active_policies:
+                        try:
+                            pol.check_code_pkg(code_pkg_uri, dirty=(code_dir is not None))
+                        except ProveviError as e:
+                            raise RunSettingError(str(e)) from e
+                elif agent.backend == "workflow":
                     from .backends.workflow import resolve_workflow_name
 
                     wf_name = resolve_workflow_name(agent)
@@ -902,7 +922,9 @@ async def _run_agent(
 
         # 2b. Validate workflow settings consistency even without a ProfilePolicy so misattribution is refused up front.
         if not early_denied and agent.backend == "workflow":
-            if agent.model.startswith("model://"):
+            if code_pkg_uri is not None or code_dir is not None:
+                pass
+            elif agent.model.startswith("model://"):
                 if "workflow" in agent.settings:
                     raise RunSettingError(
                         "workflow backend: settings['workflow'] cannot override a cataloged model:// URI"
@@ -1004,6 +1026,104 @@ async def _run_agent(
                 extra_meta["prompt_sha256"] = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
                 exec_agent = replace(exec_agent, prompt=prompt_text)
 
+        # 3b. Authorize and resolve code+pkg:// manifest and source directory (or dev-only --code-dir).
+        resolved_code_manifest: Any = None
+        resolved_code_dir: Path | None = None
+        eff_code_runtime: str | None = None
+        is_code_dirty = code_dir is not None
+        if not early_denied and (code_pkg_uri is not None or code_dir is not None):
+            from .code_pkg import hash_code_tree, parse_code_manifest, read_code_pkg
+
+            if is_code_dirty and eff_mode == "strict":
+                raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
+            if code_pkg_uri is not None:
+                code_grant = await _decide_early_uri(broker, scope, code_pkg_uri, "pinned_read", "code_pkg")
+                early_grants.append((code_grant, "code_pkg"))
+                if not code_grant.granted:
+                    early_denied = True
+                else:
+                    resolved_code_manifest = await _off_loop(
+                        functools.partial(read_code_pkg, catalog, code_pkg_uri, mode=eff_mode)
+                    )
+                    eff_code_runtime = resolve_local_sandbox(resolved_code_manifest, agent.settings, mode=eff_mode)
+                    for pol in active_policies:
+                        try:
+                            pol.check_code_pkg(
+                                resolved_code_manifest.pinned_uri,
+                                dirty=is_code_dirty,
+                                runtime=eff_code_runtime,
+                                image=(
+                                    resolved_code_manifest.container.image
+                                    if resolved_code_manifest.container is not None
+                                    else None
+                                ),
+                            )
+                        except ProveviError as e:
+                            raise RunSettingError(str(e)) from e
+                    extra_meta["code_uri"] = resolved_code_manifest.uri
+                    extra_meta["code_pin"] = resolved_code_manifest.pinned_uri
+                    extra_meta["code_sha256"] = resolved_code_manifest.sha256
+                    if eff_code_runtime is not None and runtime is None:
+                        extra_meta.setdefault("runtime", eff_code_runtime)
+                    if is_code_dirty:
+                        assert code_dir is not None
+                        resolved_code_dir = Path(code_dir).expanduser().resolve()
+                        extra_meta["code_dirty"] = True
+                        extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
+                    else:
+                        src_uri = resolved_code_manifest.source.pinned_source_uri()
+                        if broker_is_default and isinstance(broker, (StubBroker, ResourceBroker)):
+                            broker.allow.extend(_own_resource_uri(src_uri))
+                        src_grant = await _decide_early_uri(broker, scope, src_uri, "pinned_read", "code_source")
+                        early_grants.append((src_grant, "code_source"))
+                        if not src_grant.granted:
+                            early_denied = True
+                        else:
+                            try:
+                                src_snap = await _off_loop(catalog.snapshot, src_uri)
+                            except (ProvcatError, OSError) as exc:
+                                raise RunSettingError(f"cannot snapshot code source {src_uri}: {exc}") from exc
+                            if src_snap.kind != "folder":
+                                raise RunSettingError(f"code source {src_uri} must be a folder, got {src_snap.kind!r}")
+                            resolved_code_dir = Path(src_snap.path)
+            else:
+                assert code_dir is not None
+                resolved_code_dir = Path(code_dir).expanduser().resolve()
+                manifest_path = resolved_code_dir / "code.yaml"
+                if not manifest_path.is_file():
+                    raise RunSettingError(f"code directory {resolved_code_dir} has no code.yaml manifest")
+                import yaml as _yaml
+
+                try:
+                    raw_manifest_bytes = manifest_path.read_bytes()
+                    raw_manifest_doc = _yaml.safe_load(raw_manifest_bytes.decode("utf-8"))
+                except (OSError, UnicodeDecodeError, _yaml.YAMLError) as exc:
+                    raise RunSettingError(f"invalid code.yaml in {resolved_code_dir}: {exc}") from exc
+                resolved_code_manifest = parse_code_manifest(
+                    raw_manifest_doc,
+                    sha256=hashlib.sha256(raw_manifest_bytes).hexdigest(),
+                )
+                eff_code_runtime = resolve_local_sandbox(resolved_code_manifest, agent.settings, mode=eff_mode)
+                for pol in active_policies:
+                    try:
+                        pol.check_code_pkg(
+                            None,
+                            dirty=True,
+                            runtime=eff_code_runtime,
+                            image=(
+                                resolved_code_manifest.container.image
+                                if resolved_code_manifest.container is not None
+                                else None
+                            ),
+                        )
+                    except ProveviError as e:
+                        raise RunSettingError(str(e)) from e
+                extra_meta["code_dirty"] = True
+                extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
+                extra_meta["code_sha256"] = resolved_code_manifest.sha256
+                if eff_code_runtime is not None and runtime is None:
+                    extra_meta.setdefault("runtime", eff_code_runtime)
+
         if run_kind != "agent":
             extra_meta["run_kind"] = run_kind
         if depends_on_runs:
@@ -1019,8 +1139,21 @@ async def _run_agent(
         if session_id is not None:
             extra_meta["session_id"] = session_id
         if runtime is not None:
+            if eff_code_runtime is not None and runtime != eff_code_runtime:
+                raise RunSettingError(
+                    f"explicit runtime ({runtime!r}) conflicts with resolved code runtime ({eff_code_runtime!r})"
+                )
+            for pol in active_policies:
+                try:
+                    pol.check_code_pkg(runtime=runtime)
+                except ProveviError as e:
+                    raise RunSettingError(str(e)) from e
             extra_meta["runtime"] = runtime
         if code_pin is not None:
+            if "code_pin" in extra_meta and extra_meta["code_pin"] != code_pin:
+                raise RunSettingError(
+                    f"explicit code_pin ({code_pin!r}) conflicts with resolved code_pin ({extra_meta['code_pin']!r})"
+                )
             extra_meta["code_pin"] = code_pin
         if image_digest is not None:
             extra_meta["image_digest"] = image_digest
@@ -1146,6 +1279,7 @@ async def _run_agent(
                 ctx.on_text = feed.text
             tel.attach(ctx.recorder, trace.get("trace_id"))
             lease_env = {k: v for lease in active_leases for k, v in lease.env_vars.items()}
+            eff_policy_for_run = eff_profile or broker_profile
             outcome, error = await _steps(
                 ctx,
                 exec_agent,
@@ -1154,6 +1288,12 @@ async def _run_agent(
                 early_grants,
                 cancelled_opening=cancelled,
                 lease_env=lease_env,
+                code_manifest=resolved_code_manifest,
+                code_dir=resolved_code_dir,
+                code_dirty=is_code_dirty,
+                profile=eff_policy_for_run,
+                session_id=session_id,
+                parent_run=parent_run,
             )
             if error is not None:
                 root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
@@ -1401,6 +1541,12 @@ async def _steps(
     *,
     cancelled_opening: bool = False,
     lease_env: dict[str, str] | None = None,
+    code_manifest: Any = None,
+    code_dir: Path | None = None,
+    code_dirty: bool = False,
+    profile: ProfilePolicy | None = None,
+    session_id: str | None = None,
+    parent_run: str | None = None,
 ) -> tuple[RunOutcome, BaseException | None]:
     """Run staging, backend execution, verification, output collection, and run sealing."""
     stager = stager or LocalBindStager()
@@ -1419,6 +1565,13 @@ async def _steps(
         run = await _off_loop(stager.stage, ctx, snapshots)
         if lease_env:
             run.env.update(lease_env)
+        if code_manifest is not None:
+            run.code_manifest = code_manifest
+            run.code_dir = code_dir
+            run.code_dirty = code_dirty
+        run.profile = profile
+        run.session_id = session_id
+        run.parent_run = parent_run
         if skill_snapshots:
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
         outcome.result = await backend.run(ctx, agent, run)

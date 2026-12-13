@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Workspace root for provcat, provrun, provevi, provui and provclient"
 requires-python = ">=3.13"
 dependencies = [
-    "mahacata-benefits-navigator",
     "provcat",
     "provclient",
     "provevi[mlflow]",
@@ -54,6 +53,7 @@ dev = [
     "fsspec>=2026.9.0",
     "google-cloud-storage>=3.17.1",
     "huggingface_hub>=2.4.0",
+    "mahacata-benefits-navigator",
     "moto[server]>=5.2.4",
     "psycopg[binary]>=3.2",
     "pytest>=9.1.1",

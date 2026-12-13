@@ -1,0 +1,290 @@
+"""Worker wire contract (``provrun-worker-v1``) and live ``TraceImporter``.
+
+Custom workflows, coded agents, and isolated container or sandbox workers share
+one language-agnostic wire protocol. The host writes ``/input/_request.json``
+before launch, tails ``PROVRUN_EVENTS_OUT`` NDJSON lines into ``provevi`` with
+``confidence="parsed"`` through ``TraceImporter``, and validates ``/output``
+artifacts after exit.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import stat
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from .backends.workflow import _loads_strict_json, _normalize_workflow_output, _safe_rel_path
+from .errors import ProvrunError
+
+if TYPE_CHECKING:
+    from .context import RunContext
+
+__all__ = [
+    "MAX_WORKER_EVENTS",
+    "MAX_WORKER_LINE_BYTES",
+    "TraceImporter",
+    "WORKER_PROTOCOL",
+    "WorkerRequest",
+    "collect_worker_output",
+    "write_worker_request",
+]
+
+WORKER_PROTOCOL = "provrun-worker-v1"
+MAX_WORKER_LINE_BYTES = 2 * 1024 * 1024
+MAX_WORKER_EVENTS = 10_000
+
+
+@dataclass(frozen=True)
+class WorkerRequest:
+    """JSON payload written to ``/input/_request.json`` for isolated workers."""
+
+    run_id: str  # Active provevi run ID
+    prompt: str  # User prompt or JSON-serialized request payload
+    execution_id: str | None = None  # Optional orchestration execution ID
+    instructions: str = ""  # Optional system or workflow instructions
+    inputs: tuple[dict[str, str], ...] = ()  # Staged input descriptors (name, agent_path, uri, sha256)
+    output_schema: Mapping[str, Any] | None = None  # Optional JSON Schema enforced on /output/response.json
+    session_id: str | None = None  # Optional multi-turn session identifier
+    parent_run: str | None = None  # Optional parent run ID
+    settings: Mapping[str, Any] = field(default_factory=dict)  # Non-secret agent/workflow settings
+    metadata: Mapping[str, Any] = field(default_factory=dict)  # Non-secret run metadata
+    schema: str = WORKER_PROTOCOL  # Wire protocol identifier
+
+    def to_dict(self) -> dict[str, Any]:  # Strict JSON-serializable dictionary
+        """Serialize this WorkerRequest to a JSON-compatible dictionary."""
+        return {
+            "schema": self.schema,
+            "run_id": self.run_id,
+            "execution_id": self.execution_id,
+            "prompt": self.prompt,
+            "instructions": self.instructions,
+            "inputs": [dict(i) for i in self.inputs],
+            "output_schema": dict(self.output_schema) if self.output_schema is not None else None,
+            "session_id": self.session_id,
+            "parent_run": self.parent_run,
+            "settings": dict(self.settings),
+            "metadata": dict(self.metadata),
+        }
+
+
+def write_worker_request(
+    input_dir: Path,  # Staged read-only /input directory on the host
+    request: WorkerRequest,  # Request payload to serialize as _request.json
+) -> Path:  # Path to the read-only _request.json file inside input_dir
+    """Write ``_request.json`` read-only inside ``input_dir`` and restore ``0o555`` permissions."""
+    input_dir.mkdir(parents=True, exist_ok=True)
+    req_path = input_dir / "_request.json"
+    orig_mode = input_dir.stat().st_mode & 0o777
+    made_writable = False
+    if not (orig_mode & 0o200):
+        input_dir.chmod(0o755)
+        made_writable = True
+    try:
+        if req_path.exists():
+            req_path.chmod(0o644)
+        payload = json.dumps(request.to_dict(), indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+        req_path.write_text(payload, encoding="utf-8")
+        req_path.chmod(0o444)
+    finally:
+        if made_writable or orig_mode == 0o555:
+            input_dir.chmod(0o555)
+    return req_path
+
+
+class TraceImporter:
+    """Incrementally imports ``provrun-worker-v1`` NDJSON outbox events into ``EvidenceRecorder``."""
+
+    def __init__(
+        self,
+        ctx: RunContext,  # Active RunContext receiving imported events with confidence='parsed'
+        events_path: Path,  # Path to the worker's append-only PROVRUN_EVENTS_OUT NDJSON file
+        *,
+        on_event: Callable[[dict[str, Any]], None] | None = None,  # Optional live callback for each valid event
+    ) -> None:
+        self.ctx = ctx
+        self.events_path = events_path
+        self.on_event = on_event
+        self._byte_offset: int = 0
+        self._last_seq: int = 0
+        self.imported_count: int = 0
+        self.usage: dict[str, int] = {}
+
+    def _authorize_tool(self, tool_name: str) -> None:
+        """Authorize a worker-reported tool name against the run's broker and ProfilePolicy."""
+        broker = getattr(self.ctx, "broker", None)
+        auth_fn = getattr(broker, "authorize_tool", None)
+        if callable(auth_fn):
+            grant = auth_fn(self.ctx, tool_name)
+            self.ctx.broker.record(self.ctx, grant, purpose="worker_step")
+
+    def _ingest_line(self, raw_line: bytes) -> dict[str, Any]:
+        """Validate one worker NDJSON line and write its parsed evidence event."""
+        if len(raw_line) > MAX_WORKER_LINE_BYTES:
+            raise ProvrunError(f"worker event line exceeds {MAX_WORKER_LINE_BYTES} bytes")
+        if self.imported_count >= MAX_WORKER_EVENTS:
+            raise ProvrunError(f"worker exceeded maximum event limit ({MAX_WORKER_EVENTS})")
+        try:
+            item = _loads_strict_json(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ProvrunError(f"invalid JSON in worker event outbox: {exc}") from exc
+        if not isinstance(item, dict):
+            raise ProvrunError("worker event outbox line must be a JSON object")
+        if item.get("schema") != WORKER_PROTOCOL:
+            raise ProvrunError(f"worker event schema must be {WORKER_PROTOCOL!r}, got {item.get('schema')!r}")
+        seq = item.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq <= self._last_seq:
+            raise ProvrunError(f"worker event seq must be strictly increasing int > {self._last_seq}, got {seq!r}")
+        kind = item.get("kind")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ProvrunError(f"worker event kind must be a non-empty string, got {kind!r}")
+        clean_kind = kind.strip()
+        ts = item.get("ts")
+        self._last_seq = seq
+        self.imported_count += 1
+
+        raw_usage = item.get("usage")
+        if isinstance(raw_usage, Mapping):
+            for k, v in raw_usage.items():
+                if isinstance(k, str) and not isinstance(v, bool) and isinstance(v, int):
+                    self.usage[k] = self.usage.get(k, 0) + v
+
+        tool = item.get("tool")
+        if clean_kind == "step_completed" and isinstance(tool, str) and tool.strip():
+            clean_tool = tool.strip()
+            self._authorize_tool(clean_tool)
+            data: dict[str, Any] = {"tool": clean_tool, "worker_seq": seq}
+            if isinstance(ts, str) and ts:
+                data["worker_ts"] = ts
+            payload: dict[str, Any] = {
+                "args": item.get("args", {}),
+                "result": item.get("result"),
+            }
+            if item.get("error") is not None:
+                payload["error"] = item["error"]
+            self.ctx.recorder.emit(
+                "tool_called",
+                "TraceImporter",
+                data=data,
+                payload=payload,
+                confidence="parsed",
+            )
+        else:
+            meta: dict[str, Any] = {"worker_kind": clean_kind, "worker_seq": seq}
+            if isinstance(ts, str) and ts:
+                meta["worker_ts"] = ts
+            self.ctx.recorder.emit(
+                "trace_imported",
+                "TraceImporter",
+                data=meta,
+                payload=item,
+                confidence="parsed",
+            )
+
+        if self.on_event is not None:
+            self.on_event(item)
+        return item
+
+    def poll(
+        self,
+        *,
+        final: bool = False,  # When True, fail if a trailing partial line remains after worker exit
+    ) -> list[dict[str, Any]]:  # Newly imported event dictionaries from this poll
+        """Read complete new NDJSON lines from ``events_path`` and import them into evidence."""
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(self.events_path, flags)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ProvrunError("worker event outbox must not be a symlink") from exc
+            raise ProvrunError(f"cannot open worker event outbox: {exc}") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ProvrunError("worker event outbox must be a regular file")
+        except BaseException:
+            os.close(fd)
+            raise
+        imported: list[dict[str, Any]] = []
+        with os.fdopen(fd, "rb") as fh:
+            fh.seek(self._byte_offset)
+            while True:
+                line = fh.readline(MAX_WORKER_LINE_BYTES + 1)
+                if not line:
+                    break
+                if len(line) > MAX_WORKER_LINE_BYTES:
+                    raise ProvrunError(f"worker event line exceeds {MAX_WORKER_LINE_BYTES} bytes")
+                if not line.endswith(b"\n"):
+                    if final and line.strip():
+                        raise ProvrunError("worker event outbox ended with an incomplete JSON line")
+                    break
+                self._byte_offset = fh.tell()
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                imported.append(self._ingest_line(stripped))
+        return imported
+
+
+def collect_worker_output(
+    output_dir: Path,  # Writable /output directory produced by the worker
+    *,
+    output_schema: Mapping[str, Any] | None = None,  # Optional JSON Schema validated against response.json
+) -> tuple[str, Any]:  # (response_text, parsed_json_or_None)
+    """Read, symlink-check, and schema-validate worker artifacts in ``output_dir``."""
+    # Reject symlinks anywhere under output_dir before reading or sealing artifacts.
+    for dirpath, dirnames, filenames in os.walk(output_dir, followlinks=False):
+        cur = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            if (cur / name).is_symlink():
+                raise ProvrunError(f"worker created disallowed symlink in /output: {name!r}")
+
+    resp_json_path = _safe_rel_path(output_dir, "response.json", label="output")
+    resp_txt_path = _safe_rel_path(output_dir, "response.txt", label="output")
+
+    parsed_json: Any = None
+    has_json = resp_json_path.is_file()
+    has_txt = resp_txt_path.is_file()
+    if not has_json and not has_txt:
+        raise ProvrunError("worker exited without writing /output/response.json or /output/response.txt")
+
+    if has_json:
+        try:
+            raw_json = resp_json_path.read_text(encoding="utf-8")
+            parsed_json = _loads_strict_json(raw_json)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ProvrunError(f"invalid strict JSON in /output/response.json: {exc}") from exc
+        json.dumps(parsed_json, allow_nan=False)
+
+    try:
+        text_val = resp_txt_path.read_text(encoding="utf-8") if has_txt else ""
+    except UnicodeDecodeError as exc:
+        raise ProvrunError(f"invalid UTF-8 in /output/response.txt: {exc}") from exc
+    if output_schema is not None:
+        import jsonschema
+
+        candidate = parsed_json if has_json else _loads_strict_json(text_val)
+        jsonschema.validate(instance=candidate, schema=output_schema)
+        json.dumps(candidate, allow_nan=False)
+        parsed_json = candidate
+        if not has_json:
+            resp_json_path.write_text(
+                json.dumps(parsed_json, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            has_json = True
+
+    if not has_txt and has_json:
+        if isinstance(parsed_json, (dict, list, str)):
+            text_val = _normalize_workflow_output(parsed_json).text
+        else:
+            text_val = json.dumps(parsed_json, ensure_ascii=False, allow_nan=False)
+        resp_txt_path.write_text(text_val, encoding="utf-8")
+
+    return text_val, parsed_json

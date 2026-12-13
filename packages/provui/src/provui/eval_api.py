@@ -267,6 +267,11 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
                 for sk in setup_skills:
                     if isinstance(sk, str) and "://" in sk:
                         referenced.append(sk)
+            setup_settings = setup_item.get("settings")
+            if isinstance(setup_settings, dict):
+                cp_val = setup_settings.get("code_pkg")
+                if isinstance(cp_val, str) and "://" in cp_val:
+                    referenced.append(cp_val.strip())
     raw_questions = source.get("questions")
     if isinstance(raw_questions, (list, tuple)):
         for q_item in raw_questions:
@@ -297,6 +302,9 @@ def _broker_resources_for_ref(raw_uri: str) -> list[str]:
         return list(dict.fromkeys([folder, file_base]))
     if canon.startswith("profile://"):
         folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "profile.yaml")
+        return list(dict.fromkeys([folder, file_base]))
+    if canon.startswith("code+pkg://"):
+        folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "code.yaml")
         return list(dict.fromkeys([folder, file_base]))
     return [canon]
 
@@ -400,6 +408,11 @@ def _authorize_and_lint_sweep(
             direct_uris = _extract_sweep_referenced_uris(parsed_doc)
             for raw_uri in direct_uris:
                 _check_broker_read(raw_uri)
+            if any(u.strip().startswith("code+pkg://") for u in direct_uris):
+                raise HTTPException(
+                    status_code=400,
+                    detail="code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs",
+                )
             for raw_uri in direct_uris:
                 _check_confined(raw_uri)
             raw_setups = parsed_doc.get("setups")
@@ -439,6 +452,11 @@ def _authorize_and_lint_sweep(
                 dedup_transitive = list(dict.fromkeys(transitive_all))
                 for t_uri in dedup_transitive:
                     _check_broker_read(t_uri)
+                if any(u.strip().startswith("code+pkg://") for u in dedup_transitive):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs",
+                    )
                 for t_uri in dedup_transitive:
                     _check_confined(t_uri)
     res = lint_sweep_spec(source, catalog=cat)
@@ -1733,6 +1751,9 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 direct_assets.append(setup.model)
             if setup.instructions and "://" in setup.instructions:
                 direct_assets.append(setup.instructions)
+            raw_cp = setup.settings.get("code_pkg") if isinstance(setup.settings, dict) else None
+            if isinstance(raw_cp, str) and "://" in raw_cp:
+                direct_assets.append(raw_cp.strip())
             direct_assets.extend(getattr(setup, "skills", ()))
         for q in spec.questions:
             if "://" in q.prompt:
