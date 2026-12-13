@@ -4,7 +4,7 @@ title: A runnable tour of provrun
 
 This tour follows one file from a store, through the provcat cache, into a run of an agent, and into the evidence of that run. It needs no model, no key and no network, except in the last two steps, Steps 16 and 17, which are optional. The agent answers with the LiteLLM setting `mock_response`. The store is moto, a local server that speaks the S3 protocol, which the tests also use.
 
-A script, `tours/provrun/run.sh`, runs every step and prints each command before its output. The output below is from that script. The run IDs, times, version IDs and hashes differ on each run. [What provrun does](provrun-features.md) shows the features first, and [provrun.md](provrun.md) is the reference. [The provcat tour](tour.md) shows provcat alone.
+A script, `tours/provrun/run.sh`, runs every step and prints each command before its output. The output below is from that script. The run IDs, times, version IDs and hashes differ on each run. [What provrun does](provrun-features.md) shows the features first, and [provrun.md](provrun.md) is the reference. [The provcat tour](tour.md) shows provcat alone. [The sandbox and MCP tour](sandbox-mcp-tour.md) runs the Benefits Navigator worker in `bwrap` and Docker, calls brokered MCP services and demand-pages catalog files through `provcat-ro`.
 
 ## Terms
 

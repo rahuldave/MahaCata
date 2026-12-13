@@ -30,7 +30,7 @@ from provevi import (
     write_profile,
     write_project,
 )
-from provrun import CodeManifest, CodeSource, LocalUvRuntime, SqliteExecutionStore, write_code_pkg
+from provrun import CodeManifest, CodeSource, ContainerRuntime, LocalUvRuntime, SqliteExecutionStore, write_code_pkg
 from provui.auth import UserRecord, hash_password, save_users_file
 from provui.identity import Principal
 
@@ -177,8 +177,20 @@ def bootstrap_workspace(
     *,
     user_password: str = "demo-nav-pass-123",  # Demo password written into scrypt-hashed users.yaml
     operator_password: str = "demo-ops-pass-123",  # Operator password written into scrypt-hashed users.yaml
+    container_image: str | None = None,  # Optional OCI image reference for single_container runs
+    allow_unpinned_container: bool = False,  # Permit mutable :tag images (for lenient --runtime docker testing only)
 ) -> WorkspacePaths:  # Paths and pinned catalog URIs for the bootstrapped staging workspace
-    """Create and seed a complete staging MahaCata workspace for Benefits Navigator."""
+    """Create and seed a complete staging MahaCata workspace for Benefits Navigator.
+
+    When ``container_image`` is set, strict staging runs default to ``single_container``
+    instead of ``local_uv``, which requires a SHA-256 digest-pinned image (``@sha256:...``).
+    Pass ``allow_unpinned_container=True`` only when testing mutable local tags in lenient mode.
+    """
+    if container_image and "@sha256:" not in container_image and not allow_unpinned_container:
+        raise ValueError(
+            "container_image in a staging workspace must be SHA-256 digest-pinned (@sha256:...) "
+            "so strict web runs do not fail; pass allow_unpinned_container=True only for lenient local testing"
+        )
     root = Path(workspace_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=True)
     store_root = root / "store"
@@ -231,6 +243,12 @@ def bootstrap_workspace(
                 "parts": ["org", "domain", "env", "name"],
                 "rest": "path",
                 "target": "local:///code/{org}/{domain}/{env}/{name}/{path}",
+            },
+            "mcp": {
+                "parts": ["org", "domain", "env", "name"],
+                "rest": "path",
+                "target": "local:///mcps/{org}/{domain}/{env}/{name}/{path}",
+                "pass_selector": True,
             },
         },
         "cache": {"root": str(cache_root)},
@@ -301,6 +319,16 @@ def bootstrap_workspace(
             python=">=3.11",
             entrypoint=("python", "-m", "benefits_navigator.worker"),
             sandbox="bwrap",
+        ),
+        container=(
+            ContainerRuntime(
+                image=container_image,
+                entrypoint=("python", "-m", "benefits_navigator.worker"),
+                attestation="mounted_source",
+                user="1000:1000",
+            )
+            if container_image
+            else None
         ),
         wire_protocol="provrun-worker-v1",
     )
@@ -460,8 +488,22 @@ def main(argv: list[str] | None = None) -> int:  # Process exit code (0 on succe
     """CLI entrypoint for bootstrapping a local Benefits Navigator staging workspace."""
     parser = argparse.ArgumentParser(description="Bootstrap a MahaCata staging workspace for Benefits Navigator.")
     parser.add_argument("--dir", required=True, help="Directory to create the catalog, DBs and users.yaml in.")
+    parser.add_argument(
+        "--container-image",
+        default=None,
+        help="Optional OCI image reference for code.yaml (strict staging requires @sha256:... unless overridden).",
+    )
+    parser.add_argument(
+        "--allow-unpinned-container",
+        action="store_true",
+        help="Allow a mutable :tag container image in code.yaml for lenient --runtime docker testing.",
+    )
     args = parser.parse_args(argv)
-    paths = bootstrap_workspace(args.dir)
+    paths = bootstrap_workspace(
+        args.dir,
+        container_image=args.container_image,
+        allow_unpinned_container=args.allow_unpinned_container,
+    )
     print(f"Bootstrapped Benefits Navigator staging workspace at {paths.root}")
     print(f"  catalog:     {paths.catalog_config}")
     print(f"  evidence_db: {paths.evidence_db}")
