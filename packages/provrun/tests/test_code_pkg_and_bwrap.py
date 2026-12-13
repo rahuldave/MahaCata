@@ -664,15 +664,16 @@ def test_sandbox_uv_venv_cache_and_command_builders(tmp_path: Path, monkeypatch:
     (rel_root / "venv" / "bin").mkdir(parents=True)
     (rel_root / "venv" / "bin" / "python").symlink_to("../../real/bin/python")
     assert "--ro-bind" in _python_prefix_binds(rel_root / "venv" / "bin" / "python")
+    false_bin = "/usr/bin/false" if Path("/usr/bin/false").exists() else "/bin/false"
     with pytest.raises(ProvrunError, match="cannot inspect Python ABI"):
-        _python_abi_tag("/bin/false")
+        _python_abi_tag(false_bin)
 
     # probe_bwrap error branches (scoped monkeypatch so real uv/bwrap remain discoverable below).
     with monkeypatch.context() as mp:
         mp.setattr("provrun.sandbox_uv.shutil.which", lambda _name: None)
         missing = probe_bwrap()
         assert not missing.ok and "not found" in (missing.error or "")
-    failed = probe_bwrap(bwrap_bin="/bin/false")
+    failed = probe_bwrap(bwrap_bin=false_bin)
     assert not failed.ok and "AppArmor" in (failed.remediation or "")
     errored = probe_bwrap(bwrap_bin="/nonexistent-bwrap-binary")
     assert not errored.ok
@@ -706,7 +707,7 @@ def test_sandbox_uv_venv_cache_and_command_builders(tmp_path: Path, monkeypatch:
             with pytest.raises(ProvrunError, match="uv binary not found"):
                 ensure_uv_venv(pkg, cache_root=tmp_path / "vcache_nouv")
         with pytest.raises(ProvrunError, match="uv sync failed"):
-            ensure_uv_venv(pkg, cache_root=tmp_path / "vcache_fail", uv_bin="/bin/false")
+            ensure_uv_venv(pkg, cache_root=tmp_path / "vcache_fail", uv_bin=false_bin)
 
         v1 = ensure_uv_venv(
             pkg,

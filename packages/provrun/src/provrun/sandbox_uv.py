@@ -11,8 +11,9 @@ contract:
   ``--unshare-user``, ``--unshare-net``, ``--unshare-pid``, ``--die-with-parent``
   and ``--clearenv``.
 - On macOS, launches ``sandbox-exec`` with a generated Seatbelt profile denying
-  network access and restricting writes to ``output``, ``scratch``, and the
-  NDJSON events directory.
+  network access, restricting file reads to macOS system roots, Python/venv
+  prefixes, allowed worker folders, and ``events.ndjson``, and restricting file
+  writes to ``output``, ``scratch``, ``events.ndjson``, and ``/dev/null``.
 """
 
 from __future__ import annotations
@@ -51,17 +52,47 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BwrapProbeResult",
+    "SandboxExecProbeResult",
     "WorkerRunResult",
     "build_bwrap_command",
     "build_sandbox_exec_command",
     "default_venv_cache_root",
     "ensure_uv_venv",
     "probe_bwrap",
+    "probe_sandbox_exec",
     "run_sandboxed_worker",
 ]
 
 _DEFAULT_WORKER_TIMEOUT = 120.0
 _BWRAP_SYSTEM_LINKS = ("/bin", "/sbin", "/lib", "/lib64")
+_SANDBOX_EXEC_PROBE_PROFILE = "(version 1)(allow default)(deny network*)(deny file-link)(deny file-clone)"
+_MACOS_SYSTEM_READ_ROOTS: tuple[str, ...] = (
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library",
+    "/private/etc",
+    "/private/var/db",
+    "/private/var/select",
+    "/dev",
+    "/opt/homebrew",
+)
+_OVERLY_BROAD_READ_ROOTS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/Applications",
+        "/Users",
+        "/Volumes",
+        "/home",
+        "/tmp",
+        "/private/tmp",
+        "/var",
+        "/private/var",
+        "/private",
+    }
+)
+_BROAD_HOME_SUBDIRS: tuple[str, ...] = (".local", ".local/share", ".config", ".cache", "Library")
 _BLOCKED_EXTRA_ENV = frozenset(
     {
         "LD_PRELOAD",
@@ -81,6 +112,16 @@ class BwrapProbeResult:
 
     ok: bool  # True when unprivileged user, net and pid namespaces work
     binary: str | None = None  # Resolved path to the bwrap binary if present
+    error: str | None = None  # Failure summary when ok is False
+    remediation: str | None = None  # Actionable remediation steps for the operator
+
+
+@dataclass(frozen=True)
+class SandboxExecProbeResult:
+    """Result of probing macOS ``sandbox-exec`` Seatbelt support on the current host."""
+
+    ok: bool  # True when sandbox-exec executes a minimal Seatbelt profile cleanly
+    binary: str | None = None  # Resolved path to the sandbox-exec binary if present
     error: str | None = None  # Failure summary when ok is False
     remediation: str | None = None  # Actionable remediation steps for the operator
 
@@ -194,6 +235,51 @@ def probe_bwrap(
             ),
         )
     return BwrapProbeResult(ok=True, binary=binary)
+
+
+def probe_sandbox_exec(
+    *,
+    sandbox_exec_bin: str | None = None,  # Optional explicit path to the sandbox-exec binary
+) -> SandboxExecProbeResult:  # Probe result with remediation instructions on failure
+    """Run a fast Seatbelt smoke check to verify macOS ``sandbox-exec`` works on this host."""
+    binary = (
+        sandbox_exec_bin
+        or shutil.which("sandbox-exec")
+        or ("/usr/bin/sandbox-exec" if Path("/usr/bin/sandbox-exec").exists() else None)
+    )
+    if not binary:
+        return SandboxExecProbeResult(
+            ok=False,
+            binary=None,
+            error="sandbox-exec binary not found on PATH or at /usr/bin/sandbox-exec",
+            remediation=(
+                "macOS Seatbelt sandbox-exec is required for sandbox='sandbox_exec'. "
+                "Use bwrap on Linux or switch to `--runtime docker`."
+            ),
+        )
+    true_bin = "/usr/bin/true" if Path("/usr/bin/true").exists() else "/bin/true"
+    cmd = [binary, "-p", _SANDBOX_EXEC_PROBE_PROFILE, "--", true_bin]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return SandboxExecProbeResult(
+            ok=False,
+            binary=binary,
+            error=str(exc),
+            remediation="Verify macOS sandbox-exec availability or switch to `--runtime docker`.",
+        )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"sandbox-exec exited with code {proc.returncode}").strip()
+        return SandboxExecProbeResult(
+            ok=False,
+            binary=binary,
+            error=err,
+            remediation=(
+                "macOS Seatbelt rejected the probe profile or sandbox-exec is restricted on this host. "
+                "Check macOS Seatbelt permissions or switch to `--runtime docker`."
+            ),
+        )
+    return SandboxExecProbeResult(ok=True, binary=binary)
 
 
 def ensure_uv_venv(
@@ -393,9 +479,89 @@ def build_bwrap_command(
     return cmd
 
 
+def _sbpl_quote_str(raw: str) -> str:
+    """Escape a path string for a macOS Seatbelt SBPL double-quoted string literal."""
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise RunSettingError(f"path contains unsupported control character for Seatbelt profile: {raw!r}")
+    return raw.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _sbpl_quote(path: Path) -> str:
-    """Escape a filesystem path for a macOS Seatbelt SBPL string literal."""
-    return str(path.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    """Resolve and escape a filesystem path for a macOS Seatbelt SBPL string literal."""
+    return _sbpl_quote_str(str(path.resolve()))
+
+
+def _is_broad_read_root(path: Path, home_dir: Path) -> bool:
+    """Return True when path is too broad (such as /, $HOME, or $HOME/.local) for Seatbelt subpath access."""
+    if str(path) in _OVERLY_BROAD_READ_ROOTS or path == home_dir:
+        return True
+    return any(path == (home_dir / sub) for sub in _BROAD_HOME_SUBDIRS)
+
+
+def _python_read_rules(
+    python_bin: Path,
+    *,
+    venv_dir: Path | None,
+    home_dir: Path,
+) -> tuple[list[Path], list[Path]]:
+    """Collect narrow Seatbelt read subpath directories and literal binaries for a Python interpreter."""
+    subpaths: list[Path] = []
+    literals: list[Path] = []
+    seen_sub: set[Path] = set()
+    seen_lit: set[Path] = set()
+
+    def _add_subpath(root: Path) -> bool:
+        """Record root as a read subpath when it exists and is narrower than broad OS/home roots."""
+        if not root.is_dir() or _is_broad_read_root(root, home_dir):
+            return False
+        if root not in seen_sub:
+            seen_sub.add(root)
+            subpaths.append(root)
+        return True
+
+    def _add_bin(candidate: Path) -> None:
+        """Allow the narrowest valid prefix, parent directory, or literal path for a Python binary."""
+        if _add_subpath(candidate.parent.parent.resolve()):
+            return
+        if _add_subpath(candidate.parent.resolve()):
+            return
+        resolved = candidate.resolve()
+        if resolved not in seen_lit:
+            seen_lit.add(resolved)
+            literals.append(resolved)
+
+    if venv_dir is not None:
+        _add_subpath(venv_dir.resolve())
+
+    cur = python_bin
+    visited: set[Path] = set()
+    for _ in range(16):
+        if cur in visited:
+            break
+        visited.add(cur)
+        _add_bin(cur)
+        if not cur.is_symlink():
+            break
+        raw_target = Path(os.readlink(cur))
+        joined = raw_target if raw_target.is_absolute() else (cur.parent.resolve() / raw_target)
+        cur = Path(os.path.normpath(joined))
+    _add_bin(python_bin.resolve())
+
+    cfg_root = venv_dir.resolve() if venv_dir is not None else python_bin.parent.parent.resolve()
+    pyvenv_cfg = cfg_root / "pyvenv.cfg"
+    if pyvenv_cfg.is_file():
+        for line in pyvenv_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, sep, val = line.partition("=")
+            if sep and key.strip().lower() == "home":
+                raw_home = val.strip()
+                if raw_home and "\x00" not in raw_home:
+                    home_cand = Path(raw_home).expanduser()
+                    if home_cand.is_absolute():
+                        home_bin_dir = home_cand.resolve()
+                        if home_bin_dir.is_dir():
+                            _add_bin(home_bin_dir / "python")
+                break
+    return subpaths, literals
 
 
 def build_sandbox_exec_command(
@@ -405,27 +571,77 @@ def build_sandbox_exec_command(
     input_dir: Path,  # Host staged input directory allowed read-only
     output_dir: Path,  # Host output directory allowed read-write
     scratch_dir: Path,  # Host scratch directory allowed read-write
-    events_dir: Path,  # Host events directory allowed read-write
+    events_dir: Path,  # Host directory containing events.ndjson (only that file is writable)
     skills_dir: Path | None = None,  # Optional staged skills directory allowed read-only
     venv_dir: Path | None = None,  # Optional cached uv virtualenv allowed read-only
+    extra_env: Mapping[str, str] | None = None,  # Optional non-secret / leased env vars for the worker
     sandbox_exec_bin: str = "/usr/bin/sandbox-exec",  # Path to macOS sandbox-exec
     python_executable: Path | None = None,  # Host Python used when venv_dir is None
 ) -> tuple[list[str], dict[str, str]]:  # (argv, clean_env) for macOS sandbox-exec
-    """Construct a macOS ``sandbox-exec`` command and clean environment denying network access."""
+    """Construct a hardened macOS ``sandbox-exec`` command and clean environment."""
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
-    rw_roots = [output_dir, scratch_dir, events_dir]
-    rw_rules = "\n".join(f'  (subpath "{_sbpl_quote(p)}")' for p in rw_roots)
+    events_root = events_dir.resolve()
+    events_path = events_root / "events.ndjson"
+    if events_path.is_symlink():
+        raise ProvrunError(f"worker events path must not be a symlink: {events_path}")
+    if not events_path.exists():
+        events_root.mkdir(parents=True, exist_ok=True)
+        events_path.touch()
+    events_path = events_path.resolve()
+
+    home_dir = Path.home().resolve()
+    worker_roots = [code_dir.resolve(), input_dir.resolve(), output_dir.resolve(), scratch_dir.resolve()]
+    if skills_dir is not None:
+        worker_roots.append(skills_dir.resolve())
+    for worker_root in worker_roots:
+        if _is_broad_read_root(worker_root, home_dir):
+            raise RunSettingError(f"sandbox-exec refuses overly broad worker root: {worker_root}")
+
+    py_subpaths, py_literals = _python_read_rules(py_bin, venv_dir=venv_dir, home_dir=home_dir)
+
+    read_subpaths: list[str] = []
+    seen_read_subpaths: set[str] = set()
+
+    def _push_read_subpath(raw_path: str) -> None:
+        """Record raw_path once in the ordered Seatbelt read subpath list."""
+        if raw_path not in seen_read_subpaths:
+            seen_read_subpaths.add(raw_path)
+            read_subpaths.append(raw_path)
+
+    for sys_root in _MACOS_SYSTEM_READ_ROOTS:
+        _push_read_subpath(sys_root)
+    for py_sub in py_subpaths:
+        _push_read_subpath(str(py_sub))
+    for worker_root in worker_roots:
+        _push_read_subpath(str(worker_root))
+
+    # macOS dyld / CoreFoundation opens literal "/" during startup; literal "/" grants no child access.
+    read_rules_lines = ['  (literal "/")', *(f'  (subpath "{_sbpl_quote_str(p)}")' for p in read_subpaths)]
+    for lit_path in py_literals:
+        read_rules_lines.append(f'  (literal "{_sbpl_quote(lit_path)}")')
+    read_rules_lines.append(f'  (literal "{_sbpl_quote(events_path)}")')
+    read_rules = "\n".join(read_rules_lines)
+
+    rw_subpaths = [output_dir, scratch_dir]
+    rw_rules = "\n".join(f'  (subpath "{_sbpl_quote(p)}")' for p in rw_subpaths)
     profile = (
         "(version 1)\n"
         "(allow default)\n"
         "(deny network*)\n"
+        "(deny file-link)\n"
+        "(deny file-clone)\n"
+        "(deny file-read-data)\n"
+        "(allow file-read-data\n"
+        f"{read_rules}\n"
+        ")\n"
         "(deny file-write*)\n"
         "(allow file-write*\n"
         f"{rw_rules}\n"
         '  (literal "/dev/null")\n'
         ")\n"
+        f'(allow file-write-data (literal "{_sbpl_quote(events_path)}"))\n'
     )
     env_vars: dict[str, str] = {
         "PATH": f"{py_bin.parent}:/usr/bin:/bin",
@@ -438,10 +654,14 @@ def build_sandbox_exec_command(
         "PROVRUN_OUTPUT_DIR": str(output_dir.resolve()),
         "PROVRUN_SCRATCH_DIR": str(scratch_dir.resolve()),
         "PROVRUN_REQUEST_PATH": str((input_dir / "_request.json").resolve()),
-        "PROVRUN_EVENTS_OUT": str((events_dir / "events.ndjson").resolve()),
+        "PROVRUN_EVENTS_OUT": str(events_path),
     }
     if skills_dir is not None:
         env_vars["PROVRUN_SKILLS_DIR"] = str(skills_dir.resolve())
+    if extra_env:
+        for k, v in extra_env.items():
+            if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
+                env_vars[k] = v
     cmd = [sandbox_exec_bin, "-p", profile, "--", *_resolve_python_entrypoint(entrypoint, python_bin=py_bin)]
     return cmd, env_vars
 
@@ -559,9 +779,9 @@ async def run_sandboxed_worker(
         # bwrap --clearenv wipes child environment; pass a minimal env for bwrap itself.
         spawn_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
     elif clean_sandbox == "sandbox_exec":
-        sb_bin = shutil.which("sandbox-exec") or "/usr/bin/sandbox-exec"
-        if not Path(sb_bin).is_file():
-            raise ProvrunError("sandbox-exec binary not found; use bwrap on Linux or a container runtime")
+        sb_probe = await asyncio.to_thread(probe_sandbox_exec)
+        if not sb_probe.ok or not sb_probe.binary:
+            raise ProvrunError(f"sandbox-exec preflight failed: {sb_probe.error}. {sb_probe.remediation}")
         argv, spawn_env = build_sandbox_exec_command(
             entrypoint=entrypoint,
             code_dir=code_dir,
@@ -571,12 +791,9 @@ async def run_sandboxed_worker(
             events_dir=events_dir,
             skills_dir=run.skills_dir,
             venv_dir=venv_dir,
-            sandbox_exec_bin=sb_bin,
+            extra_env=extra_env,
+            sandbox_exec_bin=sb_probe.binary,
         )
-        if extra_env:
-            for k, v in extra_env.items():
-                if k not in spawn_env and k not in _BLOCKED_EXTRA_ENV:
-                    spawn_env[k] = v
         cwd = str(code_dir.resolve())
     else:
         argv, spawn_env = _build_unisolated_command(

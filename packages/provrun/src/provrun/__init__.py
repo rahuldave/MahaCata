@@ -119,12 +119,14 @@ from .resolve import ProvcatResolver, Resolver, Snapshot
 from .runner import RunOutcome, run_agent, run_file, run_file_sync
 from .sandbox_uv import (
     BwrapProbeResult,
+    SandboxExecProbeResult,
     WorkerRunResult,
     build_bwrap_command,
     build_sandbox_exec_command,
     default_venv_cache_root,
     ensure_uv_venv,
     probe_bwrap,
+    probe_sandbox_exec,
     run_sandboxed_worker,
 )
 from .secrets import (
@@ -244,6 +246,7 @@ __all__ = [
     "RunSettingError",
     "RunSettings",
     "RuntimeConfig",
+    "SandboxExecProbeResult",
     "SecretError",
     "SecretLease",
     "SecretsManager",
@@ -302,6 +305,7 @@ __all__ = [
     "parse_model_manifest",
     "probe_bwrap",
     "probe_docker",
+    "probe_sandbox_exec",
     "read_agent",
     "read_code_pkg",
     "read_events",
