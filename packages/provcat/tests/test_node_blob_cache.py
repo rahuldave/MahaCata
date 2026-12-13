@@ -758,3 +758,28 @@ def test_node_blob_cache_error_and_race_branches(tmp_path: Path, monkeypatch: py
             paths = [f.result() for f in futs]
         assert len(set(paths)) == 1
         assert (paths[0] / "ok.txt").read_text(encoding="utf-8") == "steady"
+
+    # Non-dir symlink at dest is cleaned via os.unlink (including FileNotFoundError race)
+    sym_dest = cache._version_folder_path("s3", ["b", "sym-at-dest"], "v1")
+    sym_dest.parent.mkdir(parents=True, exist_ok=True)
+    sym_dest.symlink_to(tmp_path)
+    installed_sym = cache.install_folder(
+        "s3", ["b", "sym-at-dest"], "v1", lambda d: (d / "ok.txt").write_text("sym-ok", encoding="utf-8")
+    )
+    assert installed_sym == sym_dest and not installed_sym.is_symlink()
+    assert (installed_sym / "ok.txt").read_text(encoding="utf-8") == "sym-ok"
+
+    vanish_unlink_dest = cache._version_folder_path("s3", ["b", "vanish-unlink"], "v1")
+    vanish_unlink_dest.parent.mkdir(parents=True, exist_ok=True)
+    vanish_unlink_dest.write_text("stale", encoding="utf-8")
+    real_unlink = os.unlink
+
+    def _vanishing_unlink(p: Path) -> None:
+        real_unlink(p)
+        raise FileNotFoundError("already removed")
+
+    monkeypatch.setattr(nc_mod.os, "unlink", _vanishing_unlink)
+    installed_vu = cache.install_folder(
+        "s3", ["b", "vanish-unlink"], "v1", lambda d: (d / "ok.txt").write_text("vu", encoding="utf-8")
+    )
+    assert (installed_vu / "ok.txt").read_text(encoding="utf-8") == "vu"

@@ -537,6 +537,8 @@ def build_docker_run_command(
         env_vars["PROVRUN_WORKSPACE_DIR"] = "/workspace"
     if host_tools_bin is not None:
         env_vars["PROVRUN_TOOLS_BIN_DIR"] = clean_tools_bin
+        if container_path is not None and any(ch in container_path for ch in ("\r", "\n", "\x00")):
+            raise RunSettingError("container_path must not contain control characters (CR, LF, or NUL)")
         base_path = container_path or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         parts = [p for p in base_path.split(":") if p]
         if clean_tools_bin not in parts:

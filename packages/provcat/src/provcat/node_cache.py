@@ -475,7 +475,10 @@ class NodeBlobCache(Cache):
                 if stat.S_ISDIR(st.st_mode):
                     dest_ready = True
                 else:
-                    self._move_aside(dest)
+                    try:
+                        os.unlink(dest)
+                    except FileNotFoundError:
+                        pass
             if not dest_ready:
                 tmp = Path(tempfile.mkdtemp(dir=self._tmpdir(), prefix="d-"))
                 fill(tmp)

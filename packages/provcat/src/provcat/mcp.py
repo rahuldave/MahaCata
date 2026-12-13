@@ -694,7 +694,7 @@ def read_mcp(
     if strict and "?at=" not in pinned:
         raise ConfigError(f"strict mode requires a pinned commit or version for mcp manifest {uri}")
     snap_path = Path(snap.path)
-    if not snap_path.is_file():
+    if snap_path.is_symlink() or not snap_path.is_file():
         raise ConfigError(f"mcp manifest {uri} is not a regular file")
     raw_bytes = snap_path.read_bytes()
     digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -743,8 +743,14 @@ def list_mcps(
     canonical: list[str] = []
     for folder in found:
         try:
-            norm, _ = validate_mcp_uri(folder)
+            norm, file_uri = validate_mcp_uri(folder)
         except ConfigError:
+            continue
+        try:
+            entry = catalog.stat(file_uri)
+        except (NotFound, FileNotFoundError, ProvcatError):
+            continue
+        if entry.kind != "file":
             continue
         canonical.append(norm)
     return canonical

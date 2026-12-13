@@ -32,6 +32,7 @@ from provcat import (
     Catalog,
     NotFound,
     ProvcatError,
+    Selector,
     Uri,
     UriError,
     parse,
@@ -42,7 +43,6 @@ from provcat.mcp import McpManifest, McpPolicyConfig
 from provcat.stores.local import LocalStore
 from provevi import ProveviError
 
-from .access import AccessDenied
 from .mcp_gateway import BrokerGatewaySession, BuiltinMcpHandler, McpGatewayError
 
 if TYPE_CHECKING:
@@ -51,8 +51,10 @@ if TYPE_CHECKING:
 __all__ = [
     "DEFAULT_GREP_MAX_FILES",
     "DEFAULT_GREP_MAX_FILE_BYTES",
+    "DEFAULT_GREP_MAX_FOLDERS",
     "DEFAULT_GREP_MAX_MATCHES",
     "DEFAULT_GREP_TIMEOUT_SECONDS",
+    "DEFAULT_LIST_MAX_ENTRIES",
     "DEFAULT_READ_RANGE_MAX_BYTES",
     "DEFAULT_READ_RANGE_MAX_LINES",
     "DEFAULT_STAGE_MAX_BYTES",
@@ -71,10 +73,12 @@ PROVCAT_RO_TOOLS: tuple[str, ...] = (
     "provcat.stage",
 )
 
+DEFAULT_LIST_MAX_ENTRIES: int = 1000
 DEFAULT_READ_RANGE_MAX_LINES: int = 200
 DEFAULT_READ_RANGE_MAX_BYTES: int = 65_536
 DEFAULT_GREP_MAX_MATCHES: int = 50
 DEFAULT_GREP_MAX_FILES: int = 200
+DEFAULT_GREP_MAX_FOLDERS: int = 1000
 DEFAULT_GREP_MAX_FILE_BYTES: int = 2 * 1024 * 1024
 DEFAULT_GREP_TIMEOUT_SECONDS: float = 5.0
 DEFAULT_STAGE_MAX_BYTES: int = 100 * 1024 * 1024
@@ -89,12 +93,22 @@ _MAX_STAGE_DEPTH = 32
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 _REGEX_GREP_WORKER = """
-import contextlib
-import json, re, sys
+import json, os, re, stat, sys
 from pathlib import Path
 
+def open_regular_ro(path: Path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
 def iter_bounded_lines(path: Path, max_line_bytes: int):
-    with path.open("rb") as fh:
+    with open_regular_ro(path) as fh:
         line_no = 0
         while True:
             raw = fh.readline(max_line_bytes + 1)
@@ -121,14 +135,23 @@ for item in payload["files"]:
     if len(matches) >= max_matches:
         truncated = True
         break
-    files_scanned += 1
-    for line_no, raw in iter_bounded_lines(Path(item["path"]), max_line_bytes):
-        text_line = raw.decode("utf-8", errors="replace").rstrip("\\r\\n")
-        if compiled.search(text_line):
-            matches.append({"index": item["index"], "line": line_no, "text": text_line[:max_match_chars]})
-            if len(matches) >= max_matches:
-                truncated = True
-                break
+    try:
+        gen = iter_bounded_lines(Path(item["path"]), max_line_bytes)
+        first = True
+        for line_no, raw in gen:
+            if first:
+                files_scanned += 1
+                first = False
+            text_line = raw.decode("utf-8", errors="replace").rstrip("\\r\\n")
+            if compiled.search(text_line):
+                matches.append({"index": item["index"], "line": line_no, "text": text_line[:max_match_chars]})
+                if len(matches) >= max_matches:
+                    truncated = True
+                    break
+        if first:
+            files_scanned += 1
+    except OSError:
+        continue
 sys.stdout.write(json.dumps({"matches": matches, "truncated": truncated, "files_scanned": files_scanned}))
 """.strip()
 
@@ -182,7 +205,7 @@ def _normalize_uri_arg(arguments: Mapping[str, Any], key: str) -> tuple[str, Uri
         parsed = parse(clean)
     except UriError as exc:
         raise McpGatewayError(f"invalid catalog URI for {key}: {exc}", status_code=400, rpc_code=-32602) from None
-    return clean, parsed
+    return str(parsed), parsed
 
 
 def _check_int_arg(
@@ -215,9 +238,9 @@ def _check_bool_arg(arguments: Mapping[str, Any], key: str, *, default: bool) ->
 
 
 def _prefix_matches(uri: str, prefix: str) -> bool:
-    """Return True when selectorless uri equals or descends from prefix."""
+    """Return True when selectorless uri equals or descends from selectorless prefix."""
     clean_uri = uri.split("?", 1)[0].rstrip("/")
-    clean_prefix = prefix.strip()
+    clean_prefix = prefix.split("?", 1)[0].strip()
     if not clean_prefix:
         return False
     if clean_prefix.endswith("://"):
@@ -240,6 +263,24 @@ def _child_uri_for_entry(parent_uri: Uri, entry_uri: Uri) -> str:
     return str(child)
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    """Fail closed when os.walk cannot read a directory."""
+    raise exc
+
+
+def _open_regular_readonly(path: Path) -> Any:
+    """Open path read-only with O_NOFOLLOW and require a regular file via fstat."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
 def _path_total_bytes(path: Path) -> int:
     """Compute total byte size of a plain file or directory tree without following symlinks."""
     try:
@@ -249,7 +290,7 @@ def _path_total_bytes(path: Path) -> int:
         if stat.S_ISREG(st.st_mode):
             return st.st_size
         total = 0
-        for root, dirs, files in os.walk(path, followlinks=False):
+        for root, dirs, files in os.walk(path, followlinks=False, onerror=_raise_walk_error):
             root_p = Path(root)
             for d in dirs:
                 if (root_p / d).is_symlink():
@@ -293,7 +334,7 @@ def _cleanup_readonly_path(path: Path) -> None:
 
 def _is_binary_file(path: Path) -> bool:
     """Return True when the leading chunk of path contains a NUL byte."""
-    with path.open("rb") as fh:
+    with _open_regular_readonly(path) as fh:
         sample = fh.read(_BINARY_SNIFF_BYTES)
     return b"\x00" in sample
 
@@ -314,7 +355,7 @@ def _read_bounded_line_range(
     max_bytes: int,
 ) -> tuple[str, int, int, int | None, bool]:
     """Stream lines [offset_line, offset_line + limit_lines) within max_bytes using O(max_bytes) RAM."""
-    with path.open("rb") as fh:
+    with _open_regular_readonly(path) as fh:
         buf = b""
         eof_stream = False
         cur_line = 1
@@ -398,8 +439,9 @@ def _read_bounded_line_range(
             if over_limit or used_bytes + line_bytes > max_bytes:
                 if not lines:
                     clipped = _clip_utf8_to_bytes(decoded, max_bytes)
-                    lines.append(clipped)
-                    used_bytes = len(clipped.encode("utf-8"))
+                    if clipped:
+                        lines.append(clipped)
+                        used_bytes = len(clipped.encode("utf-8"))
                     next_offset = offset_line + 1
                 else:
                     next_offset = offset_line + len(lines)
@@ -418,7 +460,7 @@ def _read_bounded_line_range(
 
 def _iter_bounded_grep_lines(path: Path) -> Any:
     """Yield (line_no, raw_bytes_capped) pairs without buffering unbounded single lines."""
-    with path.open("rb") as fh:
+    with _open_regular_readonly(path) as fh:
         line_no = 0
         while True:
             raw = fh.readline(_MAX_GREP_LINE_BYTES + 1)
@@ -501,7 +543,11 @@ def _tool_descriptors() -> list[dict[str, Any]]:
 
 
 class ProvcatReadOnlyMcp(BuiltinMcpHandler):
-    """Built-in read-only ``provcat`` WebMCP handler for demand-paged catalog access."""
+    """Built-in read-only ``provcat`` WebMCP handler for demand-paged catalog access.
+
+    Pair this handler with ``ResourceBroker`` so immutable ``?at=commit:`` and
+    ``?at=version:`` pins authorize cleanly for staged folders and files.
+    """
 
     def __init__(
         self,
@@ -509,20 +555,24 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
         *,
         paged_dirs: Mapping[str, Path] | None = None,  # Optional execution_id -> host /paged directory mapping
         allowed_uri_prefixes: Sequence[str] = (),  # Optional extra URI prefixes restricting all provcat-ro calls
+        max_list_entries: int = DEFAULT_LIST_MAX_ENTRIES,  # Maximum entries returned by provcat.list
         max_lines: int = 1000,  # Hard upper bound on limit_lines for provcat.read_range
-        max_read_bytes: int = 262_144,  # Hard upper bound on max_bytes for provcat.read_range
+        max_read_bytes: int = 196_608,  # Hard upper bound on max_bytes for provcat.read_range
         max_grep_matches: int = 200,  # Hard upper bound on max_matches for provcat.grep
         max_grep_files: int = DEFAULT_GREP_MAX_FILES,  # Maximum files scanned per provcat.grep call
+        max_grep_folders: int = DEFAULT_GREP_MAX_FOLDERS,  # Maximum folders visited per provcat.grep call
         max_grep_file_bytes: int = DEFAULT_GREP_MAX_FILE_BYTES,  # Skip files larger than this in provcat.grep
         grep_timeout_seconds: float = DEFAULT_GREP_TIMEOUT_SECONDS,  # Wall-clock timeout for regex provcat.grep
         max_stage_bytes: int = DEFAULT_STAGE_MAX_BYTES,  # Maximum artifact size materialized by provcat.stage
     ) -> None:
         self.catalog = catalog
         self.allowed_uri_prefixes = tuple(p.strip() for p in allowed_uri_prefixes if p and p.strip())
+        self.max_list_entries = _require_positive_int("max_list_entries", max_list_entries)
         self.max_lines = _require_positive_int("max_lines", max_lines)
         self.max_read_bytes = _require_positive_int("max_read_bytes", max_read_bytes)
         self.max_grep_matches = _require_positive_int("max_grep_matches", max_grep_matches)
         self.max_grep_files = _require_positive_int("max_grep_files", max_grep_files)
+        self.max_grep_folders = _require_positive_int("max_grep_folders", max_grep_folders)
         self.max_grep_file_bytes = _require_positive_int("max_grep_file_bytes", max_grep_file_bytes)
         self.grep_timeout_seconds = _require_positive_float("grep_timeout_seconds", grep_timeout_seconds)
         self.max_stage_bytes = _require_positive_int("max_stage_bytes", max_stage_bytes)
@@ -600,7 +650,11 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                 )
 
     def _check_scope_policy(self, session: BrokerGatewaySession, uri: str, parsed: Uri) -> None:
-        """Enforce layered ProfilePolicy allowed_schemes, allowed_uri_prefixes, and local symlink checks."""
+        """Enforce layered ProfilePolicy allowed_schemes, allowed_uri_prefixes, metadata, and symlink checks."""
+        if ".provcat" in parsed.segments:
+            raise McpGatewayError(
+                "access denied for internal catalog metadata .provcat", status_code=403, rpc_code=-32001
+            )
         for prof in session.broker.effective_profiles():
             try:
                 prof.check_uri_scheme(parsed.scheme)
@@ -613,16 +667,9 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
         self._check_no_local_symlinks(parsed)
 
     def _authorize_uri(self, session: BrokerGatewaySession, uri: str, parsed: Uri, *, tool_name: str) -> None:
-        """Enforce scope policy and record an authoritative Broker pinned_read grant."""
+        """Enforce scope policy and record an authoritative Broker pinned_read grant under session lock."""
         self._check_scope_policy(session, uri, parsed)
-        try:
-            session.broker.request(session.ctx, uri, "pinned_read", purpose=f"provcat_ro:{tool_name}")
-        except AccessDenied as exc:
-            raise McpGatewayError(
-                f"access denied for {uri}: {exc.grant.reason}", status_code=403, rpc_code=-32001
-            ) from None
-        except ProveviError:
-            raise McpGatewayError("broker session recorder is closed", status_code=401, rpc_code=-32001) from None
+        session.request_access(uri, "pinned_read", purpose=f"provcat_ro:{tool_name}")
 
     def _child_allowed(self, session: BrokerGatewaySession, child_uri: str) -> bool:
         """Return True when child_uri passes scope policy and broker.decide without emitting noise."""
@@ -654,16 +701,12 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
         if extra:
             data.update(extra)
         ref_logical = logical_uri if logical_uri is not None else str(snap.uri)
-        try:
-            session.ctx.recorder.emit(
-                "input_staged",
-                "ProvcatReadOnlyMcp",
-                refs=[ref_logical, str(snap.pinned)],
-                data=data,
-                confidence="observed",
-            )
-        except ProveviError:
-            raise McpGatewayError("broker session recorder is closed", status_code=401, rpc_code=-32001) from None
+        session.emit_observed(
+            "input_staged",
+            "ProvcatReadOnlyMcp",
+            refs=[ref_logical, str(snap.pinned)],
+            data=data,
+        )
 
     def _record_context_event(
         self,
@@ -673,16 +716,12 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
         data: dict[str, Any],
     ) -> None:
         """Emit an observed context_resolved event for catalog list and stat lookups."""
-        try:
-            session.ctx.recorder.emit(
-                "context_resolved",
-                "ProvcatReadOnlyMcp",
-                refs=refs,
-                data=data,
-                confidence="observed",
-            )
-        except ProveviError:
-            raise McpGatewayError("broker session recorder is closed", status_code=401, rpc_code=-32001) from None
+        session.emit_observed(
+            "context_resolved",
+            "ProvcatReadOnlyMcp",
+            refs=refs,
+            data=data,
+        )
 
     def list_tools(
         self,
@@ -724,10 +763,14 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
             raise McpGatewayError(f"catalog list error: {exc}", status_code=502, rpc_code=-32002) from None
 
         entries: list[dict[str, Any]] = []
+        truncated = False
         for entry in raw_entries:
             child_uri = _child_uri_for_entry(parsed, entry.uri)
             if not self._child_allowed(session, child_uri):
                 continue
+            if len(entries) >= self.max_list_entries:
+                truncated = True
+                break
             name = entry.uri.segments[-1] if entry.uri.segments else str(entry.uri)
             entries.append(
                 {
@@ -741,9 +784,14 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
         self._record_context_event(
             session,
             refs=[uri_prefix],
-            data={"operation": "provcat.list", "uri_prefix": uri_prefix, "count": len(entries)},
+            data={
+                "operation": "provcat.list",
+                "uri_prefix": uri_prefix,
+                "count": len(entries),
+                "truncated": truncated,
+            },
         )
-        return {"uri_prefix": uri_prefix, "entries": entries, "count": len(entries)}
+        return {"uri_prefix": uri_prefix, "entries": entries, "count": len(entries), "truncated": truncated}
 
     def _stat_or_raise(self, uri: str) -> Any:
         """Call catalog.stat(uri) and translate NotFound/ProvcatError/OSError into McpGatewayError."""
@@ -835,18 +883,32 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
         except OSError as exc:
             raise McpGatewayError(f"failed to read snapshot file: {exc}", status_code=500, rpc_code=-32002) from None
 
-        self._record_paged_input(
-            session,
-            snap,
-            agent_path="paged:read_range",
-            name=snap.path.name,
-            extra={
-                "offset_line": offset_line,
-                "limit_lines": limit_lines,
-                "lines_returned": lines_returned,
-                "bytes_returned": used_bytes,
-            },
-        )
+        if lines_returned > 0:
+            self._record_paged_input(
+                session,
+                snap,
+                agent_path="paged:read_range",
+                name=snap.path.name,
+                extra={
+                    "offset_line": offset_line,
+                    "limit_lines": limit_lines,
+                    "lines_returned": lines_returned,
+                    "bytes_returned": used_bytes,
+                },
+            )
+        else:
+            self._record_context_event(
+                session,
+                refs=[str(snap.uri), str(snap.pinned)],
+                data={
+                    "operation": "provcat.read_range",
+                    "uri": str(snap.uri),
+                    "pinned": str(snap.pinned),
+                    "offset_line": offset_line,
+                    "lines_returned": 0,
+                    "bytes_returned": 0,
+                },
+            )
         return {
             "uri": str(snap.uri),
             "pinned": str(snap.pinned),
@@ -873,11 +935,16 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
         capped = False
         queue: deque[tuple[str, Uri, int]] = deque([(root_uri, root_parsed, 0)])
         seen_folders: set[str] = {root_uri}
+        folders_visited = 0
         while queue:
             cur_uri, cur_parsed, depth = queue.popleft()
             if depth > _MAX_GREP_DEPTH:
                 capped = True
                 continue
+            if folders_visited >= self.max_grep_folders:
+                capped = True
+                break
+            folders_visited += 1
             try:
                 children = self.catalog.list(cur_uri)
             except (ProvcatError, OSError):
@@ -927,6 +994,7 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                 capture_output=True,
                 text=True,
                 timeout=self.grep_timeout_seconds,
+                env={},
                 check=False,
             )
         except subprocess.TimeoutExpired:
@@ -1051,6 +1119,9 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
 
         for idx, count in per_file_counts.items():
             snap = candidates[idx]
+            child_uri = str(snap.uri)
+            if child_uri != uri_prefix:
+                session.request_access(child_uri, "pinned_read", purpose="provcat_ro:provcat.grep_match")
             self._record_paged_input(
                 session,
                 snap,
@@ -1128,41 +1199,47 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
     ) -> None:
         """Verify every materialized file and directory inside snap_path passes authorization before staging."""
         base = root_parsed.without_selector()
-        for root, dirs, files in os.walk(snap_path, followlinks=False):
-            rel_root = Path(root).relative_to(snap_path)
-            rel_prefix = () if rel_root == Path(".") else rel_root.parts
-            if len(rel_prefix) > _MAX_STAGE_DEPTH:
-                raise McpGatewayError(
-                    f"folder depth exceeds provcat.stage limit ({_MAX_STAGE_DEPTH})",
-                    status_code=413,
-                    rpc_code=-32002,
-                )
-            for name in (*dirs, *files):
-                if name == ".provcat":
+        try:
+            walk_iter = os.walk(snap_path, followlinks=False, onerror=_raise_walk_error)
+            for root, dirs, files in walk_iter:
+                rel_root = Path(root).relative_to(snap_path)
+                rel_prefix = () if rel_root == Path(".") else rel_root.parts
+                if len(rel_prefix) > _MAX_STAGE_DEPTH:
                     raise McpGatewayError(
-                        "access denied for internal catalog metadata .provcat",
-                        status_code=403,
-                        rpc_code=-32001,
+                        f"folder depth exceeds provcat.stage limit ({_MAX_STAGE_DEPTH})",
+                        status_code=413,
+                        rpc_code=-32002,
                     )
-                child = base
-                try:
-                    for part in (*rel_prefix, name):
-                        child = child.child(part)
-                except UriError:
-                    raise McpGatewayError(
-                        f"access denied for invalid folder descendant {name!r}",
-                        status_code=403,
-                        rpc_code=-32001,
-                    ) from None
-                if root_parsed.selector is not None:
-                    child = child.with_selector(root_parsed.selector)
-                child_str = str(child)
-                if not self._child_allowed(session, child_str):
-                    raise McpGatewayError(
-                        f"access denied for folder descendant {child_str}",
-                        status_code=403,
-                        rpc_code=-32001,
-                    )
+                for name in (*dirs, *files):
+                    if name == ".provcat":
+                        raise McpGatewayError(
+                            "access denied for internal catalog metadata .provcat",
+                            status_code=403,
+                            rpc_code=-32001,
+                        )
+                    child = base
+                    try:
+                        for part in (*rel_prefix, name):
+                            child = child.child(part)
+                    except UriError:
+                        raise McpGatewayError(
+                            f"access denied for invalid folder descendant {name!r}",
+                            status_code=403,
+                            rpc_code=-32001,
+                        ) from None
+                    if root_parsed.selector is not None:
+                        child = child.with_selector(root_parsed.selector)
+                    child_str = str(child)
+                    if not self._child_allowed(session, child_str):
+                        raise McpGatewayError(
+                            f"access denied for folder descendant {child_str}",
+                            status_code=403,
+                            rpc_code=-32001,
+                        )
+        except OSError as exc:
+            raise McpGatewayError(
+                f"failed to inspect snapshot folder: {exc}", status_code=500, rpc_code=-32002
+            ) from None
 
     def _resolve_stage_pin(self, uri: str, parsed: Uri) -> tuple[str, Uri]:
         """Return a pinned stage URI only when the catalog resolver accepts the pin selector."""
@@ -1172,14 +1249,23 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
             pinned = self.catalog.pin(uri)
         except ProvcatError:
             return uri, parsed
-        if pinned.selector is None:
-            return uri, parsed
         stores = getattr(self.catalog, "stores", None)
         if isinstance(stores, Mapping) and parsed.scheme in stores:
             return str(pinned), pinned
-        candidate = parsed.with_selector(pinned.selector)
         resolver = getattr(self.catalog, "resolver", None)
-        if resolver is not None:
+        candidate: Uri | None = None
+        if pinned.selector is not None:
+            candidate = parsed.with_selector(pinned.selector)
+        elif isinstance(stores, Mapping):
+            store = stores.get(pinned.scheme)
+            if (
+                store is not None
+                and getattr(store, "commit", None) is not None
+                and getattr(store, "refs_in_path", False)
+                and pinned.segments
+            ):
+                candidate = parsed.with_selector(Selector("commit", pinned.segments[0]))
+        if candidate is not None and resolver is not None:
             try:
                 if resolver.resolve(candidate).physical == pinned:
                     return str(candidate), candidate
@@ -1219,7 +1305,14 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                 rpc_code=-32002,
             )
 
-        if snap.kind == "folder":
+        is_dir_path = snap.path.is_dir()
+        if (snap.kind == "folder") != is_dir_path:
+            raise McpGatewayError(
+                f"snapshot kind {snap.kind!r} does not match path type at {snap.path}",
+                status_code=500,
+                rpc_code=-32002,
+            )
+        if snap.kind == "folder" or is_dir_path:
             self._verify_snapshot_tree_allowed(session, snap.path, stage_parsed)
 
         with self._stage_lock:
@@ -1263,6 +1356,7 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                         f"failed to prepare paged staging root: {exc}", status_code=500, rpc_code=-32002
                     ) from None
                 tmp_dest = staging_root / f"{snap.digest}.{os.getpid()}.{secrets.token_hex(6)}"
+                placed_dest = False
                 try:
                     staged_digest = project_readonly(snap.path, tmp_dest)
                     if staged_digest != snap.digest:
@@ -1276,13 +1370,14 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                         # Moving a directory across parent directories updates its '..' entry, requiring owner +w.
                         os.chmod(tmp_dest, 0o755)
                     os.replace(tmp_dest, dest)
+                    placed_dest = True
                     if is_dir:
                         os.chmod(dest, 0o555)
                 except McpGatewayError:
                     _cleanup_readonly_path(tmp_dest)
                     raise
                 except (ProvcatError, OSError) as exc:
-                    _cleanup_readonly_path(tmp_dest)
+                    _cleanup_readonly_path(dest if placed_dest else tmp_dest)
                     raise McpGatewayError(
                         f"provcat.stage projection failed: {exc}", status_code=500, rpc_code=-32002
                     ) from None

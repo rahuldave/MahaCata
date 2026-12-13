@@ -75,6 +75,8 @@ _UpstreamCaller = Callable[[str, Mapping[str, str], dict[str, Any], float, int],
 _UMASK_LOCK = threading.Lock()
 _JTI_LOCK = threading.Lock()
 _JTI_EXPIRIES: dict[int, dict[str, int]] = {}
+_MAX_TRACKED_JTI_SETS = 256
+_CAP_LIST_KEYS: tuple[str, ...] = ("rows", "items", "records", "entries", "matches")
 _AWS_IPV6_IMDS = ipaddress.IPv6Address("fd00:ec2::254")
 _METADATA_HOSTS: frozenset[str] = frozenset(
     {"metadata.google.internal", "metadata.goog", "metadata", "instance-data", "metadata.azure.internal"}
@@ -272,12 +274,35 @@ def verify_provenance_headers(
     if not jti:
         raise McpGatewayError("missing X-Mahacata-Provenance-Jti header", status_code=401)
     if seen_jtis is not None:
+        if isinstance(max_seen_jtis, bool) or not isinstance(max_seen_jtis, int) or max_seen_jtis <= 0:
+            raise McpGatewayError("max_seen_jtis must be a positive integer", status_code=500)
         with _JTI_LOCK:
             if jti in seen_jtis:
                 raise McpGatewayError("replayed provenance nonce", status_code=401)
-            exp_map = _JTI_EXPIRIES.setdefault(id(seen_jtis), {})
-            if max_seen_jtis > 0 and len(seen_jtis) >= max_seen_jtis:
-                expired = [k for k in list(seen_jtis) if exp_map.get(k, 0) <= current]
+            set_key = id(seen_jtis)
+            exp_map = _JTI_EXPIRIES.pop(set_key, None)
+            if exp_map is None:
+                if len(_JTI_EXPIRIES) >= _MAX_TRACKED_JTI_SETS:
+                    # First purge tracked sets whose recorded nonces have all already expired.
+                    expired_sets = [
+                        sid
+                        for sid, emap in list(_JTI_EXPIRIES.items())
+                        if not emap or all(ts <= current for ts in emap.values())
+                    ]
+                    for sid in expired_sets:
+                        _JTI_EXPIRIES.pop(sid, None)
+                while len(_JTI_EXPIRIES) >= _MAX_TRACKED_JTI_SETS:
+                    _JTI_EXPIRIES.pop(next(iter(_JTI_EXPIRIES)), None)
+                exp_map = {}
+            else:
+                # Reconcile stale keys if a new set reused the id() of a garbage-collected set.
+                stale = [k for k in exp_map if k not in seen_jtis]
+                for k in stale:
+                    exp_map.pop(k, None)
+            _JTI_EXPIRIES[set_key] = exp_map
+            if len(seen_jtis) >= max_seen_jtis:
+                # Fail closed: only prune nonces with a known expiry <= current.
+                expired = [k for k in list(seen_jtis) if (exp_val := exp_map.get(k)) is not None and exp_val <= current]
                 for k in expired:
                     seen_jtis.discard(k)
                     exp_map.pop(k, None)
@@ -342,7 +367,7 @@ def _cap_value(val: Any, max_rows: int, depth: int) -> tuple[Any, bool]:
         return val, False
     out = dict(val)
     changed = False
-    for key in ("rows", "items", "records"):
+    for key in _CAP_LIST_KEYS:
         v = out.get(key)
         if isinstance(v, list):
             kept = v
@@ -359,7 +384,7 @@ def _cap_value(val: Any, max_rows: int, depth: int) -> tuple[Any, bool]:
                 out["max_rows"] = max_rows
                 changed = True
     for key, v in list(out.items()):
-        if key in ("rows", "items", "records", "content"):
+        if key in (*_CAP_LIST_KEYS, "content"):
             continue
         if isinstance(v, (dict, list)):
             capped_sub, sub_changed = _cap_value(v, max_rows, depth + 1)
@@ -373,41 +398,50 @@ def _cap_value(val: Any, max_rows: int, depth: int) -> tuple[Any, bool]:
         new_content: list[Any] = []
         content_changed = False
         for item in content:
-            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-                try:
-                    parsed = json.loads(
-                        item["text"], parse_constant=_reject_json_constant, parse_float=_parse_finite_float
-                    )
-                except ValueError:
-                    new_content.append(item)
-                    continue
-                if isinstance(parsed, list):
-                    if len(parsed) > max_rows:
-                        kept_items, _ = _cap_value(parsed[:max_rows], max_rows, depth + 1)
-                        capped_obj = {
-                            "items": kept_items,
-                            "total_rows": len(parsed),
-                            "truncated": True,
-                            "max_rows": max_rows,
-                        }
-                        new_content.append({**item, "text": json.dumps(capped_obj, allow_nan=False)})
-                        content_changed = True
-                    else:
-                        capped_items, inner_changed = _cap_value(parsed, max_rows, depth + 1)
-                        if inner_changed:
-                            new_content.append({**item, "text": json.dumps(capped_items, allow_nan=False)})
-                            content_changed = True
+            if isinstance(item, dict):
+                cur_item = item
+                item_changed = False
+                if item.get("type") == "text" and isinstance(item.get("text"), str):
+                    try:
+                        parsed = json.loads(
+                            item["text"], parse_constant=_reject_json_constant, parse_float=_parse_finite_float
+                        )
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, list):
+                        if len(parsed) > max_rows:
+                            kept_items, _ = _cap_value(parsed[:max_rows], max_rows, depth + 1)
+                            capped_obj = {
+                                "items": kept_items,
+                                "total_rows": len(parsed),
+                                "truncated": True,
+                                "max_rows": max_rows,
+                            }
+                            cur_item = {**cur_item, "text": json.dumps(capped_obj, allow_nan=False)}
+                            item_changed = True
                         else:
-                            new_content.append(item)
-                elif isinstance(parsed, dict):
-                    capped_dict, inner_changed = _cap_value(parsed, max_rows, depth + 1)
-                    if inner_changed:
-                        new_content.append({**item, "text": json.dumps(capped_dict, allow_nan=False)})
-                        content_changed = True
-                    else:
-                        new_content.append(item)
-                else:
-                    new_content.append(item)
+                            capped_items, inner_changed = _cap_value(parsed, max_rows, depth + 1)
+                            if inner_changed:
+                                cur_item = {**cur_item, "text": json.dumps(capped_items, allow_nan=False)}
+                                item_changed = True
+                    elif isinstance(parsed, dict):
+                        capped_dict, inner_changed = _cap_value(parsed, max_rows, depth + 1)
+                        if inner_changed:
+                            cur_item = {**cur_item, "text": json.dumps(capped_dict, allow_nan=False)}
+                            item_changed = True
+                # Also recurse into non-text content dicts and any extra nested keys on content entries.
+                capped_extra, extra_changed = _cap_value(cur_item, max_rows, depth + 1)
+                if extra_changed:
+                    cur_item = capped_extra
+                    item_changed = True
+                if item_changed:
+                    content_changed = True
+                new_content.append(cur_item)
+            elif isinstance(item, list):
+                capped_list, list_changed = _cap_value(item, max_rows, depth + 1)
+                if list_changed:
+                    content_changed = True
+                new_content.append(capped_list)
             else:
                 new_content.append(item)
         if content_changed:
@@ -474,6 +508,49 @@ class BrokerGatewaySession:
             f"run_id={self.ctx.run_id!r}, servers={sorted(self.servers)!r})"
         )
 
+    def emit_observed(
+        self,
+        kind: str,  # Evidence event type to record
+        source: str,  # Component name recorded on the event
+        *,
+        refs: list[str],  # Referenced catalog or run URIs
+        data: dict[str, Any],  # Structured event metadata dictionary
+        payload: dict[str, Any] | None = None,  # Optional content-addressed payload dictionary
+    ) -> None:  # Records an observed event under the session lock
+        """Emit an observed ``provevi`` event synchronized with ``unregister_session()``."""
+        with self._emit_lock:
+            if self._closed:
+                raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
+            try:
+                if payload is not None:
+                    self.ctx.recorder.emit(kind, source, refs=refs, data=data, payload=payload, confidence="observed")
+                else:
+                    self.ctx.recorder.emit(kind, source, refs=refs, data=data, confidence="observed")
+            except ProveviError:
+                raise McpGatewayError("broker session recorder is closed", status_code=401, rpc_code=-32001) from None
+
+    def request_access(
+        self,
+        uri: str,  # Catalog URI to authorize via the run Broker
+        mode: str,  # Access mode such as pinned_read
+        *,
+        purpose: str,  # Purpose label recorded on access events
+    ) -> Any:  # Granted Access Grant object; raises McpGatewayError on deny or closed session
+        """Authorize a URI via the run Broker while holding the session emission lock."""
+        from .access import AccessDenied
+
+        with self._emit_lock:
+            if self._closed:
+                raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
+            try:
+                return self.broker.request(self.ctx, uri, mode, purpose=purpose)
+            except AccessDenied as exc:
+                raise McpGatewayError(
+                    f"access denied for {uri}: {exc.grant.reason}", status_code=403, rpc_code=-32001
+                ) from None
+            except ProveviError:
+                raise McpGatewayError("broker session recorder is closed", status_code=401, rpc_code=-32001) from None
+
     def check_rate_limit(
         self,
         server_uri: str,  # Canonical mcp:// server URI to rate-limit
@@ -498,8 +575,10 @@ def _sha256_json(obj: Any) -> str:
     """Compute a deterministic SHA-256 digest of a JSON-serializable object."""
     try:
         raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False).encode("utf-8")
-    except ValueError as exc:
-        raise McpGatewayError(f"JSON payload contains non-standard float value: {exc}", status_code=400) from None
+    except (ValueError, TypeError) as exc:
+        raise McpGatewayError(
+            f"JSON payload contains non-standard float or unserializable value: {exc}", status_code=400
+        ) from None
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -639,18 +718,7 @@ class BrokerGateway:
         payload: dict[str, Any] | None = None,
     ) -> None:
         """Emit an observed provevi event synchronized with unregister_session()."""
-        with session._emit_lock:
-            if session._closed:
-                raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
-            try:
-                if payload is not None:
-                    session.ctx.recorder.emit(
-                        kind, source, refs=refs, data=data, payload=payload, confidence="observed"
-                    )
-                else:
-                    session.ctx.recorder.emit(kind, source, refs=refs, data=data, confidence="observed")
-            except ProveviError:
-                raise McpGatewayError("broker session recorder is closed", status_code=401, rpc_code=-32001) from None
+        session.emit_observed(kind, source, refs=refs, data=data, payload=payload)
 
     def authenticate(
         self,
@@ -663,7 +731,11 @@ class BrokerGateway:
         if session is None or session.closed or not isinstance(authorization_header, str):
             raise McpGatewayError("unauthorized broker session", status_code=401, rpc_code=-32001)
         scheme, sep, token = authorization_header.strip().partition(" ")
-        if not sep or scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), session.bearer_token):
+        if (
+            not sep
+            or scheme.lower() != "bearer"
+            or not hmac.compare_digest(token.strip().encode("utf-8"), session.bearer_token.encode("utf-8"))
+        ):
             raise McpGatewayError("invalid broker bearer token", status_code=401, rpc_code=-32001)
         return session
 
@@ -1007,7 +1079,7 @@ class BrokerGateway:
                         srv_visible.append({**tool, "server": manifest.name, "server_uri": server_uri})
                 try:
                     json.dumps(srv_visible, default=str, allow_nan=False)
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     raise McpGatewayError(
                         f"MCP tools/list response contains non-standard float value: {exc}",
                         status_code=502,
@@ -1157,7 +1229,7 @@ class BrokerGateway:
                 encoded = json.dumps(
                     capped, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False
                 ).encode("utf-8")
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 raise McpGatewayError(
                     f"MCP response contains non-standard float value: {exc}", status_code=502, rpc_code=-32002
                 ) from None
@@ -1342,7 +1414,11 @@ def _make_gateway_handler(
             if self.headers.get("Transfer-Encoding") is not None:
                 self._send_json(501, {"error": "Transfer-Encoding is not supported"})
                 return
-            raw_cl = self.headers.get("Content-Length")
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) > 1:
+                self._send_json(400, {"error": "duplicate Content-Length header"})
+                return
+            raw_cl = cl_headers[0] if cl_headers else None
             if raw_cl is None:
                 length = 0
             else:
@@ -1453,17 +1529,17 @@ class BrokerGatewayServer:
             raise McpGatewayError("BrokerGatewayServer is already started", status_code=500)
         handler_cls = _make_gateway_handler(self.gateway, request_timeout=self.request_timeout)
         if self.unix_socket is not None:
-            sock_str = str(self.unix_socket)
-            if len(sock_str.encode("utf-8")) > _MAX_UNIX_SOCKET_BYTES:
-                raise McpGatewayError(
-                    f"unix_socket path exceeds AF_UNIX limit ({_MAX_UNIX_SOCKET_BYTES} bytes): {sock_str}",
-                    status_code=500,
-                )
             if self.unix_socket.is_symlink():
                 raise McpGatewayError(f"unix_socket must not be a symlink: {self.unix_socket}", status_code=500)
             if self.unix_socket.parent.is_symlink():
                 raise McpGatewayError(
                     f"unix_socket parent must not be a symlink: {self.unix_socket.parent}", status_code=500
+                )
+            sock_str = str(self.unix_socket)
+            if len(sock_str.encode("utf-8")) > _MAX_UNIX_SOCKET_BYTES:
+                raise McpGatewayError(
+                    f"unix_socket path exceeds AF_UNIX limit ({_MAX_UNIX_SOCKET_BYTES} bytes): {sock_str}",
+                    status_code=500,
                 )
             if not self.unix_socket.parent.exists():
                 self.unix_socket.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

@@ -866,7 +866,8 @@ def _extract_run_question_and_inputs(
     inputs = [
         inp
         for inp in store.inputs(run_id)
-        if not str(inp.get("agent_path") or "").startswith(("/skills/", "/context/packs/", "/paged/", "paged:"))
+        if inp.get("role") not in ("skill", "context_pack", "paged")
+        and not str(inp.get("agent_path") or "").startswith(("/skills/", "/context/packs/", "/paged/", "paged:"))
     ]
     input_names: list[str] = []
     for inp in inputs:

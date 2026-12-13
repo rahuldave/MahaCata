@@ -491,3 +491,33 @@ def test_validate_mcp_uri_and_catalog_crud_and_discovery(tmp_path: Path) -> None
     (dir_as_file / "inner.txt").write_text("hi", encoding="utf-8")
     with pytest.raises(ConfigError, match="not a regular file"):
         read_mcp(cat, "mcp://acme/platform/dev/dir-bad")
+
+    # list_mcps excludes folders whose mcp.yaml is a directory or cannot be stat'd
+    import provcat.mcp as mcp_mod
+    from provcat import Snapshot
+
+    assert "mcp://acme/platform/dev/dir-bad" not in list_mcps(cat)
+    orig_disc = mcp_mod.discover_manifest_folders
+    mcp_mod.discover_manifest_folders = lambda *a, **kw: [
+        "mcp://acme/platform/dev/dir-bad",
+        "mcp://acme/platform/dev/vanished",
+        "mcp://acme/platform/dev/github-readonly",
+    ]
+    try:
+        assert list_mcps(cat) == ["mcp://acme/platform/dev/github-readonly"]
+    finally:
+        mcp_mod.discover_manifest_folders = orig_disc
+
+    # read_mcp rejects symlink mcp.yaml even when custom catalog.snapshot returns a symlink
+    sym_target = tmp_path / "sym_mcp.yaml"
+    sym_target.write_text("kind: builtin_mcp\nname: sym\nbuiltin: sym\n", encoding="utf-8")
+    sym_link = tmp_path / "mcp_link.yaml"
+    sym_link.symlink_to(sym_target)
+
+    orig_snap = cat.snapshot
+    cat.snapshot = lambda u: Snapshot(parse(u), parse(u), sym_link, "a" * 64, "file")  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ConfigError, match="not a regular file"):
+            read_mcp(cat, "mcp://acme/platform/dev/sym")
+    finally:
+        cat.snapshot = orig_snap  # type: ignore[method-assign]

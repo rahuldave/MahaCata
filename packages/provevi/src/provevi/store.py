@@ -547,7 +547,7 @@ class QueryableEvidenceStore(EvidenceStore):
     def inputs(
         self,
         run_id: str,  # The run's ID
-    ) -> list[dict]:  # `seq`, `uri`, `pinned`, `sha256` and `agent_path` of each
+    ) -> list[dict]:  # `seq`, `uri`, `pinned`, `sha256`, `agent_path` and optional `role` of each
         """Return the inputs staged for one run."""
 
     @abstractmethod
