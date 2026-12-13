@@ -2441,22 +2441,15 @@ def test_live_docker_hardened_examples_and_isolation(tmp_path: Path) -> None:
         assert fin_data["ratios"]["yoy_growth_pct"] == 12.0
 
         # 2. Benefits Navigator live inside hardened Docker via LocalDockerOrchestrator (R2 MUST-FIX #4).
-        import importlib.util
-
-        boot_spec = importlib.util.spec_from_file_location(
-            "benefits_bootstrap_mod", BENEFITS_EXAMPLE / "src" / "benefits_navigator" / "bootstrap.py"
-        )
-        assert boot_spec is not None and boot_spec.loader is not None
-        boot_mod = importlib.util.module_from_spec(boot_spec)
-        boot_spec.loader.exec_module(boot_mod)
+        from benefits_navigator.bootstrap import SYNTHETIC_PLANS, SYNTHETIC_TABLES
 
         ben_inputs: list[InputSpec] = []
-        for fname, content in sorted(boot_mod.SYNTHETIC_TABLES.items()):
+        for fname, content in sorted(SYNTHETIC_TABLES.items()):
             u = f"data://acme/benefits/dev/tables/{fname}"
             fs.write_bytes(u, content.encode("utf-8"))
             ben_inputs.append(InputSpec(uri=u, name=fname))
         fs.commit("data://acme/benefits/dev/tables", "seed benefits tables")
-        for fname, content in sorted(boot_mod.SYNTHETIC_PLANS.items()):
+        for fname, content in sorted(SYNTHETIC_PLANS.items()):
             u = f"data://acme/benefits/dev/plans/{fname}"
             fs.write_bytes(u, content.encode("utf-8"))
             ben_inputs.append(InputSpec(uri=u, name=fname))
