@@ -26,6 +26,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -102,6 +103,12 @@ _BLOCKED_EXTRA_ENV = frozenset(
         "PYTHONINSPECT",
         "PYTHONSTARTUP",
         "PYTHONUSERBASE",
+        "PROVRUN_BROKER_TOKEN",
+        "PROVRUN_BROKER_TOKEN_FILE",
+        "PROVRUN_BROKER_SOCKET",
+        "PROVRUN_BROKER_URL",
+        "PROVRUN_EXECUTION_ID",
+        "PROVRUN_TOOLS_BIN_DIR",
     }
 )
 
@@ -414,6 +421,11 @@ def build_bwrap_command(
     paged_dir: Path | None = None,  # Optional host sibling /paged directory mounted read-only at /paged
     context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
     workspace_dir: Path | None = None,  # Optional host mutable /workspace directory mounted read-write
+    tools_bin_dir: Path | None = None,  # Optional host read-only /tools/bin helper directory
+    broker_socket_path: Path | None = None,  # Host Broker Gateway UDS bound at /run/mahacata/broker.sock
+    broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
+    broker_token_file: Path | None = None,  # Read-only host token file bound at /run/mahacata/broker.token
+    execution_id: str | None = None,  # Optional execution ID exposed via PROVRUN_EXECUTION_ID
     venv_dir: Path | None = None,  # Optional cached uv virtualenv mounted read-only
     extra_env: Mapping[str, str] | None = None,  # Optional non-secret / leased env vars for the worker
     bwrap_bin: str = "bwrap",  # Path to the bwrap binary
@@ -448,6 +460,8 @@ def build_bwrap_command(
         cmd.extend(["--ro-bind", str(skills_dir.resolve()), "/skills"])
     if context_packs_dir is not None:
         cmd.extend(["--ro-bind", str(context_packs_dir.resolve()), "/context/packs"])
+    if tools_bin_dir is not None:
+        cmd.extend(["--ro-bind", str(tools_bin_dir.resolve()), "/tools/bin"])
     events_path = events_dir.resolve() / "events.ndjson"
     if not events_path.exists():
         events_path.parent.mkdir(parents=True, exist_ok=True)
@@ -458,9 +472,23 @@ def build_bwrap_command(
     cmd.extend(["--bind", str(scratch_dir.resolve()), "/scratch"])
     cmd.extend(["--tmpfs", "/run/provrun-events"])
     cmd.extend(["--bind", str(events_path), "/run/provrun-events/events.ndjson"])
+    if broker_socket_path is not None or broker_token_file is not None:
+        cmd.extend(["--tmpfs", "/run/mahacata"])
+    if broker_socket_path is not None:
+        if broker_socket_path.is_symlink():
+            raise ProvrunError(f"broker_socket_path must not be a symlink: {broker_socket_path}")
+        cmd.extend(["--bind", str(broker_socket_path.resolve()), "/run/mahacata/broker.sock"])
+    if broker_token_file is not None:
+        if broker_token_file.is_symlink():
+            raise ProvrunError(f"broker_token_file must not be a symlink: {broker_token_file}")
+        cmd.extend(["--ro-bind", str(broker_token_file.resolve()), "/run/mahacata/broker.token"])
     cmd.extend(["--chdir", "/code"])
 
-    path_env = f"{py_bin.parent}:/usr/bin:/bin"
+    path_parts = [str(py_bin.parent)]
+    if tools_bin_dir is not None:
+        path_parts.append("/tools/bin")
+    path_parts.extend(["/usr/bin", "/bin"])
+    path_env = ":".join(path_parts)
     env_vars: dict[str, str] = {
         "PATH": path_env,
         "HOME": "/scratch",
@@ -482,6 +510,16 @@ def build_bwrap_command(
         env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = "/context/packs"
     if workspace_dir is not None:
         env_vars["PROVRUN_WORKSPACE_DIR"] = "/workspace"
+    if tools_bin_dir is not None:
+        env_vars["PROVRUN_TOOLS_BIN_DIR"] = "/tools/bin"
+    if broker_socket_path is not None:
+        env_vars["PROVRUN_BROKER_SOCKET"] = "/run/mahacata/broker.sock"
+    if broker_url:
+        env_vars["PROVRUN_BROKER_URL"] = broker_url
+    if broker_token_file is not None:
+        env_vars["PROVRUN_BROKER_TOKEN_FILE"] = "/run/mahacata/broker.token"
+    if execution_id:
+        env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
             if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
@@ -591,6 +629,11 @@ def build_sandbox_exec_command(
     paged_dir: Path | None = None,  # Optional sibling paged directory allowed read-only
     context_packs_dir: Path | None = None,  # Optional staged context packs directory allowed read-only
     workspace_dir: Path | None = None,  # Optional mutable workspace directory allowed read-write
+    tools_bin_dir: Path | None = None,  # Optional read-only /tools/bin helper directory
+    broker_socket_path: Path | None = None,  # Optional host Broker Gateway Unix socket path
+    broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
+    broker_token: str | None = None,  # Optional per-run Broker Gateway bearer token
+    execution_id: str | None = None,  # Optional execution ID exposed via PROVRUN_EXECUTION_ID
     venv_dir: Path | None = None,  # Optional cached uv virtualenv allowed read-only
     extra_env: Mapping[str, str] | None = None,  # Optional non-secret / leased env vars for the worker
     sandbox_exec_bin: str = "/usr/bin/sandbox-exec",  # Path to macOS sandbox-exec
@@ -611,7 +654,7 @@ def build_sandbox_exec_command(
 
     home_dir = Path.home().resolve()
     worker_roots = [code_dir.resolve(), input_dir.resolve(), output_dir.resolve(), scratch_dir.resolve()]
-    for opt_root in (skills_dir, paged_dir, context_packs_dir, workspace_dir):
+    for opt_root in (skills_dir, paged_dir, context_packs_dir, workspace_dir, tools_bin_dir):
         if opt_root is not None:
             worker_roots.append(opt_root.resolve())
     for worker_root in worker_roots:
@@ -647,10 +690,18 @@ def build_sandbox_exec_command(
     if workspace_dir is not None:
         rw_subpaths.append(workspace_dir)
     rw_rules = "\n".join(f'  (subpath "{_sbpl_quote(p)}")' for p in rw_subpaths)
+    broker_net_rule = ""
+    if broker_socket_path is not None:
+        if broker_socket_path.is_symlink():
+            raise ProvrunError(f"broker_socket_path must not be a symlink: {broker_socket_path}")
+        broker_net_rule = (
+            f'(allow network-outbound (remote unix-socket (path-literal "{_sbpl_quote(broker_socket_path)}")))\n'
+        )
     profile = (
         "(version 1)\n"
         "(allow default)\n"
         "(deny network*)\n"
+        f"{broker_net_rule}"
         "(deny file-link)\n"
         "(deny file-clone)\n"
         "(deny file-read-data)\n"
@@ -664,8 +715,12 @@ def build_sandbox_exec_command(
         ")\n"
         f'(allow file-write-data (literal "{_sbpl_quote(events_path)}"))\n'
     )
+    sb_path_parts = [str(py_bin.parent)]
+    if tools_bin_dir is not None:
+        sb_path_parts.append(str(tools_bin_dir.resolve()))
+    sb_path_parts.extend(["/usr/bin", "/bin"])
     env_vars: dict[str, str] = {
-        "PATH": f"{py_bin.parent}:/usr/bin:/bin",
+        "PATH": ":".join(sb_path_parts),
         "HOME": str(scratch_dir.resolve()),
         "TMPDIR": str(scratch_dir.resolve()),
         "PYTHONUNBUFFERED": "1",
@@ -685,6 +740,16 @@ def build_sandbox_exec_command(
         env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = str(context_packs_dir.resolve())
     if workspace_dir is not None:
         env_vars["PROVRUN_WORKSPACE_DIR"] = str(workspace_dir.resolve())
+    if tools_bin_dir is not None:
+        env_vars["PROVRUN_TOOLS_BIN_DIR"] = str(tools_bin_dir.resolve())
+    if broker_socket_path is not None:
+        env_vars["PROVRUN_BROKER_SOCKET"] = str(broker_socket_path.resolve())
+    if broker_url:
+        env_vars["PROVRUN_BROKER_URL"] = broker_url
+    if broker_token:
+        env_vars["PROVRUN_BROKER_TOKEN"] = broker_token
+    if execution_id:
+        env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
             if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
@@ -705,6 +770,11 @@ def _build_unisolated_command(
     paged_dir: Path | None = None,
     context_packs_dir: Path | None = None,
     workspace_dir: Path | None = None,
+    tools_bin_dir: Path | None = None,
+    broker_socket_path: Path | None = None,
+    broker_url: str | None = None,
+    broker_token: str | None = None,
+    execution_id: str | None = None,
     venv_dir: Path | None,
     extra_env: Mapping[str, str] | None,
     python_executable: Path | None,
@@ -713,8 +783,12 @@ def _build_unisolated_command(
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
+    path_parts = [str(py_bin.parent)]
+    if tools_bin_dir is not None:
+        path_parts.append(str(tools_bin_dir.resolve()))
+    path_parts.extend(["/usr/bin", "/bin"])
     env_vars: dict[str, str] = {
-        "PATH": f"{py_bin.parent}:/usr/bin:/bin",
+        "PATH": ":".join(path_parts),
         "HOME": str(scratch_dir.resolve()),
         "TMPDIR": str(scratch_dir.resolve()),
         "PYTHONUNBUFFERED": "1",
@@ -734,6 +808,16 @@ def _build_unisolated_command(
         env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = str(context_packs_dir.resolve())
     if workspace_dir is not None:
         env_vars["PROVRUN_WORKSPACE_DIR"] = str(workspace_dir.resolve())
+    if tools_bin_dir is not None:
+        env_vars["PROVRUN_TOOLS_BIN_DIR"] = str(tools_bin_dir.resolve())
+    if broker_socket_path is not None:
+        env_vars["PROVRUN_BROKER_SOCKET"] = str(broker_socket_path.resolve())
+    if broker_url:
+        env_vars["PROVRUN_BROKER_URL"] = broker_url
+    if broker_token:
+        env_vars["PROVRUN_BROKER_TOKEN"] = broker_token
+    if execution_id:
+        env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
             if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
@@ -796,112 +880,142 @@ async def run_sandboxed_worker(
 
     spawn_env: dict[str, str] | None
     cwd: str | None = None
-    if clean_sandbox == "bwrap":
-        probe = await asyncio.to_thread(probe_bwrap)
-        if not probe.ok or not probe.binary:
-            raise ProvrunError(f"bwrap sandbox preflight failed: {probe.error}. {probe.remediation}")
-        argv = build_bwrap_command(
-            entrypoint=entrypoint,
-            code_dir=code_dir,
-            input_dir=run.input_dir,
-            output_dir=run.output_dir,
-            scratch_dir=run.scratch_dir,
-            events_dir=events_dir,
-            skills_dir=run.skills_dir,
-            paged_dir=run.paged_dir,
-            context_packs_dir=run.context_packs_dir,
-            workspace_dir=run.workspace_dir,
-            venv_dir=venv_dir,
-            extra_env=extra_env,
-            bwrap_bin=probe.binary,
-        )
-        # bwrap --clearenv wipes child environment; pass a minimal env for bwrap itself.
-        spawn_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
-    elif clean_sandbox == "sandbox_exec":
-        sb_probe = await asyncio.to_thread(probe_sandbox_exec)
-        if not sb_probe.ok or not sb_probe.binary:
-            raise ProvrunError(f"sandbox-exec preflight failed: {sb_probe.error}. {sb_probe.remediation}")
-        argv, spawn_env = build_sandbox_exec_command(
-            entrypoint=entrypoint,
-            code_dir=code_dir,
-            input_dir=run.input_dir,
-            output_dir=run.output_dir,
-            scratch_dir=run.scratch_dir,
-            events_dir=events_dir,
-            skills_dir=run.skills_dir,
-            paged_dir=run.paged_dir,
-            context_packs_dir=run.context_packs_dir,
-            workspace_dir=run.workspace_dir,
-            venv_dir=venv_dir,
-            extra_env=extra_env,
-            sandbox_exec_bin=sb_probe.binary,
-        )
-        cwd = str(code_dir.resolve())
-    else:
-        argv, spawn_env = _build_unisolated_command(
-            entrypoint=entrypoint,
-            code_dir=code_dir,
-            input_dir=run.input_dir,
-            output_dir=run.output_dir,
-            scratch_dir=run.scratch_dir,
-            events_dir=events_dir,
-            skills_dir=run.skills_dir,
-            paged_dir=run.paged_dir,
-            context_packs_dir=run.context_packs_dir,
-            workspace_dir=run.workspace_dir,
-            venv_dir=venv_dir,
-            extra_env=extra_env,
-            python_executable=None,
-        )
-        cwd = str(code_dir.resolve())
-
-    importer = TraceImporter(ctx, events_path, on_event=on_event)
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=spawn_env,
-        cwd=cwd,
-        start_new_session=True,
-    )
-    comm_task = asyncio.create_task(proc.communicate())
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(0.1, float(timeout))
-
-    def _terminate_worker() -> None:
-        """Terminate the isolated worker's process group cleanly."""
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover - already exited
-            pass
-
+    token_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
-        while not comm_task.done():
-            importer.poll(final=False)
-            remaining = deadline - loop.time()
-            if remaining <= 0:
+        if clean_sandbox == "bwrap":
+            probe = await asyncio.to_thread(probe_bwrap)
+            if not probe.ok or not probe.binary:
+                raise ProvrunError(f"bwrap sandbox preflight failed: {probe.error}. {probe.remediation}")
+            tok_file: Path | None = None
+            if run.broker_token:
+                token_tmp_dir = tempfile.TemporaryDirectory(prefix="mahacata-tok-")
+                os.chmod(token_tmp_dir.name, 0o700)
+                tok_file = Path(token_tmp_dir.name) / "broker.token"
+                fd = os.open(str(tok_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+                try:
+                    os.write(fd, run.broker_token.encode("utf-8"))
+                finally:
+                    os.close(fd)
+            argv = build_bwrap_command(
+                entrypoint=entrypoint,
+                code_dir=code_dir,
+                input_dir=run.input_dir,
+                output_dir=run.output_dir,
+                scratch_dir=run.scratch_dir,
+                events_dir=events_dir,
+                skills_dir=run.skills_dir,
+                paged_dir=run.paged_dir,
+                context_packs_dir=run.context_packs_dir,
+                workspace_dir=run.workspace_dir,
+                tools_bin_dir=run.tools_bin_dir,
+                broker_socket_path=run.broker_socket_path,
+                broker_url=run.broker_url,
+                broker_token_file=tok_file,
+                execution_id=request.execution_id or run.execution_id,
+                venv_dir=venv_dir,
+                extra_env=extra_env,
+                bwrap_bin=probe.binary,
+            )
+            # bwrap --clearenv wipes child environment; pass a minimal env for bwrap itself.
+            spawn_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        elif clean_sandbox == "sandbox_exec":
+            sb_probe = await asyncio.to_thread(probe_sandbox_exec)
+            if not sb_probe.ok or not sb_probe.binary:
+                raise ProvrunError(f"sandbox-exec preflight failed: {sb_probe.error}. {sb_probe.remediation}")
+            argv, spawn_env = build_sandbox_exec_command(
+                entrypoint=entrypoint,
+                code_dir=code_dir,
+                input_dir=run.input_dir,
+                output_dir=run.output_dir,
+                scratch_dir=run.scratch_dir,
+                events_dir=events_dir,
+                skills_dir=run.skills_dir,
+                paged_dir=run.paged_dir,
+                context_packs_dir=run.context_packs_dir,
+                workspace_dir=run.workspace_dir,
+                tools_bin_dir=run.tools_bin_dir,
+                broker_socket_path=run.broker_socket_path,
+                broker_url=run.broker_url,
+                broker_token=run.broker_token,
+                execution_id=request.execution_id or run.execution_id,
+                venv_dir=venv_dir,
+                extra_env=extra_env,
+                sandbox_exec_bin=sb_probe.binary,
+            )
+            cwd = str(code_dir.resolve())
+        else:
+            argv, spawn_env = _build_unisolated_command(
+                entrypoint=entrypoint,
+                code_dir=code_dir,
+                input_dir=run.input_dir,
+                output_dir=run.output_dir,
+                scratch_dir=run.scratch_dir,
+                events_dir=events_dir,
+                skills_dir=run.skills_dir,
+                paged_dir=run.paged_dir,
+                context_packs_dir=run.context_packs_dir,
+                workspace_dir=run.workspace_dir,
+                tools_bin_dir=run.tools_bin_dir,
+                broker_socket_path=run.broker_socket_path,
+                broker_url=run.broker_url,
+                broker_token=run.broker_token,
+                execution_id=request.execution_id or run.execution_id,
+                venv_dir=venv_dir,
+                extra_env=extra_env,
+                python_executable=None,
+            )
+            cwd = str(code_dir.resolve())
+
+        importer = TraceImporter(ctx, events_path, on_event=on_event)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=spawn_env,
+            cwd=cwd,
+            start_new_session=True,
+        )
+        comm_task = asyncio.create_task(proc.communicate())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.1, float(timeout))
+
+        def _terminate_worker() -> None:
+            """Terminate the isolated worker's process group cleanly."""
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover - already exited
+                pass
+
+        try:
+            while not comm_task.done():
+                importer.poll(final=False)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    _terminate_worker()
+                    await comm_task
+                    raise ProvrunError(f"sandboxed worker timed out after {timeout}s")
+                try:
+                    await asyncio.wait_for(asyncio.shield(comm_task), timeout=min(0.05, remaining))
+                except TimeoutError:
+                    pass
+            _, stderr_bytes = await comm_task
+            if proc.returncode != 0:
+                importer.poll(final=False)
+                err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+                raise ProvrunError(f"sandboxed worker exited with code {proc.returncode}: {err_msg or 'no stderr'}")
+            importer.poll(final=True)
+        except BaseException:
+            if not comm_task.done():
                 _terminate_worker()
-                await comm_task
-                raise ProvrunError(f"sandboxed worker timed out after {timeout}s")
-            try:
-                await asyncio.wait_for(asyncio.shield(comm_task), timeout=min(0.05, remaining))
-            except TimeoutError:
-                pass
-        _, stderr_bytes = await comm_task
-        if proc.returncode != 0:
-            importer.poll(final=False)
-            err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
-            raise ProvrunError(f"sandboxed worker exited with code {proc.returncode}: {err_msg or 'no stderr'}")
-        importer.poll(final=True)
-    except BaseException:
-        if not comm_task.done():
-            _terminate_worker()
-            try:
-                await comm_task
-            except Exception:  # pragma: no cover - defensive cleanup on abort
-                pass
-        raise
+                try:
+                    await comm_task
+                except Exception:  # pragma: no cover - defensive cleanup on abort
+                    pass
+            raise
+    finally:
+        if token_tmp_dir is not None:
+            token_tmp_dir.cleanup()
 
     text_val, json_val = await asyncio.to_thread(
         collect_worker_output,

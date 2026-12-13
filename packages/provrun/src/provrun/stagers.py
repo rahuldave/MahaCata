@@ -95,10 +95,20 @@ class Stager(ABC):
         self,
         ctx: RunContext,  # The run; its folder holds the mutable workspace/ directory
         run: RunSpec,  # The RunSpec to populate with workspace_dir
-        source: Path | None = None,  # Optional source file or tree CoW-cloned writable into workspace
+        source: Path | None = None,  # Optional source directory CoW-cloned writable into workspace
     ) -> Path:  # Host path mounted read-write at run.agent_workspace (/workspace)
         """Prepare a writable workspace directory separate from /output so symlinks never enter /output."""
         return LocalBindStager().stage_workspace(ctx, run, source=source)
+
+    def stage_tools_bin(
+        self,
+        ctx: RunContext,  # The run; its folder holds the read-only tools_bin/ directory
+        run: RunSpec,  # The RunSpec to populate with tools_bin_dir
+        *,
+        python_executable: str | None = None,  # Optional Python interpreter path for the mcp-call shebang
+    ) -> Path:  # Host path mounted read-only at run.agent_tools_bin (/tools/bin)
+        """Materialize read-only CLI helpers (``mcp-call``) for mounting at ``/tools/bin``."""
+        return LocalBindStager().stage_tools_bin(ctx, run, python_executable=python_executable)
 
     def mount_specs(
         self,
@@ -112,6 +122,8 @@ class Stager(ABC):
             mounts.append((run.skills_dir, run.agent_skills, True))
         if run.context_packs_dir is not None:
             mounts.append((run.context_packs_dir, run.agent_context_packs, True))
+        if run.tools_bin_dir is not None:
+            mounts.append((run.tools_bin_dir, run.agent_tools_bin, True))
         if run.workspace_dir is not None:
             mounts.append((run.workspace_dir, run.agent_workspace, False))
         mounts.append((run.output_dir, run.agent_output, False))
@@ -280,3 +292,17 @@ class LocalBindStager(Stager):
             ws_dir.mkdir(parents=True, exist_ok=True)
         run.workspace_dir = ws_dir
         return ws_dir
+
+    def stage_tools_bin(
+        self,
+        ctx: RunContext,  # The run; its folder holds the read-only tools_bin directory
+        run: RunSpec,  # The RunSpec to populate with tools_bin_dir
+        *,
+        python_executable: str | None = None,  # Optional Python interpreter path for the mcp-call shebang
+    ) -> Path:  # Host path mounted read-only at /tools/bin
+        """Write read-only ``mcp-call`` helper into ``<run folder>/tools_bin`` and freeze it."""
+        from .mcp_cli import stage_tools_bin as _stage_tools_bin
+
+        tools_dir = _stage_tools_bin(ctx.folder / "tools_bin", python_executable=python_executable)
+        run.tools_bin_dir = tools_dir
+        return tools_dir

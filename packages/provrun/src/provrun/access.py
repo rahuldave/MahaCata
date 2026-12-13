@@ -233,6 +233,11 @@ class Broker(ABC):
         """Optional ProfilePolicy currently enforced by this broker; None by default."""
         return None
 
+    def effective_profiles(self) -> tuple[ProfilePolicy, ...]:  # Layered ProfilePolicy stack from outer to inner
+        """Return every ProfilePolicy enforced by this broker (outer to inner)."""
+        pol = self.active_profile
+        return (pol,) if pol is not None else ()
+
     def allow_uris(
         self,
         uris: Iterable[str],  # Additional URIs or folder prefixes to permit on mutable dev brokers
@@ -384,6 +389,16 @@ class Broker(ABC):
         mcp_err = check_mcp_uri(u, ctx, self.active_profile)
         if mcp_err is not None:
             return Grant(f"grant-{secrets.token_hex(6)}", mcp_uri, mode, "deny", mcp_err, None, policy)
+        if mode == "api" and self.active_profile is not None and self.active_profile.db_read_only:
+            return Grant(
+                f"grant-{secrets.token_hex(6)}",
+                mcp_uri,
+                mode,
+                "deny",
+                "profile enforces db_read_only; mutating MCP mode 'api' is denied",
+                None,
+                policy,
+            )
         grant = self.decide(ctx, mcp_uri, mode, purpose)
         if not grant.granted:
             return grant
@@ -632,6 +647,10 @@ class ResourceBroker(Broker):
                 return self._make_grant(uri, mode, False, mcp_err)
             if mode not in {"api", "retrieval"}:
                 return self._make_grant(uri, mode, False, f"mcp:// URIs require mode 'api' or 'retrieval', not {mode}")
+            if mode == "api" and self.profile is not None and self.profile.db_read_only:
+                return self._make_grant(
+                    uri, mode, False, "profile enforces db_read_only; mutating MCP mode 'api' is denied"
+                )
         elif self.profile is not None:
             try:
                 self.profile.check_uri_scheme(u.scheme)
@@ -772,6 +791,11 @@ class _ProfileBoundBroker(Broker):
         """Return the bound ProfilePolicy, or the inner broker's active_profile."""
         return self.profile if self.profile is not None else self.inner.active_profile
 
+    def effective_profiles(self) -> tuple[ProfilePolicy, ...]:  # Layered ProfilePolicy stack from outer to inner
+        """Return this broker's ProfilePolicy layered ahead of inner effective profiles."""
+        inner = self.inner.effective_profiles()
+        return (self.profile, *inner) if self.profile is not None else inner
+
     def allow_uris(self, uris: Iterable[str]) -> None:
         """Delegate run-scoped allow-list additions to the wrapped broker."""
         self.inner.allow_uris(uris)
@@ -809,6 +833,8 @@ class _ProfileBoundBroker(Broker):
             mcp_err = check_mcp_uri(u, ctx, self.profile)
             if mcp_err is not None:
                 return self._deny(uri, mode, mcp_err)
+            if mode == "api" and self.profile is not None and self.profile.db_read_only:
+                return self._deny(uri, mode, "profile enforces db_read_only; mutating MCP mode 'api' is denied")
         elif self.profile is not None:
             try:
                 self.profile.check_uri_scheme(u.scheme)
@@ -915,6 +941,8 @@ class _ProfileBoundBroker(Broker):
         mcp_err = check_mcp_uri(u, ctx, self.profile)
         if mcp_err is not None:
             return self._deny(mcp_uri, mode, mcp_err)
+        if mode == "api" and self.profile is not None and self.profile.db_read_only:
+            return self._deny(mcp_uri, mode, "profile enforces db_read_only; mutating MCP mode 'api' is denied")
         if tool_name is not None and self.profile is not None:
             try:
                 self.profile.check_tool(tool_name)

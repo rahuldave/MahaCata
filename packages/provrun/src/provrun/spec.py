@@ -177,6 +177,12 @@ class RunSpec:
     agent_context_packs: str = "/context/packs"  # Where the agent sees context_packs_dir
     workspace_dir: Path | None = None  # Optional mutable workspace separate from /output (symlinks allowed here)
     agent_workspace: str = "/workspace"  # Where the agent sees workspace_dir
+    tools_bin_dir: Path | None = None  # Optional read-only helper bin directory mounted at /tools/bin
+    agent_tools_bin: str = "/tools/bin"  # Where the agent sees tools_bin_dir
+    broker_socket_path: Path | None = None  # Optional per-run Broker Gateway Unix socket mounted into the sandbox
+    agent_broker_socket: str = "/run/mahacata/broker.sock"  # Where the sandbox sees broker_socket_path
+    broker_url: str | None = None  # Optional Broker Gateway HTTP URL (loopback relay or internal sidecar)
+    broker_token: str | None = field(default=None, repr=False)  # Per-run Broker Gateway bearer token
     code_dir: Path | None = None  # Resolved code package directory mounted read-only at /code
     code_manifest: Any = None  # Resolved CodeManifest for code+pkg:// execution
     code_dirty: bool = False  # True when running an unpinned local --code-dir in dev mode
