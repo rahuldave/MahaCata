@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
@@ -465,16 +466,30 @@ class NodeBlobCache(Cache):
         tmp: Path | None = None
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if not (dest.is_dir() and not dest.is_symlink()):
-                if dest.is_symlink() or dest.exists():
+            dest_ready = False
+            try:
+                st = os.lstat(dest)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                if stat.S_ISDIR(st.st_mode):
+                    dest_ready = True
+                else:
                     self._move_aside(dest)
+            if not dest_ready:
                 tmp = Path(tempfile.mkdtemp(dir=self._tmpdir(), prefix="d-"))
                 fill(tmp)
                 try:
                     os.rename(tmp, dest)
                     tmp = None
                 except OSError as exc:
-                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST) or dest.is_symlink() or not dest.is_dir():
+                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                        raise
+                    try:
+                        st_after = os.lstat(dest)
+                    except FileNotFoundError:
+                        raise exc from None
+                    if not stat.S_ISDIR(st_after.st_mode):
                         raise
         except OSError as exc:
             raise StoreError(f"cannot write {dest} in node cache: {exc}") from exc

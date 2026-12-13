@@ -42,7 +42,13 @@ from .orchestrator import (
     _utc_now,
     default_executions_db,
 )
-from .sandbox_uv import _BLOCKED_EXTRA_ENV, WorkerRunResult, _pythonpath_entries
+from .sandbox_uv import (
+    _BLOCKED_EXTRA_ENV,
+    WorkerRunResult,
+    _paths_overlap,
+    _pythonpath_entries,
+    _validate_sandbox_mount_target,
+)
 from .secrets import SecretLease, SecretsManager, default_secrets_manager
 from .worker_protocol import (
     TraceImporter,
@@ -377,9 +383,12 @@ def build_docker_run_command(
     context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
     workspace_dir: Path | None = None,  # Optional host mutable /workspace directory mounted read-write
     tools_bin_dir: Path | None = None,  # Optional host read-only /tools/bin helper directory
+    agent_tools_bin: str = "/tools/bin",  # Container mount target for tools_bin_dir
     broker_socket_path: Path | None = None,  # Host Broker Gateway UDS bound at /run/mahacata/broker.sock
+    agent_broker_socket: str = "/run/mahacata/broker.sock",  # Container mount target for broker_socket_path
     broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
     pass_broker_token_env: bool = False,  # When True, pass -e PROVRUN_BROKER_TOKEN (value inherited via subprocess env)
+    container_path: str | None = None,  # Optional base PATH preserved when prepending agent_tools_bin
     network_mode: str = "none",  # Container network mode (none, internal, host)
     internal_network_name: str | None = None,  # Verified --internal Docker network name when network_mode="internal"
     user: str = "1000:1000",  # Non-root uid:gid passed to --user
@@ -484,8 +493,18 @@ def build_docker_run_command(
         cmd.extend(["-v", f"{host_skills}:/skills:ro"])
     if host_packs is not None:
         cmd.extend(["-v", f"{host_packs}:/context/packs:ro"])
+    clean_tools_bin = _validate_sandbox_mount_target(agent_tools_bin, label="agent_tools_bin")
+    clean_broker_sock = _validate_sandbox_mount_target(agent_broker_socket, label="agent_broker_socket")
+    if (
+        host_tools_bin is not None
+        and host_broker_sock is not None
+        and _paths_overlap(clean_tools_bin, clean_broker_sock)
+    ):
+        raise ProvrunError(
+            f"agent_tools_bin ({clean_tools_bin!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
+        )
     if host_tools_bin is not None:
-        cmd.extend(["-v", f"{host_tools_bin}:/tools/bin:ro"])
+        cmd.extend(["-v", f"{host_tools_bin}:{clean_tools_bin}:ro"])
     if host_code is not None:
         cmd.extend(["-v", f"{host_code}:/code:ro"])
     if host_workspace is not None:
@@ -494,7 +513,7 @@ def build_docker_run_command(
     cmd.extend(["-v", f"{host_scratch}:/scratch:rw"])
     cmd.extend(["-v", f"{host_events}:/run/provrun-events/events.ndjson:rw"])
     if host_broker_sock is not None:
-        cmd.extend(["-v", f"{host_broker_sock}:/run/mahacata/broker.sock:rw"])
+        cmd.extend(["-v", f"{host_broker_sock}:{clean_broker_sock}:rw"])
     cmd.extend(["--workdir", "/code" if host_code is not None else "/scratch"])
 
     env_vars: dict[str, str] = {
@@ -517,10 +536,14 @@ def build_docker_run_command(
     if host_workspace is not None:
         env_vars["PROVRUN_WORKSPACE_DIR"] = "/workspace"
     if host_tools_bin is not None:
-        env_vars["PROVRUN_TOOLS_BIN_DIR"] = "/tools/bin"
-        env_vars["PATH"] = "/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        env_vars["PROVRUN_TOOLS_BIN_DIR"] = clean_tools_bin
+        base_path = container_path or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        parts = [p for p in base_path.split(":") if p]
+        if clean_tools_bin not in parts:
+            parts.insert(0, clean_tools_bin)
+        env_vars["PATH"] = ":".join(parts)
     if host_broker_sock is not None:
-        env_vars["PROVRUN_BROKER_SOCKET"] = "/run/mahacata/broker.sock"
+        env_vars["PROVRUN_BROKER_SOCKET"] = clean_broker_sock
     if broker_url:
         env_vars["PROVRUN_BROKER_URL"] = broker_url
     env_vars["PROVRUN_EXECUTION_ID"] = clean_exec_id
@@ -682,7 +705,9 @@ async def run_container_worker(
             context_packs_dir=run.context_packs_dir,
             workspace_dir=run.workspace_dir,
             tools_bin_dir=run.tools_bin_dir,
+            agent_tools_bin=run.agent_tools_bin,
             broker_socket_path=run.broker_socket_path,
+            agent_broker_socket=run.agent_broker_socket,
             broker_url=run.broker_url,
             pass_broker_token_env=bool(run.broker_token),
             network_mode=clean_net,

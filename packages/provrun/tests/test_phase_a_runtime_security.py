@@ -910,9 +910,7 @@ def test_mcp_four_segment_broker_and_profile_bound_broker() -> None:
     assert not rb.decide(scope, "mcp://acme/fin/prod/github", "api", "tool").granted
     assert not rb.decide(scope, "mcp://acme/fin/dev/unlisted", "api", "tool").granted
 
-    from provrun import StubBroker
-
-    inner = StubBroker(
+    inner = ResourceBroker(
         allow=[
             "mcp://acme/fin/dev/github",
             "mcp://acme/fin/dev/billing",
@@ -922,21 +920,21 @@ def test_mcp_four_segment_broker_and_profile_bound_broker() -> None:
             "mcp://github/repos",
             "mcp://acme/fin/dev/unlisted",
         ],
-        physical_schemes=(),
     )
     pbb = _ProfileBoundBroker(inner, pol)
-    assert pbb.decide(scope, "mcp://acme/fin/dev/github", "pinned_read", "tool").granted
-    assert pbb.decide(scope, "mcp://acme/fin/dev/billing", "pinned_read", "tool").granted
-    short_deny = pbb.decide(scope, "mcp://github/repos", "pinned_read", "tool")
+    assert pbb.decide(scope, "mcp://acme/fin/dev/github", "api", "tool").granted
+    assert pbb.decide(scope, "mcp://acme/fin/dev/billing", "api", "tool").granted
+    assert not pbb.decide(scope, "mcp://acme/fin/dev/github", "pinned_read", "tool").granted
+    short_deny = pbb.decide(scope, "mcp://github/repos", "api", "tool")
     assert not short_deny.granted and "mcp://org/domain/env/name" in short_deny.reason
-    assert not pbb.decide(scope, "mcp://acme/fin/dev/github/extra-tool", "pinned_read", "tool").granted
-    assert not pbb.decide(scope, "mcp:///fin/dev/github", "pinned_read", "tool").granted
-    assert not pbb.decide(scope, "mcp://other/fin/dev/github", "pinned_read", "tool").granted
-    assert not pbb.decide(scope, "mcp://acme/fin/dev/unlisted", "pinned_read", "tool").granted
+    assert not pbb.decide(scope, "mcp://acme/fin/dev/github/extra-tool", "api", "tool").granted
+    assert not pbb.decide(scope, "mcp:///fin/dev/github", "api", "tool").granted
+    assert not pbb.decide(scope, "mcp://other/fin/dev/github", "api", "tool").granted
+    assert not pbb.decide(scope, "mcp://acme/fin/dev/unlisted", "api", "tool").granted
     # Even when profile=None, _ProfileBoundBroker still enforces 4-segment MCP shape and org/env (MF-8)
     pbb_noprof = _ProfileBoundBroker(inner, None)
-    assert not pbb_noprof.decide(scope, "mcp://acme/fin/dev/github/extra-tool", "pinned_read", "tool").granted
-    assert not pbb_noprof.decide(scope, "mcp://other/fin/dev/github", "pinned_read", "tool").granted
+    assert not pbb_noprof.decide(scope, "mcp://acme/fin/dev/github/extra-tool", "api", "tool").granted
+    assert not pbb_noprof.decide(scope, "mcp://other/fin/dev/github", "api", "tool").granted
 
 
 def test_build_worker_env_worker_secrets_and_launch_claimed(tmp_path: Path) -> None:

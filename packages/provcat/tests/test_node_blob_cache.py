@@ -709,3 +709,52 @@ def test_node_blob_cache_error_and_race_branches(tmp_path: Path, monkeypatch: py
     with pytest.raises(StoreError, match="cannot materialize snapshot"):
         cache.materialize_from_blobs("f2.txt", "file", snap_sha, files=[("", snap_sha)])
     monkeypatch.undo()
+
+    # runumkyy: install_folder lstat race handling (existing dir, file/symlink moved aside, EEXIST non-dir/vanished)
+    dest_file = cache._version_folder_path("s3", ["b", "file-at-dest"], "v1")
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    dest_file.write_text("bogus-file", encoding="utf-8")
+    installed_f = cache.install_folder(
+        "s3", ["b", "file-at-dest"], "v1", lambda d: (d / "ok.txt").write_text("ok", encoding="utf-8")
+    )
+    assert installed_f == dest_file and (installed_f / "ok.txt").read_text(encoding="utf-8") == "ok"
+
+    # ENOTEMPTY where dest disappeared before lstat re-raises StoreError
+    monkeypatch.setattr(nc_mod.os, "rename", lambda _a, _b: (_ for _ in ()).throw(OSError(errno.ENOTEMPTY, "gone")))
+    with pytest.raises(StoreError, match="cannot write"):
+        cache.install_folder("s3", ["b", "vanished"], "v1", lambda d: (d / "a").write_text("1", encoding="utf-8"))
+    monkeypatch.undo()
+
+    # ENOTEMPTY where dest became a regular file (not dir) re-raises StoreError
+    non_dir_dest = cache._version_folder_path("s3", ["b", "nondir-race"], "v1")
+
+    def _rename_turns_into_file(_src: Path, dst: Path) -> None:
+        if dst == non_dir_dest:
+            dst.write_text("not-a-dir", encoding="utf-8")
+            raise OSError(errno.EEXIST, "file exists")
+        os.rename(_src, dst)
+
+    monkeypatch.setattr(nc_mod.os, "rename", _rename_turns_into_file)
+    with pytest.raises(StoreError, match="cannot write"):
+        cache.install_folder("s3", ["b", "nondir-race"], "v1", lambda d: (d / "a").write_text("1", encoding="utf-8"))
+    monkeypatch.undo()
+
+    # Stress concurrent install_folder across multiple versions to ensure zero TOCTOU failures
+    import concurrent.futures
+
+    for round_idx in range(5):
+        ver = f"stress-v{round_idx}"
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            futs = [
+                pool.submit(
+                    cache.install_folder,
+                    "s3",
+                    ["b", "stress"],
+                    ver,
+                    lambda d: (d / "ok.txt").write_text("steady", encoding="utf-8"),
+                )
+                for _ in range(20)
+            ]
+            paths = [f.result() for f in futs]
+        assert len(set(paths)) == 1
+        assert (paths[0] / "ok.txt").read_text(encoding="utf-8") == "steady"

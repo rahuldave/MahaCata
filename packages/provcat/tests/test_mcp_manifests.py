@@ -195,10 +195,42 @@ def test_mcp_manifest_validation_rejects_bad_inputs() -> None:
         McpPolicyConfig(rate_limit_rpm=0)
     with pytest.raises(ConfigError, match="timeout_seconds"):
         McpPolicyConfig(timeout_seconds=-1)
-    with pytest.raises(ConfigError, match="finite positive"):
+    with pytest.raises(ConfigError, match="finite number"):
         McpPolicyConfig(timeout_seconds=float("nan"))
-    with pytest.raises(ConfigError, match="finite positive"):
+    with pytest.raises(ConfigError, match="finite number"):
         McpPolicyConfig(timeout_seconds=float("inf"))
+    with pytest.raises(ConfigError, match="3600"):
+        McpPolicyConfig(timeout_seconds=1e12)
+
+    # Explicit api_version: null rejected; cross-kind fields and nested URI syntax validated
+    with pytest.raises(ConfigError, match="api_version"):
+        parse_mcp_manifest({"api_version": None, "kind": "builtin_mcp", "name": "x", "builtin": "x"})
+    with pytest.raises(ConfigError, match="external_mcp forbids"):
+        McpManifest(name="x", kind="external_mcp", url="https://example.com/mcp", builtin="nope")
+    with pytest.raises(ConfigError, match="builtin_mcp forbids"):
+        McpManifest(
+            name="x",
+            kind="builtin_mcp",
+            builtin="x",
+            auth=McpAuthConfig(credential_ref="env:TOK"),
+        )
+    with pytest.raises(ConfigError, match="agent_mcp forbids builtin"):
+        McpManifest(
+            name="x",
+            kind="agent_mcp",
+            builtin="nope",
+            hosting=AgentMcpHosting(),
+            target=AgentMcpTarget(agent="agent://acme/risk/prod/a"),
+            signature=AgentMcpSignature(tool_name="run"),
+        )
+    with pytest.raises(ConfigError, match="bound_context.inputs has invalid URI"):
+        AgentMcpBoundContext(inputs=("not a uri",))
+    with pytest.raises(ConfigError, match="4 segments"):
+        AgentMcpBoundContext(mcps=("mcp://acme/too-short",))
+    with pytest.raises(ConfigError, match="signature.input_schema has invalid URI"):
+        AgentMcpSignature(tool_name="ok", input_schema="not a uri")
+    with pytest.raises(ConfigError, match="signature.output_schema has invalid URI"):
+        AgentMcpSignature(tool_name="ok", output_schema="not a uri")
 
     # Nested section typo rejection (fail closed) and raw-secret / header hardening
     with pytest.raises(ConfigError, match="unknown keys"):
@@ -442,3 +474,20 @@ def test_validate_mcp_uri_and_catalog_crud_and_discovery(tmp_path: Path) -> None
             write_mcp(cat, "mcp://acme/platform/dev/github-readonly", manifest)
     finally:
         cat.commit = orig_commit  # type: ignore[method-assign]
+
+    # write_mcp enforces manifest.name == URI leaf segment
+    with pytest.raises(ConfigError, match="must match URI leaf segment"):
+        write_mcp(cat, "mcp://acme/platform/dev/different-name", manifest)
+
+    # list_mcps filters out non-4-segment folders containing mcp.yaml
+    nested_dir = store_root / "mcps" / "acme" / "platform" / "dev" / "github-readonly" / "extra"
+    nested_dir.mkdir(parents=True, exist_ok=True)
+    (nested_dir / "mcp.yaml").write_text("kind: builtin_mcp\nname: extra\nbuiltin: extra\n", encoding="utf-8")
+    assert all(len(parse(u).segments) == 3 for u in list_mcps(cat))
+
+    # read_mcp rejects a directory named mcp.yaml with ConfigError instead of IsADirectoryError
+    dir_as_file = store_root / "mcps" / "acme" / "platform" / "dev" / "dir-bad" / "mcp.yaml"
+    dir_as_file.mkdir(parents=True, exist_ok=True)
+    (dir_as_file / "inner.txt").write_text("hi", encoding="utf-8")
+    with pytest.raises(ConfigError, match="not a regular file"):
+        read_mcp(cat, "mcp://acme/platform/dev/dir-bad")

@@ -15,7 +15,9 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import ipaddress
 import json
+import math
 import os
 import secrets
 import selectors
@@ -34,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from provcat.mcp import McpManifest
+from provevi import ProveviError
 
 from .errors import ProvrunError
 from .secrets import SecretError, SecretsManager
@@ -65,10 +68,59 @@ __all__ = [
 ]
 
 MAX_GATEWAY_REQUEST_BYTES: int = 1 * 1024 * 1024
+_MAX_UNIX_SOCKET_BYTES = 103
 _CHUNK_BYTES = 65_536
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _UpstreamCaller = Callable[[str, Mapping[str, str], dict[str, Any], float, int], dict[str, Any]]
 _UMASK_LOCK = threading.Lock()
+_JTI_LOCK = threading.Lock()
+_JTI_EXPIRIES: dict[int, dict[str, int]] = {}
+_AWS_IPV6_IMDS = ipaddress.IPv6Address("fd00:ec2::254")
+_METADATA_HOSTS: frozenset[str] = frozenset(
+    {"metadata.google.internal", "metadata.goog", "metadata", "instance-data", "metadata.azure.internal"}
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-RFC8259 JSON constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    """Parse a JSON float strictly, rejecting overflow to +/-Infinity."""
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return val
+
+
+def _is_forbidden_upstream_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True when ip_obj is link-local, unspecified, multicast, or cloud IMDS."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_forbidden_upstream_ip(ip_obj.ipv4_mapped)
+    is_aws_imds = isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.packed == _AWS_IPV6_IMDS.packed
+    return ip_obj.is_link_local or ip_obj.is_unspecified or ip_obj.is_multicast or is_aws_imds
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse canonical IPv4/IPv6 or alternate inet_aton IPv4 literals (decimal/hex/octal)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(host)
+    except OSError:
+        return None
+    return ipaddress.IPv4Address(packed)
+
+
+def _format_http_url(host: str, port: int) -> str:
+    """Format an http:// base URL with brackets around raw IPv6 host addresses."""
+    bracketed = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return f"http://{bracketed}:{port}"
+
+
 _FORBIDDEN_AUTH_HEADERS: frozenset[str] = frozenset(
     {
         "host",
@@ -196,6 +248,7 @@ def verify_provenance_headers(
     *,
     now: float | None = None,  # Optional Unix timestamp override for deterministic tests
     seen_jtis: set[str] | None = None,  # Optional mutable anti-replay nonce set
+    max_seen_jtis: int = 10_000,  # Upper bound on retained anti-replay nonces before pruning
 ) -> dict[str, str]:  # Verified canonical provenance fields
     """Verify HMAC signature, expiry, and anti-replay nonce on incoming provenance headers."""
     if not isinstance(secret, (bytes, bytearray)) or len(secret) < 16:
@@ -219,9 +272,19 @@ def verify_provenance_headers(
     if not jti:
         raise McpGatewayError("missing X-Mahacata-Provenance-Jti header", status_code=401)
     if seen_jtis is not None:
-        if jti in seen_jtis:
-            raise McpGatewayError("replayed provenance nonce", status_code=401)
-        seen_jtis.add(jti)
+        with _JTI_LOCK:
+            if jti in seen_jtis:
+                raise McpGatewayError("replayed provenance nonce", status_code=401)
+            exp_map = _JTI_EXPIRIES.setdefault(id(seen_jtis), {})
+            if max_seen_jtis > 0 and len(seen_jtis) >= max_seen_jtis:
+                expired = [k for k in list(seen_jtis) if exp_map.get(k, 0) <= current]
+                for k in expired:
+                    seen_jtis.discard(k)
+                    exp_map.pop(k, None)
+                if len(seen_jtis) >= max_seen_jtis:
+                    raise McpGatewayError("provenance nonce store capacity exceeded", status_code=503)
+            seen_jtis.add(jti)
+            exp_map[jti] = exp_ts
     return {name: lowered.get(name.lower(), "") for name in _SIGNED_PROVENANCE_FIELDS}
 
 
@@ -257,61 +320,110 @@ def _caller_matches(allowed_callers: Sequence[str], provenance: ProvenanceContex
     return any(fnmatch.fnmatchcase(cand, pat) for cand in candidates for pat in allowed_callers)
 
 
-def _apply_max_rows(result: Any, max_rows: int | None, *, _depth: int = 0) -> Any:
-    """Cap row lists in structured MCP tool responses (including nested dicts) when max_rows is configured."""
-    if max_rows is None or _depth > 16 or not isinstance(result, dict):
-        return result
-    out = dict(result)
+def _cap_value(val: Any, max_rows: int, depth: int) -> tuple[Any, bool]:
+    """Recursively cap row lists across nested dicts, lists, and JSON text payloads."""
+    if depth > 16:
+        raise McpGatewayError(
+            "MCP response exceeded maximum nesting depth for max_rows", status_code=502, rpc_code=-32002
+        )
+    if isinstance(val, list):
+        new_list: list[Any] = []
+        changed = False
+        for elem in val:
+            if isinstance(elem, (dict, list)):
+                capped_elem, elem_changed = _cap_value(elem, max_rows, depth + 1)
+                if elem_changed:
+                    changed = True
+                new_list.append(capped_elem)
+            else:
+                new_list.append(elem)
+        return (new_list, True) if changed else (val, False)
+    if not isinstance(val, dict):
+        return val, False
+    out = dict(val)
+    changed = False
     for key in ("rows", "items", "records"):
-        val = out.get(key)
-        if isinstance(val, list) and len(val) > max_rows:
-            out["total_rows"] = len(val)
-            out[key] = val[:max_rows]
-            out["truncated"] = True
-            out["max_rows"] = max_rows
-    for key, val in list(out.items()):
-        if key in ("rows", "items", "records", "content"):
-            continue
-        if isinstance(val, dict):
-            capped_nested = _apply_max_rows(val, max_rows, _depth=_depth + 1)
-            if capped_nested != val:
-                out[key] = capped_nested
+        v = out.get(key)
+        if isinstance(v, list):
+            kept = v
+            if len(v) > max_rows:
+                out["total_rows"] = len(v)
+                kept = v[:max_rows]
                 out["truncated"] = True
                 out["max_rows"] = max_rows
+                changed = True
+            capped_kept, sub_changed = _cap_value(kept, max_rows, depth + 1)
+            out[key] = capped_kept
+            if sub_changed:
+                out["truncated"] = True
+                out["max_rows"] = max_rows
+                changed = True
+    for key, v in list(out.items()):
+        if key in ("rows", "items", "records", "content"):
+            continue
+        if isinstance(v, (dict, list)):
+            capped_sub, sub_changed = _cap_value(v, max_rows, depth + 1)
+            if sub_changed:
+                out[key] = capped_sub
+                out["truncated"] = True
+                out["max_rows"] = max_rows
+                changed = True
     content = out.get("content")
     if isinstance(content, list):
         new_content: list[Any] = []
+        content_changed = False
         for item in content:
             if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
                 try:
-                    parsed = json.loads(item["text"])
+                    parsed = json.loads(
+                        item["text"], parse_constant=_reject_json_constant, parse_float=_parse_finite_float
+                    )
                 except ValueError:
                     new_content.append(item)
                     continue
-                if isinstance(parsed, list) and len(parsed) > max_rows:
-                    capped = {
-                        "items": parsed[:max_rows],
-                        "total_rows": len(parsed),
-                        "truncated": True,
-                        "max_rows": max_rows,
-                    }
-                    new_content.append({**item, "text": json.dumps(capped)})
-                    out["truncated"] = True
-                    out["max_rows"] = max_rows
+                if isinstance(parsed, list):
+                    if len(parsed) > max_rows:
+                        kept_items, _ = _cap_value(parsed[:max_rows], max_rows, depth + 1)
+                        capped_obj = {
+                            "items": kept_items,
+                            "total_rows": len(parsed),
+                            "truncated": True,
+                            "max_rows": max_rows,
+                        }
+                        new_content.append({**item, "text": json.dumps(capped_obj, allow_nan=False)})
+                        content_changed = True
+                    else:
+                        capped_items, inner_changed = _cap_value(parsed, max_rows, depth + 1)
+                        if inner_changed:
+                            new_content.append({**item, "text": json.dumps(capped_items, allow_nan=False)})
+                            content_changed = True
+                        else:
+                            new_content.append(item)
                 elif isinstance(parsed, dict):
-                    capped_dict = _apply_max_rows(parsed, max_rows, _depth=_depth + 1)
-                    if capped_dict != parsed:
-                        new_content.append({**item, "text": json.dumps(capped_dict)})
-                        out["truncated"] = True
-                        out["max_rows"] = max_rows
+                    capped_dict, inner_changed = _cap_value(parsed, max_rows, depth + 1)
+                    if inner_changed:
+                        new_content.append({**item, "text": json.dumps(capped_dict, allow_nan=False)})
+                        content_changed = True
                     else:
                         new_content.append(item)
                 else:
                     new_content.append(item)
             else:
                 new_content.append(item)
-        out["content"] = new_content
-    return out
+        if content_changed:
+            out["content"] = new_content
+            out["truncated"] = True
+            out["max_rows"] = max_rows
+            changed = True
+    return out, changed
+
+
+def _apply_max_rows(result: Any, max_rows: int | None, *, _depth: int = 0) -> Any:
+    """Cap row lists in structured MCP tool responses (including nested dicts/lists) when max_rows is configured."""
+    if max_rows is None:
+        return result
+    capped, _ = _cap_value(result, max_rows, _depth)
+    return capped
 
 
 class _RejectRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -334,8 +446,16 @@ class BrokerGatewaySession:
     secrets_manager: SecretsManager | None = None  # Host SecretsManager for upstream credential injection
     provenance: ProvenanceContext | None = None  # Optional caller provenance metadata
     provenance_secret: bytes | None = None  # Optional HMAC key used when propagate_provenance is True
+    server_auth_uris: Mapping[str, str] = field(default_factory=dict)  # Canonical URI -> original authorized URI
+    _closed: bool = field(default=False, init=False, repr=False)
+    _emit_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _rate_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _call_times: dict[str, deque[float]] = field(default_factory=dict, init=False, repr=False)
+
+    @property
+    def closed(self) -> bool:  # True once unregister_session has closed this session
+        """Return True when this session has been unregistered and closed."""
+        return self._closed
 
     def __post_init__(self) -> None:
         if (
@@ -376,7 +496,10 @@ class BrokerGatewaySession:
 
 def _sha256_json(obj: Any) -> str:
     """Compute a deterministic SHA-256 digest of a JSON-serializable object."""
-    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    try:
+        raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False).encode("utf-8")
+    except ValueError as exc:
+        raise McpGatewayError(f"JSON payload contains non-standard float value: {exc}", status_code=400) from None
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -402,7 +525,13 @@ class BrokerGateway:
         handler: BuiltinMcpHandler,  # Handler implementing list_tools and call_tool
     ) -> None:  # Registers handler in the gateway
         """Register a built-in host MCP handler."""
-        self._builtins[name] = handler
+        with self._lock:
+            self._builtins[name] = handler
+
+    def _get_builtin(self, name: str) -> BuiltinMcpHandler | None:
+        """Look up a registered built-in handler under the gateway lock."""
+        with self._lock:
+            return self._builtins.get(name)
 
     def register_session(
         self,
@@ -420,8 +549,16 @@ class BrokerGateway:
         eff_prov = provenance or ProvenanceContext(parent_run=ctx.run_id)
         eff_secrets = secrets_manager if secrets_manager is not None else broker.secrets_manager
         allowed_servers: dict[str, McpManifest] = {}
+        auth_uris: dict[str, str] = {}
+        seen_clean: dict[str, str] = {}
         for uri, manifest in servers.items():
             clean_uri = uri.split("?", 1)[0].rstrip("/")
+            if clean_uri in seen_clean and seen_clean[clean_uri] != uri:
+                raise McpGatewayError(
+                    f"conflicting MCP URIs registered for {clean_uri!r}: {seen_clean[clean_uri]!r} vs {uri!r}",
+                    status_code=400,
+                )
+            seen_clean[clean_uri] = uri
             refs = [uri] + ([manifest.pinned_uri] if manifest.pinned_uri else [])
             mode = "retrieval" if manifest.policy.read_only else "api"
             if not _caller_matches(manifest.policy.allowed_callers, eff_prov):
@@ -463,6 +600,7 @@ class BrokerGateway:
             )
             if grant.granted:
                 allowed_servers[clean_uri] = manifest
+                auth_uris[clean_uri] = uri
         token = bearer_token if bearer_token is not None else secrets.token_urlsafe(32)
         session = BrokerGatewaySession(
             execution_id=execution_id,
@@ -473,6 +611,7 @@ class BrokerGateway:
             secrets_manager=eff_secrets,
             provenance=eff_prov,
             provenance_secret=provenance_secret,
+            server_auth_uris=auth_uris,
         )
         with self._lock:
             self._sessions[execution_id] = session
@@ -484,7 +623,34 @@ class BrokerGateway:
     ) -> None:  # Removes the session if registered
         """Remove a finished run's session and invalidate its bearer token."""
         with self._lock:
-            self._sessions.pop(execution_id, None)
+            session = self._sessions.pop(execution_id, None)
+        if session is not None:
+            with session._emit_lock:
+                session._closed = True
+
+    def _emit_observed(
+        self,
+        session: BrokerGatewaySession,
+        kind: str,
+        source: str,
+        *,
+        refs: list[str],
+        data: dict[str, Any],
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        """Emit an observed provevi event synchronized with unregister_session()."""
+        with session._emit_lock:
+            if session._closed:
+                raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
+            try:
+                if payload is not None:
+                    session.ctx.recorder.emit(
+                        kind, source, refs=refs, data=data, payload=payload, confidence="observed"
+                    )
+                else:
+                    session.ctx.recorder.emit(kind, source, refs=refs, data=data, confidence="observed")
+            except ProveviError:
+                raise McpGatewayError("broker session recorder is closed", status_code=401, rpc_code=-32001) from None
 
     def authenticate(
         self,
@@ -494,7 +660,7 @@ class BrokerGateway:
         """Validate the per-run bearer token for execution_id in constant time."""
         with self._lock:
             session = self._sessions.get(execution_id)
-        if session is None or not isinstance(authorization_header, str):
+        if session is None or session.closed or not isinstance(authorization_header, str):
             raise McpGatewayError("unauthorized broker session", status_code=401, rpc_code=-32001)
         scheme, sep, token = authorization_header.strip().partition(" ")
         if not sep or scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), session.bearer_token):
@@ -502,14 +668,37 @@ class BrokerGateway:
         return session
 
     def _validate_upstream_url(self, url: str) -> str:
-        """Require HTTPS (or loopback HTTP only when enabled) for upstream MCP calls."""
+        """Require HTTPS (or loopback HTTP only when enabled) without userinfo or link-local/IMDS IPs."""
         if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
             raise McpGatewayError("upstream MCP URL contains invalid control characters", status_code=502)
-        parsed = urllib.parse.urlsplit(url)
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            _ = parsed.port
+        except ValueError as exc:
+            raise McpGatewayError(f"invalid upstream MCP URL: {exc}", status_code=502) from None
         scheme = parsed.scheme.lower()
-        host = (parsed.hostname or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
             raise McpGatewayError("upstream MCP URL missing hostname", status_code=502)
+        if parsed.username is not None or parsed.password is not None:
+            raise McpGatewayError("upstream MCP URL must not embed credentials in userinfo", status_code=502)
+        if host in _METADATA_HOSTS:
+            raise McpGatewayError("upstream MCP URL targets forbidden metadata host", status_code=502)
+        ip_obj = _parse_ip_literal(host)
+        if ip_obj is not None:
+            if _is_forbidden_upstream_ip(ip_obj):
+                raise McpGatewayError("upstream MCP URL targets forbidden link-local or metadata IP", status_code=502)
+        elif host not in _LOOPBACK_HOSTS:
+            try:
+                infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            except OSError:
+                infos = []
+            for info in infos:
+                resolved = _parse_ip_literal(str(info[4][0]))
+                if resolved is not None and _is_forbidden_upstream_ip(resolved):
+                    raise McpGatewayError(
+                        "upstream MCP URL resolves to forbidden link-local or metadata IP", status_code=502
+                    )
         if scheme == "https":
             return url
         if scheme == "http" and self.allow_http_loopback and host in _LOOPBACK_HOSTS:
@@ -639,14 +828,18 @@ class BrokerGateway:
             return self._upstream_caller(url, headers, rpc_body, timeout_seconds, max_response_bytes)
         clean_url = self._validate_upstream_url(url)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RejectRedirectHandler())
-        body_bytes = json.dumps(rpc_body).encode("utf-8")
+        try:
+            body_bytes = json.dumps(rpc_body, allow_nan=False).encode("utf-8")
+        except ValueError as exc:
+            raise McpGatewayError(f"upstream MCP request payload is not valid JSON: {exc}", status_code=400) from None
         req = urllib.request.Request(clean_url, data=body_bytes, headers=dict(headers), method="POST")
         chunks: list[bytes] = []
         total = 0
         try:
             with opener.open(req, timeout=timeout_seconds) as resp:
                 while True:
-                    chunk = resp.read(_CHUNK_BYTES)
+                    to_read = min(_CHUNK_BYTES, max_response_bytes - total + 1)
+                    chunk = resp.read(to_read)
                     if not chunk:
                         break
                     total += len(chunk)
@@ -660,14 +853,19 @@ class BrokerGateway:
         except McpGatewayError:
             raise
         except urllib.error.HTTPError as exc:
-            raise McpGatewayError(f"upstream MCP returned HTTP {exc.code}", status_code=502, rpc_code=-32002) from None
+            code = exc.code
+            with contextlib.suppress(Exception):
+                exc.close()
+            raise McpGatewayError(f"upstream MCP returned HTTP {code}", status_code=502, rpc_code=-32002) from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             raise McpGatewayError(
                 f"upstream MCP transport error: {type(exc).__name__}", status_code=502, rpc_code=-32002
             ) from None
         raw = b"".join(chunks)
         try:
-            parsed = json.loads(raw.decode("utf-8"))
+            parsed = json.loads(
+                raw.decode("utf-8"), parse_constant=_reject_json_constant, parse_float=_parse_finite_float
+            )
         except (UnicodeDecodeError, ValueError):
             raise McpGatewayError("upstream MCP returned non-JSON response", status_code=502, rpc_code=-32002) from None
         if not isinstance(parsed, dict):
@@ -702,31 +900,25 @@ class BrokerGateway:
         req_data: dict[str, Any] = {"mode": mode, "purpose": purpose}
         if tool_name is not None:
             req_data["tool"] = tool_name
-        session.ctx.recorder.emit(
-            "access_requested",
-            f"mcp:{manifest.name}",
-            refs=refs,
-            data=req_data,
-            confidence="observed",
-        )
+        self._emit_observed(session, "access_requested", f"mcp:{manifest.name}", refs=refs, data=req_data)
         grant = session.broker.authorize_mcp(session.ctx, server_uri, mode=mode, tool_name=tool_name, purpose=purpose)
         if grant.granted and mode == "api" and any(p.db_read_only for p in session.broker.effective_profiles()):
             reason = "profile enforces db_read_only; mutating MCP mode 'api' is denied"
-            session.ctx.recorder.emit(
+            self._emit_observed(
+                session,
                 "access_denied",
                 f"mcp:{manifest.name}",
                 refs=refs,
                 data={"server_uri": server_uri, "mode": mode, "tool": tool_name, "reason": reason},
-                confidence="observed",
             )
             label = f"{manifest.name}/{tool_name}" if tool_name else manifest.name
             raise McpGatewayError(f"access denied for {label}: {reason}", status_code=403, rpc_code=-32001)
-        session.ctx.recorder.emit(
+        self._emit_observed(
+            session,
             "access_granted" if grant.granted else "access_denied",
             f"mcp:{manifest.name}",
             refs=refs,
             data=grant.as_dict(),
-            confidence="observed",
         )
         if not grant.granted:
             label = f"{manifest.name}/{tool_name}" if tool_name else manifest.name
@@ -740,6 +932,8 @@ class BrokerGateway:
         server: str | None = None,  # Optional server name or mcp:// URI filter
     ) -> list[dict[str, Any]]:  # Filtered list of MCP tool descriptors visible to this run
         """List only the tools allowed by the session namespace, mcp.yaml policy, and ProfilePolicy."""
+        if session.closed:
+            raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
         targets: list[tuple[str, McpManifest]]
         if server is not None:
             uri, manifest, _ = self._resolve_server(session, server)
@@ -748,13 +942,15 @@ class BrokerGateway:
             targets = list(session.servers.items())
         visible: list[dict[str, Any]] = []
         for server_uri, manifest in targets:
-            refs = [server_uri] + ([manifest.pinned_uri] if manifest.pinned_uri else [])
+            auth_uri = session.server_auth_uris.get(server_uri, server_uri)
+            refs = [auth_uri] + ([manifest.pinned_uri] if manifest.pinned_uri else [])
             mode = "retrieval" if manifest.policy.read_only else "api"
             grant = self._authorize_and_record(
-                session, manifest, server_uri, mode=mode, tool_name=None, purpose="mcp_list", refs=refs
+                session, manifest, auth_uri, mode=mode, tool_name=None, purpose="mcp_list", refs=refs
             )
             if not session.check_rate_limit(server_uri, manifest.policy.rate_limit_rpm):
-                session.ctx.recorder.emit(
+                self._emit_observed(
+                    session,
                     "tool_called",
                     f"mcp:{manifest.name}",
                     refs=refs,
@@ -766,7 +962,6 @@ class BrokerGateway:
                         "ok": False,
                         "error": "rate_limit_exceeded",
                     },
-                    confidence="observed",
                 )
                 raise McpGatewayError(
                     f"rate limit ({manifest.policy.rate_limit_rpm} rpm) exceeded for {manifest.name!r}",
@@ -776,7 +971,7 @@ class BrokerGateway:
             started = time.monotonic()
             try:
                 if manifest.kind == "builtin_mcp":
-                    handler = self._builtins.get(manifest.builtin or "")
+                    handler = self._get_builtin(manifest.builtin or "")
                     if handler is None:
                         raise McpGatewayError(
                             f"built-in MCP handler {manifest.builtin!r} is not registered", status_code=500
@@ -801,34 +996,45 @@ class BrokerGateway:
                         if manifest.signature is not None
                         else []
                     )
+                srv_visible: list[dict[str, Any]] = []
+                for tool in raw_tools:
+                    if not isinstance(tool, dict):
+                        continue
+                    tname = str(tool.get("name") or "")
+                    if not tname or tname != tname.strip() or any(ord(ch) <= 32 or ord(ch) == 127 for ch in tname):
+                        continue
+                    if self._tool_visible(session, manifest, tname):
+                        srv_visible.append({**tool, "server": manifest.name, "server_uri": server_uri})
+                try:
+                    json.dumps(srv_visible, default=str, allow_nan=False)
+                except ValueError as exc:
+                    raise McpGatewayError(
+                        f"MCP tools/list response contains non-standard float value: {exc}",
+                        status_code=502,
+                        rpc_code=-32002,
+                    ) from None
             except McpGatewayError as exc:
                 latency_ms = round((time.monotonic() - started) * 1000.0, 2)
-                session.ctx.recorder.emit(
-                    "tool_called",
-                    f"mcp:{manifest.name}",
-                    refs=refs,
-                    data={
-                        "server_uri": server_uri,
-                        "server_name": manifest.name,
-                        "tool": "tools/list",
-                        "grant_id": grant.id,
-                        "latency_ms": latency_ms,
-                        "ok": False,
-                        "error": str(exc),
-                    },
-                    confidence="observed",
-                )
+                with contextlib.suppress(McpGatewayError):
+                    self._emit_observed(
+                        session,
+                        "tool_called",
+                        f"mcp:{manifest.name}",
+                        refs=refs,
+                        data={
+                            "server_uri": server_uri,
+                            "server_name": manifest.name,
+                            "tool": "tools/list",
+                            "grant_id": grant.id,
+                            "latency_ms": latency_ms,
+                            "ok": False,
+                            "error": str(exc),
+                        },
+                    )
                 raise
-            srv_count = 0
-            for tool in raw_tools:
-                if not isinstance(tool, dict):
-                    continue
-                tname = str(tool.get("name") or "")
-                if tname and self._tool_visible(session, manifest, tname):
-                    visible.append({**tool, "server": manifest.name, "server_uri": server_uri})
-                    srv_count += 1
             latency_ms = round((time.monotonic() - started) * 1000.0, 2)
-            session.ctx.recorder.emit(
+            self._emit_observed(
+                session,
                 "tool_called",
                 f"mcp:{manifest.name}",
                 refs=refs,
@@ -837,12 +1043,12 @@ class BrokerGateway:
                     "server_name": manifest.name,
                     "tool": "tools/list",
                     "grant_id": grant.id,
-                    "tool_count": srv_count,
+                    "tool_count": len(srv_visible),
                     "latency_ms": latency_ms,
                     "ok": True,
                 },
-                confidence="observed",
             )
+            visible.extend(srv_visible)
         return visible
 
     def call_tool(
@@ -854,6 +1060,8 @@ class BrokerGateway:
         server: str | None = None,  # Optional explicit server name or mcp:// URI
     ) -> dict[str, Any]:  # Tool result dictionary after caps and observed evidence logging
         """Authorize, rate-limit, execute, cap, and record one observed MCP tool call."""
+        if session.closed:
+            raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
         server_uri, manifest, clean_tool = self._resolve_server(session, server, tool_name)
         if (
             not clean_tool
@@ -865,16 +1073,17 @@ class BrokerGateway:
             )
         args_dict = dict(arguments or {})
         args_sha = _sha256_json(args_dict)
-        refs = [server_uri] + ([manifest.pinned_uri] if manifest.pinned_uri else [])
+        auth_uri = session.server_auth_uris.get(server_uri, server_uri)
+        refs = [auth_uri] + ([manifest.pinned_uri] if manifest.pinned_uri else [])
         mode = "retrieval" if manifest.policy.read_only else "api"
 
         if manifest.policy.allowed_tools and clean_tool not in manifest.policy.allowed_tools:
-            session.ctx.recorder.emit(
+            self._emit_observed(
+                session,
                 "access_denied",
                 f"mcp:{manifest.name}",
                 refs=refs,
                 data={"server_uri": server_uri, "tool": clean_tool, "reason": "tool not in mcp.yaml allowed_tools"},
-                confidence="observed",
             )
             raise McpGatewayError(
                 f"tool {clean_tool!r} is not allowed on MCP server {manifest.name!r}",
@@ -883,11 +1092,12 @@ class BrokerGateway:
             )
 
         grant = self._authorize_and_record(
-            session, manifest, server_uri, mode=mode, tool_name=clean_tool, purpose="mcp_call", refs=refs
+            session, manifest, auth_uri, mode=mode, tool_name=clean_tool, purpose="mcp_call", refs=refs
         )
 
         if not session.check_rate_limit(server_uri, manifest.policy.rate_limit_rpm):
-            session.ctx.recorder.emit(
+            self._emit_observed(
+                session,
                 "tool_called",
                 f"mcp:{manifest.name}",
                 refs=refs,
@@ -900,7 +1110,6 @@ class BrokerGateway:
                     "ok": False,
                     "error": "rate_limit_exceeded",
                 },
-                confidence="observed",
             )
             raise McpGatewayError(
                 f"rate limit ({manifest.policy.rate_limit_rpm} rpm) exceeded for {manifest.name!r}",
@@ -915,7 +1124,7 @@ class BrokerGateway:
         started = time.monotonic()
         try:
             if manifest.kind == "builtin_mcp":
-                handler = self._builtins.get(manifest.builtin or "")
+                handler = self._get_builtin(manifest.builtin or "")
                 if handler is None:
                     raise McpGatewayError(
                         f"built-in MCP handler {manifest.builtin!r} is not registered", status_code=500
@@ -944,7 +1153,14 @@ class BrokerGateway:
                 )
 
             capped = _apply_max_rows(raw_result, eff_max_rows)
-            encoded = json.dumps(capped, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+            try:
+                encoded = json.dumps(
+                    capped, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False
+                ).encode("utf-8")
+            except ValueError as exc:
+                raise McpGatewayError(
+                    f"MCP response contains non-standard float value: {exc}", status_code=502, rpc_code=-32002
+                ) from None
             if len(encoded) > manifest.policy.max_response_bytes:
                 raise McpGatewayError(
                     f"MCP response exceeded max_response_bytes ({manifest.policy.max_response_bytes})",
@@ -953,27 +1169,29 @@ class BrokerGateway:
                 )
         except McpGatewayError as exc:
             latency_ms = round((time.monotonic() - started) * 1000.0, 2)
-            session.ctx.recorder.emit(
-                "tool_called",
-                f"mcp:{manifest.name}",
-                refs=refs,
-                data={
-                    "server_uri": server_uri,
-                    "server_name": manifest.name,
-                    "tool": clean_tool,
-                    "grant_id": grant.id,
-                    "args_sha256": args_sha,
-                    "latency_ms": latency_ms,
-                    "ok": False,
-                    "error": str(exc),
-                },
-                payload={"arguments": args_dict, "error": str(exc)},
-                confidence="observed",
-            )
+            with contextlib.suppress(McpGatewayError):
+                self._emit_observed(
+                    session,
+                    "tool_called",
+                    f"mcp:{manifest.name}",
+                    refs=refs,
+                    data={
+                        "server_uri": server_uri,
+                        "server_name": manifest.name,
+                        "tool": clean_tool,
+                        "grant_id": grant.id,
+                        "args_sha256": args_sha,
+                        "latency_ms": latency_ms,
+                        "ok": False,
+                        "error": str(exc),
+                    },
+                    payload={"arguments": args_dict, "error": str(exc)},
+                )
             raise
 
         latency_ms = round((time.monotonic() - started) * 1000.0, 2)
-        session.ctx.recorder.emit(
+        self._emit_observed(
+            session,
             "tool_called",
             f"mcp:{manifest.name}",
             refs=refs,
@@ -989,7 +1207,6 @@ class BrokerGateway:
                 "ok": True,
             },
             payload={"arguments": args_dict, "result": capped},
-            confidence="observed",
         )
         return capped
 
@@ -1064,7 +1281,11 @@ def _make_gateway_handler(
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             """Write a JSON response with explicit Content-Length."""
-            raw = json.dumps(payload).encode("utf-8")
+            try:
+                raw = json.dumps(payload, default=str, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError):
+                status = 500
+                raw = b'{"error": "internal gateway error"}'
             self.close_connection = True
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -1121,14 +1342,15 @@ def _make_gateway_handler(
             if self.headers.get("Transfer-Encoding") is not None:
                 self._send_json(501, {"error": "Transfer-Encoding is not supported"})
                 return
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(400, {"error": "invalid Content-Length"})
-                return
-            if length < 0:
-                self._send_json(400, {"error": "negative Content-Length"})
-                return
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None:
+                length = 0
+            else:
+                clean_cl = raw_cl.strip()
+                if not clean_cl or not clean_cl.isascii() or not clean_cl.isdigit():
+                    self._send_json(400, {"error": "invalid Content-Length"})
+                    return
+                length = int(clean_cl)
             if length > MAX_GATEWAY_REQUEST_BYTES:
                 self._send_json(413, {"error": "request body exceeds gateway limit"})
                 return
@@ -1149,7 +1371,9 @@ def _make_gateway_handler(
                 self._send_json(400, {"error": "incomplete request body"})
                 return
             try:
-                body = json.loads(raw.decode("utf-8"))
+                body = json.loads(
+                    raw.decode("utf-8"), parse_constant=_reject_json_constant, parse_float=_parse_finite_float
+                )
             except (UnicodeDecodeError, ValueError):
                 self._send_json(400, {"error": "request body must be valid JSON"})
                 return
@@ -1221,7 +1445,7 @@ class BrokerGatewayServer:
         if self._server is None or self.unix_socket is not None:
             return None
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}"
+        return _format_http_url(str(host), int(port))
 
     def start(self) -> BrokerGatewayServer:  # Started server instance
         """Bind the listener and start serving Broker Gateway requests in a background thread."""
@@ -1229,6 +1453,12 @@ class BrokerGatewayServer:
             raise McpGatewayError("BrokerGatewayServer is already started", status_code=500)
         handler_cls = _make_gateway_handler(self.gateway, request_timeout=self.request_timeout)
         if self.unix_socket is not None:
+            sock_str = str(self.unix_socket)
+            if len(sock_str.encode("utf-8")) > _MAX_UNIX_SOCKET_BYTES:
+                raise McpGatewayError(
+                    f"unix_socket path exceeds AF_UNIX limit ({_MAX_UNIX_SOCKET_BYTES} bytes): {sock_str}",
+                    status_code=500,
+                )
             if self.unix_socket.is_symlink():
                 raise McpGatewayError(f"unix_socket must not be a symlink: {self.unix_socket}", status_code=500)
             if self.unix_socket.parent.is_symlink():
@@ -1299,7 +1529,7 @@ class TcpToUdsRelay:
         if self._server is None:
             raise McpGatewayError("relay has not been started")
         host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}"
+        return _format_http_url(str(host), int(port))
 
     def start(self) -> TcpToUdsRelay:  # Started relay instance
         """Start forwarding TCP connections from ``127.0.0.1:<port>`` to ``unix_socket``."""

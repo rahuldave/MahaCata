@@ -57,6 +57,11 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-RFC8259 JSON constants such as NaN or Infinity during --arg parsing."""
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
 def parse_cli_arguments(
     pairs: Sequence[str],  # Repeated key=value strings from --arg options
     json_payload: str | None = None,  # Optional JSON object string from --json
@@ -65,7 +70,7 @@ def parse_cli_arguments(
     args: dict[str, Any] = {}
     if json_payload is not None:
         try:
-            loaded = json.loads(json_payload)
+            loaded = json.loads(json_payload, parse_constant=_reject_json_constant)
         except ValueError as exc:
             raise ProvrunError(f"--json must be valid JSON: {exc}") from None
         if not isinstance(loaded, dict):
@@ -77,7 +82,7 @@ def parse_cli_arguments(
             raise ProvrunError(f"--arg must have form key=value, got {item!r}")
         k = key.strip()
         try:
-            val: Any = json.loads(raw_val)
+            val: Any = json.loads(raw_val, parse_constant=_reject_json_constant)
         except ValueError:
             val = raw_val
         args[k] = val
@@ -126,10 +131,14 @@ def _broker_request(
     if sock_path:
         conn = _UnixHTTPConnection(sock_path, timeout=timeout)
     elif broker_url:
-        parsed = urllib.parse.urlsplit(broker_url)
+        try:
+            parsed = urllib.parse.urlsplit(broker_url)
+            parsed_port = parsed.port
+        except ValueError as exc:
+            raise ProvrunError(f"invalid PROVRUN_BROKER_URL: {exc}") from None
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ProvrunError("PROVRUN_BROKER_URL must be an http:// or https:// URL")
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        port = parsed_port or (443 if parsed.scheme == "https" else 80)
         if parsed.scheme == "https":
             conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout)
         else:
@@ -276,11 +285,15 @@ def _token():
     return t
 
 
+def _no_const(tok):
+    raise ValueError(tok)
+
+
 def _parse_args(pairs, json_raw):
     args = {}
     if json_raw is not None:
         try:
-            loaded = json.loads(json_raw)
+            loaded = json.loads(json_raw, parse_constant=_no_const)
         except ValueError as exc:
             raise RuntimeError(f"--json must be valid JSON: {exc}") from None
         if not isinstance(loaded, dict):
@@ -291,7 +304,7 @@ def _parse_args(pairs, json_raw):
         if not sep or not k.strip():
             raise RuntimeError(f"--arg must have form key=value, got {item!r}")
         try:
-            args[k.strip()] = json.loads(v)
+            args[k.strip()] = json.loads(v, parse_constant=_no_const)
         except ValueError:
             args[k.strip()] = v
     return args
@@ -311,10 +324,14 @@ def _req(method, path, body=None, server=None):
     if sock:
         conn = _UnixHTTP(sock)
     elif url:
-        u = urllib.parse.urlsplit(url)
+        try:
+            u = urllib.parse.urlsplit(url)
+            u_port = u.port
+        except ValueError as exc:
+            raise RuntimeError(f"invalid PROVRUN_BROKER_URL: {exc}") from None
         if u.scheme not in ("http", "https") or not u.hostname:
             raise RuntimeError("PROVRUN_BROKER_URL must be an http:// or https:// URL")
-        port = u.port or (443 if u.scheme == "https" else 80)
+        port = u_port or (443 if u.scheme == "https" else 80)
         cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         conn = cls(u.hostname, port, timeout=30.0)
         base = u.path.rstrip("/")
@@ -418,13 +435,20 @@ def stage_tools_bin(
     python_executable: str | None = None,  # Optional explicit interpreter path for the shebang
 ) -> Path:  # Path to the frozen host tools_bin directory containing executable mcp-call
     """Write ``mcp-call`` into ``dest_dir`` (mode ``0o555``) and freeze ``dest_dir`` read-only."""
+    if python_executable is not None and any(ch in python_executable for ch in ("\r", "\n", "\x00")):
+        raise ProvrunError("python_executable must not contain CR, LF, or NUL characters")
     target = Path(dest_dir)
     if target.is_symlink():
         raise ProvrunError(f"tools_bin destination must not be a symlink: {target}")
-    target.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        target.chmod(0o755)
+    else:
+        target.mkdir(parents=True, exist_ok=True)
     script_path = target / MCP_CALL_BIN_NAME
     if script_path.is_symlink():
         raise ProvrunError(f"mcp-call destination must not be a symlink: {script_path}")
+    if script_path.exists():
+        script_path.chmod(0o644)
     if python_executable:
         py_path = Path(python_executable)
         eff_py = str(py_path.resolve()) if py_path.exists() else python_executable

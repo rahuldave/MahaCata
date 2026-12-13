@@ -1777,3 +1777,571 @@ def test_live_sandbox_exec_calls_broker_gateway_over_uds(tmp_path: Path) -> None
     assert res.runtime == "sandbox_exec"
     out = json.loads((run.output_dir / "response.json").read_text(encoding="utf-8"))
     assert json.loads(out["content"][0]["text"]) == {"echo": {"msg": "from_sb"}}
+
+
+def test_phase2c_hardening_followups(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression tests for all 19 Phase 2C hardening follow-up tasks."""
+    import socket as _socket
+
+    from provevi import ProfilePolicy
+    from provrun.access import AccessDenied, _ProfileBoundBroker
+    from provrun.mcp_gateway import _apply_max_rows, _format_http_url
+
+    cat, base_broker, resolver, ctx = _open_ctx(tmp_path)
+
+    # tmowowsw: _ProfileBoundBroker.decide rejects non-api/retrieval modes on mcp://
+    bound_broker = _ProfileBoundBroker(base_broker, ProfilePolicy())
+    with pytest.raises(AccessDenied, match="require mode 'api' or 'retrieval'"):
+        bound_broker.request(ctx, "mcp://acme/finance/dev/svc", "mounted_snapshot")
+
+    # zzupxzzz: preserve pinned ?at= URI for runtime authorize_mcp + reject conflicting selectors
+    pin_uri = "mcp://acme/finance/dev/pinned-srv?at=commit:" + "a" * 40
+    pin_broker = ResourceBroker(allow=[pin_uri])
+    pin_manifest = McpManifest(
+        name="pinned-srv", kind="builtin_mcp", builtin="echo", policy=McpPolicyConfig(allowed_tools=("ping",))
+    )
+    gw = BrokerGateway(builtin_handlers={"echo": _EchoBuiltin()})
+    sess_pin = gw.register_session("exec-pin-1", ctx, pin_broker, {pin_uri: pin_manifest})
+    assert "mcp://acme/finance/dev/pinned-srv" in sess_pin.servers
+    assert sess_pin.server_auth_uris["mcp://acme/finance/dev/pinned-srv"] == pin_uri
+    assert [t["name"] for t in gw.list_tools(sess_pin, server="pinned-srv")] == ["ping"]
+    pin_res = gw.call_tool(sess_pin, server="pinned-srv", tool_name="ping", arguments={"ok": True})
+    assert "content" in pin_res
+    with pytest.raises(McpGatewayError, match="conflicting MCP URIs"):
+        gw.register_session(
+            "exec-pin-conflict",
+            ctx,
+            base_broker,
+            {
+                "mcp://acme/finance/dev/pinned-srv?at=commit:" + "a" * 40: pin_manifest,
+                "mcp://acme/finance/dev/pinned-srv?at=commit:" + "b" * 40: pin_manifest,
+            },
+        )
+
+    # wkmyynro: validate AF_UNIX socket path byte length
+    long_sock = tmp_path / ("a" * 110) / "broker.sock"
+    with pytest.raises(McpGatewayError, match="exceeds AF_UNIX limit"):
+        BrokerGatewayServer(gw, unix_socket=long_sock).start()
+
+    # utyrsynq: _validate_upstream_url blocks userinfo & link-local/metadata IPs
+    for bad_u in (
+        "https://user:pass@mcp.example/v1",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[fe80::1]/mcp",
+        "https://0.0.0.0/mcp",
+    ):
+        with pytest.raises(McpGatewayError):
+            gw._validate_upstream_url(bad_u)
+
+    # sywvsukw: session closed flag blocks late calls; NaN/Inf rejected; max_seen_jtis bounds set
+    gw.unregister_session("exec-pin-1")
+    assert sess_pin.closed is True
+    with pytest.raises(McpGatewayError, match="closed"):
+        gw.list_tools(sess_pin)
+    with pytest.raises(McpGatewayError, match="closed"):
+        gw.call_tool(sess_pin, server="pinned-srv", tool_name="ping")
+
+    class _BadFloatBuiltin(BuiltinMcpHandler):
+        def list_tools(self, session, manifest):
+            return [{"name": " bad_ws"}, {"name": "good_tool"}]
+
+        def call_tool(self, session, manifest, tool_name, arguments):
+            if tool_name == "good_tool":
+                return {"score": float("nan")}
+            return {"ok": True}
+
+    gw.register_builtin("badfloat", _BadFloatBuiltin())
+    bf_m = McpManifest(name="bf", kind="builtin_mcp", builtin="badfloat")
+    sess_bf = gw.register_session("exec-bf", ctx, base_broker, {"mcp://acme/finance/dev/bf": bf_m})
+    # vxwqpqqp: whitespace-padded upstream tool name skipped before _tool_visible
+    assert [t["name"] for t in gw.list_tools(sess_bf, server="bf")] == ["good_tool"]
+    # NaN in arguments and NaN in result both rejected
+    with pytest.raises(McpGatewayError, match="non-standard float"):
+        gw.call_tool(sess_bf, server="bf", tool_name="good_tool", arguments={"x": float("nan")})
+    with pytest.raises(McpGatewayError, match="non-standard float"):
+        gw.call_tool(sess_bf, server="bf", tool_name="good_tool", arguments={})
+    # NaN in upstream HTTP request body rejected
+    with pytest.raises(McpGatewayError, match="not valid JSON"):
+        BrokerGateway(allow_http_loopback=True)._call_upstream_http(
+            "http://127.0.0.1:9/mcp", {}, {"v": float("nan")}, 1.0, 1024
+        )
+    # Bounded seen_jtis prunes ONLY expired nonces; unexpired capacity overflow fails closed (503)
+    seen: set[str] = set()
+    p_sec = b"0123456789abcdef"
+    h_exp = sign_provenance_headers(
+        ProvenanceContext(parent_run="r"), grant_id="g", secret=p_sec, now=100.0, jti="n0", ttl_seconds=10
+    )
+    verify_provenance_headers(h_exp, p_sec, now=105.0, seen_jtis=seen, max_seen_jtis=1)
+    # Still unexpired at t=106 -> second distinct jti fails closed with 503 and preserves n0!
+    h_live = sign_provenance_headers(
+        ProvenanceContext(parent_run="r"), grant_id="g", secret=p_sec, now=106.0, jti="n1", ttl_seconds=60
+    )
+    with pytest.raises(McpGatewayError, match="capacity exceeded") as cap_exc:
+        verify_provenance_headers(h_live, p_sec, now=106.0, seen_jtis=seen, max_seen_jtis=1)
+    assert cap_exc.value.status_code == 503
+    assert "n0" in seen
+    # Once n0 expires at t=115 -> n0 is evicted and n1 succeeds
+    verify_provenance_headers(h_live, p_sec, now=115.0, seen_jtis=seen, max_seen_jtis=1)
+    assert seen == {"n1"}
+
+    # snvwkxkt: _apply_max_rows caps dicts nested inside lists & fails closed past depth 16
+    nested_list = {"results": [{"rows": [1, 2, 3, 4]}, "plain"]}
+    capped_list = _apply_max_rows(nested_list, 2)
+    assert capped_list["truncated"] is True
+    assert capped_list["results"][0]["rows"] == [1, 2]
+    deep: dict[str, Any] = {"rows": [1, 2, 3]}
+    for _ in range(18):
+        deep = {"a": deep}
+    with pytest.raises(McpGatewayError, match="maximum nesting depth"):
+        _apply_max_rows(deep, 2)
+
+    # kmlmlxoz: strict ASCII-digit Content-Length rejects +10 and 1_000; non-standard JSON NaN in POST rejected
+    with BrokerGatewayServer(gw, tcp_port=0) as srv:
+        assert srv.url is not None
+        p = urllib.parse.urlsplit(srv.url)
+        for bad_cl in ("+5", "1_0", ""):
+            s_cl = _socket.create_connection((p.hostname, p.port), timeout=2)
+            try:
+                s_cl.sendall(
+                    f"POST /api/v1/broker/exec-bf/mcp HTTP/1.1\r\n"
+                    f"Host: localhost\r\n"
+                    f"Authorization: Bearer {sess_bf.bearer_token}\r\n"
+                    f"Content-Length: {bad_cl}\r\n\r\n".encode()
+                )
+                resp_cl = s_cl.recv(4096)
+                assert b"400" in resp_cl
+            finally:
+                s_cl.close()
+        # Missing Content-Length defaults to 0 cleanly; NaN JSON body returns 400
+        c_nan = http.client.HTTPConnection(p.hostname, p.port, timeout=2)
+        c_nan.request(
+            "POST",
+            "/api/v1/broker/exec-bf/mcp",
+            body=b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"good_tool","arguments":{"x":NaN}}}',
+            headers={"Authorization": f"Bearer {sess_bf.bearer_token}"},
+        )
+        assert c_nan.getresponse().status == 400
+        c_nan.close()
+        s_nocl = _socket.create_connection((p.hostname, p.port), timeout=2)
+        try:
+            s_nocl.sendall(
+                f"POST /api/v1/broker/exec-bf/mcp HTTP/1.1\r\n"
+                f"Host: localhost\r\n"
+                f"Authorization: Bearer {sess_bf.bearer_token}\r\n\r\n".encode()
+            )
+            assert b"400" in s_nocl.recv(4096)
+        finally:
+            s_nocl.close()
+
+    # spqtnlvr: IPv6 bracketing in _format_http_url
+    assert _format_http_url("::1", 8080) == "http://[::1]:8080"
+    assert _format_http_url("127.0.0.1", 8080) == "http://127.0.0.1:8080"
+
+    # koozsxut: stage_tools_bin is idempotent on 0o555 dir and rejects CR/LF/NUL in python_executable
+    tb_idem = stage_tools_bin(tmp_path / "tb_idem", python_executable=sys.executable)
+    tb_idem_2 = stage_tools_bin(tb_idem, python_executable=sys.executable)
+    assert tb_idem_2 == tb_idem
+    with pytest.raises(Exception, match="CR, LF, or NUL"):
+        stage_tools_bin(tmp_path / "tb_bad_py", python_executable="/usr/bin/python3\nid")
+
+    # tzoyklxv: invalid port in PROVRUN_BROKER_URL caught cleanly by mcp_call_main
+    err_port = io.StringIO()
+    assert (
+        mcp_call_main(
+            ["list"],
+            env={
+                "PROVRUN_EXECUTION_ID": "e",
+                "PROVRUN_BROKER_TOKEN": "t" * 20,
+                "PROVRUN_BROKER_URL": "http://127.0.0.1:notaport",
+            },
+            stdout=io.StringIO(),
+            stderr=err_port,
+        )
+        == 1
+    )
+    assert "invalid PROVRUN_BROKER_URL" in err_port.getvalue()
+
+    # qtptzlyr: --arg k=NaN/Infinity stays literal string; --json with NaN rejected
+    assert parse_cli_arguments(["a=NaN", "b=Infinity", "c=-Infinity"]) == {
+        "a": "NaN",
+        "b": "Infinity",
+        "c": "-Infinity",
+    }
+    with pytest.raises(Exception, match="valid JSON"):
+        parse_cli_arguments([], '{"a": NaN}')
+
+    # tlookoyz + stxrtnyx: agent_tools_bin / agent_broker_socket, symlink guards, and custom Docker container_path
+    doc = tmp_path / "h_doc.txt"
+    doc.write_text("hi", encoding="utf-8")
+    snap = resolver.snapshot(ctx, base_broker.request(ctx, f"file://{doc}", "mounted_snapshot"))
+    run = LocalBindStager().stage(ctx, [("doc.txt", snap)])
+    code_dir = tmp_path / "h_code"
+    code_dir.mkdir()
+    (code_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    events_dir = tmp_path / "h_ev"
+    events_dir.mkdir()
+    (events_dir / "events.ndjson").write_text("", encoding="utf-8")
+    sock_f = tmp_path / "h.sock"
+    sock_f.write_text("", encoding="utf-8")
+
+    # Symlink tools_bin_dir rejected in bwrap and sandbox_exec
+    sym_tb = tmp_path / "sym_tb"
+    sym_tb.symlink_to(tb_idem)
+    with pytest.raises(Exception, match="tools_bin_dir must not be a symlink"):
+        build_bwrap_command(
+            entrypoint=("python", "/code/main.py"),
+            code_dir=code_dir,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_dir=events_dir,
+            tools_bin_dir=sym_tb,
+        )
+    with pytest.raises(Exception, match="tools_bin_dir must not be a symlink"):
+        build_sandbox_exec_command(
+            entrypoint=("python", "/code/main.py"),
+            code_dir=code_dir,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_dir=events_dir,
+            tools_bin_dir=sym_tb,
+        )
+    with pytest.raises(Exception, match="safe absolute POSIX path"):
+        build_bwrap_command(
+            entrypoint=("python", "/code/main.py"),
+            code_dir=code_dir,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_dir=events_dir,
+            agent_tools_bin="../escape",
+        )
+
+    bw_custom = build_bwrap_command(
+        entrypoint=("python", "/code/main.py"),
+        code_dir=code_dir,
+        input_dir=run.input_dir,
+        output_dir=run.output_dir,
+        scratch_dir=run.scratch_dir,
+        events_dir=events_dir,
+        tools_bin_dir=tb_idem,
+        agent_tools_bin="/opt/tools/bin",
+        broker_socket_path=sock_f,
+        agent_broker_socket="/run/custom/gw.sock",
+    )
+    assert f"--ro-bind {tb_idem.resolve()} /opt/tools/bin" in " ".join(bw_custom)
+    assert f"--bind {sock_f.resolve()} /run/custom/gw.sock" in " ".join(bw_custom)
+    assert "--setenv PROVRUN_BROKER_SOCKET /run/custom/gw.sock" in " ".join(bw_custom)
+
+    dk_custom = build_docker_run_command(
+        image="ghcr.io/example/worker@sha256:" + "e" * 64,
+        entrypoint=("python", "/code/main.py"),
+        container_name="provrun-custom-path",
+        execution_id="exec-dk-custom",
+        run_id=ctx.run_id,
+        input_dir=run.input_dir,
+        output_dir=run.output_dir,
+        scratch_dir=run.scratch_dir,
+        events_file=events_dir / "events.ndjson",
+        tools_bin_dir=tb_idem,
+        agent_tools_bin="/opt/tools/bin",
+        broker_socket_path=sock_f,
+        agent_broker_socket="/run/custom/gw.sock",
+        container_path="/opt/venv/bin:/usr/local/bin:/usr/bin:/bin",
+    )
+    assert f"{tb_idem.resolve()}:/opt/tools/bin:ro" in dk_custom
+    assert f"{sock_f.resolve()}:/run/custom/gw.sock:rw" in dk_custom
+    assert "PATH=/opt/tools/bin:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin" in dk_custom
+
+
+def test_phase2c_hardening_r1_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression tests for all 6 Hardening PR Round 1 MUST-FIX findings."""
+    from provrun.mcp_gateway import _apply_max_rows
+
+    _, base_broker, resolver, ctx = _open_ctx(tmp_path)
+    gw = BrokerGateway()
+
+    # MF1: SSRF alternate IPv4, IPv4-mapped IPv6, AWS IPv6 IMDS, metadata hosts, DNS rebind, bad bracket URL
+    for bad_url in (
+        "https://2852039166/latest/meta-data",
+        "https://0xa9fea9fe/latest/meta-data",
+        "https://0251.0376.0251.0376/latest/meta-data",
+        "https://0/mcp",
+        "https://[::ffff:169.254.169.254]/mcp",
+        "https://[fd00:ec2::254]/latest/meta-data",
+        "https://[fd00:ec2::254%1]/latest/meta-data",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://[::1/",
+    ):
+        with pytest.raises(McpGatewayError) as exc_info:
+            gw._validate_upstream_url(bad_url)
+        assert exc_info.value.status_code == 502
+
+    monkeypatch.setattr(
+        "provrun.mcp_gateway.socket.getaddrinfo",
+        lambda host, *a, **k: [(2, 1, 6, "", ("169.254.169.254", 0))] if host == "rebind.example" else [],
+    )
+    with pytest.raises(McpGatewayError, match="resolves to forbidden"):
+        gw._validate_upstream_url("https://rebind.example/mcp")
+    monkeypatch.undo()
+
+    # MF3: _send_json handles Path via default=str; list_tools NaN returns 502; 1e1000 float overflow returns 400
+    class _PathAndBadListBuiltin(BuiltinMcpHandler):
+        def list_tools(self, session, manifest):
+            if manifest.name == "nan-list":
+                return [{"name": "ok", "score": float("nan")}]
+            return [{"name": "path_tool"}]
+
+        def call_tool(self, session, manifest, tool_name, arguments):
+            return {"artifact": Path("/output/report.json")}
+
+    gw_http = BrokerGateway(builtin_handlers={"pbl": _PathAndBadListBuiltin()})
+    m_path = McpManifest(name="path-srv", kind="builtin_mcp", builtin="pbl")
+    m_nan_list = McpManifest(name="nan-list", kind="builtin_mcp", builtin="pbl")
+    sess_http = gw_http.register_session(
+        "exec-mf3",
+        ctx,
+        base_broker,
+        {"mcp://acme/finance/dev/path-srv": m_path, "mcp://acme/finance/dev/nan-list": m_nan_list},
+    )
+    with BrokerGatewayServer(gw_http, tcp_port=0) as srv:
+        assert srv.url is not None
+        p = urllib.parse.urlsplit(srv.url)
+        # Path object in call_tool result serializes cleanly over HTTP
+        c1 = http.client.HTTPConnection(p.hostname, p.port, timeout=2)
+        body1 = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "path_tool", "arguments": {"ratio": 1.5}, "_meta": {"server": "path-srv"}},
+            }
+        )
+        c1.request(
+            "POST",
+            "/api/v1/broker/exec-mf3/mcp",
+            body=body1,
+            headers={"Authorization": f"Bearer {sess_http.bearer_token}"},
+        )
+        r1 = c1.getresponse()
+        assert r1.status == 200
+        assert json.loads(r1.read().decode("utf-8"))["result"]["artifact"] == "/output/report.json"
+        c1.close()
+
+        # list_tools returning NaN returns clean 502 JSON instead of dropping socket
+        c2 = http.client.HTTPConnection(p.hostname, p.port, timeout=2)
+        c2.request(
+            "GET",
+            "/api/v1/broker/exec-mf3/tools?server=nan-list",
+            headers={"Authorization": f"Bearer {sess_http.bearer_token}"},
+        )
+        r2 = c2.getresponse()
+        assert r2.status == 502
+        assert "non-standard float" in r2.read().decode("utf-8")
+        c2.close()
+
+        # 1e1000 float overflow in JSON body rejected with 400
+        c3 = http.client.HTTPConnection(p.hostname, p.port, timeout=2)
+        c3.request(
+            "POST",
+            "/api/v1/broker/exec-mf3/mcp",
+            body=b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"path_tool","arguments":{"x":1e1000}}}',
+            headers={"Authorization": f"Bearer {sess_http.bearer_token}"},
+        )
+        assert c3.getresponse().status == 400
+        c3.close()
+
+        # _send_json defensive fallback if handler itself receives unserializable float
+        orig_rpc = gw_http.handle_jsonrpc
+        monkeypatch.setattr(gw_http, "handle_jsonrpc", lambda *a, **k: (200, {"bad": float("inf")}))
+        c4 = http.client.HTTPConnection(p.hostname, p.port, timeout=2)
+        c4.request(
+            "POST",
+            "/api/v1/broker/exec-mf3/mcp",
+            body=b"{}",
+            headers={"Authorization": f"Bearer {sess_http.bearer_token}"},
+        )
+        assert c4.getresponse().status == 500
+        c4.close()
+        monkeypatch.setattr(gw_http, "handle_jsonrpc", orig_rpc)
+
+    # MF4: _apply_max_rows caps nested rows/items, lists-of-lists, deep lists, and content[].text JSON arrays
+    r_inner = _apply_max_rows({"rows": [{"items": [1, 2, 3, 4]}]}, 2)
+    assert r_inner["truncated"] is True and r_inner["rows"][0]["items"] == [1, 2]
+    r_lol = _apply_max_rows({"results": [[{"rows": [1, 2, 3, 4]}]]}, 2)
+    assert r_lol["truncated"] is True and r_lol["results"][0][0]["rows"] == [1, 2]
+    r_txt_small = _apply_max_rows({"content": [{"type": "text", "text": json.dumps([{"rows": [1, 2, 3]}])}]}, 2)
+    assert r_txt_small["truncated"] is True
+    assert json.loads(r_txt_small["content"][0]["text"])[0]["rows"] == [1, 2]
+    r_txt_noop = _apply_max_rows({"content": [{"type": "text", "text": json.dumps([{"rows": [1]}])}]}, 2)
+    assert "truncated" not in r_txt_noop
+    deep_list: Any = [1]
+    for _ in range(18):
+        deep_list = [deep_list]
+    with pytest.raises(McpGatewayError, match="maximum nesting depth"):
+        _apply_max_rows({"results": deep_list}, 2)
+
+    # MF5: unregister_session mid-call raises 401 instead of returning unlogged result; closed recorder -> 401
+    class _CloseMidCallBuiltin(BuiltinMcpHandler):
+        def list_tools(self, session, manifest):
+            return [{"name": "slow"}]
+
+        def call_tool(self, session, manifest, tool_name, arguments):
+            gw_mid.unregister_session(session.execution_id)
+            return {"secret": "must-not-return-unlogged"}
+
+    gw_mid = BrokerGateway(builtin_handlers={"mid": _CloseMidCallBuiltin()})
+    m_mid = McpManifest(name="mid", kind="builtin_mcp", builtin="mid")
+    sess_mid = gw_mid.register_session("exec-mid", ctx, base_broker, {"mcp://acme/finance/dev/mid": m_mid})
+    with pytest.raises(McpGatewayError, match="closed") as mid_exc:
+        gw_mid.call_tool(sess_mid, server="mid", tool_name="slow")
+    assert mid_exc.value.status_code == 401
+
+    # Closed recorder raises McpGatewayError(401) rather than ProveviError
+    _, base_broker2, _, ctx2 = _open_ctx(tmp_path / "closed_rec")
+    gw_cr = BrokerGateway(builtin_handlers={"echo": _EchoBuiltin()})
+    m_cr = McpManifest(name="cr", kind="builtin_mcp", builtin="echo")
+    sess_cr = gw_cr.register_session("exec-cr", ctx2, base_broker2, {"mcp://acme/finance/dev/cr": m_cr})
+    ctx2.recorder.close()
+    with pytest.raises(McpGatewayError, match="recorder is closed") as cr_exc:
+        gw_cr.call_tool(sess_cr, server="cr", tool_name="ping")
+    assert cr_exc.value.status_code == 401
+
+    # MF6: _validate_sandbox_mount_target rejects root-equivalent & reserved paths; bwrap orders tmpfs shallow-to-deep
+    doc = tmp_path / "mf6_doc.txt"
+    doc.write_text("hi", encoding="utf-8")
+    snap = resolver.snapshot(ctx, base_broker.request(ctx, f"file://{doc}", "mounted_snapshot"))
+    run = LocalBindStager().stage(ctx, [("doc.txt", snap)])
+    code_dir = tmp_path / "mf6_code"
+    code_dir.mkdir()
+    (code_dir / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    events_dir = tmp_path / "mf6_ev"
+    events_dir.mkdir()
+    (events_dir / "events.ndjson").write_text("", encoding="utf-8")
+    sock_f = tmp_path / "mf6.sock"
+    sock_f.write_text("", encoding="utf-8")
+    tok_f = tmp_path / "mf6.tok"
+    tok_f.write_text("tok-1234567890abcdef", encoding="utf-8")
+    tb_dir = stage_tools_bin(tmp_path / "mf6_tb", python_executable=sys.executable)
+
+    for bad_target in ("///", "/.", "/./", "//", "/scratch/broker.sock", "/code/tools", 123):
+        with pytest.raises(Exception):
+            build_bwrap_command(
+                entrypoint=("python", "/code/main.py"),
+                code_dir=code_dir,
+                input_dir=run.input_dir,
+                output_dir=run.output_dir,
+                scratch_dir=run.scratch_dir,
+                events_dir=events_dir,
+                agent_tools_bin=bad_target,  # type: ignore[arg-type]
+            )
+    with pytest.raises(Exception, match="must not overlap"):
+        build_bwrap_command(
+            entrypoint=("python", "/code/main.py"),
+            code_dir=code_dir,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_dir=events_dir,
+            tools_bin_dir=tb_dir,
+            agent_tools_bin="/opt/shared",
+            broker_socket_path=sock_f,
+            agent_broker_socket="/opt/shared/broker.sock",
+        )
+    with pytest.raises(Exception, match="broker.token"):
+        build_bwrap_command(
+            entrypoint=("python", "/code/main.py"),
+            code_dir=code_dir,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_dir=events_dir,
+            broker_socket_path=sock_f,
+            agent_broker_socket="/run/mahacata/broker.token",
+            broker_token_file=tok_f,
+        )
+    with pytest.raises(Exception, match="overlaps agent_tools_bin"):
+        build_bwrap_command(
+            entrypoint=("python", "/code/main.py"),
+            code_dir=code_dir,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_dir=events_dir,
+            tools_bin_dir=tb_dir,
+            agent_tools_bin="/run/custom/bin",
+            broker_socket_path=sock_f,
+            agent_broker_socket="/run/custom/broker.sock",
+        )
+    with pytest.raises(Exception, match="overlaps /run/mahacata"):
+        build_bwrap_command(
+            entrypoint=("python", "/code/main.py"),
+            code_dir=code_dir,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_dir=events_dir,
+            tools_bin_dir=tb_dir,
+            agent_tools_bin="/run/mahacata/bin",
+            broker_token_file=tok_f,
+        )
+    with pytest.raises(Exception, match="must not overlap"):
+        build_docker_run_command(
+            image="ghcr.io/example/worker@sha256:" + "e" * 64,
+            entrypoint=("python", "/code/main.py"),
+            container_name="provrun-overlap",
+            execution_id="exec-ov",
+            run_id=ctx.run_id,
+            input_dir=run.input_dir,
+            output_dir=run.output_dir,
+            scratch_dir=run.scratch_dir,
+            events_file=events_dir / "events.ndjson",
+            tools_bin_dir=tb_dir,
+            agent_tools_bin="/opt/shared",
+            broker_socket_path=sock_f,
+            agent_broker_socket="/opt/shared/broker.sock",
+        )
+    # Nested /run/mahacata/sub/broker.sock + broker_token_file mounts /run/mahacata BEFORE /run/mahacata/sub
+    bw_nested = build_bwrap_command(
+        entrypoint=("python", "/code/main.py"),
+        code_dir=code_dir,
+        input_dir=run.input_dir,
+        output_dir=run.output_dir,
+        scratch_dir=run.scratch_dir,
+        events_dir=events_dir,
+        broker_socket_path=sock_f,
+        agent_broker_socket="/run/mahacata/sub/broker.sock",
+        broker_token_file=tok_f,
+    )
+    i_parent = bw_nested.index("/run/mahacata")
+    i_sub = bw_nested.index("/run/mahacata/sub")
+    i_sock = bw_nested.index("/run/mahacata/sub/broker.sock")
+    assert i_parent < i_sub < i_sock
+
+    # R2 MF2 + MF3: sock_parent overlapping /run/provrun-events or OS mounts, and parent/subpath token collisions
+    for bad_sock in ("/run/broker.sock", "/etc/broker.sock", "/usr/broker.sock"):
+        with pytest.raises(Exception, match="reserved sandbox mount path"):
+            build_bwrap_command(
+                entrypoint=("python", "/code/main.py"),
+                code_dir=code_dir,
+                input_dir=run.input_dir,
+                output_dir=run.output_dir,
+                scratch_dir=run.scratch_dir,
+                events_dir=events_dir,
+                broker_socket_path=sock_f,
+                agent_broker_socket=bad_sock,
+            )
+    for bad_tok_overlap in ("/run/mahacata", "/run/mahacata/broker.token/sock"):
+        with pytest.raises(Exception, match="broker.token"):
+            build_bwrap_command(
+                entrypoint=("python", "/code/main.py"),
+                code_dir=code_dir,
+                input_dir=run.input_dir,
+                output_dir=run.output_dir,
+                scratch_dir=run.scratch_dir,
+                events_dir=events_dir,
+                broker_socket_path=sock_f,
+                agent_broker_socket=bad_tok_overlap,
+                broker_token_file=tok_f,
+            )

@@ -833,6 +833,8 @@ class _ProfileBoundBroker(Broker):
             mcp_err = check_mcp_uri(u, ctx, self.profile)
             if mcp_err is not None:
                 return self._deny(uri, mode, mcp_err)
+            if mode not in {"api", "retrieval"}:
+                return self._deny(uri, mode, f"mcp:// URIs require mode 'api' or 'retrieval', not {mode}")
             if mode == "api" and self.profile is not None and self.profile.db_read_only:
                 return self._deny(uri, mode, "profile enforces db_read_only; mutating MCP mode 'api' is denied")
         elif self.profile is not None:
