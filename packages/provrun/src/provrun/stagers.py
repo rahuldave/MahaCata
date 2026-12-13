@@ -15,7 +15,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from provcat.cache import copy_readonly, find_twins, tree_digest
+from provcat.cache import find_twins, tree_digest
+from provcat.node_cache import project_readonly, project_writable
 
 from .errors import ProvrunError
 from .spec import RunSpec, StagedInput
@@ -73,26 +74,58 @@ class Stager(ABC):
         """Stage granted skill snapshots onto run; defaults to read-only local bind staging."""
         return LocalBindStager().stage_skills(ctx, run, skills)
 
+    def stage_context_packs(
+        self,
+        ctx: RunContext,  # The run; its folder holds context_packs, and its recorder takes input_staged
+        run: RunSpec,  # The RunSpec to populate with context_packs and context_packs_dir
+        packs: Sequence[tuple[str, Snapshot]],  # Each pack's name and verified snapshot
+    ) -> list[StagedInput]:  # The staged pack entries mounted read-only under run.agent_context_packs
+        """Stage granted context pack snapshots onto run; defaults to read-only local bind staging."""
+        return LocalBindStager().stage_context_packs(ctx, run, packs)
+
+    def prepare_paged_dir(
+        self,
+        ctx: RunContext,  # The run; its folder holds the sibling paged/ directory
+        run: RunSpec,  # The RunSpec to populate with paged_dir
+    ) -> Path:  # Host path mounted read-only at run.agent_paged (/paged)
+        """Prepare a separate sibling directory for demand-paged artifacts outside /input."""
+        return LocalBindStager().prepare_paged_dir(ctx, run)
+
+    def stage_workspace(
+        self,
+        ctx: RunContext,  # The run; its folder holds the mutable workspace/ directory
+        run: RunSpec,  # The RunSpec to populate with workspace_dir
+        source: Path | None = None,  # Optional source file or tree CoW-cloned writable into workspace
+    ) -> Path:  # Host path mounted read-write at run.agent_workspace (/workspace)
+        """Prepare a writable workspace directory separate from /output so symlinks never enter /output."""
+        return LocalBindStager().stage_workspace(ctx, run, source=source)
+
     def mount_specs(
         self,
         run: RunSpec,  # The RunSpec produced by stage
     ) -> tuple[tuple[Path, str, bool], ...]:  # Tuples of (host_path, container_path, read_only)
         """Return read-only and read-write bind-mount specifications for local or container runtimes."""
         mounts: list[tuple[Path, str, bool]] = [(run.input_dir, run.agent_input, True)]
+        if run.paged_dir is not None:
+            mounts.append((run.paged_dir, run.agent_paged, True))
         if run.skills_dir is not None:
             mounts.append((run.skills_dir, run.agent_skills, True))
+        if run.context_packs_dir is not None:
+            mounts.append((run.context_packs_dir, run.agent_context_packs, True))
+        if run.workspace_dir is not None:
+            mounts.append((run.workspace_dir, run.agent_workspace, False))
         mounts.append((run.output_dir, run.agent_output, False))
         mounts.append((run.scratch_dir, run.agent_scratch, False))
         return tuple(mounts)
 
     def verify_inputs(
         self,
-        ctx: RunContext,  # The run; its recorder takes one input_verified for each staged input or skill
+        ctx: RunContext,  # The run; its recorder takes one input_verified for each staged input, skill or pack
         run: RunSpec,  # The run spec that stage returned
     ) -> None:  # Nothing
-        """Hash each staged input and skill again, and write input_verified for each.
+        """Hash each staged input, skill, and context pack again, and write input_verified for each.
 
-        Raises InputCheckError if any staged input or skill changed."""
+        Raises InputCheckError if any staged input, skill, or context pack changed."""
         changed: list[str] = []
         for i in run.inputs:
             with ctx.recorder.step("input_verified", self.__class__.__name__, refs=[i.uri, i.pinned]) as step:
@@ -106,6 +139,12 @@ class Stager(ABC):
                 step.data.update(name=s.name, sha256=s.digest, unchanged=now == s.digest, role="skill")
                 if now != s.digest:
                     changed.append(f"skill:{s.name}")
+        for p in run.context_packs:
+            with ctx.recorder.step("input_verified", self.__class__.__name__, refs=[p.uri, p.pinned]) as step:
+                now = tree_digest(p.host_path) if p.host_path.exists() else None
+                step.data.update(name=p.name, sha256=p.digest, unchanged=now == p.digest, role="context_pack")
+                if now != p.digest:
+                    changed.append(f"context_pack:{p.name}")
         if changed:
             raise InputCheckError(f"inputs changed during the run: {changed}")
 
@@ -131,8 +170,7 @@ class LocalBindStager(Stager):
             agent_path = f"{agent_root.rstrip('/')}/{name}"
             with ctx.recorder.step("input_staged", self.__class__.__name__, refs=[snap.uri, snap.pinned]) as step:
                 dest = target_dir / name
-                copy_readonly(snap.path, dest)
-                staged_digest = tree_digest(dest)
+                staged_digest = project_readonly(snap.path, dest)
                 event_data: dict[str, object] = {
                     "name": name,
                     "sha256": staged_digest,
@@ -154,17 +192,26 @@ class LocalBindStager(Stager):
 
     def stage(
         self,
-        ctx: RunContext,  # The run; its folder holds the input and skills folders, and its recorder takes input_staged
+        ctx: RunContext,  # The run; its folder holds the staged mount folders, and its recorder takes input_staged
         inputs: list[tuple[str, Snapshot]],  # Each input's name, one part of a path and not repeated, and its snapshot
         *,
         skills: Sequence[tuple[str, Snapshot]] = (),  # Optional named skill snapshots to stage read-only under /skills
-    ) -> RunSpec:  # The staged inputs, optional staged skills, and the run's output and scratch folders
-        """Copy input and optional skill snapshots read-only, check SHA-256 digests, and freeze mount directories."""
+        context_packs: Sequence[tuple[str, Snapshot]] = (),  # Optional context packs staged under /context/packs
+        paged: bool = False,  # When True, prepare a separate sibling /paged directory outside /input
+        workspace_source: Path | None = None,  # Optional source directory CoW-cloned writable into /workspace
+    ) -> RunSpec:  # The staged inputs, optional mounts, and the run's output and scratch folders
+        """Copy snapshots read-only without hardlinks, verify SHA-256 digests, and prepare optional run mounts."""
         input_dir = ctx.folder / "input"
         staged = self._stage_into(ctx, input_dir, "/input", inputs, label="input")
         run = RunSpec(ctx.run_id, staged, input_dir, ctx.folder / "output", ctx.folder / "scratch")
         if skills:
             self.stage_skills(ctx, run, skills)
+        if context_packs:
+            self.stage_context_packs(ctx, run, context_packs)
+        if paged:
+            self.prepare_paged_dir(ctx, run)
+        if workspace_source is not None:
+            self.stage_workspace(ctx, run, source=workspace_source)
         return run
 
     def stage_skills(
@@ -183,3 +230,53 @@ class LocalBindStager(Stager):
         run.skills = staged
         run.skills_dir = skills_dir
         return staged
+
+    def stage_context_packs(
+        self,
+        ctx: RunContext,  # The run; its folder holds context_packs, and its recorder takes input_staged
+        run: RunSpec,  # The RunSpec to populate with context_packs and context_packs_dir
+        packs: Sequence[tuple[str, Snapshot]],  # Each pack's name and verified snapshot
+    ) -> list[StagedInput]:  # The staged context pack entries mounted read-only under /context/packs
+        """Copy context pack snapshots into <run folder>/context_packs/<name>, verify SHA-256, and freeze."""
+        if not packs:
+            return []
+        if run.context_packs_dir is not None:
+            raise ValueError("context packs have already been staged for this run")
+        packs_dir = ctx.folder / "context_packs"
+        staged = self._stage_into(
+            ctx, packs_dir, run.agent_context_packs, packs, label="context_pack", role="context_pack"
+        )
+        run.context_packs = staged
+        run.context_packs_dir = packs_dir
+        return staged
+
+    def prepare_paged_dir(
+        self,
+        ctx: RunContext,  # The run; its folder holds the sibling paged directory
+        run: RunSpec,  # The RunSpec to populate with paged_dir
+    ) -> Path:  # Host path mounted read-only inside sandboxes at /paged
+        """Create a separate sibling directory for demand-paged artifacts so /input remains immutable."""
+        paged_dir = ctx.folder / "paged"
+        paged_dir.mkdir(parents=True, exist_ok=True)
+        run.paged_dir = paged_dir
+        return paged_dir
+
+    def stage_workspace(
+        self,
+        ctx: RunContext,  # The run; its folder holds the mutable workspace directory
+        run: RunSpec,  # The RunSpec to populate with workspace_dir
+        source: Path | None = None,  # Optional source directory CoW-cloned writable into workspace
+    ) -> Path:  # Host path mounted read-write at /workspace
+        """Create a mutable /workspace folder separate from /output, CoW-cloning optional source without hardlinks."""
+        if run.workspace_dir is not None:
+            raise ValueError("workspace has already been staged for this run")
+        ws_dir = ctx.folder / "workspace"
+        if source is not None:
+            src_path = Path(source)
+            if src_path.is_symlink() or not src_path.is_dir():
+                raise ValueError(f"workspace source {source} must be a plain directory")
+            project_writable(src_path, ws_dir)
+        else:
+            ws_dir.mkdir(parents=True, exist_ok=True)
+        run.workspace_dir = ws_dir
+        return ws_dir

@@ -29,7 +29,7 @@ from urllib.parse import quote
 
 from ..cache import Cache, find_twins
 from ..errors import NotFound, StoreError, UriError
-from ..uri import Selector, Uri
+from ..uri import Selector, Uri, _check_segment
 from . import CommitInfo, Entry, Store, register_driver
 
 __all__ = []
@@ -276,6 +276,17 @@ class LocalStore(Store):
         hit = cache.folder_done(store_ns, key, sel.value)
         if hit is not None:
             return hit
+        if getattr(cache, "lock_free", False):
+
+            def _fill_local_commit(tmp_dir: Path) -> None:
+                """Materialize all committed files into the lock-free temporary folder."""
+                for name, f in sorted(files.items()):
+                    parts = [_check_segment(part) for part in name.split("/")]
+                    dest = tmp_dir.joinpath(*parts)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(self._object_bytes(uri, f["version"]))
+
+            return cache.install_folder(store_ns, key, sel.value, _fill_local_commit)
         try:
             with cache.lock(store_ns, key):
                 cache.unmark_folder(store_ns, key)

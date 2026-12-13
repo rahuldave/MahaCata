@@ -75,6 +75,7 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import tempfile
 from abc import abstractmethod
 from collections.abc import Iterator
@@ -85,7 +86,7 @@ from urllib.parse import quote
 
 from ..cache import Cache, find_twins
 from ..errors import NotFound, OfflineMiss, StoreError, UriError
-from ..uri import Selector, Uri
+from ..uri import Selector, Uri, _check_segment
 from . import CommitInfo, Entry, Store
 
 __all__ = ["ObjectStore"]
@@ -435,6 +436,24 @@ class ObjectStore(Store):
 
     def _fetch_folder(self, uri: Uri, key: list[str], cache: Cache) -> Path:
         """Synchronize every file under a folder into the cache and prune deleted ones."""
+        if getattr(cache, "lock_free", False):
+            files = self.walk(uri)
+            listing_sig = "\n".join(
+                f"{'/'.join(f.uri.segments[len(uri.segments) :])}\0{f.version}"
+                for f in sorted(files, key=lambda x: x.uri.segments)
+            )
+            listing_ver = hashlib.sha256(listing_sig.encode("utf-8")).hexdigest()
+
+            def _fill_folder(tmp_dir: Path) -> None:
+                """Download and copy every object in the folder listing into tmp_dir."""
+                for f in files:
+                    rel = f.uri.segments[len(uri.segments) :]
+                    cached_file = cache.get(self.name, self._key(f.uri), f.version) or self._download(f, cache)
+                    dest = tmp_dir.joinpath(*rel)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(cached_file, dest)
+
+            return cache.install_folder(self.name, key, listing_ver, _fill_folder)
         cache.unmark_folder(self.name, key)
         files = self.walk(uri)
         keep = set()
@@ -616,6 +635,29 @@ class ObjectStore(Store):
             return hit
         bucket, _ = self.locate(uri)
         base = m["folder"] + "/" + prefix if m["folder"] else prefix
+        if getattr(cache, "lock_free", False):
+
+            def _fill_commit(tmp_dir: Path) -> None:
+                """Download and copy every committed file version into tmp_dir."""
+                for name, f in sorted(files.items()):
+                    parts = [_check_segment(part) for part in name.split("/")]
+                    child = key + parts
+                    cached_file = cache.get(store, child, f["version"])
+                    if cached_file is None:
+                        self._online(uri)
+
+                        def fill(tmp: Path, name=name, f=f) -> str:
+                            """Download one committed object version into the temporary file."""
+                            with tmp.open("wb") as out:
+                                self._get_version(uri, bucket, base + name, f["version"], out)
+                            return f["version"]
+
+                        cached_file = cache.put(store, child, fill)
+                    dest = tmp_dir.joinpath(*parts)
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(cached_file, dest)
+
+            return cache.install_folder(store, key, sel.value, _fill_commit)
         try:
             with cache.lock(store, key):
                 cache.unmark_folder(store, key)

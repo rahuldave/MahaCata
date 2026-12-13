@@ -37,6 +37,7 @@ the session spot again.
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
     from .fs import CatalogFileSystem
 
 __all__ = ["Catalog", "Snapshot"]
+
+_PINNED_REF_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
 
 
 @dataclass(frozen=True)
@@ -260,6 +263,73 @@ class Catalog:
             "fetch",
             logical,
             u,
+            lambda r: self._driver(r.physical).issue_presigned_read(
+                r.physical, self.cache, expires_seconds=expires_seconds
+            ),
+        )
+
+    def issue_presigned_read_for_snapshot(
+        self,
+        snap: Snapshot,  # Verified Snapshot returned by Catalog.snapshot
+        *,
+        rel_path: str = "",  # Relative POSIX path inside a folder snapshot, or "" for a file snapshot
+        expires_seconds: int = 300,  # Lifetime of the presigned URL in seconds (1 to 86400)
+    ) -> str:  # Short-lived HTTPS read URL for the exact pinned snapshot file
+        """Issue a presigned read URL for a pinned snapshot file while preserving logical URI hook context."""
+        logical, resolved_base = self._store(snap.uri)
+        target_physical = snap.pinned
+        target_logical = logical
+        expected_physical = resolved_base
+        if rel_path:
+            for part in rel_path.split("/"):
+                target_physical = target_physical.child(part)
+                expected_physical = expected_physical.child(part)
+                if target_logical is not None:
+                    target_logical = target_logical.child(part)
+        if (
+            target_physical.scheme != expected_physical.scheme
+            or target_physical.authority != expected_physical.authority
+        ):
+            raise StoreError(f"snapshot pinned URI {target_physical} does not match resolved {expected_physical}")
+        expected_segs = expected_physical.segments
+        actual_segs = target_physical.segments
+        refs_in_path = bool(getattr(self._driver(expected_physical), "refs_in_path", False))
+        if refs_in_path:
+            if target_physical.selector is not None:
+                raise StoreError(f"snapshot pinned URI {target_physical} must not carry a ?at= selector")
+            expect_exact_ref = bool(
+                (expected_segs and _PINNED_REF_RE.fullmatch(expected_segs[0]))
+                or (snap.uri.selector is not None and snap.uri.selector.kind == "commit")
+            )
+            same_path = actual_segs == expected_segs or (
+                not expect_exact_ref
+                and len(actual_segs) == len(expected_segs)
+                and len(actual_segs) >= 2
+                and actual_segs[1:] == expected_segs[1:]
+                and bool(_PINNED_REF_RE.fullmatch(actual_segs[0]))
+            )
+            if not same_path:
+                raise StoreError(f"snapshot pinned URI {target_physical} does not match resolved {expected_physical}")
+        else:
+            if actual_segs != expected_segs:
+                raise StoreError(f"snapshot pinned URI {target_physical} does not match resolved {expected_physical}")
+            if target_physical.selector is None or target_physical.selector.kind not in ("version", "commit"):
+                raise StoreError(
+                    f"snapshot pinned URI {target_physical} must carry a pinned version: or commit: selector"
+                )
+            if (
+                expected_physical.selector is not None
+                and expected_physical.selector.kind in ("version", "commit")
+                and target_physical.selector != expected_physical.selector
+            ):
+                raise StoreError(
+                    f"snapshot pinned selector {target_physical.selector} does not match resolved "
+                    f"{expected_physical.selector}"
+                )
+        return self._run(
+            "fetch",
+            target_logical,
+            target_physical,
             lambda r: self._driver(r.physical).issue_presigned_read(
                 r.physical, self.cache, expires_seconds=expires_seconds
             ),

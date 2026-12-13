@@ -170,6 +170,13 @@ class RunSpec:
     skills: list[StagedInput] = field(default_factory=list)  # Staged skill:// folders, read-only
     skills_dir: Path | None = None  # Folder holding staged skills, read-only when present
     agent_skills: str = "/skills"  # Where the agent sees skills_dir
+    paged_dir: Path | None = None  # Separate sibling folder for demand-paged artifacts, mounted read-only at /paged
+    agent_paged: str = "/paged"  # Where the agent sees paged_dir
+    context_packs: list[StagedInput] = field(default_factory=list)  # Staged read-only context packs
+    context_packs_dir: Path | None = None  # Folder holding staged context packs, read-only when present
+    agent_context_packs: str = "/context/packs"  # Where the agent sees context_packs_dir
+    workspace_dir: Path | None = None  # Optional mutable workspace separate from /output (symlinks allowed here)
+    agent_workspace: str = "/workspace"  # Where the agent sees workspace_dir
     code_dir: Path | None = None  # Resolved code package directory mounted read-only at /code
     code_manifest: Any = None  # Resolved CodeManifest for code+pkg:// execution
     code_dirty: bool = False  # True when running an unpinned local --code-dir in dev mode
@@ -417,7 +424,10 @@ def build_rerun_spec(
         if ev.type == "run_created" and created_ev is None:
             created_ev = ev
         elif ev.type == "input_staged":
-            if ev.data.get("role") == "skill" or str(ev.data.get("agent_path") or "").startswith("/skills/"):
+            ap = str(ev.data.get("agent_path") or "")
+            if ev.data.get("role") in ("skill", "context_pack", "paged") or ap.startswith(
+                ("/skills/", "/context/packs/", "/paged/", "paged:")
+            ):
                 continue
             refs = list(ev.refs or [])
             event_inputs.append(
@@ -445,7 +455,7 @@ def build_rerun_spec(
     rerun_inputs: list[dict[str, Any]] = []
     for inp in raw_inputs:
         agent_path = str(inp.get("agent_path") or "")
-        if agent_path.startswith("/skills/"):
+        if agent_path.startswith(("/skills/", "/context/packs/", "/paged/", "paged:")):
             continue
         logical_uri = inp.get("uri")
         pinned_uri = inp.get("pinned")

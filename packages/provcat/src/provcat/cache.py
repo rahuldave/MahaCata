@@ -126,6 +126,8 @@ class Cache(ABC):
     Store drivers read and write cached objects through this interface rather than
     depending on a concrete host-disk cache layout."""
 
+    lock_free: bool = False  # True when concurrency safety uses atomic immutable installs instead of flock
+
     @abstractmethod
     def path(
         self,
@@ -641,9 +643,13 @@ def _clone(src: Path, dest: Path) -> None:
 def _freeze(p: Path, *, top: bool = True) -> None:
     """Take away every write permission, files first and the folders last.
     With top=False the folder p itself stays writable, because a folder can be
-    renamed only while it is writable."""
+    renamed only while it is writable. Symlinks are never followed."""
+    if p.is_symlink():
+        return
     if p.is_dir():
         for f in sorted(p.rglob("*"), key=lambda q: len(q.parts), reverse=True):
+            if f.is_symlink():
+                continue
             f.chmod(0o555 if f.is_dir() else 0o444)
         if top:
             p.chmod(0o555)
@@ -652,10 +658,14 @@ def _freeze(p: Path, *, top: bool = True) -> None:
 
 
 def _thaw(p: Path) -> None:
-    """Restore write permissions on a file or directory tree."""
+    """Restore write permissions on a plain file or directory tree without following symlinks."""
+    if p.is_symlink():
+        return
     if p.is_dir():
         p.chmod(0o755)
         for f in p.rglob("*"):
+            if f.is_symlink():
+                continue
             f.chmod(0o755 if f.is_dir() else 0o644)
     elif p.exists():
         p.chmod(0o644)
@@ -670,12 +680,16 @@ def copy_readonly(src: Path, dest: Path) -> None:
 
 
 def _remove(p: Path) -> None:
-    """Make a cached file or directory writable and remove it."""
-    _thaw(p)
-    if p.is_dir():
-        shutil.rmtree(p)
-    else:
-        p.unlink()
+    """Make a cached file or directory writable and remove it, tolerating already-removed targets."""
+    if p.is_symlink():
+        p.unlink(missing_ok=True)
+        return
+    with contextlib.suppress(FileNotFoundError):
+        _thaw(p)
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
 
 
 def snapshot(cache: Cache, src: Path, name: str) -> tuple[Path, str]:

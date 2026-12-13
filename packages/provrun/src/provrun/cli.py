@@ -863,7 +863,11 @@ def _extract_run_question_and_inputs(
     parts = run_id.split(".")
     if len(parts) == 3:
         question_id = _NODE_HASH_SUFFIX_RE.sub("", parts[2])
-    inputs = [inp for inp in store.inputs(run_id) if not str(inp.get("agent_path") or "").startswith("/skills/")]
+    inputs = [
+        inp
+        for inp in store.inputs(run_id)
+        if not str(inp.get("agent_path") or "").startswith(("/skills/", "/context/packs/", "/paged/", "paged:"))
+    ]
     input_names: list[str] = []
     for inp in inputs:
         ap = str(inp.get("agent_path") or "")

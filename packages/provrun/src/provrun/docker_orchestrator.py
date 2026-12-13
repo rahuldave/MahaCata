@@ -373,6 +373,9 @@ def build_docker_run_command(
     events_file: Path,  # Host pre-created events.ndjson file bind-mounted at /run/provrun-events/events.ndjson
     code_dir: Path | None = None,  # Optional host verified code directory mounted read-only at /code
     skills_dir: Path | None = None,  # Optional host staged /skills directory mounted read-only at /skills
+    paged_dir: Path | None = None,  # Optional host sibling /paged directory mounted read-only at /paged
+    context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
+    workspace_dir: Path | None = None,  # Optional host mutable /workspace directory mounted read-write
     network_mode: str = "none",  # Container network mode (none, internal, host)
     internal_network_name: str | None = None,  # Verified --internal Docker network name when network_mode="internal"
     user: str = "1000:1000",  # Non-root uid:gid passed to --user
@@ -419,6 +422,11 @@ def build_docker_run_command(
     host_scratch = _validate_mount_path(scratch_dir, label="scratch_dir")
     host_events = _validate_mount_path(events_file, label="events_file", reject_symlink=True)
     host_skills = _validate_mount_path(skills_dir, label="skills_dir") if skills_dir is not None else None
+    host_paged = _validate_mount_path(paged_dir, label="paged_dir") if paged_dir is not None else None
+    host_packs = (
+        _validate_mount_path(context_packs_dir, label="context_packs_dir") if context_packs_dir is not None else None
+    )
+    host_workspace = _validate_mount_path(workspace_dir, label="workspace_dir") if workspace_dir is not None else None
     host_code = _validate_mount_path(code_dir, label="code_dir") if code_dir is not None else None
 
     cmd: list[str] = [
@@ -456,10 +464,16 @@ def build_docker_run_command(
         cmd.extend(["--cpus", clean_cpu])
 
     cmd.extend(["-v", f"{host_in}:/input:ro"])
+    if host_paged is not None:
+        cmd.extend(["-v", f"{host_paged}:/paged:ro"])
     if host_skills is not None:
         cmd.extend(["-v", f"{host_skills}:/skills:ro"])
+    if host_packs is not None:
+        cmd.extend(["-v", f"{host_packs}:/context/packs:ro"])
     if host_code is not None:
         cmd.extend(["-v", f"{host_code}:/code:ro"])
+    if host_workspace is not None:
+        cmd.extend(["-v", f"{host_workspace}:/workspace:rw"])
     cmd.extend(["-v", f"{host_out}:/output:rw"])
     cmd.extend(["-v", f"{host_scratch}:/scratch:rw"])
     cmd.extend(["-v", f"{host_events}:/run/provrun-events/events.ndjson:rw"])
@@ -478,6 +492,12 @@ def build_docker_run_command(
     }
     if host_skills is not None:
         env_vars["PROVRUN_SKILLS_DIR"] = "/skills"
+    if host_paged is not None:
+        env_vars["PROVRUN_PAGED_DIR"] = "/paged"
+    if host_packs is not None:
+        env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = "/context/packs"
+    if host_workspace is not None:
+        env_vars["PROVRUN_WORKSPACE_DIR"] = "/workspace"
     if host_code is not None:
         env_vars["PYTHONPATH"] = _pythonpath_entries("/code", host_code)
     if extra_env:
@@ -505,6 +525,34 @@ def _force_remove_container(docker_bin: str, container_name: str) -> None:
         )
     except (OSError, subprocess.SubprocessError):  # pragma: no cover - defensive docker cleanup
         pass
+
+
+def _chmod_tree_no_symlinks(
+    root: Path,
+    *,
+    dir_mode: int,
+    file_mode: int,
+    exec_file_mode: int | None = None,
+) -> None:
+    """Recursively chmod directories and plain files under root without following symlinks."""
+    if root.is_symlink():
+        return
+    with contextlib.suppress(OSError):
+        root.chmod(dir_mode)
+    for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
+        cur_path = Path(cur_dir)
+        for dname in dirnames:
+            dpath = cur_path / dname
+            if not dpath.is_symlink():
+                with contextlib.suppress(OSError):
+                    dpath.chmod(dir_mode)
+        for fname in filenames:
+            fpath = cur_path / fname
+            if not fpath.is_symlink():
+                with contextlib.suppress(OSError):
+                    mode = fpath.lstat().st_mode
+                    target_mode = exec_file_mode if (exec_file_mode is not None and (mode & 0o111)) else file_mode
+                    fpath.chmod(target_mode)
 
 
 async def run_container_worker(
@@ -580,6 +628,8 @@ async def run_container_worker(
             req_path.chmod(0o444)
         run.output_dir.chmod(0o1777)
         run.scratch_dir.chmod(0o1777)
+        if run.workspace_dir is not None:
+            _chmod_tree_no_symlinks(run.workspace_dir, dir_mode=0o777, file_mode=0o666, exec_file_mode=0o777)
 
     eff_exec_id = execution_id or request.execution_id or f"run-{ctx.run_id}"
     container_name = _safe_container_name(eff_exec_id, ctx.run_id)
@@ -600,6 +650,9 @@ async def run_container_worker(
             events_file=events_path,
             code_dir=mount_code_dir,
             skills_dir=run.skills_dir,
+            paged_dir=run.paged_dir,
+            context_packs_dir=run.context_packs_dir,
+            workspace_dir=run.workspace_dir,
             network_mode=clean_net,
             internal_network_name=internal_net,
             user=manifest.container.user,
@@ -660,6 +713,8 @@ async def run_container_worker(
                 run.output_dir.chmod(0o755)
             with contextlib.suppress(OSError):
                 run.scratch_dir.chmod(0o755)
+            if run.workspace_dir is not None:
+                _chmod_tree_no_symlinks(run.workspace_dir, dir_mode=0o755, file_mode=0o644, exec_file_mode=0o755)
             with contextlib.suppress(OSError):
                 events_path.chmod(0o644)
 
