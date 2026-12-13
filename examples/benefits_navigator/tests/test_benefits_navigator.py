@@ -150,6 +150,34 @@ def test_workflow_unit_worker_and_edge_branches(tmp_path: Path) -> None:
     assert ws2.experiment_pin == ws.experiment_pin
     assert ws2.data_commit == ws.data_commit
     assert ws2.code_pkg_pin == ws.code_pkg_pin
+    from provrun import read_code_pkg
+
+    boot_cat = Catalog.open(YamlConfig(ws2.catalog_config), cache_root=ws2.catalog_cache)
+    seeded_pkg = read_code_pkg(boot_cat, ws2.code_pkg_pin)
+    assert seeded_pkg.local_uv is not None and seeded_pkg.local_uv.sandbox == "bwrap"
+    assert seeded_pkg.container is None
+
+    # Unpinned container tags are refused by default so strict staging web runs do not break.
+    with pytest.raises(ValueError, match="SHA-256 digest-pinned"):
+        bootstrap_workspace(tmp_path / "ws_bad_tag", container_image="mahacata/benefits-navigator-worker:local")
+
+    # Digest-pinned images succeed by default; mutable tags require allow_unpinned_container=True.
+    pinned_img = "mahacata/benefits-navigator-worker@sha256:" + "a" * 64
+    ws_pinned = bootstrap_workspace(tmp_path / "ws_pinned", container_image=pinned_img)
+    pinned_cat = Catalog.open(YamlConfig(ws_pinned.catalog_config), cache_root=ws_pinned.catalog_cache)
+    pinned_pkg = read_code_pkg(pinned_cat, ws_pinned.code_pkg_pin)
+    assert pinned_pkg.container is not None and pinned_pkg.container.image == pinned_img
+
+    ws_docker = bootstrap_workspace(
+        tmp_path / "ws_docker",
+        container_image="mahacata/benefits-navigator-worker:local",
+        allow_unpinned_container=True,
+    )
+    docker_cat = Catalog.open(YamlConfig(ws_docker.catalog_config), cache_root=ws_docker.catalog_cache)
+    docker_pkg = read_code_pkg(docker_cat, ws_docker.code_pkg_pin)
+    assert docker_pkg.local_uv is not None and docker_pkg.local_uv.sandbox == "bwrap"
+    assert docker_pkg.container is not None and docker_pkg.container.image == "mahacata/benefits-navigator-worker:local"
+    assert docker_pkg.container.attestation == "mounted_source"
     import json as _json
     import stat
 

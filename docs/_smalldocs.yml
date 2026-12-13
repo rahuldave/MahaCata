@@ -53,6 +53,7 @@ website:
           - provrun-tutorial.md
           - provrun-features.md
           - provrun-tour.md
+          - sandbox-mcp-tour.md
           - provrun.md
           - provrun-plan.md
       - section: provevi
