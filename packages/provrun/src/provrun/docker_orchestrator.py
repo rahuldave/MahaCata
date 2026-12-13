@@ -376,6 +376,10 @@ def build_docker_run_command(
     paged_dir: Path | None = None,  # Optional host sibling /paged directory mounted read-only at /paged
     context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
     workspace_dir: Path | None = None,  # Optional host mutable /workspace directory mounted read-write
+    tools_bin_dir: Path | None = None,  # Optional host read-only /tools/bin helper directory
+    broker_socket_path: Path | None = None,  # Host Broker Gateway UDS bound at /run/mahacata/broker.sock
+    broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
+    pass_broker_token_env: bool = False,  # When True, pass -e PROVRUN_BROKER_TOKEN (value inherited via subprocess env)
     network_mode: str = "none",  # Container network mode (none, internal, host)
     internal_network_name: str | None = None,  # Verified --internal Docker network name when network_mode="internal"
     user: str = "1000:1000",  # Non-root uid:gid passed to --user
@@ -427,6 +431,16 @@ def build_docker_run_command(
         _validate_mount_path(context_packs_dir, label="context_packs_dir") if context_packs_dir is not None else None
     )
     host_workspace = _validate_mount_path(workspace_dir, label="workspace_dir") if workspace_dir is not None else None
+    host_tools_bin = (
+        _validate_mount_path(tools_bin_dir, label="tools_bin_dir", reject_symlink=True)
+        if tools_bin_dir is not None
+        else None
+    )
+    host_broker_sock = (
+        _validate_mount_path(broker_socket_path, label="broker_socket_path", reject_symlink=True)
+        if broker_socket_path is not None
+        else None
+    )
     host_code = _validate_mount_path(code_dir, label="code_dir") if code_dir is not None else None
 
     cmd: list[str] = [
@@ -470,6 +484,8 @@ def build_docker_run_command(
         cmd.extend(["-v", f"{host_skills}:/skills:ro"])
     if host_packs is not None:
         cmd.extend(["-v", f"{host_packs}:/context/packs:ro"])
+    if host_tools_bin is not None:
+        cmd.extend(["-v", f"{host_tools_bin}:/tools/bin:ro"])
     if host_code is not None:
         cmd.extend(["-v", f"{host_code}:/code:ro"])
     if host_workspace is not None:
@@ -477,6 +493,8 @@ def build_docker_run_command(
     cmd.extend(["-v", f"{host_out}:/output:rw"])
     cmd.extend(["-v", f"{host_scratch}:/scratch:rw"])
     cmd.extend(["-v", f"{host_events}:/run/provrun-events/events.ndjson:rw"])
+    if host_broker_sock is not None:
+        cmd.extend(["-v", f"{host_broker_sock}:/run/mahacata/broker.sock:rw"])
     cmd.extend(["--workdir", "/code" if host_code is not None else "/scratch"])
 
     env_vars: dict[str, str] = {
@@ -498,6 +516,14 @@ def build_docker_run_command(
         env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = "/context/packs"
     if host_workspace is not None:
         env_vars["PROVRUN_WORKSPACE_DIR"] = "/workspace"
+    if host_tools_bin is not None:
+        env_vars["PROVRUN_TOOLS_BIN_DIR"] = "/tools/bin"
+        env_vars["PATH"] = "/tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    if host_broker_sock is not None:
+        env_vars["PROVRUN_BROKER_SOCKET"] = "/run/mahacata/broker.sock"
+    if broker_url:
+        env_vars["PROVRUN_BROKER_URL"] = broker_url
+    env_vars["PROVRUN_EXECUTION_ID"] = clean_exec_id
     if host_code is not None:
         env_vars["PYTHONPATH"] = _pythonpath_entries("/code", host_code)
     if extra_env:
@@ -508,6 +534,8 @@ def build_docker_run_command(
                 env_vars[k] = str(v)
     for k, v in sorted(env_vars.items()):
         cmd.extend(["-e", f"{k}={v}"])
+    if pass_broker_token_env:
+        cmd.extend(["-e", "PROVRUN_BROKER_TOKEN"])
 
     cmd.extend(["--entrypoint", ep0, clean_img, *entrypoint[1:]])
     return cmd
@@ -631,7 +659,7 @@ async def run_container_worker(
         if run.workspace_dir is not None:
             _chmod_tree_no_symlinks(run.workspace_dir, dir_mode=0o777, file_mode=0o666, exec_file_mode=0o777)
 
-    eff_exec_id = execution_id or request.execution_id or f"run-{ctx.run_id}"
+    eff_exec_id = execution_id or request.execution_id or run.execution_id or f"run-{ctx.run_id}"
     container_name = _safe_container_name(eff_exec_id, ctx.run_id)
     internal_net: str | None = None
     try:
@@ -653,6 +681,10 @@ async def run_container_worker(
             paged_dir=run.paged_dir,
             context_packs_dir=run.context_packs_dir,
             workspace_dir=run.workspace_dir,
+            tools_bin_dir=run.tools_bin_dir,
+            broker_socket_path=run.broker_socket_path,
+            broker_url=run.broker_url,
+            pass_broker_token_env=bool(run.broker_token),
             network_mode=clean_net,
             internal_network_name=internal_net,
             user=manifest.container.user,
@@ -661,11 +693,15 @@ async def run_container_worker(
         )
 
         importer = TraceImporter(ctx, events_path, on_event=on_event)
+        sub_env = dict(os.environ) if run.broker_token else None
+        if sub_env is not None and run.broker_token:
+            sub_env["PROVRUN_BROKER_TOKEN"] = run.broker_token
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=sub_env,
         )
         comm_task = asyncio.create_task(proc.communicate())
         loop = asyncio.get_running_loop()

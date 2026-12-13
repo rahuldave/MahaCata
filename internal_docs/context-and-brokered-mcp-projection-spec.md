@@ -185,10 +185,10 @@ Before building the lock-free node cache, Broker Gateway, and swappable trace ba
 1. **Step 1 (Interface leak fixes, uniform sandbox layout, and node blob cache; implemented).**
    - Step 1A (done): Fixed the Section 7 leaks for `Cache(ABC)`, `PayloadStore(ABC)`, `Broker(ABC)`, and `QueryableEvidenceStore` (removing raw SQL in `provui` and local-file checks in `provrun/evidence.py`).
    - Step 1B (done): Implemented lock-free content-addressed `NodeBlobCache` (`blobs/sha256/` and `trees/<kind>/<digest>/<name>`) and CoW staging with hardlink rejection (`project_readonly`, `project_writable`, `assert_distinct_inodes`). Wired uniform `/input`, `/paged`, `/skills`, `/context/packs`, `/workspace`, `/output`, and `/scratch` mounts across `LocalBindStager`, `PydanticAIBackend`, `WorkflowContext`, `bwrap`, `sandbox-exec`, and Docker, plus credential-free `StagingManifest` / `RemoteStagingTransport` over `Catalog.issue_presigned_read()`.
-2. **Step 2 (`mcp.yaml` catalog manifest and Broker Gateway core).**
-   - Add unified `mcp://` manifest discovery and validation (`external_mcp`, `agent_mcp`, `builtin_mcp`) in `provcat`.
-   - Implement the host Broker Gateway (`Streamable HTTP` / WebMCP) with `ProfilePolicy` checks, `SecretsManager` injection, `max_rows`/`max_response_bytes`/`rate_limit_rpm` caps, signed provenance header propagation, and `observed` `provevi` logging.
-   - Add the `bwrap --unshare-net` per-run Unix-socket + loopback TCP relay, Docker internal-bridge sidecar proxy, and thin `/tools/bin/mcp-call` CLI helper.
+2. **Step 2 (`mcp.yaml` catalog manifest and Broker Gateway core; implemented).**
+   - Added unified `mcp://` manifest schema, validation, CRUD, and discovery (`external_mcp`, `agent_mcp`, `builtin_mcp`) in `provcat.mcp`.
+   - Implemented the host `BrokerGateway` and `BrokerGatewayServer` (`Streamable HTTP` / WebMCP in `provrun.mcp_gateway`) with per-run bearer auth, `ResourceBroker` and `ProfilePolicy` checks, `SecretsManager` host-side credential injection, `max_rows`/`max_response_bytes`/`rate_limit_rpm` caps, HMAC-SHA256 provenance header signing/verification, and `observed` `provevi` logging.
+   - Added Unix domain socket binding (`/run/mahacata/broker.sock`), `TcpToUdsRelay` for loopback/sidecar forwarding, and the read-only `/tools/bin/mcp-call` CLI helper (`provrun.mcp_cli`) wired across `bwrap`, `sandbox-exec`, and Docker.
 3. **Step 3 (Built-in read-only `provcat` WebMCP for `list`, `stat`, `read_range`, `grep`, and `stage`).**
    - Expose demand-paged catalog reads and dynamic `/paged/<digest>` staging with `input_staged` (`role: "paged"`) edges indexed by `SqliteStore.runs_reading()`.
    - Update `build_rerun_spec()` and `_find_existing_cell_run()` to skip `role == "paged"` (and `paged:` / `/paged/` paths) so reruns and sweep gap-fill compare only upfront declared inputs.

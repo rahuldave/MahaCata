@@ -1,0 +1,437 @@
+"""Thin ``/tools/bin/mcp-call`` CLI helper for bash-first agents inside sandboxes.
+
+``stage_tools_bin()`` writes a standalone, zero-dependency Python executable
+``mcp-call`` into ``<run>/tools_bin/mcp-call`` (mode ``0o555``), which sandboxes
+mount read-only at ``/tools/bin``. Inside a sandbox, an agent runs the helper
+directly from the shell.
+
+```bash
+mcp-call list
+mcp-call github-readonly list_commits --arg since=2026-12-01 | jq '.[].sha'
+mcp-call github-readonly list_commits --json '{"since": "2026-12-01"}'
+```
+
+``mcp-call`` connects strictly to ``PROVRUN_BROKER_SOCKET`` (Unix domain socket
+``/run/mahacata/broker.sock``) or ``PROVRUN_BROKER_URL`` (loopback or internal
+broker relay) using ``PROVRUN_BROKER_TOKEN`` (or ``PROVRUN_BROKER_TOKEN_FILE``)
+and ``PROVRUN_EXECUTION_ID``.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import socket
+import sys
+import urllib.parse
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .errors import ProvrunError
+
+__all__ = [
+    "MCP_CALL_BIN_NAME",
+    "mcp_call_main",
+    "parse_cli_arguments",
+    "render_mcp_call_script",
+    "stage_tools_bin",
+]
+
+MCP_CALL_BIN_NAME: str = "mcp-call"
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP/1.1 client connection speaking directly over a Unix domain socket."""
+
+    def __init__(self, socket_path: str, timeout: float = 30.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        """Open the AF_UNIX stream socket to the host Broker Gateway."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+def parse_cli_arguments(
+    pairs: Sequence[str],  # Repeated key=value strings from --arg options
+    json_payload: str | None = None,  # Optional JSON object string from --json
+) -> dict[str, Any]:  # Merged argument dictionary for MCP tools/call
+    """Parse ``--json`` and ``--arg key=value`` CLI parameters into a JSON object."""
+    args: dict[str, Any] = {}
+    if json_payload is not None:
+        try:
+            loaded = json.loads(json_payload)
+        except ValueError as exc:
+            raise ProvrunError(f"--json must be valid JSON: {exc}") from None
+        if not isinstance(loaded, dict):
+            raise ProvrunError("--json must decode to a JSON object")
+        args.update(loaded)
+    for item in pairs:
+        key, sep, raw_val = item.partition("=")
+        if not sep or not key.strip():
+            raise ProvrunError(f"--arg must have form key=value, got {item!r}")
+        k = key.strip()
+        try:
+            val: Any = json.loads(raw_val)
+        except ValueError:
+            val = raw_val
+        args[k] = val
+    return args
+
+
+def _read_broker_token(env: Mapping[str, str]) -> str:
+    """Resolve the per-run bearer token from PROVRUN_BROKER_TOKEN or PROVRUN_BROKER_TOKEN_FILE."""
+    tok = env.get("PROVRUN_BROKER_TOKEN", "").strip()
+    if tok:
+        return tok
+    tok_file = env.get("PROVRUN_BROKER_TOKEN_FILE", "").strip()
+    if tok_file:
+        try:
+            tok = Path(tok_file).read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ProvrunError(f"cannot read PROVRUN_BROKER_TOKEN_FILE: {exc}") from None
+    if not tok:
+        raise ProvrunError("PROVRUN_BROKER_TOKEN is required")
+    return tok
+
+
+def _broker_request(
+    method: str,
+    path: str,
+    *,
+    env: Mapping[str, str],
+    body: dict[str, Any] | None = None,
+    server_header: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, Any]]:
+    """Send one authenticated HTTP request to the Broker Gateway over UDS or TCP."""
+    token = _read_broker_token(env)
+    headers: dict[str, str] = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if server_header:
+        headers["X-Mahacata-Mcp-Server"] = server_header
+    raw_body: bytes | None = None
+    if body is not None:
+        raw_body = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+
+    sock_path = env.get("PROVRUN_BROKER_SOCKET", "").strip()
+    broker_url = env.get("PROVRUN_BROKER_URL", "").strip()
+    conn: http.client.HTTPConnection
+    req_path = path
+    if sock_path:
+        conn = _UnixHTTPConnection(sock_path, timeout=timeout)
+    elif broker_url:
+        parsed = urllib.parse.urlsplit(broker_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ProvrunError("PROVRUN_BROKER_URL must be an http:// or https:// URL")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if parsed.scheme == "https":
+            conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout)
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=timeout)
+        base_path = parsed.path.rstrip("/")
+        req_path = f"{base_path}{path}" if base_path else path
+    else:
+        raise ProvrunError("PROVRUN_BROKER_SOCKET or PROVRUN_BROKER_URL is required")
+
+    try:
+        conn.request(method, req_path, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        data = resp.read()
+        status = resp.status
+    except (OSError, http.client.HTTPException) as exc:
+        raise ProvrunError(f"broker transport error: {exc}") from None
+    finally:
+        conn.close()
+    try:
+        parsed_resp = json.loads(data.decode("utf-8")) if data else {}
+    except (UnicodeDecodeError, ValueError):
+        raise ProvrunError(f"broker returned non-JSON response (HTTP {status})") from None
+    if not isinstance(parsed_resp, dict):
+        raise ProvrunError(f"broker returned unexpected JSON response (HTTP {status})")
+    return status, parsed_resp
+
+
+def mcp_call_main(
+    argv: Sequence[str],  # CLI arguments excluding program name
+    *,
+    env: Mapping[str, str] | None = None,  # Optional environment mapping; defaults to os.environ
+    stdout: Any = None,  # Optional text stream for JSON output; defaults to sys.stdout
+    stderr: Any = None,  # Optional text stream for error output; defaults to sys.stderr
+) -> int:  # Process exit code (0 on success, 1 on CLI or broker error)
+    """Run the ``mcp-call`` CLI command and print JSON results to stdout."""
+    eff_env = os.environ if env is None else env
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+    exec_id = eff_env.get("PROVRUN_EXECUTION_ID", "").strip()
+    if not exec_id:
+        err.write("error: PROVRUN_EXECUTION_ID is required\n")
+        return 1
+
+    args = list(argv)
+    if not args or args[0] in ("-h", "--help"):
+        out.write("usage: mcp-call list [--server NAME] | mcp-call <server> <tool> [--arg k=v ...] [--json '{...}']\n")
+        return 0
+
+    try:
+        if args[0] in ("list", "--list"):
+            server_filter: str | None = None
+            idx = 1
+            while idx < len(args):
+                if args[idx] == "--server" and idx + 1 < len(args):
+                    server_filter = args[idx + 1]
+                    idx += 2
+                else:
+                    raise ProvrunError(f"unexpected argument for list: {args[idx]!r}")
+            query = f"?server={urllib.parse.quote(server_filter, safe='')}" if server_filter else ""
+            quoted_exec = urllib.parse.quote(exec_id, safe="")
+            status, payload = _broker_request("GET", f"/api/v1/broker/{quoted_exec}/tools{query}", env=eff_env)
+            if status != 200:
+                raise ProvrunError(str(payload.get("error") or f"HTTP {status}"))
+            out.write(json.dumps(payload, indent=2) + "\n")
+            return 0
+
+        if len(args) < 2:
+            raise ProvrunError("expected: mcp-call <server> <tool> [--arg k=v ...] [--json '{...}']")
+        server_name, tool_name = args[0], args[1]
+        kv_pairs: list[str] = []
+        json_raw: str | None = None
+        idx = 2
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--arg" and idx + 1 < len(args):
+                kv_pairs.append(args[idx + 1])
+                idx += 2
+            elif tok == "--json" and idx + 1 < len(args):
+                json_raw = args[idx + 1]
+                idx += 2
+            else:
+                raise ProvrunError(f"unexpected argument: {tok!r}")
+        tool_args = parse_cli_arguments(kv_pairs, json_raw)
+        rpc_req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": tool_args, "_meta": {"server": server_name}},
+        }
+        quoted_exec = urllib.parse.quote(exec_id, safe="")
+        status, payload = _broker_request(
+            "POST",
+            f"/api/v1/broker/{quoted_exec}/mcp",
+            env=eff_env,
+            body=rpc_req,
+            server_header=server_name,
+        )
+        if status != 200 or "error" in payload:
+            rpc_err = payload.get("error")
+            msg = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err or f"HTTP {status}")
+            raise ProvrunError(str(msg))
+        out.write(json.dumps(payload.get("result", {}), indent=2) + "\n")
+        return 0
+    except ProvrunError as exc:
+        err.write(f"error: {exc}\n")
+        return 1
+
+
+_STANDALONE_SCRIPT = '''#!/usr/bin/env python3
+"""Standalone sandbox CLI helper calling the MahaCata Broker Gateway."""
+import http.client
+import json
+import os
+import socket
+import sys
+import urllib.parse
+
+
+class _UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, path, timeout=30.0):
+        super().__init__("localhost", timeout=timeout)
+        self._path = path
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        s.connect(self._path)
+        self.sock = s
+
+
+def _token():
+    t = os.environ.get("PROVRUN_BROKER_TOKEN", "").strip()
+    if t:
+        return t
+    tf = os.environ.get("PROVRUN_BROKER_TOKEN_FILE", "").strip()
+    if tf:
+        try:
+            with open(tf, encoding="utf-8") as fh:
+                t = fh.read().strip()
+        except OSError as exc:
+            raise RuntimeError(f"cannot read PROVRUN_BROKER_TOKEN_FILE: {exc}") from None
+    if not t:
+        raise RuntimeError("PROVRUN_BROKER_TOKEN is required")
+    return t
+
+
+def _parse_args(pairs, json_raw):
+    args = {}
+    if json_raw is not None:
+        try:
+            loaded = json.loads(json_raw)
+        except ValueError as exc:
+            raise RuntimeError(f"--json must be valid JSON: {exc}") from None
+        if not isinstance(loaded, dict):
+            raise RuntimeError("--json must decode to a JSON object")
+        args.update(loaded)
+    for item in pairs:
+        k, sep, v = item.partition("=")
+        if not sep or not k.strip():
+            raise RuntimeError(f"--arg must have form key=value, got {item!r}")
+        try:
+            args[k.strip()] = json.loads(v)
+        except ValueError:
+            args[k.strip()] = v
+    return args
+
+
+def _req(method, path, body=None, server=None):
+    headers = {"Authorization": "Bearer " + _token(), "Accept": "application/json"}
+    if server:
+        headers["X-Mahacata-Mcp-Server"] = server
+    raw = None
+    if body is not None:
+        raw = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    sock = os.environ.get("PROVRUN_BROKER_SOCKET", "").strip()
+    url = os.environ.get("PROVRUN_BROKER_URL", "").strip()
+    req_path = path
+    if sock:
+        conn = _UnixHTTP(sock)
+    elif url:
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise RuntimeError("PROVRUN_BROKER_URL must be an http:// or https:// URL")
+        port = u.port or (443 if u.scheme == "https" else 80)
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        conn = cls(u.hostname, port, timeout=30.0)
+        base = u.path.rstrip("/")
+        req_path = (base + path) if base else path
+    else:
+        raise RuntimeError("PROVRUN_BROKER_SOCKET or PROVRUN_BROKER_URL is required")
+    try:
+        conn.request(method, req_path, body=raw, headers=headers)
+        r = conn.getresponse()
+        data = r.read()
+        status = r.status
+    except (OSError, http.client.HTTPException) as exc:
+        raise RuntimeError(f"broker transport error: {exc}") from None
+    finally:
+        conn.close()
+    try:
+        parsed = json.loads(data.decode("utf-8")) if data else {}
+    except (UnicodeDecodeError, ValueError):
+        raise RuntimeError(f"broker returned non-JSON response (HTTP {status})") from None
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"broker returned unexpected JSON response (HTTP {status})")
+    return status, parsed
+
+
+def main(argv):
+    exec_id = os.environ.get("PROVRUN_EXECUTION_ID", "").strip()
+    if not exec_id:
+        sys.stderr.write("error: PROVRUN_EXECUTION_ID is required\\n")
+        return 1
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.stdout.write(
+            "usage: mcp-call list [--server NAME] | "
+            "mcp-call <server> <tool> [--arg k=v ...] [--json \\"{...}\\"]\\n"
+        )
+        return 0
+    quoted_exec = urllib.parse.quote(exec_id, safe="")
+    try:
+        if argv[0] in ("list", "--list"):
+            srv = None
+            i = 1
+            while i < len(argv):
+                if argv[i] == "--server" and i + 1 < len(argv):
+                    srv = argv[i + 1]
+                    i += 2
+                else:
+                    raise RuntimeError(f"unexpected argument for list: {argv[i]!r}")
+            q = ("?server=" + urllib.parse.quote(srv, safe="")) if srv else ""
+            st, data = _req("GET", f"/api/v1/broker/{quoted_exec}/tools{q}")
+            if st != 200:
+                raise RuntimeError(data.get("error") or f"HTTP {st}")
+            sys.stdout.write(json.dumps(data, indent=2) + "\\n")
+            return 0
+        if len(argv) < 2:
+            raise RuntimeError("expected: mcp-call <server> <tool> [--arg k=v ...] [--json \\"{...}\\"]")
+        srv, tool = argv[0], argv[1]
+        pairs = []
+        json_raw = None
+        i = 2
+        while i < len(argv):
+            if argv[i] == "--json" and i + 1 < len(argv):
+                json_raw = argv[i + 1]
+                i += 2
+            elif argv[i] == "--arg" and i + 1 < len(argv):
+                pairs.append(argv[i + 1])
+                i += 2
+            else:
+                raise RuntimeError(f"unexpected argument: {argv[i]!r}")
+        args = _parse_args(pairs, json_raw)
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": args, "_meta": {"server": srv}},
+        }
+        st, data = _req("POST", f"/api/v1/broker/{quoted_exec}/mcp", body=rpc, server=srv)
+        if st != 200 or "error" in data:
+            err = data.get("error")
+            raise RuntimeError(err.get("message") if isinstance(err, dict) else (err or f"HTTP {st}"))
+        sys.stdout.write(json.dumps(data.get("result", {}), indent=2) + "\\n")
+        return 0
+    except Exception as exc:
+        sys.stderr.write(f"error: {exc}\\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+'''
+
+
+def render_mcp_call_script(
+    python_shebang: str = "#!/usr/bin/env python3",  # Shebang line for the executable script
+) -> str:  # Complete standalone Python script text for /tools/bin/mcp-call
+    """Return the standalone stdlib-only ``mcp-call`` executable script source."""
+    return _STANDALONE_SCRIPT.replace("#!/usr/bin/env python3", python_shebang, 1)
+
+
+def stage_tools_bin(
+    dest_dir: Path,  # Host directory to populate read-only for /tools/bin mount
+    *,
+    python_executable: str | None = None,  # Optional explicit interpreter path for the shebang
+) -> Path:  # Path to the frozen host tools_bin directory containing executable mcp-call
+    """Write ``mcp-call`` into ``dest_dir`` (mode ``0o555``) and freeze ``dest_dir`` read-only."""
+    target = Path(dest_dir)
+    if target.is_symlink():
+        raise ProvrunError(f"tools_bin destination must not be a symlink: {target}")
+    target.mkdir(parents=True, exist_ok=True)
+    script_path = target / MCP_CALL_BIN_NAME
+    if script_path.is_symlink():
+        raise ProvrunError(f"mcp-call destination must not be a symlink: {script_path}")
+    if python_executable:
+        py_path = Path(python_executable)
+        eff_py = str(py_path.resolve()) if py_path.exists() else python_executable
+        shebang = f"#!{eff_py}"
+    else:
+        shebang = "#!/usr/bin/env python3"
+    script_path.write_text(render_mcp_call_script(shebang), encoding="utf-8")
+    script_path.chmod(0o555)
+    target.chmod(0o555)
+    return target
