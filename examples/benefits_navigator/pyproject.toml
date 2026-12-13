@@ -15,8 +15,5 @@ dependencies = [
     "pydantic>=2.0.0",
 ]
 
-[project.entry-points."provrun.workflows"]
-benefits_v1 = "benefits_navigator.workflow:benefits_v1"
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/benefits_navigator"]

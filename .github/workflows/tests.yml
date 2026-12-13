@@ -25,7 +25,10 @@ jobs:
           for image in fsouza/fake-gcs-server:1.52.2 mcr.microsoft.com/azure-storage/azurite:3.35.0 postgres:17-alpine; do
             for try in 1 2 3; do docker pull -q "$image" && break; [ "$try" = 3 ] && exit 1; sleep 10; done
           done
-      # grep_file, a tool of provrun's, calls ripgrep.
-      - run: sudo apt-get update -q && sudo apt-get install -y -q ripgrep
+      # grep_file calls ripgrep; local code+pkg:// isolation uses bubblewrap with an AppArmor userns profile.
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ripgrep bubblewrap
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap >/dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap || true
       - run: uv sync --locked
       - run: uv run pytest -q -rfs

@@ -10,6 +10,7 @@ field-level report flagging any loosened safety controls.
 from __future__ import annotations
 
 import copy
+import fnmatch
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -189,6 +190,7 @@ def _check_control_loosening(
         (("sandbox", "per_node_isolation"), False),
         (("evidence", "bundle_required"), False),
         (("data", "db", "read_only"), False),
+        (("execution", "allow_dirty_code"), True),
     )
     for path, looser_val in bool_rules:
         dotted = ".".join(path)
@@ -233,6 +235,9 @@ def _check_control_loosening(
         ("tools", "allowed_tools"),
         ("execution", "allowed_models"),
         ("execution", "allowed_backends"),
+        ("execution", "allowed_code_uris"),
+        ("execution", "allowed_runtimes"),
+        ("execution", "allowed_image_registries"),
         ("access", "allowed_schemes"),
         ("access", "allowed_mcp_servers"),
     )
@@ -522,6 +527,10 @@ class ProfilePolicy:
     allowed_tools: tuple[str, ...] = ()  # Non-empty allowlist of permitted tool names
     denied_tools: tuple[str, ...] = ()  # Denylist of forbidden tool names
     allowed_backends: tuple[str, ...] = ()  # Non-empty allowlist of permitted backend names
+    allow_dirty_code: bool = False  # Allow unpinned local working-tree code runs in dev mode
+    allowed_code_uris: tuple[str, ...] = ()  # Non-empty allowlist of permitted code+pkg:// URI patterns
+    allowed_runtimes: tuple[str, ...] = ()  # Non-empty allowlist of permitted execution runtimes
+    allowed_image_registries: tuple[str, ...] = ()  # Non-empty allowlist of permitted container image registry prefixes
     allowed_schemes: tuple[str, ...] = ()  # Non-empty allowlist of permitted URI schemes
     denied_schemes: tuple[str, ...] = ()  # Denylist of forbidden URI schemes
     allowed_mcp_servers: tuple[str, ...] = ()  # Non-empty allowlist of permitted mcp:// server names or URIs
@@ -576,6 +585,52 @@ class ProfilePolicy:
         """Verify that backend is permitted by allowed_backends."""
         if self.allowed_backends and backend not in self.allowed_backends:
             raise ProveviError(f"profile policy forbids backend {backend!r}; allowed: {list(self.allowed_backends)}")
+
+    def check_code_pkg(
+        self,
+        code_uri: str | None = None,  # Optional code+pkg:// URI (base or pinned)
+        *,
+        dirty: bool = False,  # Whether code runs from an unpinned local working directory
+        runtime: str | None = None,  # Optional execution runtime name (for example bwrap or single_container)
+        image: str | None = None,  # Optional container image reference to validate against allowed_image_registries
+    ) -> None:  # Nothing; raises ProveviError on any code package policy violation
+        """Verify code+pkg:// URI allowlists, dirty-code policy, allowed runtimes and image registries."""
+        if dirty and not self.allow_dirty_code:
+            raise ProveviError(
+                "profile policy forbids dirty local code execution (execution.allow_dirty_code is false)"
+            )
+        if code_uri is not None and self.allowed_code_uris:
+            clean_full = code_uri.strip()
+            clean_base = clean_full.split("?", 1)[0].rstrip("/")
+            if clean_base.lower().endswith("/code.yaml"):
+                clean_base = clean_base[: -len("/code.yaml")]
+            matched = any(
+                fnmatch.fnmatchcase(clean_full, pat.strip()) or fnmatch.fnmatchcase(clean_base, pat.strip().rstrip("/"))
+                for pat in self.allowed_code_uris
+            )
+            if not matched:
+                raise ProveviError(
+                    f"profile policy forbids code package {code_uri!r}; allowed: {list(self.allowed_code_uris)}"
+                )
+        if runtime is not None and self.allowed_runtimes:
+            clean_rt = runtime.strip()
+            if clean_rt not in self.allowed_runtimes:
+                raise ProveviError(
+                    f"profile policy forbids runtime {clean_rt!r}; allowed: {list(self.allowed_runtimes)}"
+                )
+        if image is not None and self.allowed_image_registries:
+            clean_img = image.strip()
+            reg_ok = False
+            for reg in self.allowed_image_registries:
+                prefix = reg.strip().rstrip("/")
+                if clean_img == prefix or clean_img.startswith(prefix + "/"):
+                    reg_ok = True
+                    break
+            if not reg_ok:
+                raise ProveviError(
+                    f"profile policy forbids container image {clean_img!r}; "
+                    f"allowed registries: {list(self.allowed_image_registries)}"
+                )
 
     def check_model(
         self,
@@ -689,6 +744,10 @@ class ProfilePolicy:
             "allowed_tools": list(self.allowed_tools),
             "denied_tools": list(self.denied_tools),
             "allowed_backends": list(self.allowed_backends),
+            "allow_dirty_code": self.allow_dirty_code,
+            "allowed_code_uris": list(self.allowed_code_uris),
+            "allowed_runtimes": list(self.allowed_runtimes),
+            "allowed_image_registries": list(self.allowed_image_registries),
             "allowed_schemes": list(self.allowed_schemes),
             "denied_schemes": list(self.denied_schemes),
             "allowed_mcp_servers": list(self.allowed_mcp_servers),
@@ -757,6 +816,10 @@ def compile_profile_policy(
         allowed_tools=_as_str_tuple(doc, ("tools", "allowed_tools")),
         denied_tools=_as_str_tuple(doc, ("tools", "denied_tools")),
         allowed_backends=_as_str_tuple(doc, ("execution", "allowed_backends")),
+        allow_dirty_code=_as_bool_opt(doc, ("execution", "allow_dirty_code"), False),
+        allowed_code_uris=_as_str_tuple(doc, ("execution", "allowed_code_uris")),
+        allowed_runtimes=_as_str_tuple(doc, ("execution", "allowed_runtimes")),
+        allowed_image_registries=_as_str_tuple(doc, ("execution", "allowed_image_registries")),
         allowed_schemes=allowed_schemes,
         denied_schemes=denied_schemes,
         allowed_mcp_servers=_as_str_tuple(doc, ("access", "allowed_mcp_servers")),

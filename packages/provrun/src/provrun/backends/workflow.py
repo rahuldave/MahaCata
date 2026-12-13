@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import math
 import re
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -323,10 +324,75 @@ class WorkflowBackend(InProcessBackend):
     async def execute(
         self,
         ctx: RunContext,  # Active RunContext receiving tool_called and prompt_rendered events
-        agent: AgentSpec,  # AgentSpec naming the workflow via settings['workflow'] or model
+        agent: AgentSpec,  # AgentSpec naming the workflow via settings['workflow'], model, or code+pkg://
         run: RunSpec,  # Staged inputs and local output/scratch folders
     ) -> RunResult:  # RunResult with response text and optional usage counters
-        """Execute an allowlisted workflow callable and persist response.txt and response.json."""
+        """Execute a ``code+pkg://`` worker over ``provrun-worker-v1`` or an allowlisted in-process workflow."""
+        if run.code_manifest is not None:
+            from ..code_pkg import resolve_local_sandbox
+            from ..sandbox_uv import run_sandboxed_worker
+            from ..worker_protocol import WorkerRequest
+
+            manifest = run.code_manifest
+            if manifest.local_uv is None:
+                raise RunSettingError(
+                    f"code package {manifest.name!r} has no runtime.local_uv section; use a container orchestrator"
+                )
+            if run.code_dir is None:
+                raise RunSettingError(f"code package {manifest.name!r} has no resolved code directory")
+            sandbox = resolve_local_sandbox(manifest, agent.settings, mode=ctx.recorder.mode)
+            assert sandbox is not None
+            timeout_val = agent.limits.get("timeout", 120.0)
+            if isinstance(timeout_val, bool) or not isinstance(timeout_val, (int, float)):
+                raise RunSettingError(f"agent.limits['timeout'] must be a positive number, got {timeout_val!r}")
+            timeout = float(timeout_val)
+            if not math.isfinite(timeout) or timeout <= 0:
+                raise RunSettingError(f"agent.limits['timeout'] must be a positive finite number, got {timeout_val!r}")
+            ctx.recorder.emit(
+                "prompt_rendered",
+                self.__class__.__name__,
+                refs=[i.uri for i in run.inputs],
+                payload={
+                    "code_pkg": manifest.uri or manifest.name,
+                    "prompt": agent.prompt,
+                    "settings": dict(agent.settings),
+                },
+                data={"code_pkg": manifest.uri or manifest.name, "inputs": len(run.inputs)},
+            )
+            req = WorkerRequest(
+                run_id=ctx.run_id,
+                prompt=agent.prompt,
+                instructions=agent.instructions,
+                inputs=tuple(
+                    {"name": i.name, "agent_path": i.agent_path, "uri": i.uri, "sha256": i.digest} for i in run.inputs
+                ),
+                output_schema=agent.output_schema,
+                session_id=run.session_id,
+                parent_run=run.parent_run,
+                settings=dict(agent.settings),
+                metadata={
+                    "code_uri": manifest.uri,
+                    "code_pin": manifest.pinned_uri,
+                    "code_dirty": run.code_dirty,
+                },
+            )
+            w_res = await run_sandboxed_worker(
+                ctx,
+                run,
+                req,
+                code_dir=run.code_dir,
+                entrypoint=manifest.local_uv.entrypoint,
+                sandbox=sandbox,
+                mode=ctx.recorder.mode,
+                dirty=run.code_dirty,
+                profile=run.profile,
+                lockfile=manifest.source.lockfile,
+                expected_lockfile_sha256=manifest.source.lockfile_sha256,
+                timeout=timeout,
+                extra_env=None,
+            )
+            return RunResult(w_res.text, 0.0, usage=dict(w_res.usage))
+
         wf_name = resolve_workflow_name(agent)
         wf_fn = load_workflow(wf_name, registry=self._workflows)
 

@@ -1,9 +1,8 @@
-"""Deterministic ``benefits_v1`` workflow registered under ``provrun.workflows``.
+"""Pure-stdlib deterministic benefits evaluation core for ``code+pkg://acme/benefits/staging/benefits-v1``.
 
-The workflow reads only staged read-only CSV tables and plan text files from
-``/input`` through ``WorkflowContext``, records each lookup and rule check as a
-hash-chained ``tool_called`` evidence event and returns a structured result
-validated against ``BENEFIT_OUTPUT_SCHEMA``.
+Has zero imports from ``provcat``, ``provevi``, ``provrun``, ``provui``, or
+third-party libraries so it executes directly inside ``bwrap``,
+``sandbox-exec``, or minimal OCI containers via ``benefits_navigator.worker``.
 """
 
 from __future__ import annotations
@@ -12,26 +11,19 @@ import csv
 import io
 import json
 import re
+from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 from typing import Any
 
-from provrun import WorkflowContext, WorkflowResult
-
-from .schema import BENEFIT_OUTPUT_SCHEMA, WORKFLOW_TOOLS, BenefitInputs, BenefitRequest
-
 __all__ = [
-    "BENEFIT_OUTPUT_SCHEMA",
-    "BenefitInputs",
-    "BenefitRequest",
-    "WORKFLOW_TOOLS",
-    "benefits_v1",
+    "evaluate_benefits",
 ]
 
 
-def _read_csv_rows(ctx: WorkflowContext, filename: str) -> list[dict[str, str]]:
+def _read_csv_rows(read_input_text: Callable[[str], str], filename: str) -> list[dict[str, str]]:
     """Read one staged CSV table under /input into a list of stripped string dicts."""
-    text = ctx.read_input_text(filename)
+    text = read_input_text(filename)
     reader = csv.DictReader(io.StringIO(text))
     return [{str(k): str(v or "").strip() for k, v in row.items() if k is not None} for row in reader]
 
@@ -60,11 +52,11 @@ def _parse_sections(doc_name: str, text: str) -> list[dict[str, str]]:
     return sections
 
 
-def _retrieve_plan_sections(ctx: WorkflowContext, plan_id: str, query: str) -> list[dict[str, str]]:
+def _retrieve_plan_sections(read_input_text: Callable[[str], str], plan_id: str, query: str) -> list[dict[str, str]]:
     """Retrieve matching plan document excerpts for plan_id from staged /input files."""
     filename = f"{plan_id}.txt"
     try:
-        text = ctx.read_input_text(filename)
+        text = read_input_text(filename)
     except (FileNotFoundError, ValueError):
         return []
     tokens = [tok for tok in re.findall(r"[a-z0-9]+", query.lower()) if len(tok) >= 3]
@@ -195,23 +187,51 @@ def _compose_result(
     return result
 
 
-def benefits_v1(
-    ctx: WorkflowContext,  # Confined MahaCata workflow context with staged /input tables and plan docs
-) -> WorkflowResult:  # Structured benefits result written to response.json and response.txt
-    """Execute the deterministic physical-therapy benefits check against staged catalog snapshots."""
+def _parse_request_payload(prompt_text: str) -> tuple[str, str, date, str]:
+    """Parse and validate the JSON benefits request payload using pure stdlib."""
     try:
-        raw_req = json.loads(ctx.prompt)
-        req = BenefitRequest.model_validate(raw_req)
+        raw = json.loads(prompt_text)
+        if not isinstance(raw, dict):
+            raise ValueError("request must be a JSON object")
+        question = raw.get("question")
+        if not isinstance(question, str) or not (1 <= len(question.strip()) <= 2000):
+            raise ValueError("invalid question")
+        inputs = raw.get("inputs")
+        if not isinstance(inputs, dict):
+            raise ValueError("inputs must be an object")
+        allowed_top = {"question", "inputs"}
+        if set(raw) - allowed_top:
+            raise ValueError("unexpected top-level keys")
+        allowed_inp = {"member_id", "provider_id", "as_of_date", "service_category"}
+        if set(inputs) - allowed_inp:
+            raise ValueError("unexpected input keys")
+        member_id = str(inputs.get("member_id", "")).strip()
+        provider_id = str(inputs.get("provider_id", "")).strip()
+        if not (1 <= len(member_id) <= 40) or not (1 <= len(provider_id) <= 40):
+            raise ValueError("invalid member_id or provider_id")
+        as_of_date = date.fromisoformat(str(inputs.get("as_of_date", "")).strip())
+        service_category = str(inputs.get("service_category", "Physical Therapy")).strip()
+        if service_category != "Physical Therapy":
+            raise ValueError("unsupported service_category")
+        return member_id, provider_id, as_of_date, service_category
     except Exception as exc:
         raise ValueError("Invalid member, provider, date or question payload") from exc
 
-    params = req.inputs
+
+def evaluate_benefits(
+    prompt_text: str,  # JSON-serialized BenefitRequest payload
+    *,
+    read_input_text: Callable[[str], str],  # Callback reading one UTF-8 file from /input
+    record_step: Callable[[str, dict[str, Any], Callable[[], Any]], Any],  # Callback recording each logical step
+) -> tuple[str, dict[str, Any], dict[str, int]]:  # (answer_text, output_dict, usage_counters)
+    """Execute the deterministic physical-therapy benefits check against staged input files."""
+    member_id, provider_id, as_of_date, service_category = _parse_request_payload(prompt_text)
     step_count = 0
 
-    members = ctx.step(
+    members = record_step(
         "lookup_members",
-        {"member_id": params.member_id},
-        lambda: _filter_rows(_read_csv_rows(ctx, "members.csv"), {"member_id": params.member_id}),
+        {"member_id": member_id},
+        lambda: _filter_rows(_read_csv_rows(read_input_text, "members.csv"), {"member_id": member_id}),
     )
     step_count += 1
 
@@ -219,35 +239,35 @@ def benefits_v1(
     eligibility: list[dict[str, str]] = []
     if len(members) == 1:
         plan_id = members[0]["plan_id"]
-        benefits = ctx.step(
+        benefits = record_step(
             "lookup_benefits",
-            {"plan_id": plan_id, "service_category": params.service_category},
+            {"plan_id": plan_id, "service_category": service_category},
             lambda: _filter_rows(
-                _read_csv_rows(ctx, "benefit_config.csv"),
-                {"plan_id": plan_id, "service_category": params.service_category},
+                _read_csv_rows(read_input_text, "benefit_config.csv"),
+                {"plan_id": plan_id, "service_category": service_category},
             ),
         )
-        eligibility = ctx.step(
+        eligibility = record_step(
             "lookup_eligibility",
-            {"member_id": params.member_id, "plan_id": plan_id},
+            {"member_id": member_id, "plan_id": plan_id},
             lambda: _filter_rows(
-                _read_csv_rows(ctx, "eligibility.csv"),
-                {"member_id": params.member_id, "plan_id": plan_id},
+                _read_csv_rows(read_input_text, "eligibility.csv"),
+                {"member_id": member_id, "plan_id": plan_id},
             ),
         )
         step_count += 2
 
-    providers = ctx.step(
+    providers = record_step(
         "lookup_provider",
-        {"provider_id": params.provider_id},
-        lambda: _filter_rows(_read_csv_rows(ctx, "provider_directory.csv"), {"provider_id": params.provider_id}),
+        {"provider_id": provider_id},
+        lambda: _filter_rows(_read_csv_rows(read_input_text, "provider_directory.csv"), {"provider_id": provider_id}),
     )
-    accumulators = ctx.step(
+    accumulators = record_step(
         "lookup_accumulator",
-        {"member_id": params.member_id, "plan_year": params.as_of_date.year},
+        {"member_id": member_id, "plan_year": as_of_date.year},
         lambda: _filter_rows(
-            _read_csv_rows(ctx, "accumulators.csv"),
-            {"member_id": params.member_id, "plan_year": params.as_of_date.year},
+            _read_csv_rows(read_input_text, "accumulators.csv"),
+            {"member_id": member_id, "plan_year": as_of_date.year},
         ),
     )
     step_count += 2
@@ -261,10 +281,10 @@ def benefits_v1(
     }
 
     issues: list[str] = list(
-        ctx.step(
+        record_step(
             "structured_record_checks",
-            {"as_of_date": str(params.as_of_date)},
-            lambda: _check_benefit_records(records, params.as_of_date),
+            {"as_of_date": str(as_of_date)},
+            lambda: _check_benefit_records(records, as_of_date),
         )
     )
     step_count += 1
@@ -272,17 +292,17 @@ def benefits_v1(
     citations: list[dict[str, str]] = []
     if len(members) == 1:
         plan_id = members[0]["plan_id"]
-        citations = ctx.step(
+        citations = record_step(
             "plan_document_retrieval",
             {"plan_id": plan_id, "query": "physical therapy"},
-            lambda: _retrieve_plan_sections(ctx, plan_id, "physical therapy"),
+            lambda: _retrieve_plan_sections(read_input_text, plan_id, "physical therapy"),
         )
         step_count += 1
 
     if not citations:
         issues.append("missing_plan_document")
     else:
-        doc_issues = ctx.step(
+        doc_issues = record_step(
             "document_consistency_checks",
             {"citation_count": len(citations)},
             lambda: _check_document_consistency(records, citations),
@@ -290,15 +310,11 @@ def benefits_v1(
         issues.extend(doc_issues)
         step_count += 1
 
-    output = ctx.step(
+    output = record_step(
         "deterministic_benefits_composer",
         {"issues": list(issues)},
         lambda: _compose_result(records, issues, citations),
     )
     step_count += 1
 
-    return WorkflowResult(
-        text=str(output["answer"]),
-        data=output,
-        usage={"steps": step_count, "citations": len(citations)},
-    )
+    return str(output["answer"]), output, {"steps": step_count, "citations": len(citations)}

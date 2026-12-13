@@ -15,31 +15,38 @@ from benefits_navigator.bootstrap import bootstrap_workspace, main as bootstrap_
 from benefits_navigator.schema import (
     APP_URI,
     CANARY_EXPERIMENT_URI,
+    CODE_PKG_URI,
     DATA_INPUT_URIS,
     EXPERIMENT_URI,
     PROFILE_URI,
     PROJECT_URI,
 )
 from benefits_navigator.web.app import create_app, validate_provui_url
+from benefits_navigator.worker import _safe_child, run_worker
 from benefits_navigator.workflow import (
     _check_benefit_records,
     _check_document_consistency,
     _compose_result,
     _parse_sections,
-    benefits_v1,
+    evaluate_benefits,
 )
 from provcat import Catalog, YamlConfig
 from provevi import AppManifest, SqliteStore, write_app
-from provrun import AgentSpec, InputSpec, WorkflowBackend, list_workflows, load_workflow, run_agent
+from provrun import AgentSpec, InputSpec, WorkflowBackend, list_workflows, probe_bwrap, run_agent
 from provui.app import AppConfig, _build_app_from_config
 
 
-def test_web_adapter_has_zero_internal_mahacata_imports() -> None:
-    """Verify benefits_navigator.web and schema never import provcat, provevi, provrun or provui."""
+def test_web_adapter_and_worker_have_zero_internal_mahacata_imports() -> None:
+    """Verify schema, workflow, worker and web never import provcat, provevi, provrun or provui."""
     forbidden = {"provcat", "provevi", "provrun", "provui"}
     src_root = Path(__file__).resolve().parents[1] / "src" / "benefits_navigator"
-    files = [src_root / "schema.py", *sorted((src_root / "web").rglob("*.py"))]
-    assert len(files) >= 3
+    files = [
+        src_root / "schema.py",
+        src_root / "workflow.py",
+        src_root / "worker.py",
+        *sorted((src_root / "web").rglob("*.py")),
+    ]
+    assert len(files) >= 5
     for py_file in files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         for node in ast.walk(tree):
@@ -48,13 +55,12 @@ def test_web_adapter_has_zero_internal_mahacata_imports() -> None:
                     assert alias.name.split(".")[0] not in forbidden, f"{py_file} imports {alias.name}"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] not in forbidden, f"{py_file} imports from {node.module}"
+    # Entry-point plugin coupling is gone: benefits_v1 is delivered via code+pkg://, not provrun.workflows.
+    assert "benefits_v1" not in list_workflows()
 
 
-def test_workflow_entry_point_and_edge_branches(tmp_path: Path) -> None:
-    """Verify benefits_v1 is registered under provrun.workflows and cover rule/validation branches."""
-    assert "benefits_v1" in list_workflows()
-    assert load_workflow("benefits_v1") is benefits_v1
-
+def test_workflow_unit_worker_and_edge_branches(tmp_path: Path) -> None:
+    """Cover pure-stdlib workflow, provrun-worker-v1 runner, bootstrap idempotency and URL validation."""
     # URL validator checks (strict clean origin only).
     assert validate_provui_url("http://127.0.0.1:8765/") == "http://127.0.0.1:8765"
     for bad_url in (
@@ -137,13 +143,14 @@ def test_workflow_entry_point_and_edge_branches(tmp_path: Path) -> None:
     assert oon_res["coverage"] == "conditional"
     assert "cost_inputs_not_available" in oon_res["issues"]
 
-    # Direct workflow execution with invalid JSON prompt and missing member/plan doc.
+    # Direct workflow execution & bootstrap idempotency.
     ws = bootstrap_workspace(tmp_path / "ws_unit")
-    # Re-running bootstrap_workspace on the same directory must be idempotent and preserve projects/apps + 0600 users.
     ws2 = bootstrap_workspace(tmp_path / "ws_unit")
     assert ws2.profile_pin == ws.profile_pin
     assert ws2.experiment_pin == ws.experiment_pin
     assert ws2.data_commit == ws.data_commit
+    assert ws2.code_pkg_pin == ws.code_pkg_pin
+    import json as _json
     import stat
 
     import yaml
@@ -158,10 +165,172 @@ def test_workflow_entry_point_and_edge_branches(tmp_path: Path) -> None:
     assert PROJECT_URI in (cfg_doc.get("projects") or {})
     assert APP_URI in (cfg_doc.get("apps") or {})
 
+    # Direct pure-stdlib worker exercise (covers worker.py and workflow.py branches in-process).
+    in_dir = tmp_path / "w_in"
+    out_dir = tmp_path / "w_out"
+    ev_file = tmp_path / "w_events.ndjson"
+    in_dir.mkdir()
+    out_dir.mkdir()
+    from benefits_navigator.bootstrap import SYNTHETIC_PLANS, SYNTHETIC_TABLES
+
+    for fname, content in {**SYNTHETIC_TABLES, **SYNTHETIC_PLANS}.items():
+        (in_dir / fname).write_text(content, encoding="utf-8")
+
+    # Bad JSON prompt raises ValueError cleanly inside run_worker / evaluate_benefits.
+    (in_dir / "_request.json").write_text(_json.dumps({"prompt": "not-json"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid"):
+        run_worker(request_path=in_dir / "_request.json", input_dir=in_dir, output_dir=out_dir, events_out=ev_file)
+    with pytest.raises(ValueError, match="invalid relative path"):
+        _safe_child(in_dir, "../escape.txt")
+    (in_dir / "escape_link.txt").symlink_to("/etc/passwd")
+    with pytest.raises(ValueError, match="escapes"):
+        _safe_child(in_dir, "escape_link.txt")
+    (in_dir / "escape_link.txt").unlink()
+
+    # All 4 domain scenarios + unknown member + missing plan doc via run_worker & evaluate_benefits.
+    for member_id, provider_id, include_plans, expected_cov in (
+        ("M001", "P001", True, "conditional"),
+        ("M002", "P002", True, "not_covered"),
+        ("M003", "P001", True, "needs_review"),
+        ("M004", "P001", True, "conditional"),
+        ("M999", "P001", True, "needs_review"),
+        ("M001", "P001", False, "needs_review"),
+    ):
+        sc_in = tmp_path / f"sc_in_{member_id}_{provider_id}_{include_plans}"
+        sc_out = tmp_path / f"sc_out_{member_id}_{provider_id}_{include_plans}"
+        sc_ev = tmp_path / f"sc_ev_{member_id}_{provider_id}_{include_plans}.ndjson"
+        sc_in.mkdir()
+        sc_out.mkdir()
+        for fname, content in SYNTHETIC_TABLES.items():
+            (sc_in / fname).write_text(content, encoding="utf-8")
+        if include_plans:
+            for fname, content in SYNTHETIC_PLANS.items():
+                (sc_in / fname).write_text(content, encoding="utf-8")
+        prompt = _json.dumps(
+            {
+                "question": "check",
+                "inputs": {
+                    "member_id": member_id,
+                    "provider_id": provider_id,
+                    "as_of_date": "2026-11-04",
+                    "service_category": "Physical Therapy",
+                },
+            }
+        )
+        (sc_in / "_request.json").write_text(_json.dumps({"prompt": prompt}), encoding="utf-8")
+        assert (
+            run_worker(
+                request_path=sc_in / "_request.json",
+                input_dir=sc_in,
+                output_dir=sc_out,
+                events_out=sc_ev,
+            )
+            == 0
+        )
+        out_doc = _json.loads((sc_out / "response.json").read_text(encoding="utf-8"))
+        assert out_doc["coverage"] == expected_cov
+        assert (sc_out / "response.txt").is_file()
+        lines = [line for line in sc_ev.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(lines) >= 6
+
+    # Cover default env-based run_worker() and non-object prompt rejection.
+    import os
+
+    old_env = {
+        k: os.environ.get(k)
+        for k in ("PROVRUN_REQUEST_PATH", "PROVRUN_INPUT_DIR", "PROVRUN_OUTPUT_DIR", "PROVRUN_EVENTS_OUT")
+    }
+    try:
+        m_out = tmp_path / "main_out"
+        m_out.mkdir()
+        m_ev = tmp_path / "main_ev.ndjson"
+        (in_dir / "_request.json").write_text(
+            _json.dumps(
+                {
+                    "prompt": _json.dumps(
+                        {
+                            "question": "check",
+                            "inputs": {
+                                "member_id": "M001",
+                                "provider_id": "P001",
+                                "as_of_date": "2026-11-04",
+                                "service_category": "Physical Therapy",
+                            },
+                        }
+                    )
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.environ["PROVRUN_REQUEST_PATH"] = str(in_dir / "_request.json")
+        os.environ["PROVRUN_INPUT_DIR"] = str(in_dir)
+        os.environ["PROVRUN_OUTPUT_DIR"] = str(m_out)
+        os.environ["PROVRUN_EVENTS_OUT"] = str(m_ev)
+        assert run_worker() == 0
+        for bad_prompt in (
+            "[]",
+            _json.dumps(
+                {"question": "", "inputs": {"member_id": "M001", "provider_id": "P001", "as_of_date": "2026-11-04"}}
+            ),
+            _json.dumps({"question": "q", "inputs": "not-a-dict"}),
+            _json.dumps(
+                {"question": "q", "inputs": {"member_id": "", "provider_id": "P001", "as_of_date": "2026-11-04"}}
+            ),
+            _json.dumps(
+                {"question": "q", "inputs": {"member_id": "M001", "provider_id": "", "as_of_date": "2026-11-04"}}
+            ),
+            _json.dumps(
+                {"question": "q", "inputs": {"member_id": "M001", "provider_id": "P001", "as_of_date": "not-a-date"}}
+            ),
+            _json.dumps(
+                {
+                    "question": "q",
+                    "inputs": {
+                        "member_id": "M001",
+                        "provider_id": "P001",
+                        "as_of_date": "2026-11-04",
+                        "service_category": "X",
+                    },
+                }
+            ),
+            _json.dumps(
+                {
+                    "question": "q",
+                    "extra": 1,
+                    "inputs": {"member_id": "M001", "provider_id": "P001", "as_of_date": "2026-11-04"},
+                }
+            ),
+            _json.dumps(
+                {
+                    "question": "q",
+                    "inputs": {"member_id": "M001", "provider_id": "P001", "as_of_date": "2026-11-04", "extra": 1},
+                }
+            ),
+        ):
+            with pytest.raises(ValueError, match="Invalid"):
+                evaluate_benefits(
+                    bad_prompt,
+                    read_input_text=lambda p: (in_dir / p).read_text(encoding="utf-8"),
+                    record_step=lambda _n, _a, fn: fn(),
+                )
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    # End-to-end lenient run_agent over code+pkg:// with sandbox='none' (works everywhere, even without userns).
     cat = Catalog.open(YamlConfig(ws.catalog_config, writable=True), cache_root=ws.catalog_cache)
     res_bad = asyncio.run(
         run_agent(
-            AgentSpec(name="bad-prompt", backend="workflow", model="workflow:benefits_v1", prompt="not-json"),
+            AgentSpec(
+                name="bad-prompt",
+                backend="workflow",
+                model=CODE_PKG_URI,
+                prompt="not-json",
+                settings={"sandbox": "none"},
+            ),
             catalog=cat,
             org="acme",
             domain="benefits",
@@ -175,22 +344,18 @@ def test_workflow_entry_point_and_edge_branches(tmp_path: Path) -> None:
     )
     assert res_bad.status == "failed"
 
-    # Unknown member triggers missing_plan_document + needs_review cleanly.
-    res_unknown = asyncio.run(
+    res_ok = asyncio.run(
         run_agent(
             AgentSpec(
-                name="unknown-member",
+                name="wf-m001",
                 backend="workflow",
-                model="workflow:benefits_v1",
+                model=CODE_PKG_URI,
                 prompt=(
-                    '{"question": "check", "inputs": {"member_id": "M999", "provider_id": "P001", '
+                    '{"question": "check", "inputs": {"member_id": "M001", "provider_id": "P001", '
                     '"as_of_date": "2026-11-04", "service_category": "Physical Therapy"}}'
                 ),
-                inputs=[
-                    InputSpec("data://acme/benefits/staging/tables/members.csv"),
-                    InputSpec("data://acme/benefits/staging/tables/provider_directory.csv"),
-                    InputSpec("data://acme/benefits/staging/tables/accumulators.csv"),
-                ],
+                inputs=[InputSpec(u) for u in DATA_INPUT_URIS],
+                settings={"sandbox": "none"},
             ),
             catalog=cat,
             org="acme",
@@ -203,57 +368,19 @@ def test_workflow_entry_point_and_edge_branches(tmp_path: Path) -> None:
             backend=WorkflowBackend(),
         )
     )
-    assert res_unknown.status == "completed", res_unknown.error
-
-    # Exercise all 4 domain scenarios + missing plan doc in-process so every workflow branch is covered.
-    for member_id, provider_id, include_plans, expected_cov in (
-        ("M001", "P001", True, "conditional"),
-        ("M002", "P002", True, "not_covered"),
-        ("M003", "P001", True, "needs_review"),
-        ("M004", "P001", True, "conditional"),
-        ("M001", "P001", False, "needs_review"),
-    ):
-        in_uris = (
-            [InputSpec(u) for u in DATA_INPUT_URIS]
-            if include_plans
-            else [InputSpec(u) for u in DATA_INPUT_URIS if "/tables/" in u]
-        )
-        res_sc = asyncio.run(
-            run_agent(
-                AgentSpec(
-                    name=f"wf-{member_id}-{provider_id}",
-                    backend="workflow",
-                    model="workflow:benefits_v1",
-                    prompt=(
-                        f'{{"question": "check", "inputs": {{"member_id": "{member_id}", '
-                        f'"provider_id": "{provider_id}", "as_of_date": "2026-11-04", '
-                        '"service_category": "Physical Therapy"}}'
-                    ),
-                    inputs=in_uris,
-                ),
-                catalog=cat,
-                org="acme",
-                domain="benefits",
-                env="staging",
-                actor="alice",
-                mode="lenient",
-                experiment=EXPERIMENT_URI,
-                runs_root=tmp_path / "u_runs",
-                backend=WorkflowBackend(),
-            )
-        )
-        assert res_sc.status == "completed", res_sc.error
-        import json as _json
-
-        out_doc = _json.loads((res_sc.folder / "output" / "response.json").read_text(encoding="utf-8"))
-        assert out_doc["coverage"] == expected_cov
+    assert res_ok.status == "completed", res_ok.error
+    out_doc = _json.loads((res_ok.folder / "output" / "response.json").read_text(encoding="utf-8"))
+    assert out_doc["coverage"] == "conditional"
 
     # Bootstrap CLI entrypoint runs cleanly.
     assert bootstrap_main(["--dir", str(tmp_path / "cli_ws")]) == 0
 
 
 def test_benefits_navigator_e2e_staging_scenarios_sessions_and_governance(tmp_path: Path) -> None:
-    """Drive the stateless web BFF -> provclient -> provui -> worker -> benefits_v1 -> strict verified bundle."""
+    """Drive the stateless web BFF -> provclient -> provui -> bwrap worker -> strict verified bundle."""
+    probe = probe_bwrap()
+    if not probe.ok:
+        pytest.skip(f"bwrap unavailable in this environment: {probe.error}")
     ws = bootstrap_workspace(tmp_path / "staging_ws")
     provui_app = _build_app_from_config(
         AppConfig(

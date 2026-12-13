@@ -316,9 +316,36 @@ def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | No
     uris: list[str] = [inp.uri for inp in rf.agent.inputs]
     uris.extend(rf.settings.allow)
     uris.extend(rf.agent.skills)
-    for field_val in (rf.project, rf.app, rf.agent.model, rf.agent.prompt, rf.agent.instructions):
+    for field_val in (
+        rf.project,
+        rf.app,
+        rf.agent.model,
+        rf.agent.prompt,
+        rf.agent.instructions,
+        rf.agent.settings.get("code_pkg"),
+    ):
         if isinstance(field_val, str) and "://" in field_val:
-            uris.append(field_val)
+            clean_val = field_val.strip()
+            uris.append(clean_val)
+            if clean_val.startswith("code+pkg://"):
+                _, c_with_sel, c_base = _manifest_folder_and_file_uris(clean_val, "code.yaml")
+                uris.extend([c_with_sel, c_base])
+                _assert_uri_confined(cat, clean_val)
+                _assert_uri_confined(cat, c_with_sel)
+                _assert_uri_confined(cat, c_base)
+                from provrun.code_pkg import read_code_pkg
+                from provrun.errors import RunSettingError
+
+                try:
+                    manifest = read_code_pkg(cat, clean_val, mode="lenient")
+                except RunSettingError as exc:
+                    # Only ignore missing packages (downstream preflight reports 400/404);
+                    # re-raise confinement violations and malformed manifests.
+                    if "cannot read code package" not in str(exc):
+                        raise ProvuiError(str(exc)) from None
+                else:
+                    uris.append(manifest.source.repo)
+                    uris.append(manifest.source.pinned_source_uri())
     exp_uri = rf.experiment or inherited_exp
     if exp_uri:
         uris.append(exp_uri)
@@ -438,18 +465,24 @@ def _assert_sweep_confined(
         if owner_uri and "://" in owner_uri:
             uris.append(owner_uri)
     for setup in spec.setups:
+        raw_cp = setup.settings.get("code_pkg") if isinstance(setup.settings, dict) else None
+        if setup.model.strip().startswith("code+pkg://") or (
+            isinstance(raw_cp, str) and raw_cp.strip().startswith("code+pkg://")
+        ):
+            raise ProvuiError("code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs")
         if setup.agent and "://" in setup.agent:
             af, afile_sel, afile_base = _manifest_folder_and_file_uris(setup.agent, "agent.yaml")
             uris.extend([setup.agent, af, afile_sel, afile_base])
-            uris.extend(
-                _expand_agent_manifest_uris(
-                    cat,
-                    setup.agent,
-                    has_model_override=bool(setup.model),
-                    has_instr_override=bool(setup.instructions),
-                    has_skills_override=bool(setup.skills),
-                )
+            expanded = _expand_agent_manifest_uris(
+                cat,
+                setup.agent,
+                has_model_override=bool(setup.model),
+                has_instr_override=bool(setup.instructions),
+                has_skills_override=bool(setup.skills),
             )
+            if any(u.strip().startswith("code+pkg://") for u in expanded):
+                raise ProvuiError("code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs")
+            uris.extend(expanded)
         if "://" in setup.model:
             uris.append(setup.model)
             if setup.model.startswith("model://"):

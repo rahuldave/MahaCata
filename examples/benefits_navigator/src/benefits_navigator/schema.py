@@ -17,6 +17,7 @@ __all__ = [
     "BenefitInputs",
     "BenefitRequest",
     "CANARY_EXPERIMENT_URI",
+    "CODE_PKG_URI",
     "DATA_INPUT_URIS",
     "EXPERIMENT_URI",
     "PROFILE_URI",
@@ -31,7 +32,8 @@ APP_URI = "app://acme/benefits/staging/navigator/web"
 EXPERIMENT_URI = "experiment://acme/benefits/staging/navigator/online-staging"
 CANARY_EXPERIMENT_URI = "experiment://acme/benefits/staging/navigator/canary-staging"
 PROFILE_URI = "profile://acme/benefits/staging/navigator-app"
-WORKFLOW_MODEL = "workflow:benefits_v1"
+CODE_PKG_URI = "code+pkg://acme/benefits/staging/benefits-v1"
+WORKFLOW_MODEL = CODE_PKG_URI
 
 WORKFLOW_TOOLS: tuple[str, ...] = (
     "lookup_members",

@@ -154,6 +154,18 @@ schemes:
       org: "[a-z0-9]{1,20}"
       project: "[a-z0-9][a-z0-9-]{0,40}[a-z0-9]"   # {org}-{project} stays a valid bucket name
 
+  # code+pkg://org/domain/env/name, a folder holding code.yaml for runnable custom code
+  code+pkg:
+    parts: [org, domain, env, name]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{domain}/{ref}/code/{name}/{path}"
+    ref: "{env}"
+    tenant: org
+    match:
+      org: "[a-z0-9]{1,20}"
+      env: "[a-z0-9][a-z0-9_-]{0,19}"
+      domain: "[a-z0-9][a-z0-9-]{0,36}"
+
   # code://org/repo/env/path[?at=branch:X|tag:X|commit:X|ts:TIME]
   # The org here is the GitHub owner, and the scheme names no tenant, so
   # every tenant reads code through the one github store.

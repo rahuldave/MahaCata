@@ -2160,7 +2160,6 @@ version = "0.1.0"
 source = { virtual = "." }
 default-groups = "all"
 dependencies = [
-    { name = "mahacata-benefits-navigator" },
     { name = "provcat" },
     { name = "provclient" },
     { name = "provevi", extra = ["mlflow"] },
@@ -2177,6 +2176,7 @@ dev = [
     { name = "google-cloud-storage" },
     { name = "httpx" },
     { name = "huggingface-hub" },
+    { name = "mahacata-benefits-navigator" },
     { name = "moto", extra = ["server"] },
     { name = "psycopg", extra = ["binary"] },
     { name = "pytest" },
@@ -2199,7 +2199,6 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "mahacata-benefits-navigator", editable = "examples/benefits_navigator" },
     { name = "provcat", editable = "packages/provcat" },
     { name = "provclient", editable = "packages/provclient" },
     { name = "provevi", extras = ["mlflow"], editable = "packages/provevi" },
@@ -2216,6 +2215,7 @@ dev = [
     { name = "google-cloud-storage", specifier = ">=3.17.1" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", specifier = ">=2.4.0" },
+    { name = "mahacata-benefits-navigator", editable = "examples/benefits_navigator" },
     { name = "moto", extras = ["server"], specifier = ">=5.2.4" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pytest", specifier = ">=9.1.1" },

@@ -1,0 +1,15 @@
+api_version: provrun.code/v1
+kind: workflow
+name: benefits-v1
+description: Deterministic physical therapy coverage check workflow over staged tables and plan summaries
+source:
+  repo: code+pkg://acme/benefits/staging/benefits-v1
+  commit: "0000000000000000000000000000000000000000"
+  subdir: source
+  lockfile: ""
+runtime:
+  local_uv:
+    python: ">=3.11"
+    entrypoint: ["python", "-m", "benefits_navigator.worker"]
+    sandbox: bwrap
+wire_protocol: provrun-worker-v1

@@ -64,6 +64,7 @@ def run_worker_payload(
                 "runtime",
                 "code_pin",
                 "image_digest",
+                "code_dir",
             ):
                 if payload.get(key) is not None:
                     optional_kw[key] = payload[key]

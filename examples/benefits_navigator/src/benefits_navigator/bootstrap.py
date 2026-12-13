@@ -30,18 +30,18 @@ from provevi import (
     write_profile,
     write_project,
 )
-from provrun import SqliteExecutionStore
+from provrun import CodeManifest, CodeSource, LocalUvRuntime, SqliteExecutionStore, write_code_pkg
 from provui.auth import UserRecord, hash_password, save_users_file
 from provui.identity import Principal
 
 from .schema import (
     APP_URI,
     CANARY_EXPERIMENT_URI,
+    CODE_PKG_URI,
     DATA_INPUT_URIS,
     EXPERIMENT_URI,
     PROFILE_URI,
     PROJECT_URI,
-    WORKFLOW_MODEL,
     WORKFLOW_TOOLS,
 )
 
@@ -138,6 +138,7 @@ class WorkspacePaths:
     profile_pin: str
     experiment_pin: str
     data_commit: str
+    code_pkg_pin: str = ""
 
 
 def _commit_if_changed(fs: Any, folder_uri: str, *, message: str) -> str:
@@ -226,6 +227,11 @@ def bootstrap_workspace(
                 "rest": "path",
                 "target": "local:///runs/{org}/{domain}/{env}/{project}/{experiment}/{run_id}/{path}",
             },
+            "code+pkg": {
+                "parts": ["org", "domain", "env", "name"],
+                "rest": "path",
+                "target": "local:///code/{org}/{domain}/{env}/{name}/{path}",
+            },
         },
         "cache": {"root": str(cache_root)},
     }
@@ -252,6 +258,67 @@ def bootstrap_workspace(
         message="seed synthetic benefits tables and plan docs",
     )
 
+    # 1b. Commit pure-stdlib benefits-v1 worker source tree and code.yaml under code+pkg://.
+    pkg_src_dir = Path(__file__).resolve().parent
+    src_files = {fname: (pkg_src_dir / fname).read_bytes() for fname in ("__init__.py", "workflow.py", "worker.py")}
+    src_changed = False
+    for fname, raw_bytes in src_files.items():
+        uri = f"{CODE_PKG_URI}/source/src/benefits_navigator/{fname}"
+        try:
+            existing_bytes = fs.cat_file(uri)
+        except Exception:
+            existing_bytes = None
+        if existing_bytes != raw_bytes:
+            fs.pipe_file(uri, raw_bytes)
+            src_changed = True
+    src_commit_sha: str | None = None
+    if not src_changed:
+        try:
+            existing_manifest = yaml.safe_load(fs.cat_file(f"{CODE_PKG_URI}/code.yaml").decode("utf-8")) or {}
+            cand = str((existing_manifest.get("source") or {}).get("commit") or "").strip()
+            if cand:
+                src_commit_sha = cand
+        except Exception:  # pragma: no cover - defensive fallback when code.yaml is absent or corrupt
+            src_commit_sha = None
+    if src_commit_sha is None:
+        src_commit_uri = _commit_if_changed(
+            fs,
+            f"{CODE_PKG_URI}/source",
+            message="commit benefits-v1 pure-stdlib worker source",
+        )
+        src_commit_sha = src_commit_uri.split("?at=commit:", 1)[1]
+    code_manifest = CodeManifest(
+        kind="workflow",
+        name="benefits-v1",
+        description="Deterministic physical therapy coverage check workflow over staged tables and plan summaries",
+        source=CodeSource(
+            repo=CODE_PKG_URI,
+            commit=src_commit_sha,
+            subdir="source",
+            lockfile="",
+        ),
+        local_uv=LocalUvRuntime(
+            python=">=3.11",
+            entrypoint=("python", "-m", "benefits_navigator.worker"),
+            sandbox="bwrap",
+        ),
+        wire_protocol="provrun-worker-v1",
+    )
+    desired_code_yaml = yaml.safe_dump(code_manifest.to_dict(), sort_keys=False, allow_unicode=True).encode("utf-8")
+    existing_code_yaml: bytes | None = None
+    try:
+        existing_code_yaml = fs.cat_file(f"{CODE_PKG_URI}/code.yaml")
+    except Exception:
+        existing_code_yaml = None
+    if existing_code_yaml == desired_code_yaml:
+        raw_pin = str(fs.pin(CODE_PKG_URI))
+        sel = raw_pin.split("?at=", 1)[1] if "?at=" in raw_pin else ""
+        code_pkg_pin = f"{CODE_PKG_URI}?at={sel}" if sel else CODE_PKG_URI
+    else:
+        code_pkg_pin, _ = write_code_pkg(
+            cat, CODE_PKG_URI, code_manifest, message="commit benefits-v1 code.yaml manifest"
+        )
+
     # 2. Commit base + app governance profiles.
     base_pin = _ensure_profile(
         cat,
@@ -261,7 +328,7 @@ def bootstrap_workspace(
             "access": {
                 "access_broker_required": True,
                 "ambient_credentials_allowed": False,
-                "allowed_schemes": ["data", "profile", "project", "app", "experiment", "run"],
+                "allowed_schemes": ["data", "profile", "project", "app", "experiment", "run", "code+pkg"],
             },
             "evidence": {"bundle_required": True},
         },
@@ -274,7 +341,9 @@ def bootstrap_workspace(
             "inheritance": {"parent": base_pin},
             "execution": {
                 "allowed_backends": ["workflow"],
-                "allowed_models": [WORKFLOW_MODEL],
+                "allowed_code_uris": [CODE_PKG_URI],
+                "allowed_runtimes": ["bwrap", "sandbox_exec", "single_container"],
+                "allow_dirty_code": False,
             },
             "tools": {"allowed_tools": list(WORKFLOW_TOOLS)},
             "surfaces": {
@@ -383,6 +452,7 @@ def bootstrap_workspace(
         profile_pin=profile_pin,
         experiment_pin=experiment_pin,
         data_commit=data_commit,
+        code_pkg_pin=code_pkg_pin,
     )
 
 

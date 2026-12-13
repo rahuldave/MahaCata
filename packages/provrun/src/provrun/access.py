@@ -69,7 +69,7 @@ MODES = ("mounted_snapshot", "pinned_read", "mounted_readwrite", "retrieval", "a
 GRANTED_BY_STUB = ("mounted_snapshot", "pinned_read")
 GRANTED_BY_RESOURCE_BROKER = ("mounted_snapshot", "pinned_read", "retrieval", "api")
 RESOURCE_SCHEMES: frozenset[str] = frozenset(
-    {"profile", "project", "app", "experiment", "agent", "model", "prompt", "skill", "mcp"}
+    {"profile", "project", "app", "experiment", "agent", "model", "prompt", "skill", "mcp", "code+pkg"}
 )
 _COMMIT_HEX = re.compile(r"[0-9a-f]{7,64}")
 

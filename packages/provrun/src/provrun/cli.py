@@ -65,11 +65,13 @@ def _dry_run_preflight(
     app: str | None,
     project: str | None,
     profile_pin: str | None,
+    code_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Validate RunFile and resolve model, prompt, input, skill, project, experiment and profile pins."""
+    """Validate RunFile and resolve model, code+pkg, prompt, input, skill, project, experiment and profile pins."""
     from provevi import ProveviError, read_experiment
 
     from .backends import load_backend
+    from .code_pkg import read_code_pkg, resolve_code_pkg_uri, resolve_local_sandbox
     from .models import ModelResolver
     from .runner import _resolve_project_and_app, input_name
 
@@ -84,8 +86,23 @@ def _dry_run_preflight(
         if inp.mode == "pinned_read":
             raise RunSettingError(f"the input {inp.uri} asks for pinned_read, which is only for provrun's own reads")
 
+    code_pkg_uri = resolve_code_pkg_uri(
+        rf.agent.backend,
+        rf.agent.model,
+        rf.agent.settings,
+        has_code_dir=(code_dir is not None),
+    )
+    if code_dir is not None and eff_mode == "strict":
+        raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
+
     mres = ModelResolver()
-    model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode)
+    model_manifest = None
+    code_manifest = None
+    if code_pkg_uri is not None:
+        code_manifest = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
+        resolve_local_sandbox(code_manifest, rf.agent.settings, mode=eff_mode)
+    elif code_dir is None:
+        model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode)
     instructions_pinned: str | None = None
     if rf.agent.instructions.startswith("prompt://"):
         _, instructions_pinned = mres.resolve_prompt(catalog, rf.agent.instructions, mode=eff_mode)
@@ -192,6 +209,10 @@ def _dry_run_preflight(
             "model_backend_id": (
                 model_manifest.backend_model_id(rf.agent.backend) if model_manifest is not None else rf.agent.model
             ),
+            "code_uri": code_manifest.uri if code_manifest is not None else None,
+            "code_pin": code_manifest.pinned_uri if code_manifest is not None else None,
+            "code_sha256": code_manifest.sha256 if code_manifest is not None else None,
+            "code_dirty": code_dir is not None,
             "prompt_pinned": prompt_pinned,
             "instructions_pinned": instructions_pinned,
             "inputs": resolved_inputs,
@@ -305,6 +326,7 @@ def cmd_run(args) -> int:
             app=args.app,
             project=args.project,
             profile_pin=args.profile_pin,
+            code_dir=args.code_dir,
         )
         print(json.dumps(summary, indent=2))
         return 0
@@ -340,6 +362,7 @@ def cmd_run(args) -> int:
                 "project": args.project,
                 "profile_pin": args.profile_pin,
                 "parent_run": args.parent_run,
+                "code_dir": str(args.code_dir) if args.code_dir is not None else None,
             },
         )
 
@@ -363,6 +386,8 @@ def cmd_run(args) -> int:
         extra["project"] = args.project
     if args.profile_pin:
         extra["profile_pin"] = args.profile_pin
+    if args.code_dir is not None:
+        extra["code_dir"] = str(args.code_dir)
     plan = ExecutionPlan(
         kind="single_run",
         run_settings=rf.settings,
@@ -1426,6 +1451,11 @@ def main(
         "--isolated",
         action="store_true",
         help="execute the run in an isolated subprocess worker with a clean allowlisted environment",
+    )
+    r.add_argument(
+        "--code-dir",
+        type=Path,
+        help="dev-only local working tree directory for running an uncommitted code+pkg:// package",
     )
     r.set_defaults(fn=cmd_run)
 

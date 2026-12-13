@@ -190,7 +190,7 @@ def create_app(
             "status": "ok",
             "app_uri": APP_URI,
             "experiment_uri": EXPERIMENT_URI,
-            "workflow": "benefits_v1",
+            "code_pkg": WORKFLOW_MODEL,
             "provui_url": web_app.state.provui_url,
         }
 

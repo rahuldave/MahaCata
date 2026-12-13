@@ -170,6 +170,12 @@ class RunSpec:
     skills: list[StagedInput] = field(default_factory=list)  # Staged skill:// folders, read-only
     skills_dir: Path | None = None  # Folder holding staged skills, read-only when present
     agent_skills: str = "/skills"  # Where the agent sees skills_dir
+    code_dir: Path | None = None  # Resolved code package directory mounted read-only at /code
+    code_manifest: Any = None  # Resolved CodeManifest for code+pkg:// execution
+    code_dirty: bool = False  # True when running an unpinned local --code-dir in dev mode
+    profile: Any = field(default=None, repr=False)  # Optional compiled ProfilePolicy enforced by worker runtimes
+    session_id: str | None = None  # Optional multi-turn session ID forwarded to worker request
+    parent_run: str | None = None  # Optional parent run ID forwarded to worker request
 
 
 def _check_named_uri(value: Any, label: str, scheme: str, where: str) -> str:
