@@ -127,6 +127,8 @@ Pass `--profile workbench` to also seed multi-backend catalog stores (versioned 
 | `PROVUI_CATALOG_CONFIG` | unset | Path to a `provcat` YAML file or an `etcd://` URL. |
 | `PROVUI_CATALOG_WRITABLE` | `false` | Set `true` to turn on atomic `YamlConfig.save()` edits. |
 | `PROVUI_CATALOG_CACHE` | unset | Local cache directory passed to `provcat`. |
+| `PROVUI_NODE_CACHE` | unset | Lock-free `NodeBlobCache` directory used in place of `PROVUI_CATALOG_CACHE` when set (`--node-cache`). |
+| `PROVUI_ALLOW_LOOPBACK_MCP` | `false` | Operator opt-in permitting `http://127.0.0.1` MCP upstreams inside `BrokerGateway` for local demos (`--allow-loopback-mcp`). |
 | `PROVUI_EVIDENCE_DB` | `PROVEVI_STORE` or unset | Path to a `provevi` SQLite database for lineage, experiments, runs and worker writes. |
 | `PROVUI_EXECUTIONS_DB` | `PROVEVI_EXECUTIONS_DB` or beside `PROVUI_EVIDENCE_DB` | Single shared `provrun` `ExecutionStore` SQLite database (`executions.db`) for both web and `provr` CLI executions. |
 | `PROVUI_RUNS_ROOT` | beside `PROVUI_EVIDENCE_DB` | Folder where worker subprocesses write run directories. |

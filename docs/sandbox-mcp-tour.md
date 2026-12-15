@@ -288,6 +288,21 @@ $ uv run python tours/sandbox-mcp/tour_steps.py lineage "$TOUR_DIR"
 - `build_rerun_spec` included only `members.csv` and skipped `role="paged"` entries (keeping logical URIs in `staging`, or `?at=` pins in `dev`). So a rerun starts from the declared inputs rather than pre-staged demand-paged files.
 - Sweep gap-fill matched the recorded run against `members.csv` with no false cache misses from mid-run `provcat-ro` reads.
 
+## Using this wiring from run files, `provr` and `provui`
+
+The tour steps above construct `BrokerGatewayServer` and `ProvcatReadOnlyMcp` directly so you can inspect every wire message. In normal runs, declare `mcp_servers` and `provcat_ro_prefixes` on `agent` in your run file (or `AgentSpec`) and let `run_agent()`, `provr run` or `provui serve` wire the gateway automatically:
+
+```bash
+uv run provr run run.yaml \
+  --config provcat.yaml \
+  --node-cache ./node-cache \
+  --surface cli \
+  --isolated \
+  --allow-loopback-mcp
+```
+
+Both `provr run --isolated` and `provui serve --node-cache ./node-cache --allow-loopback-mcp` run the shared `preflight_isolated_run()` check before leasing `model://` or `mcp://` secrets, start `BrokerGatewayServer` with `/tools/bin/mcp-call` and `/paged` automatically, and render `role="paged"` badges in `provui`'s Inputs & Outputs tab.
+
 ## Where each step lives in the code
 
 | Step | File |
@@ -298,6 +313,7 @@ $ uv run python tours/sandbox-mcp/tour_steps.py lineage "$TOUR_DIR"
 | Hardened Docker worker runner | `packages/provrun/src/provrun/docker_orchestrator.py` |
 | `mcp://` manifests, `BrokerGateway` and `/tools/bin/mcp-call` | `packages/provcat/src/provcat/mcp.py`, `packages/provrun/src/provrun/mcp_gateway.py` and `packages/provrun/src/provrun/mcp_cli.py` |
 | Built-in `provcat-ro` demand-paging handler | `packages/provrun/src/provrun/provcat_mcp.py` |
-| `role="paged"` storage, reverse lineage, reruns and sweeps | `packages/provevi/src/provevi/sqlite.py`, `packages/provrun/src/provrun/spec.py` and `packages/provrun/src/provrun/sweep.py` |
+| Automatic gateway wiring and shared pre-lease preflight | `packages/provrun/src/provrun/runner.py`, `packages/provrun/src/provrun/cli.py` and `packages/provui/src/provui/jobs_api.py` |
+| `role="paged"` storage, `provui` badge, reverse lineage, reruns and sweeps | `packages/provevi/src/provevi/sqlite.py`, `packages/provrun/src/provrun/spec.py`, `packages/provrun/src/provrun/sweep.py` and `packages/provui/frontend/src/components/EvidenceWorkspace.tsx` |
 | The Benefits Navigator worker and Dockerfile | `examples/benefits_navigator/src/benefits_navigator/worker.py` and `examples/benefits_navigator/Dockerfile` |
 | The tour and its regression tests | `tours/sandbox-mcp/run.sh`, `tour_steps.py` and `packages/provrun/tests/test_sandbox_mcp_tour.py` |

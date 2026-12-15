@@ -457,8 +457,10 @@ class StubBroker(Broker):
     def _allowed(self, plain: str) -> bool:
         """Return True when plain matches an entry or folder prefix in the allow list."""
         for entry in self.allow:
-            entry_plain = str(parse(entry).without_selector()) + ("/" if entry.endswith("/") else "")
-            if entry_plain.endswith("/") and plain.startswith(entry_plain):
+            raw_plain = str(parse(entry).without_selector())
+            is_scheme_prefix = entry.endswith("://") and not entry.endswith(":///")
+            entry_plain = raw_plain if is_scheme_prefix else (raw_plain + ("/" if entry.endswith("/") else ""))
+            if (is_scheme_prefix or entry_plain.endswith("/")) and plain.startswith(entry_plain):
                 return True
             if plain == entry_plain:
                 return True
@@ -593,8 +595,10 @@ class ResourceBroker(Broker):
                 continue
             if parsed.selector is not None:
                 continue
-            entry_plain = str(parsed) + ("/" if entry.endswith("/") else "")
-            if entry_plain.endswith("/") and plain.startswith(entry_plain):
+            raw_plain = str(parsed)
+            is_scheme_prefix = entry.endswith("://") and not entry.endswith(":///")
+            entry_plain = raw_plain if is_scheme_prefix else (raw_plain + ("/" if entry.endswith("/") else ""))
+            if (is_scheme_prefix or entry_plain.endswith("/")) and plain.startswith(entry_plain):
                 return True
             if plain == entry_plain:
                 return True

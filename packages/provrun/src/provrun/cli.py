@@ -260,6 +260,8 @@ def _dry_run_preflight(
             "inputs": resolved_inputs,
             "skills": resolved_skills,
             "tools": list(rf.agent.tools),
+            "mcp_servers": list(rf.agent.mcp_servers),
+            "provcat_ro_prefixes": list(rf.agent.provcat_ro_prefixes),
         },
     }
 
@@ -317,6 +319,8 @@ def _run_file_to_payload_dict(rf: Any) -> dict[str, Any]:
             ],
             "skills": list(rf.agent.skills),
             "tools": list(rf.agent.tools),
+            **({"mcp_servers": list(rf.agent.mcp_servers)} if rf.agent.mcp_servers else {}),
+            **({"provcat_ro_prefixes": list(rf.agent.provcat_ro_prefixes)} if rf.agent.provcat_ro_prefixes else {}),
             "settings": dict(rf.agent.settings),
             "limits": dict(rf.agent.limits),
             "stream": rf.agent.stream,
@@ -347,9 +351,17 @@ def cmd_run(args) -> int:
     rf = RunFile.load(args.runfile)
     if args.mock_response is not None:
         rf = replace(rf, agent=replace(rf.agent, settings={**rf.agent.settings, "mock_response": args.mock_response}))
-    catalog = Catalog.open(args.config, tenant=args.tenant)
+    node_cache_arg = getattr(args, "node_cache", None)
+    if node_cache_arg is not None:
+        from provcat import NodeBlobCache
+
+        catalog = Catalog.open(args.config, tenant=args.tenant, cache=NodeBlobCache(Path(node_cache_arg)))
+    else:
+        catalog = Catalog.open(args.config, tenant=args.tenant)
     store_uri = _resolve_store_uri(args.store, rf.settings.store)
     eff_runtime = _normalize_runtime_name(getattr(args, "runtime", None))
+    eff_surface = getattr(args, "surface", None)
+    allow_loopback_mcp = bool(getattr(args, "allow_loopback_mcp", False))
 
     if args.dry_run:
         store = None
@@ -377,6 +389,74 @@ def cmd_run(args) -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
+    proc_orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs)
+    node = DagNodePlan(
+        node_id="single",
+        setup_name=rf.agent.name,
+        question_id="single",
+        inputs=tuple(i.uri for i in rf.agent.inputs),
+    )
+
+    if args.isolated:
+        from .runner import preflight_isolated_run
+
+        pf = preflight_isolated_run(
+            catalog,
+            rf,
+            mode=args.mode,
+            bundle_scheme=args.bundle_scheme,
+            project=args.project,
+            app=args.app,
+            profile_pin=args.profile_pin,
+            code_dir=args.code_dir,
+            runtime=eff_runtime,
+            surface=eff_surface,
+        )
+        plan = ExecutionPlan(
+            kind="single_run",
+            run_settings=rf.settings,
+            nodes=(node,),
+            profile=pf.profile,
+            runtime_config=RuntimeConfig(
+                topology="subprocess",
+                image=pf.image,
+                network_mode=pf.network_mode,
+                credential_refs=pf.credential_refs,
+            ),
+            requested_by=rf.settings.actor,
+            payload={
+                "run_file": _run_file_to_payload_dict(rf),
+                "catalog_config": str(args.config) if args.config is not None else None,
+                "tenant": args.tenant,
+                "node_cache": str(node_cache_arg) if node_cache_arg is not None else None,
+                "evidence_store": store_uri,
+                "runs_root": str(args.runs) if args.runs is not None else None,
+                "mode": args.mode,
+                "bundle_scheme": args.bundle_scheme,
+                "policy": str(args.policy) if args.policy is not None else None,
+                "app": args.app,
+                "project": args.project,
+                "profile_pin": args.profile_pin,
+                "parent_run": args.parent_run,
+                "code_dir": str(args.code_dir) if args.code_dir is not None else None,
+                "runtime": eff_runtime,
+                "surface": eff_surface,
+                "allow_http_loopback": allow_loopback_mcp,
+            },
+        )
+
+        async def _run_sub() -> Any:
+            """Submit and wait on an isolated single_run subprocess."""
+            handle = await proc_orch.submit(plan)
+            return await proc_orch.wait(handle)
+
+        exec_out = asyncio.run(_run_sub())
+        if exec_out.result is None:
+            print(f"provr: {exec_out.error or 'isolated execution failed'}", file=sys.stderr)
+            return int(exec_out.handle.metadata.get("exit_code") or 1)
+        print(json.dumps(exec_out.result, indent=2))
+        return 0 if exec_out.handle.status == "completed" else 1
+
     eff_mode = evidence_mode(rf.settings.env, args.mode)
     code_pkg_uri = resolve_code_pkg_uri(
         rf.agent.backend,
@@ -396,58 +476,11 @@ def cmd_run(args) -> int:
         if eff_runtime == "single_container" or settings_rt == "single_container":
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
 
-    use_docker_orch = (resolved_rt == "single_container" or settings_rt == "single_container") and not args.isolated
-    proc_orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs)
+    use_docker_orch = resolved_rt == "single_container" or settings_rt == "single_container"
     orch: Any = LocalDockerOrchestrator(proc_orch.store) if use_docker_orch else proc_orch
-    node = DagNodePlan(
-        node_id="single",
-        setup_name=rf.agent.name,
-        question_id="single",
-        inputs=tuple(i.uri for i in rf.agent.inputs),
-    )
-
-    if args.isolated:
-        from .models import collect_model_credential_refs
-
-        cred_refs = tuple(collect_model_credential_refs(catalog, [rf.agent.model]))
-        plan = ExecutionPlan(
-            kind="single_run",
-            run_settings=rf.settings,
-            nodes=(node,),
-            runtime_config=RuntimeConfig(topology="subprocess", credential_refs=cred_refs),
-            requested_by=rf.settings.actor,
-            payload={
-                "run_file": _run_file_to_payload_dict(rf),
-                "catalog_config": str(args.config) if args.config is not None else None,
-                "tenant": args.tenant,
-                "evidence_store": store_uri,
-                "runs_root": str(args.runs) if args.runs is not None else None,
-                "mode": args.mode,
-                "bundle_scheme": args.bundle_scheme,
-                "policy": str(args.policy) if args.policy is not None else None,
-                "app": args.app,
-                "project": args.project,
-                "profile_pin": args.profile_pin,
-                "parent_run": args.parent_run,
-                "code_dir": str(args.code_dir) if args.code_dir is not None else None,
-                "runtime": eff_runtime,
-            },
-        )
-
-        async def _run_sub() -> Any:
-            """Submit and wait on an isolated single_run subprocess."""
-            handle = await proc_orch.submit(plan)
-            return await proc_orch.wait(handle)
-
-        exec_out = asyncio.run(_run_sub())
-        if exec_out.result is None:
-            print(f"provr: {exec_out.error or 'isolated execution failed'}", file=sys.stderr)
-            return int(exec_out.handle.metadata.get("exit_code") or 1)
-        print(json.dumps(exec_out.result, indent=2))
-        return 0 if exec_out.handle.status == "completed" else 1
 
     store = provevi.open_store(store_uri) if store_uri else None
-    extra: dict[str, str] = {}
+    extra: dict[str, Any] = {}
     if args.app:
         extra["app"] = args.app
     if args.project:
@@ -458,6 +491,14 @@ def cmd_run(args) -> int:
         extra["code_dir"] = str(args.code_dir)
     if eff_runtime is not None:
         extra["runtime"] = eff_runtime
+    if eff_surface is not None:
+        extra["surface"] = eff_surface
+    if allow_loopback_mcp:
+        extra["allow_http_loopback"] = True
+    if rf.agent.mcp_servers:
+        from .secrets import default_secrets_manager
+
+        extra["secrets_manager"] = default_secrets_manager()
     plan_topology = "single_container" if use_docker_orch else "in_process"
     raw_net = rf.agent.settings.get("network_mode", "none")
     if not isinstance(raw_net, str) or not raw_net.strip():
@@ -1554,6 +1595,20 @@ def main(
         "--runtime",
         choices=["bwrap", "sandbox_exec", "none", "single_container", "docker"],
         help="execution runtime for code+pkg:// runs (docker is an alias for single_container)",
+    )
+    r.add_argument(
+        "--surface",
+        help="app access surface label checked against profile surfaces.allowed_surface_types (for example cli or api)",
+    )
+    r.add_argument(
+        "--node-cache",
+        type=Path,
+        help="lock-free NodeBlobCache root directory used instead of the legacy catalog cache",
+    )
+    r.add_argument(
+        "--allow-loopback-mcp",
+        action="store_true",
+        help="allow http://127.0.0.1 MCP upstreams in BrokerGateway for local development or demos",
     )
     r.set_defaults(fn=cmd_run)
 

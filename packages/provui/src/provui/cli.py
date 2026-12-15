@@ -188,6 +188,17 @@ def build_parser() -> argparse.ArgumentParser:  # Configured CLI argument parser
         help="provcat local cache root directory (overrides PROVUI_CATALOG_CACHE).",
     )
     serve_cmd.add_argument(
+        "--node-cache",
+        default=None,
+        help="Lock-free provcat NodeBlobCache root directory (overrides PROVUI_NODE_CACHE).",
+    )
+    serve_cmd.add_argument(
+        "--allow-loopback-mcp",
+        action="store_true",
+        default=False,
+        help="Allow http://127.0.0.1 MCP upstreams in BrokerGateway (sets PROVUI_ALLOW_LOOPBACK_MCP=true).",
+    )
+    serve_cmd.add_argument(
         "--evidence-db",
         default=None,
         help="provevi SQLite evidence database path (overrides PROVUI_EVIDENCE_DB).",
@@ -265,6 +276,10 @@ def _run_serve(args: argparse.Namespace) -> int:
         env["PROVUI_CATALOG_WRITABLE"] = "true"
     if args.catalog_cache:
         env["PROVUI_CATALOG_CACHE"] = args.catalog_cache
+    if args.node_cache:
+        env["PROVUI_NODE_CACHE"] = args.node_cache
+    if args.allow_loopback_mcp:
+        env["PROVUI_ALLOW_LOOPBACK_MCP"] = "true"
     if args.evidence_db:
         env["PROVUI_EVIDENCE_DB"] = args.evidence_db
     if args.executions_db:

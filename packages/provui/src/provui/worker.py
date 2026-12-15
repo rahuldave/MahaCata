@@ -310,12 +310,23 @@ def _resolve_inherited_experiment(
     return None
 
 
-def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | None = None) -> None:
+def _assert_run_file_confined(
+    cat: Catalog,
+    rf: RunFile,
+    inherited_exp: str | None = None,
+    *,
+    read_code_manifests: bool = True,
+) -> None:
     """Raise ProvuiError if any URI or bundle_scheme in rf targets an unrooted host file:// store."""
     _assert_bundle_scheme_confined(cat, rf, inherited_exp=inherited_exp)
     uris: list[str] = [inp.uri for inp in rf.agent.inputs]
     uris.extend(rf.settings.allow)
     uris.extend(rf.agent.skills)
+    uris.extend(rf.agent.provcat_ro_prefixes)
+    for mcp_uri in rf.agent.mcp_servers:
+        uris.append(mcp_uri)
+        _, m_with_sel, m_base = _manifest_folder_and_file_uris(mcp_uri, "mcp.yaml")
+        uris.extend([m_with_sel, m_base])
     for field_val in (
         rf.project,
         rf.app,
@@ -333,19 +344,20 @@ def _assert_run_file_confined(cat: Catalog, rf: RunFile, inherited_exp: str | No
                 _assert_uri_confined(cat, clean_val)
                 _assert_uri_confined(cat, c_with_sel)
                 _assert_uri_confined(cat, c_base)
-                from provrun.code_pkg import read_code_pkg
-                from provrun.errors import RunSettingError
+                if read_code_manifests:
+                    from provrun.code_pkg import read_code_pkg
+                    from provrun.errors import RunSettingError
 
-                try:
-                    manifest = read_code_pkg(cat, clean_val, mode="lenient")
-                except RunSettingError as exc:
-                    # Only ignore missing packages (downstream preflight reports 400/404);
-                    # re-raise confinement violations and malformed manifests.
-                    if "cannot read code package" not in str(exc):
-                        raise ProvuiError(str(exc)) from None
-                else:
-                    uris.append(manifest.source.repo)
-                    uris.append(manifest.source.pinned_source_uri())
+                    try:
+                        manifest = read_code_pkg(cat, clean_val, mode="lenient")
+                    except RunSettingError as exc:
+                        # Only ignore missing packages (downstream preflight reports 400/404);
+                        # re-raise confinement violations and malformed manifests.
+                        if "cannot read code package" not in str(exc):
+                            raise ProvuiError(str(exc)) from None
+                    else:
+                        uris.append(manifest.source.repo)
+                        uris.append(manifest.source.pinned_source_uri())
     exp_uri = rf.experiment or inherited_exp
     if exp_uri:
         uris.append(exp_uri)
@@ -516,10 +528,19 @@ def _live_policy(level: str | None) -> TelemetryPolicy:
     return TelemetryPolicy.from_dict({"version": 1, "destinations": destinations}, source="provui")
 
 
-def _open_worker_catalog(catalog_config: str | None, catalog_cache: Path | None) -> Catalog:
+def _open_worker_catalog(
+    catalog_config: str | None,  # Optional provcat YAML path or etcd:// URL
+    catalog_cache: Path | None,  # Optional legacy catalog cache root
+    node_cache: Path | None = None,  # Optional lock-free NodeBlobCache root
+) -> Catalog:  # Open provcat Catalog with unrooted file:// stores blocked
     """Open the configured provcat Catalog (YAML, etcd or empty) with unrooted file:// stores blocked."""
     source = open_config(catalog_config) if catalog_config else EmptyConfig()
-    cat = Catalog(source.load(None), cache_root=catalog_cache)
+    if node_cache is not None:
+        from provcat import NodeBlobCache
+
+        cat = Catalog(source.load(None), cache=NodeBlobCache(node_cache))
+    else:
+        cat = Catalog(source.load(None), cache_root=catalog_cache)
     for name, store in list(cat.stores.items()):
         if _is_unrooted_file(store):
             cat.stores[name] = _BlockedFileStore(name, {})
@@ -624,7 +645,11 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
     )
     surface: str | None = spec_doc.get("surface")
 
-    catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+    catalog = _open_worker_catalog(
+        args.catalog_config,
+        Path(args.catalog_cache) if args.catalog_cache else None,
+        Path(args.node_cache) if getattr(args, "node_cache", None) else None,
+    )
     evidence_store = SqliteStore(Path(args.evidence_db), create=True) if args.evidence_db else None
     inherited_exp: str | None = None
     default_proj_uri: str | None = None
@@ -671,6 +696,8 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         run_kwargs["session_id"] = session_id
     if spec_doc.get("external_facing"):
         run_kwargs["external_facing"] = True
+    if getattr(args, "allow_loopback_mcp", False):
+        run_kwargs["allow_http_loopback"] = True
     if os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or rf.app:
         from provrun.secrets import worker_secrets_manager
 
@@ -886,7 +913,11 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         )
         return 1
 
-    catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+    catalog = _open_worker_catalog(
+        args.catalog_config,
+        Path(args.catalog_cache) if args.catalog_cache else None,
+        Path(args.node_cache) if getattr(args, "node_cache", None) else None,
+    )
     evidence_store = SqliteStore(Path(args.evidence_db), create=True)
     eff_app = spec_doc.get("app_uri") or spec.app
     owner_project = _resolve_owner_project_uri(
@@ -936,6 +967,7 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         args.catalog_config,
         Path(args.catalog_config).parent if args.catalog_config else None,
         args.catalog_cache,
+        getattr(args, "node_cache", None),
         args.executions_db,
         Path(args.executions_db).parent,
     )
@@ -1088,7 +1120,11 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             tools=list(tools or []),
             settings=settings,
         )
-        cat = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+        cat = _open_worker_catalog(
+            args.catalog_config,
+            Path(args.catalog_cache) if args.catalog_cache else None,
+            Path(args.node_cache) if getattr(args, "node_cache", None) else None,
+        )
         try:
             for j_uri in (model, jspec.instructions):
                 if isinstance(j_uri, str) and "://" in j_uri:
@@ -1135,7 +1171,11 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             return 1
     elif mode == "reference":
         ref_uri = spec_doc.get("reference_uri")
-        catalog = _open_worker_catalog(args.catalog_config, Path(args.catalog_cache) if args.catalog_cache else None)
+        catalog = _open_worker_catalog(
+            args.catalog_config,
+            Path(args.catalog_cache) if args.catalog_cache else None,
+            Path(args.node_cache) if getattr(args, "node_cache", None) else None,
+        )
         if isinstance(ref_uri, str) and ref_uri.strip():
             try:
                 _assert_uri_confined(catalog, ref_uri.strip())
@@ -1324,6 +1364,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             args.runs_root,
             args.catalog_config,
             args.catalog_cache,
+            getattr(args, "node_cache", None),
             args.executions_db,
             Path(args.executions_db).parent,
         )
@@ -1504,6 +1545,8 @@ def main(
     run_p.add_argument("--evidence-db", default=None)
     run_p.add_argument("--catalog-config", default=None)
     run_p.add_argument("--catalog-cache", default=None)
+    run_p.add_argument("--node-cache", default=None)
+    run_p.add_argument("--allow-loopback-mcp", action="store_true")
 
     tour_p = sub.add_parser("tour")
     tour_p.add_argument("--executions-db", required=True)
@@ -1526,6 +1569,7 @@ def main(
         if sub_name in {"sweep", "judge"}:
             ep.add_argument("--catalog-config", default=None)
             ep.add_argument("--catalog-cache", default=None)
+            ep.add_argument("--node-cache", default=None)
 
     args = parser.parse_args(argv)
     if args.mode == "run":

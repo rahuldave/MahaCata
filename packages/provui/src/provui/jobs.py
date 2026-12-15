@@ -296,6 +296,8 @@ class JobSupervisor:
         max_concurrent_jobs: int = 2,  # Concurrency cap (PROVUI_MAX_CONCURRENT_JOBS)
         catalog_config: str | None = None,  # Optional provcat YAML path or etcd:// URL
         catalog_cache: Path | None = None,  # Optional provcat cache root
+        node_cache: Path | None = None,  # Optional lock-free NodeBlobCache root
+        allow_loopback_mcp: bool = False,  # Operator opt-in allowing http://127.0.0.1 MCP upstreams in workers
         evidence_db: Path | None = None,  # Optional provevi SQLite evidence DB path
         runs_root: Path | None = None,  # Folder where worker run folders are written
         repo_root: Path | None = None,  # Repository root containing allowlisted tours/*/run.sh scripts
@@ -310,6 +312,8 @@ class JobSupervisor:
         self.max_concurrent_jobs = max_concurrent_jobs
         self.catalog_config = catalog_config
         self.catalog_cache = Path(catalog_cache).resolve() if catalog_cache else None
+        self.node_cache = Path(node_cache).resolve() if node_cache else None
+        self.allow_loopback_mcp = bool(allow_loopback_mcp)
         self.evidence_db = Path(evidence_db).resolve() if evidence_db else None
         self.runs_root = Path(runs_root).resolve() if runs_root else (self.work_dir / "runs")
         self.runs_root.mkdir(parents=True, exist_ok=True)
@@ -384,6 +388,8 @@ class JobSupervisor:
             roots.append(self.repo_root)
         if self.evidence_db is not None:
             roots.append(self.evidence_db.parent)
+        if self.node_cache is not None:
+            roots.append(self.node_cache)
         return tuple(dict.fromkeys(r.resolve() for r in roots))
 
     def tail_log(
@@ -903,6 +909,10 @@ class JobSupervisor:
                 cmd.extend(["--catalog-config", self.catalog_config])
             if self.catalog_cache is not None:
                 cmd.extend(["--catalog-cache", str(self.catalog_cache)])
+            if self.node_cache is not None:
+                cmd.extend(["--node-cache", str(self.node_cache)])
+            if self.allow_loopback_mcp:
+                cmd.append("--allow-loopback-mcp")
             return cmd
         if handle.kind == "tour":
             if self.repo_root is None:
@@ -961,6 +971,8 @@ class JobSupervisor:
                     cmd.extend(["--catalog-config", self.catalog_config])
                 if self.catalog_cache is not None:
                     cmd.extend(["--catalog-cache", str(self.catalog_cache)])
+                if self.node_cache is not None:
+                    cmd.extend(["--node-cache", str(self.node_cache)])
             return cmd
         raise ProvuiError(f"execution kind {handle.kind!r} has no worker dispatcher")
 

@@ -56,6 +56,8 @@ class AgentSpec:
     stream: bool = False  # Ask for the reply in pieces; the evidence still records each whole response
     output_schema: dict[str, Any] | None = None  # Optional JSON Schema mapping describing structured output
     skills: list[str] = field(default_factory=list)  # Optional skill:// folder URIs staged read-only for the agent
+    mcp_servers: list[str] = field(default_factory=list)  # Optional mcp:// catalog URIs served via BrokerGateway
+    provcat_ro_prefixes: list[str] = field(default_factory=list)  # Optional provcat-ro demand-paging URI prefixes
 
     def __post_init__(self):
         refused = sorted(k for k in self.settings if _SECRET_SETTING.search(k))
@@ -70,6 +72,25 @@ class AgentSpec:
             raise TypeError("agent spec: skills must be a list of URI strings")
         for s in self.skills:
             check_uri(s, "agent spec: skill")
+        if not isinstance(self.mcp_servers, list) or not all(isinstance(m, str) for m in self.mcp_servers):
+            raise TypeError("agent spec: mcp_servers must be a list of mcp:// URI strings")
+        for m in self.mcp_servers:
+            check_uri(m, "agent spec: mcp_server")
+            if not m.startswith("mcp://"):
+                raise ValueError(f"agent spec: mcp_server must start with mcp://; got {m!r}")
+        if not isinstance(self.provcat_ro_prefixes, list) or not all(
+            isinstance(p, str) for p in self.provcat_ro_prefixes
+        ):
+            raise TypeError("agent spec: provcat_ro_prefixes must be a list of URI prefix strings")
+        from provcat import parse as _parse_uri
+
+        for p in self.provcat_ro_prefixes:
+            check_uri(p, "agent spec: provcat_ro_prefix")
+            parsed_p = _parse_uri(p)
+            if parsed_p.scheme.lower() == "file":
+                raise ValueError(f"agent spec: provcat_ro_prefix cannot use file://; got {p!r}")
+            if parsed_p.selector is not None:
+                raise ValueError(f"agent spec: provcat_ro_prefix must not carry a ?at= selector; got {p!r}")
 
     @classmethod
     def from_dict(
@@ -97,6 +118,14 @@ class AgentSpec:
             raise TypeError("agent spec: tools must be a list of names")
         if not isinstance(d.get("skills", []), list) or not all(isinstance(s, str) for s in d.get("skills", [])):
             raise TypeError("agent spec: skills must be a list of URI strings")
+        if not isinstance(d.get("mcp_servers", []), list) or not all(
+            isinstance(m, str) for m in d.get("mcp_servers", [])
+        ):
+            raise TypeError("agent spec: mcp_servers must be a list of mcp:// URI strings")
+        if not isinstance(d.get("provcat_ro_prefixes", []), list) or not all(
+            isinstance(p, str) for p in d.get("provcat_ro_prefixes", [])
+        ):
+            raise TypeError("agent spec: provcat_ro_prefixes must be a list of URI prefix strings")
         if not isinstance(d.get("inputs", []), list):
             raise TypeError("agent spec: inputs must be a list")
         d["inputs"] = [_input(i) for i in d.get("inputs", [])]
@@ -111,6 +140,10 @@ class AgentSpec:
             out.pop("output_schema", None)
         if not out.get("skills"):
             out.pop("skills", None)
+        if not out.get("mcp_servers"):
+            out.pop("mcp_servers", None)
+        if not out.get("provcat_ro_prefixes"):
+            out.pop("provcat_ro_prefixes", None)
         return out
 
 
@@ -498,6 +531,10 @@ def build_rerun_spec(
     }
     if spec_dict.get("skills"):
         agent_section["skills"] = list(spec_dict["skills"])
+    if spec_dict.get("mcp_servers"):
+        agent_section["mcp_servers"] = list(spec_dict["mcp_servers"])
+    if spec_dict.get("provcat_ro_prefixes"):
+        agent_section["provcat_ro_prefixes"] = list(spec_dict["provcat_ro_prefixes"])
     if spec_dict.get("output_schema") is not None:
         agent_section["output_schema"] = dict(spec_dict["output_schema"])
 

@@ -89,6 +89,8 @@ class AppConfig:
     catalog_config: str | None = None  # Optional provcat YAML path or etcd:// URL
     catalog_writable: bool = False  # Opt-in atomic YAML writes when catalog_config is a file
     catalog_cache: Path | None = None  # Optional provcat local cache root
+    node_cache: Path | None = None  # Optional lock-free NodeBlobCache root (used instead of catalog_cache when set)
+    allow_loopback_mcp: bool = False  # Operator opt-in allowing http://127.0.0.1 MCP upstreams in BrokerGateway
     evidence_db: Path | None = None  # Optional provevi SQLite evidence database path
     executions_db: Path | None = None  # Optional shared provrun ExecutionStore SQLite database path (executions.db)
     runs_root: Path | None = None  # Optional folder where worker run folders are written
@@ -139,6 +141,8 @@ class AppConfig:
         cat_cfg = env.get("PROVUI_CATALOG_CONFIG", "").strip() or None
         cat_writable = env.get("PROVUI_CATALOG_WRITABLE", "").strip().lower() in {"1", "true", "yes"}
         cat_cache = env.get("PROVUI_CATALOG_CACHE", "").strip()
+        node_cache_raw = env.get("PROVUI_NODE_CACHE", "").strip()
+        allow_loopback_mcp = env.get("PROVUI_ALLOW_LOOPBACK_MCP", "").strip().lower() in {"1", "true", "yes"}
         evidence_raw = env.get("PROVUI_EVIDENCE_DB", "").strip()
         if not evidence_raw:
             store_env = env.get("PROVEVI_STORE", "").strip()
@@ -168,6 +172,8 @@ class AppConfig:
             catalog_config=cat_cfg,
             catalog_writable=cat_writable,
             catalog_cache=Path(cat_cache) if cat_cache else None,
+            node_cache=Path(node_cache_raw) if node_cache_raw else None,
+            allow_loopback_mcp=allow_loopback_mcp,
             evidence_db=Path(evidence_raw) if evidence_raw else None,
             executions_db=Path(exec_raw) if exec_raw else None,
             runs_root=Path(runs_raw) if runs_raw else None,
@@ -387,6 +393,8 @@ def _build_job_supervisor(cfg: AppConfig) -> JobSupervisor | None:
         max_concurrent_jobs=cfg.max_concurrent_jobs,
         catalog_config=cfg.catalog_config,
         catalog_cache=cfg.catalog_cache,
+        node_cache=cfg.node_cache,
+        allow_loopback_mcp=cfg.allow_loopback_mcp,
         evidence_db=cfg.evidence_db,
         runs_root=runs_root,
         repo_root=_detect_repo_root(cfg.repo_root),
@@ -401,6 +409,7 @@ def create_app(
     frontend_dist: Path | None = None,  # Optional built frontend dist folder
     catalog_source: ConfigSource | None = None,  # Optional provcat ConfigSource; None uses EmptyConfig
     catalog_cache: Path | None = None,  # Optional provcat local cache root directory
+    node_cache: Path | None = None,  # Optional lock-free NodeBlobCache root directory
     evidence_store: QueryableEvidenceStore | None = None,  # Optional provevi queryable evidence store for lineage
     job_supervisor: JobSupervisor | None = None,  # Optional out-of-process JobSupervisor for Phase 3 jobs
     mlflow_tracking_uri: str | None = None,  # Optional server-approved MLflow tracking URI
@@ -434,6 +443,7 @@ def create_app(
     app.state.broker = broker or AllowAllBroker()
     app.state.catalog_source = catalog_source or EmptyConfig()
     app.state.catalog_cache = catalog_cache
+    app.state.node_cache = node_cache
     app.state.evidence_store = evidence_store
     app.state.job_supervisor = job_supervisor
     app.state.mlflow_tracking_uri = mlflow_tracking_uri
@@ -484,6 +494,7 @@ def _build_app_from_config(cfg: AppConfig) -> FastAPI:
         frontend_dist=cfg.frontend_dist,
         catalog_source=_open_catalog_source(cfg),
         catalog_cache=cfg.catalog_cache,
+        node_cache=cfg.node_cache,
         evidence_store=_open_evidence_store(cfg),
         job_supervisor=_build_job_supervisor(cfg),
         mlflow_tracking_uri=cfg.mlflow_tracking_uri,
