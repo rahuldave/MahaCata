@@ -31,6 +31,8 @@ import contextlib
 import functools
 import hashlib
 import re
+import shutil
+import tempfile
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -70,7 +72,14 @@ from .spec import AgentSpec, RunFile
 from .stagers import LocalBindStager, Stager
 from .telemetry import Telemetry, load_policy
 
-__all__ = ["RunOutcome", "run_agent", "run_file", "run_file_sync"]
+__all__ = [
+    "IsolatedPreflightResult",
+    "RunOutcome",
+    "preflight_isolated_run",
+    "run_agent",
+    "run_file",
+    "run_file_sync",
+]
 
 
 _SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
@@ -239,6 +248,7 @@ async def run_agent(
     image_digest: str | None = None,  # Optional OCI image digest recorded on run_created
     code_dir: str | Path | None = None,  # Optional dev-only local code directory for code+pkg:// worker runs
     execution_id: str | None = None,  # Optional orchestration execution ID propagated to container labels
+    allow_http_loopback: bool = False,  # Operator opt-in allowing http://127.0.0.1 MCP upstreams in BrokerGateway
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -321,6 +331,8 @@ async def run_agent(
         code_pin = code_pin.strip()
     if image_digest is not None:
         image_digest = image_digest.strip()
+    if not isinstance(allow_http_loopback, bool):
+        raise RunSettingError(f"allow_http_loopback must be a bool; got {type(allow_http_loopback).__name__}")
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -373,6 +385,7 @@ async def run_agent(
                 image_digest=image_digest,
                 code_dir=code_dir,
                 execution_id=execution_id,
+                allow_http_loopback=allow_http_loopback,
             )
     finally:
         if tel.routes is not None:
@@ -569,6 +582,315 @@ def _check_policy_surfaces(
                 )
 
 
+@dataclass(frozen=True)
+class IsolatedPreflightResult:
+    """Validated host preflight state produced before leasing secrets or spawning a worker."""
+
+    profile: ProfilePolicy | None  # Compiled governance profile policy, or None
+    profile_pin: str | None  # Effective profile:// pin (including app inheritance)
+    project_uri: str  # Effective project:// URI (explicit or derived from app)
+    app_uri: str  # Effective app:// URI (or empty string)
+    network_mode: str  # Validated container network mode (none, internal, host)
+    runtime: str | None  # Effective runtime (bwrap, sandbox_exec, single_container, none, or None)
+    image: str | None  # Effective container image when runtime == single_container
+    credential_refs: tuple[str, ...]  # Deduplicated credential refs authorized for host-side leasing
+
+
+def preflight_isolated_run(
+    catalog: Catalog,  # Open provcat Catalog resolving profiles, models, code packages, and MCP manifests
+    rf: RunFile,  # Parsed RunFile about to be dispatched to an isolated worker
+    *,
+    mode: str | None = None,  # Optional explicit evidence mode override ("dev" or "strict")
+    bundle_scheme: str | None = None,  # Optional explicit bundle_scheme override
+    project: str | None = None,  # Optional explicit project:// URI override
+    app: str | None = None,  # Optional explicit app:// URI override
+    profile_pin: str | None = None,  # Optional explicit profile:// pin override
+    code_dir: str | Path | None = None,  # Optional local working directory containing code.yaml
+    runtime: str | None = None,  # Optional explicit runtime override
+    surface: str | None = None,  # Optional invocation surface name (cli, web, api, etc.)
+    external_facing: bool = False,  # True when the request originates from an external-facing client
+    resolve_app_metadata: bool = True,  # When True, resolve project/app manifests and validate app runtime
+    inherited_experiment: str | None = None,  # Optional inherited experiment:// URI resolved by the caller
+    lease_model_credentials: bool = True,  # When True, include model:// endpoint credential_ref in results
+    on_profile_visit: Callable[[str], None] | None = None,  # Optional callback authorizing each profile chain hop
+    on_code_source_uri: Callable[[str], None] | None = None,  # Optional callback authorizing code source URIs
+) -> IsolatedPreflightResult:  # Validated profile, runtime, network_mode, image, and authorized credential_refs
+    """Run all host-side policy, code, model, and MCP checks before leasing secrets or spawning a worker."""
+    from provevi.profiles import _check_model_uri_preread
+
+    from .backends.workflow import resolve_workflow_name
+    from .code_pkg import parse_code_manifest, read_code_pkg, resolve_code_pkg_uri
+    from .docker_orchestrator import _validate_network_mode, extract_image_digest
+    from .mcp_gateway import validate_mcp_and_paged_preflight
+    from .models import ModelResolver
+
+    eff_mode = evidence_mode(rf.settings.env, mode)
+    eff_project = project or rf.project
+    eff_app = app or rf.app
+    eff_prof_pin = profile_pin or rf.settings.profile_pin
+    eff_exp = rf.experiment or inherited_experiment
+
+    proj_rec = None
+    app_inst_uri = eff_app or ""
+    if resolve_app_metadata:
+        proj_rec, app_rec, resolved_app_uri = _resolve_project_and_app(catalog, eff_project, eff_app)
+        if resolved_app_uri:
+            app_inst_uri = resolved_app_uri
+        if app_rec is not None:
+            eff_prof_pin = validate_app_runtime(
+                app_rec,
+                env=rf.settings.env,
+                mode=mode,
+                experiment=rf.experiment,
+                project_default_experiment=(proj_rec.project.default_experiment if proj_rec is not None else None),
+                profile_pin=eff_prof_pin,
+                surface=surface,
+            )
+            if eff_exp is None:
+                eff_exp = app_rec.app.default_experiment
+        if eff_exp is None and proj_rec is not None:
+            eff_exp = proj_rec.project.default_experiment
+
+    eff_proj_uri = proj_rec.uri if proj_rec is not None else (eff_project or "")
+    iso_profile = (
+        compile_profile_policy(
+            read_profile_chain(catalog, eff_prof_pin, on_visit=on_profile_visit), profile_pin=eff_prof_pin
+        )
+        if eff_prof_pin
+        else None
+    )
+
+    raw_net = rf.agent.settings.get("network_mode", "none")
+    if not isinstance(raw_net, str) or not raw_net.strip():
+        raise RunSettingError(f"agent.settings['network_mode'] must be a non-empty string, got {raw_net!r}")
+    eff_net = _validate_network_mode(raw_net, profile=iso_profile)
+    if eff_mode == "strict" and eff_net != "none" and iso_profile is None:
+        raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
+
+    code_pkg_uri = resolve_code_pkg_uri(
+        rf.agent.backend,
+        rf.agent.model,
+        rf.agent.settings,
+        has_code_dir=(code_dir is not None),
+    )
+
+    if iso_profile is not None:
+        iso_profile.check_backend(rf.agent.backend)
+        iso_profile.check_limits(rf.agent.limits)
+        iso_profile.check_network_mode(eff_net)
+        _check_policy_surfaces([iso_profile], surface, external_facing=external_facing)
+        for tool_name in rf.agent.tools:
+            iso_profile.check_tool(tool_name)
+        eff_bundle = bundle_scheme if bundle_scheme is not None else rf.settings.bundle_scheme
+        if iso_profile.bundle_required and eff_bundle is None:
+            raise RunSettingError("profile policy requires a catalog bundle_scheme")
+        for inp in rf.agent.inputs:
+            iso_profile.check_uri_scheme(parse(inp.uri).scheme)
+        for skill_uri in rf.agent.skills:
+            iso_profile.check_uri_scheme(parse(skill_uri).scheme)
+        for prompt_val in (rf.agent.instructions, rf.agent.prompt):
+            if isinstance(prompt_val, str) and prompt_val.startswith("prompt://"):
+                iso_profile.check_uri_scheme("prompt")
+        if eff_proj_uri or eff_project is not None or eff_app is not None:
+            iso_profile.check_uri_scheme("project")
+        if app_inst_uri or eff_app is not None:
+            iso_profile.check_uri_scheme("app")
+        if eff_exp is not None:
+            iso_profile.check_uri_scheme(parse(eff_exp).scheme)
+            if (
+                eff_project is None
+                and eff_app is None
+                and rf.experiment is None
+                and catalog.resolver.handles("experiment")
+            ):
+                iso_profile.check_uri_scheme("project")
+        elif catalog.resolver.handles("experiment"):
+            iso_profile.check_uri_scheme("project")
+            iso_profile.check_uri_scheme("experiment")
+        if code_pkg_uri is not None:
+            iso_profile.check_uri_scheme(parse(code_pkg_uri).scheme)
+        if rf.agent.model.startswith("model://"):
+            iso_profile.check_uri_scheme("model")
+
+    norm_rt = _normalize_runtime_name(runtime)
+    settings_rt = _parse_settings_runtime(rf.agent.settings)
+    eff_rt: str | None = norm_rt or settings_rt
+    eff_image: str | None = None
+    if code_dir is not None and eff_mode == "strict":
+        raise RunSettingError("dirty local --code-dir execution is forbidden in strict mode")
+    if code_pkg_uri is not None:
+        if iso_profile is not None:
+            iso_profile.check_code_pkg(code_pkg_uri, dirty=(code_dir is not None))
+        resolved_cm = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
+        eff_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=norm_rt, mode=eff_mode)
+        if eff_rt == "single_container" and resolved_cm.container is not None:
+            eff_image = resolved_cm.container.image
+            if eff_mode == "strict" and extract_image_digest(eff_image) is None:
+                raise RunSettingError(
+                    f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); got {eff_image!r}"
+                )
+        need_src_read = (
+            eff_rt != "single_container"
+            or resolved_cm.container is None
+            or resolved_cm.container.attestation == "mounted_source"
+        )
+        if need_src_read:
+            src_repo_uri = resolved_cm.source.repo
+            src_pinned_uri = resolved_cm.source.pinned_source_uri()
+            if iso_profile is not None:
+                iso_profile.check_uri_scheme(parse(src_repo_uri).scheme)
+            if on_code_source_uri is not None:
+                for src_u in dict.fromkeys((src_repo_uri, src_pinned_uri)):
+                    on_code_source_uri(src_u)
+        if eff_mode == "strict" and eff_rt in ("bwrap", "sandbox_exec", "none"):
+            if eff_rt == "none":
+                raise RunSettingError("sandbox='none' is dev-only and forbidden in strict mode")
+            if iso_profile is None or eff_rt not in iso_profile.allowed_runtimes:
+                raise RunSettingError(
+                    f"local_uv runtime ({eff_rt!r}) is not allowed in strict mode without explicit "
+                    "profile execution.allowed_runtimes; use a digest-pinned container runtime"
+                )
+        if iso_profile is not None:
+            iso_profile.check_code_pkg(
+                resolved_cm.pinned_uri,
+                dirty=(code_dir is not None),
+                runtime=eff_rt,
+                image=resolved_cm.container.image if resolved_cm.container is not None else None,
+            )
+    elif code_dir is not None:
+        if iso_profile is not None:
+            iso_profile.check_code_pkg(None, dirty=True)
+        resolved_code_dir = Path(code_dir).expanduser().resolve()
+        manifest_path = resolved_code_dir / "code.yaml"
+        if not manifest_path.is_file():
+            raise RunSettingError(f"code directory {resolved_code_dir} has no code.yaml manifest")
+        import yaml as _yaml
+
+        try:
+            raw_manifest_bytes = manifest_path.read_bytes()
+            raw_manifest_doc = _yaml.safe_load(raw_manifest_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, _yaml.YAMLError) as exc:
+            raise RunSettingError(f"invalid code.yaml in {resolved_code_dir}: {exc}") from exc
+        resolved_cm = parse_code_manifest(
+            raw_manifest_doc,
+            sha256=hashlib.sha256(raw_manifest_bytes).hexdigest(),
+        )
+        eff_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=norm_rt, mode=eff_mode)
+        if eff_rt == "single_container" and resolved_cm.container is not None:
+            eff_image = resolved_cm.container.image
+        if iso_profile is not None:
+            iso_profile.check_code_pkg(
+                None,
+                dirty=True,
+                runtime=eff_rt,
+                image=resolved_cm.container.image if resolved_cm.container is not None else None,
+            )
+    else:
+        if norm_rt == "single_container" or settings_rt == "single_container":
+            raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
+        if iso_profile is not None and eff_rt is not None:
+            iso_profile.check_code_pkg(runtime=eff_rt)
+
+    model_cred_refs: list[str] = []
+    if code_pkg_uri is None and code_dir is None and rf.agent.backend == "workflow":
+        if rf.agent.model.startswith("model://"):
+            if "workflow" in rf.agent.settings:
+                raise RunSettingError("workflow backend: settings['workflow'] cannot override a cataloged model:// URI")
+        else:
+            wf_name = resolve_workflow_name(rf.agent)
+            if iso_profile is not None:
+                iso_profile.check_model(f"workflow:{wf_name}", resolved_model_id=wf_name)
+
+    if rf.agent.model.startswith("model://"):
+        if iso_profile is not None:
+            _check_model_uri_preread(iso_profile, rf.agent.model)
+        if lease_model_credentials or iso_profile is not None or rf.agent.backend == "workflow":
+            m_manifest = ModelResolver().resolve_model(
+                catalog,
+                rf.agent.model,
+                env=rf.settings.env,
+                mode=eff_mode,
+            )
+            if m_manifest is not None:
+                if rf.agent.backend == "workflow":
+                    if m_manifest.backend != "workflow":
+                        raise RunSettingError(
+                            f"model {rf.agent.model!r} targets backend {m_manifest.backend!r}, not 'workflow'"
+                        )
+                    wf_name = resolve_workflow_name(replace(rf.agent, model=m_manifest.backend_model_id("workflow")))
+                    if iso_profile is not None:
+                        iso_profile.check_model(
+                            f"workflow:{wf_name}",
+                            resolved_model_id=wf_name,
+                            pinned_model_uri=m_manifest.pinned_uri,
+                        )
+                elif iso_profile is not None:
+                    iso_profile.check_model(
+                        rf.agent.model,
+                        resolved_model_id=m_manifest.backend_model_id(rf.agent.backend),
+                        pinned_model_uri=m_manifest.pinned_uri,
+                    )
+                if lease_model_credentials and m_manifest.endpoint.credential_ref:
+                    model_cred_refs.append(m_manifest.endpoint.credential_ref)
+    elif code_pkg_uri is None and code_dir is None and rf.agent.backend != "workflow":
+        if iso_profile is not None:
+            iso_profile.check_model(rf.agent.model)
+
+    mcp_cred_refs = (
+        validate_mcp_and_paged_preflight(
+            catalog,
+            mcp_servers=rf.agent.mcp_servers,
+            provcat_ro_prefixes=rf.agent.provcat_ro_prefixes,
+            org=rf.settings.org,
+            domain=rf.settings.domain,
+            env=rf.settings.env,
+            strict=(eff_mode == "strict"),
+            profile=iso_profile,
+            project_uri=eff_proj_uri,
+            app_uri=app_inst_uri,
+            profile_pin=eff_prof_pin or "",
+            allow=rf.settings.allow,
+        )
+        if (rf.agent.mcp_servers or rf.agent.provcat_ro_prefixes)
+        else []
+    )
+
+    return IsolatedPreflightResult(
+        profile=iso_profile,
+        profile_pin=eff_prof_pin,
+        project_uri=eff_proj_uri,
+        app_uri=app_inst_uri,
+        network_mode=eff_net,
+        runtime=eff_rt,
+        image=eff_image,
+        credential_refs=tuple(dict.fromkeys([*model_cred_refs, *mcp_cred_refs])),
+    )
+
+
+def _mcp_and_paged_allow(
+    agent: AgentSpec,  # AgentSpec declaring optional mcp_servers and provcat_ro_prefixes
+    org: str,  # Run org segment
+    domain: str,  # Run domain segment
+    env: str,  # Run env segment
+) -> list[str]:  # Broker allow-list entries for MCP manifests and provcat-ro prefixes
+    """Build default broker allow-list entries for declared mcp_servers and provcat_ro_prefixes."""
+    out: list[str] = []
+    for uri in agent.mcp_servers:
+        clean_mcp = uri[:-1] if uri.endswith("/") and not uri.endswith("://") else uri
+        out.extend(_own_resource_uri(clean_mcp))
+    if agent.provcat_ro_prefixes:
+        out.append(f"mcp://{org}/{domain}/{env}/provcat-ro")
+        for pref in agent.provcat_ro_prefixes:
+            if pref.endswith("://"):
+                out.append(pref)
+            else:
+                clean = pref.rstrip("/")
+                if clean:
+                    out.append(clean)
+                    out.append(clean + "/")
+    return out
+
+
 async def _run_agent(
     agent: AgentSpec,
     tel: Telemetry,
@@ -609,6 +931,7 @@ async def _run_agent(
     image_digest: str | None = None,
     code_dir: str | Path | None = None,
     execution_id: str | None = None,
+    allow_http_loopback: bool = False,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -642,7 +965,13 @@ async def _run_agent(
 
     broker_is_default = broker is None
     if broker is None:
-        use_resource_broker = profile is not None or profile_pin is not None or secrets_manager is not None
+        use_resource_broker = (
+            profile is not None
+            or profile_pin is not None
+            or secrets_manager is not None
+            or bool(agent.mcp_servers)
+            or bool(agent.provcat_ro_prefixes)
+        )
         input_allow = (
             [u for i in agent.inputs for u in _own_resource_uri(i.uri)]
             if use_resource_broker
@@ -655,6 +984,7 @@ async def _run_agent(
             list(allow or [])
             + input_allow
             + skill_allow
+            + _mcp_and_paged_allow(agent, org, domain, env)
             + _own_experiment(experiment)
             + _own_resource_uri(profile_pin)
             + _own_resource_uri(project)
@@ -748,6 +1078,7 @@ async def _run_agent(
                     list(allow or [])
                     + [u for i in agent.inputs for u in _own_resource_uri(i.uri)]
                     + [u for s in agent.skills for u in _own_resource_uri(s)]
+                    + _mcp_and_paged_allow(agent, org, domain, env)
                     + _own_experiment(experiment)
                     + _own_resource_uri(profile_pin)
                     + _own_resource_uri(project)
@@ -821,6 +1152,15 @@ async def _run_agent(
                 try:
                     pol.check_backend(agent.backend)
                     pol.check_limits(agent.limits)
+                    if (
+                        project is not None
+                        or project_record is not None
+                        or app is not None
+                        or app_instance_uri is not None
+                    ):
+                        pol.check_uri_scheme("project")
+                    if app is not None or app_instance_uri is not None:
+                        pol.check_uri_scheme("app")
                 except ProveviError as e:
                     raise RunSettingError(str(e)) from e
             try:
@@ -1275,6 +1615,16 @@ async def _run_agent(
                 session_id=session_id,
                 parent_run=parent_run,
                 execution_id=execution_id,
+                catalog=catalog,
+                org=org,
+                domain=domain,
+                env=env,
+                eff_mode=eff_mode,
+                project_uri=(project_record.uri if project_record is not None else (project or "")),
+                app_uri=app_instance_uri or app or "",
+                profile_pin_str=lineage.get("profile_pin") or profile_pin or "",
+                experiment_pin_str=lineage.get("experiment_pin") or "",
+                allow_http_loopback=allow_http_loopback,
             )
             if error is not None:
                 root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
@@ -1531,13 +1881,27 @@ async def _steps(
     session_id: str | None = None,
     parent_run: str | None = None,
     execution_id: str | None = None,
+    catalog: Catalog | None = None,
+    org: str = "",
+    domain: str = "",
+    env: str = "",
+    eff_mode: str = "lenient",
+    project_uri: str = "",
+    app_uri: str = "",
+    profile_pin_str: str = "",
+    experiment_pin_str: str = "",
+    allow_http_loopback: bool = False,
 ) -> tuple[RunOutcome, BaseException | None]:
-    """Run staging, backend execution, verification, output collection, and run sealing."""
+    """Run staging, optional BrokerGateway/provcat-ro setup, backend execution, verification and sealing."""
     stager = stager or LocalBindStager()
     outcome = RunOutcome(ctx.run_id, "failed", ctx.folder, Bundle(ctx.folder))
     error = None
     run = None
     cancelled = False
+    gw: Any = None
+    ro_handler: Any = None
+    gw_exec_id: str | None = None
+    short_sock_dir: Path | None = None
     try:
         if cancelled_opening:  # the cancel came while the run opened; the run is only sealed
             raise asyncio.CancelledError
@@ -1546,7 +1910,11 @@ async def _steps(
         # Fetching, staging, checking and sealing block, so each runs in a thread.
         snapshots = await _off_loop(_snapshots, ctx, agent)
         skill_snapshots = await _off_loop(_skill_snapshots, ctx, agent)
+        needs_paged = bool(agent.provcat_ro_prefixes)
+        needs_gateway = bool(agent.mcp_servers or needs_paged)
         run = await _off_loop(stager.stage, ctx, snapshots)
+        if needs_paged and run.paged_dir is None:
+            await _off_loop(stager.prepare_paged_dir, ctx, run)
         if lease_env:
             run.env.update(lease_env)
         if code_manifest is not None:
@@ -1561,7 +1929,128 @@ async def _steps(
         run.execution_id = execution_id
         if skill_snapshots:
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
-        outcome.result = await backend.run(ctx, agent, run)
+        if needs_gateway:
+            if catalog is None:
+                raise RunSettingError("mcp_servers or provcat_ro_prefixes requires a catalog")
+            from provcat import read_mcp, validate_mcp_uri
+
+            from .mcp_gateway import BrokerGateway, BrokerGatewayServer, ProvenanceContext
+            from .provcat_mcp import PROVCAT_RO_BUILTIN_NAME, ProvcatReadOnlyMcp, default_provcat_ro_manifest
+
+            ro_uri = f"mcp://{org}/{domain}/{env}/{PROVCAT_RO_BUILTIN_NAME}"
+            seen_mcp_canon: set[str] = set()
+            servers_map: dict[str, Any] = {}
+            for mcp_uri in agent.mcp_servers:
+                canon_folder, _ = validate_mcp_uri(mcp_uri)
+                srv_seg = canon_folder.rsplit("/", 1)[-1]
+                if needs_paged and srv_seg == PROVCAT_RO_BUILTIN_NAME:
+                    raise RunSettingError(
+                        f"mcp_servers cannot declare {PROVCAT_RO_BUILTIN_NAME!r} when provcat_ro_prefixes is set"
+                    )
+                if canon_folder in seen_mcp_canon:
+                    raise RunSettingError(f"duplicate MCP server URI {canon_folder!r} in agent.mcp_servers")
+                seen_mcp_canon.add(canon_folder)
+                # Authorize BEFORE reading mcp.yaml from the catalog (fail-closed pre-read invariant).
+                # Use mode="retrieval" here so read-only MCP services pass under db_read_only=True;
+                # register_session enforces the manifest's actual read_only vs mutating mode afterwards.
+                mcp_grant = await _off_loop(
+                    functools.partial(
+                        ctx.broker.authorize_mcp,
+                        ctx,
+                        mcp_uri,
+                        mode="retrieval",
+                        purpose=f"{agent.name}:mcp_read",
+                    )
+                )
+                if not mcp_grant.granted:
+                    await _off_loop(
+                        functools.partial(ctx.broker.record, ctx, mcp_grant, purpose=f"{agent.name}:mcp_read")
+                    )
+                manifest = await _off_loop(functools.partial(read_mcp, catalog, mcp_uri, strict=(eff_mode == "strict")))
+                if needs_paged and (
+                    manifest.name == PROVCAT_RO_BUILTIN_NAME or manifest.builtin == PROVCAT_RO_BUILTIN_NAME
+                ):
+                    raise RunSettingError(
+                        f"MCP manifest {mcp_uri!r} cannot claim built-in {PROVCAT_RO_BUILTIN_NAME!r} "
+                        "when provcat_ro_prefixes is set"
+                    )
+                servers_map[mcp_uri] = manifest
+            gw_exec_id = execution_id or f"run-{ctx.run_id}"
+            builtin_handlers: dict[str, Any] = {}
+            if needs_paged:
+                if run.paged_dir is None:
+                    raise RunSettingError("provcat_ro_prefixes requires a stager that creates paged_dir")
+                ro_grant = await _off_loop(
+                    functools.partial(
+                        ctx.broker.authorize_mcp,
+                        ctx,
+                        ro_uri,
+                        mode="retrieval",
+                        purpose=f"{agent.name}:provcat_ro",
+                    )
+                )
+                if not ro_grant.granted:
+                    await _off_loop(
+                        functools.partial(ctx.broker.record, ctx, ro_grant, purpose=f"{agent.name}:provcat_ro")
+                    )
+                ro_handler = ProvcatReadOnlyMcp(
+                    catalog,
+                    paged_dirs={gw_exec_id: run.paged_dir},
+                    allowed_uri_prefixes=tuple(agent.provcat_ro_prefixes),
+                )
+                builtin_handlers[PROVCAT_RO_BUILTIN_NAME] = ro_handler
+                servers_map[ro_uri] = default_provcat_ro_manifest()
+            await _off_loop(stager.stage_tools_bin, ctx, run)
+            gw = BrokerGateway(
+                allow_http_loopback=allow_http_loopback,
+                builtin_handlers=builtin_handlers,
+            )
+            prov_ctx = ProvenanceContext(
+                parent_run=ctx.run_id,
+                experiment_pin=experiment_pin_str,
+                app_uri=app_uri,
+                project_uri=project_uri,
+                profile_pin=profile_pin_str,
+            )
+            session = await _off_loop(
+                functools.partial(
+                    gw.register_session,
+                    gw_exec_id,
+                    ctx,
+                    ctx.broker,
+                    servers_map,
+                    secrets_manager=ctx.broker.secrets_manager,
+                    provenance=prov_ctx,
+                )
+            )
+            if len(session.servers) < len(servers_map):
+                expected_keys = {u.split("?", 1)[0].rstrip("/") for u in servers_map}
+                denied_uris = sorted(expected_keys - set(session.servers.keys())) or sorted(expected_keys)
+                denied_uri = denied_uris[0]
+                raise AccessDenied(
+                    Grant(
+                        id="mcp-session-denied",
+                        uri=denied_uri,
+                        mode="api",
+                        decision="deny",
+                        reason=f"MCP server(s) denied by policy or caller ACL: {', '.join(denied_uris)}",
+                        expires_at=None,
+                        policy="broker_gateway",
+                    )
+                )
+            short_sock_dir = Path(tempfile.mkdtemp(prefix="mc-gw-", dir="/tmp"))
+            sock_path = short_sock_dir / "broker.sock"
+            run.broker_socket_path = sock_path
+            run.broker_token = session.bearer_token
+            run.execution_id = gw_exec_id
+            gw_server = BrokerGatewayServer(gw, unix_socket=sock_path)
+            try:
+                await _off_loop(gw_server.start)
+                outcome.result = await backend.run(ctx, agent, run)
+            finally:
+                await _in_thread(gw_server.close)
+        else:
+            outcome.result = await backend.run(ctx, agent, run)
         if ctx.telemetry is not None:
             await _off_loop(ctx.telemetry.end)  # the full scan; a strict run with a problem fails here
         await _off_loop(stager.verify_inputs, ctx, run)
@@ -1583,6 +2072,19 @@ async def _steps(
             cancelled = cancelled or cancelled_collecting
             if not collected.exception():
                 outcome.artifacts = collected.result()
+    finally:
+        if gw is not None and gw_exec_id is not None:
+            try:
+                gw.unregister_session(gw_exec_id)
+            except Exception:
+                pass
+        if ro_handler is not None and gw_exec_id is not None:
+            try:
+                ro_handler.unbind_paged_dir(gw_exec_id)
+            except Exception:
+                pass
+        if short_sock_dir is not None:
+            shutil.rmtree(short_sock_dir, ignore_errors=True)
     sealed, cancelled_sealing = await _in_thread(ctx.finish, error)
     outcome.bundle = sealed.result()
     outcome.status = ctx.status

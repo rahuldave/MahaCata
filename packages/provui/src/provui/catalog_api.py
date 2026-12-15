@@ -350,8 +350,20 @@ def _open_catalog(request: Request, principal: Principal, *, tenant: str | None 
     """Load the tenant or admin view and open a fresh Catalog without PROVCAT_TENANT drift."""
     source: ConfigSource = request.app.state.catalog_source
     cache_root: Path | None = request.app.state.catalog_cache
+    node_cache_root: Path | None = getattr(request.app.state, "node_cache", None)
     loaded_view = source.load(tenant)
-    cat = Catalog(loaded_view, cache_root=cache_root, tenant=tenant, app="provui", principal=principal.actor)
+    if node_cache_root is not None:
+        from provcat import NodeBlobCache
+
+        cat = Catalog(
+            loaded_view,
+            cache=NodeBlobCache(node_cache_root),
+            tenant=tenant,
+            app="provui",
+            principal=principal.actor,
+        )
+    else:
+        cat = Catalog(loaded_view, cache_root=cache_root, tenant=tenant, app="provui", principal=principal.actor)
     return cat, loaded_view
 
 

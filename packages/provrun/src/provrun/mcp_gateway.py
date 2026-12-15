@@ -19,6 +19,7 @@ import ipaddress
 import json
 import math
 import os
+import re
 import secrets
 import selectors
 import socket
@@ -63,7 +64,9 @@ __all__ = [
     "McpGatewayError",
     "ProvenanceContext",
     "TcpToUdsRelay",
+    "collect_mcp_credential_refs",
     "sign_provenance_headers",
+    "validate_mcp_and_paged_preflight",
     "verify_provenance_headers",
 ]
 
@@ -1713,3 +1716,113 @@ class TcpToUdsRelay:
     def __exit__(self, *_exc: object) -> None:
         """Stop the relay when leaving a context block."""
         self.close()
+
+
+def collect_mcp_credential_refs(
+    catalog: Any,  # Open provcat Catalog resolving mcp:// manifests
+    mcp_uris: Sequence[str],  # Logical or pinned mcp:// URIs referenced by a run
+    *,
+    strict: bool = False,  # When True, require commit/version-pinned mcp.yaml manifests
+) -> list[str]:  # Deduplicated ordered list of credential_ref strings for SecretsManager leasing
+    """Return all ``auth.credential_ref`` references declared by ``mcp_uris``."""
+    from provcat import read_mcp
+
+    refs: list[str] = []
+    seen: set[str] = set()
+    for uri in mcp_uris:
+        if not isinstance(uri, str) or not uri.startswith("mcp://"):
+            continue
+        manifest = read_mcp(catalog, uri, strict=strict)
+        ref = manifest.auth.credential_ref if manifest.auth is not None else None
+        if isinstance(ref, str) and ref.strip() and ref not in seen:
+            seen.add(ref)
+            refs.append(ref)
+    return refs
+
+
+def validate_mcp_and_paged_preflight(
+    catalog: Any,  # Open provcat Catalog resolving mcp:// manifests
+    *,
+    mcp_servers: Sequence[str],  # Requested mcp:// URIs from AgentSpec.mcp_servers
+    provcat_ro_prefixes: Sequence[str],  # Requested provcat-ro read-only URI prefixes
+    org: str,  # Run org segment
+    domain: str,  # Run domain segment
+    env: str,  # Run env segment
+    strict: bool = False,  # When True, require pinned commit/version on each mcp.yaml
+    profile: Any = None,  # Optional compiled ProfilePolicy enforced before reading manifests
+    project_uri: str = "",  # Caller project:// URI for allowed_callers ACL checks
+    app_uri: str = "",  # Caller app:// URI for allowed_callers ACL checks
+    profile_pin: str = "",  # Caller profile:// pin for allowed_callers ACL checks
+    allow: Sequence[str] = (),  # Optional explicit run.allow entries permitting moving selectors
+) -> list[str]:  # Deduplicated auth.credential_ref list for validated MCP manifests
+    """Validate ``mcp_servers`` and ``provcat_ro_prefixes`` against policy before leasing credentials."""
+    from provcat import parse as parse_uri
+    from provcat import read_mcp, validate_mcp_uri
+    from provevi import ProveviError
+
+    from .provcat_mcp import PROVCAT_RO_BUILTIN_NAME
+
+    has_paged = bool(provcat_ro_prefixes)
+    if has_paged and profile is not None:
+        ro_uri = f"mcp://{org}/{domain}/{env}/{PROVCAT_RO_BUILTIN_NAME}"
+        profile.check_uri_scheme("mcp", mcp_server=PROVCAT_RO_BUILTIN_NAME, mcp_uri=ro_uri)
+        for pref in provcat_ro_prefixes:
+            parsed_pref = parse_uri(pref)
+            profile.check_uri_scheme(parsed_pref.scheme)
+
+    prov_ctx = ProvenanceContext(
+        parent_run="preflight",
+        project_uri=project_uri,
+        app_uri=app_uri,
+        profile_pin=profile_pin,
+    )
+    allow_set = set(allow)
+    commit_re = re.compile(r"^[0-9a-f]{7,64}\Z")
+    seen_canon: set[str] = set()
+    cred_refs: list[str] = []
+    seen_refs: set[str] = set()
+    for raw_uri in mcp_servers:
+        parsed_raw = parse_uri(raw_uri)
+        if parsed_raw.scheme != "mcp" or not parsed_raw.authority or len(parsed_raw.segments) != 3:
+            raise ProveviError(f"MCP URI {raw_uri!r} must use exact 4-segment mcp://org/domain/env/name shape")
+        sel = parsed_raw.selector
+        if sel is not None and raw_uri not in allow_set:
+            valid_pin = (sel.kind == "commit" and bool(commit_re.fullmatch(sel.value))) or (
+                sel.kind == "version" and bool(sel.value)
+            )
+            if not valid_pin:
+                raise ProveviError(
+                    f"MCP URI {raw_uri!r} carries a moving selector (?at={sel.kind}:{sel.value}); "
+                    "pin by commit/version or list it explicitly in run.allow"
+                )
+        canon_folder, _ = validate_mcp_uri(raw_uri)
+        parsed = parse_uri(canon_folder)
+        uri_org = parsed.authority
+        uri_env = parsed.segments[1]
+        srv_name = parsed.segments[2]
+        if uri_org != org or uri_env != env:
+            raise ProveviError(f"MCP URI {raw_uri!r} does not match run scope org={org!r} env={env!r}")
+        if has_paged and srv_name == PROVCAT_RO_BUILTIN_NAME:
+            raise ProveviError(
+                f"mcp_servers cannot declare {PROVCAT_RO_BUILTIN_NAME!r} when provcat_ro_prefixes is set"
+            )
+        if canon_folder in seen_canon:
+            raise ProveviError(f"duplicate MCP server URI {canon_folder!r} in agent.mcp_servers")
+        seen_canon.add(canon_folder)
+        if profile is not None:
+            profile.check_uri_scheme("mcp", mcp_server=srv_name, mcp_uri=canon_folder)
+        manifest = read_mcp(catalog, raw_uri, strict=strict)
+        if has_paged and (manifest.name == PROVCAT_RO_BUILTIN_NAME or manifest.builtin == PROVCAT_RO_BUILTIN_NAME):
+            raise ProveviError(
+                f"MCP manifest {raw_uri!r} cannot claim built-in {PROVCAT_RO_BUILTIN_NAME!r} "
+                "when provcat_ro_prefixes is set"
+            )
+        if profile is not None and profile.db_read_only and not manifest.policy.read_only:
+            raise ProveviError(f"profile policy requires read-only MCP services; {manifest.name!r} has read_only=false")
+        if manifest.policy.allowed_callers and not _caller_matches(manifest.policy.allowed_callers, prov_ctx):
+            raise ProveviError(f"caller is not permitted by allowed_callers on MCP server {manifest.name!r}")
+        ref = manifest.auth.credential_ref if manifest.auth is not None else None
+        if isinstance(ref, str) and ref.strip() and ref not in seen_refs:
+            seen_refs.add(ref)
+            cred_refs.append(ref)
+    return cred_refs

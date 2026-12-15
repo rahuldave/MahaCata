@@ -951,11 +951,13 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if rf.settings.store is not None:
             raise HTTPException(status_code=400, detail="run.store cannot be overridden via the web API")
 
-        # Validate mock_response compatibility so pydantic-ai / tool runs never fail silently in worker.
-        if payload.mock_response is not None and (rf.agent.backend != "litellm" or rf.agent.tools):
+        # Validate mock_response compatibility so pydantic-ai / tool / MCP runs never fail silently in worker.
+        if payload.mock_response is not None and (
+            rf.agent.backend != "litellm" or rf.agent.tools or rf.agent.mcp_servers
+        ):
             raise HTTPException(
                 status_code=400,
-                detail="mock_response is only supported with the litellm backend and no tools",
+                detail="mock_response is only supported with the litellm backend and no tools or mcp_servers",
             )
 
         # Enforce policy narrowing (never lets a run file widen the server's TelemetryPolicy).
@@ -1074,6 +1076,10 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             if isinstance(field_val, str) and "://" in field_val:
                 asset_uris.append(field_val)
         asset_uris.extend(rf.agent.skills)
+        asset_uris.extend(rf.agent.mcp_servers)
+        asset_uris.extend(rf.agent.provcat_ro_prefixes)
+        if rf.agent.provcat_ro_prefixes:
+            checked_resources.append(f"mcp://{rf.settings.org}/{rf.settings.domain}/{rf.settings.env}/provcat-ro")
         if eff_profile_pin:
             prof_folder, _, prof_file_base = _manifest_folder_and_file_uris(eff_profile_pin, "profile.yaml")
             for p_res in dict.fromkeys((prof_folder, prof_file_base)):
@@ -1088,7 +1094,8 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             asset_uris.append(eff_exp)
         preflight_grants: list[dict[str, Any]] = []
         for res_uri in checked_resources:
-            canon_res = _canonical_uri_str(res_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(res_uri)
+            base_res = _canonical_uri_str(res_uri).split("?", 1)[0]
+            canon_res = base_res if base_res.endswith("://") else (base_res.rstrip("/") or base_res)
             item_grant = broker.decide_action(
                 ActionRequest(principal=principal, action="run.create", resource=canon_res)
             )
@@ -1096,7 +1103,8 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 raise AccessForbiddenError(item_grant)
             preflight_grants.append({"resource": res_uri, "decision": item_grant.decision, "policy": item_grant.policy})
         for asset_uri in asset_uris:
-            canon_asset = _canonical_uri_str(asset_uri).split("?", 1)[0].rstrip("/") or _canonical_uri_str(asset_uri)
+            base_asset = _canonical_uri_str(asset_uri).split("?", 1)[0]
+            canon_asset = base_asset if base_asset.endswith("://") else (base_asset.rstrip("/") or base_asset)
             read_grant = broker.decide_action(
                 ActionRequest(principal=principal, action="catalog.read", resource=canon_asset)
             )
@@ -1110,7 +1118,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 except ProvuiError as exc:
                     raise HTTPException(status_code=403, detail=str(exc)) from None
             try:
-                _assert_run_file_confined(cat, rf, inherited_exp=inherited_exp)
+                _assert_run_file_confined(cat, rf, inherited_exp=inherited_exp, read_code_manifests=False)
                 if eff_profile_pin:
                     prof_folder, prof_file_sel, prof_file_base = _manifest_folder_and_file_uris(
                         eff_profile_pin, "profile.yaml"
@@ -1119,191 +1127,58 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                         _assert_uri_confined(cat, p_uri)
             except ProvuiError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from None
-            from provrun.code_pkg import read_code_pkg, resolve_code_pkg_uri
-            from provrun.context import evidence_mode as _evidence_mode
-            from provrun.docker_orchestrator import _validate_network_mode, extract_image_digest
-            from provrun.runner import _parse_settings_runtime, _select_code_runtime
+            from provrun.runner import preflight_isolated_run
 
-            code_pkg_uri = resolve_code_pkg_uri(rf.agent.backend, rf.agent.model, rf.agent.settings)
-            eff_run_mode = _evidence_mode(rf.settings.env, None)
-            req_rt = _parse_settings_runtime(rf.agent.settings)
-            raw_net_mode = rf.agent.settings.get("network_mode", "none")
-            if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"agent.settings['network_mode'] must be a non-empty string, got {raw_net_mode!r}",
-                )
-            eff_net_mode = _validate_network_mode(raw_net_mode)
-            if eff_run_mode == "strict" and eff_net_mode != "none" and eff_profile_pin is None:
-                raise HTTPException(
-                    status_code=400,
-                    detail="strict mode requires a governance profile allowing network_mode != 'none'",
-                )
-            resolved_cm = None
-            eff_code_rt: str | None = req_rt
-            if code_pkg_uri is not None:
-                resolved_cm = read_code_pkg(cat, code_pkg_uri, mode=eff_run_mode)
-                eff_code_rt = _select_code_runtime(
-                    resolved_cm, rf.agent.settings, explicit_runtime=req_rt, mode=eff_run_mode
-                )
-                if eff_code_rt == "single_container" and eff_run_mode == "strict":
-                    assert resolved_cm.container is not None
-                    if extract_image_digest(resolved_cm.container.image) is None:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=(
-                                "strict mode requires a SHA-256 digest-pinned container image (@sha256:...); "
-                                f"got {resolved_cm.container.image!r}"
-                            ),
-                        )
-                need_src_read = (
-                    eff_code_rt != "single_container"
-                    or resolved_cm.container is None
-                    or resolved_cm.container.attestation == "mounted_source"
-                )
-                if need_src_read:
-                    src_repo_uri = resolved_cm.source.repo
-                    src_pinned_uri = resolved_cm.source.pinned_source_uri()
-                    for src_u in dict.fromkeys((src_repo_uri, src_pinned_uri)):
-                        canon_src = _canonical_uri_str(src_u).split("?", 1)[0].rstrip("/") or _canonical_uri_str(src_u)
-                        src_grant = broker.decide_action(
-                            ActionRequest(principal=principal, action="catalog.read", resource=canon_src)
-                        )
-                        if not src_grant.granted:
-                            raise AccessForbiddenError(src_grant)
-                        try:
-                            _assert_uri_confined(cat, src_u)
-                        except ProvuiError as exc:
-                            raise HTTPException(status_code=403, detail=str(exc)) from None
-                if eff_run_mode == "strict" and eff_code_rt in ("bwrap", "sandbox_exec", "none"):
-                    if eff_code_rt == "none":
-                        raise HTTPException(
-                            status_code=400,
-                            detail="sandbox='none' is dev-only and forbidden in strict mode",
-                        )
-                    if eff_profile_pin is None:
-                        raise HTTPException(
-                            status_code=400,
-                            detail=(
-                                f"local_uv runtime ({eff_code_rt!r}) is not allowed in strict mode without explicit "
-                                "profile execution.allowed_runtimes; use a digest-pinned container runtime"
-                            ),
-                        )
-            elif req_rt == "single_container":
-                raise HTTPException(
-                    status_code=400,
-                    detail="runtime='single_container' requires a code+pkg:// manifest",
-                )
-            elif rf.agent.backend == "workflow":
-                if rf.agent.model.startswith("model://"):
-                    if "workflow" in rf.agent.settings:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="workflow backend: settings['workflow'] cannot override a cataloged model:// URI",
-                        )
-                else:
-                    from provrun.backends.workflow import resolve_workflow_name
-
-                    resolve_workflow_name(rf.agent)
-            if eff_profile_pin:
-                from provevi.profiles import compile_profile_policy, read_profile_chain
-                from provrun.runner import _check_policy_surfaces
-
-                def _check_profile_hop(hop_uri: str) -> None:
-                    """Authorize and confine every ancestor profile URI (folder and profile.yaml) before reading."""
-                    h_folder, h_file_sel, h_file_base = _manifest_folder_and_file_uris(hop_uri, "profile.yaml")
-                    for res_u in dict.fromkeys(
-                        (
-                            h_folder.split("?", 1)[0].rstrip("/"),
-                            h_file_base.split("?", 1)[0].rstrip("/"),
-                        )
-                    ):
-                        hop_grant = broker.decide_action(
-                            ActionRequest(principal=principal, action="catalog.read", resource=res_u)
-                        )
-                        if not hop_grant.granted:
-                            raise AccessForbiddenError(hop_grant)
-                    for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
-                        try:
-                            _assert_uri_confined(cat, h_u)
-                        except ProvuiError as exc:
-                            raise HTTPException(status_code=403, detail=str(exc)) from None
-
-                pol = compile_profile_policy(
-                    read_profile_chain(cat, eff_profile_pin, on_visit=_check_profile_hop),
-                    profile_pin=eff_profile_pin,
-                )
-                pol.check_backend(rf.agent.backend)
-                pol.check_limits(rf.agent.limits)
-                pol.check_network_mode(eff_net_mode)
-                if code_pkg_uri is not None:
-                    assert resolved_cm is not None
-                    pol.check_code_pkg(code_pkg_uri, dirty=False)
-                    if (
-                        eff_run_mode == "strict"
-                        and eff_code_rt in ("bwrap", "sandbox_exec", "none")
-                        and eff_code_rt not in pol.allowed_runtimes
-                    ):
-                        raise HTTPException(
-                            status_code=400,
-                            detail=(
-                                f"local_uv runtime ({eff_code_rt!r}) is not allowed in strict mode without explicit "
-                                "profile execution.allowed_runtimes; use a digest-pinned container runtime"
-                            ),
-                        )
-                    pol.check_code_pkg(
-                        resolved_cm.pinned_uri,
-                        dirty=False,
-                        runtime=eff_code_rt,
-                        image=resolved_cm.container.image if resolved_cm.container is not None else None,
+            def _check_profile_hop(hop_uri: str) -> None:
+                """Authorize and confine every ancestor profile URI (folder and profile.yaml) before reading."""
+                h_folder, h_file_sel, h_file_base = _manifest_folder_and_file_uris(hop_uri, "profile.yaml")
+                for res_u in dict.fromkeys(
+                    (
+                        h_folder.split("?", 1)[0].rstrip("/"),
+                        h_file_base.split("?", 1)[0].rstrip("/"),
                     )
-                elif eff_code_rt is not None:
-                    pol.check_code_pkg(runtime=eff_code_rt)
-                if code_pkg_uri is None and rf.agent.backend == "workflow":
-                    from provrun.backends.workflow import resolve_workflow_name
+                ):
+                    hop_grant = broker.decide_action(
+                        ActionRequest(principal=principal, action="catalog.read", resource=res_u)
+                    )
+                    if not hop_grant.granted:
+                        raise AccessForbiddenError(hop_grant)
+                for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
+                    try:
+                        _assert_uri_confined(cat, h_u)
+                    except ProvuiError as exc:
+                        raise HTTPException(status_code=403, detail=str(exc)) from None
 
-                    if rf.agent.model.startswith("model://"):
-                        from dataclasses import replace as _replace
+            def _check_code_source_uri(src_u: str) -> None:
+                """Authorize and confine each code source URI required by a code+pkg manifest."""
+                canon_src = _canonical_uri_str(src_u).split("?", 1)[0].rstrip("/") or _canonical_uri_str(src_u)
+                src_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.read", resource=canon_src)
+                )
+                if not src_grant.granted:
+                    raise AccessForbiddenError(src_grant)
+                try:
+                    _assert_uri_confined(cat, src_u)
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=403, detail=str(exc)) from None
 
-                        from provevi.profiles import _check_model_uri_preread
-                        from provrun.context import evidence_mode as _evidence_mode
-                        from provrun.models import ModelResolver as _ModelResolver
-
-                        _check_model_uri_preread(pol, rf.agent.model)
-                        wf_manifest = _ModelResolver().resolve_model(
-                            cat,
-                            rf.agent.model,
-                            env=rf.settings.env,
-                            mode=_evidence_mode(rf.settings.env, None),
-                        )
-                        if wf_manifest is not None:
-                            if wf_manifest.backend != "workflow":
-                                raise HTTPException(
-                                    status_code=400,
-                                    detail=(
-                                        f"model {rf.agent.model!r} targets backend "
-                                        f"{wf_manifest.backend!r}, not 'workflow'"
-                                    ),
-                                )
-                            wf_name = resolve_workflow_name(
-                                _replace(rf.agent, model=wf_manifest.backend_model_id("workflow"))
-                            )
-                            pol.check_model(
-                                f"workflow:{wf_name}",
-                                resolved_model_id=wf_name,
-                                pinned_model_uri=wf_manifest.pinned_uri,
-                            )
-                    else:
-                        wf_name = resolve_workflow_name(rf.agent)
-                        pol.check_model(f"workflow:{wf_name}", resolved_model_id=wf_name)
-                _check_policy_surfaces([pol], surface, external_facing=payload.external_facing)
-            cred_refs: list[str] = []
-            if rf.agent.model.startswith("model://") and (
-                payload.mock_response is None or eff_profile_pin is not None or rf.app is not None
-            ):
-                from provrun.models import collect_model_credential_refs
-
-                cred_refs = collect_model_credential_refs(cat, [rf.agent.model])
+            pf = preflight_isolated_run(
+                cat,
+                rf,
+                project=rf.project or derived_project,
+                app=rf.app,
+                profile_pin=eff_profile_pin,
+                surface=surface,
+                external_facing=payload.external_facing,
+                resolve_app_metadata=False,
+                inherited_experiment=inherited_exp,
+                lease_model_credentials=(
+                    payload.mock_response is None or eff_profile_pin is not None or rf.app is not None
+                ),
+                on_profile_visit=_check_profile_hop,
+                on_code_source_uri=_check_code_source_uri,
+            )
+            cred_refs = list(pf.credential_refs)
 
         rf_dict = _run_file_to_dict(rf)
         effective_live = effective_policy.live_level()

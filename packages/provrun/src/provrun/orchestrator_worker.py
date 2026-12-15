@@ -20,8 +20,16 @@ from .sweep import SweepSpec
 __all__ = ["run_worker_payload"]
 
 
-def _open_worker_catalog(catalog_config: str | None, tenant: str | None = None) -> Catalog:
+def _open_worker_catalog(
+    catalog_config: str | None,  # Optional provcat YAML path or etcd:// URL
+    tenant: str | None = None,  # Optional tenant overlay name
+    node_cache: str | None = None,  # Optional lock-free NodeBlobCache root path
+) -> Catalog:  # Open provcat Catalog instance
     """Open the worker's provcat Catalog from a YAML file, etcd:// URI or default discovery."""
+    if node_cache:
+        from provcat import NodeBlobCache
+
+        return Catalog.open(catalog_config, tenant=tenant, cache=NodeBlobCache(Path(node_cache)))
     return Catalog.open(catalog_config, tenant=tenant)
 
 
@@ -38,7 +46,7 @@ def run_worker_payload(
     payload: dict[str, Any] = dict(doc.get("payload") or {})
 
     try:
-        cat = _open_worker_catalog(payload.get("catalog_config"), payload.get("tenant"))
+        cat = _open_worker_catalog(payload.get("catalog_config"), payload.get("tenant"), payload.get("node_cache"))
         ev_store = open_store(payload["evidence_store"]) if payload.get("evidence_store") else None
         runs_root = Path(payload["runs_root"]) if payload.get("runs_root") else None
 
@@ -65,9 +73,11 @@ def run_worker_payload(
                 "code_pin",
                 "image_digest",
                 "code_dir",
+                "allow_http_loopback",
             ):
                 if payload.get(key) is not None:
                     optional_kw[key] = payload[key]
+            optional_kw["execution_id"] = execution_id
             if (
                 os.environ.get("PROVRUN_LEASED_REFS")
                 or payload.get("profile_pin") is not None

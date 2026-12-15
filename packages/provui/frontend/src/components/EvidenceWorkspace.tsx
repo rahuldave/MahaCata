@@ -834,12 +834,14 @@ export function EvidenceWorkspace({
                           </button>
                           <span
                             className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
-                              inp.verified
-                                ? "bg-emerald-950/80 text-emerald-300"
-                                : "bg-slate-800 text-slate-400"
+                              inp.role === "paged"
+                                ? "bg-amber-950/80 text-amber-300"
+                                : inp.verified
+                                  ? "bg-emerald-950/80 text-emerald-300"
+                                  : "bg-slate-800 text-slate-400"
                             }`}
                           >
-                            {inp.verified ? "input_verified" : "unverified"}
+                            {inp.role === "paged" ? "paged" : inp.verified ? "input_verified" : "unverified"}
                           </span>
                         </div>
                         {inp.pinned && (

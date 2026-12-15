@@ -789,6 +789,7 @@ export interface EvidenceInputItem {
   pinned?: string | null;
   sha256?: string | null;
   agent_path?: string | null;
+  role?: string | null;
   verified: boolean;
   unchanged: boolean | null;
 }
