@@ -1404,7 +1404,8 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     assert store.get(j_err.execution_id).status == "failed"
 
     # Queued cancel when event_log_path is already set
-    q_stream = tmp_path / "q.jsonl"
+    q_stream = sup.work_dir / "q.jsonl"
+    q_stream.parent.mkdir(parents=True, exist_ok=True)
     q_stream.touch()
     j_q = _seed_exec(store, kind="single_run", status="queued", actor="a@example.com", event_log_path=q_stream)
     assert sup.cancel(j_q.execution_id).status == "cancelled" and '"type": "done"' in q_stream.read_text(
@@ -1412,7 +1413,7 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     )
 
     # Running cancel where proc.wait times out
-    to_stream = tmp_path / "to.jsonl"
+    to_stream = sup.work_dir / "to.jsonl"
     to_stream.touch()
     j_to = _seed_exec(
         store,
@@ -1591,7 +1592,7 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
         assert out2 == []
 
         # Stream with blank, bad JSON, non-dict JSON, filtered text, and already-skipped done
-        s_p = tmp_path / "weird.jsonl"
+        s_p = sup.work_dir / "weird.jsonl"
         s_p.write_text(
             '\n{bad\n"just-a-string"\n{"n": 1, "type": "text", "text": "skip"}\n'
             '{"n": 2, "type": "done", "status": "completed"}\n',
@@ -1609,7 +1610,7 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
         assert out3 == []
 
         # Terminal execution without a done frame emits synthetic done including run_id
-        nd_p = tmp_path / "nodone.jsonl"
+        nd_p = sup.work_dir / "nodone.jsonl"
         nd_p.write_text('{"n": 1, "type": "log", "text": "hi"}\n', encoding="utf-8")
         j_nodone = _seed_exec(
             store,
@@ -1625,7 +1626,7 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
         assert parsed_nd[-1]["type"] == "done" and parsed_nd[-1]["run_id"] == "run-synth"
 
         # Partial JSON line written across two polls is buffered and emitted cleanly once newline arrives
-        part_p = tmp_path / "partial.jsonl"
+        part_p = sup.work_dir / "partial.jsonl"
         part_p.write_text('{"n": 1, "type": "log", ', encoding="utf-8")
         j_part = _seed_exec(
             store,
@@ -1655,13 +1656,13 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
             status="running",
             actor="a@example.com",
             external_ref="pid:1",
-            event_log_path=tmp_path / "empty.jsonl",
+            event_log_path=sup.work_dir / "empty.jsonl",
         )
         out4 = [f async for f in _tail_execution_sse(_FakeReq(disconnect_after=1), sup, j_act.execution_id, after=0)]
         assert out4 == []
 
         # Active execution linked to a run_id routes /runs/{run_id}/events to _tail_execution_sse
-        live_s = tmp_path / "live-run.jsonl"
+        live_s = sup.work_dir / "live-run.jsonl"
         live_s.write_text('{"n": 1, "type": "done", "status": "completed", "run_id": "run-live1"}\n', encoding="utf-8")
         j_live = _seed_exec(
             store,

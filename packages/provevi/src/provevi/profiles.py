@@ -261,6 +261,28 @@ def _check_control_loosening(
                 if added:
                     warnings.append(f"{dotted} allowlist widened with {added!r}")
 
+    # Default-deny opt-in lists: omitting or setting [] is most restrictive, so adding any
+    # entry not present in the parent (even when parent omitted the key) is a loosening.
+    optin_list_paths = (("access", "allowed_cross_env_mcps"),)
+    for opt_path in optin_list_paths:
+        _, p_items = _nested_get(parent, opt_path)
+        _, r_items = _nested_get(resolved, opt_path)
+        if isinstance(r_items, list) and r_items:
+            p_norm = {
+                item.strip().split("?", 1)[0].rstrip("/").lower()
+                for item in (p_items if isinstance(p_items, list) else [])
+                if isinstance(item, str) and item.strip()
+            }
+            added = [
+                item
+                for item in r_items
+                if isinstance(item, str)
+                and item.strip()
+                and item.strip().split("?", 1)[0].rstrip("/").lower() not in p_norm
+            ]
+            if added:
+                warnings.append(f"{'.'.join(opt_path)} widened with {added!r}")
+
     denylist_paths = (
         ("tools", "denied_tools"),
         ("execution", "denied_models"),
@@ -368,6 +390,8 @@ def _deep_merge_section(
         if k in p_val and isinstance(p_val[k], dict) and isinstance(v, Mapping):
             _deep_merge_section(sec, dotted, p_val[k], v, policy=policy, origins=origins)
             continue
+        if policy == "strict" and sec == "access" and k == "allowed_cross_env_mcps" and k not in p_val and v:
+            raise ProveviError(f"strict parent profile forbids enabling {dotted}")
         if policy == "strict" and k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
             raise ProveviError(f"strict parent profile forbids overriding {dotted}")
         status = "overridden" if k in p_val else "added"
@@ -408,6 +432,13 @@ def resolve_profile(
 
     for sec, c_val in child.items():
         if sec not in merged:
+            if (
+                policy == "strict"
+                and sec == "access"
+                and isinstance(c_val, Mapping)
+                and c_val.get("allowed_cross_env_mcps")
+            ):
+                raise ProveviError("strict parent profile forbids enabling access.allowed_cross_env_mcps")
             merged[sec] = copy.deepcopy(c_val)
             _record_leaf_origins(sec, c_val, "added", origins)
             continue
@@ -541,6 +572,7 @@ class ProfilePolicy:
     allowed_schemes: tuple[str, ...] = ()  # Non-empty allowlist of permitted URI schemes
     denied_schemes: tuple[str, ...] = ()  # Denylist of forbidden URI schemes
     allowed_mcp_servers: tuple[str, ...] = ()  # Non-empty allowlist of permitted mcp:// server names or URIs
+    allowed_cross_env_mcps: tuple[str, ...] = ()  # Explicit full mcp:// URIs permitted across environments in same org
     allowed_surface_types: tuple[str, ...] = ()  # Non-empty allowlist of permitted app surface types
     external_facing_allowed: bool = True  # Allow external-facing web or API surfaces
     max_timeout: float | None = None  # Maximum allowed agent timeout in seconds
@@ -733,6 +765,20 @@ class ProfilePolicy:
                     f"{self.max_request_limit!r}"
                 )
 
+    def allows_cross_env_mcp(
+        self,
+        mcp_uri: str,  # Canonical selectorless mcp://org/domain/env/name URI
+    ) -> bool:  # True when mcp_uri is explicitly listed in access.allowed_cross_env_mcps
+        """Return True when mcp_uri is explicitly allowed across environments by this policy."""
+        clean = mcp_uri.split("?", 1)[0].rstrip("/").lower()
+        if not clean.startswith("mcp://"):
+            return False
+        for entry in self.allowed_cross_env_mcps:
+            ent = entry.strip().split("?", 1)[0].rstrip("/").lower()
+            if ent.startswith("mcp://") and ent == clean:
+                return True
+        return False
+
     def as_dict(self) -> dict[str, Any]:  # JSON-serializable summary of compiled policy controls
         """Return a JSON-serializable dictionary representing this compiled ProfilePolicy."""
         return {
@@ -758,6 +804,7 @@ class ProfilePolicy:
             "allowed_schemes": list(self.allowed_schemes),
             "denied_schemes": list(self.denied_schemes),
             "allowed_mcp_servers": list(self.allowed_mcp_servers),
+            "allowed_cross_env_mcps": list(self.allowed_cross_env_mcps),
             "allowed_surface_types": list(self.allowed_surface_types),
             "external_facing_allowed": self.external_facing_allowed,
             "max_timeout": self.max_timeout,
@@ -830,6 +877,7 @@ def compile_profile_policy(
         allowed_schemes=allowed_schemes,
         denied_schemes=denied_schemes,
         allowed_mcp_servers=_as_str_tuple(doc, ("access", "allowed_mcp_servers")),
+        allowed_cross_env_mcps=_as_str_tuple(doc, ("access", "allowed_cross_env_mcps")),
         allowed_surface_types=_as_str_tuple(doc, ("surfaces", "allowed_surface_types")),
         external_facing_allowed=_as_bool_opt(doc, ("surfaces", "external_facing_allowed"), True),
         max_timeout=_as_pos_float_opt(doc, ("execution", "max_timeout")),

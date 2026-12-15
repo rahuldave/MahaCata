@@ -12,7 +12,7 @@ from provcat import Catalog
 from provevi import EvidenceError, open_store
 
 from .executors import DagRunExecutor, SingleRunExecutor
-from .orchestrator import SqliteExecutionStore, _extract_run_ids, _utc_now
+from .orchestrator import SqliteExecutionStore, _atomic_write_json, _extract_run_ids, _utc_now
 from .secrets import worker_secrets_manager
 from .spec import RunFile
 from .sweep import SweepSpec
@@ -132,7 +132,7 @@ def run_worker_payload(
         else:
             raise ValueError(f"unsupported worker execution kind {kind!r}")
 
-        result_path.write_text(json.dumps(result_doc, indent=2), encoding="utf-8")
+        _atomic_write_json(result_path, result_doc, mode=0o600)
         final_status = "completed" if ok else "failed"
         exit_code = 0 if ok else 1
         store.append_event(

@@ -1097,12 +1097,16 @@ async def _run_agent(
                 )
 
         # 1. Authorize profile:// before reading and compiling the profile chain.
+        profile_leaf_authorized = False
+        profile_denied = False
         if not early_denied and profile_pin is not None:
             prof_grant = await _decide_early_uri(broker, scope, profile_pin, "pinned_read", "profile")
             early_grants.append((prof_grant, "profile"))
             if not prof_grant.granted:
                 early_denied = True
+                profile_denied = True
             else:
+                profile_leaf_authorized = True
                 visited_leaf = False
 
                 def _authorize_profile_hop(canon: str) -> None:
@@ -1125,6 +1129,7 @@ async def _run_agent(
                     compiled = compile_profile_policy(chain_res, profile_pin=profile_pin)
                 except AccessDenied:
                     early_denied = True
+                    profile_denied = True
                 except (ProveviError, ProvcatError, OSError) as e:
                     raise RunSettingError(f"cannot read profile {profile_pin}: {e}") from e
                 else:
@@ -1422,10 +1427,11 @@ async def _run_agent(
         if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
             raise RunSettingError(f"agent.settings['network_mode'] must be a non-empty string, got {raw_net_mode!r}")
         eff_network_mode = _validate_network_mode(raw_net_mode)
-        if eff_mode == "strict" and eff_network_mode != "none" and not active_policies:
-            raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
-        for pol in active_policies:
-            _validate_network_mode(eff_network_mode, profile=pol)
+        if not profile_denied and not (early_denied and (profile_pin is not None or app is not None)):
+            if eff_mode == "strict" and eff_network_mode != "none" and not active_policies:
+                raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
+            for pol in active_policies:
+                _validate_network_mode(eff_network_mode, profile=pol)
 
         settings_runtime = _parse_settings_runtime(agent.settings)
         if (
@@ -1519,7 +1525,7 @@ async def _run_agent(
         # 5. Authorize and pin experiment:// and verify parent_run.
         if early_denied:
             lineage: dict[str, Any] = {}
-            if profile_pin is not None:
+            if profile_pin is not None and profile_leaf_authorized and not profile_denied:
                 lineage["profile_pin"] = profile_pin
             exp_grant = None
         else:

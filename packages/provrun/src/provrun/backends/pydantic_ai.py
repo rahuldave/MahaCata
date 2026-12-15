@@ -31,6 +31,7 @@ After the run, the whole message history is imported as one
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import threading
@@ -238,22 +239,107 @@ def evidence_capability(
 
 _ENV_LOCK = threading.Lock()
 
+# Maps PydanticAI provider names to (constructor_kwarg, candidate_env_vars) pairs so leased
+# credentials can be passed directly into provider constructors without mutating os.environ.
+_PROVIDER_ENV_KWARGS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+    "openai": (("api_key", ("OPENAI_API_KEY",)), ("base_url", ("OPENAI_BASE_URL",))),
+    "openai-chat": (("api_key", ("OPENAI_API_KEY",)), ("base_url", ("OPENAI_BASE_URL",))),
+    "openai-responses": (("api_key", ("OPENAI_API_KEY",)), ("base_url", ("OPENAI_BASE_URL",))),
+    "openai-decisions": (("api_key", ("OPENAI_API_KEY",)), ("base_url", ("OPENAI_BASE_URL",))),
+    "anthropic": (("api_key", ("ANTHROPIC_API_KEY",)), ("base_url", ("ANTHROPIC_BASE_URL",))),
+    "google": (("api_key", ("GEMINI_API_KEY", "GOOGLE_API_KEY")), ("base_url", ("GOOGLE_BASE_URL",))),
+    "azure": (
+        ("api_key", ("AZURE_OPENAI_API_KEY",)),
+        ("azure_endpoint", ("AZURE_OPENAI_ENDPOINT",)),
+        ("api_version", ("OPENAI_API_VERSION", "AZURE_OPENAI_API_VERSION")),
+    ),
+    "azure-responses": (
+        ("api_key", ("AZURE_OPENAI_API_KEY",)),
+        ("azure_endpoint", ("AZURE_OPENAI_ENDPOINT",)),
+        ("api_version", ("OPENAI_API_VERSION", "AZURE_OPENAI_API_VERSION")),
+    ),
+    "deepseek": (("api_key", ("DEEPSEEK_API_KEY",)),),
+    "openrouter": (("api_key", ("OPENROUTER_API_KEY",)),),
+    "groq": (("api_key", ("GROQ_API_KEY",)),),
+    "mistral": (("api_key", ("MISTRAL_API_KEY",)),),
+    "cohere": (("api_key", ("CO_API_KEY", "COHERE_API_KEY")),),
+    "xai": (("api_key", ("XAI_API_KEY",)),),
+    "together": (("api_key", ("TOGETHER_API_KEY",)),),
+    "fireworks": (("api_key", ("FIREWORKS_API_KEY",)),),
+    "cerebras": (("api_key", ("CEREBRAS_API_KEY",)),),
+    "huggingface": (("api_key", ("HF_TOKEN", "HUGGINGFACE_API_KEY")), ("base_url", ("HF_BASE_URL",))),
+    "ollama": (("api_key", ("OLLAMA_API_KEY",)), ("base_url", ("OLLAMA_BASE_URL",))),
+    "litellm": (("api_key", ("LITELLM_API_KEY",)), ("api_base", ("LITELLM_API_BASE",))),
+    "vllm": (("api_key", ("VLLM_API_KEY",)), ("base_url", ("VLLM_BASE_URL",))),
+}
 
-def _infer_model_with_env(infer_model_fn: Any, model_name: str, env: dict[str, str]) -> Any:
-    """Instantiate a PydanticAI model while temporarily overlaying leased run.env keys under a lock."""
-    if not env:
-        return infer_model_fn(model_name)
+
+def _call_with_env_overlay(fn: Any, *args: Any, env: dict[str, str], **kwargs: Any) -> Any:
+    """Temporarily overlay env onto os.environ under _ENV_LOCK for providers that only read os.environ."""
     with _ENV_LOCK:
         saved = {k: os.environ.get(k) for k in env}
         try:
             os.environ.update(env)
-            return infer_model_fn(model_name)
+            return fn(*args, **kwargs)
         finally:
             for k, old in saved.items():
                 if old is None:
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = old
+
+
+def _build_provider_factory(env: dict[str, str]) -> Any:
+    """Return a PydanticAI provider_factory that passes leased credentials via explicit kwargs."""
+    from pydantic_ai.providers import infer_provider, infer_provider_class
+
+    def _provider_factory(provider_name: str) -> Any:
+        """Instantiate a PydanticAI provider with explicit leased kwargs when supported."""
+        mapping = _PROVIDER_ENV_KWARGS.get(provider_name)
+        if mapping is not None:
+            provider_cls = infer_provider_class(provider_name)
+            accepted = inspect.signature(provider_cls.__init__).parameters
+            kwargs: dict[str, Any] = {}
+            matched_env_keys: set[str] = set()
+            for kw_name, candidates in mapping:
+                if kw_name not in accepted:
+                    continue
+                for env_key in candidates:
+                    if env_key in env and env[env_key]:
+                        kwargs[kw_name] = env[env_key]
+                        matched_env_keys.add(env_key)
+                        break
+            unmatched_env = {k: v for k, v in env.items() if k not in matched_env_keys}
+            if kwargs and not unmatched_env:
+                return provider_cls(**kwargs)
+            if unmatched_env:
+                return _call_with_env_overlay(provider_cls, env=unmatched_env, **kwargs)
+            return provider_cls()
+        return _call_with_env_overlay(infer_provider, provider_name, env=env)
+
+    return _provider_factory
+
+
+def _accepts_provider_factory(infer_model_fn: Any) -> bool:
+    """Return True when infer_model_fn explicitly declares a provider_factory parameter."""
+    target = infer_model_fn
+    side_effect = getattr(target, "side_effect", None)
+    if callable(side_effect):
+        target = side_effect
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    return "provider_factory" in sig.parameters
+
+
+def _infer_model_with_env(infer_model_fn: Any, model_name: str, env: dict[str, str]) -> Any:
+    """Instantiate a PydanticAI model using explicit provider kwargs without mutating os.environ when supported."""
+    if not env:
+        return infer_model_fn(model_name)
+    if _accepts_provider_factory(infer_model_fn):
+        return infer_model_fn(model_name, provider_factory=_build_provider_factory(env))
+    return _call_with_env_overlay(infer_model_fn, model_name, env=env)
 
 
 class PydanticAIBackend(InProcessBackend):

@@ -45,6 +45,7 @@ from .orchestrator import (
 from .sandbox_uv import (
     _BLOCKED_EXTRA_ENV,
     WorkerRunResult,
+    _is_blocked_extra_env,
     _paths_overlap,
     _pythonpath_entries,
     _validate_sandbox_mount_target,
@@ -163,11 +164,19 @@ def _validate_safe_option(value: str, *, label: str) -> str:
     return clean
 
 
-def _validate_mount_path(path: Path, *, label: str, reject_symlink: bool = False) -> Path:
-    """Validate and resolve a host bind-mount path, rejecting mount-syntax delimiters and symlinks."""
+def _validate_mount_path(
+    path: Path,
+    *,
+    label: str,
+    reject_symlink: bool = True,
+    must_be_dir: bool = False,
+) -> Path:
+    """Validate and resolve a host bind-mount path, rejecting mount-syntax delimiters, symlinks, and wrong types."""
     if reject_symlink and path.is_symlink():
         raise RunSettingError(f"container {label} path must not be a symlink: {path}")
     resolved = path.resolve()
+    if must_be_dir and resolved.exists() and not resolved.is_dir():
+        raise RunSettingError(f"container {label} path must be a directory: {path}")
     raw = str(resolved)
     if any(ch in raw for ch in (":", ",", "\x00", "\n", "\r")):
         raise RunSettingError(f"container {label} path {raw!r} contains disallowed bind-mount characters")
@@ -430,18 +439,26 @@ def build_docker_run_command(
         events_file.parent.mkdir(parents=True, exist_ok=True)
         events_file.touch()
 
-    host_in = _validate_mount_path(input_dir, label="input_dir")
-    host_out = _validate_mount_path(output_dir, label="output_dir")
-    host_scratch = _validate_mount_path(scratch_dir, label="scratch_dir")
+    host_in = _validate_mount_path(input_dir, label="input_dir", must_be_dir=True)
+    host_out = _validate_mount_path(output_dir, label="output_dir", must_be_dir=True)
+    host_scratch = _validate_mount_path(scratch_dir, label="scratch_dir", must_be_dir=True)
     host_events = _validate_mount_path(events_file, label="events_file", reject_symlink=True)
-    host_skills = _validate_mount_path(skills_dir, label="skills_dir") if skills_dir is not None else None
-    host_paged = _validate_mount_path(paged_dir, label="paged_dir") if paged_dir is not None else None
-    host_packs = (
-        _validate_mount_path(context_packs_dir, label="context_packs_dir") if context_packs_dir is not None else None
+    host_skills = (
+        _validate_mount_path(skills_dir, label="skills_dir", must_be_dir=True) if skills_dir is not None else None
     )
-    host_workspace = _validate_mount_path(workspace_dir, label="workspace_dir") if workspace_dir is not None else None
+    host_paged = _validate_mount_path(paged_dir, label="paged_dir", must_be_dir=True) if paged_dir is not None else None
+    host_packs = (
+        _validate_mount_path(context_packs_dir, label="context_packs_dir", must_be_dir=True)
+        if context_packs_dir is not None
+        else None
+    )
+    host_workspace = (
+        _validate_mount_path(workspace_dir, label="workspace_dir", must_be_dir=True)
+        if workspace_dir is not None
+        else None
+    )
     host_tools_bin = (
-        _validate_mount_path(tools_bin_dir, label="tools_bin_dir", reject_symlink=True)
+        _validate_mount_path(tools_bin_dir, label="tools_bin_dir", reject_symlink=True, must_be_dir=True)
         if tools_bin_dir is not None
         else None
     )
@@ -450,7 +467,7 @@ def build_docker_run_command(
         if broker_socket_path is not None
         else None
     )
-    host_code = _validate_mount_path(code_dir, label="code_dir") if code_dir is not None else None
+    host_code = _validate_mount_path(code_dir, label="code_dir", must_be_dir=True) if code_dir is not None else None
 
     cmd: list[str] = [
         docker_bin,
@@ -555,7 +572,7 @@ def build_docker_run_command(
         for k, v in extra_env.items():
             if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
                 raise RunSettingError(f"invalid container extra_env key {k!r}")
-            if k not in env_vars and k not in _RESERVED_CONTAINER_ENV:
+            if k not in env_vars and k not in _RESERVED_CONTAINER_ENV and not _is_blocked_extra_env(k):
                 env_vars[k] = str(v)
     for k, v in sorted(env_vars.items()):
         cmd.extend(["-e", f"{k}={v}"])
@@ -662,9 +679,15 @@ async def run_container_worker(
         raise ProvrunError(f"docker preflight failed: {probe.error}. {probe.remediation}")
 
     events_dir = ctx.folder / "worker_events"
+    if events_dir.is_symlink():
+        raise ProvrunError(f"worker events directory must not be a symlink: {events_dir}")
     events_dir.mkdir(parents=True, exist_ok=True)
     events_dir.chmod(0o700)
     events_path = events_dir / "events.ndjson"
+    if events_path.is_symlink():
+        raise ProvrunError(f"worker events path must not be a symlink: {events_path}")
+    if events_path.exists() and not events_path.is_file():
+        raise ProvrunError(f"worker events path must be a regular file: {events_path}")
     events_path.write_bytes(b"")
     run.output_dir.mkdir(parents=True, exist_ok=True)
     run.scratch_dir.mkdir(parents=True, exist_ok=True)
@@ -779,7 +802,7 @@ async def run_container_worker(
             if run.workspace_dir is not None:
                 _chmod_tree_no_symlinks(run.workspace_dir, dir_mode=0o755, file_mode=0o644, exec_file_mode=0o755)
             with contextlib.suppress(OSError):
-                events_path.chmod(0o644)
+                events_path.chmod(0o600)
 
     try:
         text_val, json_val = await asyncio.to_thread(

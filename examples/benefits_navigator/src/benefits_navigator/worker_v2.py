@@ -157,6 +157,8 @@ def run_worker_v2(
             if not agent_path:
                 raise FileNotFoundError(f"provcat.stage did not return agent_path for {plan_uri}")
             paged_file = _resolve_paged_file(paged_root, agent_path)
+            if not paged_file.is_file():
+                raise _McpProtocolError(f"provcat.stage returned missing paged file {agent_path!r} for {plan_uri}")
             paged_plan_uri = str(staged.get("uri") or plan_uri)
             paged_plan_path = agent_path
             return paged_file.read_text(encoding="utf-8")

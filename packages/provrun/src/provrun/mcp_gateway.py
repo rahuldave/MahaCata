@@ -1800,8 +1800,11 @@ def validate_mcp_and_paged_preflight(
         uri_org = parsed.authority
         uri_env = parsed.segments[1]
         srv_name = parsed.segments[2]
-        if uri_org != org or uri_env != env:
+        if uri_org.lower() != org.lower():
             raise ProveviError(f"MCP URI {raw_uri!r} does not match run scope org={org!r} env={env!r}")
+        if uri_env.lower() != env.lower():
+            if profile is None or not profile.allows_cross_env_mcp(canon_folder):
+                raise ProveviError(f"MCP URI {raw_uri!r} does not match run scope org={org!r} env={env!r}")
         if has_paged and srv_name == PROVCAT_RO_BUILTIN_NAME:
             raise ProveviError(
                 f"mcp_servers cannot declare {PROVCAT_RO_BUILTIN_NAME!r} when provcat_ro_prefixes is set"

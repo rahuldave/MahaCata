@@ -377,9 +377,15 @@ class NodeBlobCache(Cache):
             return None
         raw_path = done.get("path")
         p = Path(raw_path) if isinstance(raw_path, str) and raw_path else self.path(store, key)
-        if p.is_symlink() or not p.is_dir():
+        if p.is_symlink():
             return None
-        return p
+        try:
+            resolved = p.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(self.root) or not resolved.is_dir():
+            return None
+        return resolved
 
     def covered(
         self,
@@ -479,6 +485,17 @@ class NodeBlobCache(Cache):
                         os.unlink(dest)
                     except FileNotFoundError:
                         pass
+                    except OSError as exc:
+                        if exc.errno not in (errno.EISDIR, errno.EPERM):
+                            raise
+                        try:
+                            st_retry = os.lstat(dest)
+                        except FileNotFoundError:
+                            st_retry = None
+                        if st_retry is not None and stat.S_ISDIR(st_retry.st_mode):
+                            dest_ready = True
+                        elif st_retry is not None:
+                            raise
             if not dest_ready:
                 tmp = Path(tempfile.mkdtemp(dir=self._tmpdir(), prefix="d-"))
                 fill(tmp)
@@ -563,31 +580,38 @@ class NodeBlobCache(Cache):
             with contextlib.suppress(OSError):
                 dest.chmod(0o555)
 
+    @staticmethod
+    def _is_valid_tree(dest: Path, kind: str, digest: str) -> bool:
+        """Return True when dest exists (not a symlink) and matches expected kind and tree digest."""
+        try:
+            if dest.is_symlink() or not dest.exists():
+                return False
+            return kind_of(dest) == kind and tree_digest_or_none(dest) == digest
+        except (OSError, StoreError):
+            return False
+
     def _install_tree(self, staged: Path, kind: str, digest: str, name: str) -> Path:
         """Freeze staged entry and atomically move it into ``trees/<kind>/<digest>/<name>``."""
         dest = self.root / "trees" / kind / digest / name
-        if dest.exists() or dest.is_symlink():
-            if not dest.is_symlink() and kind_of(dest) == kind and tree_digest_or_none(dest) == digest:
-                self._ensure_dir_frozen(dest)
-                return dest
-            self._move_aside(dest)
+        if self._is_valid_tree(dest, kind, digest):
+            self._ensure_dir_frozen(dest)
+            return dest
         dest.parent.mkdir(parents=True, exist_ok=True)
         _freeze(staged, top=False)
-        try:
-            os.rename(staged, dest)
-        except OSError as exc:
-            if (
-                exc.errno in (errno.EEXIST, errno.ENOTEMPTY)
-                and dest.exists()
-                and not dest.is_symlink()
-                and kind_of(dest) == kind
-                and tree_digest_or_none(dest) == digest
-            ):
+        for attempt in range(2):
+            try:
+                os.rename(staged, dest)
                 self._ensure_dir_frozen(dest)
                 return dest
-            raise
-        self._ensure_dir_frozen(dest)
-        return dest
+            except OSError as exc:
+                if self._is_valid_tree(dest, kind, digest):
+                    self._ensure_dir_frozen(dest)
+                    return dest
+                if attempt == 0 and exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR):
+                    self._move_aside(dest)
+                    continue
+                raise
+        raise StoreError(f"cannot install snapshot tree at {dest}")  # pragma: no cover - unreachable
 
     def materialize_from_blobs(
         self,
