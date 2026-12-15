@@ -2,7 +2,7 @@
 title: Benefits Navigator app tour
 ---
 
-This tour follows a stateless external web application on MahaCata from local startup through verified multi-turn browser queries. It then exercises canary routing and governance denials, and inspects the evidence audits in `provui`. Every screenshot below comes from a live local instance of [Benefits Navigator](app-integration.md) in strict staging mode.
+This tour follows a stateless external web application on MahaCata from local startup through verified multi-turn browser queries. It then exercises canary routing and governance denials, and inspects the evidence audits in `provui`. Every screenshot below comes from a live local instance of [Benefits Navigator](app-integration.md) in strict staging mode. To migrate this app from upfront staging (`benefits-v1`) to `NodeBlobCache`, `provcat-ro` demand paging, host-brokered `mcp://` tools and a port-free CLI (`benefits-v2`), continue with the [Benefits Navigator v1 to v2 migration tour](benefits-migration-tour.md).
 
 Benefits Navigator answers questions about outpatient physical therapy coverage for synthetic health plans. The web adapter keeps no database and imports none of `provcat`, `provevi`, `provrun`, or `provui`. It talks to `provui` only over HTTP and Server-Sent Events through the thin `provclient` SDK, so every click leaves an auditable record in MahaCata.
 
@@ -56,7 +56,7 @@ Sign in with `nav_user` and `demo-nav-pass-123`. The adapter calls `provui` `POS
 
 ## 2. Turn 1 in the browser (Gold PPO copay check)
 
-Click **Gold PPO in-network ($35 copay)** (`M001`, `P001`, as-of `2026-11-04`) and press **Run verified staging check**. The adapter sends a strict `staging` run to `provui` through `provclient.AsyncPlatformClient` for `workflow:benefits_v1` on `surface: "react_app"`. It streams progress over Server-Sent Events, downloads `/output/response.json`, and calls `verify_run(require_bundle=True)` before it replies.
+Click **Gold PPO in-network ($35 copay)** (`M001`, `P001`, as-of `2026-11-04`) and press **Run verified staging check**. The adapter sends a strict `staging` run to `provui` through `provclient.AsyncPlatformClient` for `code+pkg://acme/benefits/staging/benefits-v1` (which replaced the earlier in-process `workflow:benefits_v1` plugin shown in the historical screenshots below) on `surface: "react_app"`. It streams progress over Server-Sent Events, downloads `/output/response.json`, and calls `verify_run(require_bundle=True)` before it replies.
 
 The result card shows `Coverage: conditional`, a green `Bundle verified` badge, and a `$35.00` per-visit copay estimate with a 20-visit annual limit. It also lists all nine recorded workflow steps from `lookup_members` through `deterministic_benefits_composer`. Open **Plan citations** to read the exact excerpt from `acme_gold_ppo_2026.txt`. At the bottom left, the app shows session `nav-5c341f87a4a5` and lists Turn 1 (`run-20261210T222300Z-5c5d188a`, bundle commit `304dc319`) in **Session run history**. The app fetches that history straight from MahaCata's evidence store.
 
@@ -66,7 +66,7 @@ The result card shows `Coverage: conditional`, a green `Bundle verified` badge, 
 
 Without clicking **New session**, select **Bronze HDHP document conflict (escalates)** (`M003`, `P001`) and submit. Because the browser keeps the active `session_id` (`nav-5c341f87a4a5`), the adapter passes `session_id` and sets `parent_run` to Turn 1 (`run-20261210T222300Z-5c5d188a`).
 
-During `document_consistency_checks`, `workflow:benefits_v1` compares the structured `benefit_config.csv` table (`$45` in-network copay) against the plan summary text in `acme_bronze_hdhp_2026.txt` (`$60` per visit). Because the two sources disagree, the workflow does not return a dollar figure. The UI switches to `Coverage: needs_review`, shows **No dollar estimate**, flags `Escalation recommended: conflicting_structured_and_document_data`, and confirms `Bundle verified` on Turn 2 (`run-20261210T222302Z-d7923275`, bundle commit `c1bc0112`). **Session run history** now lists both chained turns, and each entry links straight to its `provui` audit page.
+During `document_consistency_checks`, the `benefits-v1` worker compares the structured `benefit_config.csv` table (`$45` in-network copay) against the plan summary text in `acme_bronze_hdhp_2026.txt` (`$60` per visit). Because the two sources disagree, the workflow does not return a dollar figure. The UI switches to `Coverage: needs_review`, shows **No dollar estimate**, flags `Escalation recommended: conflicting_structured_and_document_data`, and confirms `Bundle verified` on Turn 2 (`run-20261210T222302Z-d7923275`, bundle commit `c1bc0112`). **Session run history** now lists both chained turns, and each entry links straight to its `provui` audit page.
 
 A third check in the same session with **Silver HMO out-of-network (excluded)** (`M002`, `P002`) adds Turn 3 (`run-20261210T222304Z-1107d0f3`), chained to Turn 2. Together, those three turns record a complete conversation thread of verified runs in `online-staging`.
 

@@ -18,7 +18,16 @@ from typing import Any
 
 import yaml
 
-from provcat import Catalog, StoreError, YamlConfig
+from provcat import (
+    Catalog,
+    McpAuthConfig,
+    McpManifest,
+    McpPolicyConfig,
+    NodeBlobCache,
+    StoreError,
+    YamlConfig,
+    write_mcp,
+)
 from provevi import (
     AppManifest,
     Experiment,
@@ -36,17 +45,24 @@ from provui.identity import Principal
 
 from .schema import (
     APP_URI,
+    APP_V2_URI,
     CANARY_EXPERIMENT_URI,
     CODE_PKG_URI,
+    CODE_PKG_V2_URI,
     DATA_INPUT_URIS,
+    DEFAULT_CLINIC_MCP_URL,
     EXPERIMENT_URI,
     PROFILE_URI,
+    PROFILE_V2_URI,
     PROJECT_URI,
+    PROVIDER_MCP_CRED_REF,
+    PROVIDER_MCP_URI,
     WORKFLOW_TOOLS,
 )
 
 __all__ = [
     "BASE_PROFILE_URI",
+    "BASE_PROFILE_V2_URI",
     "DATA_INPUT_URIS",
     "SYNTHETIC_PLANS",
     "SYNTHETIC_TABLES",
@@ -55,6 +71,7 @@ __all__ = [
 ]
 
 BASE_PROFILE_URI = "profile://acme/benefits/staging/base-app"
+BASE_PROFILE_V2_URI = "profile://acme/benefits/staging/base-app-v2"
 
 SYNTHETIC_TABLES: dict[str, str] = {
     "members.csv": (
@@ -139,6 +156,10 @@ class WorkspacePaths:
     experiment_pin: str
     data_commit: str
     code_pkg_pin: str = ""
+    node_cache: Path | None = None
+    code_pkg_v2_pin: str = ""
+    profile_v2_pin: str = ""
+    provider_mcp_pin: str = ""
 
 
 def _commit_if_changed(fs: Any, folder_uri: str, *, message: str) -> str:
@@ -172,6 +193,101 @@ def _ensure_experiment(cat: Catalog, uri: str, exp: Experiment, *, message: str)
         return read_experiment(cat, uri).pin
 
 
+def _ensure_code_pkg(
+    cat: Catalog,
+    fs: Any,
+    *,
+    code_uri: str,
+    name: str,
+    description: str,
+    src_files: dict[str, bytes],
+    entrypoint: tuple[str, ...],
+    container_image: str | None,
+) -> str:
+    """Commit pure-stdlib worker source files and code.yaml under code_uri idempotently."""
+    src_changed = False
+    for fname, raw_bytes in src_files.items():
+        uri = f"{code_uri}/source/src/benefits_navigator/{fname}"
+        try:
+            existing_bytes = fs.cat_file(uri)
+        except Exception:
+            existing_bytes = None
+        if existing_bytes != raw_bytes:
+            fs.pipe_file(uri, raw_bytes)
+            src_changed = True
+    src_commit_sha: str | None = None
+    if not src_changed:
+        try:
+            existing_manifest = yaml.safe_load(fs.cat_file(f"{code_uri}/code.yaml").decode("utf-8")) or {}
+            cand = str((existing_manifest.get("source") or {}).get("commit") or "").strip()
+            if cand:
+                src_commit_sha = cand
+        except Exception:  # pragma: no cover - defensive fallback when code.yaml is absent or corrupt
+            src_commit_sha = None
+    if src_commit_sha is None:
+        src_commit_uri = _commit_if_changed(
+            fs,
+            f"{code_uri}/source",
+            message=f"commit {name} pure-stdlib worker source",
+        )
+        src_commit_sha = src_commit_uri.split("?at=commit:", 1)[1]
+    code_manifest = CodeManifest(
+        kind="workflow",
+        name=name,
+        description=description,
+        source=CodeSource(
+            repo=code_uri,
+            commit=src_commit_sha,
+            subdir="source",
+            lockfile="",
+        ),
+        local_uv=LocalUvRuntime(
+            python=">=3.11",
+            entrypoint=entrypoint,
+            sandbox="bwrap",
+        ),
+        container=(
+            ContainerRuntime(
+                image=container_image,
+                entrypoint=entrypoint,
+                attestation="mounted_source",
+                user="1000:1000",
+            )
+            if container_image
+            else None
+        ),
+        wire_protocol="provrun-worker-v1",
+    )
+    desired_code_yaml = yaml.safe_dump(code_manifest.to_dict(), sort_keys=False, allow_unicode=True).encode("utf-8")
+    existing_code_yaml: bytes | None = None
+    try:
+        existing_code_yaml = fs.cat_file(f"{code_uri}/code.yaml")
+    except Exception:
+        existing_code_yaml = None
+    if existing_code_yaml == desired_code_yaml:
+        raw_pin = str(fs.pin(code_uri))
+        sel = raw_pin.split("?at=", 1)[1] if "?at=" in raw_pin else ""
+        return f"{code_uri}?at={sel}" if sel else code_uri
+    pin, _ = write_code_pkg(cat, code_uri, code_manifest, message=f"commit {name} code.yaml manifest")
+    return pin
+
+
+def _ensure_mcp_manifest(cat: Catalog, fs: Any, uri: str, manifest: McpManifest, *, message: str) -> str:
+    """Commit mcp.yaml at uri idempotently and return its pinned mcp:// URI."""
+    desired_yaml = yaml.safe_dump(manifest.to_dict(), sort_keys=False, allow_unicode=True).encode("utf-8")
+    existing_yaml: bytes | None = None
+    try:
+        existing_yaml = fs.cat_file(f"{uri}/mcp.yaml")
+    except Exception:
+        existing_yaml = None
+    if existing_yaml == desired_yaml:
+        raw_pin = str(fs.pin(uri))
+        sel = raw_pin.split("?at=", 1)[1] if "?at=" in raw_pin else ""
+        return f"{uri}?at={sel}" if sel else uri
+    pin, _ = write_mcp(cat, uri, manifest, message=message)
+    return pin
+
+
 def bootstrap_workspace(
     workspace_dir: str | Path,  # Output folder holding catalog store, YAML config, SQLite DBs and users.yaml
     *,
@@ -179,6 +295,7 @@ def bootstrap_workspace(
     operator_password: str = "demo-ops-pass-123",  # Operator password written into scrypt-hashed users.yaml
     container_image: str | None = None,  # Optional OCI image reference for single_container runs
     allow_unpinned_container: bool = False,  # Permit mutable :tag images (for lenient --runtime docker testing only)
+    clinic_mcp_url: str = DEFAULT_CLINIC_MCP_URL,  # Upstream HTTP JSON-RPC URL for mcp://.../provider-lookup
 ) -> WorkspacePaths:  # Paths and pinned catalog URIs for the bootstrapped staging workspace
     """Create and seed a complete staging MahaCata workspace for Benefits Navigator.
 
@@ -197,6 +314,8 @@ def bootstrap_workspace(
     store_root.mkdir(parents=True, exist_ok=True)
     cache_root = root / "cache"
     cache_root.mkdir(parents=True, exist_ok=True)
+    node_cache = root / "node-cache"
+    node_cache.mkdir(parents=True, exist_ok=True)
     runs_root = root / "runs"
     runs_root.mkdir(parents=True, exist_ok=True)
     catalog_config = root / "provcat.yaml"
@@ -262,7 +381,7 @@ def bootstrap_workspace(
             merged["cache"] = {**(existing.get("cache") or {}), **cfg["cache"]}
             cfg = merged
     catalog_config.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-    cat = Catalog.open(YamlConfig(catalog_config, writable=True), cache_root=cache_root)
+    cat = Catalog.open(YamlConfig(catalog_config, writable=True), cache=NodeBlobCache(node_cache))
 
     # 1. Commit synthetic CSV tables and plan summary documents.
     fs = cat.fs(register=False)
@@ -276,78 +395,60 @@ def bootstrap_workspace(
         message="seed synthetic benefits tables and plan docs",
     )
 
-    # 1b. Commit pure-stdlib benefits-v1 worker source tree and code.yaml under code+pkg://.
+    # 1b. Commit pure-stdlib benefits-v1 (upfront 9 inputs) AND benefits-v2 (NodeBlobCache + provcat-ro + MCP).
     pkg_src_dir = Path(__file__).resolve().parent
-    src_files = {fname: (pkg_src_dir / fname).read_bytes() for fname in ("__init__.py", "workflow.py", "worker.py")}
-    src_changed = False
-    for fname, raw_bytes in src_files.items():
-        uri = f"{CODE_PKG_URI}/source/src/benefits_navigator/{fname}"
-        try:
-            existing_bytes = fs.cat_file(uri)
-        except Exception:
-            existing_bytes = None
-        if existing_bytes != raw_bytes:
-            fs.pipe_file(uri, raw_bytes)
-            src_changed = True
-    src_commit_sha: str | None = None
-    if not src_changed:
-        try:
-            existing_manifest = yaml.safe_load(fs.cat_file(f"{CODE_PKG_URI}/code.yaml").decode("utf-8")) or {}
-            cand = str((existing_manifest.get("source") or {}).get("commit") or "").strip()
-            if cand:
-                src_commit_sha = cand
-        except Exception:  # pragma: no cover - defensive fallback when code.yaml is absent or corrupt
-            src_commit_sha = None
-    if src_commit_sha is None:
-        src_commit_uri = _commit_if_changed(
-            fs,
-            f"{CODE_PKG_URI}/source",
-            message="commit benefits-v1 pure-stdlib worker source",
-        )
-        src_commit_sha = src_commit_uri.split("?at=commit:", 1)[1]
-    code_manifest = CodeManifest(
-        kind="workflow",
+    v1_files = {fname: (pkg_src_dir / fname).read_bytes() for fname in ("__init__.py", "workflow.py", "worker.py")}
+    code_pkg_pin = _ensure_code_pkg(
+        cat,
+        fs,
+        code_uri=CODE_PKG_URI,
         name="benefits-v1",
         description="Deterministic physical therapy coverage check workflow over staged tables and plan summaries",
-        source=CodeSource(
-            repo=CODE_PKG_URI,
-            commit=src_commit_sha,
-            subdir="source",
-            lockfile="",
-        ),
-        local_uv=LocalUvRuntime(
-            python=">=3.11",
-            entrypoint=("python", "-m", "benefits_navigator.worker"),
-            sandbox="bwrap",
-        ),
-        container=(
-            ContainerRuntime(
-                image=container_image,
-                entrypoint=("python", "-m", "benefits_navigator.worker"),
-                attestation="mounted_source",
-                user="1000:1000",
-            )
-            if container_image
-            else None
-        ),
-        wire_protocol="provrun-worker-v1",
+        src_files=v1_files,
+        entrypoint=("python", "-m", "benefits_navigator.worker"),
+        container_image=container_image,
     )
-    desired_code_yaml = yaml.safe_dump(code_manifest.to_dict(), sort_keys=False, allow_unicode=True).encode("utf-8")
-    existing_code_yaml: bytes | None = None
-    try:
-        existing_code_yaml = fs.cat_file(f"{CODE_PKG_URI}/code.yaml")
-    except Exception:
-        existing_code_yaml = None
-    if existing_code_yaml == desired_code_yaml:
-        raw_pin = str(fs.pin(CODE_PKG_URI))
-        sel = raw_pin.split("?at=", 1)[1] if "?at=" in raw_pin else ""
-        code_pkg_pin = f"{CODE_PKG_URI}?at={sel}" if sel else CODE_PKG_URI
-    else:
-        code_pkg_pin, _ = write_code_pkg(
-            cat, CODE_PKG_URI, code_manifest, message="commit benefits-v1 code.yaml manifest"
-        )
+    v2_files = {fname: (pkg_src_dir / fname).read_bytes() for fname in ("__init__.py", "workflow.py", "worker_v2.py")}
+    code_pkg_v2_pin = _ensure_code_pkg(
+        cat,
+        fs,
+        code_uri=CODE_PKG_V2_URI,
+        name="benefits-v2",
+        description=(
+            "Spec 2 Benefits Navigator worker using NodeBlobCache CSV staging, provcat-ro plan paging, "
+            "and brokered provider-lookup MCP"
+        ),
+        src_files=v2_files,
+        entrypoint=("python", "-m", "benefits_navigator.worker_v2"),
+        container_image=container_image,
+    )
 
-    # 2. Commit base + app governance profiles.
+    # 1c. Commit cataloged mcp:// manifest for the host-brokered clinic directory service.
+    provider_mcp_pin = _ensure_mcp_manifest(
+        cat,
+        fs,
+        PROVIDER_MCP_URI,
+        McpManifest(
+            name="provider-lookup",
+            kind="external_mcp",
+            description="Synthetic physical therapy clinic directory served through host BrokerGateway",
+            url=clinic_mcp_url,
+            auth=McpAuthConfig(
+                credential_ref=PROVIDER_MCP_CRED_REF,
+                header="Authorization",
+                prefix="Bearer ",
+            ),
+            policy=McpPolicyConfig(
+                read_only=True,
+                allowed_tools=("lookup_clinic",),
+                max_rows=2,
+                allowed_callers=(PROJECT_URI, APP_V2_URI),
+            ),
+        ),
+        message="commit provider-lookup mcp.yaml manifest",
+    )
+
+    # 2. Commit base + app governance profiles for BOTH v1 (unchanged) and v2 (MCP + provcat-ro + CLI).
     base_pin = _ensure_profile(
         cat,
         BASE_PROFILE_URI,
@@ -380,6 +481,52 @@ def bootstrap_workspace(
             },
         },
         message="commit benefits navigator staging profile",
+    )
+    base_v2_pin = _ensure_profile(
+        cat,
+        BASE_PROFILE_V2_URI,
+        {
+            "sandbox": {"network_mode": "none"},
+            "access": {
+                "access_broker_required": True,
+                "ambient_credentials_allowed": False,
+                "allowed_schemes": ["data", "profile", "project", "app", "experiment", "run", "code+pkg", "mcp"],
+            },
+            "evidence": {"bundle_required": True},
+        },
+        message="commit base staging v2 app profile with mcp scheme",
+    )
+    profile_v2_pin = _ensure_profile(
+        cat,
+        PROFILE_V2_URI,
+        {
+            "inheritance": {"parent": base_v2_pin},
+            "access": {
+                "allowed_mcp_servers": ["provider-lookup", "provcat-ro"],
+            },
+            "execution": {
+                "allowed_backends": ["workflow"],
+                "allowed_code_uris": [CODE_PKG_URI, CODE_PKG_V2_URI],
+                "allowed_runtimes": ["bwrap", "sandbox_exec", "single_container"],
+                "allow_dirty_code": False,
+            },
+            "tools": {
+                "allowed_tools": [
+                    *WORKFLOW_TOOLS,
+                    "lookup_clinic",
+                    "provcat.list",
+                    "provcat.stat",
+                    "provcat.read_range",
+                    "provcat.grep",
+                    "provcat.stage",
+                ]
+            },
+            "surfaces": {
+                "allowed_surface_types": ["react_app", "api", "cli"],
+                "external_facing_allowed": True,
+            },
+        },
+        message="commit benefits navigator v2 staging profile",
     )
 
     # 3. Register project://, commit staging online & canary experiment:// folders, and register app://.
@@ -427,7 +574,7 @@ def bootstrap_workspace(
         APP_URI,
         AppManifest(
             name="web",
-            description="Benefits Navigator browser application surface",
+            description="Benefits Navigator v1 browser application surface (upfront /input staging)",
             owner="benefits-team@acme.example",
             status="active",
             surfaces=("react_app", "api"),
@@ -437,6 +584,26 @@ def bootstrap_workspace(
             experiments=(EXPERIMENT_URI, CANARY_EXPERIMENT_URI),
             profile_uri=PROFILE_URI,
             profile_pin=profile_pin,
+        ),
+    )
+    write_app(
+        cat,
+        APP_V2_URI,
+        AppManifest(
+            name="web-v2",
+            description=(
+                "Benefits Navigator v2 multi-surface app (web + API + CLI) using NodeBlobCache, "
+                "provcat-ro demand paging, and host-brokered provider-lookup MCP"
+            ),
+            owner="benefits-team@acme.example",
+            status="active",
+            surfaces=("react_app", "api", "cli"),
+            entrypoints=("benefits_navigator.web.app:app", "benefits_navigator.cli:main"),
+            default_experiment=EXPERIMENT_URI,
+            canary_experiments=(CANARY_EXPERIMENT_URI,),
+            experiments=(EXPERIMENT_URI, CANARY_EXPERIMENT_URI),
+            profile_uri=PROFILE_V2_URI,
+            profile_pin=profile_v2_pin,
         ),
     )
 
@@ -481,6 +648,10 @@ def bootstrap_workspace(
         experiment_pin=experiment_pin,
         data_commit=data_commit,
         code_pkg_pin=code_pkg_pin,
+        node_cache=node_cache,
+        code_pkg_v2_pin=code_pkg_v2_pin,
+        profile_v2_pin=profile_v2_pin,
+        provider_mcp_pin=provider_mcp_pin,
     )
 
 
@@ -498,17 +669,28 @@ def main(argv: list[str] | None = None) -> int:  # Process exit code (0 on succe
         action="store_true",
         help="Allow a mutable :tag container image in code.yaml for lenient --runtime docker testing.",
     )
+    parser.add_argument(
+        "--clinic-mcp-url",
+        default=DEFAULT_CLINIC_MCP_URL,
+        help=f"Upstream HTTP JSON-RPC URL for provider-lookup MCP (default: {DEFAULT_CLINIC_MCP_URL}).",
+    )
     args = parser.parse_args(argv)
     paths = bootstrap_workspace(
         args.dir,
         container_image=args.container_image,
         allow_unpinned_container=args.allow_unpinned_container,
+        clinic_mcp_url=args.clinic_mcp_url,
     )
     print(f"Bootstrapped Benefits Navigator staging workspace at {paths.root}")
-    print(f"  catalog:     {paths.catalog_config}")
-    print(f"  evidence_db: {paths.evidence_db}")
-    print(f"  users_file:  {paths.users_file}")
-    print(f"  profile_pin: {paths.profile_pin}")
+    print(f"  catalog:      {paths.catalog_config}")
+    print(f"  node_cache:   {paths.node_cache}")
+    print(f"  evidence_db:  {paths.evidence_db}")
+    print(f"  users_file:   {paths.users_file}")
+    print(f"  profile_pin:  {paths.profile_pin}")
+    print(f"  profile_v2:   {paths.profile_v2_pin}")
+    print(f"  code_v1:      {paths.code_pkg_pin}")
+    print(f"  code_v2:      {paths.code_pkg_v2_pin}")
+    print(f"  provider_mcp: {paths.provider_mcp_pin}")
     return 0
 
 

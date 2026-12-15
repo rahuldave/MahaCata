@@ -76,6 +76,7 @@ website:
           - provui.md
           - app-integration.md
           - benefits-navigator-tour.md
+          - benefits-migration-tour.md
       - section: Reference
         contents: api/*
 
