@@ -8,16 +8,20 @@ Secrets are resolved strictly on the host into time-bounded `SecretLease` object
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
+import fcntl
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets as std_secrets
+import struct
 import tempfile
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
@@ -40,7 +44,10 @@ __all__ = [
 ]
 
 VALID_CREDENTIAL_SCHEMES: frozenset[str] = frozenset({"env", "local-vault", "azure-kv", "vault", "role", "auth-file"})
-_VAULT_VERSION = 1
+_VAULT_VERSION = 2
+_VAULT_SUPPORTED_VERSIONS = frozenset({1, 2})
+_VAULT_SALT_LEN = 16
+_VAULT_NONCE_LEN = 16
 _AZURE_VAULT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{1,22}[A-Za-z0-9]$")
 _AZURE_SECRET_RE = re.compile(r"^[A-Za-z0-9-]+$")
 
@@ -286,8 +293,68 @@ class LocalEncryptedSecretsManager(SecretsManager):
     ) -> None:
         if not isinstance(passphrase, str) or not passphrase:
             raise SecretError("vault passphrase must be a non-empty string")
-        self.vault_path = Path(vault_path).expanduser().resolve()
+        raw_path = Path(vault_path).expanduser()
+        if raw_path.is_symlink():
+            raise SecretError("encrypted vault path must not be a symlink")
+        self._raw_vault_path = raw_path
+        self.vault_path = raw_path.parent.resolve() / raw_path.name
         self._passphrase = passphrase
+
+    def _check_not_symlink(self) -> None:
+        """Reject symlinked vault paths before reading, locking, or writing."""
+        if self._raw_vault_path.is_symlink() or self.vault_path.is_symlink():
+            raise SecretError("encrypted vault path must not be a symlink")
+
+    @contextlib.contextmanager
+    def _vault_lock(self, *, exclusive: bool) -> Iterator[None]:
+        """Acquire a shared or exclusive flock on a non-symlink sibling lock file."""
+        self._check_not_symlink()
+        lock_path = self.vault_path.parent / f"{self.vault_path.name}.lock"
+        if lock_path.is_symlink():
+            raise SecretError("encrypted vault lock path must not be a symlink")
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd: int | None = None
+        if exclusive:
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+                os.chmod(fd, 0o600)
+            except OSError as exc:
+                if fd is not None:
+                    os.close(fd)
+                raise SecretError(f"cannot open encrypted vault lock file: {exc}") from exc
+        else:
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+            except OSError as exc:
+                if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM):
+                    raise SecretError(f"cannot open encrypted vault lock file: {exc}") from exc
+                # Read-only vault mount: lock existing lock file read-only or proceed unlocked if absent.
+                try:
+                    fd = os.open(str(lock_path), os.O_RDONLY | nofollow)
+                except FileNotFoundError:
+                    yield
+                    return
+                except OSError as ro_exc:
+                    raise SecretError(f"cannot open encrypted vault lock file: {ro_exc}") from ro_exc
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            except OSError as exc:
+                raise SecretError(f"cannot lock encrypted vault: {exc}") from exc
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _mac_input(version: int, salt: bytes, nonce: bytes, ciphertext: bytes) -> bytes:
+        """Build domain- and length-framed MAC input for v2 or fixed-width legacy v1."""
+        if version == 2:
+            return struct.pack(">IIII", version, len(salt), len(nonce), len(ciphertext)) + salt + nonce + ciphertext
+        return salt + nonce + ciphertext
 
     def supports(
         self,
@@ -302,13 +369,20 @@ class LocalEncryptedSecretsManager(SecretsManager):
 
     def _read_all(self) -> dict[str, str]:
         """Decrypt and return all secrets stored in vault_path, or {} if the vault does not exist yet."""
+        self._check_not_symlink()
         if not self.vault_path.exists():
             return {}
         try:
             envelope = json.loads(self.vault_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise SecretError(f"cannot read encrypted vault: {exc}") from exc
-        if not isinstance(envelope, dict) or envelope.get("v") != _VAULT_VERSION:
+        version = envelope.get("v") if isinstance(envelope, dict) else None
+        if (
+            not isinstance(envelope, dict)
+            or not isinstance(version, int)
+            or isinstance(version, bool)
+            or version not in _VAULT_SUPPORTED_VERSIONS
+        ):
             raise SecretError("encrypted vault has an unsupported format or version")
         try:
             salt = base64.b64decode(envelope["salt"])
@@ -317,8 +391,10 @@ class LocalEncryptedSecretsManager(SecretsManager):
             mac = base64.b64decode(envelope["mac"])
         except (KeyError, TypeError, ValueError) as exc:
             raise SecretError("encrypted vault is missing required cryptographic fields") from exc
+        if len(salt) != _VAULT_SALT_LEN or len(nonce) != _VAULT_NONCE_LEN:
+            raise SecretError("encrypted vault has invalid salt or nonce length")
         enc_key, mac_key = _derive_keys(self._passphrase, salt)
-        expected_mac = hmac.new(mac_key, salt + nonce + ciphertext, hashlib.sha256).digest()
+        expected_mac = hmac.new(mac_key, self._mac_input(version, salt, nonce, ciphertext), hashlib.sha256).digest()
         if not hmac.compare_digest(expected_mac, mac):
             raise SecretError("encrypted vault authentication failed (wrong passphrase or tampered file)")
         plaintext = _ctr_xor(enc_key, nonce, ciphertext)
@@ -332,13 +408,14 @@ class LocalEncryptedSecretsManager(SecretsManager):
 
     def _write_all(self, data: Mapping[str, str]) -> None:
         """Encrypt data with a fresh salt and nonce and atomically write vault_path with 0600 mode."""
+        self._check_not_symlink()
         self.vault_path.parent.mkdir(parents=True, exist_ok=True)
-        salt = std_secrets.token_bytes(16)
-        nonce = std_secrets.token_bytes(16)
+        salt = std_secrets.token_bytes(_VAULT_SALT_LEN)
+        nonce = std_secrets.token_bytes(_VAULT_NONCE_LEN)
         enc_key, mac_key = _derive_keys(self._passphrase, salt)
         plaintext = json.dumps(dict(data), sort_keys=True).encode("utf-8")
         ciphertext = _ctr_xor(enc_key, nonce, plaintext)
-        mac = hmac.new(mac_key, salt + nonce + ciphertext, hashlib.sha256).digest()
+        mac = hmac.new(mac_key, self._mac_input(_VAULT_VERSION, salt, nonce, ciphertext), hashlib.sha256).digest()
         envelope = {
             "v": _VAULT_VERSION,
             "salt": base64.b64encode(salt).decode("ascii"),
@@ -352,6 +429,7 @@ class LocalEncryptedSecretsManager(SecretsManager):
             os.chmod(tmp_path, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(envelope, fh, indent=2, sort_keys=True)
+            self._check_not_symlink()
             os.replace(tmp_path, self.vault_path)
             os.chmod(self.vault_path, 0o600)
         except BaseException:  # pragma: no cover - atomic write cleanup guard
@@ -367,25 +445,35 @@ class LocalEncryptedSecretsManager(SecretsManager):
         clean_key = key.strip()
         if not clean_key or not isinstance(value, str) or not value:
             raise SecretError("secret key and value must be non-empty strings")
-        data = self._read_all()
-        data[clean_key] = value
-        self._write_all(data)
+        self.vault_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._vault_lock(exclusive=True):
+            data = self._read_all()
+            data[clean_key] = value
+            self._write_all(data)
 
     def delete_secret(
         self,
         key: str,  # Secret key name to remove
     ) -> bool:  # True if the key existed and was removed
         """Remove one secret key from the local encrypted vault."""
-        data = self._read_all()
-        if key not in data:
+        self._check_not_symlink()
+        if not self.vault_path.parent.exists():
             return False
-        del data[key]
-        self._write_all(data)
-        return True
+        with self._vault_lock(exclusive=True):
+            data = self._read_all()
+            if key not in data:
+                return False
+            del data[key]
+            self._write_all(data)
+            return True
 
     def list_keys(self) -> list[str]:  # Sorted secret key names (never values)
         """Return the sorted list of secret key names stored in the vault."""
-        return sorted(self._read_all())
+        self._check_not_symlink()
+        if not self.vault_path.exists():
+            return []
+        with self._vault_lock(exclusive=False):
+            return sorted(self._read_all())
 
     def resolve(
         self,
@@ -398,7 +486,11 @@ class LocalEncryptedSecretsManager(SecretsManager):
         scheme, target = parse_credential_ref(ref)
         if scheme != "local-vault":
             raise SecretError(f"{self.name} does not support {ref!r}")
-        data = self._read_all()
+        self._check_not_symlink()
+        if not self.vault_path.exists():
+            raise SecretError(f"secret {target!r} was not found in local encrypted vault")
+        with self._vault_lock(exclusive=False):
+            data = self._read_all()
         if target not in data:
             raise SecretError(f"secret {target!r} was not found in local encrypted vault")
         env_key = (

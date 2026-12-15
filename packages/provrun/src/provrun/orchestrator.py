@@ -16,6 +16,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
@@ -49,6 +50,23 @@ __all__ = [
     "default_executions_db",
     "new_execution_id",
 ]
+
+
+def _atomic_write_json(path: Path, doc: Any, *, mode: int = 0o600) -> None:
+    """Atomically write JSON to path with restricted permissions via mkstemp + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, indent=2)
+        os.replace(tmp_path, path)
+        os.chmod(path, mode)
+    except BaseException:  # pragma: no cover - atomic write cleanup guard
+        tmp_path.unlink(missing_ok=True)
+        raise
+
 
 EXECUTION_KINDS: tuple[str, ...] = ("single_run", "dag_sweep", "judge_pass", "mlflow_copy", "tour")
 EXECUTION_STATUSES: tuple[str, ...] = ("queued", "running", "completed", "failed", "cancelled")
@@ -1430,7 +1448,7 @@ class LocalProcessOrchestrator(Orchestrator):
             "payload": dict(plan.payload),
         }
         try:
-            payload_path.write_text(json.dumps(worker_doc, indent=2), encoding="utf-8")
+            _atomic_write_json(payload_path, worker_doc, mode=0o600)
             worker_env = _build_worker_env(plan.runtime_config, leases, base_environ=self._environ)
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -1487,7 +1505,14 @@ class LocalProcessOrchestrator(Orchestrator):
                 os.killpg(proc.pid, signal.SIGTERM)
             except (ProcessLookupError, PermissionError):  # pragma: no cover - already exited
                 pass
-            await proc.communicate()
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover - already exited
+                    pass
+                await proc.communicate()
             self._procs.pop(plan.execution_id, None)
             self._revoke_leases(plan.execution_id)
             return updated

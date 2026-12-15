@@ -519,10 +519,11 @@ def check_mcp_uri(
         return "mcp:// URI must have form mcp://org/domain/env/name"
     if u.authority.lower() != ctx.org.lower():
         return f"org {u.authority!r} is not this run's org {ctx.org!r}"
+    mcp_uri = str(u.without_selector()).rstrip("/")
     if u.segments[1].lower() != ctx.env.lower():
-        return f"env {u.segments[1]!r} is not this run's env {ctx.env!r}"
+        if profile is None or not profile.allows_cross_env_mcp(mcp_uri):
+            return f"env {u.segments[1]!r} is not this run's env {ctx.env!r}"
     if profile is not None:
-        mcp_uri = str(u.without_selector()).rstrip("/")
         try:
             profile.check_uri_scheme("mcp", mcp_server=u.segments[2], mcp_uri=mcp_uri)
         except ProveviError as exc:
@@ -688,6 +689,8 @@ class ResourceBroker(Broker):
                 )
             return self._make_grant(uri, mode, True, "allowed by resource broker (physical URI in dev)")
 
+        if u.scheme == "mcp":
+            return self._make_grant(uri, mode, True, "allowed by resource broker")
         if len(u.segments) < 2:
             return self._make_grant(uri, mode, False, "logical URI must have form scheme://org/domain/env/...")
         if u.authority != ctx.org:

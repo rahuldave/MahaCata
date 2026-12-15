@@ -187,7 +187,7 @@ Open the `v2` run in `provui` (`:8765`, signed in as `operator` / `demo-ops-pass
 
 ![provui Tab 2 Timeline and Payloads on the v2 run showing ResourceBroker grants for provider-lookup and provcat-ro, ProvcatReadOnlyMcp input_staged, host-observed mcp:provcat-ro tool_called, and TraceImporter parsed steps.](assets/benefits-migration-tour/04-provui-v2-timeline-observed.png)
 
-3. **Apps -> `web-v2` -> Profile** displays `profile://acme/benefits/staging/navigator-app-v2` inheriting `base-app-v2`. It sets `network_mode: "none"`, includes `mcp` in `allowed_schemes`, allows `provider-lookup` and `provcat-ro` in `allowed_mcp_servers`, lists both `benefits-v1` and `benefits-v2` in `allowed_code_uris`, and allows `react_app`, `api` and `cli` surfaces.
+3. **Apps -> `web-v2` -> Profile** displays `profile://acme/benefits/staging/navigator-app-v2` inheriting `base-app-v2`. It sets `network_mode: "none"`, includes `mcp` in `allowed_schemes`, allows the exact `mcp://acme/benefits/staging/provider-lookup` and `mcp://acme/benefits/staging/provcat-ro` URIs in `allowed_mcp_servers`, lists both `benefits-v1` and `benefits-v2` in `allowed_code_uris`, and allows `react_app`, `api` and `cli` surfaces.
 
 ![provui App Profile view for app://acme/benefits/staging/navigator/web-v2 showing profile://acme/benefits/staging/navigator-app-v2 with network_mode none, mcp scheme, provider-lookup and provcat-ro allowlists, and benefits-v1 and benefits-v2 code URIs.](assets/benefits-migration-tour/05-provui-v2-app-profile.png)
 

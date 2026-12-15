@@ -297,6 +297,8 @@ class Catalog:
         if refs_in_path:
             if target_physical.selector is not None:
                 raise StoreError(f"snapshot pinned URI {target_physical} must not carry a ?at= selector")
+            if not (actual_segs and _PINNED_REF_RE.fullmatch(actual_segs[0])):
+                raise StoreError(f"snapshot pinned URI {target_physical} must carry a pinned commit ref")
             expect_exact_ref = bool(
                 (expected_segs and _PINNED_REF_RE.fullmatch(expected_segs[0]))
                 or (snap.uri.selector is not None and snap.uri.selector.kind == "commit")
@@ -306,7 +308,6 @@ class Catalog:
                 and len(actual_segs) == len(expected_segs)
                 and len(actual_segs) >= 2
                 and actual_segs[1:] == expected_segs[1:]
-                and bool(_PINNED_REF_RE.fullmatch(actual_segs[0]))
             )
             if not same_path:
                 raise StoreError(f"snapshot pinned URI {target_physical} does not match resolved {expected_physical}")

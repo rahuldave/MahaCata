@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Coroutine, Iterable, Mapping
@@ -173,7 +175,7 @@ def _has_symlink_under(path: Path, anchor: Path) -> bool:
 
 def _safe_execution_log_path(raw_path: str | None, roots: Iterable[Path]) -> Path | None:
     """Validate that a log or event_log_path is a non-symlink regular file confined inside roots."""
-    if not raw_path:
+    if not raw_path or "\x00" in raw_path:
         return None
     spath = Path(raw_path)
     if spath.is_symlink():
@@ -252,12 +254,18 @@ def _append_done_if_missing(
     exit_code: int | None = None,
     artifacts: Iterable[str] | None = None,
 ) -> None:
-    """Ensure a stream JSONL file terminates with a numbered done event."""
+    """Ensure a stream JSONL file terminates with a numbered done event without racing concurrent writers."""
     stream_path.parent.mkdir(parents=True, exist_ok=True)
-    count = 0
-    has_done = False
-    if stream_path.is_file():
-        with stream_path.open("r", encoding="utf-8", errors="replace") as handle:
+    if stream_path.is_symlink():
+        return
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(stream_path), flags, 0o644)
+    with os.fdopen(fd, "r+", encoding="utf-8", errors="replace") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            handle.seek(0)
+            count = 0
+            has_done = False
             for line in handle:
                 text = line.strip()
                 if not text:
@@ -269,20 +277,22 @@ def _append_done_if_missing(
                     continue
                 if isinstance(item, dict) and item.get("type") == "done":
                     has_done = True
-    if has_done:
-        return
-    done_item: dict[str, Any] = {"n": count + 1, "type": "done", "status": status}
-    if run_id is not None:
-        done_item["run_id"] = run_id
-    if exit_code is not None:
-        done_item["exit_code"] = exit_code
-    if artifacts is not None:
-        clean_arts = [str(a) for a in artifacts if isinstance(a, str) and a]
-        if clean_arts:
-            done_item["artifacts"] = clean_arts
-    with stream_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(done_item) + "\n")
-        handle.flush()
+            if has_done:
+                return
+            done_item: dict[str, Any] = {"n": count + 1, "type": "done", "status": status}
+            if run_id is not None:
+                done_item["run_id"] = run_id
+            if exit_code is not None:
+                done_item["exit_code"] = exit_code
+            if artifacts is not None:
+                clean_arts = [str(a) for a in artifacts if isinstance(a, str) and a]
+                if clean_arts:
+                    done_item["artifacts"] = clean_arts
+            handle.seek(0, os.SEEK_END)
+            handle.write(json.dumps(done_item) + "\n")
+            handle.flush()
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 class JobSupervisor:
@@ -375,7 +385,7 @@ class JobSupervisor:
         roots = [self.work_dir]
         store_dir = self.execution_store.storage_dir()
         if store_dir is not None:
-            roots.append(store_dir)
+            roots.append(store_dir / "executions")
         roots_fn = getattr(self.orchestrator, "storage_roots", None)
         if callable(roots_fn):
             roots.extend(roots_fn())
@@ -384,6 +394,9 @@ class JobSupervisor:
     def redact_roots(self) -> tuple[Path, ...]:  # Server-local paths scrubbed from public responses and logs
         """Return server-local directory roots redacted from public execution responses and log tails."""
         roots = [*self.allowed_log_roots(), self.runs_root]
+        store_dir = self.execution_store.storage_dir()
+        if store_dir is not None:
+            roots.append(store_dir)
         if self.repo_root is not None:
             roots.append(self.repo_root)
         if self.evidence_db is not None:
@@ -541,9 +554,19 @@ class JobSupervisor:
             stream_path = exec_dir / "stream.jsonl"
             if spec_payload is not None:
                 spec_path = exec_dir / "spec.json"
-                spec_path.write_text(json.dumps(dict(spec_payload), sort_keys=True), encoding="utf-8")
-                if spec_chmod is not None:
-                    os.chmod(spec_path, spec_chmod)
+                mode = spec_chmod if spec_chmod is not None else 0o600
+                fd, tmp_name = tempfile.mkstemp(prefix=".spec-", dir=str(exec_dir))
+                tmp_path = Path(tmp_name)
+                try:
+                    os.chmod(tmp_path, mode)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(dict(spec_payload), fh, sort_keys=True)
+                    os.replace(tmp_path, spec_path)
+                    if spec_chmod is not None:
+                        os.chmod(spec_path, spec_chmod)
+                except BaseException:  # pragma: no cover - atomic spec cleanup guard
+                    tmp_path.unlink(missing_ok=True)
+                    raise
             handle = ExecutionHandle(
                 execution_id=eid,
                 kind=kind,
@@ -1052,35 +1075,38 @@ class JobSupervisor:
         """Wait for a worker subprocess to exit, revoke leases, finalize unrecorded crashes and dispatch next."""
         exit_code = proc.wait()
         self._release_orchestrator_leases(execution_id)
-        with self._lock:
-            self._procs.pop(execution_id, None)
-            was_cancelled = execution_id in self._cancelling
-            self._cancelling.discard(execution_id)
-        cur_h = self.execution_store.get(execution_id)
-        if cur_h is not None and (cur_h.metadata or {}).get("cancel_requested"):
-            was_cancelled = True
-        if was_cancelled and exit_code != 0:
-            final_status = "cancelled"
-            err: str | None = "cancelled by user"
-        elif exit_code == 0:
-            final_status = "completed"
-            err = None
-        else:
-            final_status = "failed"
-            err = f"worker exited with code {exit_code}"
-        updated, transitioned = self.execution_store.transition_status(
-            execution_id,
-            final_status,
-            finished_at=_utc_now(),
-            exit_code=exit_code,
-            error=err,
-        )
-        if updated is not None:
-            rid = updated.run_ids[0] if updated.run_ids else None
-            if transitioned:
-                _append_done_if_missing(stream_path, status=final_status, run_id=rid, exit_code=exit_code)
+        try:
+            with self._lock:
+                was_cancelled = execution_id in self._cancelling
+            cur_h = self.execution_store.get(execution_id)
+            if cur_h is not None and (cur_h.metadata or {}).get("cancel_requested"):
+                was_cancelled = True
+            if was_cancelled and exit_code != 0:
+                final_status = "cancelled"
+                err: str | None = "cancelled by user"
+            elif exit_code == 0:
+                final_status = "completed"
+                err = None
             else:
-                _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
+                final_status = "failed"
+                err = f"worker exited with code {exit_code}"
+            updated, transitioned = self.execution_store.transition_status(
+                execution_id,
+                final_status,
+                finished_at=_utc_now(),
+                exit_code=exit_code,
+                error=err,
+            )
+            if updated is not None:
+                rid = updated.run_ids[0] if updated.run_ids else None
+                if transitioned:
+                    _append_done_if_missing(stream_path, status=final_status, run_id=rid, exit_code=exit_code)
+                else:
+                    _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
+        finally:
+            with self._lock:
+                self._procs.pop(execution_id, None)
+                self._cancelling.discard(execution_id)
         self.dispatch()
 
     def _terminate_pid(self, pid: int) -> None:

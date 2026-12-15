@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import os
 import re
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -409,16 +411,24 @@ def build_staging_manifest(
 
 
 class _ValidatedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """HTTP redirect handler that validates every redirect target before following it."""
+    """HTTP redirect handler that validates every redirect target and blocks HTTPS downgrades."""
 
     def __init__(self, validator: Callable[[str], str]) -> None:
         super().__init__()
         self._validator = validator
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
-        """Validate the redirect target URL against the transport scheme and host policy."""
-        self._validator(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        """Validate the redirect target URL and forbid https-to-http protocol downgrade."""
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        src_scheme = urllib.parse.urlsplit(req.full_url).scheme.lower()
+        dst_scheme = urllib.parse.urlsplit(resolved).scheme.lower()
+        if src_scheme == "https" and dst_scheme != "https":
+            raise InputCheckError(
+                f"disallowed presigned redirect downgrade from https to {dst_scheme or 'unknown'}: "
+                f"{redact_presigned_url(resolved)}"
+            )
+        self._validator(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
 
 
 class RemoteStagingTransport:
@@ -456,6 +466,8 @@ class RemoteStagingTransport:
                 f"presigned URL contains whitespace or control characters: {redact_presigned_url(url)}"
             )
         parsed = urllib.parse.urlsplit(url)
+        if parsed.username is not None or parsed.password is not None:
+            raise InputCheckError(f"presigned URL must not contain userinfo: {redact_presigned_url(url)}")
         scheme = parsed.scheme.lower()
         host = (parsed.hostname or "").lower()
         if not host:
@@ -500,11 +512,56 @@ class RemoteStagingTransport:
             raise InputCheckError(f"failed to fetch presigned blob {redact_presigned_url(url)}: {detail}") from None
         return b"".join(chunks)
 
+    def _stream_fetch_to_file(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        expected_size: int | None = None,
+    ) -> tuple[int, str]:
+        """Stream a blob to dest over validated HTTPS without buffering the whole payload in memory."""
+        self._validate_download_url(url)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _ValidatedRedirectHandler(self._validate_download_url),
+        )
+        req = urllib.request.Request(url, method="GET")
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            with opener.open(req, timeout=self.timeout_seconds) as resp, dest.open("wb") as fh:
+                while True:
+                    chunk = resp.read(_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > self.max_blob_bytes:
+                        raise InputCheckError(
+                            f"presigned blob from {redact_presigned_url(url)} exceeds max_blob_bytes "
+                            f"({self.max_blob_bytes})"
+                        )
+                    if expected_size is not None and total > expected_size:
+                        raise InputCheckError(
+                            f"presigned blob from {redact_presigned_url(url)} exceeds expected size ({expected_size})"
+                        )
+                    fh.write(chunk)
+                    hasher.update(chunk)
+        except InputCheckError:
+            raise
+        except urllib.error.HTTPError as exc:
+            raise InputCheckError(
+                f"failed to fetch presigned blob {redact_presigned_url(url)}: HTTP {exc.code}"
+            ) from None
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+            detail = type(exc).__name__
+            raise InputCheckError(f"failed to fetch presigned blob {redact_presigned_url(url)}: {detail}") from None
+        return total, hasher.hexdigest()
+
     def fetch_blob(
         self,
         ref: StagingFileRef,  # Verified file descriptor with expected size, SHA-256, and presigned URL
     ) -> Path:  # Immutable 0o444 blob path inside NodeBlobCache
-        """Return a verified blob from ``NodeBlobCache``, downloading and checking SHA-256 on miss."""
+        """Return a verified blob from ``NodeBlobCache``, streaming and checking SHA-256 on miss."""
         cached = self.cache.get_blob(ref.sha256)
         if cached is not None:
             if cached.stat().st_size == ref.size:
@@ -513,20 +570,41 @@ class RemoteStagingTransport:
             raise InputCheckError(
                 f"blob {ref.sha256} declared size {ref.size} exceeds max_blob_bytes ({self.max_blob_bytes})"
             )
-        raw = self._fetcher(ref.presigned_url) if self._fetcher is not None else self._default_fetch(ref.presigned_url)
-        if len(raw) != ref.size:
-            raise InputCheckError(
-                f"blob {ref.sha256} downloaded {len(raw)} bytes != expected {ref.size} "
-                f"from {redact_presigned_url(ref.presigned_url)}"
-            )
-        actual_sha = hashlib.sha256(raw).hexdigest()
-        if actual_sha != ref.sha256:
-            raise InputCheckError(
-                f"blob SHA-256 mismatch from {redact_presigned_url(ref.presigned_url)}: "
-                f"got {actual_sha}, expected {ref.sha256}"
-            )
-        blob_path, _ = self.cache.put_blob_bytes(raw)
-        return blob_path
+        if self._fetcher is not None:
+            raw = self._fetcher(ref.presigned_url)
+            if len(raw) != ref.size:
+                raise InputCheckError(
+                    f"blob {ref.sha256} downloaded {len(raw)} bytes != expected {ref.size} "
+                    f"from {redact_presigned_url(ref.presigned_url)}"
+                )
+            actual_sha = hashlib.sha256(raw).hexdigest()
+            if actual_sha != ref.sha256:
+                raise InputCheckError(
+                    f"blob SHA-256 mismatch from {redact_presigned_url(ref.presigned_url)}: "
+                    f"got {actual_sha}, expected {ref.sha256}"
+                )
+            blob_path, _ = self.cache.put_blob_bytes(raw)
+            return blob_path
+
+        fd, tmp_name = tempfile.mkstemp(dir=self.cache._tmpdir(), prefix="dl-")
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            total, actual_sha = self._stream_fetch_to_file(ref.presigned_url, tmp_path, expected_size=ref.size)
+            if total != ref.size:
+                raise InputCheckError(
+                    f"blob {ref.sha256} downloaded {total} bytes != expected {ref.size} "
+                    f"from {redact_presigned_url(ref.presigned_url)}"
+                )
+            if actual_sha != ref.sha256:
+                raise InputCheckError(
+                    f"blob SHA-256 mismatch from {redact_presigned_url(ref.presigned_url)}: "
+                    f"got {actual_sha}, expected {ref.sha256}"
+                )
+            blob_path, _ = self.cache.put_blob(tmp_path)
+            return blob_path
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
     def materialize_entry(
         self,

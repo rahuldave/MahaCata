@@ -98,11 +98,18 @@ _BLOCKED_EXTRA_ENV = frozenset(
     {
         "LD_PRELOAD",
         "LD_LIBRARY_PATH",
+        "LD_AUDIT",
         "DYLD_INSERT_LIBRARIES",
         "DYLD_LIBRARY_PATH",
         "PYTHONINSPECT",
         "PYTHONSTARTUP",
         "PYTHONUSERBASE",
+        "PYTHONHOME",
+        "PYTHONEXECUTABLE",
+        "PYTHONPLATLIBDIR",
+        "PYTHONBREAKPOINT",
+        "BASH_ENV",
+        "ENV",
         "PROVRUN_BROKER_TOKEN",
         "PROVRUN_BROKER_TOKEN_FILE",
         "PROVRUN_BROKER_SOCKET",
@@ -111,6 +118,66 @@ _BLOCKED_EXTRA_ENV = frozenset(
         "PROVRUN_TOOLS_BIN_DIR",
     }
 )
+_UV_SAFE_ENV_KEYS = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
+        "UV_LINK_MODE",
+        "UV_OFFLINE",
+        "UV_NO_PROGRESS",
+        "SYSTEMROOT",
+    }
+)
+
+
+def _is_blocked_extra_env(key: str) -> bool:
+    """Return True if key is a forbidden loader, shell-startup, Python-hook, or broker env variable."""
+    return key in _BLOCKED_EXTRA_ENV or key.startswith(("DYLD_", "LD_"))
+
+
+def _sanitized_uv_env(staging_dir: Path) -> dict[str, str]:
+    """Build a minimal host environment for ``uv sync`` without leaking ambient secrets or loader vars."""
+    clean: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if _is_blocked_extra_env(k):
+            continue
+        if k in _UV_SAFE_ENV_KEYS or k.startswith("LC_"):
+            clean[k] = v
+    clean["UV_PROJECT_ENVIRONMENT"] = str(staging_dir)
+    return clean
+
+
+def _validate_events_path(events_dir: Path) -> Path:
+    """Reject symlinked events_dir or events.ndjson and non-regular files, returning the events file path."""
+    if events_dir.is_symlink():
+        raise ProvrunError(f"worker events directory must not be a symlink: {events_dir}")
+    events_root = events_dir.resolve()
+    events_path = events_root / "events.ndjson"
+    if events_path.is_symlink():
+        raise ProvrunError(f"worker events path must not be a symlink: {events_path}")
+    if events_path.exists() and not events_path.is_file():
+        raise ProvrunError(f"worker events path must be a regular file: {events_path}")
+    return events_path
 
 
 @dataclass(frozen=True)
@@ -333,7 +400,7 @@ def ensure_uv_venv(
     if not uv_path:
         raise ProvrunError("uv binary not found on PATH; install uv to sync code+pkg:// dependencies")
     staging_dir = cache_dir / f".staging-{abi}-{actual_sha[:12]}-{uuid.uuid4().hex[:8]}"
-    env = {**os.environ, "UV_PROJECT_ENVIRONMENT": str(staging_dir)}
+    env = _sanitized_uv_env(staging_dir)
     cmd = [uv_path, "sync", "--frozen", "--no-install-project", "--project", str(root)]
     if python_executable is not None:
         cmd.extend(["--python", str(python_executable)])
@@ -525,13 +592,22 @@ def build_bwrap_command(
         and _paths_overlap(clean_broker_sock, "/run/mahacata/broker.token")
     ):
         raise ProvrunError("agent_broker_socket must not collide with /run/mahacata/broker.token")
-    if tools_bin_dir is not None and tools_bin_dir.is_symlink():
-        raise ProvrunError(f"tools_bin_dir must not be a symlink: {tools_bin_dir}")
-    if broker_socket_path is not None and broker_socket_path.is_symlink():
-        raise ProvrunError(f"broker_socket_path must not be a symlink: {broker_socket_path}")
-    if broker_token_file is not None and broker_token_file.is_symlink():
-        raise ProvrunError(f"broker_token_file must not be a symlink: {broker_token_file}")
-    events_path = events_dir.resolve() / "events.ndjson"
+    for mount_lbl, mount_p in (
+        ("code_dir", code_dir),
+        ("input_dir", input_dir),
+        ("output_dir", output_dir),
+        ("scratch_dir", scratch_dir),
+        ("skills_dir", skills_dir),
+        ("paged_dir", paged_dir),
+        ("context_packs_dir", context_packs_dir),
+        ("workspace_dir", workspace_dir),
+        ("tools_bin_dir", tools_bin_dir),
+        ("broker_socket_path", broker_socket_path),
+        ("broker_token_file", broker_token_file),
+    ):
+        if mount_p is not None and mount_p.is_symlink():
+            raise ProvrunError(f"{mount_lbl} must not be a symlink: {mount_p}")
+    events_path = _validate_events_path(events_dir)
     if not events_path.exists():
         events_path.parent.mkdir(parents=True, exist_ok=True)
         events_path.touch()
@@ -604,7 +680,7 @@ def build_bwrap_command(
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
-            if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
+            if k not in env_vars and not _is_blocked_extra_env(k):
                 env_vars[k] = v
     for k, v in sorted(env_vars.items()):
         cmd.extend(["--setenv", k, v])
@@ -725,12 +801,9 @@ def build_sandbox_exec_command(
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
-    events_root = events_dir.resolve()
-    events_path = events_root / "events.ndjson"
-    if events_path.is_symlink():
-        raise ProvrunError(f"worker events path must not be a symlink: {events_path}")
+    events_path = _validate_events_path(events_dir)
     if not events_path.exists():
-        events_root.mkdir(parents=True, exist_ok=True)
+        events_path.parent.mkdir(parents=True, exist_ok=True)
         events_path.touch()
     events_path = events_path.resolve()
 
@@ -836,7 +909,7 @@ def build_sandbox_exec_command(
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
-            if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
+            if k not in env_vars and not _is_blocked_extra_env(k):
                 env_vars[k] = v
     cmd = [sandbox_exec_bin, "-p", profile, "--", *_resolve_python_entrypoint(entrypoint, python_bin=py_bin)]
     return cmd, env_vars
@@ -867,6 +940,7 @@ def _build_unisolated_command(
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
+    events_path = _validate_events_path(events_dir)
     path_parts = [str(py_bin.parent)]
     if tools_bin_dir is not None:
         path_parts.append(str(tools_bin_dir.resolve()))
@@ -882,7 +956,7 @@ def _build_unisolated_command(
         "PROVRUN_OUTPUT_DIR": str(output_dir.resolve()),
         "PROVRUN_SCRATCH_DIR": str(scratch_dir.resolve()),
         "PROVRUN_REQUEST_PATH": str((input_dir / "_request.json").resolve()),
-        "PROVRUN_EVENTS_OUT": str((events_dir / "events.ndjson").resolve()),
+        "PROVRUN_EVENTS_OUT": str(events_path.resolve()),
     }
     if skills_dir is not None:
         env_vars["PROVRUN_SKILLS_DIR"] = str(skills_dir.resolve())
@@ -904,7 +978,7 @@ def _build_unisolated_command(
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
-            if k not in env_vars and k not in _BLOCKED_EXTRA_ENV:
+            if k not in env_vars and not _is_blocked_extra_env(k):
                 env_vars[k] = v
     return _resolve_python_entrypoint(entrypoint, python_bin=py_bin), env_vars
 
@@ -956,8 +1030,10 @@ async def run_sandboxed_worker(
     )
 
     events_dir = ctx.folder / "worker_events"
+    if events_dir.is_symlink():
+        raise ProvrunError(f"worker events directory must not be a symlink: {events_dir}")
     events_dir.mkdir(parents=True, exist_ok=True)
-    events_path = events_dir / "events.ndjson"
+    events_path = _validate_events_path(events_dir)
     events_path.write_bytes(b"")
 
     await asyncio.to_thread(write_worker_request, run.input_dir, request)

@@ -442,7 +442,7 @@ def bootstrap_workspace(
                 read_only=True,
                 allowed_tools=("lookup_clinic",),
                 max_rows=2,
-                allowed_callers=(PROJECT_URI, APP_V2_URI),
+                allowed_callers=(APP_V2_URI,),
             ),
         ),
         message="commit provider-lookup mcp.yaml manifest",
@@ -502,7 +502,7 @@ def bootstrap_workspace(
         {
             "inheritance": {"parent": base_v2_pin},
             "access": {
-                "allowed_mcp_servers": ["provider-lookup", "provcat-ro"],
+                "allowed_mcp_servers": [PROVIDER_MCP_URI, "mcp://acme/benefits/staging/provcat-ro"],
             },
             "execution": {
                 "allowed_backends": ["workflow"],

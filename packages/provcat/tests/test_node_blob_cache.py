@@ -469,11 +469,21 @@ def test_node_blob_cache_moto_s3_folder_and_commit_fetch_and_logical_only_presig
                     kind="file",
                 )
             )
-        with pytest.raises(StoreError, match="does not match resolved"):
+        with pytest.raises(StoreError, match="must carry a pinned commit ref"):
             lfs_cat.issue_presigned_read_for_snapshot(
                 Snapshot(
                     uri=parse("lfsdata://repo/doc.txt"),
                     pinned=parse("lfs://repo/prod/doc.txt"),
+                    path=snap.path,
+                    digest=snap.digest,
+                    kind="file",
+                )
+            )
+        with pytest.raises(StoreError, match="must carry a pinned commit ref"):
+            lfs_cat.issue_presigned_read_for_snapshot(
+                Snapshot(
+                    uri=parse("lfsdata://repo/doc.txt"),
+                    pinned=parse("lfs://repo/main/doc.txt"),
                     path=snap.path,
                     digest=snap.digest,
                     kind="file",
