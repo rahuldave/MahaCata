@@ -72,6 +72,7 @@ _ALLOWED_TOP_KEYS = frozenset(
         "tools",
         "execution",
         "sandbox",
+        "delegation",
         "human_in_loop",
         "evidence",
         "telemetry",
@@ -104,6 +105,7 @@ _MAPPING_SECTIONS = frozenset(
         "tools",
         "execution",
         "sandbox",
+        "delegation",
         "human_in_loop",
         "evidence",
         "telemetry",
@@ -162,6 +164,7 @@ def _check_control_loosening(
         "surfaces",
         "access",
         "sandbox",
+        "delegation",
         "human_in_loop",
         "evidence",
         "data",
@@ -191,6 +194,7 @@ def _check_control_loosening(
         (("evidence", "bundle_required"), False),
         (("data", "db", "read_only"), False),
         (("execution", "allow_dirty_code"), True),
+        (("delegation", "enabled"), True),
     )
     for path, looser_val in bool_rules:
         dotted = ".".join(path)
@@ -218,6 +222,9 @@ def _check_control_loosening(
         ("data", "db", "max_rows"),
         ("execution", "max_timeout"),
         ("execution", "max_request_limit"),
+        ("delegation", "max_depth"),
+        ("delegation", "max_fanout"),
+        ("delegation", "max_budget_usd"),
     )
     for cap_path in cap_paths:
         p_ok, p_cap = _nested_get(parent, cap_path)

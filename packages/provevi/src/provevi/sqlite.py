@@ -2183,8 +2183,10 @@ class SqliteRecord(RunRecord):
     def payload_digest(
         self,
         name: str,  # The payload's SHA-256, as an event names it
-    ) -> str | None:  # The SHA-256 of its file's bytes; `None` when the file does not record it or its file is missing
-        """Hash the payload called name, if the store records the payload. May raise OSError."""
+    ) -> str | None:  # The SHA-256 of its file's bytes; `None` when absent, unrecorded or rejected as unsafe
+        """Hash the payload called name, rejecting symlinks and path traversal. May raise OSError."""
+        if not name or "/" in name or "\\" in name or name in {".", ".."} or "\x00" in name:
+            return None
         if not self._q("SELECT 1 FROM provevi_payloads WHERE run_id = ? AND sha256 = ?", (self.run_id, name)):
             return None
         if self.store.payload_store is not None:
@@ -2192,10 +2194,14 @@ class SqliteRecord(RunRecord):
                 return sha256_bytes(self.store.payload_store.get(name))
             except (KeyError, FileNotFoundError):
                 return None
+        if self.folder is not None:
+            resolved = _safe_local_payload_path(self.folder / "payloads", name, check_evidence_ancestors=True)
+            return sha256_bytes(resolved.read_bytes()) if resolved is not None else None
         p = self._payload_path(name)
-        if p is None or not p.exists():
+        if p is None:
             return None
-        return sha256_bytes(p.read_bytes())
+        resolved = _safe_local_payload_path(p.parent, p.name, check_evidence_ancestors=True)
+        return sha256_bytes(resolved.read_bytes()) if resolved is not None else None
 
     def assessments(self) -> list[dict]:  # Assessment rows for this run and its spans
         """The assessments of this run, and of its spans, in the order they were made.

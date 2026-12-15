@@ -11,7 +11,7 @@ import json
 import re
 import socket
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -2061,7 +2061,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if payload.kind == "entry":
             if not payload.prefix or not payload.target:
                 raise HTTPException(status_code=400, detail="entry requires prefix and target")
-            with request.app.state.config_lock, _domain_errors():
+            with request.app.state.config_lock, source.locked(), _domain_errors():
                 updated = copy.deepcopy(source.raw())
                 bucket = _target_bucket(updated, payload.tenant)
                 entries = bucket.setdefault("entries", {})
@@ -2075,7 +2075,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if payload.kind == "stage":
             if not payload.uri or not payload.stage or not payload.target:
                 raise HTTPException(status_code=400, detail="stage requires uri, stage and target")
-            with request.app.state.config_lock, _domain_errors():
+            with request.app.state.config_lock, source.locked(), _domain_errors():
                 updated = copy.deepcopy(source.raw())
                 bucket = _target_bucket(updated, payload.tenant)
                 stages = bucket.setdefault("stages", {})
@@ -2096,7 +2096,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 spec["tenant"] = payload.tenant_part
             if payload.match:
                 spec["match"] = dict(payload.match)
-            with request.app.state.config_lock, _domain_errors():
+            with request.app.state.config_lock, source.locked(), _domain_errors():
                 updated = copy.deepcopy(source.raw())
                 updated.setdefault("schemes", {})[payload.name] = spec
                 _validate_and_save(source, updated)
@@ -2106,7 +2106,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if not payload.name or not payload.driver:
             raise HTTPException(status_code=400, detail="store requires name and driver")
         clean_options = _validate_web_store_options(payload.driver, payload.options)
-        with request.app.state.config_lock, _domain_errors():
+        with request.app.state.config_lock, source.locked(), _domain_errors():
             updated = copy.deepcopy(source.raw())
             bucket = _target_bucket(updated, payload.tenant)
             stores = bucket.setdefault("stores", {})
@@ -2148,7 +2148,8 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if not dry_run and not _is_writable_source(source):
             raise HTTPException(status_code=400, detail=f"catalog config {source.location} is read-only")
 
-        with request.app.state.config_lock, _domain_errors():
+        lock_ctx = nullcontext() if dry_run else source.locked()
+        with request.app.state.config_lock, _domain_errors(source=source), lock_ctx:
             raw = source.raw()
             updated = copy.deepcopy(raw)
             section_map = {"entry": "entries", "stage": "stages", "scheme": "schemes", "store": "stores"}
@@ -2415,7 +2416,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 _reject_interpolations(manifest.to_dict(), uri)
                 planned.append((uri, manifest))
 
-        with request.app.state.config_lock, _domain_errors():
+        with request.app.state.config_lock, source.locked(), _domain_errors():
             updated = copy.deepcopy(source.raw())
             registered: list[dict[str, Any]] = []
             changed = False
@@ -3787,9 +3788,10 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
     async def evidence_lineage(
         request: Request,
         uri: str = Query(..., min_length=1),
+        principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
-        """List runs from the SQLite evidence store that read uri or a pinned version of it."""
+        """List authorized runs from the evidence store that read uri or a pinned version of it."""
         store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:
             return {
@@ -3799,10 +3801,15 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 "note": "No evidence database configured (set PROVUI_EVIDENCE_DB).",
                 "grant_id": grant.id,
             }
+        from .web_guard import can_access_run
+
+        broker: PermissionBroker = request.app.state.broker
         with _domain_errors():
             run_ids = store.runs_reading(uri)
             runs_out: list[dict[str, Any]] = []
             for run_id in run_ids:
+                if not can_access_run(broker, principal, run_id, store, action="evidence.read"):
+                    continue
                 row = store.run(run_id)
                 if row is None:
                     continue
@@ -3813,6 +3820,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                         "pinned": inp["pinned"],
                         "sha256": inp["sha256"],
                         "agent_path": inp["agent_path"],
+                        "role": inp.get("role"),
                     }
                     for inp in store.inputs(run_id)
                     if inp["uri"] == uri

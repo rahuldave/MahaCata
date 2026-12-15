@@ -380,7 +380,8 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
             )
             if can_browse:
                 try:
-                    cat, loaded_view = _open_safe_catalog(request, principal)
+                    cat_tenant = _resolve_principal_tenant(catalog_source, principal)
+                    cat, loaded_view = _open_safe_catalog(request, principal, tenant=cat_tenant)
                     folders, _, _ = _discover_manifest_folders(
                         cat,
                         loaded_view,
@@ -484,7 +485,8 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 raise HTTPException(status_code=404, detail=f"no experiment {canon_uri} in evidence store")
             loaded_cat: tuple[Experiment, str, str] | None = None
             try:
-                cat, _ = _open_safe_catalog(request, principal)
+                cat_tenant = _resolve_principal_tenant(catalog_source, principal)
+                cat, _ = _open_safe_catalog(request, principal, tenant=cat_tenant)
                 loaded_cat = _read_catalog_experiment(cat, canon_uri)
             except (ProveviError, UriError, ResolveError, ConfigError, StoreError, NotFound, OfflineMiss, AccessDenied):
                 loaded_cat = None
@@ -590,7 +592,8 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         latest_pin: str | None = None
         if can_read_catalog:
             try:
-                cat, _ = _open_safe_catalog(request, principal)
+                cat_tenant = _resolve_principal_tenant(catalog_source, principal)
+                cat, _ = _open_safe_catalog(request, principal, tenant=cat_tenant)
                 loaded_live = _read_catalog_experiment(cat, canon_uri)
                 if loaded_live is not None:
                     manifest = loaded_live[0].to_dict()

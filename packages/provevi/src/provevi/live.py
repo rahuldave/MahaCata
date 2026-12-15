@@ -273,11 +273,20 @@ class _FallbackRecord(RunRecord):
         if name in self._cache:
             return self._cache[name]
         raw: bytes | None = None
-        if self._runs_root is not None:
+        if (
+            self._runs_root is not None
+            and isinstance(self._run_id, str)
+            and self._run_id
+            and "/" not in self._run_id
+            and "\\" not in self._run_id
+            and self._run_id not in (".", "..")
+            and "\x00" not in self._run_id
+        ):
             run_dir = self._runs_root / self._run_id
             payloads_dir = run_dir / "evidence" / "payloads"
             if (
                 not run_dir.is_symlink()
+                and run_dir.resolve().is_relative_to(self._runs_root.resolve())
                 and not (run_dir / "evidence").is_symlink()
                 and not payloads_dir.is_symlink()
                 and payloads_dir.is_dir()
@@ -296,11 +305,13 @@ class _FallbackRecord(RunRecord):
         return raw
 
     def payload_bytes(self, name: str) -> bytes | None:
-        """Read payload bytes from the primary record, falling back to runs_root and pinned_bundle."""
+        """Read payload bytes from the primary record, falling back to verified runs_root or pinned_bundle."""
         raw = self._inner.payload_bytes(name)
-        if raw is not None:
-            return raw
-        return self._fallback_bytes(name)
+        if raw is None:
+            raw = self._fallback_bytes(name)
+        if raw is not None and isinstance(name, str) and _SHA256.fullmatch(name) and sha256_bytes(raw) != name:
+            return None
+        return raw
 
     def payload_digest(self, name: str) -> str | None:
         """Hash payload bytes from the primary record, falling back to runs_root and pinned_bundle."""

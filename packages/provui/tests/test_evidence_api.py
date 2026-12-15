@@ -511,14 +511,18 @@ def test_phase4_evidence_workspace_end_to_end(tmp_path: Path, monkeypatch: pytes
                 finally:
                     tamper_file.unlink()
 
-                # Symlink payload is rejected cleanly as 404
+                # Symlink payload fails integrity check loudly as 400 (never silently falls back to pinned_bundle)
+                from fastapi import HTTPException
+
                 sym_sha = "e" * 64
                 sym_target = tmp_path / "outside.json"
                 sym_target.write_text("{}", encoding="utf-8")
                 sym_file = payloads_dir / sym_sha
                 sym_file.symlink_to(sym_target)
                 try:
-                    assert _safe_payload_bytes(ev_store, target_run, sym_sha) is None
+                    with pytest.raises(HTTPException) as exc_info:
+                        _safe_payload_bytes(ev_store, target_run, sym_sha)
+                    assert exc_info.value.status_code == 400
                 finally:
                     sym_file.unlink()
 

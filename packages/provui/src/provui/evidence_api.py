@@ -290,6 +290,34 @@ def _safe_run_folder(store: QueryableEvidenceStore, run_id: str, *, runs_root: P
     return None
 
 
+def _has_symlinked_local_payload(
+    store: QueryableEvidenceStore,
+    run_id: str,
+    sha256: str,
+    *,
+    runs_root: Path | None = None,
+) -> bool:
+    """Return True if a local run folder or its payload entry for sha256 is a symlink."""
+    candidates: list[Path] = []
+    raw_folder = store.run_folder(run_id)
+    if raw_folder is not None:
+        candidates.append(raw_folder)
+    if runs_root is not None:
+        candidates.append(runs_root / run_id)
+    for cand in candidates:
+        if cand.is_symlink():
+            return True
+        ev_dir = cand / "evidence"
+        if ev_dir.is_symlink():
+            return True
+        payloads_dir = ev_dir / "payloads"
+        if payloads_dir.is_symlink():
+            return True
+        if (payloads_dir / sha256).is_symlink():
+            return True
+    return False
+
+
 def _safe_payload_bytes(
     store: QueryableEvidenceStore,
     run_id: str,
@@ -299,6 +327,8 @@ def _safe_payload_bytes(
     runs_root: Path | None = None,
 ) -> bytes | None:
     """Read and SHA-256 verify one payload through the evidence store, falling back to pinned_bundle."""
+    if _has_symlinked_local_payload(store, run_id, sha256, runs_root=runs_root):
+        raise HTTPException(status_code=400, detail=f"local payload {sha256} failed integrity check (symlink)")
     run_folder = _safe_run_folder(store, run_id, runs_root=runs_root)
     raw: bytes | None = None
     if run_folder is not None:
@@ -309,7 +339,7 @@ def _safe_payload_bytes(
             raw = None
         if raw is None:
             raw = FolderRecord(ev_folder).payload_bytes(sha256)
-    elif store.uses_external_payloads():
+    else:
         try:
             raw = store.read_run(run_id).payload_bytes(sha256)
         except RunNotFound:

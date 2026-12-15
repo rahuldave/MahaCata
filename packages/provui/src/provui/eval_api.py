@@ -2351,14 +2351,29 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if clean_elo == "unvoted" and run_votes:
                 continue
 
+            visible_model_pinned = model_pinned
+            if isinstance(visible_model_pinned, str) and "://" in visible_model_pinned:
+                if not all(
+                    broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=r)).granted
+                    for r in _broker_resources_for_ref(visible_model_pinned)
+                ):
+                    visible_model_pinned = None
+            visible_prompt_pinned = prompt_pinned if can_bodies else None
+            if isinstance(visible_prompt_pinned, str) and "://" in visible_prompt_pinned:
+                if not all(
+                    broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=r)).granted
+                    for r in _broker_resources_for_ref(visible_prompt_pinned)
+                ):
+                    visible_prompt_pinned = None
+
             item = _sanitize_run_row(row)
             item.update(
                 {
                     "setup": setup_name,
                     "model": model_name,
                     "question_key": q_key,
-                    "model_pinned": model_pinned,
-                    "prompt_pinned": prompt_pinned,
+                    "model_pinned": visible_model_pinned,
+                    "prompt_pinned": visible_prompt_pinned,
                     "latency_ms": lat_ms,
                     "tokens": {
                         "input_tokens": in_t,
@@ -2504,9 +2519,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 continue
             tr = _build_run_trace(request, principal, store, runs_root, rid, include_messages=False, catalog=cat)
             j_ids = [
-                str((a.get("metadata") or {}).get("judge_run_id"))
+                jrid
                 for a in store.assessments(run_id=rid)
-                if isinstance((a.get("metadata") or {}).get("judge_run_id"), str)
+                for jrid in [(a.get("metadata") or {}).get("judge_run_id")]
+                if isinstance(jrid, str)
+                and _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[jrid])
             ]
             items.append(
                 {
