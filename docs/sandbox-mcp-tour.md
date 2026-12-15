@@ -290,7 +290,7 @@ $ uv run python tours/sandbox-mcp/tour_steps.py lineage "$TOUR_DIR"
 
 ## Using this wiring from run files, `provr` and `provui`
 
-The tour steps above construct `BrokerGatewayServer` and `ProvcatReadOnlyMcp` directly so you can inspect every wire message. In normal runs, declare `mcp_servers` and `provcat_ro_prefixes` on `agent` in your run file (or `AgentSpec`) and let `run_agent()`, `provr run` or `provui serve` wire the gateway automatically:
+The tour steps above construct `BrokerGatewayServer` and `ProvcatReadOnlyMcp` directly so you can inspect every wire message. In normal runs, declare `mcp_servers` and `provcat_ro_prefixes` on `agent` in your run file (or `AgentSpec`) and let `run_agent()`, `provr run` or `provu serve` wire the gateway automatically:
 
 ```bash
 uv run provr run run.yaml \
@@ -301,7 +301,7 @@ uv run provr run run.yaml \
   --allow-loopback-mcp
 ```
 
-Both `provr run --isolated` and `provui serve --node-cache ./node-cache --allow-loopback-mcp` run the shared `preflight_isolated_run()` check before leasing `model://` or `mcp://` secrets, start `BrokerGatewayServer` with `/tools/bin/mcp-call` and `/paged` automatically, and render `role="paged"` badges in `provui`'s Inputs & Outputs tab.
+Both `provr run --isolated` and `provu serve --node-cache ./node-cache --allow-loopback-mcp` run the shared `preflight_isolated_run()` check before leasing `model://` or `mcp://` secrets, start `BrokerGatewayServer` with `/tools/bin/mcp-call` and `/paged` automatically, and render `role="paged"` badges in `provui`'s Inputs & Outputs tab.
 
 ## Where each step lives in the code
 

@@ -23,6 +23,17 @@
       button.secondary { background: white; color: #123b46; border-color: #9cb6c4; width: auto; padding: 6px 10px; font-size: 13px; }
       button:disabled { opacity: 0.55; cursor: wait; }
       .scenarios { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+      .arch-switch { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 10px 0 14px; }
+      .arch-pill { text-align: left; background: #f4f8fa; color: #173047; border: 2px solid #c9dce4; padding: 10px 12px; border-radius: 9px; cursor: pointer; }
+      .arch-pill.active { background: #e3f4f6; border-color: #087e8b; color: #0c3b46; }
+      .arch-pill strong { display: block; font-size: 13px; }
+      .arch-pill span { display: block; font-size: 12px; color: #476275; font-weight: 400; margin-top: 2px; }
+      .spec2-box { background: #f4f9fb; border: 1px solid #c6e1e7; border-radius: 9px; padding: 12px 14px; margin: 12px 0; font-size: 13px; }
+      .spec2-box h3 { margin: 0 0 6px; font-size: 14px; color: #0c4d59; }
+      .clinic-list { margin: 6px 0 0; padding-left: 18px; }
+      .badge.info { background: #e2f1fb; color: #0c4b78; }
+      .badge.obs { background: #dcf5e7; color: #0b5a3c; font-weight: 600; margin-right: 4px; }
+      .badge.parsed { background: #edf2f6; color: #425a6c; font-weight: 500; margin-right: 4px; }
       .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
       .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; }
       .badge.ok { background: #e1f5eb; color: #0e6245; }
@@ -41,17 +52,18 @@
   </head>
   <body>
     <header>
-      <p class="small" style="color:#a9d7dc;margin:0">EXTERNAL APP ON MAHACATA (STAGING ONLINE EXPERIMENT)</p>
+      <p class="small" style="color:#a9d7dc;margin:0">EXTERNAL PRODUCT UX ON MAHACATA (STATELESS CLIENT VIA PROVCLIENT ONLY)</p>
       <h1>Benefits Navigator</h1>
-      <p>Every browser query executes <code>benefits_v1</code> via <code>provclient</code>, commits a <code>run://</code> bundle in strict mode and verifies it.</p>
+      <p>Switch live between <code>benefits-v1</code> (upfront 9-file staging) and <code>benefits-v2</code> (<code>NodeBlobCache</code> + <code>provcat-ro</code> demand paging + host <code>BrokerGateway</code> MCP).</p>
     </header>
     <main>
       <div class="toolbar">
         <div class="small">
           App: <code id="app-uri">app://acme/benefits/staging/navigator/web</code> |
+          Code: <code id="code-uri">code+pkg://acme/benefits/staging/benefits-v1</code> |
           Experiment: <code id="exp-uri">experiment://acme/benefits/staging/navigator/online-staging</code>
         </div>
-        <a id="provui-link" href="http://127.0.0.1:8765" target="_blank" rel="noopener">Open MahaCata provui</a>
+        <a id="provui-link" href="http://127.0.0.1:8765" target="_blank" rel="noopener">Open MahaCata provui (Control Plane)</a>
       </div>
 
       <section style="margin-bottom:18px">
@@ -75,6 +87,17 @@
       <div class="grid">
         <section>
           <h2>2. Ask a benefits question</h2>
+          <label style="margin-top:4px">Architecture Mode</label>
+          <div class="arch-switch" role="group" aria-label="Architecture Mode">
+            <button id="mode-v1" type="button" class="arch-pill active" data-arch="v1">
+              <strong>v1: Upfront /input/ (9 files)</strong>
+              <span><code>benefits-v1</code> stages 5 CSVs + all 4 plan docs upfront.</span>
+            </button>
+            <button id="mode-v2" type="button" class="arch-pill" data-arch="v2">
+              <strong>v2: NodeBlobCache + provcat-ro + MCP</strong>
+              <span><code>benefits-v2</code> stages 5 CSVs, pages 1 plan into <code>/paged/</code>, calls <code>provider-lookup</code>.</span>
+            </button>
+          </div>
           <div id="scenarios" class="scenarios"></div>
           <form id="benefit-form">
             <div class="row">
@@ -107,6 +130,7 @@
           <p id="empty" class="small">Sign in and submit a question to record a verified staging run.</p>
           <div id="result" hidden>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+              <span id="arch-badge" class="badge info"></span>
               <span id="coverage-badge" class="badge"></span>
               <span id="verify-badge" class="badge"></span>
               <a id="run-link" href="#" target="_blank" rel="noopener">Inspect run in provui</a>
@@ -114,8 +138,15 @@
             <p id="answer"></p>
             <p id="estimate" class="estimate"></p>
             <p id="basis" class="small"></p>
-            <h3>Recorded workflow steps</h3>
-            <p id="steps" class="small"></p>
+            <div id="spec2-box" class="spec2-box" hidden>
+              <h3>Spec 2 Runtime Evidence (NodeBlobCache + provcat-ro + BrokerGateway)</h3>
+              <p id="staged-summary" style="margin:4px 0"></p>
+              <p id="paged-plan" style="margin:4px 0"></p>
+              <p id="clinic-summary" style="margin:6px 0 2px"></p>
+              <ul id="clinics" class="clinic-list"></ul>
+            </div>
+            <h3>Recorded workflow &amp; brokered MCP steps</h3>
+            <div id="steps" class="small" style="display:flex;flex-wrap:wrap;gap:4px"></div>
             <h3>Plan citations</h3>
             <div id="citations"></div>
             <h3>Limitations &amp; escalation</h3>

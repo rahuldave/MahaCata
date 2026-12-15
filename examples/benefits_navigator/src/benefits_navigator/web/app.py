@@ -13,7 +13,7 @@ import os
 import re
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -34,10 +34,15 @@ from provclient import (
 
 from ..schema import (
     APP_URI,
+    APP_V2_URI,
     BENEFIT_OUTPUT_SCHEMA,
+    CODE_PKG_V2_URI,
     DATA_INPUT_URIS,
     EXPERIMENT_URI,
+    PLANS_PREFIX_URI,
+    PROVIDER_MCP_URI,
     SAMPLE_SCENARIOS,
+    TABLE_INPUT_URIS,
     WORKFLOW_MODEL,
     BenefitInputs,
 )
@@ -101,6 +106,7 @@ class CheckRequest(BaseModel):
     parent_run: str | None = Field(default=None, min_length=1, max_length=128)
     experiment: str | None = Field(default=None, min_length=1, max_length=256)
     surface: str = Field(default="react_app", min_length=1, max_length=64)
+    arch_mode: Literal["v1", "v2"] = "v1"
 
 
 def _require_bearer(credentials: HTTPAuthorizationCredentials | None) -> str:
@@ -129,11 +135,23 @@ def _http_error_from_provclient(exc: ProvclientError) -> HTTPException:
 
 
 def _build_run_payload(body: CheckRequest, *, session_id: str) -> dict[str, Any]:
-    """Build a strict staging POST /api/v1/runs payload targeting app://acme/benefits/staging/navigator/web."""
+    """Build a strict staging POST /api/v1/runs payload for v1 (upfront) or v2 (NodeBlobCache + MCP)."""
     prompt_doc = {
         "question": body.question,
         "inputs": body.inputs.model_dump(mode="json"),
     }
+    is_v2 = body.arch_mode == "v2"
+    agent_doc: dict[str, Any] = {
+        "name": "benefits-navigator-v2" if is_v2 else "benefits-navigator",
+        "backend": "workflow",
+        "model": CODE_PKG_V2_URI if is_v2 else WORKFLOW_MODEL,
+        "prompt": json.dumps(prompt_doc, sort_keys=True),
+        "inputs": list(TABLE_INPUT_URIS if is_v2 else DATA_INPUT_URIS),
+        "output_schema": BENEFIT_OUTPUT_SCHEMA,
+    }
+    if is_v2:
+        agent_doc["mcp_servers"] = [PROVIDER_MCP_URI]
+        agent_doc["provcat_ro_prefixes"] = [PLANS_PREFIX_URI]
     payload: dict[str, Any] = {
         "run": {
             "org": "acme",
@@ -141,15 +159,8 @@ def _build_run_payload(body: CheckRequest, *, session_id: str) -> dict[str, Any]
             "env": "staging",
             "bundle_scheme": "run",
         },
-        "agent": {
-            "name": "benefits-navigator",
-            "backend": "workflow",
-            "model": WORKFLOW_MODEL,
-            "prompt": json.dumps(prompt_doc, sort_keys=True),
-            "inputs": list(DATA_INPUT_URIS),
-            "output_schema": BENEFIT_OUTPUT_SCHEMA,
-        },
-        "app": APP_URI,
+        "agent": agent_doc,
+        "app": APP_V2_URI if is_v2 else APP_URI,
         "surface": body.surface,
         "external_facing": True,
         "session_id": session_id,
@@ -189,8 +200,11 @@ def create_app(
         return {
             "status": "ok",
             "app_uri": APP_URI,
+            "app_v2_uri": APP_V2_URI,
             "experiment_uri": EXPERIMENT_URI,
             "code_pkg": WORKFLOW_MODEL,
+            "code_pkg_v2": CODE_PKG_V2_URI,
+            "provider_mcp_uri": PROVIDER_MCP_URI,
             "provui_url": web_app.state.provui_url,
         }
 
@@ -210,6 +224,11 @@ def create_app(
         return {
             "provui_url": web_app.state.provui_url,
             "app_uri": APP_URI,
+            "app_v2_uri": APP_V2_URI,
+            "code_pkg_v1": WORKFLOW_MODEL,
+            "code_pkg_v2": CODE_PKG_V2_URI,
+            "provider_mcp_uri": PROVIDER_MCP_URI,
+            "plans_prefix_uri": PLANS_PREFIX_URI,
             "experiment_uri": EXPERIMENT_URI,
             "scenarios": list(SAMPLE_SCENARIOS),
         }
@@ -261,12 +280,21 @@ def create_app(
         recorded_steps: list[dict[str, Any]] = []
 
         def _capture_step(ev: StreamEvent) -> None:
-            """Collect recorded workflow tool_called steps from the SSE stream for UI display."""
+            """Collect recorded workflow and brokered MCP tool_called steps from the SSE stream."""
             if ev.type == "event" and ev.data.get("event") == "tool_called":
                 data = ev.data.get("data") if isinstance(ev.data.get("data"), dict) else {}
                 tool_name = data.get("tool")
                 if isinstance(tool_name, str) and tool_name:
-                    recorded_steps.append({"tool": tool_name, "seq": ev.data.get("seq")})
+                    srv_name = data.get("server_name") or data.get("server")
+                    conf = ev.data.get("confidence") or ("observed" if srv_name else "parsed")
+                    recorded_steps.append(
+                        {
+                            "tool": tool_name,
+                            "seq": ev.data.get("seq"),
+                            "confidence": conf,
+                            "server": srv_name,
+                        }
+                    )
 
         async with _client(token=token) as client:
             try:
@@ -284,13 +312,16 @@ def create_app(
             except ProvclientError as exc:
                 raise _http_error_from_provclient(exc) from None
 
+        is_v2 = body.arch_mode == "v2"
         return {
             "status": completion.status,
+            "arch_mode": body.arch_mode,
             "run_id": completion.run_id,
             "execution_id": completion.execution_id,
             "session_id": session_id,
             "parent_run": body.parent_run,
-            "app_uri": APP_URI,
+            "app_uri": APP_V2_URI if is_v2 else APP_URI,
+            "code_pkg": CODE_PKG_V2_URI if is_v2 else WORKFLOW_MODEL,
             "experiment_uri": body.experiment or EXPERIMENT_URI,
             "provui_run_url": f"{web_app.state.provui_url}/runs/{quote(completion.run_id, safe='')}",
             "verified": verification.ok,

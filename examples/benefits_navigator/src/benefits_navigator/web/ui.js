@@ -5,7 +5,22 @@ let bearerToken = '';
 let sessionId = null;
 let lastRunId = null;
 let provuiBase = 'http://127.0.0.1:8765';
+let archMode = 'v1';
+let uiCfg = {
+  app_uri: 'app://acme/benefits/staging/navigator/web',
+  app_v2_uri: 'app://acme/benefits/staging/navigator/web-v2',
+  code_pkg_v1: 'code+pkg://acme/benefits/staging/benefits-v1',
+  code_pkg_v2: 'code+pkg://acme/benefits/staging/benefits-v2',
+};
 let busy = false;
+
+function setArchMode(nextMode) {
+  archMode = nextMode === 'v2' ? 'v2' : 'v1';
+  el('mode-v1').classList.toggle('active', archMode === 'v1');
+  el('mode-v2').classList.toggle('active', archMode === 'v2');
+  el('app-uri').textContent = archMode === 'v2' ? uiCfg.app_v2_uri : uiCfg.app_uri;
+  el('code-uri').textContent = archMode === 'v2' ? uiCfg.code_pkg_v2 : uiCfg.code_pkg_v1;
+}
 
 function setStatus(text, isError = false) {
   el('status').textContent = text;
@@ -20,7 +35,11 @@ async function loadConfig() {
       provuiBase = cfg.provui_url;
       el('provui-link').href = cfg.provui_url;
     }
-    if (cfg.app_uri) el('app-uri').textContent = cfg.app_uri;
+    if (cfg.app_uri) uiCfg.app_uri = cfg.app_uri;
+    if (cfg.app_v2_uri) uiCfg.app_v2_uri = cfg.app_v2_uri;
+    if (cfg.code_pkg_v1) uiCfg.code_pkg_v1 = cfg.code_pkg_v1;
+    if (cfg.code_pkg_v2) uiCfg.code_pkg_v2 = cfg.code_pkg_v2;
+    setArchMode(archMode);
     if (cfg.experiment_uri) el('exp-uri').textContent = cfg.experiment_uri;
     const holder = el('scenarios');
     holder.replaceChildren();
@@ -107,6 +126,10 @@ function renderResult(res) {
   el('empty').hidden = true;
   el('result').hidden = false;
 
+  const archBadge = el('arch-badge');
+  const resMode = res.arch_mode || out.architecture_mode || 'v1';
+  archBadge.textContent = resMode === 'v2' ? 'v2: NodeBlobCache + provcat-ro + MCP' : 'v1: Upfront /input/ (9 files)';
+
   const cov = out.coverage || 'unknown';
   const covBadge = el('coverage-badge');
   covBadge.textContent = 'Coverage: ' + cov;
@@ -128,7 +151,48 @@ function renderResult(res) {
     el('basis').textContent = '';
   }
 
-  el('steps').textContent = (res.steps || []).map((s) => s.tool).join(' -> ') || 'none';
+  const spec2Box = el('spec2-box');
+  if (resMode === 'v2') {
+    spec2Box.hidden = false;
+    el('staged-summary').textContent =
+      'Upfront /input/ staged: ' + (out.staged_input_count || 5) + ' CSV tables (0 plan docs copied upfront).';
+    el('paged-plan').textContent = out.paged_plan_path
+      ? 'Demand-paged plan (role="paged"): ' + out.paged_plan_path + ' (' + (out.paged_plan_uri || '') + ')'
+      : 'No plan document paged.';
+    const clinics = out.nearby_clinics || [];
+    el('clinic-summary').textContent =
+      'Host-brokered MCP (' +
+      (out.clinic_mcp_server || 'provider-lookup') +
+      '): ' +
+      clinics.length +
+      ' clinics returned' +
+      (out.clinics_truncated ? ' (capped by mcp.yaml max_rows=2, host-injected auth)' : '') +
+      ':';
+    const clBox = el('clinics');
+    clBox.replaceChildren();
+    for (const c of clinics) {
+      const li = document.createElement('li');
+      li.textContent = c.name + ' (' + c.clinic_id + ', ' + c.region + ')';
+      clBox.append(li);
+    }
+  } else {
+    spec2Box.hidden = true;
+  }
+
+  const stepsBox = el('steps');
+  stepsBox.replaceChildren();
+  const steps = res.steps || [];
+  if (!steps.length) {
+    stepsBox.textContent = 'none';
+  } else {
+    for (const s of steps) {
+      const sp = document.createElement('span');
+      const conf = s.confidence || 'parsed';
+      sp.className = conf === 'observed' ? 'badge obs' : 'badge parsed';
+      sp.textContent = s.tool + ' [' + conf + ']';
+      stepsBox.append(sp);
+    }
+  }
 
   const citBox = el('citations');
   citBox.replaceChildren();
@@ -167,7 +231,11 @@ async function handleSubmit(event) {
   }
   busy = true;
   el('submit').disabled = true;
-  setStatus('Running benefits_v1 in strict staging mode and verifying bundle...');
+  setStatus(
+    archMode === 'v2'
+      ? 'Running benefits-v2 (NodeBlobCache + provcat-ro + BrokerGateway MCP) and verifying bundle...'
+      : 'Running benefits-v1 (upfront 9-file /input/) in strict staging mode and verifying bundle...'
+  );
   try {
     const body = {
       question: el('question').value,
@@ -179,6 +247,7 @@ async function handleSubmit(event) {
       },
       session_id: sessionId,
       parent_run: lastRunId,
+      arch_mode: archMode,
     };
     const resp = await fetch('/api/check', {
       method: 'POST',
@@ -206,6 +275,8 @@ async function handleSubmit(event) {
   }
 }
 
+el('mode-v1').addEventListener('click', () => setArchMode('v1'));
+el('mode-v2').addEventListener('click', () => setArchMode('v2'));
 el('login-form').addEventListener('submit', handleLogin);
 el('benefit-form').addEventListener('submit', handleSubmit);
 el('new-session').addEventListener('click', () => {

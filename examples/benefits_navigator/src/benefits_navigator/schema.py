@@ -13,27 +13,42 @@ from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
     "APP_URI",
+    "APP_V2_URI",
     "BENEFIT_OUTPUT_SCHEMA",
     "BenefitInputs",
     "BenefitRequest",
     "CANARY_EXPERIMENT_URI",
     "CODE_PKG_URI",
+    "CODE_PKG_V2_URI",
     "DATA_INPUT_URIS",
+    "DEFAULT_CLINIC_MCP_URL",
     "EXPERIMENT_URI",
+    "PLANS_PREFIX_URI",
     "PROFILE_URI",
+    "PROFILE_V2_URI",
     "PROJECT_URI",
+    "PROVIDER_MCP_CRED_REF",
+    "PROVIDER_MCP_URI",
     "SAMPLE_SCENARIOS",
+    "TABLE_INPUT_URIS",
     "WORKFLOW_MODEL",
     "WORKFLOW_TOOLS",
 ]
 
 PROJECT_URI = "project://acme/benefits/staging/navigator"
 APP_URI = "app://acme/benefits/staging/navigator/web"
+APP_V2_URI = "app://acme/benefits/staging/navigator/web-v2"
 EXPERIMENT_URI = "experiment://acme/benefits/staging/navigator/online-staging"
 CANARY_EXPERIMENT_URI = "experiment://acme/benefits/staging/navigator/canary-staging"
 PROFILE_URI = "profile://acme/benefits/staging/navigator-app"
+PROFILE_V2_URI = "profile://acme/benefits/staging/navigator-app-v2"
 CODE_PKG_URI = "code+pkg://acme/benefits/staging/benefits-v1"
+CODE_PKG_V2_URI = "code+pkg://acme/benefits/staging/benefits-v2"
 WORKFLOW_MODEL = CODE_PKG_URI
+PLANS_PREFIX_URI = "data://acme/benefits/staging/plans"
+PROVIDER_MCP_URI = "mcp://acme/benefits/staging/provider-lookup"
+PROVIDER_MCP_CRED_REF = "env:BENEFITS_CLINIC_TOKEN"
+DEFAULT_CLINIC_MCP_URL = "http://127.0.0.1:8020/mcp"
 
 WORKFLOW_TOOLS: tuple[str, ...] = (
     "lookup_members",
@@ -47,12 +62,16 @@ WORKFLOW_TOOLS: tuple[str, ...] = (
     "deterministic_benefits_composer",
 )
 
-DATA_INPUT_URIS: tuple[str, ...] = (
+TABLE_INPUT_URIS: tuple[str, ...] = (
     "data://acme/benefits/staging/tables/members.csv",
     "data://acme/benefits/staging/tables/benefit_config.csv",
     "data://acme/benefits/staging/tables/eligibility.csv",
     "data://acme/benefits/staging/tables/provider_directory.csv",
     "data://acme/benefits/staging/tables/accumulators.csv",
+)
+
+DATA_INPUT_URIS: tuple[str, ...] = (
+    *TABLE_INPUT_URIS,
     "data://acme/benefits/staging/plans/acme_gold_ppo_2026.txt",
     "data://acme/benefits/staging/plans/acme_silver_hmo_2026.txt",
     "data://acme/benefits/staging/plans/acme_bronze_hdhp_2026.txt",
