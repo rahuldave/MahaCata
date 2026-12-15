@@ -46,7 +46,6 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import tempfile
 import threading
 import urllib.error
@@ -493,7 +492,22 @@ class YamlConfig(ConfigSource):
                 if existing_mode is not None:
                     os.chmod(tmp_path, existing_mode)
                 if self.path.is_file():
-                    shutil.copy2(self.path, self.path.with_name(self.path.name + ".bak"))
+                    bak_path = self.path.with_name(self.path.name + ".bak")
+                    if bak_path.is_symlink():
+                        raise ConfigError(f"{bak_path}: refusing to overwrite symbolic link backup")
+                    bak_fd, bak_tmp_name = tempfile.mkstemp(dir=self.path.parent, prefix=".provcat-bak-", suffix=".tmp")
+                    bak_tmp = Path(bak_tmp_name)
+                    try:
+                        with os.fdopen(bak_fd, "wb") as bak_handle:
+                            bak_handle.write(self.path.read_bytes())
+                            bak_handle.flush()
+                            os.fsync(bak_handle.fileno())
+                        if existing_mode is not None:
+                            os.chmod(bak_tmp, existing_mode)
+                        os.replace(bak_tmp, bak_path)
+                    except BaseException:
+                        bak_tmp.unlink(missing_ok=True)
+                        raise
                 os.replace(tmp_path, self.path)
             except BaseException:
                 tmp_path.unlink(missing_ok=True)

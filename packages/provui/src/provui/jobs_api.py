@@ -122,13 +122,26 @@ def _validate_execution_id(execution_id: str) -> str:
 
 
 _HEX_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8,64}$")
-_SECRET_KEY_TOKENS = ("secret", "token", "password", "passwd", "key", "auth", "credential", "sas", "cookie")
+_SECRET_KEY_TOKENS = (
+    "secret",
+    "token",
+    "password",
+    "passwd",
+    "key",
+    "auth",
+    "credential",
+    "sas",
+    "cookie",
+    "header",
+    "extra_body",
+)
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
 _AGENT_SPEC_BASE_FIELDS = ("backend", "model", "mode", "tools", "limits")
 _AGENT_SPEC_BODY_FIELDS = ("instructions", "settings", "output_schema", "stream")
 
 
 def _sanitize_body_value(value: Any) -> Any:
-    """Recursively redact secret-like keys from run_created spec settings."""
+    """Recursively redact secret-like keys and URL userinfo from run_created spec settings."""
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for k, v in value.items():
@@ -139,6 +152,8 @@ def _sanitize_body_value(value: Any) -> Any:
         return out
     if isinstance(value, list):
         return [_sanitize_body_value(item) for item in value]
+    if isinstance(value, str):
+        return _URL_USERINFO_RE.sub(r"\1***@", value)
     return value
 
 
