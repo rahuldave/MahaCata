@@ -1,6 +1,6 @@
 # The design of provevi
 
-provevi is the evidence store of MahaCata, beside provcat and provrun. Its command is `prove`. This page says what provevi is, the driver interface it offers, the tables it keeps, and how each agent and library is wired to it. [The plan](provevi-plan.md) says how it is built. Phases 1 and 2 are built, and [provevi's page](provevi.md) describes them.
+provevi is the evidence store of MahaCata, beside provcat and provrun. Its command is `prove`. This page says what provevi is, the driver interface it offers, the tables it keeps, and how each agent and library is wired to it. [The plan](provevi-plan.md) says how it is built. Phases 1 to 5 (plus Schema v9, evaluations, projects, apps, profiles and catalog-first bundle reading) are built, and [provevi's page](provevi.md) describes them. Phases 6 (`prove serve` OTLP receiver / Claude Code & Codex importers) and 7 (`postgres`) remain planned.
 
 The design draws on four research notes, written on 2026-10-31:
 
@@ -181,14 +181,14 @@ MLflow holds traces well, but most of a run is not a trace. MLflow has no natura
 | `provevi_experiment_versions` | Each version of an experiment that a run reported, with its pinned URI, its file's hash and its first run. |
 | `provevi_agents` | One row per agent class, with its organisation, domain, environment and name. |
 | `provevi_agent_versions` | Each version of an agent class, with its spec's hash, its settings and its first run. |
-| `provevi_runs` | provrun's run ID, its agent class and spec hash, its experiment and the experiment's pin, actor, status, start and end, evidence mode, parent run, the hash of the last event, the manifest hash, sealed at and the pinned bundle URI. |
+| `provevi_runs` | provrun's run ID, its agent class and spec hash, `run_kind` and `depends_on_runs`, `project_uri` and `project_sha256`, optional 5-segment `app_uri` and `profile_pin`, its experiment and the experiment's pin, actor, status, start and end, evidence mode, parent run, optional `session_id` and `surface` (Schema v9), the hash of the last event, the manifest hash, sealed at and the pinned bundle URI. |
 | `provevi_run_params` | The settings of a run, such as the backend, model, tools and limits. Never secrets. |
 | `provevi_events` | Every evidence event, with its hash-chain fields and its trace and span IDs. |
 | `provevi_event_refs` | One row per URI in an event, so that a search by URI is fast. |
 | `provevi_payloads` | The SHA-256, size and location of each payload. |
 | `provevi_assessments` | Judgements on a run or a span, written through `SqliteStore.record_assessment()`. |
-| `provevi_assessment_meta` | Optional structured JSON metadata per assessment (Schema v4), such as scale bounds, rubric text or `judge_run_id`. |
-| `provevi_pairwise` | Blind A/B pairwise comparison votes between two runs (Schema v4), ranked through `SqliteStore.elo_ratings()`. |
+| `provevi_assessment_meta` | Optional structured JSON metadata per assessment, such as scale bounds, rubric text or `judge_run_id`. |
+| `provevi_pairwise` | Blind A/B pairwise comparison votes between two runs, ranked through `SqliteStore.elo_ratings()`. |
 
 Grants, refusals, inputs and outputs are views over `provevi_events`, so the record has one copy. Assessments and pairwise votes live in their own tables so adding or deleting evaluations never mutates `provevi_runs` or `provevi_events` and never breaks `verify_run()`. An experiment itself is a catalog object, and the tables keep only what the runs reported of it, as the section "Experiments, agents and workflows" says.
 
@@ -260,15 +260,15 @@ Decided on 2026-11-05. An experiment and an agent are different things. An exper
 ### An agent and a model
 
 1. **An agent has no URL before promotion.** Its class and version come from the runs in the store, and nothing goes into the catalog. `prove agents` lists the classes, and `prove agent show` lists the versions and their runs.
-2. **Promotion writes catalog manifests (planned, not built yet).** A promoted agent has a committed manifest at `agent://org/domain/env/name` that references pinned `model://`, `prompt://` and `skill://` URIs. A registered model has a committed manifest at `model://org/domain/env/provider/name` that binds the provider, pinned snapshot ID, pricing and tenant rules.
+2. **Promotion writes catalog manifests.** A promoted agent has a committed manifest at `agent://org/domain/env/name` that references pinned `model://`, `prompt://` and `skill://` URIs. A registered model has a committed manifest at `model://org/domain/env/provider/name` that binds the provider, pinned snapshot ID, pricing and tenant rules.
 3. **A run records its spec's hash either way.** So the runs from before a promotion match the promoted version by hash.
 
 ### Catalog-addressed run bundles
 
-This design is planned and not built yet. Today, `verify_run()` and UI readers still look up local run folders when a caller passes a folder path. Under the catalog-of-everything design:
+Built under the catalog-of-everything design:
 
-1. `provevi_runs` already records the unpinned `bundle_uri` and committed `pinned_bundle` URI (`run://org/domain/env/project/experiment/<run_id>?at=commit:<id>`).
-2. `verify_run(..., require_bundle=True)`, `provevi.mlflow_copy` and `provui` read `evidence/`, `inputs/manifest.json` and `output/` directly from `pinned_bundle` through `cat.fs()`. They do not expect a local `--runs-root/<run_id>` folder.
+1. `provevi_runs` records the unpinned `bundle_uri` and committed `pinned_bundle` URI (`run://org/domain/env/project/experiment/<run_id>?at=commit:<id>`).
+2. `verify_run(..., require_bundle=True)`, `provevi.live.replay()` (for payload reads) and `provui` read `evidence/` and `output/` directly from `pinned_bundle` through `cat.fs()` when the local `--runs-root/<run_id>` folder is absent.
 
 Before this, provevi called each agent class an experiment. Version 2 of the store's schema moves those rows to the agent tables, and `prove runs --agent` replaces `prove runs --experiment` for them.
 
@@ -291,7 +291,7 @@ For provevi this means:
 
 - **The receiver is a context manager,** for example `with provevi.receiver(store, run) as endpoint:`. An orchestrator that already runs a collector can skip it and pass its own span exporter.
 - **The store is an object the caller passes in,** never a global. Two stores can be open in one process.
-- **Every command is a function first.** `runs`, `show`, `trace`, `verify` and `export` are library functions that return data, and the command prints them.
+- **Every command is a function first.** The `prove` subcommands call library functions that return data (`list_runs`, `read_events`, `verify`, `verify_run`, `replay`, and `copy_run` in `provevi.mlflow_copy`, while `build_span_waterfall` backs `provui`), and the command prints them.
 
 On 2026-10-31, provrun's checks of outputs and bundles were in its command line, so an orchestrator could not call them. Phase 1 moved them into the provevi library, as `verify_outputs`, `bundle_pin` and `verify_bundle`.
 provcat's command line is already thin. It opens a `Catalog` and calls its methods. A program can also pass its own hooks to each `Catalog`, with `hooks=`, and provrun's library entry, `run_file`, does what `provr run` does.
@@ -302,13 +302,15 @@ Writing belongs to provrun, so the provevi command, `prove`, only reads, checks 
 
 | Command | What it does |
 |---|---|
-| `runs` | Lists the runs in a store. |
+| `runs` | Lists the runs in a store (filterable by `--reading`, `--experiment`, `--project`, `--app`, `--agent`, `--status`, `--question` and `--model`; `SqliteStore` also queries by `session_id`, `surface` and `profile`, and `/api/v1/runs` queries by `session_id` and `surface`). |
 | `show RUN` | Prints the events of a run, with their spans. |
-| `trace TRACE_ID` | Prints a trace as a tree. |
+| `trace RUN` | Prints a run's span tree. |
 | `verify RUN` | Checks the hash chain, the manifest, the outputs and the committed bundle. |
-| `export RUN --to URI` | Copies a run to another driver, for example from `file` to `sqlite`. |
+| `replay RUN` | Replays a run at a chosen visibility level (`names`, `usage` or `bodies`). |
+| `mlflow RUN` | Copies a verified run to an MLflow tracking store or server. |
 | `ui` | Opens a viewer, for example `mlflow ui` on the MLflow driver. |
-| `assess`, `pairwise`, `elo`, `summary` | Records and queries assessments, blind pairwise votes, Elo ratings and filtered cost and score rollups. |
+| `assess`, `pairwise`, `elo`, `summary`, `leaderboard` | Records and queries assessments, blind pairwise votes, Elo ratings and filtered cost and score rollups. |
+| `project`, `app`, `profile`, `experiment`, `agent` | Inspects and manages cataloged projects, apps, profiles, experiments and observed agent classes. See [provevi.md](provevi.md) for the full subcommand list. |
 
 The command does not take in an agent's files after the fact. That import runs at the end of a run, inside provrun.
 

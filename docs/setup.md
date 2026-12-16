@@ -37,7 +37,7 @@ The provcat tests are in three folders, and each test gets the marker of its fol
 | `packages/provcat/tests/integration` | `integration` | Servers on this machine: a fake GitHub API and a fake etcd in the test process, moto for S3, and emulators in Docker for GCS and Azure. |
 | `packages/provcat/tests/system` | `system` | Real services on the network. |
 
-`uv run pytest` runs every test except the system tests. They need no network once Docker has the images below. The GCS and Azure tests need Docker and two images. If an image is missing, those tests skip and name the image to pull:
+`uv run pytest` runs every test except the system tests, in parallel across CPU cores via `pytest-xdist` (`-n auto --dist=loadfile` in `pyproject.toml`). Pass `-n 0` when running a single targeted test file to skip worker startup overhead. They need no network once Docker has the images below. The GCS and Azure tests need Docker and two images. If an image is missing, those tests skip and name the image to pull:
 
 ```
 docker pull fsouza/fake-gcs-server:1.52.2
@@ -65,10 +65,10 @@ Run the system tests with `-m system`. "Set up each cloud for the system tests" 
 | `PROVCAT_SYSTEM_ETCD=<host:port>` | etcd. |
 | `PROVRUN_SYSTEM_MODEL=<model>` | A real model, through LiteLLM, such as `anthropic/claude-haiku-5-5`, with its provider's key, such as `ANTHROPIC_API_KEY`. A test streams one reply and makes one in one piece, and checks that provrun records the token counts that the provider reports. With `-s`, it prints them. Each call costs a fraction of a cent. |
 
-For example:
+For example (pass `-n 0` so system tests run serially against live cloud quotas):
 
 ```
-PROVCAT_SYSTEM_AWS=1 uv run pytest -m system
+PROVCAT_SYSTEM_AWS=1 uv run pytest -m system -n 0
 ```
 
 ## Install and run lakeFS

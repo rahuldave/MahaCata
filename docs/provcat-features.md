@@ -443,6 +443,16 @@ $ uv run provc --config etcd://localhost:2379/provcat resolve 'model://acme/ml/p
 
 A value such as `${oc.env:HOME}` stays as written in etcd, and each reader fills it in from its own environment. So give write access to the etcd prefix only to people you trust.
 
+## Rooted file commits, NodeBlobCache and MCP manifests
+
+Beyond cloud buckets and lakeFS, provcat includes three workspace-level capabilities:
+
+- **Rooted `file` store commits (`.provcat/`).** Configuring a `file` store with `root: /path` turns on content-addressed folder commits (`versioned: true` by default). `provc commit`, `provc pin`, `provc log`, and `?at=commit:<sha256>` work locally with no external server.
+- **Lock-free `NodeBlobCache` and copy-on-write projection.** `NodeBlobCache` stores blobs and folder manifests by content digest and projects read-only or writable copies into run folders without hardlinks (`project_readonly`, `project_writable`), so no worker can mutate the shared cache.
+- **Cataloged `mcp://` manifests and `CatalogFileSystem` transactions.** `provcat.mcp` commits, validates, reads and discovers `mcp://org/domain/env/name` (`mcp.yaml`) service manifests without raw secrets, while `CatalogFileSystem` (`cat.fs()`) adds `pin()`, `commit()`, `with fs.transaction(commit_folder=...):` and `sync_readonly()`.
+
+See [the sandbox and MCP tour](sandbox-mcp-tour.md) for runnable end-to-end output covering `NodeBlobCache`, rooted `file` commits and `mcp://` manifests.
+
 ## Where the examples come from
 
 | Examples | Where they ran |

@@ -2,7 +2,7 @@
 
 provrun is a Python library that runs agents and model calls on data that provcat resolves. It is the caller of record for every run. It makes the run ID, asks the access broker for a grant and asks provcat for the files. Then it stages the files, runs the agent and records the evidence. The first version runs agents in the same process as the caller. Docker and Azure Foundry come later, so the classes must already have room for them.
 
-**Status:** phases 0 to 4 are built. Commit `5d8246b` made the workspace, and commit `2524d03` added snapshots and provrun. [provrun.md](provrun.md) is the guide for users. This plan records the design, so some steps below describe work that is now finished.
+**Status:** phases 0 to 5 are built, along with `Orchestrator` / `ExecutionStore`, `SecretsManager`, `ResourceBroker` + `ProfilePolicy`, `code+pkg://` isolated sandboxes (`bwrap`, `sandbox-exec`, hardened single-container Docker), `NodeBlobCache`, `BrokerGateway` (`mcp://`) and `provcat-ro` demand paging. Commit `5d8246b` made the workspace, and commit `2524d03` added snapshots and provrun. [provrun.md](provrun.md) is the guide for users. This plan records the design, so some sections below describe history that is now finished.
 
 The design comes from three sources. The first source is the private planning documents of the larger system that provrun serves. Of those documents, the sections of the implementation spec on access, evidence and execution are the most important to the design. The second source is the agent execution spec of an earlier, private runtime. The third source is the current Microsoft documentation of the Foundry Agent Service.
 
@@ -66,14 +66,14 @@ The classes below are the whole design. The phases build some of them now and le
 | `RunContext` | Holds the run ID, the environment, the recorder, the resolver and the broker. Every other part takes it. | Yes |
 | `EvidenceRecorder` | Appends evidence events, stores large payloads by hash and opens OpenTelemetry spans. | Yes |
 | `Sink` | Writes events. `JsonlSink` writes a local file. `EvidenceServerSink` comes later. | `JsonlSink` |
-| `Importer` | Turns another system's trace into evidence events, with a confidence level. | PydanticAI messages only |
+| `Importer` | Turns another system's trace into evidence events, with a confidence level. | PydanticAI messages and `TraceImporter` (`provrun-worker-v1`) |
 | `Resolver` | Pins a URI and makes a snapshot. `ProvcatResolver` calls provcat. | Yes |
-| `Broker` and `Grant` | Decide access for one URI and one mode. `StubBroker` checks an allow list. | Stub |
-| `Stager` | Makes granted files visible to the agent. | `LocalBindStager` |
+| `Broker` and `Grant` | Decide access for one URI and one mode. | `StubBroker` and profile-aware `ResourceBroker` |
+| `Stager` | Makes granted files visible to the agent. | `LocalBindStager` (with `NodeBlobCache` CoW mounts) |
 | `RunSpec` | Lists the staged inputs, the input, output and scratch folders, and the environment of one run. The limits are in `AgentSpec`. | Yes |
 | `AgentSpec` | The portable agent description. | Yes |
-| `Backend` | Runs an agent spec. | LiteLLM and PydanticAI |
-| `Tool` and `ToolRegistry` | Hold tools by name, each with a function and an execution mode. PydanticAI makes the JSON schema from the function. | In-process mode |
+| `Backend` | Runs an agent spec. | LiteLLM, PydanticAI and `WorkflowBackend` (`code+pkg://`) |
+| `Tool` and `ToolRegistry` | Hold tools by name, each with a function and an execution mode. PydanticAI makes the JSON schema from the function. | In-process tools and `BrokerGateway` MCP tools |
 | `Outputter` | Collects the outputs and hashes them. `RunContext` commits them with the evidence. | Yes |
 
 Each step of a run writes an evidence event. The steps of one run follow this order:
@@ -194,7 +194,7 @@ When this plan was written, the provcat cache kept one path for each store and k
 
 ### Phase 5: unified run executors, DAG child runs and catalog-addressed specs
 
-This phase is planned and not built yet.
+**Status: built** (cloud serving adapters for AWS Bedrock, Azure AI Foundry and GCP Vertex remain deferred).
 
 1. **Unified `RunExecutor` hierarchy.** Replace the three separate entry-point pipelines with one shared `RunExecutor` base class that owns dependency pinning, `cat.fs()` staging, `Broker` checks, `RunContext` evidence and `run://` bundle commits:
    - **`SingleRunExecutor`** runs one agent or prompt step. Existing `run_agent()` and `run_file()` stay as thin wrappers so current callers and tests remain unchanged.
@@ -220,10 +220,10 @@ This phase is planned and not built yet.
 
 These parts of the earlier runtime were adapted later on MahaCata's own provenance architecture (rather than copied verbatim):
 
-- **Cartesian sweeps and `depends_on` question DAGs** live in `provrun.sweep` (`SweepSpec`, `run_sweep`, `provr sweep`). Today every cell runs through immutable `run_agent()`, stages upstream outputs from pinned bundle URIs (linking `parent_run` to the last upstream cell) and reuses matching completed runs in `SqliteStore` for gap-fill. Planned Phase 5 moves `parent_run` to the parent DAG coordinator run (`run_kind="dag"`), stores every upstream edge in `depends_on_runs` and keys gap-fill on staged upstream input pins.
-- **Judge passes** live in `run_judge_pass()`, running either a deterministic Python evaluator (`source="code"`) or an immutable `run_agent()` judge (`source="judge"`) and writing rows into `provevi_assessments`.
+- **Cartesian sweeps and `depends_on` question DAGs** live in `provrun.sweep` (`SweepSpec`, `run_sweep`, `provr sweep`). `DagRunExecutor` opens a parent coordinator run (`run_kind="dag"`), links every cell's `parent_run` to that coordinator, stores upstream edges in `depends_on_runs`, stages upstream outputs from pinned bundle URIs and keys gap-fill in `SqliteStore` on staged upstream input pins, runtime and code/image digests.
+- **Judge passes** live in `run_judge_pass()` and `JudgeExecutor` (`CodeJudge`, `RubricJudge`, `ReferenceJudge`, `AgenticJudge`, `EloJudge`), writing rows into `provevi_assessments` and `provevi_pairwise`.
 - **Offline cost, cache savings and reasoning token accounting** live in `provrun.cost`, writing `cost_usd`, `saved_cache_cost_usd`, `cached_tokens` and `reasoning_tokens` into `model_called` events without network calls.
-- **Elo ratings, composite scores, Cohen's kappa and post-seal MLflow copies** live in `provevi` (`provevi.evals`, `SqliteStore` Schema v4 and `provevi.mlflow_copy`).
+- **Elo ratings, composite scores, Cohen's kappa and post-seal MLflow copies** live in `provevi` (`provevi.evals`, `SqliteStore` Schema v9 and `provevi.mlflow_copy`).
 
 These parts of the earlier runtime stay out:
 
@@ -241,13 +241,13 @@ These parts of the earlier runtime stay out:
 
 - Cloud serving adapters for AWS Bedrock, Azure AI Foundry, GCP Vertex and Azure Container Apps (planned behind `model://` in a later phase).
 - Importers for Foundry, Application Insights, Claude Code and Codex traces.
-- Profiles, a real broker and identity.
+- Enterprise RBAC/Entra ID OIDC integration (governance `profile://`, `ResourceBroker` and local `provui` auth are built; real RBAC and OIDC remain deferred).
 - An evidence server, Blob storage with immutability policies and redaction policies. The recorder has a redaction hook that does nothing yet.
-- Durable runs that live through a restart of the process.
+- Durable remote runs and multi-machine worker orchestration.
 
 ## Open questions
 
-- **The org, domain and environment of `run://` URIs.** Today the `run` section of the run file gives them to `RunContext`. A profile will give them later.
+- **Multi-node worker transport and durability.** Local `in_process`, `subprocess`, `bwrap`/`sandbox-exec` and single-container Docker orchestrators are built; remote worker clusters and durable checkpoint replay come in a later phase.
 
 ## Questions that the build settled
 

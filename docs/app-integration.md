@@ -12,7 +12,7 @@ An external application connects to MahaCata through four pieces.
 
 1. **Governance nouns in the catalog** define what the application is allowed to run. A 4-segment `project://` owns one or more `experiment://` folders, a 5-segment `app://` declares lifecycle status, allowed access surfaces (`react_app`, `api`, `cli`), linked experiments and a committed `profile://` pin.
 2. **A cataloged code package (`code+pkg://`)** runs isolated under `provrun`. Each package stores a `code.yaml` manifest in the catalog pinning its source commit and runtime. `WorkflowBackend` (`backend: workflow`) launches the package inside a Linux `bwrap` or macOS `sandbox-exec` sandbox with a cached `uv` environment, or inside a hardened OCI container through `LocalDockerOrchestrator` (`--runtime docker`). It passes `/input/_request.json`, imports `provrun-worker-v1` NDJSON events into `provevi` (`confidence="parsed"`), and checks every reported tool step against `ProfilePolicy`. Worker code imports zero MahaCata packages.
-3. **A thin stateless adapter** calls `provui` exclusively through `provclient.AsyncPlatformClient` (or `PlatformClient`). It authenticates callers against `POST /auth/token`, submits runs to `POST /api/v1/runs` with `app`, `surface`, `session_id` and `parent_run`, streams SSE progress, downloads `/output/response.json` and checks integrity via `verify_run(require_bundle=True)`.
+3. **A thin stateless adapter** calls `provui` exclusively over HTTP and SSE. Its `/api/login` route exchanges credentials with `POST /auth/token` via `httpx`. Subsequent calls use `provclient.AsyncPlatformClient` (or `PlatformClient`) to submit runs to `POST /api/v1/runs` with `app`, `surface`, `session_id` and `parent_run`, stream SSE progress, download `/output/response.json` and check integrity via `verify_run(require_bundle=True)`.
 4. **Evidence and multi-turn history** live solely in MahaCata's SQLite evidence store (`provevi` Schema v9) and committed `run://` catalog bundles. The external app keeps no shadow database.
 
 ## Worked example (Benefits Navigator)
@@ -69,7 +69,13 @@ Every submission runs in `staging` (`strict` evidence mode), requires a committe
 - **Bronze HDHP copay conflict (`M003`, `P001`)** detects that the structured table lists `$45` while the plan document states `$60`, flags `conflicting_structured_and_document_data` and recommends escalation.
 - **Platinum EPO prior authorization (`M004`, `P001`)** returns `coverage: "conditional"` with `prior_authorization_not_verified` escalation.
 
-Follow-up queries in the same browser session automatically reuse `session_id` and chain `parent_run` to the previous turn. The browser reads thread history from `GET /api/v1/sessions/{session_id}/runs` and links every turn straight to `/runs/{run_id}` in `provui`.
+Follow-up queries in the same browser session automatically reuse `session_id` and chain `parent_run` to the previous turn. The browser calls the adapter's `/api/sessions/{session_id}/runs` route, which proxies `GET /api/v1/sessions/{session_id}/runs` through `provclient`, and links every turn straight to `/runs/{run_id}` in `provui`.
+
+### v2 architecture and port-free CLI
+
+The same example also ships the migrated **v2** stack (`app://acme/benefits/staging/navigator/web-v2`, `profile://acme/benefits/staging/navigator-app-v2` and `code+pkg://acme/benefits/staging/benefits-v2`). Instead of staging every plan upfront, `benefits-v2` stages only the five CSV tables via `NodeBlobCache`, demand-pages the matching plan document into `/paged/<sha256>` through built-in `provcat-ro`, and calls the brokered `mcp://acme/benefits/staging/provider-lookup` service over `/run/mahacata/broker.sock`.
+
+Not every product surface runs on a web port. `examples/benefits_navigator/` includes a port-free CLI (`uv run python -m benefits_navigator.cli`) that runs either against `provui` via `provclient.PlatformClient` (`--mode api`, `surface="cli"`) or directly in-process against the local catalog (`--mode direct`). Walk through both v1-to-v2 migration and the CLI in the [Benefits Navigator migration tour](benefits-migration-tour.md).
 
 ### Governance enforcement
 

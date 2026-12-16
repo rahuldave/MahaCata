@@ -180,7 +180,7 @@ class Catalog:
         """Open a catalog over a configuration source, such as a YAML file, etcd, or the defaults.
 
         The other keyword arguments go to Catalog, such as offline, cache_root,
-        resolver, app, hooks and principal."""
+        cache, resolver, app, hooks, principal and credential_provider."""
         if tenant is None:
             tenant = os.environ.get("PROVCAT_TENANT")
         tenant = tenant or None

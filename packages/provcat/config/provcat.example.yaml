@@ -115,7 +115,9 @@ schemes:
     tenant: org
     match: *ml_names
 
-  # model://org/domain/env/project/model_name?at=version:N
+  # model://org/domain/env/project/model_name?at=version:N (ML weights example).
+  # Workspaces using provrun model.yaml manifests map model://org/domain/env/provider/name
+  # with rest: path to a committed folder (see docs/nouns-and-uris.md).
   model:
     parts: [org, domain, env, project, model_name]
     target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/models/{model_name}/v{version}"
@@ -154,6 +156,72 @@ schemes:
       org: "[a-z0-9]{1,20}"
       project: "[a-z0-9][a-z0-9-]{0,40}[a-z0-9]"   # {org}-{project} stays a valid bucket name
 
+  # data://org/domain/env/path, general files and folders in a data store
+  data:
+    parts: [org, domain, env]
+    rest: path
+    target: "lakefs-{org}://{org}-data-{domain}/{ref}/files/{path}"
+    ref: "{env}"
+    tenant: org
+    match:
+      org: "[a-z0-9]{1,20}"
+      domain: "[a-z0-9][a-z0-9-]{0,36}"
+      env: "[a-z0-9][a-z0-9_-]{0,19}"
+
+  # agent://org/domain/env/name, a committed folder holding agent.yaml
+  agent:
+    parts: [org, domain, env, name]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{domain}/{ref}/agents/{name}/{path}"
+    ref: "{env}"
+    tenant: org
+    match: &domain_names
+      org: "[a-z0-9]{1,20}"
+      domain: "[a-z0-9][a-z0-9-]{0,36}"
+      env: "[a-z0-9][a-z0-9_-]{0,19}"
+      name: "[a-z0-9][a-z0-9._-]{0,62}"
+
+  # profile://org/domain/env/name, a committed folder holding profile.yaml
+  profile:
+    parts: [org, domain, env, name]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{domain}/{ref}/profiles/{name}/{path}"
+    ref: "{env}"
+    tenant: org
+    match: *domain_names
+
+  # mcp://org/domain/env/name, a committed folder holding mcp.yaml
+  mcp:
+    parts: [org, domain, env, name]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{domain}/{ref}/mcps/{name}/{path}"
+    ref: "{env}"
+    tenant: org
+    match: *domain_names
+
+  # prompt://, skill:// and answer:// project-scoped versioned assets
+  prompt:
+    parts: [org, domain, env, project]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/prompts/{path}"
+    ref: "{env}"
+    tenant: org
+    match: *ml_names
+  skill:
+    parts: [org, domain, env, project]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/skills/{path}"
+    ref: "{env}"
+    tenant: org
+    match: *ml_names
+  answer:
+    parts: [org, domain, env, project]
+    rest: path
+    target: "lakefs-{org}://{org}-ml-{project}/{ref}/{domain}/answers/{path}"
+    ref: "{env}"
+    tenant: org
+    match: *ml_names
+
   # code+pkg://org/domain/env/name, a folder holding code.yaml for runnable custom code
   code+pkg:
     parts: [org, domain, env, name]
@@ -161,10 +229,7 @@ schemes:
     target: "lakefs-{org}://{org}-ml-{domain}/{ref}/code/{name}/{path}"
     ref: "{env}"
     tenant: org
-    match:
-      org: "[a-z0-9]{1,20}"
-      env: "[a-z0-9][a-z0-9_-]{0,19}"
-      domain: "[a-z0-9][a-z0-9-]{0,36}"
+    match: *domain_names
 
   # code://org/repo/env/path[?at=branch:X|tag:X|commit:X|ts:TIME]
   # The org here is the GitHub owner, and the scheme names no tenant, so

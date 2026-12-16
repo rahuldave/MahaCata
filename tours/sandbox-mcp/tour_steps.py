@@ -407,7 +407,7 @@ def cmd_broker_mcp(tour_dir: Path) -> int:
             ctx, broker.request(ctx, "data://acme/benefits/staging/tables/members.csv", "mounted_snapshot")
         )
         stager = LocalBindStager()
-        run = stager.stage(ctx, [("members.csv", snap_seed)], paged=True)
+        run = stager.stage(ctx, [("members.csv", snap_seed)])
         stager.stage_tools_bin(ctx, run)
 
         gw = BrokerGateway(allow_http_loopback=True)
@@ -530,49 +530,51 @@ def cmd_provcat_ro(tour_dir: Path) -> int:
         profile=ProfilePolicy(allowed_schemes=("data", "mcp")),
     )
     resolver = ProvcatResolver(cat)
-    ctx = RunContext.open(
-        runs_root=ws_dir / "runs",
-        org="acme",
-        domain="benefits",
-        env="staging",
-        actor="tour-operator",
-        broker=broker,
-        resolver=resolver,
-        store=db_store,
-        data={
-            "agent": "benefits-pager",
-            "backend": "workflow",
-            "spec": {
-                "name": "benefits-pager",
-                "backend": "workflow",
-                "model": "code+pkg://acme/benefits/staging/benefits-v1",
-                "prompt": "inspect bronze plan drift via provcat-ro",
-                "inputs": [{"uri": members_uri, "name": "members.csv"}],
-            },
-        },
-    )
-    snap_members = resolver.snapshot(ctx, broker.request(ctx, members_uri, "mounted_snapshot"))
-    stager = LocalBindStager()
-    run = stager.stage(ctx, [("members.csv", snap_members)], paged=True)
-    stager.stage_tools_bin(ctx, run)
-    assert run.paged_dir is not None
-
-    handler = ProvcatReadOnlyMcp(
-        cat,
-        paged_dirs={"exec-tour-ro": run.paged_dir},
-        allowed_uri_prefixes=(plans_prefix,),
-    )
-    gw = BrokerGateway(builtin_handlers={PROVCAT_RO_BUILTIN_NAME: handler})
-    session = gw.register_session(
-        "exec-tour-ro",
-        ctx,
-        broker,
-        {"mcp://acme/benefits/staging/provcat-ro": default_provcat_ro_manifest()},
-    )
-
+    ctx: RunContext | None = None
+    gw: BrokerGateway | None = None
+    handler: ProvcatReadOnlyMcp | None = None
     short_sock_dir: Path | None = None
     ctx_finished = False
     try:
+        ctx = RunContext.open(
+            runs_root=ws_dir / "runs",
+            org="acme",
+            domain="benefits",
+            env="staging",
+            actor="tour-operator",
+            broker=broker,
+            resolver=resolver,
+            store=db_store,
+            data={
+                "agent": "benefits-pager",
+                "backend": "workflow",
+                "spec": {
+                    "name": "benefits-pager",
+                    "backend": "workflow",
+                    "model": "code+pkg://acme/benefits/staging/benefits-v1",
+                    "prompt": "inspect bronze plan drift via provcat-ro",
+                    "inputs": [{"uri": members_uri, "name": "members.csv"}],
+                },
+            },
+        )
+        snap_members = resolver.snapshot(ctx, broker.request(ctx, members_uri, "mounted_snapshot"))
+        stager = LocalBindStager()
+        run = stager.stage(ctx, [("members.csv", snap_members)], paged=True)
+        stager.stage_tools_bin(ctx, run)
+        assert run.paged_dir is not None
+
+        handler = ProvcatReadOnlyMcp(
+            cat,
+            paged_dirs={"exec-tour-ro": run.paged_dir},
+            allowed_uri_prefixes=(plans_prefix,),
+        )
+        gw = BrokerGateway(builtin_handlers={PROVCAT_RO_BUILTIN_NAME: handler})
+        session = gw.register_session(
+            "exec-tour-ro",
+            ctx,
+            broker,
+            {"mcp://acme/benefits/staging/provcat-ro": default_provcat_ro_manifest()},
+        )
         short_sock_dir = Path(tempfile.mkdtemp(prefix="mc-ro-", dir="/tmp"))
         sock_path = short_sock_dir / "broker.sock"
         run.broker_socket_path = sock_path
@@ -655,12 +657,14 @@ def cmd_provcat_ro(tour_dir: Path) -> int:
             )
         )
     except Exception as exc:
-        if not ctx_finished:
+        if ctx is not None and not ctx_finished:
             ctx.finish(error=exc)
         raise
     finally:
-        gw.unregister_session("exec-tour-ro")
-        handler.unbind_paged_dir("exec-tour-ro")
+        if gw is not None:
+            gw.unregister_session("exec-tour-ro")
+        if handler is not None:
+            handler.unbind_paged_dir("exec-tour-ro")
         if short_sock_dir is not None:
             shutil.rmtree(short_sock_dir, ignore_errors=True)
     return 0

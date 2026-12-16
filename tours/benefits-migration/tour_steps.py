@@ -72,6 +72,8 @@ def cmd_ux_v1(tour_dir: Path, web_url: str) -> int:
         question="Is physical therapy covered in-network and what is the copay?",
         session_id="mig-session-01",
     )
+    if not res.get("verified"):
+        raise RuntimeError(f"v1 run {res.get('run_id')} failed bundle verification")
     state = _load_state(tour_dir)
     state["v1_run_id"] = res["run_id"]
     state["v1_session_id"] = res["session_id"]
@@ -102,6 +104,8 @@ def cmd_ux_v2(tour_dir: Path, web_url: str) -> int:
         session_id="mig-session-01",
         parent_run=state.get("v1_run_id"),
     )
+    if not res.get("verified"):
+        raise RuntimeError(f"v2 run {res.get('run_id')} failed bundle verification")
     state["v2_run_id"] = res["run_id"]
     _save_state(tour_dir, state)
     out = res["output"]

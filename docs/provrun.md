@@ -114,7 +114,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 
 `--profile-pin`, `--surface` and `--session-id` are recorded on both the coordinator run and every cell run. A 5-segment `--app` URI auto-resolves its parent project the same way as `provr run`. The command prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
 
-`provr executions list`, `show EXEC_ID`, `cancel EXEC_ID` and `reconcile` inspect and manage handles recorded in `executions.db`. Each subcommand accepts `--executions-db`, `--store`, `--runs` and `--json`. `list` also accepts `--status`, `--kind` and `--limit`. `reconcile` marks active local handles whose process ID has exited as `failed`.
+`provr executions list`, `show EXEC_ID`, `cancel EXEC_ID` and `reconcile` inspect and manage handles recorded in `executions.db`. Each subcommand accepts `--executions-db`, `--store`, `--runs` and `--json`. `list` also accepts `--status`, `--kind` and `--limit`. `reconcile` marks active local handles whose process ID has exited (and orphaned `LocalDockerOrchestrator` containers that are no longer running) as `failed`.
 
 `provr lint` checks YAML syntax and DAG acyclicity on disk, and checks catalog references when `--config` or `--tenant` is passed. It exits 0 when no errors are found and 1 otherwise. `provr rerun-spec` refuses `run_kind="dag"` coordinator runs and validates the emitted `run.yaml` through `RunFile.from_dict()`. In `dev`, reconstructed inputs keep their pinned URIs when recorded, while other environments keep logical URIs.
 
@@ -128,6 +128,14 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 
 `provr verify` takes `--config`, `--tenant`, `--bundle URI`, `--require-bundle` and `--node-cache DIR` after the run, as `prove verify` does. [provevi's page](provevi.md#the-command-prove) says what each one does.
 
+`RUN` is a run ID under the runs root, or the path of a run folder.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | The run completed, or the events were printed, or the run verifies. |
+| 1 | The run failed, or it does not verify. Also a run file, a run ID, a store or a configuration that provrun, provevi or provcat refuses. |
+| 2 | A run could not seal its evidence. Also a strict run that lost an event or could not write its bundle, and a `show` that cannot read the events. Also a command line that argparse rejects. |
+
 ## Code packages, workflows, structured outputs and sessions
 
 Custom workflows and coded agents ship as cataloged `code+pkg://org/domain/env/name` packages instead of host Python entry points. Each package folder commits a `code.yaml` manifest (`api_version: provrun.code/v1`) that pins a source commit, lockfile digest, and runtime (`local_uv` for local `bwrap` / `sandbox-exec` isolation or `container` for OCI images).
@@ -140,7 +148,7 @@ When `agent.model` or `agent.settings["code_pkg"]` names a `code+pkg://` URI, `W
 - For hardened OCI containers (`--runtime docker` or `runtime="single_container"`), `LocalDockerOrchestrator` and `run_container_worker()` launch each worker with `--rm`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--pids-limit`, a numeric non-root `--user`, and `--network=none` by default. They bind `/input`, `/paged`, `/skills`, and `/context/packs` read-only (plus `/code` for `attestation: mounted_source`), `/workspace`, `/output`, and `/scratch` read-write, and `/run/provrun-events/events.ndjson` as a single file. Labels (`com.mahacata.managed=true`, `com.mahacata.execution_id`, `com.mahacata.run_id`) support `cancel()` and `reconcile()`. In `strict` mode, the container image must be digest-pinned (`image@sha256:...`) and pass `mounted_source`, `cosign`, or `slsa` attestation verification.
 - `LocalBindStager` projects snapshots through `provcat.project_readonly` and `provcat.project_writable`, rejecting hardlinks so no run shares an inode with the cache or another run. Keeping `/paged` outside `/input` keeps `/input`'s `tree_digest` immutable, and keeping `/workspace` separate from `/output` lets coding harnesses create symlinks inside `/workspace` while `Outputter.collect()` keeps `/output` symlink-free.
 - For worker nodes without store credentials, `build_staging_manifest()` pins catalog URIs on the host and issues short-lived presigned read URLs (`Catalog.issue_presigned_read()`). `RemoteStagingTransport` checks `NodeBlobCache` first, downloads missing blobs over validated HTTPS, verifies byte lengths, SHA-256 digests, and folder `tree_digest` before atomic install, and redacts query credentials via `StagingManifest.redacted_dict()`.
-- For interactive MCP tools inside isolated sandboxes, `BrokerGateway` and `BrokerGatewayServer` serve Streamable HTTP endpoints (`/api/v1/broker/{execution_id}/tools` and `/mcp`) over a per-run Unix socket (`/run/mahacata/broker.sock`) or loopback `TcpToUdsRelay`. Each session exposes only servers approved by `ResourceBroker`, `ProfilePolicy`, and `mcp.yaml` `allowed_callers`, injects upstream auth via host `SecretsManager`, enforces `allowed_tools`, `max_rows`, `max_response_bytes`, and `rate_limit_rpm`, signs MahaCata provenance headers when `propagate_provenance` is enabled, and logs calls into `provevi` with `confidence="observed"`.
+- For interactive MCP tools inside isolated sandboxes, `BrokerGateway` and `BrokerGatewayServer` serve Streamable HTTP endpoints (`/api/v1/broker/{execution_id}/tools` and `/mcp`) over a per-run Unix socket (`/run/mahacata/broker.sock`); callers that need a local loopback TCP bridge can pair it with the explicit `TcpToUdsRelay` helper. Each session exposes only servers approved by `ResourceBroker`, `ProfilePolicy`, and `mcp.yaml` `allowed_callers`, injects upstream auth via host `SecretsManager`, enforces `allowed_tools`, `max_rows`, `max_response_bytes`, and `rate_limit_rpm`, signs MahaCata provenance headers when `propagate_provenance` is enabled, and logs calls into `provevi` with `confidence="observed"`.
 - `stage_tools_bin()` stages a read-only standalone `mcp-call` executable under `<run>/tools_bin/mcp-call`. `bwrap` and Docker bind-mount `<run>/tools_bin` at `/tools/bin`, while `sandbox-exec` allows read-only access to the host `<run>/tools_bin` folder and prepends it to `PATH`. Agents can then query brokered MCP tools and pipe JSON output to `jq` or `grep` without external network access.
 - For large corpora that should not be copied into `/input` upfront, `ProvcatReadOnlyMcp` (with `default_provcat_ro_manifest()`) exposes a built-in read-only `provcat-ro` WebMCP service inside `BrokerGateway`. Pair it with `ResourceBroker` so immutable `?at=commit:` and `?at=version:` pins authorize cleanly. Its five tools (`provcat.list`, `provcat.stat`, `provcat.read_range`, `provcat.grep`, and `provcat.stage`) enforce `ResourceBroker`, `ProfilePolicy`, and optional `allowed_uri_prefixes`. `provcat.stage` projects pinned files or folders read-only into `/paged/<digest>` without hardlinks. Every non-empty `read_range`, `grep` match, and `stage` records an `observed` `input_staged` event with `role="paged"` so `SqliteStore.runs_reading()` tracks lazy reads alongside upfront inputs, while `build_rerun_spec()` and sweep gap-fill skip `role="paged"` entries.
 - `write_worker_request()` writes `/input/_request.json` read-only before launch. `TraceImporter` tails `PROVRUN_EVENTS_OUT` live, authorizes each reported tool step through the run broker and `ProfilePolicy`, and records imported events with `confidence="parsed"`.
@@ -163,14 +171,6 @@ Both `examples/benefits_navigator/` and `examples/financial_analysis/` include `
 In `dev` (`lenient` mode), pass `--code-dir PATH` to iterate on an uncommitted working tree; `provrun` records `code_dirty: true` and `code_tree_sha256` on `run_created` and refuses `--code-dir` in `strict` mode. Explicit in-memory registries passed to `WorkflowBackend(workflows=...)` remain available for unit tests.
 
 Both `WorkflowBackend` and `LiteLLMBackend` write structured JSON to `/output/response.json` alongside `/output/response.txt` when structured data or a validated `output_schema` result is produced. Programmatic callers can pass `session_id` to `run_agent()` to link multi-turn interactions in `run_created` and `provevi`'s `SqliteStore`.
-
-`RUN` is a run ID under the runs root, or the path of a run folder.
-
-| Exit code | Meaning |
-|---|---|
-| 0 | The run completed, or the events were printed, or the run verifies. |
-| 1 | The run failed, or it does not verify. Also a run file, a run ID, a store or a configuration that provrun, provevi or provcat refuses. |
-| 2 | A run could not seal its evidence. Also a strict run that lost an event or could not write its bundle, and a `show` that cannot read the events. Also a command line that argparse rejects. |
 
 ## Use provrun from a program
 
@@ -337,8 +337,8 @@ A run file has two required sections, and four optional ones:
 | Key of the agent spec | Meaning |
 |---|---|
 | `name` | The name of the agent. |
-| `backend` | `litellm` for one model call, or `pydantic-ai` for an agent with tools. |
-| `model` | The model. LiteLLM takes `provider/model`, for example `openai/gpt-4o-mini`. PydanticAI takes `provider:model`, for example `openai:gpt-4o-mini`. |
+| `backend` | `litellm` for one model call, `pydantic-ai` for an agent with tools, or `workflow` for an isolated cataloged `code+pkg://` worker. |
+| `model` | The model or package target. LiteLLM takes `provider/model` (for example `openai/gpt-4o-mini`), PydanticAI takes `provider:model` (for example `openai:gpt-4o-mini`), both accept a cataloged `model://org/domain/env/provider/name` URI, and `workflow` takes a `code+pkg://org/domain/env/name` URI. |
 | `instructions` | The system instructions. |
 | `prompt` | The task. |
 | `inputs` | URIs, or objects with `uri` and `name`. Each input is staged at `/input/<name>`. An input must be pinnable: a file or folder in lakeFS or GitHub, a file in a versioned bucket, a bucket folder with a provcat commit, or a local file or folder. An input in a bucket without versioning fails, because provcat cannot pin it. |
@@ -346,10 +346,10 @@ A run file has two required sections, and four optional ones:
 | `settings` | Model settings, for example `temperature`. |
 | `limits` | `timeout` in seconds, `request_limit` and `retries`. |
 | `stream` | `true` asks the model for its reply in pieces, as "Streamed replies" below says. The default is `false`. |
-| `output_schema` | Optional JSON Schema mapping for structured output on `litellm`. LiteLLM passes `response_format` when unset and records `output_schema_valid` after validating the parsed JSON against the schema. |
+| `output_schema` | Optional JSON Schema mapping for structured output on `litellm` and `workflow`. LiteLLM passes `response_format` when unset, validates the parsed JSON and records `output_schema_valid`. `workflow` enforces strict JSON and validates `/output/response.json` against the schema (raising on validation failure). |
 | `skills` | Optional list of `skill://` catalog URIs staged read-only at `/skills/<name>`. |
-| `mcp_servers` | Optional list of 4-segment `mcp://org/domain/env/name` catalog URIs served through `BrokerGateway` and `/tools/bin/mcp-call`. |
-| `provcat_ro_prefixes` | Optional list of selector-free catalog URI prefixes (such as `data://acme/demo/dev/plans`) exposed read-only through built-in `provcat-ro` into `/paged/<digest>`. |
+| `mcp_servers` | Optional list of 4-segment `mcp://org/domain/env/name` catalog URIs served through `BrokerGateway`. `PydanticAIBackend` exposes them as native PydanticAI tools (`broker_gateway_toolset`), `WorkflowBackend` exposes them via `/tools/bin/mcp-call`, and `LiteLLMBackend` fails fast with `RunSettingError`. |
+| `provcat_ro_prefixes` | Optional list of selector-free catalog URI prefixes (such as `data://acme/demo/dev/plans`) exposed read-only through built-in `provcat-ro` into `/paged/<digest>` (supported by `PydanticAIBackend` and `WorkflowBackend`; `LiteLLMBackend` fails fast with `RunSettingError`). |
 
 ### Orchestrator and SecretsManager
 
@@ -360,7 +360,7 @@ A run file has two required sections, and four optional ones:
 
 Mutable execution state (`ExecutionHandle` rows and NDJSON event logs) lives behind the `ExecutionStore` abstract interface, separate from immutable `provevi` evidence (`evidence.db`). `SqliteExecutionStore` persists rows in `executions.db`, exposing `storage_dir()` and `db_path()`. `default_executions_db()` resolves `PROVEVI_EXECUTIONS_DB`, then places `executions.db` beside `PROVEVI_STORE`, and otherwise falls back to the runs root.
 
-`SecretsManager` in `provrun.secrets` resolves credential references strictly on the host into time-bounded `SecretLease` handles whose `repr()` and `redacted_dict()` never expose secret values. Supported schemes are `env:`, `local-vault:`, `azure-kv:`, `vault:`, `role:` and `auth-file:`:
+`SecretsManager` in `provrun.secrets` resolves credential references strictly on the host into time-bounded `SecretLease` handles whose `repr()` and `redacted_dict()` never expose secret values. Built-in managers implement `env:`, `local-vault:`, `azure-kv:` and `auth-file:`; the schemes `vault:` and `role:` are reserved in `VALID_CREDENTIAL_SCHEMES` for future backends and have no built-in manager yet:
 
 - `LocalEnvSecretsManager` resolves `env:<VAR>` from the host environment and validates `auth-file:<HOST_PATH>[->/container/path]` read-only mounts under explicit `allowed_auth_roots`. `LocalProcessOrchestrator` refuses `auth-file:` mount leases because only container orchestrators bind-mount paths.
 - `LocalEncryptedSecretsManager` stores and decrypts `local-vault:<KEY>` secrets in an atomic `0600` file protected with `scrypt`, version- and length-framed Encrypt-then-MAC (`HMAC-SHA256`), sibling `flock` locking, and symlink rejection.
@@ -381,7 +381,7 @@ When a run targets a registered `app://` manifest, `run_agent()` enforces app ru
 
 When a resolved `model://` manifest declares `endpoint.credential_ref` and a `SecretsManager` is configured, `ResourceBroker.authorize_model()` leases the credential host-side and records only redacted `lease_id` and `lease_ref` fields on the `Grant`. The runner copies leased env vars into `RunSpec.env` (excluded from `repr()` and never written to evidence or payloads). `LiteLLMBackend` receives per-call `api_key`, `PydanticAIBackend` passes leased credentials directly through a custom `provider_factory` without mutating `os.environ` (falling back to a lock-guarded env overlay only for providers that read `os.environ`), and `run_agent()` revokes the lease when the run finishes. `ExecutionPlan(profile=...)` enforces `ProfilePolicy.check_runtime()` and `ambient_credentials_allowed` in `LocalProcessOrchestrator.submit()`.
 
-`Stager` in `provrun.stagers` defines `stage()`, `stage_skills()`, `prepare_paged_dir()`, `mount_specs()` and `verify_inputs()`. `LocalBindStager` stages `/input` and `/skills` snapshots read-only (`0555` directories), prepares `/paged` outside `/input` via `prepare_paged_dir()`, and reserves the input names `_request.json` and `_paged` for isolated worker runtimes. It returns `(host_path, container_path, read_only)` bind mounts from `mount_specs(run)` and checks both staged inputs and staged skills in `verify_inputs()`.
+`Stager` in `provrun.stagers` defines `stage()`, `stage_skills()`, `prepare_paged_dir()`, `stage_workspace()`, `stage_tools_bin()`, `mount_specs()` and `verify_inputs()`. `LocalBindStager` stages read-only `/input`, `/skills`, `/context/packs` and `/tools/bin` mounts (`0555` directories), prepares `/paged` outside `/input` via `prepare_paged_dir()`, prepares writable `/workspace`, `/output` and `/scratch` directories, and reserves the input names `_request.json` and `_paged` for isolated worker runtimes. It returns `(host_path, container_path, read_only)` bind mounts from `mount_specs(run)` and checks both staged inputs and staged skills in `verify_inputs()`.
 
 ### Executors and catalog asset URIs
 
@@ -391,11 +391,11 @@ Every `provrun` execution flows through a `RunExecutor` subclass in `provrun.exe
 - `DagRunExecutor` opens one coordinator run (`run_kind="dag"`), groups questions into topological wavefronts (`wavefront_questions()`), bounds concurrent cells per wavefront with `max_parallel`, supports cross-setup `depends_on` references (`setup_name:question_id`) and can stage every upstream `/output/` artifact when `stage_all_outputs=True`. When given an `orchestrator`, each wavefront cell submits an `ExecutionPlan` through `Orchestrator.submit()` and awaits `Orchestrator.wait()`. Gap-fill matches on `runtime`, `code_pin` and `image_digest` alongside input and asset digests so runtime or code changes invalidate stale cells.
 - `JudgeExecutor` (`CodeJudge`, `RubricJudge`, `ReferenceJudge`, `AgenticJudge` and `EloJudge`) scores target runs or pairwise matches and writes structured assessments or Elo votes to `provevi`.
 
-`ModelResolver` in `provrun.models` resolves `model://`, `agent://`, `prompt://` and `skill://` URIs from the catalog, applies offline pricing overrides and stages read-only `/skills` assets. `lint_sweep_spec()` validates a sweep YAML spec before execution without calling any model.
+`ModelResolver` in `provrun.models` resolves `model://`, `agent://`, `prompt://` and `skill://` URIs from the catalog and applies offline pricing overrides; the runner stages resolved `skill://` folders read-only at `/skills` through `Stager.stage_skills()`. `lint_sweep_spec()` validates a sweep YAML spec before execution without calling any model.
 
 ### Sweep files (`provr sweep`)
 
-A sweep file runs a cartesian matrix of `setups` (expanded over `model` or `models`) and `questions` through `DagRunExecutor`. The sweep creates one coordinator run (`run_kind="dag"`) and runs each cell as a child run (`<parent>.<setup_slug>.<question_slug>`). Questions may declare `depends_on` to stage an upstream question's sealed `/output/response.txt` via its pinned bundle URI, recording `depends_on_runs`. With a SQLite store and `skip_existing: true` (the default), matching completed cells are reused without re-calling the model.
+A sweep file runs a cartesian matrix of `setups` (expanded over `model` or `models`) and `questions` through `DagRunExecutor`. The sweep creates one coordinator run (`run_kind="dag"`) and runs each cell as a child run (`<parent>.<setup_slug>.<question_slug>-<hash>`, where `make_child_run_id()` always appends an 8-hex digest suffix and truncates slugs to stay within 128 characters). Questions may declare `depends_on` to stage an upstream question's sealed `/output/response.txt` via its pinned bundle URI, recording `depends_on_runs`. With a SQLite store and `skip_existing: true` (the default), matching completed cells are reused without re-calling the model.
 
 ```yaml
 run:
@@ -454,6 +454,9 @@ Then provrun pins the experiment through the run's catalog, so the catalog's che
 | `project_sha256` | SHA-256 of the project's canonical manifest in catalog configuration. |
 | `app_instance` | Optional 5-segment `app://org/domain/env/project/app_name` URI of a user-facing app. |
 | `app_sha256` | SHA-256 of the app's canonical manifest in catalog configuration when `app_instance` is set. |
+| `profile_pin` | Optional pinned `profile://org/domain/env/name?at=commit:...` URI that governed the run. |
+| `surface` | Optional app access surface label (such as `react_app`, `cli` or `api`) validated against the app and profile. |
+| `session_id` | Optional multi-turn interaction session identifier indexed in `provevi` Schema v8+. |
 
 A URI with no `?at=` names the newest version, and one with `?at=commit:...` names that version. `prove verify --config` reads the experiment at the run's pin and checks its hash. `prove experiments` lists the experiments that runs name. An experiment that cannot be pinned stops the run before the run folder is made, with `RunSettingError`.
 
@@ -779,7 +782,7 @@ If the store for bundles is an unrooted `file` store (or a rooted `file` store w
 | Snapshots are never deleted. | Delete old folders under `<cache>/.provcat/snapshots` when no run uses them. |
 | LiteLLM can print a warning that a logging coroutine was never awaited. | Ignore it. It comes from LiteLLM's logging, after the run ends. |
 | PydanticAI printed a banner about Logfire in a terminal if a program imported it before a run. | Set `PYDANTIC_AI_NO_BANNER=1`. A run sets it before the backend loads PydanticAI. |
-| provrun does not guard the network. A run can reach any host the machine can. | Control egress with the firewall or the container that runs provrun. |
+| In-process (`runtime=none`) runs do not guard the network. A run without sandbox isolation can reach any host the machine can. | Run isolated `code+pkg://` workers under `bwrap` (`--unshare-net`), `sandbox-exec` (`(deny network*)`) or Docker (`--network=none`), or enforce egress with a host firewall. |
 | A copy into MLflow that fails is a warning only, and the evidence does not record it. | Read the summary's `mlflow` part, and run `prove mlflow RUN` again once the cause is fixed. |
 | A span that a place did not get is a warning only, because the run's evidence is closed when the last spans are sent. | Watch the warnings, or the place's own logs. |
 | A library is known by the name of its tracer, if an installed package ships that module. Code that names its tracer after a module of an approved library, such as `litellm`, has its spans kept and sent as that library's. | Approve only libraries whose code you run. A container is the boundary for the rest. |

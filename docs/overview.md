@@ -2,7 +2,7 @@
 title: What MahaCata does
 ---
 
-MahaCata follows one file from a store, into a run of an agent, and into the evidence of that run. It follows the agent's answer too, from the run folder back into a store. Three packages share the work. provcat names and fetches the file, and writes the answer back. provrun runs the agent on it, and provevi keeps the evidence of the run and checks it.
+MahaCata follows one file from a store, into a run of an agent, and into the evidence of that run. It follows the agent's answer too, from the run folder back into a store. Three core packages share the execution path. provcat names and fetches the file and writes the answer back, provrun runs the agent on it, and provevi keeps the evidence of the run and checks it. Two companion packages sit above them. provui provides the HTTP API and React control plane, and provclient gives external apps and CLIs a thin `httpx`-only SDK.
 
 This page tells the story of one piece of work first. Then it draws the path of the input and the path of the output, and shows one example from each package. Each one comes from [the provrun tour](provrun-tour.md), which runs the whole path on your own machine. Each package also has its own page of features and its own tour, listed at the end.
 
@@ -83,7 +83,7 @@ a check that the answer is the one the agent wrote
 
 The run file must set `bundle_scheme` for the commit to happen. Without it, the outputs and the evidence stay in the run folder, and `prove verify` can check only that folder. The input folder and the scratch folder are not part of the bundle. The evidence names each input by its pinned URI and its SHA-256 instead.
 
-provrun depends on provevi and provcat, and provevi depends on provcat. provcat depends on neither, so it works alone.
+provrun depends on provevi and provcat, provevi depends on provcat, and provui sits on top of all three. provcat and provclient depend on none of the other packages, so each works alone.
 
 ## provcat names the file and pins it
 
@@ -164,10 +164,13 @@ When the telemetry policy approves an MLflow destination, provrun has provevi co
 | To do this | Read |
 |---|---|
 | Learn the whole path step by step, with an explanation of each step | [The tutorial](tutorial.md) |
+| Look up every logical URI scheme, segment count, driver and selector | [Nouns and URIs](nouns-and-uris.md) |
 | Run the whole path on your own machine, from one file in a store to the evidence of its runs | [A runnable tour of provrun](provrun-tour.md) |
 | See what provcat does, with examples | [What provcat does](provcat-features.md), and [its tour](tour.md) |
 | See what provrun does, with examples | [What provrun does](provrun-features.md), and [provrun's reference](provrun.md) |
 | See what provevi does, with examples | [What provevi does](provevi-features.md), and [its tour](provevi-tour.md) |
+| Use the web UI, API and external-app SDK | [provui](provui.md) and [External app integration](app-integration.md) |
+| Walk through isolated sandboxes, MCP brokering and the Benefits Navigator app | [Sandbox and MCP tour](sandbox-mcp-tour.md), [Benefits Navigator tour](benefits-navigator-tour.md) and [migration tour](benefits-migration-tour.md) |
 | Look up a class or a function | [Reference](api/index.md) |
 
 The examples ran in the provrun tour's shell, after `source tours/provrun/start.sh`. `$S` is the SQLite store of the tour's Step 9, and `$Q` is the first of its two runs. The run IDs, version IDs and hashes differ on each run.

@@ -432,6 +432,16 @@ run-20261102T192005Z-c93d67ab completed 81c0f05189eb verifies
 
 `verify_run(folder)` checks a run folder as `prove verify` does, and `copy_run(store, run_id, policy)` makes the copy in MLflow. [The reference](provevi.md) lists the rest.
 
+## Projects, apps, profiles, sessions, surfaces and evaluations
+
+Schema v9 extends `SqliteStore` and `prove` for multi-surface applications and evaluation workbenches:
+
+- **Governance nouns (`prove project`, `prove app`, `prove profile`).** Register 4-segment `project://` suites, 5-segment `app://` surfaces and inheritable `profile://` governance policies, then query runs with `runs_of_project()`, `runs_of_app()` and `runs_of_profile()`.
+- **Multi-turn sessions, surfaces and demand-paged lineage.** Filter runs by interaction session (`runs_of_session()`) or access surface (`runs_of_surface()`), and trace both upfront inputs and `role="paged"` lazy reads through `runs_reading()`.
+- **Evaluations and catalog-first verification.** Record structured run or span assessments (`prove assess`), blind A/B votes (`prove pairwise`), Elo rankings (`prove elo`) and filtered leaderboards (`prove leaderboard`), and verify sealed runs directly from their committed `pinned_bundle` URI when the local run folder is absent.
+
+See [the Benefits Navigator migration tour](benefits-migration-tour.md), [the financial analysis walkthrough](financial-analysis-walkthrough.md) and [the provevi reference](provevi.md) for runnable examples and complete command listings.
+
 ## Where the examples come from
 
 | Examples | Where they ran |

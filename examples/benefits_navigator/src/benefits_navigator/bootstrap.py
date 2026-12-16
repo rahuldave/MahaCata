@@ -2,11 +2,13 @@
 
 Creates a rooted commit-capable provcat catalog, commits five synthetic CSV
 tables and four plan summary documents, commits base and app governance
-profiles, registers ``project://acme/benefits/staging/navigator``, commits
-``experiment://acme/benefits/staging/navigator/online-staging`` and its canary,
-registers ``app://acme/benefits/staging/navigator/web`` bound to
-``workflow:benefits_v1``, and writes scrypt-hashed ``users.yaml`` (mode 0600)
-plus SQLite evidence and execution databases.
+profiles (v1 and v2), registers ``project://acme/benefits/staging/navigator``,
+commits ``experiment://acme/benefits/staging/navigator/online-staging`` and its
+canary, commits ``code+pkg://acme/benefits/staging/benefits-v1`` and
+``benefits-v2`` plus ``mcp://acme/benefits/staging/provider-lookup``, registers
+``app://acme/benefits/staging/navigator/web`` and ``web-v2``, and writes
+scrypt-hashed ``users.yaml`` (mode 0600) plus SQLite evidence and execution
+databases.
 """
 
 from __future__ import annotations

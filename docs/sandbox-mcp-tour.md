@@ -170,7 +170,7 @@ Linux hosts run `local_uv` workers in `bwrap` (`bubblewrap`). macOS hosts lack L
 
 ## Step 3: Run the same worker in hardened Docker
 
-Run the identical `code+pkg://` manifest and prompt inside a hardened Docker container (`--read-only --cap-drop=ALL --security-opt=no-new-privileges --network=none --user 1000:1000`). This step runs when you pass `--docker` to `run.sh`. Because the local image uses a mutable tag (`:local`) rather than a registry `@sha256:` digest, the step sets `mode="lenient"`. It still enforces every container flag and verifies the sealed bundle.
+Run the identical `code+pkg://` manifest and prompt inside a hardened Docker container (`--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=256 --network=none --user 1000:1000`). This step runs when you pass `--docker` to `run.sh`. Because the local image uses a mutable tag (`:local`) rather than a registry `@sha256:` digest, the step sets `mode="lenient"`. It still enforces every container flag and verifies the sealed bundle.
 
 ```
 $ uv run python tours/sandbox-mcp/tour_steps.py run-docker "$TOUR_DIR"
@@ -316,4 +316,4 @@ Both `provr run --isolated` and `provu serve --node-cache ./node-cache --allow-l
 | Automatic gateway wiring and shared pre-lease preflight | `packages/provrun/src/provrun/runner.py`, `packages/provrun/src/provrun/cli.py` and `packages/provui/src/provui/jobs_api.py` |
 | `role="paged"` storage, `provui` badge, reverse lineage, reruns and sweeps | `packages/provevi/src/provevi/sqlite.py`, `packages/provrun/src/provrun/spec.py`, `packages/provrun/src/provrun/sweep.py` and `packages/provui/frontend/src/components/EvidenceWorkspace.tsx` |
 | The Benefits Navigator worker and Dockerfile | `examples/benefits_navigator/src/benefits_navigator/worker.py` and `examples/benefits_navigator/Dockerfile` |
-| The tour and its regression tests | `tours/sandbox-mcp/run.sh`, `tour_steps.py` and `packages/provrun/tests/test_sandbox_mcp_tour.py` |
+| The tour and its regression tests | `tours/sandbox-mcp/run.sh`, `tours/sandbox-mcp/tour_steps.py` and `packages/provrun/tests/test_sandbox_mcp_tour.py` |

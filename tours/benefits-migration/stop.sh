@@ -14,12 +14,19 @@ for name in web provui clinic_mcp; do
   if [ -f "$pid_file" ]; then
     pid="$(cat "$pid_file" 2>/dev/null || true)"
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      children="$(pgrep -P "$pid" 2>/dev/null || true)"
       pkill -P "$pid" 2>/dev/null || true
+      if [ -n "$children" ]; then
+        kill $children 2>/dev/null || true
+      fi
       kill "$pid" 2>/dev/null || true
       for _ in $(seq 1 20); do
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
       done
+      if [ -n "$children" ]; then
+        kill -9 $children 2>/dev/null || true
+      fi
       pkill -9 -P "$pid" 2>/dev/null || true
       kill -9 "$pid" 2>/dev/null || true
     fi

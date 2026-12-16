@@ -92,7 +92,7 @@ curl -sS -X POST http://127.0.0.1:8010/api/check \
   }'
 ```
 
-That call returns HTTP `201` with `run-20261210T222306Z-5d0bdd46` (bundle commit `7a8e8f99`). It records a `prior_authorization_not_verified` escalation inside `canary-staging` and keeps canary traffic separate from `online-staging`.
+That call returns HTTP `201` with `run-20261210T222306Z-5d0bdd46`. It records a `prior_authorization_not_verified` escalation inside `canary-staging` and keeps canary traffic separate from `online-staging`.
 
 If a caller tries to bypass the app's declared boundary, `provui` rejects the request before any worker starts.
 
@@ -103,9 +103,9 @@ If a caller tries to bypass the app's declared boundary, `provui` rejects the re
 
 Open `http://127.0.0.1:8765/login` and sign in as `operator` (`demo-ops-pass-123`), who has the `researcher`, `systems`, and `compliance` roles.
 
-Open `/projects/acme/benefits/staging/navigator` (`sha256: 9e1473ac9a18`). The **Production & Canary Deployments** card separates the baseline `online-staging` experiment from the linked `canary-staging` experiment and includes a **Compare vs. Baseline** button. Beside it, **Experiments & Entrypoint** shows live run counts (`3 runs` for `online-staging` and `1 run` for `canary-staging`). Below, the **Runs (4)** table lists all four completed `workflow:benefits_v1` runs recorded by the external app.
+Open `/projects/acme/benefits/staging/navigator` (`sha256: 9e1473ac9a18`). The **Production & Canary Deployments** card separates the baseline `online-staging` experiment from the linked `canary-staging` experiment and includes a **Compare vs. Baseline** button. Beside it, **Experiments & Entrypoint** shows live run counts (`3 runs` for `online-staging` and `1 run` for `canary-staging`). Below, the **Runs (4)** table lists all four completed `code+pkg://acme/benefits/staging/benefits-v1` runs recorded by the external app (the historical screenshots below show the earlier `workflow:benefits_v1` label).
 
-![Project view for project://acme/benefits/staging/navigator showing baseline online-staging, canary-staging with Compare vs. Baseline, live run counts, and all four completed workflow:benefits_v1 runs.](assets/benefits-navigator-tour/04-provui-project.png)
+![Project view for project://acme/benefits/staging/navigator showing baseline online-staging, canary-staging with Compare vs. Baseline, live run counts, and all four completed runs (showing historical workflow:benefits_v1 label).](assets/benefits-navigator-tour/04-provui-project.png)
 
 Open **Apps** and select `app://acme/benefits/staging/navigator/web` (`status: active`, `Config SHA: 5ba95e14e6b0`). The **Overview** tab shows the two allowed surfaces (`react_app` and `api`), the web entrypoint (`benefits_navigator.web.app:app`), the baseline `Default experiment`, and the registered canary experiment.
 
@@ -116,9 +116,9 @@ Switch to the **Profile** tab (`/apps/acme/benefits/staging/navigator/web/profil
 - `network_mode: "none"` prevents outbound network calls from the worker sandbox.
 - `access_broker_required: true` and `ambient_credentials_allowed: false` block unscoped host secrets and require the access broker.
 - `bundle_required: true` requires a committed `run://` bundle as an evidence seal before a run completes.
-- `allowed_backends: ["workflow"]`, `allowed_models: ["workflow:benefits_v1"]`, and the nine named workflow tools block unapproved models or tools.
+- `allowed_backends: ["workflow"]`, `allowed_code_uris: ["code+pkg://acme/benefits/staging/benefits-v1"]`, `allowed_runtimes` (`bwrap` / `single_container`), and the nine named workflow tools block unapproved code packages, runtimes, or tools (the historical screenshot below shows the earlier `allowed_models: ["workflow:benefits_v1"]` field).
 
-![App Profile tab showing the pinned navigator-app governance profile inheriting base-app with network_mode none, broker required, bundle required, and workflow:benefits_v1 allowlists.](assets/benefits-navigator-tour/06-provui-app-profile.png)
+![App Profile tab showing the pinned navigator-app governance profile inheriting base-app with network_mode none, broker required, bundle required, and workflow allowlists.](assets/benefits-navigator-tour/06-provui-app-profile.png)
 
 ## 6. Compare online staging and canary staging experiments
 
@@ -134,11 +134,11 @@ Open `experiment://acme/benefits/staging/navigator/canary-staging` (pinned at `c
 
 Open Turn 2 (`run-20261210T222302Z-d7923275`, the Bronze HDHP conflict) from **Inspect run in provui** or the `online-staging` run list. Then click **Verify Evidence**.
 
-The header shows `mode: strict`, `workflow:benefits_v1`, `98 events`, `48 spans`, and actor `nav-user@acme.example`. The green banner (`Verified: hash chain, outputs, bundle and pinned experiment match.`) confirms that `provevi.verify_run()` checked the SQLite event chain, the committed `run://` bundle (`commit: c1bc0112...`), and the pinned `online-staging` commit (`commit: 5850ba87...`). In the bottom right, **Run Lineage Tree** rebuilds the multi-turn thread from `parent_run` links. It connects Turn 2 upward to Turn 1 (`run-20261210T222300Z-5c5d188a`) and downward to Turn 3 (`run-20261210T222304Z-1107d0f3`).
+The header shows `mode: strict`, the workflow target (`code+pkg://acme/benefits/staging/benefits-v1`, shown as `workflow:benefits_v1` in the historical screenshot), `98 events`, `48 spans`, and actor `nav-user@acme.example`. The green banner (`Verified: hash chain, outputs, bundle and pinned experiment match.`) confirms that `provevi.verify_run()` checked the SQLite event chain, the committed `run://` bundle (`commit: c1bc0112...`), and the pinned `online-staging` commit (`commit: 5850ba87...`). In the bottom right, **Run Lineage Tree** rebuilds the multi-turn thread from `parent_run` links. It connects Turn 2 upward to Turn 1 (`run-20261210T222300Z-5c5d188a`) and downward to Turn 3 (`run-20261210T222304Z-1107d0f3`).
 
 ![Run Overview tab for Turn 2 showing mode strict, 98 events, 48 spans, green Verified evidence banner, Run Metadata, and Run Lineage Tree linking Turn 1 parent and Turn 3 child.](assets/benefits-navigator-tour/09-provui-run-overview.png)
 
-Switch to **Timeline & Payloads** (`/runs/{run_id}/events`) to see how `workflow:benefits_v1` caught the conflict inside the sandbox. Every workflow step leaves three linked records in the hash chain. For step `#81` (`document_consistency_checks`), `ResourceBroker` logs `#79 access_requested` and `#80 access_granted` before `WorkflowBackend` records `#81 tool_called` (`prev: d2ec1aefa2da8978`, `Payload SHA-256: eb0f22f27e8b...`). Click **Load Verified Payload** to verify the step payload against its SHA-256 hash and view `"result": ["conflicting_structured_and_document_data"]`.
+Switch to **Timeline & Payloads** (`/runs/{run_id}/events`) to see how the `benefits-v1` worker caught the conflict inside the sandbox. Every workflow step leaves three linked records in the hash chain. For event `#81` (`document_consistency_checks`), `ResourceBroker` logs `#79 access_requested` and `#80 access_granted` before `WorkflowBackend` records `#81 tool_called` (`prev: d2ec1aefa2da8978`, `Payload SHA-256: eb0f22f27e8b...`). Click **Load Verified Payload** to verify the step payload against its SHA-256 hash and view `"result": ["conflicting_structured_and_document_data"]`.
 
 ![Timeline and Payloads tab showing ResourceBroker access events and expanded #81 tool_called event for document_consistency_checks with verified JSON payload.](assets/benefits-navigator-tour/10-provui-run-events.png)
 

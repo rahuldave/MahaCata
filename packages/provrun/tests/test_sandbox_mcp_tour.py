@@ -211,7 +211,7 @@ def test_start_and_stop_round_trip_and_guards(tmp_path: Path, shell: str) -> Non
         MLFLOW_TRACKING_URI="http://127.0.0.1:5000",
     )
     # 1. Start with multiple telemetry vars (verifies zsh without SH_WORD_SPLIT),
-    #    mutate TOUR_DIR and cd away before stop.sh, verify original dir is still removed and env restored.
+    #    mutate TOUR_DIR before stop.sh, and verify the original dir is still removed and env restored.
     cmd = (
         "source tours/sandbox-mcp/start.sh > /dev/null; "
         'if [ -n "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" ] || [ -n "${MLFLOW_TRACKING_URI:-}" ]; then '

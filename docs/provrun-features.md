@@ -12,7 +12,7 @@ Each section below shows one feature with an example and its real output. [The t
 |---|---|
 | run | One execution of one agent or one model call, with one run ID. |
 | run file | A YAML file with the run's settings and its agent spec, the portable description of the agent. |
-| broker | The part that decides whether a run may read a URI. provrun has a stub broker now. |
+| broker | The part that decides whether a run may read a URI or invoke a model, tool or MCP server. provrun provides `StubBroker` and profile-aware `ResourceBroker`. |
 | snapshot | A read-only copy of one pinned version of a file or a folder, in a folder named by its SHA-256. |
 | evidence | The events of a run, each holding the SHA-256 of the one before, and the payloads they name, such as prompts. |
 | bundle | The evidence and the outputs of a run, committed to a store. |
@@ -466,6 +466,16 @@ run-20261102T224206Z-45187a05: the evidence and the outputs verify, and match th
 $ uv run provr --store $O verify $R10
 run-20261102T224225Z-8e0c9702: the evidence and the outputs verify, and match the committed bundle
 ```
+
+## Isolated workers, BrokerGateway MCP, sweeps and judges
+
+Beyond single in-process runs, provrun supports isolated execution, brokered tools, DAG sweeps and automated judging:
+
+- **Orchestrated workers and sandboxes (`--isolated`, `--runtime`).** `Orchestrator` and `LocalProcessOrchestrator` track active handles in `executions.db`, strip ambient host secrets and lease declared `SecretsManager` references host-side. Cataloged `code+pkg://` workers run under Linux `bwrap --unshare-net`, macOS `sandbox-exec` or hardened single-container Docker (`--runtime docker`, with `--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --pids-limit=256 --network=none`).
+- **Brokered MCP and `provcat-ro` demand paging.** `BrokerGateway` serves policy-checked `mcp://` tools and built-in read-only `provcat-ro` demand paging into `/paged/<sha256>` over a per-run Unix socket (`/run/mahacata/broker.sock`). Isolated workflow workers invoke tools via `/tools/bin/mcp-call`, and `PydanticAIBackend` exposes them as native PydanticAI tools via `broker_gateway_toolset()`.
+- **Cartesian sweeps (`provr sweep`) and judges (`provr judge`).** `DagRunExecutor` runs topological question DAGs with idempotent gap-fill, and `JudgeExecutor` runs `code`, `rubric`, `reference`, `agentic` and `elo` evaluation passes.
+
+Walk through live runnable examples and real JSON output in [the sandbox and MCP tour](sandbox-mcp-tour.md), [the Benefits Navigator migration tour](benefits-migration-tour.md) and [the financial analysis tutorial](financial-analysis-tutorial.md).
 
 ## Where the examples come from
 
