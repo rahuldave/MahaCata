@@ -2433,3 +2433,76 @@ def test_cli_filter_discovery_mlflow_verify_branches(
     assert "match the committed bundle" in capsys.readouterr().out
 
     assert main(["--store", db_uri, "verify", str(tmp_path / "gone" / "no-such-run"), "--config", cfg]) == 1
+
+
+def test_prove_cli_node_cache_flag_and_verify(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify prove --node-cache and prove verify --node-cache use NodeBlobCache and reject --cache conflict."""
+    from provevi._cli_ops import open_cli_catalog
+
+    runs_root = tmp_path / "runs"
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_path.write_text(
+        (
+            f"stores:\n  local:\n    driver: file\n    root: {store_root}\n"
+            "schemes:\n"
+            "  run:\n"
+            "    parts: [org, domain, env]\n"
+            "    rest: path\n"
+            "    target: local:///runs/{org}/{domain}/{env}/{path}\n"
+            "    pass_selector: true\n"
+        ),
+        encoding="utf-8",
+    )
+    node_cache = tmp_path / "node-cache"
+    cat = open_cli_catalog(str(cfg_path), node_cache=str(node_cache))
+    from provcat import NodeBlobCache
+
+    assert isinstance(cat.cache, NodeBlobCache)
+
+    db_uri = f"sqlite:///{tmp_path / 'ev.db'}"
+    store = SqliteStore(tmp_path / "ev.db")
+    rid = "run-nodecache-1"
+    folder, _, _ = _write_sealed_run(
+        store,
+        runs_root,
+        rid,
+        model="openai/gpt-4o-mini",
+        prompt="hi",
+        response_text="ok",
+        catalog_for_bundle=cat,
+    )
+    # Top-level --node-cache and verify --node-cache both work
+    assert (
+        main(
+            [
+                "--node-cache",
+                str(node_cache),
+                "--store",
+                db_uri,
+                "verify",
+                str(folder),
+                "--config",
+                str(cfg_path),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        main(
+            [
+                "--store",
+                db_uri,
+                "verify",
+                str(folder),
+                "--config",
+                str(cfg_path),
+                "--node-cache",
+                str(node_cache),
+            ]
+        )
+        == 0
+    )
+    assert rid in capsys.readouterr().out

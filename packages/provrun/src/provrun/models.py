@@ -252,6 +252,8 @@ class AgentManifest:
     system_prompt: str | None = None  # Optional prompt:// URI or literal system prompt
     skills: tuple[str, ...] = ()  # Pinned skill:// folder URIs
     tools: tuple[str, ...] = ()  # Allowed tool names
+    mcp_servers: tuple[str, ...] = ()  # Optional cataloged mcp:// server URIs
+    provcat_ro_prefixes: tuple[str, ...] = ()  # Optional read-only provcat-ro URI prefixes
     output_schema: dict[str, Any] | None = None  # Optional JSON Schema mapping
     limits: dict[str, Any] = field(default_factory=dict)  # Execution limits
     pinned_uri: str = ""  # Resolved pinned catalog URI
@@ -267,6 +269,8 @@ class AgentManifest:
             "system_prompt": self.system_prompt,
             "skills": list(self.skills),
             "tools": list(self.tools),
+            "mcp_servers": list(self.mcp_servers),
+            "provcat_ro_prefixes": list(self.provcat_ro_prefixes),
             "output_schema": dict(self.output_schema) if self.output_schema is not None else None,
             "limits": dict(self.limits),
             "pinned_uri": self.pinned_uri,
@@ -364,6 +368,36 @@ def parse_agent_manifest(
     tools_raw = doc.get("tools") if doc.get("tools") is not None else []
     if not isinstance(tools_raw, list) or not all(isinstance(t, str) and t.strip() for t in tools_raw):
         raise RunSettingError(f"agent {uri!r}: tools must be a list of tool names")
+    mcp_raw = doc.get("mcp_servers") if doc.get("mcp_servers") is not None else []
+    if not isinstance(mcp_raw, list) or not all(isinstance(m, str) and m.strip() for m in mcp_raw):
+        raise RunSettingError(f"agent {uri!r}: mcp_servers must be a list of mcp:// URIs")
+    mcp_servers: list[str] = []
+    for raw_mcp in mcp_raw:
+        clean_mcp = raw_mcp.strip()
+        try:
+            parsed_mcp = parse(clean_mcp)
+        except UriError as exc:
+            raise RunSettingError(f"agent {uri!r}: invalid mcp_servers URI {clean_mcp!r}: {exc}") from exc
+        if parsed_mcp.scheme != "mcp":
+            raise RunSettingError(f"agent {uri!r}: mcp_servers entry {clean_mcp!r} must use the mcp:// scheme")
+        mcp_servers.append(clean_mcp)
+    ro_raw = doc.get("provcat_ro_prefixes") if doc.get("provcat_ro_prefixes") is not None else []
+    if not isinstance(ro_raw, list) or not all(isinstance(p, str) and p.strip() for p in ro_raw):
+        raise RunSettingError(f"agent {uri!r}: provcat_ro_prefixes must be a list of URI prefixes")
+    ro_prefixes: list[str] = []
+    for raw_pref in ro_raw:
+        clean_pref = raw_pref.strip()
+        try:
+            parsed_pref = parse(clean_pref)
+        except UriError as exc:
+            raise RunSettingError(f"agent {uri!r}: invalid provcat_ro_prefixes URI {clean_pref!r}: {exc}") from exc
+        if parsed_pref.scheme == "file":
+            raise RunSettingError(f"agent {uri!r}: provcat_ro_prefixes cannot allow file:// ({clean_pref!r})")
+        if parsed_pref.selector is not None:
+            raise RunSettingError(
+                f"agent {uri!r}: provcat_ro_prefixes entry {clean_pref!r} must not carry a ?at= selector"
+            )
+        ro_prefixes.append(clean_pref)
     output_schema = doc.get("output_schema")
     if output_schema is not None and not isinstance(output_schema, dict):
         raise RunSettingError(f"agent {uri!r}: output_schema must be a mapping")
@@ -379,6 +413,8 @@ def parse_agent_manifest(
         system_prompt=sys_prompt,
         skills=tuple(s.strip() for s in skills_raw),
         tools=tuple(t.strip() for t in tools_raw),
+        mcp_servers=tuple(mcp_servers),
+        provcat_ro_prefixes=tuple(ro_prefixes),
         output_schema=output_schema,
         limits=dict(limits_raw),
         pinned_uri=pinned_uri,

@@ -69,13 +69,14 @@ from .outputs import Artifact, Outputter
 from .resolve import ProvcatResolver, Resolver
 from .secrets import SecretLease, SecretsManager
 from .spec import AgentSpec, RunFile
-from .stagers import LocalBindStager, Stager
+from .stagers import LocalBindStager, Stager, _validate_stage_names
 from .telemetry import Telemetry, load_policy
 
 __all__ = [
     "IsolatedPreflightResult",
     "RunOutcome",
     "preflight_isolated_run",
+    "preflight_isolated_sweep",
     "run_agent",
     "run_file",
     "run_file_sync",
@@ -143,15 +144,20 @@ def input_name(uri: str, given: str | None) -> str:
 
 
 _CODE_RUNTIMES: tuple[str, ...] = ("bwrap", "sandbox_exec", "none", "single_container")
+_VALID_RUNTIMES: tuple[str, ...] = (*_CODE_RUNTIMES, "subprocess", "in_process")
 
 
 def _normalize_runtime_name(runtime: str | None) -> str | None:
-    """Normalize runtime aliases such as ``'docker'`` to ``'single_container'``."""
+    """Validate and normalize runtime names (mapping ``'docker'`` to ``'single_container'``)."""
     if runtime is None:
         return None
+    if not isinstance(runtime, str) or not runtime.strip():
+        raise RunSettingError(f"runtime must be a non-empty string; got {runtime!r}")
     clean = runtime.strip()
     if clean.lower() == "docker":
-        return "single_container"
+        clean = "single_container"
+    if clean not in _VALID_RUNTIMES:
+        raise RunSettingError(f"runtime must be one of {(*_VALID_RUNTIMES, 'docker')}; got {runtime!r}")
     return clean
 
 
@@ -162,11 +168,12 @@ def _parse_settings_runtime(settings: dict[str, Any]) -> str | None:
     raw = settings["runtime"]
     if not isinstance(raw, str) or not raw.strip():
         raise RunSettingError(f"agent.settings['runtime'] must be a non-empty string, got {raw!r}")
-    norm = _normalize_runtime_name(raw)
-    assert norm is not None
-    if norm not in _CODE_RUNTIMES:
+    clean = raw.strip()
+    if clean.lower() == "docker":
+        clean = "single_container"
+    if clean not in _CODE_RUNTIMES:
         raise RunSettingError(f"agent.settings['runtime'] must be one of {(*_CODE_RUNTIMES, 'docker')}, got {raw!r}")
-    return norm
+    return clean
 
 
 def _select_code_runtime(
@@ -596,6 +603,17 @@ class IsolatedPreflightResult:
     credential_refs: tuple[str, ...]  # Deduplicated credential refs authorized for host-side leasing
 
 
+def _agent_uses_offline_mock(agent: AgentSpec) -> bool:
+    """Return True when agent executes offline via litellm mock_response without model credentials."""
+    return (
+        agent.backend == "litellm"
+        and not agent.tools
+        and not agent.mcp_servers
+        and not agent.provcat_ro_prefixes
+        and agent.settings.get("mock_response") is not None
+    )
+
+
 def preflight_isolated_run(
     catalog: Catalog,  # Open provcat Catalog resolving profiles, models, code packages, and MCP manifests
     rf: RunFile,  # Parsed RunFile about to be dispatched to an isolated worker
@@ -611,7 +629,7 @@ def preflight_isolated_run(
     external_facing: bool = False,  # True when the request originates from an external-facing client
     resolve_app_metadata: bool = True,  # When True, resolve project/app manifests and validate app runtime
     inherited_experiment: str | None = None,  # Optional inherited experiment:// URI resolved by the caller
-    lease_model_credentials: bool = True,  # When True, include model:// endpoint credential_ref in results
+    lease_model_credentials: bool | None = None,  # None auto-skips offline litellm mocks unless governed; bool forces
     on_profile_visit: Callable[[str], None] | None = None,  # Optional callback authorizing each profile chain hop
     on_code_source_uri: Callable[[str], None] | None = None,  # Optional callback authorizing code source URIs
 ) -> IsolatedPreflightResult:  # Validated profile, runtime, network_mode, image, and authorized credential_refs
@@ -786,6 +804,10 @@ def preflight_isolated_run(
                 image=resolved_cm.container.image if resolved_cm.container is not None else None,
             )
     else:
+        if norm_rt is not None and settings_rt is not None and norm_rt != settings_rt:
+            raise RunSettingError(
+                f"explicit runtime ({norm_rt!r}) conflicts with agent.settings['runtime'] ({settings_rt!r})"
+            )
         if norm_rt == "single_container" or settings_rt == "single_container":
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
         if iso_profile is not None and eff_rt is not None:
@@ -801,37 +823,41 @@ def preflight_isolated_run(
             if iso_profile is not None:
                 iso_profile.check_model(f"workflow:{wf_name}", resolved_model_id=wf_name)
 
+    eff_lease_model = (
+        lease_model_credentials
+        if lease_model_credentials is not None
+        else ((not _agent_uses_offline_mock(rf.agent)) or (eff_prof_pin is not None) or bool(app_inst_uri))
+    )
     if rf.agent.model.startswith("model://"):
         if iso_profile is not None:
             _check_model_uri_preread(iso_profile, rf.agent.model)
-        if lease_model_credentials or iso_profile is not None or rf.agent.backend == "workflow":
-            m_manifest = ModelResolver().resolve_model(
-                catalog,
-                rf.agent.model,
-                env=rf.settings.env,
-                mode=eff_mode,
-            )
-            if m_manifest is not None:
-                if rf.agent.backend == "workflow":
-                    if m_manifest.backend != "workflow":
-                        raise RunSettingError(
-                            f"model {rf.agent.model!r} targets backend {m_manifest.backend!r}, not 'workflow'"
-                        )
-                    wf_name = resolve_workflow_name(replace(rf.agent, model=m_manifest.backend_model_id("workflow")))
-                    if iso_profile is not None:
-                        iso_profile.check_model(
-                            f"workflow:{wf_name}",
-                            resolved_model_id=wf_name,
-                            pinned_model_uri=m_manifest.pinned_uri,
-                        )
-                elif iso_profile is not None:
+        m_manifest = ModelResolver().resolve_model(
+            catalog,
+            rf.agent.model,
+            env=rf.settings.env,
+            mode=eff_mode,
+        )
+        if m_manifest is not None:
+            if rf.agent.backend == "workflow":
+                if m_manifest.backend != "workflow":
+                    raise RunSettingError(
+                        f"model {rf.agent.model!r} targets backend {m_manifest.backend!r}, not 'workflow'"
+                    )
+                wf_name = resolve_workflow_name(replace(rf.agent, model=m_manifest.backend_model_id("workflow")))
+                if iso_profile is not None:
                     iso_profile.check_model(
-                        rf.agent.model,
-                        resolved_model_id=m_manifest.backend_model_id(rf.agent.backend),
+                        f"workflow:{wf_name}",
+                        resolved_model_id=wf_name,
                         pinned_model_uri=m_manifest.pinned_uri,
                     )
-                if lease_model_credentials and m_manifest.endpoint.credential_ref:
-                    model_cred_refs.append(m_manifest.endpoint.credential_ref)
+            elif iso_profile is not None:
+                iso_profile.check_model(
+                    rf.agent.model,
+                    resolved_model_id=m_manifest.backend_model_id(rf.agent.backend),
+                    pinned_model_uri=m_manifest.pinned_uri,
+                )
+            if eff_lease_model and m_manifest.endpoint.credential_ref:
+                model_cred_refs.append(m_manifest.endpoint.credential_ref)
     elif code_pkg_uri is None and code_dir is None and rf.agent.backend != "workflow":
         if iso_profile is not None:
             iso_profile.check_model(rf.agent.model)
@@ -864,6 +890,140 @@ def preflight_isolated_run(
         runtime=eff_rt,
         image=eff_image,
         credential_refs=tuple(dict.fromkeys([*model_cred_refs, *mcp_cred_refs])),
+    )
+
+
+def preflight_isolated_sweep(
+    catalog: Catalog,  # Open catalog used to read agent, profile, code, model, and MCP manifests
+    spec: Any,  # Validated SweepSpec to preflight across every setup
+    *,
+    mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
+    bundle_scheme: str | None = None,  # Optional bundle scheme override
+    project: str | None = None,  # Optional explicit project:// URI override
+    app: str | None = None,  # Optional explicit app:// URI override
+    profile_pin: str | None = None,  # Optional explicit profile:// pin override
+    code_dir: str | Path | None = None,  # Optional dev-only local code directory
+    runtime: str | None = None,  # Optional explicit execution runtime override
+    surface: str | None = None,  # Optional app surface label checked against app and profile
+    external_facing: bool = False,  # Whether this sweep invocation is externally facing
+    resolve_app_metadata: bool = True,  # When True, resolve project/app manifests and validate app runtime
+    inherited_experiment: str | None = None,  # Optional inherited experiment:// URI resolved by the caller
+    lease_model_credentials: bool | None = None,  # None auto-skips offline litellm mocks per setup unless governed
+    on_profile_visit: Callable[[str], None] | None = None,  # Optional callback invoked on every profile hop
+    on_code_source_uri: Callable[[str], None] | None = None,  # Optional callback for code.yaml source repo URIs
+) -> IsolatedPreflightResult:  # Aggregated IsolatedPreflightResult across all sweep setups
+    """Run ``preflight_isolated_run()`` across every setup in a ``SweepSpec`` before leasing or spawning."""
+    from .models import ModelResolver
+
+    mres = ModelResolver()
+    eff_mode = evidence_mode(spec.settings.env, mode)
+    all_inputs = [inp for q in spec.questions for inp in q.inputs]
+    first_prompt = spec.questions[0].prompt if spec.questions else "check"
+    all_cred_refs: list[str] = []
+    first_res: IsolatedPreflightResult | None = None
+    eff_project = project if project is not None else getattr(spec, "project", None)
+    eff_app = app if app is not None else spec.app
+
+    for setup in spec.setups:
+        resolved_agent = None
+        if setup.agent:
+            resolved_agent = mres.resolve_agent(
+                catalog,
+                setup.agent,
+                env=spec.settings.env,
+                mode=eff_mode,
+                validate_model=not bool(setup.model),
+            )
+        eff_model = setup.model or (resolved_agent.model if resolved_agent is not None else "")
+        eff_backend = setup.backend
+        if not eff_backend:
+            if eff_model.startswith("model://"):
+                rm = mres.resolve_model(catalog, eff_model, env=spec.settings.env, mode=eff_mode)
+                eff_backend = rm.backend if rm is not None else "litellm"
+            else:
+                eff_backend = "litellm"
+        eff_instr = (
+            setup.instructions
+            if setup.instructions
+            else (resolved_agent.system_prompt or "" if resolved_agent is not None else "")
+        )
+        eff_tools = (
+            list(setup.tools) if setup.tools else (list(resolved_agent.tools) if resolved_agent is not None else [])
+        )
+        eff_skills = (
+            list(setup.skills) if setup.skills else (list(resolved_agent.skills) if resolved_agent is not None else [])
+        )
+        eff_mcps = (
+            list(setup.mcp_servers)
+            if setup.mcp_servers
+            else (list(resolved_agent.mcp_servers) if resolved_agent is not None else [])
+        )
+        eff_ro = (
+            list(setup.provcat_ro_prefixes)
+            if setup.provcat_ro_prefixes
+            else (list(resolved_agent.provcat_ro_prefixes) if resolved_agent is not None else [])
+        )
+        eff_limits = {**(resolved_agent.limits if resolved_agent is not None else {}), **setup.limits}
+        all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
+        setup_settings = dict(setup.settings)
+        if all_q_mock and eff_backend == "litellm" and not eff_tools and not eff_mcps and not eff_ro:
+            setup_settings.setdefault("mock_response", spec.questions[0].mock_response)
+        syn_agent = AgentSpec(
+            name=setup.name,
+            backend=eff_backend,
+            model=eff_model,
+            prompt=first_prompt,
+            instructions=eff_instr,
+            inputs=all_inputs,
+            skills=eff_skills,
+            tools=eff_tools,
+            mcp_servers=eff_mcps,
+            provcat_ro_prefixes=eff_ro,
+            settings=setup_settings,
+            limits=eff_limits,
+            stream=setup.stream,
+            output_schema=setup.output_schema,
+        )
+        syn_rf = RunFile(
+            settings=spec.settings,
+            agent=syn_agent,
+            experiment=spec.experiment,
+            app=eff_app,
+            project=eff_project,
+            telemetry=spec.telemetry,
+        )
+        res = preflight_isolated_run(
+            catalog,
+            syn_rf,
+            mode=mode,
+            bundle_scheme=bundle_scheme,
+            project=eff_project,
+            app=eff_app,
+            profile_pin=profile_pin,
+            code_dir=code_dir,
+            runtime=setup.runtime or runtime,
+            surface=surface,
+            external_facing=external_facing,
+            resolve_app_metadata=resolve_app_metadata,
+            inherited_experiment=inherited_experiment,
+            lease_model_credentials=lease_model_credentials,
+            on_profile_visit=on_profile_visit,
+            on_code_source_uri=on_code_source_uri,
+        )
+        if first_res is None:
+            first_res = res
+        all_cred_refs.extend(res.credential_refs)
+
+    assert first_res is not None
+    return IsolatedPreflightResult(
+        profile=first_res.profile,
+        profile_pin=first_res.profile_pin,
+        project_uri=first_res.project_uri,
+        app_uri=first_res.app_uri,
+        network_mode=first_res.network_mode,
+        runtime=first_res.runtime,
+        image=first_res.image,
+        credential_refs=tuple(dict.fromkeys(all_cred_refs)),
     )
 
 
@@ -945,7 +1105,11 @@ async def _run_agent(
     for name, value in (("org", org), ("domain", domain), ("env", env)):
         check_segment(name, value)  # before the broker or the catalog hears of the run
 
-    if profile is not None and profile_pin is not None and profile.profile_pin != profile_pin:
+    if (
+        profile is not None
+        and profile_pin is not None
+        and (profile.profile_pin is None or _canon_uri(profile.profile_pin) != _canon_uri(profile_pin))
+    ):
         raise RunSettingError(f"profile.profile_pin {profile.profile_pin!r} does not match profile_pin {profile_pin!r}")
 
     eff_mode = evidence_mode(env, mode)
@@ -1135,7 +1299,10 @@ async def _run_agent(
                 else:
                     if eff_profile is None:
                         eff_profile = compiled
-                    elif eff_profile.profile_sha256 is None or eff_profile != compiled:
+                    elif (
+                        eff_profile.profile_sha256 is None
+                        or replace(eff_profile, profile_pin=compiled.profile_pin) != compiled
+                    ):
                         raise RunSettingError(f"passed ProfilePolicy does not match catalog profile {profile_pin}")
 
         # 2. Bind compiled profile to the broker for this run and enforce all active policies (outer + broker.profile).
@@ -1252,7 +1419,13 @@ async def _run_agent(
                                 resolved_model_str,
                                 pinned_model_uri=model_manifest.pinned_uri,
                             )
-                    if model_manifest.endpoint.credential_ref is not None:
+                    need_model_cred = (
+                        (not _agent_uses_offline_mock(agent))
+                        or bool(active_policies)
+                        or (app is not None)
+                        or (broker.secrets_manager is not None)
+                    )
+                    if model_manifest.endpoint.credential_ref is not None and need_model_cred:
                         cred_grant, lease = await _off_loop(
                             functools.partial(
                                 broker.authorize_model,
@@ -1457,13 +1630,24 @@ async def _run_agent(
             extra_meta["surface"] = surface
         if session_id is not None:
             extra_meta["session_id"] = session_id
-        if norm_runtime is not None:
+        if (
+            resolved_code_manifest is None
+            and norm_runtime is not None
+            and settings_runtime is not None
+            and norm_runtime != settings_runtime
+        ):
+            raise RunSettingError(
+                f"explicit runtime ({norm_runtime!r}) conflicts with agent.settings['runtime'] ({settings_runtime!r})"
+            )
+        eff_non_code_runtime = norm_runtime or (settings_runtime if resolved_code_manifest is None else None)
+        if eff_non_code_runtime is not None:
             for pol in active_policies:
                 try:
-                    pol.check_code_pkg(runtime=norm_runtime)
+                    pol.check_code_pkg(runtime=eff_non_code_runtime)
                 except ProveviError as e:
                     raise RunSettingError(str(e)) from e
-            extra_meta["runtime"] = norm_runtime
+            if "runtime" not in extra_meta:
+                extra_meta["runtime"] = eff_non_code_runtime
         if code_pin is not None:
             if "code_pin" in extra_meta and extra_meta["code_pin"] != code_pin:
                 raise RunSettingError(
@@ -1615,7 +1799,7 @@ async def _run_agent(
                 code_manifest=resolved_code_manifest,
                 code_dir=resolved_code_dir,
                 code_dirty=is_code_dirty,
-                runtime=eff_code_runtime or norm_runtime,
+                runtime=eff_code_runtime or eff_non_code_runtime,
                 network_mode=eff_network_mode,
                 profile=eff_policy_for_run,
                 session_id=session_id,
@@ -1918,6 +2102,7 @@ async def _steps(
         skill_snapshots = await _off_loop(_skill_snapshots, ctx, agent)
         needs_paged = bool(agent.provcat_ro_prefixes)
         needs_gateway = bool(agent.mcp_servers or needs_paged)
+        _validate_stage_names(snapshots, "input")
         run = await _off_loop(stager.stage, ctx, snapshots)
         if needs_paged and run.paged_dir is None:
             await _off_loop(stager.prepare_paged_dir, ctx, run)
@@ -1934,6 +2119,7 @@ async def _steps(
         run.parent_run = parent_run
         run.execution_id = execution_id
         if skill_snapshots:
+            _validate_stage_names(skill_snapshots, "skill")
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
         if needs_gateway:
             if catalog is None:
@@ -1982,6 +2168,8 @@ async def _steps(
                     )
                 servers_map[mcp_uri] = manifest
             gw_exec_id = execution_id or f"run-{ctx.run_id}"
+            if len(gw_exec_id) > 64:
+                gw_exec_id = f"run-{hashlib.sha256(gw_exec_id.encode('utf-8')).hexdigest()[:24]}"
             builtin_handlers: dict[str, Any] = {}
             if needs_paged:
                 if run.paged_dir is None:
@@ -2044,8 +2232,17 @@ async def _steps(
                         policy="broker_gateway",
                     )
                 )
-            short_sock_dir = Path(tempfile.mkdtemp(prefix="mc-gw-", dir="/tmp"))
+            from .mcp_gateway import _MAX_UNIX_SOCKET_BYTES
+
+            try:
+                short_sock_dir = Path(tempfile.mkdtemp(prefix="mc-gw-", dir="/tmp"))
+            except OSError:
+                short_sock_dir = Path(tempfile.mkdtemp(prefix="mc-gw-"))
             sock_path = short_sock_dir / "broker.sock"
+            if len(str(sock_path).encode("utf-8")) > _MAX_UNIX_SOCKET_BYTES:
+                raise RunSettingError(
+                    f"BrokerGateway socket path exceeds AF_UNIX limit ({_MAX_UNIX_SOCKET_BYTES} bytes): {sock_path}"
+                )
             run.broker_socket_path = sock_path
             run.broker_token = session.bearer_token
             run.execution_id = gw_exec_id

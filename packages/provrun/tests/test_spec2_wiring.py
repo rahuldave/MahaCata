@@ -909,18 +909,61 @@ def test_provr_cli_and_orchestrator_worker_non_bwrap(
         assert run_worker_payload(payload_path) == 0
 
         # Non-isolated CLI with mcp_servers exercises default_secrets_manager() path without bwrap.
+        nb_code_dir = tmp_path / "nb_code"
+        nb_code_dir.mkdir()
+        (nb_code_dir / "code.yaml").write_text(
+            yaml.safe_dump(
+                {
+                    "api_version": "provrun.code/v1",
+                    "kind": "workflow",
+                    "name": "cli-mcp-worker",
+                    "source": {"repo": "code+pkg://acme/demo/dev/cli-mcp-worker", "commit": "a" * 40},
+                    "runtime": {
+                        "local_uv": {
+                            "entrypoint": [
+                                "python",
+                                "-c",
+                                "import os, pathlib; "
+                                "(pathlib.Path(os.environ['PROVRUN_OUTPUT_DIR'])/'response.txt').write_text('42')",
+                            ],
+                        }
+                    },
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
         mcp_yaml = tmp_path / "mcp_run.yaml"
         mcp_yaml.write_text(
             yaml.safe_dump(
                 {
                     "run": {"org": "acme", "domain": "demo", "env": "dev", "actor": "cli-user"},
                     "agent": {
-                        "name": "cli-mcp-mock",
+                        "name": "cli-mcp-worker",
+                        "backend": "workflow",
+                        "model": "workflow:local",
+                        "prompt": "hello",
+                        "mcp_servers": [mcp_pin],
+                        "provcat_ro_prefixes": ["data://acme/demo/dev/plans"],
+                        "settings": {"sandbox": "none"},
+                    },
+                },
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        # LiteLLMBackend fails fast on mcp_servers / provcat_ro_prefixes (single-shot non-tool backend).
+        litellm_mcp_yaml = tmp_path / "litellm_mcp.yaml"
+        litellm_mcp_yaml.write_text(
+            yaml.safe_dump(
+                {
+                    "run": {"org": "acme", "domain": "demo", "env": "dev", "actor": "cli-user"},
+                    "agent": {
+                        "name": "cli-litellm-mcp",
                         "backend": "litellm",
                         "model": "gpt-4o-mini",
                         "prompt": "hello",
                         "mcp_servers": [mcp_pin],
-                        "provcat_ro_prefixes": ["data://acme/demo/dev/plans"],
                         "settings": {"mock_response": "42"},
                     },
                 },
@@ -933,11 +976,28 @@ def test_provr_cli_and_orchestrator_worker_non_bwrap(
             provr_main(
                 [
                     "run",
+                    str(litellm_mcp_yaml),
+                    "--config",
+                    str(cfg_path),
+                    "--runs",
+                    str(tmp_path / "runs_ll_err"),
+                    "--allow-loopback-mcp",
+                ]
+            )
+            == 1
+        )
+        assert "litellm backend does not support mcp_servers" in json.loads(capsys.readouterr().out)["error"]
+        assert (
+            provr_main(
+                [
+                    "run",
                     str(mcp_yaml),
                     "--config",
                     str(cfg_path),
                     "--node-cache",
                     str(node_cache),
+                    "--code-dir",
+                    str(nb_code_dir),
                     "--store",
                     f"sqlite:///{tmp_path / 'ev2.db'}",
                     "--runs",
@@ -961,6 +1021,8 @@ def test_provr_cli_and_orchestrator_worker_non_bwrap(
                     str(cfg_path),
                     "--node-cache",
                     str(node_cache),
+                    "--code-dir",
+                    str(nb_code_dir),
                     "--store",
                     f"sqlite:///{tmp_path / 'ev3.db'}",
                     "--runs",

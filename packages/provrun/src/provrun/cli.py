@@ -67,6 +67,8 @@ def _dry_run_preflight(
     profile_pin: str | None,
     code_dir: str | None = None,
     runtime: str | None = None,
+    surface: str | None = None,
+    external_facing: bool = False,
 ) -> dict[str, Any]:
     """Validate RunFile and resolve model, code+pkg, prompt, input, skill, project, experiment and profile pins."""
     from provevi import ProveviError, read_experiment
@@ -81,6 +83,7 @@ def _dry_run_preflight(
         _resolve_project_and_app,
         _select_code_runtime,
         input_name,
+        preflight_isolated_run,
     )
 
     s = rf.settings
@@ -202,11 +205,29 @@ def _dry_run_preflight(
     if eff_profile is not None:
         if not eff_profile.startswith("profile://"):
             raise RunSettingError(f"profile_pin must start with profile://; got {eff_profile!r}")
-        if "profile" in getattr(catalog.resolver, "specs", {}):
-            try:
-                resolved_profile_pin = fs.pin(eff_profile)
-            except (ProvcatError, FileNotFoundError) as exc:
-                raise RunSettingError(f"cannot pin profile {eff_profile!r}: {exc}") from exc
+        try:
+            resolved_profile_pin = fs.pin(eff_profile)
+        except (ProvcatError, FileNotFoundError) as exc:
+            raise RunSettingError(f"cannot pin profile {eff_profile!r}: {exc}") from exc
+
+    pf_res = preflight_isolated_run(
+        catalog,
+        rf,
+        mode=mode,
+        bundle_scheme=bundle_scheme,
+        project=project,
+        app=app,
+        profile_pin=resolved_profile_pin,
+        code_dir=code_dir,
+        runtime=runtime,
+        surface=surface,
+        external_facing=external_facing,
+        lease_model_credentials=False,
+    )
+    if pf_res.profile_pin is not None:
+        resolved_profile_pin = pf_res.profile_pin
+    if pf_res.runtime is not None:
+        eff_runtime = pf_res.runtime
 
     eff_bundle = bundle_scheme if bundle_scheme is not None else s.bundle_scheme
     return {
@@ -227,6 +248,9 @@ def _dry_run_preflight(
             "experiment_pin": exp_pin,
             "experiment_sha256": exp_sha256,
             "profile_pin": resolved_profile_pin,
+            "surface": surface,
+            "external_facing": external_facing,
+            "network_mode": pf_res.network_mode,
         },
         "agent": {
             "name": rf.agent.name,
@@ -385,6 +409,8 @@ def cmd_run(args) -> int:
             profile_pin=args.profile_pin,
             code_dir=args.code_dir,
             runtime=eff_runtime,
+            surface=eff_surface,
+            external_facing=bool(getattr(args, "external_facing", False)),
         )
         print(json.dumps(summary, indent=2))
         return 0
@@ -397,9 +423,14 @@ def cmd_run(args) -> int:
         inputs=tuple(i.uri for i in rf.agent.inputs),
     )
 
+    from .runner import _agent_uses_offline_mock
+
+    has_run_governance = bool(args.profile_pin or rf.settings.profile_pin or args.app or rf.app)
     if args.isolated:
         from .runner import preflight_isolated_run
 
+        eff_external_facing = bool(getattr(args, "external_facing", False))
+        eff_session_id = getattr(args, "session_id", None)
         pf = preflight_isolated_run(
             catalog,
             rf,
@@ -411,6 +442,7 @@ def cmd_run(args) -> int:
             code_dir=args.code_dir,
             runtime=eff_runtime,
             surface=eff_surface,
+            external_facing=eff_external_facing,
         )
         plan = ExecutionPlan(
             kind="single_run",
@@ -438,9 +470,11 @@ def cmd_run(args) -> int:
                 "project": args.project,
                 "profile_pin": args.profile_pin,
                 "parent_run": args.parent_run,
+                "session_id": eff_session_id,
                 "code_dir": str(args.code_dir) if args.code_dir is not None else None,
                 "runtime": eff_runtime,
                 "surface": eff_surface,
+                "external_facing": eff_external_facing,
                 "allow_http_loopback": allow_loopback_mcp,
             },
         )
@@ -493,9 +527,19 @@ def cmd_run(args) -> int:
         extra["runtime"] = eff_runtime
     if eff_surface is not None:
         extra["surface"] = eff_surface
+    if getattr(args, "external_facing", False):
+        extra["external_facing"] = True
+    if getattr(args, "session_id", None) is not None:
+        extra["session_id"] = args.session_id
     if allow_loopback_mcp:
         extra["allow_http_loopback"] = True
-    if rf.agent.mcp_servers:
+    need_run_sm = (
+        has_run_governance
+        or bool(rf.agent.mcp_servers)
+        or bool(rf.agent.provcat_ro_prefixes)
+        or (not _agent_uses_offline_mock(rf.agent) and rf.agent.model.startswith("model://"))
+    )
+    if need_run_sm:
         from .secrets import default_secrets_manager
 
         extra["secrets_manager"] = default_secrets_manager()
@@ -556,11 +600,25 @@ def cmd_sweep(args) -> int:
     from provevi.telemetry import load_yaml
 
     from .orchestrator import DagNodePlan, ExecutionPlan, RuntimeConfig
+    from .runner import _normalize_runtime_name, preflight_isolated_sweep
+    from .secrets import default_secrets_manager
     from .sweep import SweepSpec, run_sweep
 
     spec = SweepSpec.load(args.sweepfile)
-    catalog = Catalog.open(args.config, tenant=args.tenant)
+    node_cache_arg = getattr(args, "node_cache", None)
+    if node_cache_arg is not None:
+        from provcat import NodeBlobCache
+
+        catalog = Catalog.open(args.config, tenant=args.tenant, cache=NodeBlobCache(Path(node_cache_arg)))
+    else:
+        catalog = Catalog.open(args.config, tenant=args.tenant)
     store_uri = _resolve_store_uri(args.store, spec.settings.store)
+    eff_runtime = _normalize_runtime_name(getattr(args, "runtime", None))
+    eff_surface = getattr(args, "surface", None)
+    eff_external_facing = bool(getattr(args, "external_facing", False))
+    eff_code_dir = getattr(args, "code_dir", None)
+    eff_session_id = getattr(args, "session_id", None)
+    allow_loopback_mcp = bool(getattr(args, "allow_loopback_mcp", False))
     orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs)
     nodes = tuple(
         DagNodePlan(
@@ -574,28 +632,40 @@ def cmd_sweep(args) -> int:
         for q in spec.questions
     )
 
+    has_sweep_governance = bool(args.profile_pin or spec.settings.profile_pin or args.app or spec.app)
     if args.isolated:
-        from .models import collect_model_credential_refs
-
         sweep_doc = load_yaml(Path(args.sweepfile).read_text(encoding="utf-8"))
-        cred_refs = tuple(
-            collect_model_credential_refs(
-                catalog,
-                [s.model for s in spec.setups],
-                [s.agent for s in spec.setups if not s.model.strip()],
-            )
+        pf = preflight_isolated_sweep(
+            catalog,
+            spec,
+            mode=args.mode,
+            bundle_scheme=args.bundle_scheme,
+            project=args.project,
+            app=args.app,
+            profile_pin=args.profile_pin,
+            code_dir=eff_code_dir,
+            runtime=eff_runtime,
+            surface=eff_surface,
+            external_facing=eff_external_facing,
         )
         plan = ExecutionPlan(
             kind="dag_sweep",
             run_settings=spec.settings,
             nodes=nodes,
-            runtime_config=RuntimeConfig(topology="subprocess", credential_refs=cred_refs),
+            profile=pf.profile,
+            runtime_config=RuntimeConfig(
+                topology="subprocess",
+                image=pf.image,
+                network_mode=pf.network_mode,
+                credential_refs=pf.credential_refs,
+            ),
             requested_by=spec.settings.actor,
             max_parallel=args.max_parallel,
             payload={
                 "sweep_doc": sweep_doc,
                 "catalog_config": str(args.config) if args.config is not None else None,
                 "tenant": args.tenant,
+                "node_cache": str(node_cache_arg) if node_cache_arg is not None else None,
                 "evidence_store": store_uri,
                 "runs_root": str(args.runs) if args.runs is not None else None,
                 "mode": args.mode,
@@ -605,6 +675,12 @@ def cmd_sweep(args) -> int:
                 "project": args.project,
                 "profile_pin": args.profile_pin,
                 "skip_existing": False if args.no_skip_existing else None,
+                "runtime": eff_runtime,
+                "code_dir": str(eff_code_dir) if eff_code_dir is not None else None,
+                "surface": eff_surface,
+                "external_facing": eff_external_facing,
+                "session_id": eff_session_id,
+                "allow_http_loopback": allow_loopback_mcp,
             },
         )
 
@@ -623,6 +699,17 @@ def cmd_sweep(args) -> int:
             return 0 if res_doc["failed"] == 0 and res_doc.get("skipped_dependency", 0) == 0 else 1
         return 0 if exec_out.handle.status == "completed" else 1
 
+    all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
+    need_sweep_sm = has_sweep_governance or any(
+        bool(s.mcp_servers or s.provcat_ro_prefixes or s.agent)
+        or (
+            s.model.startswith("model://")
+            and not (
+                s.backend == "litellm" and not s.tools and (all_q_mock or s.settings.get("mock_response") is not None)
+            )
+        )
+        for s in spec.setups
+    )
     store = provevi.open_store(store_uri) if store_uri else None
     plan = ExecutionPlan(
         kind="dag_sweep",
@@ -653,6 +740,14 @@ def cmd_sweep(args) -> int:
                     profile_pin=args.profile_pin,
                     skip_existing=False if args.no_skip_existing else None,
                     max_parallel=args.max_parallel,
+                    secrets_manager=default_secrets_manager() if need_sweep_sm else None,
+                    surface=eff_surface,
+                    external_facing=eff_external_facing,
+                    runtime=eff_runtime,
+                    code_dir=eff_code_dir,
+                    session_id=eff_session_id,
+                    allow_http_loopback=allow_loopback_mcp,
+                    node_cache=node_cache_arg,
                 )
             except BaseException as exc:
                 exc_box.append(exc)
@@ -1235,8 +1330,39 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
     from provevi import ProveviError
 
     from .executors import AgenticJudge, EloJudge, ReferenceJudge
+    from .secrets import default_secrets_manager
     from .spec import AgentSpec
     from .sweep import run_judge_pass
+
+    def _open_judge_catalog() -> Catalog:
+        """Open catalog for judge execution, honoring --node-cache when provided."""
+        nc = getattr(args, "node_cache", None)
+        if nc is not None:
+            from provcat import NodeBlobCache
+
+            return Catalog.open(args.config, tenant=args.tenant, cache=NodeBlobCache(Path(nc)))
+        return Catalog.open(args.config, tenant=args.tenant)
+
+    j_has_gov = bool(getattr(args, "profile_pin", None) or getattr(args, "app", None))
+    j_uses_model_uri = isinstance(getattr(args, "model", None), str) and str(args.model).startswith("model://")
+    j_tools = _parse_tools_arg(getattr(args, "tools", None)) if kind == "agentic" else []
+    j_eff_backend = getattr(args, "backend", None) or ("pydantic-ai" if (kind == "agentic" and j_tools) else "litellm")
+    j_is_offline_mock = args.mock_response is not None and j_eff_backend == "litellm" and not j_tools
+    j_need_sm = j_has_gov or (not j_is_offline_mock and j_uses_model_uri)
+    judge_gov_kwargs: dict[str, Any] = {
+        "secrets_manager": default_secrets_manager() if j_need_sm else None,
+        "mode": getattr(args, "mode", None),
+        "bundle_scheme": getattr(args, "bundle_scheme", None),
+        "policy": getattr(args, "policy", None),
+        "app": getattr(args, "app", None),
+        "project": getattr(args, "project", None),
+        "profile_pin": getattr(args, "profile_pin", None),
+        "surface": getattr(args, "surface", None),
+        "external_facing": bool(getattr(args, "external_facing", False)),
+        "runtime": getattr(args, "runtime", None),
+        "session_id": getattr(args, "session_id", None),
+        "allow_http_loopback": bool(getattr(args, "allow_loopback_mcp", False)),
+    }
 
     def _make_llm_spec(
         name: str,
@@ -1272,7 +1398,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
                 "Compare Response A and Response B blindly and choose the better answer.",
                 'Return concise JSON: {"winner": "a" | "b" | "tie", "rationale": "..."}.',
             )
-            catalog = Catalog.open(args.config, tenant=args.tenant)
+            catalog = _open_judge_catalog()
         elif args.code_file:
             mod = _load_code_judge_module(args.code_file)
             cmp_fn = getattr(mod, "compare", None) or getattr(mod, "comparator", None)
@@ -1300,6 +1426,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
             catalog=catalog,
             runs_root=args.runs,
             actor=args.actor,
+            **judge_gov_kwargs,
         ).execute()
         print(
             json.dumps(
@@ -1330,7 +1457,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
                 "Return concise JSON with keys score and rationale.",
             )
         needs_catalog = args.answers_prefix is not None or args.reference_uri is not None or judge_spec is not None
-        catalog = Catalog.open(args.config, tenant=args.tenant) if needs_catalog else None
+        catalog = _open_judge_catalog() if needs_catalog else None
         recorded: list[dict[str, Any]] = []
         if args.answers_prefix is not None:
             assert catalog is not None
@@ -1367,6 +1494,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
                         actor=args.actor,
                         scale_min=args.scale_min,
                         scale_max=args.scale_max,
+                        **judge_gov_kwargs,
                     ).execute()
                 )
         else:
@@ -1383,6 +1511,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
                 actor=args.actor,
                 scale_min=args.scale_min,
                 scale_max=args.scale_max,
+                **judge_gov_kwargs,
             ).execute()
         print(
             json.dumps(
@@ -1403,7 +1532,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
             tools=tools,
             default_backend="pydantic-ai" if tools else "litellm",
         )
-        catalog = Catalog.open(args.config, tenant=args.tenant)
+        catalog = _open_judge_catalog()
         recorded = await AgenticJudge(
             store,
             run_ids=target_runs,
@@ -1416,6 +1545,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
             actor=args.actor,
             scale_min=args.scale_min,
             scale_max=args.scale_max,
+            **judge_gov_kwargs,
         ).execute()
         print(
             json.dumps(
@@ -1430,8 +1560,14 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
         if code_modes != 1:
             raise ProveviError("provr judge --kind code requires exactly one of --contains, --regex, or --code-file")
         catalog = (
-            Catalog.open(args.config, tenant=args.tenant)
-            if (args.config or args.tenant or args.reference_uri or args.answers_prefix)
+            _open_judge_catalog()
+            if (
+                args.config
+                or args.tenant
+                or args.reference_uri
+                or args.answers_prefix
+                or getattr(args, "node_cache", None)
+            )
             else None
         )
         if args.contains is not None:
@@ -1490,7 +1626,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
         "Grade the candidate run output strictly according to the rubric.",
         "Return concise JSON with keys score and rationale.",
     )
-    catalog = Catalog.open(args.config, tenant=args.tenant)
+    catalog = _open_judge_catalog()
     recorded = await run_judge_pass(
         store,
         run_ids=target_runs,
@@ -1502,6 +1638,7 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
         actor=args.actor,
         scale_min=args.scale_min,
         scale_max=args.scale_max,
+        **judge_gov_kwargs,
     )
     print(json.dumps({"metric": args.metric, "count": len(recorded), "assessments": recorded}, indent=2))
     return
@@ -1601,6 +1738,15 @@ def main(
         help="app access surface label checked against profile surfaces.allowed_surface_types (for example cli or api)",
     )
     r.add_argument(
+        "--external-facing",
+        action="store_true",
+        help="mark this run as an external-facing surface checked against profile surfaces.external_facing_allowed",
+    )
+    r.add_argument(
+        "--session-id",
+        help="logical session ID linking related runs across a multi-turn conversation or request group",
+    )
+    r.add_argument(
         "--node-cache",
         type=Path,
         help="lock-free NodeBlobCache root directory used instead of the legacy catalog cache",
@@ -1646,6 +1792,39 @@ def main(
         "--isolated",
         action="store_true",
         help="execute the sweep in an isolated subprocess worker with a clean allowlisted environment",
+    )
+    sw.add_argument(
+        "--code-dir",
+        type=Path,
+        help="dev-only local working tree directory for running uncommitted code+pkg:// setups",
+    )
+    sw.add_argument(
+        "--runtime",
+        choices=["bwrap", "sandbox_exec", "none", "single_container", "docker"],
+        help="execution runtime for code+pkg:// sweep setups",
+    )
+    sw.add_argument(
+        "--surface",
+        help="app access surface label checked against profile surfaces.allowed_surface_types",
+    )
+    sw.add_argument(
+        "--external-facing",
+        action="store_true",
+        help="mark this sweep as an external-facing surface",
+    )
+    sw.add_argument(
+        "--session-id",
+        help="logical session ID linking the sweep coordinator and cell runs",
+    )
+    sw.add_argument(
+        "--node-cache",
+        type=Path,
+        help="lock-free NodeBlobCache root directory used instead of the legacy catalog cache",
+    )
+    sw.add_argument(
+        "--allow-loopback-mcp",
+        action="store_true",
+        help="allow http://127.0.0.1 MCP upstreams in BrokerGateway for local development or demos",
     )
     sw.set_defaults(fn=cmd_sweep)
 
@@ -1812,6 +1991,26 @@ def main(
     jd.add_argument("--mock-response", help="optional mock response for offline LLM judge testing")
     jd.add_argument("--config", help="the provcat configuration for catalog/LLM judges")
     jd.add_argument("--tenant", help="the provcat tenant for catalog/LLM judges")
+    jd.add_argument("--mode", choices=["strict", "lenient"], help="the evidence mode for LLM judge runs")
+    jd.add_argument("--bundle-scheme", help="the provcat bundle scheme for LLM judge runs")
+    jd.add_argument("--policy", help="the operator's telemetry policy file for LLM judge runs")
+    jd.add_argument("--project", help="cataloged project:// URI governing LLM judge runs")
+    jd.add_argument("--app", help="5-segment app:// URI governing LLM judge runs")
+    jd.add_argument("--profile-pin", help="resolved governance profile:// pin for LLM judge runs")
+    jd.add_argument("--surface", help="app access surface label for LLM judge runs")
+    jd.add_argument("--external-facing", action="store_true", help="mark judge pass as external-facing")
+    jd.add_argument(
+        "--runtime",
+        choices=["bwrap", "sandbox_exec", "none", "single_container", "docker"],
+        help="execution runtime for LLM judge runs",
+    )
+    jd.add_argument("--session-id", help="logical session ID linking LLM judge runs")
+    jd.add_argument("--node-cache", type=Path, help="lock-free NodeBlobCache root directory")
+    jd.add_argument(
+        "--allow-loopback-mcp",
+        action="store_true",
+        help="allow http://127.0.0.1 MCP upstreams in BrokerGateway during LLM judge runs",
+    )
     jd.add_argument("--actor", default="judge@local", help="actor recorded on judge runs and assessments")
     jd.add_argument("--scale-min", type=float, default=0.0, help="lower bound of numeric score scale (default 0.0)")
     jd.add_argument("--scale-max", type=float, default=1.0, help="upper bound of numeric score scale (default 1.0)")

@@ -547,7 +547,7 @@ A run that provrun cancelled ends with `run_failed`, whose error is `CancelledEr
 | `prove payloads RUN [SHA256]` | Lists content-addressed evidence payloads, or inspects and extracts one by full SHA-256 or unique 8+ hex prefix with optional `--out FILE`, verifying its hash (`--config`, `--tenant`, `--json`). |
 | `prove telemetry RUN` | Prints the attempts that the telemetry policy blocked in a run, and the telemetry problems that the run found. |
 | `prove policy FILE` | Checks a telemetry policy file, and the installed version of each library it approves. |
-| `prove verify RUN` | Checks the evidence, the outputs, the committed bundle, and the experiment that the run names, at its pin. It takes `--config`, `--tenant`, `--bundle` and `--require-bundle`, as `provr verify` does. |
+| `prove verify RUN` | Checks the evidence, the outputs, the committed bundle, and the experiment that the run names, at its pin. It takes `--config`, `--tenant`, `--bundle`, `--require-bundle` and `--node-cache`, as `provr verify` does. |
 | `prove mlflow [RUN] [--experiment URI]` | Copies one sealed run or batch-copies all completed, verified non-DAG runs of an experiment into MLflow under the policy (`--level names\|usage\|bodies`, `--policy FILE`, `--json`). |
 | `prove ui` | Opens MLflow's viewer on the `sqlite` store's own file, on 127.0.0.1. It takes `--port`. |
 | `prove assess add TARGET_ID --name METRIC --value VALUE` | Records an assessment on a run or span in SQLite (`--target-kind`, `--rationale`, `--source`, `--created-by`, `--scale-min`, `--scale-max`, `--rubric`, `--json`). |
@@ -562,7 +562,7 @@ A run that provrun cancelled ends with `run_failed`, whose error is `CancelledEr
 | `prove answer promote RUN ANSWER_URI --config CFG` | Promotes a run's `output/response.txt` to an unpinned `answer://` URI and commits it on stores that support commits (`-m`, `--tenant`, `--json`). |
 | `prove filter list\|save\|delete --experiment URI --config CFG` | Lists, saves (`--file PATH` or `--filters JSON`, `--description`, `--created-by`) and deletes saved filter YAML presets under `<experiment>/saved_filters/` (`-m`, `--tenant`, `--json`). |
 
-**Store resolution.** `--store URI` chooses the store before the command (and after subcommands that accept it), as in `prove --store sqlite:///evidence.db runs`. Without `--store`, `prove` checks `PROVEVI_STORE`. When neither is set, `prove` uses the `file` store under the runs root.
+**Store and cache resolution.** `--store URI` chooses the store before the command (and after subcommands that accept it), as in `prove --store sqlite:///evidence.db runs`. Without `--store`, `prove` checks `PROVEVI_STORE`. When neither is set, `prove` uses the `file` store under the runs root. Pass `--node-cache DIR` before the command (or after `verify`) to use a lock-free `NodeBlobCache` for catalog reads.
 
 The file store has no index of runs. Filtering `runs`, querying `experiments` or `experiment show` without `--config`, and running `experiment compare`, `agents`, `agent` or `access` need a `sqlite` store. So do `assess`, `pairwise`, `elo`, `summary`, `leaderboard`, `progression` and batch `mlflow --experiment`. `project` and `app` read and write provcat configuration via `--config` (or `PROVCAT_CONFIG`).
 

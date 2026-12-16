@@ -32,7 +32,8 @@ Every command but `config` takes a URI, logical or physical. These options go be
 | Option | Meaning |
 |---|---|
 | `--config SOURCE` | A YAML file or `etcd://host:port/prefix`. "Configuration" below gives the default. |
-| `--cache FOLDER` | The cache folder. "The cache" below gives the default. |
+| `--cache FOLDER` | The cache folder. "The cache" below gives the default. Cannot be combined with `--node-cache`. |
+| `--node-cache FOLDER` | Lock-free `NodeBlobCache` root directory used in place of `--cache`. |
 | `--offline` | Read the stores only from the cache. provcat still reads the configuration from its source, which can be etcd. |
 | `--tenant NAME` | See only the shared part of the configuration and this tenant's part. The default is `PROVCAT_TENANT`. |
 

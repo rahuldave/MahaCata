@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any
 
 from .. import telemetry
 from ..cost import estimate_call_cost, extract_usage_details
+from ..errors import RunSettingError
 from . import InProcessBackend, Pieces, RunResult
 
 if TYPE_CHECKING:
@@ -235,6 +236,11 @@ class LiteLLMBackend(InProcessBackend):
         model setting not in SETTINGS, or a folder input."""
         if agent.tools:
             raise ValueError("the litellm backend has no tools; use the pydantic-ai backend")
+        if agent.mcp_servers or agent.provcat_ro_prefixes:
+            raise RunSettingError(
+                "the litellm backend does not support mcp_servers or provcat_ro_prefixes; "
+                "use the workflow or pydantic-ai backend"
+            )
         unknown = set(agent.settings) - SETTINGS
         if unknown:
             raise ValueError(f"settings that litellm does not take here: {sorted(unknown)}")

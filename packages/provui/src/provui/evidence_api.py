@@ -339,6 +339,11 @@ def _safe_payload_bytes(
             raw = None
         if raw is None:
             raw = FolderRecord(ev_folder).payload_bytes(sha256)
+        if raw is None:
+            try:
+                raw = store.read_run(run_id).payload_bytes(sha256)
+            except RunNotFound:
+                raw = None
     else:
         try:
             raw = store.read_run(run_id).payload_bytes(sha256)

@@ -227,7 +227,7 @@ def cmd_experiments(args) -> int:
     if args.config:
         rows = store.experiments(app=args.app, exp_type=args.type) if isinstance(store, QueryableEvidenceStore) else []
         by_uri: dict[str, dict[str, Any]] = {r["uri"]: dict(r) for r in rows}
-        cat = open_cli_catalog(args.config, args.tenant, writable=False)
+        cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
         from provcat import ProvcatError
 
         from .experiments import read_experiment
@@ -292,7 +292,7 @@ def cmd_experiment(args) -> int:
     if args.config:
         from .experiments import read_experiment
 
-        cat = open_cli_catalog(args.config, args.tenant, writable=False)
+        cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
         target_uri = e["uri"] if e is not None else args.experiment
         now_ = read_experiment(cat, target_uri)
 
@@ -731,8 +731,11 @@ def verify_command(
 
     def open_catalog():
         """Open the configured provcat catalog."""
-        from provcat import Catalog
+        from provcat import Catalog, NodeBlobCache
 
+        nc = getattr(args, "node_cache", None)
+        if nc is not None:
+            return Catalog.open(args.config, tenant=args.tenant, cache=NodeBlobCache(Path(nc)))
         return Catalog.open(args.config, tenant=args.tenant)
 
     if bundle_fallback:
@@ -773,6 +776,12 @@ def add_verify_arguments(
         help="the pinned URI of the committed bundle, taken from outside the run folder; used instead of bundle.json",
     )
     v.add_argument("--require-bundle", action="store_true", help="fail if there is no committed bundle to compare with")
+    v.add_argument(
+        "--node-cache",
+        type=Path,
+        default=argparse.SUPPRESS,
+        help="lock-free NodeBlobCache root directory",
+    )
 
 
 def main(
@@ -788,6 +797,12 @@ def main(
         "--store",
         default=None,
         help="the evidence store: file (the default) or sqlite:///path (falls back to PROVEVI_STORE)",
+    )
+    ap.add_argument(
+        "--node-cache",
+        type=Path,
+        default=None,
+        help="lock-free NodeBlobCache root directory for catalog operations",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 

@@ -85,14 +85,21 @@ def require_writable_sqlite(args: Any, what: str) -> QueryableEvidenceStore:
     return store
 
 
-def open_cli_catalog(config: str | None, tenant: str | None = None, *, writable: bool = False) -> Any:
+def open_cli_catalog(
+    config: str | None,
+    tenant: str | None = None,
+    *,
+    writable: bool = False,
+    node_cache: str | Path | None = None,
+) -> Any:
     """Open a provcat Catalog, enabling writable YamlConfig when ``writable`` is True."""
-    from provcat import Catalog, open_config
+    from provcat import Catalog, NodeBlobCache, open_config
 
+    cache_obj = NodeBlobCache(Path(node_cache)) if node_cache is not None else None
     if writable:
         source = open_config(config, writable=True)
-        return Catalog.open(source, tenant=tenant)
-    return Catalog.open(config, tenant=tenant)
+        return Catalog.open(source, tenant=tenant, cache=cache_obj)
+    return Catalog.open(config, tenant=tenant, cache=cache_obj)
 
 
 def resolve_run_folder(args: Any, store: EvidenceStore) -> Path | None:
@@ -171,7 +178,7 @@ def discover_manifest_folders(
 
 def cmd_project_list(args: Any) -> int:
     """List cataloged projects registered in provcat configuration."""
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     records = list_projects(cat, prefix=args.prefix)
     if args.json:
         print(json.dumps([r.as_dict() for r in records], indent=2))
@@ -185,7 +192,7 @@ def cmd_project_list(args: Any) -> int:
 
 def cmd_project_show(args: Any) -> int:
     """Show one cataloged project manifest from provcat configuration."""
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     rec = read_project(cat, args.uri)
     if args.json:
         print(json.dumps(rec.as_dict(), indent=2))
@@ -198,7 +205,7 @@ def cmd_project_show(args: Any) -> int:
 
 def cmd_project_write(args: Any) -> int:
     """Create or update one cataloged project manifest in provcat configuration."""
-    cat = open_cli_catalog(args.config, args.tenant, writable=True)
+    cat = open_cli_catalog(args.config, args.tenant, writable=True, node_cache=getattr(args, "node_cache", None))
     manifest = ProjectManifest(
         kind=args.kind,
         description=args.description,
@@ -220,7 +227,7 @@ def cmd_project_write(args: Any) -> int:
 
 def cmd_project_delete(args: Any) -> int:
     """Delete one cataloged project manifest from provcat configuration."""
-    cat = open_cli_catalog(args.config, args.tenant, writable=True)
+    cat = open_cli_catalog(args.config, args.tenant, writable=True, node_cache=getattr(args, "node_cache", None))
     deleted_uri = delete_project(cat, args.uri, tenant=args.tenant)
     if args.json:
         print(json.dumps({"deleted": True, "uri": deleted_uri}, indent=2))
@@ -238,7 +245,7 @@ def cmd_app_list(args: Any) -> int:
     """List cataloged 5-segment user-facing apps in provcat configuration."""
     from .apps import list_apps
 
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     records = list_apps(cat, project=args.project, status=args.status, profile_uri=args.profile, prefix=args.prefix)
     if args.json:
         print(json.dumps([r.as_dict() for r in records], indent=2))
@@ -255,7 +262,7 @@ def cmd_app_show(args: Any) -> int:
     """Show one cataloged 5-segment user-facing app from provcat configuration."""
     from .apps import read_app
 
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     rec = read_app(cat, args.uri)
     if args.json:
         print(json.dumps(rec.as_dict(), indent=2))
@@ -286,7 +293,7 @@ def cmd_app_write(args: Any) -> int:
     """Create or update one 5-segment user-facing app in provcat configuration."""
     from .apps import AppManifest, project_of_app, read_app, write_app
 
-    cat = open_cli_catalog(args.config, args.tenant, writable=True)
+    cat = open_cli_catalog(args.config, args.tenant, writable=True, node_cache=getattr(args, "node_cache", None))
     derived_project = project_of_app(args.uri)
     if args.project is not None and args.project.split("?", 1)[0].rstrip("/") != derived_project:
         raise ProveviError(f"app URI {args.uri!r} belongs to {derived_project!r}, not {args.project!r}")
@@ -357,7 +364,7 @@ def cmd_app_delete(args: Any) -> int:
     """Delete one 5-segment user-facing app from provcat configuration."""
     from .apps import delete_app
 
-    cat = open_cli_catalog(args.config, args.tenant, writable=True)
+    cat = open_cli_catalog(args.config, args.tenant, writable=True, node_cache=getattr(args, "node_cache", None))
     deleted_uri = delete_app(cat, args.uri, tenant=args.tenant)
     if args.json:
         print(json.dumps({"deleted": True, "app_uri": deleted_uri}, indent=2))
@@ -373,7 +380,7 @@ def cmd_app_delete(args: Any) -> int:
 
 def cmd_profile_list(args: Any) -> int:
     """Discover and list ``profile.yaml`` manifests in the catalog."""
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     folders = discover_manifest_folders(cat, "profile", "profile.yaml", prefix=args.prefix)
     rows: list[dict[str, Any]] = []
     for folder_uri in folders:
@@ -432,7 +439,7 @@ def cmd_profile_list(args: Any) -> int:
 
 def cmd_profile_show(args: Any) -> int:
     """Show a profile's raw YAML and its full ancestor inheritance chain."""
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     chain_res = read_profile_chain(cat, args.uri)
     if args.json:
         print(json.dumps(chain_res.as_dict(), indent=2))
@@ -449,7 +456,7 @@ def cmd_profile_show(args: Any) -> int:
 
 def cmd_profile_resolve(args: Any) -> int:
     """Resolve a profile's inheritance chain and print merged config and control-loosening warnings."""
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     chain_res = read_profile_chain(cat, args.uri)
     res = chain_res.resolution
     if args.json:
@@ -472,7 +479,7 @@ def cmd_profile_write(args: Any) -> int:
         doc = yaml.safe_load(raw_text)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ProveviError(f"cannot read profile file {path}: {exc}") from exc
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     pinned, digest = write_profile(cat, args.uri, doc, message=args.message)
     if args.json:
         print(json.dumps({"uri": args.uri.rstrip("/"), "pinned": pinned, "sha256": digest}, indent=2))
@@ -496,7 +503,7 @@ def cmd_experiment_write(args: Any) -> int:
         project=args.project,
         type=args.type,
     )
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     pinned = write_experiment(cat, args.uri, exp, args.message)
     if args.json:
         print(
@@ -529,7 +536,7 @@ def _resolve_experiment_pin_arg(base_uri: str, pin_arg: str) -> str:
 
 def cmd_experiment_diff(args: Any) -> int:
     """Print a unified diff between two pinned ``experiment.yaml`` versions."""
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     left_uri = _resolve_experiment_pin_arg(args.uri, args.pin_a)
     right_uri = _resolve_experiment_pin_arg(args.uri, args.pin_b)
     left = read_experiment(cat, left_uri)
@@ -1324,7 +1331,9 @@ def _read_run_output_bytes(
         """Read the output artifact from the committed catalog bundle when configured."""
         if not pinned or not getattr(args, "config", None):
             return None
-        cat = open_cli_catalog(args.config, getattr(args, "tenant", None), writable=False)
+        cat = open_cli_catalog(
+            args.config, getattr(args, "tenant", None), writable=False, node_cache=getattr(args, "node_cache", None)
+        )
         return read_bundle_file(cat, pinned, f"output/{clean}")
 
     if bundle_first:
@@ -1457,7 +1466,9 @@ def cmd_payloads(args: Any) -> int:
     if raw is None and args.config:
         pinned = _pinned_bundle_for(args, store, folder)
         if pinned:
-            cat = open_cli_catalog(args.config, args.tenant, writable=False)
+            cat = open_cli_catalog(
+                args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None)
+            )
             raw = read_bundle_file(cat, pinned, f"evidence/payloads/{target_sha}")
     if raw is None:
         hint = "" if args.config else " (give --config to fall back to the committed bundle)"
@@ -1540,7 +1551,7 @@ def cmd_answer_promote(args: Any) -> int:
     if digest != expected_sha:
         raise ProveviError(f"output 'response.txt' for run {args.run} was changed: sha256 {digest} != {expected_sha}")
 
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     cat.put(canon, raw)
     parent_uri = (
         f"{parsed.scheme}://{parsed.authority}/{'/'.join(parsed.segments[:-1])}" if len(parsed.segments) > 1 else canon
@@ -1598,7 +1609,7 @@ def _validate_filter_name(name: str) -> str:
 def cmd_filter_list(args: Any) -> int:
     """List saved filter YAML presets under ``<experiment>/saved_filters/`` in provcat."""
     exp_canon = _canonical_experiment_uri(args.experiment)
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     items, _warnings = list_saved_filters(cat, exp_canon)
     if args.json:
         print(json.dumps({"experiment": exp_canon, "saved_filters": items}, indent=2))
@@ -1643,7 +1654,7 @@ def cmd_filter_save(args: Any) -> int:
             raise ProveviError("--filters must be a JSON/YAML mapping")
         filters = dict(loaded)
 
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     saved_filter, pinned = save_filter_preset(
         cat,
         exp_canon,
@@ -1664,7 +1675,7 @@ def cmd_filter_delete(args: Any) -> int:
     """Delete one saved filter preset from ``<experiment>/saved_filters/<name>.yaml``."""
     exp_canon = _canonical_experiment_uri(args.experiment)
     name = _validate_filter_name(args.name)
-    cat = open_cli_catalog(args.config, args.tenant, writable=False)
+    cat = open_cli_catalog(args.config, args.tenant, writable=False, node_cache=getattr(args, "node_cache", None))
     f_uri, pinned = delete_saved_filter(cat, exp_canon, name, message=args.message)
     if args.json:
         print(json.dumps({"deleted": name, "uri": f_uri, "pinned": pinned}, indent=2))

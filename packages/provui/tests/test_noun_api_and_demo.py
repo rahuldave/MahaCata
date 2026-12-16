@@ -63,7 +63,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
         summary = seed_demo(demo_dir, s3_endpoint=endpoint, org="acme", env="dev")
         assert summary["verified_count"] == 7
         assert "apps" not in summary
-        assert len(summary["projects"]) == 9
+        assert len(summary["projects"]) == 11
         assert len(summary["profiles"]) == 2
         assert len(summary["experiments"]) == 7
 

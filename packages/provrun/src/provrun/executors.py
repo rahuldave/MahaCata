@@ -25,11 +25,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from provcat import Catalog, NotFound, ProvcatError, parse as parse_uri
+from provcat import Catalog, NodeBlobCache, NotFound, ProvcatError, parse as parse_uri
 from provevi import EvidenceStore, ProveviError, QueryableEvidenceStore, open_store, read_bundle_file
 from provevi.sqlite import spec_sha256
 
-from .access import RunScope, StubBroker
+from .access import ResourceBroker, RunScope, StubBroker
 from .context import RunContext, bundle_scope_for, default_runs_root, evidence_mode, new_run_id
 from .errors import RunSettingError
 from .orchestrator import DagNodePlan, ExecutionPlan, Orchestrator, RuntimeConfig
@@ -39,7 +39,9 @@ from .runner import (
     RunOutcome,
     _check_policy_surfaces,
     _lineage,
+    _normalize_runtime_name,
     _own_experiment,
+    _own_resource_uri,
     _resolve_project_and_app,
     input_name,
     run_agent,
@@ -48,6 +50,7 @@ from .runner import (
 )
 from .secrets import SecretsManager
 from .spec import AgentSpec, InputSpec, RunFile
+from .telemetry import Telemetry, load_policy
 
 __all__ = [
     "AgenticJudge",
@@ -198,6 +201,10 @@ class DagRunExecutor(RunExecutor):
         runtime: str | None = None,  # Optional runtime label recorded on cell runs and matched by gap-fill
         code_pin: str | None = None,  # Optional pinned code+pkg:// URI recorded on cell runs and matched by gap-fill
         image_digest: str | None = None,  # Optional OCI image digest recorded on cell runs and matched by gap-fill
+        code_dir: str | Path | None = None,  # Optional local code package directory for dev workflow runs
+        session_id: str | None = None,  # Optional session ID linking coordinator and cell runs
+        allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers in BrokerGateway
+        node_cache: str | Path | None = None,  # Optional NodeBlobCache root forwarded to orchestrated cell payloads
     ) -> None:
         if max_parallel < 1:
             raise RunSettingError(f"max_parallel must be >= 1; got {max_parallel!r}")
@@ -205,10 +212,17 @@ class DagRunExecutor(RunExecutor):
             if not isinstance(surface, str) or not surface.strip():
                 raise RunSettingError("surface must be a non-empty string")
             surface = surface.strip()
+        if session_id is not None:
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise RunSettingError("session_id must be a non-empty string")
+            session_id = session_id.strip()
+        if not isinstance(allow_http_loopback, bool):
+            raise RunSettingError(f"allow_http_loopback must be a bool; got {type(allow_http_loopback).__name__}")
         if orchestrator is not None and not isinstance(orchestrator, Orchestrator):
             raise RunSettingError(f"orchestrator must be an Orchestrator; got {type(orchestrator).__name__}")
         if runtime_config is not None and not isinstance(runtime_config, RuntimeConfig):
             raise RunSettingError(f"runtime_config must be a RuntimeConfig; got {type(runtime_config).__name__}")
+        norm_runtime = _normalize_runtime_name(runtime)
         self.spec = spec
         self.catalog = catalog
         self.runs_root = runs_root
@@ -228,9 +242,15 @@ class DagRunExecutor(RunExecutor):
         self.external_facing = external_facing
         self.orchestrator = orchestrator
         self.runtime_config = runtime_config
-        self.runtime = runtime
-        self.code_pin = code_pin
-        self.image_digest = image_digest
+        self.runtime = norm_runtime
+        self.code_pin = code_pin.strip() if isinstance(code_pin, str) and code_pin.strip() else code_pin
+        self.image_digest = (
+            image_digest.strip() if isinstance(image_digest, str) and image_digest.strip() else image_digest
+        )
+        self.code_dir = code_dir
+        self.session_id = session_id
+        self.allow_http_loopback = allow_http_loopback
+        self.node_cache = node_cache
 
     async def execute(self) -> Any:  # SweepResult with coordinator dag_run_id and per-cell results
         """Open a DAG coordinator run, execute topological wavefront cells as child runs, and seal the coordinator."""
@@ -289,7 +309,12 @@ class DagRunExecutor(RunExecutor):
                 _check_policy_surfaces([compiled_profile], self.surface, external_facing=self.external_facing)
             except (ProveviError, ProvcatError, OSError) as exc:
                 raise RunSettingError(str(exc)) from exc
-        eff_runtime = self.runtime or (self.runtime_config.topology if self.runtime_config is not None else None)
+        rc_rt = (
+            self.runtime_config.topology
+            if self.runtime_config is not None and self.runtime_config.topology == "single_container"
+            else None
+        )
+        eff_runtime = self.runtime or rc_rt
         eff_image_digest = self.image_digest or (self.runtime_config.image if self.runtime_config is not None else None)
         eff_exp = spec.experiment
         if eff_exp is None and app_record is not None and app_record.app.default_experiment is not None:
@@ -320,8 +345,23 @@ class DagRunExecutor(RunExecutor):
         eff_skip = spec.skip_existing if self.skip_existing is None else self.skip_existing
 
         # Open one parent coordinator run (run_kind="dag") for the sweep, pinning experiment/project lineage.
+        dag_tel = Telemetry.prepare(load_policy(self.policy), spec.telemetry, resolved_mode)
         dag_run_id = new_run_id()
-        dag_broker = StubBroker(_own_experiment(eff_exp), physical_schemes=eff_catalog.stores.keys())
+        dag_allow = (
+            _own_experiment(eff_exp)
+            + _own_resource_uri(eff_profile_pin)
+            + _own_resource_uri(raw_project)
+            + _own_resource_uri(raw_app)
+        )
+        if compiled_profile is not None or self.secrets_manager is not None:
+            dag_broker: Any = ResourceBroker(
+                dag_allow,
+                physical_schemes=eff_catalog.stores.keys(),
+                profile=compiled_profile,
+                secrets_manager=self.secrets_manager,
+            )
+        else:
+            dag_broker = StubBroker(dag_allow, physical_schemes=eff_catalog.stores.keys())
         dag_scope = RunScope(
             run_id=dag_run_id,
             org=spec.settings.org,
@@ -353,8 +393,15 @@ class DagRunExecutor(RunExecutor):
                 "setups": [s.name for s in spec.setups],
                 "questions": [q.id for q in ordered_questions],
             },
+            "telemetry": dag_tel.record(),
             **dag_lineage,
         }
+        if self.surface is not None:
+            dag_data["surface"] = self.surface
+        if self.session_id is not None:
+            dag_data["session_id"] = self.session_id
+        if compiled_profile is not None and compiled_profile.profile_sha256 is not None:
+            dag_data["profile_sha256"] = compiled_profile.profile_sha256
         dag_b_domain, dag_b_env, dag_b_project, dag_b_experiment = bundle_scope_for(
             dag_lineage.get("experiment"),
             dag_lineage.get("project"),
@@ -436,6 +483,17 @@ class DagRunExecutor(RunExecutor):
                     if setup.skills
                     else (list(resolved_agent.skills) if resolved_agent is not None else [])
                 )
+                eff_mcp_servers = (
+                    list(setup.mcp_servers)
+                    if setup.mcp_servers
+                    else (list(resolved_agent.mcp_servers) if resolved_agent is not None else [])
+                )
+                eff_provcat_ro_prefixes = (
+                    list(setup.provcat_ro_prefixes)
+                    if setup.provcat_ro_prefixes
+                    else (list(resolved_agent.provcat_ro_prefixes) if resolved_agent is not None else [])
+                )
+                eff_setup_runtime = setup.runtime or eff_runtime
                 eff_limits = {**(resolved_agent.limits if resolved_agent is not None else {}), **setup.limits}
                 eff_output_schema = (
                     setup.output_schema
@@ -452,6 +510,9 @@ class DagRunExecutor(RunExecutor):
                         "eff_setup_instructions": eff_setup_instructions,
                         "eff_tools": eff_tools,
                         "eff_skills": eff_skills,
+                        "eff_mcp_servers": eff_mcp_servers,
+                        "eff_provcat_ro_prefixes": eff_provcat_ro_prefixes,
+                        "eff_setup_runtime": eff_setup_runtime,
                         "eff_limits": eff_limits,
                         "eff_output_schema": eff_output_schema,
                         "agent_id": agent_id,
@@ -628,6 +689,9 @@ class DagRunExecutor(RunExecutor):
                     )
                     return cell, 0, 0, 0, 0, 1, 0.0
 
+                eff_mcp_servers = sctx["eff_mcp_servers"]
+                eff_provcat_ro_prefixes = sctx["eff_provcat_ro_prefixes"]
+                cell_runtime = sctx["eff_setup_runtime"]
                 all_inputs = [*question.inputs, *dep_inputs]
                 eff_settings = dict(setup.settings)
                 if question.mock_response is not None and eff_backend == "litellm" and not eff_tools:
@@ -644,6 +708,8 @@ class DagRunExecutor(RunExecutor):
                     inputs=all_inputs,
                     skills=eff_skills,
                     tools=eff_tools,
+                    mcp_servers=eff_mcp_servers,
+                    provcat_ro_prefixes=eff_provcat_ro_prefixes,
                     settings=eff_settings,
                     limits=eff_limits,
                     stream=setup.stream,
@@ -673,28 +739,39 @@ class DagRunExecutor(RunExecutor):
                             else raw_app
                         )
                     )
-                    reused = _find_existing_cell_run(
-                        eff_store,
-                        agent_id=agent_id,
-                        spec_hash=spec_sha256(agent_spec.to_dict()),
-                        experiment=eff_exp,
-                        app=gap_app,
-                        project=gap_project,
-                        profile_pin=eff_profile_pin,
-                        mode=resolved_mode,
-                        bundle_scheme=eff_bundle,
-                        parent_run=None,
-                        prompt=question.prompt,
-                        expected_inputs=expected_inputs,
-                        catalog=eff_catalog,
-                        env=spec.settings.env,
-                        agent_spec=agent_spec,
-                        expected_agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
-                        expected_agent_sha=resolved_agent.sha256 if resolved_agent is not None else None,
-                        expected_runtime=eff_runtime,
-                        expected_code_pin=self.code_pin,
-                        expected_image_digest=eff_image_digest,
-                    )
+                    exp_code_dirty = self.code_dir is not None
+                    exp_code_tree_sha: str | None = None
+                    if exp_code_dirty and self.code_dir is not None:
+                        cdir_path = Path(self.code_dir).expanduser().resolve()
+                        if cdir_path.is_dir():
+                            from .code_pkg import hash_code_tree
+
+                            exp_code_tree_sha = await asyncio.to_thread(hash_code_tree, cdir_path)
+                    if not exp_code_dirty or exp_code_tree_sha is not None:
+                        reused = _find_existing_cell_run(
+                            eff_store,
+                            agent_id=agent_id,
+                            spec_hash=spec_sha256(agent_spec.to_dict()),
+                            experiment=eff_exp,
+                            app=gap_app,
+                            project=gap_project,
+                            profile_pin=eff_profile_pin,
+                            mode=resolved_mode,
+                            bundle_scheme=eff_bundle,
+                            parent_run=None,
+                            prompt=question.prompt,
+                            expected_inputs=expected_inputs,
+                            catalog=eff_catalog,
+                            env=spec.settings.env,
+                            agent_spec=agent_spec,
+                            expected_agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
+                            expected_agent_sha=resolved_agent.sha256 if resolved_agent is not None else None,
+                            expected_runtime=cell_runtime,
+                            expected_code_pin=self.code_pin,
+                            expected_image_digest=eff_image_digest,
+                            expected_code_dirty=exp_code_dirty,
+                            expected_code_tree_sha256=exp_code_tree_sha,
+                        )
 
                 if reused is not None:
                     rid = reused["run_id"]
@@ -720,6 +797,13 @@ class DagRunExecutor(RunExecutor):
                     )
                     return cell, 0, 1, 1, 0, 0, float(c_usd or 0.0)
 
+                from .runner import _agent_uses_offline_mock
+
+                cell_secrets_manager = (
+                    None
+                    if (_agent_uses_offline_mock(agent_spec) and eff_profile_pin is None and raw_app is None)
+                    else self.secrets_manager
+                )
                 allow_list = list(spec.settings.allow) + dep_allow
                 child_run_id = make_child_run_id(dag_run_id, setup.name, question.id)
                 single_exec = SingleRunExecutor(
@@ -746,12 +830,15 @@ class DagRunExecutor(RunExecutor):
                     agent_uri=resolved_agent.uri if resolved_agent is not None else None,
                     agent_pinned=resolved_agent.pinned_uri if resolved_agent is not None else None,
                     agent_sha256=resolved_agent.sha256 if resolved_agent is not None else None,
-                    secrets_manager=self.secrets_manager,
+                    secrets_manager=cell_secrets_manager,
                     surface=self.surface,
                     external_facing=self.external_facing,
-                    runtime=eff_runtime,
+                    runtime=cell_runtime,
                     code_pin=self.code_pin,
                     image_digest=eff_image_digest,
+                    code_dir=self.code_dir,
+                    session_id=self.session_id,
+                    allow_http_loopback=self.allow_http_loopback,
                 )
                 if self.orchestrator is not None:
                     cfg_src = getattr(eff_catalog, "config_source", None)
@@ -787,10 +874,20 @@ class DagRunExecutor(RunExecutor):
                         rf_doc["experiment"] = spec.experiment
                     if spec.telemetry:
                         rf_doc["telemetry"] = spec.telemetry
+                    eff_node_cache = (
+                        str(Path(self.node_cache).expanduser().resolve())
+                        if self.node_cache is not None
+                        else (
+                            str(eff_catalog.cache.root)
+                            if isinstance(getattr(eff_catalog, "cache", None), NodeBlobCache)
+                            else None
+                        )
+                    )
                     cell_payload: dict[str, Any] = {
                         "run_file": rf_doc,
                         "catalog_config": cat_cfg_ref,
                         "tenant": getattr(eff_catalog, "tenant", None),
+                        "node_cache": eff_node_cache,
                         "evidence_store": ev_store_ref,
                         "runs_root": str(eff_root),
                         "mode": eff_mode,
@@ -807,9 +904,12 @@ class DagRunExecutor(RunExecutor):
                         "agent_sha256": resolved_agent.sha256 if resolved_agent is not None else None,
                         "surface": self.surface,
                         "external_facing": self.external_facing,
-                        "runtime": eff_runtime,
+                        "runtime": cell_runtime,
                         "code_pin": self.code_pin,
                         "image_digest": eff_image_digest,
+                        "code_dir": str(self.code_dir) if self.code_dir is not None else None,
+                        "session_id": self.session_id,
+                        "allow_http_loopback": self.allow_http_loopback,
                     }
                     cell_plan = ExecutionPlan(
                         kind="single_run",
@@ -966,6 +1066,19 @@ class JudgeExecutor(RunExecutor):
         max_response_bytes: int = 256 * 1024,  # Maximum bytes read from candidate response.txt
         on_assessment: Callable[[dict[str, Any]], None] | None = None,  # Optional per-assessment callback
         secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for LLM judge model credentials
+        mode: str | None = None,  # Optional evidence mode ("strict" or "lenient") for judge runs
+        bundle_scheme: str | None = None,  # Optional bundle scheme for judge runs
+        policy: Any = None,  # Optional TelemetryPolicy or file path for judge runs
+        telemetry: dict[str, Any] | None = None,  # Optional telemetry narrowing block for judge runs
+        app: str | None = None,  # Optional app:// URI governing judge runs
+        project: str | None = None,  # Optional project:// URI governing judge runs
+        profile_pin: str | None = None,  # Optional pinned profile:// URI governing judge runs
+        surface: str | None = None,  # Optional surface label for judge runs
+        external_facing: bool = False,  # Whether this judge pass is exposed to external callers
+        runtime: str | None = None,  # Optional runtime label for judge runs
+        session_id: str | None = None,  # Optional session ID linking judge runs
+        allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers during judge runs
+        on_judge_run_id: Callable[[str], None] | None = None,  # Optional callback fired before each judge child run
     ) -> None:
         if not isinstance(metric_name, str) or not metric_name.strip():
             raise ProveviError("metric_name must be a non-empty string")
@@ -981,6 +1094,54 @@ class JudgeExecutor(RunExecutor):
         self.max_response_bytes = max_response_bytes
         self.on_assessment = on_assessment
         self.secrets_manager = secrets_manager
+        self.mode = mode
+        self.bundle_scheme = bundle_scheme
+        self.policy = policy
+        self.telemetry = telemetry
+        self.app = app
+        self.project = project
+        self.profile_pin = profile_pin
+        self.surface = surface
+        self.external_facing = external_facing
+        self.runtime = _normalize_runtime_name(runtime)
+        self.session_id = session_id
+        self.allow_http_loopback = allow_http_loopback
+        self.on_judge_run_id = on_judge_run_id
+
+    def _single_run_common_kwargs(self) -> dict[str, Any]:
+        """Build governance, telemetry, and runtime kwargs forwarded to LLM judge SingleRunExecutor calls."""
+        kw: dict[str, Any] = {
+            "secrets_manager": self.secrets_manager,
+            "external_facing": self.external_facing,
+            "allow_http_loopback": self.allow_http_loopback,
+        }
+        if self.mode is not None:
+            kw["mode"] = self.mode
+        if self.bundle_scheme is not None:
+            kw["bundle_scheme"] = self.bundle_scheme
+        if self.policy is not None:
+            kw["policy"] = self.policy
+        if self.telemetry is not None:
+            kw["telemetry"] = self.telemetry
+        if self.app is not None:
+            kw["app"] = self.app
+        if self.project is not None:
+            kw["project"] = self.project
+        if self.profile_pin is not None:
+            kw["profile_pin"] = self.profile_pin
+        if self.surface is not None:
+            kw["surface"] = self.surface
+        if self.runtime is not None:
+            kw["runtime"] = self.runtime
+        if self.session_id is not None:
+            kw["session_id"] = self.session_id
+        if self.on_judge_run_id is not None:
+            from .context import new_run_id
+
+            jrid = new_run_id()
+            self.on_judge_run_id(jrid)
+            kw["run_id"] = jrid
+        return kw
 
     def _load_candidate(self, rid: str, eff_catalog: Catalog | None) -> tuple[dict[str, Any], str]:
         """Load candidate row and response text catalog-first, rejecting DAG coordinators."""
@@ -1262,7 +1423,10 @@ class RubricJudge(JudgeExecutor):
                 prompt=prompt_text,
                 instructions=self.judge_spec.instructions,
                 inputs=list(self.judge_spec.inputs),
+                skills=list(self.judge_spec.skills),
                 tools=list(self.judge_spec.tools),
+                mcp_servers=list(self.judge_spec.mcp_servers),
+                provcat_ro_prefixes=list(self.judge_spec.provcat_ro_prefixes),
                 settings=dict(self.judge_spec.settings),
                 limits=dict(self.judge_spec.limits),
                 stream=False,
@@ -1281,7 +1445,7 @@ class RubricJudge(JudgeExecutor):
                 experiment=judge_exp,
                 parent_run=rid,
                 run_kind="judge",
-                secrets_manager=self.secrets_manager,
+                **self._single_run_common_kwargs(),
             ).execute()
             if outcome.status != "completed":
                 raise ProveviError(f"judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1458,7 +1622,10 @@ class ReferenceJudge(JudgeExecutor):
                     prompt=prompt_text,
                     instructions=self.judge_spec.instructions,
                     inputs=list(self.judge_spec.inputs),
+                    skills=list(self.judge_spec.skills),
                     tools=list(self.judge_spec.tools),
+                    mcp_servers=list(self.judge_spec.mcp_servers),
+                    provcat_ro_prefixes=list(self.judge_spec.provcat_ro_prefixes),
                     settings=dict(self.judge_spec.settings),
                     limits=dict(self.judge_spec.limits),
                     stream=False,
@@ -1477,7 +1644,7 @@ class ReferenceJudge(JudgeExecutor):
                     experiment=judge_exp,
                     parent_run=rid,
                     run_kind="judge",
-                    secrets_manager=self.secrets_manager,
+                    **self._single_run_common_kwargs(),
                 ).execute()
                 if outcome.status != "completed":
                     raise ProveviError(f"reference judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1551,7 +1718,10 @@ class AgenticJudge(JudgeExecutor):
                 prompt=prompt_text,
                 instructions=self.judge_spec.instructions,
                 inputs=staged_inputs,
+                skills=list(self.judge_spec.skills),
                 tools=list(self.judge_spec.tools),
+                mcp_servers=list(self.judge_spec.mcp_servers),
+                provcat_ro_prefixes=list(self.judge_spec.provcat_ro_prefixes),
                 settings=dict(self.judge_spec.settings),
                 limits=dict(self.judge_spec.limits),
                 stream=False,
@@ -1570,7 +1740,7 @@ class AgenticJudge(JudgeExecutor):
                 experiment=judge_exp,
                 parent_run=rid,
                 run_kind="judge",
-                secrets_manager=self.secrets_manager,
+                **self._single_run_common_kwargs(),
             ).execute()
             if outcome.status != "completed":
                 raise ProveviError(f"agentic judge run {outcome.run_id} for {rid} failed: {outcome.error}")
@@ -1679,7 +1849,10 @@ class EloJudge(JudgeExecutor):
                     prompt=prompt_text,
                     instructions=self.judge_spec.instructions,
                     inputs=list(self.judge_spec.inputs),
+                    skills=list(self.judge_spec.skills),
                     tools=list(self.judge_spec.tools),
+                    mcp_servers=list(self.judge_spec.mcp_servers),
+                    provcat_ro_prefixes=list(self.judge_spec.provcat_ro_prefixes),
                     settings=dict(self.judge_spec.settings),
                     limits=dict(self.judge_spec.limits),
                     stream=False,
@@ -1698,7 +1871,7 @@ class EloJudge(JudgeExecutor):
                     experiment=judge_exp,
                     parent_run=rid_a,
                     run_kind="judge",
-                    secrets_manager=self.secrets_manager,
+                    **self._single_run_common_kwargs(),
                 ).execute()
                 if outcome.status != "completed":
                     raise ProveviError(

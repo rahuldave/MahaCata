@@ -1484,7 +1484,8 @@ def test_runner_cli_and_provui_confinement_for_code_pkg(tmp_path: Path) -> None:
     )
     assert res_to.status == "failed" and "timed out" in str(res_to.error)
 
-    # provr run --dry-run succeeds on code+pkg:// even in strict mode with model scheme configured.
+    # provr run --dry-run enforces strict-mode sandbox rules on code+pkg:// and succeeds
+    # for strict-compliant packages even with model scheme configured.
     cfg_with_model = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
     cfg_with_model["schemes"]["model"] = {
         "parts": ["org", "domain", "env", "provider", "name"],
@@ -1493,6 +1494,46 @@ def test_runner_cli_and_provui_confinement_for_code_pkg(tmp_path: Path) -> None:
     }
     cfg_model_path = tmp_path / "provcat_model.yaml"
     cfg_model_path.write_text(yaml.safe_dump(cfg_with_model, sort_keys=False), encoding="utf-8")
+    strict_none_yaml = tmp_path / "strict_dry_none.yaml"
+    strict_none_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "experiment": "experiment://acme/demo/dev/default/default",
+                "agent": {
+                    "name": "strict-dry-none",
+                    "backend": "workflow",
+                    "model": "code+pkg://acme/demo/dev/echo-worker",
+                    "prompt": "hi",
+                },
+                "run": {"org": "acme", "domain": "demo", "env": "staging", "actor": "alice"},
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    # echo-worker declares sandbox="none", which strict mode rejects during --dry-run.
+    assert (
+        provr_main(
+            [
+                "run",
+                str(strict_none_yaml),
+                "--config",
+                str(cfg_model_path),
+                "--dry-run",
+            ]
+        )
+        == 1
+    )
+    write_code_pkg(
+        cat,
+        "code+pkg://acme/demo/dev/strict-worker",
+        CodeManifest(
+            kind="workflow",
+            name="strict-worker",
+            source=CodeSource(repo="code+pkg://acme/demo/dev/echo-worker", commit="a" * 40, lockfile=""),
+            container=ContainerRuntime(image="ghcr.io/acme/strict@sha256:" + "a" * 64, entrypoint=("python",)),
+        ),
+    )
     strict_run_yaml = tmp_path / "strict_dry.yaml"
     strict_run_yaml.write_text(
         yaml.safe_dump(
@@ -1501,7 +1542,7 @@ def test_runner_cli_and_provui_confinement_for_code_pkg(tmp_path: Path) -> None:
                 "agent": {
                     "name": "strict-dry",
                     "backend": "workflow",
-                    "model": "code+pkg://acme/demo/dev/echo-worker",
+                    "model": "code+pkg://acme/demo/dev/strict-worker",
                     "prompt": "hi",
                 },
                 "run": {"org": "acme", "domain": "demo", "env": "staging", "actor": "alice"},

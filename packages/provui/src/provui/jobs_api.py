@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import difflib
 import json
 import re
@@ -85,11 +86,63 @@ class CreateRunPayload(BaseModel):
     profile_pin: str | None = None
     surface: str | None = None
     external_facing: bool = False
+    runtime: str | None = None
+    mode: str | None = None
     dry_run: bool = False
     mock_response: str | None = None
     live_level: str = "bodies"
 
     model_config = {"populate_by_name": True}
+
+
+def _build_server_base_telemetry_policy(
+    request: Request,
+    *,
+    live_level: str | None = None,
+) -> tuple[TelemetryPolicy, dict[str, Any]]:
+    """Build the server's base TelemetryPolicy ceiling from PROVRUN_TELEMETRY_POLICY, MLflow config, and live_level."""
+    from urllib.parse import urlsplit
+
+    from provrun.telemetry import load_policy
+
+    base = load_policy(None)
+    libs = {name: {"versions": lib.versions, "telemetry": list(lib.telemetry)} for name, lib in base.libraries.items()}
+    dests: dict[str, dict[str, Any]] = {}
+    for name, dst in base.destinations.items():
+        entry: dict[str, Any] = {"kind": dst.kind, "receives": dst.receives}
+        if dst.endpoint is not None:
+            entry["endpoint"] = dst.endpoint
+        dests[name] = entry
+    hosts = list(base.hosts)
+
+    has_operator_policy = base.source != "<deny all>"
+    if not has_operator_policy:
+        mlflow_uri = getattr(request.app.state, "mlflow_tracking_uri", None)
+        mlflow_level = getattr(request.app.state, "mlflow_level", "usage")
+        if isinstance(mlflow_uri, str) and mlflow_uri.strip() and "mlflow" not in dests:
+            from provevi.telemetry import normal_endpoint
+
+            norm_uri = normal_endpoint(mlflow_uri.strip())
+            dests["mlflow"] = {"kind": "mlflow", "receives": mlflow_level, "endpoint": norm_uri}
+            parsed = urlsplit(norm_uri)
+            if parsed.scheme.lower() != "sqlite" and parsed.hostname:
+                host_norm = parsed.hostname.lower()
+                if host_norm not in {h.lower() for h in hosts}:
+                    hosts.append(host_norm)
+
+    if live_level is not None:
+        existing_live = [k for k, v in dests.items() if v.get("kind") == "live"]
+        if existing_live:
+            live_key = existing_live[0]
+            cur_lvl = str(dests[live_key].get("receives") or "names")
+            if cur_lvl in LEVELS and live_level in LEVELS:
+                dests[live_key]["receives"] = LEVELS[min(LEVELS.index(cur_lvl), LEVELS.index(live_level))]
+        elif not has_operator_policy:
+            dests["provui"] = {"kind": "live", "receives": live_level}
+
+    doc: dict[str, Any] = {"version": 1, "libraries": libs, "destinations": dests, "hosts": hosts}
+    src = base.source if has_operator_policy else "provui"
+    return TelemetryPolicy.from_dict(doc, source=src), doc
 
 
 class CreateExperimentPayload(BaseModel):
@@ -952,6 +1005,20 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         """Validate a guided or YAML run request, preview pre-flight grants or enqueue a worker job."""
         if payload.live_level not in LEVELS:
             raise HTTPException(status_code=400, detail=f"live_level must be one of {', '.join(LEVELS)}")
+        eff_mode_arg: str | None = None
+        if payload.mode is not None:
+            clean_mode = payload.mode.strip().lower()
+            if clean_mode not in {"strict", "lenient"}:
+                raise HTTPException(status_code=400, detail="mode must be 'strict' or 'lenient'")
+            eff_mode_arg = clean_mode
+        norm_runtime: str | None = None
+        if payload.runtime is not None:
+            from provrun.runner import _normalize_runtime_name
+
+            try:
+                norm_runtime = _normalize_runtime_name(payload.runtime)
+            except ProvrunError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
         parent_run = _validate_run_id(payload.parent_run) if payload.parent_run else None
         session_id = _validate_session_id(payload.session_id) if payload.session_id is not None else None
         surface: str | None = None
@@ -966,21 +1033,27 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if rf.settings.store is not None:
             raise HTTPException(status_code=400, detail="run.store cannot be overridden via the web API")
 
-        # Validate mock_response compatibility so pydantic-ai / tool / MCP runs never fail silently in worker.
-        if payload.mock_response is not None and (
-            rf.agent.backend != "litellm" or rf.agent.tools or rf.agent.mcp_servers
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail="mock_response is only supported with the litellm backend and no tools or mcp_servers",
+        # Validate mock_response compatibility and merge it into rf.agent.settings before preflight.
+        if payload.mock_response is not None:
+            if rf.agent.backend != "litellm" or rf.agent.tools or rf.agent.mcp_servers or rf.agent.provcat_ro_prefixes:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "mock_response is only supported with the litellm backend and no tools, "
+                        "mcp_servers or provcat_ro_prefixes"
+                    ),
+                )
+            rf = dataclasses.replace(
+                rf,
+                agent=dataclasses.replace(
+                    rf.agent,
+                    settings={**rf.agent.settings, "mock_response": payload.mock_response},
+                ),
             )
 
-        # Enforce policy narrowing (never lets a run file widen the server's TelemetryPolicy).
-        base_policy = TelemetryPolicy.from_dict(
-            {"version": 1, "destinations": {"provui": {"kind": "live", "receives": payload.live_level}}},
-            source="provui",
-        )
+        # Enforce policy narrowing (never lets a run file widen the server's TelemetryPolicy ceiling).
         try:
+            base_policy, base_policy_doc = _build_server_base_telemetry_policy(request, live_level=payload.live_level)
             effective_policy = base_policy.narrow(rf.telemetry) if rf.telemetry else base_policy
         except ProveviError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
@@ -1047,6 +1120,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                         eff_profile_pin = _validate_app_runtime(
                             app_record,
                             env=rf.settings.env,
+                            mode=eff_mode_arg,
                             experiment=rf.experiment,
                             project_default_experiment=proj_def_exp,
                             profile_pin=eff_profile_pin,
@@ -1080,8 +1154,10 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
 
         # Evaluate broker grants for every declared input, allow, asset, project, app and experiment URI
         # BEFORE running confinement checks so denied resources always return 403 rather than leaking layout.
+        from .eval_api import _broker_resources_for_ref
+
         checked_resources = list(uri_checks)
-        asset_uris: list[str] = []
+        raw_asset_uris: list[str] = []
         for field_val in (
             rf.agent.model,
             rf.agent.prompt,
@@ -1089,16 +1165,17 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             rf.agent.settings.get("code_pkg"),
         ):
             if isinstance(field_val, str) and "://" in field_val:
-                asset_uris.append(field_val)
-        asset_uris.extend(rf.agent.skills)
-        asset_uris.extend(rf.agent.mcp_servers)
-        asset_uris.extend(rf.agent.provcat_ro_prefixes)
+                raw_asset_uris.append(field_val)
+        raw_asset_uris.extend(rf.agent.skills)
+        raw_asset_uris.extend(rf.agent.mcp_servers)
+        raw_asset_uris.extend(rf.agent.provcat_ro_prefixes)
+        if eff_profile_pin:
+            raw_asset_uris.append(eff_profile_pin)
+        asset_uris: list[str] = list(
+            dict.fromkeys(res_u for raw_u in raw_asset_uris for res_u in _broker_resources_for_ref(raw_u))
+        )
         if rf.agent.provcat_ro_prefixes:
             checked_resources.append(f"mcp://{rf.settings.org}/{rf.settings.domain}/{rf.settings.env}/provcat-ro")
-        if eff_profile_pin:
-            prof_folder, _, prof_file_base = _manifest_folder_and_file_uris(eff_profile_pin, "profile.yaml")
-            for p_res in dict.fromkeys((prof_folder, prof_file_base)):
-                asset_uris.append(p_res)
         checked_resources.extend(asset_uris)
         if rf.project:
             checked_resources.append(rf.project)
@@ -1180,16 +1257,15 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             pf = preflight_isolated_run(
                 cat,
                 rf,
+                mode=eff_mode_arg,
                 project=rf.project or derived_project,
                 app=rf.app,
                 profile_pin=eff_profile_pin,
+                runtime=norm_runtime,
                 surface=surface,
                 external_facing=payload.external_facing,
                 resolve_app_metadata=False,
                 inherited_experiment=inherited_exp,
-                lease_model_credentials=(
-                    payload.mock_response is None or eff_profile_pin is not None or rf.app is not None
-                ),
                 on_profile_visit=_check_profile_hop,
                 on_code_source_uri=_check_code_source_uri,
             )
@@ -1207,6 +1283,10 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     "session_id": session_id,
                     "profile_pin": eff_profile_pin,
                     "surface": surface,
+                    "mode": eff_mode_arg,
+                    "runtime": pf.runtime,
+                    "network_mode": pf.network_mode,
+                    "image": pf.image,
                     "live_level": effective_live,
                     "telemetry_policy_sha256": effective_policy.digest(),
                     "grants": preflight_grants,
@@ -1227,6 +1307,11 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 profile_pin=eff_profile_pin,
                 surface=surface,
                 external_facing=payload.external_facing,
+                mode=eff_mode_arg,
+                runtime=pf.runtime,
+                image=pf.image,
+                network_mode=pf.network_mode,
+                base_policy=base_policy_doc,
                 credential_refs=cred_refs,
                 mock_response=payload.mock_response,
                 live_level=effective_live,
@@ -1254,11 +1339,19 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         """Cancel the active web or CLI execution associated with run_id."""
         safe_id = _validate_run_id(run_id)
         sup = _require_supervisor(request)
+        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         existing = sup.find_by_run_id(safe_id, kinds=("single_run", "dag_sweep"))
+        if existing is None:
+            cand_judge = sup.find_by_run_id(safe_id, kinds=("judge_pass",))
+            if cand_judge is not None:
+                targets = set((cand_judge.metadata or {}).get("target_run_ids") or ())
+                ev_row = ev_store.run(safe_id) if ev_store is not None else None
+                is_judge_run = isinstance(ev_row, dict) and ev_row.get("run_kind") == "judge"
+                if safe_id not in targets and (is_judge_run or bool(targets)):
+                    existing = cand_judge
         if existing is None:
             raise HTTPException(status_code=404, detail=f"no execution recorded for run {safe_id}")
         broker: PermissionBroker = request.app.state.broker
-        ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
         denied = _check_handle_access(broker, principal, ev_store, existing, action="run.cancel")
         if denied is not None:
             raise AccessForbiddenError(denied)
