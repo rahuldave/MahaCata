@@ -106,14 +106,15 @@ def _shell(script: str, tour_dir: Path, **extra) -> subprocess.CompletedProcess:
 
 
 ROUND_TRIP = (
-    'env | sort > before; set | grep "^PROVCAT_TENANT=" > before_local; '
+    'env | sort > "$SNAP_DIR/before"; set | grep "^PROVCAT_TENANT=" > "$SNAP_DIR/before_local"; '
     "source tours/provcat/start.sh > /dev/null; "
     "uv run provc put files://sales/a.csv tours/provcat/provcat.yaml > /dev/null; "
     'moto=$(pgrep -P "$(cat "$TOUR_DIR/moto.pid")"); source tours/provcat/stop.sh; '
-    'env | sort > after; set | grep "^PROVCAT_TENANT=" > after_local; '
-    'diff before after | grep -v "^[<>] _=" | grep "^[<>]"; diff before_local after_local; '
+    'env | sort > "$SNAP_DIR/after"; set | grep "^PROVCAT_TENANT=" > "$SNAP_DIR/after_local"; '
+    'diff "$SNAP_DIR/before" "$SNAP_DIR/after" | grep -v "^[<>] _=" | grep "^[<>]"; '
+    'diff "$SNAP_DIR/before_local" "$SNAP_DIR/after_local"; '
     'printenv PROVCAT_TENANT && echo "PROVCAT_TENANT was exported"; '
-    'kill -0 $moto 2> /dev/null && echo "moto still runs"; rm before after before_local after_local; true'
+    'kill -0 $moto 2> /dev/null && echo "moto still runs"; true'
 )
 
 
@@ -134,7 +135,7 @@ def test_start_and_stop_give_back_the_shell(tmp_path, shell):
     done = subprocess.run(
         [shell, "-c", script],
         cwd=ROOT,
-        env=_env(tour_dir, AWS_PROFILE="keep it", PROVCAT_CONFIG="/my.yaml"),
+        env=_env(tour_dir, AWS_PROFILE="keep it", PROVCAT_CONFIG="/my.yaml", SNAP_DIR=str(tmp_path)),
         capture_output=True,
         text=True,
         timeout=300,

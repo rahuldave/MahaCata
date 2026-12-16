@@ -644,6 +644,7 @@ def test_a_step_with_no_start_is_a_span_of_no_length(tmp_path):
 
 def test_the_copy_puts_the_variables_back_and_writes_nothing_here(store, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("_MLFLOW_TELEMETRY_SESSION_ID", "test-session")
     before = dict(os.environ)
     copy_run(store, RUN, own(), environ={})
     assert dict(os.environ) == before
