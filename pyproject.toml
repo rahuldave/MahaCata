@@ -36,7 +36,7 @@ testpaths = [
     "packages/provevi/tests",
     "packages/provui/tests",
 ]
-addopts = "-m 'not system'"
+addopts = "-m 'not system' -n auto --dist=loadfile"
 markers = [
     "unit: no servers; only the code and temporary files",
     "integration: servers on this machine, such as moto and the cloud emulators",
@@ -72,4 +72,5 @@ system = [
 test = [
     "pytest>=9.1.1",
     "pytest-cov>=7.1.0",
+    "pytest-xdist>=3.6.0",
 ]

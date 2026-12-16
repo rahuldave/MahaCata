@@ -87,14 +87,14 @@ def test_mlflow_writes_no_note_to_the_terminal(run):
 
 
 ROUND_TRIP = (
-    'env | sort > before; set | grep "^PROVRUN_RUNS=" > before_local; '
+    'env | sort > "$SNAP_DIR/before"; set | grep "^PROVRUN_RUNS=" > "$SNAP_DIR/before_local"; '
     "source tours/provevi/start.sh > /dev/null; "
     'test -f "$TOUR_DIR/run.yaml" && test -z "${MLFLOW_TRACKING_URI:-}" || echo "start did not set up"; '
     "source tours/provevi/stop.sh; "
-    'env | sort > after; set | grep "^PROVRUN_RUNS=" > after_local; '
-    'diff before after | grep -v "^[<>] _=" | grep "^[<>]"; diff before_local after_local; '
-    'printenv PROVRUN_RUNS && echo "PROVRUN_RUNS was exported"; '
-    "rm before after before_local after_local; true"
+    'env | sort > "$SNAP_DIR/after"; set | grep "^PROVRUN_RUNS=" > "$SNAP_DIR/after_local"; '
+    'diff "$SNAP_DIR/before" "$SNAP_DIR/after" | grep -v "^[<>] _=" | grep "^[<>]"; '
+    'diff "$SNAP_DIR/before_local" "$SNAP_DIR/after_local"; '
+    'printenv PROVRUN_RUNS && echo "PROVRUN_RUNS was exported"; true'
 )
 
 
@@ -108,6 +108,7 @@ def test_start_and_stop_give_back_the_shell(tmp_path, shell):
         "MLFLOW_TRACKING_URI": "https://mine.example",
         "OTEL_SERVICE_NAME": "keep me",
         "PROVCAT_CONFIG": "/my.yaml",
+        "SNAP_DIR": str(tmp_path),
     }
     done = subprocess.run(
         [shell, "-c", "PROVRUN_RUNS='a b $x'; " + ROUND_TRIP],

@@ -349,7 +349,7 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _container(image: str, port: int, inner: int, *args: str):
+def _container(image: str, inner: int, args_for_port) -> tuple[str, int]:
     import shutil
     import subprocess
     import time
@@ -360,21 +360,42 @@ def _container(image: str, port: int, inner: int, *args: str):
     have = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
     if have.returncode:
         pytest.skip(f"pull the emulator first: docker pull {image}")
-    cid = subprocess.run(
-        ["docker", "run", "-d", "--rm", "-p", f"127.0.0.1:{port}:{inner}", image, *args],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout.strip()
-    for _ in range(100):
+
+    cid = ""
+    port = 0
+    last_err: subprocess.CalledProcessError | None = None
+    for _ in range(3):
+        port = _free_port()
+        args = args_for_port(port) if callable(args_for_port) else args_for_port
+        try:
+            cid = subprocess.run(
+                ["docker", "run", "-d", "--rm", "-p", f"127.0.0.1:{port}:{inner}", image, *args],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            break
+        except subprocess.CalledProcessError as exc:
+            last_err = exc
+    else:
+        assert last_err is not None
+        raise last_err
+
+    ready = False
+    for _ in range(200):
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1)
+            ready = True
             break
         except urllib.error.HTTPError:
+            ready = True
             break  # the server answered
         except OSError:
             time.sleep(0.1)
-    return cid
+    if not ready:
+        _stop(cid)
+        raise RuntimeError(f"emulator container {image} did not answer on 127.0.0.1:{port} within 20s")
+    return cid, port
 
 
 def _stop(cid: str) -> None:
@@ -385,22 +406,22 @@ def _stop(cid: str) -> None:
 
 @pytest.fixture(scope="session")
 def gcs_endpoint():
-    port = _free_port()
     # The memory backend, because the file backend keeps no versions.
-    cid = _container(
+    cid, port = _container(
         GCS_IMAGE,
-        port,
         4443,
-        "-scheme",
-        "http",
-        "-port",
-        "4443",
-        "-backend",
-        "memory",
-        "-public-host",
-        f"127.0.0.1:{port}",
-        "-external-url",
-        f"http://127.0.0.1:{port}",
+        lambda p: (
+            "-scheme",
+            "http",
+            "-port",
+            "4443",
+            "-backend",
+            "memory",
+            "-public-host",
+            f"127.0.0.1:{p}",
+            "-external-url",
+            f"http://127.0.0.1:{p}",
+        ),
     )
     yield f"http://127.0.0.1:{port}"
     _stop(cid)
@@ -408,9 +429,10 @@ def gcs_endpoint():
 
 @pytest.fixture(scope="session")
 def azurite_connection():
-    port = _free_port()
-    cid = _container(
-        AZURITE_IMAGE, port, 10000, "azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--loose"
+    cid, port = _container(
+        AZURITE_IMAGE,
+        10000,
+        ("azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--loose"),
     )
     yield (
         "DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;"

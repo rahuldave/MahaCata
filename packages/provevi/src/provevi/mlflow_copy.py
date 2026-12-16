@@ -310,7 +310,7 @@ def _mlflow_env(sqlite_file: Path | None):
     want["_MLFLOW_SERVER_ARTIFACT_ROOT"] = (
         (sqlite_file.parent / "mlflow-artifacts").as_uri() if sqlite_file is not None else "mlflow-artifacts:/"
     )
-    old = {k: os.environ.get(k) for k in want}
+    old = {k: os.environ.get(k) for k in (*want, "_MLFLOW_TELEMETRY_SESSION_ID")}
     os.environ.update(want)
     try:
         yield

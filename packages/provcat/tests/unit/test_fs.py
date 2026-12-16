@@ -333,16 +333,24 @@ def test_a_read_never_goes_past_the_size_at_open(tmp_path):
         assert f.read() == b"" and f.ranges == [(6, 10)]
 
 
-@pytest.mark.filterwarnings("error")
-def test_a_handle_that_fails_to_open_leaves_nothing(tmp_path):
+def test_a_handle_that_fails_to_open_leaves_nothing(tmp_path, monkeypatch):
     import gc
+    import sys
+    import warnings
 
     from provcat.files import CatalogReader
     from provcat.uri import parse
 
-    with pytest.raises(FileNotFoundError):
-        CatalogReader(parse("file:///x"), parse("file:///x"), tmp_path / "nope", None, None)
+    # Flush unrelated unclosed objects from earlier tests in the same xdist worker first.
     gc.collect()
+    unraisables = []
+    monkeypatch.setattr(sys, "unraisablehook", unraisables.append)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(FileNotFoundError):
+            CatalogReader(parse("file:///x"), parse("file:///x"), tmp_path / "nope", None, None)
+        gc.collect()
+    assert not unraisables
 
 
 def test_a_transaction_puts_only_when_it_ends_well(cat, tmp_path):
@@ -393,7 +401,7 @@ class FakeLakefsStore(LocalStore):
         return uri.__class__(uri.scheme, uri.authority, (type(self).commit_id, *uri.segments[1:]))
 
 
-def _mem_catalog(tmp_path, *, ref_template: bool = False):
+def _reset_mem_store() -> None:
     import sys
     from pathlib import Path
 
@@ -403,6 +411,10 @@ def _mem_catalog(tmp_path, *, ref_template: bool = False):
     from test_bucket_commits import MemoryStore
 
     MemoryStore.buckets = {}
+
+
+def _mem_catalog(tmp_path, *, ref_template: bool = False):
+    _reset_mem_store()
     schemes = {
         "dataset": {
             "parts": ["org", "domain", "env"],
@@ -644,6 +656,7 @@ def test_local_store_pin_returns_logical_uri(cat, tmp_path):
 
 def test_fs_pin_non_default_branch_and_put_list_glob_maxdepth(tmp_path):
     # MF-1: scheme with {ref} on a non-default branch must not return a logical URI resolving to default branch
+    _reset_mem_store()
     c = Catalog(
         {
             "stores": {"mem": {"driver": "memtest"}},

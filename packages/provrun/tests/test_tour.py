@@ -234,15 +234,15 @@ def test_the_streamed_script_records_each_request_and_keeps_to_a_new_folder(tmp_
 
 
 ROUND_TRIP = (
-    'env | sort > before; set | grep "^PROVRUN_RUNS=" > before_local; '
+    'env | sort > "$SNAP_DIR/before"; set | grep "^PROVRUN_RUNS=" > "$SNAP_DIR/before_local"; '
     "source tours/provrun/start.sh > /dev/null; "
     'servers="$(pgrep -P "$(cat "$TOUR_DIR/moto.pid")") $(pgrep -P "$(cat "$TOUR_DIR/collector.pid")")"; '
     "source tours/provrun/stop.sh; "
-    'env | sort > after; set | grep "^PROVRUN_RUNS=" > after_local; '
-    'diff before after | grep -v "^[<>] _=" | grep "^[<>]"; diff before_local after_local; '
+    'env | sort > "$SNAP_DIR/after"; set | grep "^PROVRUN_RUNS=" > "$SNAP_DIR/after_local"; '
+    'diff "$SNAP_DIR/before" "$SNAP_DIR/after" | grep -v "^[<>] _=" | grep "^[<>]"; '
+    'diff "$SNAP_DIR/before_local" "$SNAP_DIR/after_local"; '
     'printenv PROVRUN_RUNS && echo "PROVRUN_RUNS was exported"; '
     'for p in $servers; do kill -0 $p 2> /dev/null && echo "a server still runs"; done; '
-    "rm before after before_local after_local; "
     'for f in _tour_start _tour_stop; do typeset -f $f > /dev/null 2>&1 && echo "$f is still defined"; done; true'
 )
 
@@ -258,6 +258,7 @@ def test_start_and_stop_give_back_the_shell(tmp_path, shell):
         PROVCAT_CONFIG="/my.yaml",
         OTEL_EXPORTER_OTLP_ENDPOINT="http://mine:4318",
         HTTPS_PROXY="http://proxy.example:3128",
+        SNAP_DIR=str(tmp_path),
     )
     # A shell-only variable that start.sh exports must come back shell-only.
     done = subprocess.run(
