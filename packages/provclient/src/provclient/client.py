@@ -144,12 +144,61 @@ def _parse_app_summary(payload: dict[str, Any]) -> AppSummary:
         name=str(app_doc.get("name") or ""),
         status=str(app_doc.get("status") or ""),
         profile_uri=app_doc.get("profile_uri") if isinstance(app_doc.get("profile_uri"), str) else None,
+        profile_pin=app_doc.get("profile_pin") if isinstance(app_doc.get("profile_pin"), str) else None,
         default_experiment=(
             app_doc.get("default_experiment") if isinstance(app_doc.get("default_experiment"), str) else None
         ),
         surfaces=surfaces,
         raw=dict(payload),
     )
+
+
+def _merge_run_options(
+    payload: Mapping[str, Any],
+    *,
+    dry_run: bool,
+    runtime: str | None = None,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Build a POST /api/v1/runs body with dry_run and optional runtime/mode overrides."""
+    body = {**dict(payload), "dry_run": dry_run}
+    if runtime is not None:
+        body["runtime"] = runtime
+    if mode is not None:
+        body["mode"] = mode
+    return body
+
+
+def _build_runs_query_params(
+    *,
+    project: str | None = None,
+    app: str | None = None,
+    experiment: str | None = None,
+    agent: str | None = None,
+    session_id: str | None = None,
+    surface: str | None = None,
+    status: str | None = None,
+    include_internal: bool = False,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Build query parameters for GET /api/v1/runs."""
+    params: dict[str, Any] = {"limit": limit}
+    if project is not None:
+        params["project"] = project
+    if app is not None:
+        params["app"] = app
+    if experiment is not None:
+        params["experiment"] = experiment
+    if agent is not None:
+        params["agent"] = agent
+    if session_id is not None:
+        params["session_id"] = session_id
+    if surface is not None:
+        params["surface"] = surface
+    if status is not None:
+        params["status"] = status
+    params["include_internal"] = "true" if include_internal else "false"
+    return params
 
 
 def _parse_submission(payload: dict[str, Any]) -> ExecutionSubmission:
@@ -285,9 +334,12 @@ class PlatformClient:
     def preflight_run(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/runs request payload
+        *,
+        runtime: str | None = None,  # Optional runtime override (bwrap, sandbox_exec, single_container, none)
+        mode: str | None = None,  # Optional evidence mode override ("lenient" or "strict")
     ) -> dict[str, Any]:  # Server preflight response including grants and effective profile_pin
         """Validate a run request and inspect preflight broker grants with ``dry_run=True``."""
-        body = {**dict(payload), "dry_run": True}
+        body = _merge_run_options(payload, dry_run=True, runtime=runtime, mode=mode)
         resp = self._client.post("/api/v1/runs", json=body, headers=self._auth_headers())
         _raise_for_response(resp)
         return dict(resp.json())
@@ -295,9 +347,12 @@ class PlatformClient:
     def submit_run(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/runs request payload
+        *,
+        runtime: str | None = None,  # Optional runtime override (bwrap, sandbox_exec, single_container, none)
+        mode: str | None = None,  # Optional evidence mode override ("lenient" or "strict")
     ) -> ExecutionSubmission:  # Accepted execution ID and initial status
         """Submit a run to ``POST /api/v1/runs`` with ``dry_run=False``."""
-        body = {**dict(payload), "dry_run": False}
+        body = _merge_run_options(payload, dry_run=False, runtime=runtime, mode=mode)
         resp = self._client.post("/api/v1/runs", json=body, headers=self._auth_headers())
         _raise_for_response(resp)
         return _parse_submission(resp.json())
@@ -410,6 +465,37 @@ class PlatformClient:
         _raise_for_response(resp)
         return _parse_verification(resp.json())
 
+    def list_runs(
+        self,
+        *,
+        project: str | None = None,  # Optional project:// URI filter
+        app: str | None = None,  # Optional app:// URI filter
+        experiment: str | None = None,  # Optional experiment:// URI filter
+        agent: str | None = None,  # Optional agent name filter
+        session_id: str | None = None,  # Optional session identifier filter
+        surface: str | None = None,  # Optional surface identifier filter (e.g. react_app, cli)
+        status: str | None = None,  # Optional run status filter (e.g. completed, failed)
+        include_internal: bool = False,  # Include DAG coordinator and judge runs when True
+        limit: int = 100,  # Maximum number of runs to return
+    ) -> list[dict[str, Any]]:  # Authorized run summary records
+        """List authorized runs via ``GET /api/v1/runs`` with optional filters."""
+        params = _build_runs_query_params(
+            project=project,
+            app=app,
+            experiment=experiment,
+            agent=agent,
+            session_id=session_id,
+            surface=surface,
+            status=status,
+            include_internal=include_internal,
+            limit=limit,
+        )
+        resp = self._client.get("/api/v1/runs", params=params, headers=self._auth_headers())
+        _raise_for_response(resp)
+        data = resp.json()
+        runs = data.get("runs") if isinstance(data, dict) else []
+        return [dict(r) for r in runs if isinstance(r, dict)]
+
     def list_session_runs(
         self,
         session_id: str,  # Multi-turn session identifier
@@ -438,16 +524,71 @@ class PlatformClient:
         _raise_for_response(resp)
         return dict(resp.json())
 
+    def cancel_run(
+        self,
+        run_id: str,  # Active provrun run identifier
+    ) -> dict[str, Any]:  # Cancellation confirmation and updated execution handle
+        """Cancel an active run via ``DELETE /api/v1/runs/{run_id}``."""
+        rid = _validate_segment(run_id, "run_id")
+        resp = self._client.delete(f"/api/v1/runs/{rid}", headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    def reconcile_executions(self) -> dict[str, Any]:  # Reconciled execution summaries and count
+        """Reconcile stale running executions via ``POST /api/v1/executions/reconcile``."""
+        resp = self._client.post("/api/v1/executions/reconcile", headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    def get_rerun_spec(
+        self,
+        run_id: str,  # Recorded provrun run identifier
+    ) -> dict[str, Any]:  # Pinned rerun YAML spec and metadata returned by provui
+        """Fetch the pinned rerun specification via ``GET /api/v1/runs/{run_id}/rerun-spec``."""
+        rid = _validate_segment(run_id, "run_id")
+        resp = self._client.get(f"/api/v1/runs/{rid}/rerun-spec", headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    def lint_sweep(
+        self,
+        payload: Mapping[str, Any],  # POST /api/v1/evals/lint request payload
+    ) -> dict[str, Any]:  # Lint issues and DAG preview returned by provui
+        """Validate a sweep specification via ``POST /api/v1/evals/lint``."""
+        resp = self._client.post("/api/v1/evals/lint", json=dict(payload), headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    def enqueue_sweep(
+        self,
+        payload: Mapping[str, Any],  # POST /api/v1/evals/sweeps request payload
+    ) -> dict[str, Any]:  # Queued execution handle returned by provui
+        """Submit a DAG sweep via ``POST /api/v1/evals/sweeps``."""
+        resp = self._client.post("/api/v1/evals/sweeps", json=dict(payload), headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    def enqueue_judge(
+        self,
+        payload: Mapping[str, Any],  # POST /api/v1/evals/judges request payload
+    ) -> dict[str, Any]:  # Queued judge execution handle returned by provui
+        """Submit a judge evaluation pass via ``POST /api/v1/evals/judges``."""
+        resp = self._client.post("/api/v1/evals/judges", json=dict(payload), headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
     def submit_and_wait(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/runs request payload
         *,
+        runtime: str | None = None,  # Optional runtime override (bwrap, sandbox_exec, single_container, none)
+        mode: str | None = None,  # Optional evidence mode override ("lenient" or "strict")
         level: str = "bodies",  # Visibility level requested on the SSE stream
         on_event: Callable[[StreamEvent], Any] | None = None,  # Optional callback invoked for each SSE frame
         fetch_artifact: str | None = None,  # Optional relative output path fetched once the run completes
     ) -> RunCompletion:  # Completed run summary, events and optional fetched artifact
         """Submit a run, stream events until ``done``, raise on failure and optionally fetch one output."""
-        sub = self.submit_run(payload)
+        sub = self.submit_run(payload, runtime=runtime, mode=mode)
         events: list[StreamEvent] = []
         for ev in self.stream_events(sub.execution_id, level=level):
             events.append(ev)
@@ -545,9 +686,12 @@ class AsyncPlatformClient:
     async def preflight_run(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/runs request payload
+        *,
+        runtime: str | None = None,  # Optional runtime override (bwrap, sandbox_exec, single_container, none)
+        mode: str | None = None,  # Optional evidence mode override ("lenient" or "strict")
     ) -> dict[str, Any]:  # Server preflight response including grants and effective profile_pin
         """Validate a run request and inspect preflight broker grants with ``dry_run=True``."""
-        body = {**dict(payload), "dry_run": True}
+        body = _merge_run_options(payload, dry_run=True, runtime=runtime, mode=mode)
         resp = await self._client.post("/api/v1/runs", json=body, headers=self._auth_headers())
         _raise_for_response(resp)
         return dict(resp.json())
@@ -555,9 +699,12 @@ class AsyncPlatformClient:
     async def submit_run(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/runs request payload
+        *,
+        runtime: str | None = None,  # Optional runtime override (bwrap, sandbox_exec, single_container, none)
+        mode: str | None = None,  # Optional evidence mode override ("lenient" or "strict")
     ) -> ExecutionSubmission:  # Accepted execution ID and initial status
         """Submit a run to ``POST /api/v1/runs`` with ``dry_run=False``."""
-        body = {**dict(payload), "dry_run": False}
+        body = _merge_run_options(payload, dry_run=False, runtime=runtime, mode=mode)
         resp = await self._client.post("/api/v1/runs", json=body, headers=self._auth_headers())
         _raise_for_response(resp)
         return _parse_submission(resp.json())
@@ -670,6 +817,37 @@ class AsyncPlatformClient:
         _raise_for_response(resp)
         return _parse_verification(resp.json())
 
+    async def list_runs(
+        self,
+        *,
+        project: str | None = None,  # Optional project:// URI filter
+        app: str | None = None,  # Optional app:// URI filter
+        experiment: str | None = None,  # Optional experiment:// URI filter
+        agent: str | None = None,  # Optional agent name filter
+        session_id: str | None = None,  # Optional session identifier filter
+        surface: str | None = None,  # Optional surface identifier filter (e.g. react_app, cli)
+        status: str | None = None,  # Optional run status filter (e.g. completed, failed)
+        include_internal: bool = False,  # Include DAG coordinator and judge runs when True
+        limit: int = 100,  # Maximum number of runs to return
+    ) -> list[dict[str, Any]]:  # Authorized run summary records
+        """List authorized runs via ``GET /api/v1/runs`` with optional filters."""
+        params = _build_runs_query_params(
+            project=project,
+            app=app,
+            experiment=experiment,
+            agent=agent,
+            session_id=session_id,
+            surface=surface,
+            status=status,
+            include_internal=include_internal,
+            limit=limit,
+        )
+        resp = await self._client.get("/api/v1/runs", params=params, headers=self._auth_headers())
+        _raise_for_response(resp)
+        data = resp.json()
+        runs = data.get("runs") if isinstance(data, dict) else []
+        return [dict(r) for r in runs if isinstance(r, dict)]
+
     async def list_session_runs(
         self,
         session_id: str,  # Multi-turn session identifier
@@ -698,16 +876,71 @@ class AsyncPlatformClient:
         _raise_for_response(resp)
         return dict(resp.json())
 
+    async def cancel_run(
+        self,
+        run_id: str,  # Active provrun run identifier
+    ) -> dict[str, Any]:  # Cancellation confirmation and updated execution handle
+        """Cancel an active run via ``DELETE /api/v1/runs/{run_id}``."""
+        rid = _validate_segment(run_id, "run_id")
+        resp = await self._client.delete(f"/api/v1/runs/{rid}", headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    async def reconcile_executions(self) -> dict[str, Any]:  # Reconciled execution summaries and count
+        """Reconcile stale running executions via ``POST /api/v1/executions/reconcile``."""
+        resp = await self._client.post("/api/v1/executions/reconcile", headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    async def get_rerun_spec(
+        self,
+        run_id: str,  # Recorded provrun run identifier
+    ) -> dict[str, Any]:  # Pinned rerun YAML spec and metadata returned by provui
+        """Fetch the pinned rerun specification via ``GET /api/v1/runs/{run_id}/rerun-spec``."""
+        rid = _validate_segment(run_id, "run_id")
+        resp = await self._client.get(f"/api/v1/runs/{rid}/rerun-spec", headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    async def lint_sweep(
+        self,
+        payload: Mapping[str, Any],  # POST /api/v1/evals/lint request payload
+    ) -> dict[str, Any]:  # Lint issues and DAG preview returned by provui
+        """Validate a sweep specification via ``POST /api/v1/evals/lint``."""
+        resp = await self._client.post("/api/v1/evals/lint", json=dict(payload), headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    async def enqueue_sweep(
+        self,
+        payload: Mapping[str, Any],  # POST /api/v1/evals/sweeps request payload
+    ) -> dict[str, Any]:  # Queued execution handle returned by provui
+        """Submit a DAG sweep via ``POST /api/v1/evals/sweeps``."""
+        resp = await self._client.post("/api/v1/evals/sweeps", json=dict(payload), headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
+    async def enqueue_judge(
+        self,
+        payload: Mapping[str, Any],  # POST /api/v1/evals/judges request payload
+    ) -> dict[str, Any]:  # Queued judge execution handle returned by provui
+        """Submit a judge evaluation pass via ``POST /api/v1/evals/judges``."""
+        resp = await self._client.post("/api/v1/evals/judges", json=dict(payload), headers=self._auth_headers())
+        _raise_for_response(resp)
+        return dict(resp.json())
+
     async def submit_and_wait(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/runs request payload
         *,
+        runtime: str | None = None,  # Optional runtime override (bwrap, sandbox_exec, single_container, none)
+        mode: str | None = None,  # Optional evidence mode override ("lenient" or "strict")
         level: str = "bodies",  # Visibility level requested on the SSE stream
         on_event: Callable[[StreamEvent], Any | Awaitable[Any]] | None = None,  # Optional sync or async event hook
         fetch_artifact: str | None = None,  # Optional relative output path fetched once the run completes
     ) -> RunCompletion:  # Completed run summary, events and optional fetched artifact
         """Submit a run, stream events until ``done``, raise on failure and optionally fetch one output."""
-        sub = await self.submit_run(payload)
+        sub = await self.submit_run(payload, runtime=runtime, mode=mode)
         events: list[StreamEvent] = []
         async for ev in self.stream_events(sub.execution_id, level=level):
             events.append(ev)

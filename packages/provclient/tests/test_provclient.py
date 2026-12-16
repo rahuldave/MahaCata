@@ -442,6 +442,11 @@ def test_async_platform_client_against_live_in_process_provui_app(tmp_path: Path
 
                 runs = await client.list_session_runs("sess-e2e-async")
                 assert [r["run_id"] for r in runs] == [comp.run_id]
+                assert runs[0]["surface"] == "react_app"
+
+                surf_runs = await client.list_runs(surface="react_app", session_id="sess-e2e-async")
+                assert [r["run_id"] for r in surf_runs] == [comp.run_id]
+                assert await client.list_runs(surface="cli") == []
 
                 # Also exercise stream_events with Last-Event-ID resume and non-JSON fetch + cancel error path.
                 resumed = [ev async for ev in client.stream_events(comp.execution_id, last_event_id=0)]
@@ -493,3 +498,124 @@ def test_async_platform_client_error_and_text_artifact_branches() -> None:
             assert ver.bundle == "run://x"
 
     asyncio.run(_run_err())
+
+
+def test_provclient_pr3_sdk_parity_sync_and_async() -> None:
+    """Verify AppSummary.profile_pin, runtime/mode kwargs, and cancel/reconcile/rerun/sweep/judge methods."""
+    recorded: list[tuple[str, str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        recorded.append((request.method, request.url.path, body))
+        path = request.url.path
+        if path == "/api/v1/projects/apps/show":
+            return httpx.Response(
+                200,
+                json={
+                    "app": {
+                        "uri": "app://acme/fin/dev/proj/web",
+                        "name": "web",
+                        "status": "active",
+                        "profile_uri": "profile://acme/fin/dev/base",
+                        "profile_pin": "profile://acme/fin/dev/base?at=commit:abc1234",
+                        "surfaces": ["react_app"],
+                    }
+                },
+            )
+        if path == "/api/v1/runs" and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "runs": [
+                        {
+                            "run_id": "run-1",
+                            "surface": request.url.params.get("surface"),
+                            "include_internal": request.url.params.get("include_internal"),
+                        }
+                    ]
+                },
+            )
+        if path == "/api/v1/runs" and request.method == "POST":
+            if body and body.get("dry_run"):
+                return httpx.Response(
+                    200, json={"dry_run": True, "runtime": body.get("runtime"), "mode": body.get("mode")}
+                )
+            return httpx.Response(202, json={"execution_id": "exec-pr3-1", "status": "queued"})
+        if path == "/api/v1/executions/exec-pr3-1/events":
+            return httpx.Response(
+                200, content=b'data: {"n": 1, "type": "done", "status": "completed", "run_id": "run-1"}\n\n'
+            )
+        if path == "/api/v1/runs/run-1" and request.method == "DELETE":
+            return httpx.Response(200, json={"cancelled": True, "run_id": "run-1"})
+        if path == "/api/v1/executions/reconcile" and request.method == "POST":
+            return httpx.Response(200, json={"reconciled_executions": []})
+        if path == "/api/v1/runs/run-1/rerun-spec" and request.method == "GET":
+            return httpx.Response(200, json={"run_id": "run-1", "yaml": "run:\n  org: acme\n"})
+        if path == "/api/v1/evals/lint" and request.method == "POST":
+            return httpx.Response(200, json={"ok": True, "issues": []})
+        if path == "/api/v1/evals/sweeps" and request.method == "POST":
+            return httpx.Response(202, json={"execution": {"execution_id": "exec-sw-1"}})
+        if path == "/api/v1/evals/judges" and request.method == "POST":
+            return httpx.Response(202, json={"execution": {"execution_id": "exec-jg-1"}})
+        return httpx.Response(404, json={"detail": "not found"})
+
+    with PlatformClient("http://provui.test", token="tok", transport=httpx.MockTransport(_handler)) as c:
+        app = c.get_app("app://acme/fin/dev/proj/web")
+        assert app.profile_pin == "profile://acme/fin/dev/base?at=commit:abc1234"
+        listed = c.list_runs(
+            project="project://a/b/c/p",
+            app="app://a/b/c/p/w",
+            experiment="experiment://a/b/c/p/e",
+            agent="ag",
+            session_id="sess-1",
+            surface="react_app",
+            status="completed",
+            include_internal=True,
+            limit=25,
+        )
+        assert listed == [{"run_id": "run-1", "surface": "react_app", "include_internal": "true"}]
+        default_listed = c.list_runs(surface="react_app")
+        assert default_listed == [{"run_id": "run-1", "surface": "react_app", "include_internal": "false"}]
+        pre = c.preflight_run({"agent": {}}, runtime="bwrap", mode="strict")
+        assert pre == {"dry_run": True, "runtime": "bwrap", "mode": "strict"}
+        sub = c.submit_run({"agent": {}}, runtime="none", mode="lenient")
+        assert sub.execution_id == "exec-pr3-1"
+        comp = c.submit_and_wait({"agent": {}}, runtime="bwrap", mode="strict")
+        assert comp.run_id == "run-1"
+        assert c.cancel_run("run-1")["cancelled"] is True
+        assert c.reconcile_executions()["reconciled_executions"] == []
+        assert "org: acme" in c.get_rerun_spec("run-1")["yaml"]
+        assert c.lint_sweep({"sweep": {}})["ok"] is True
+        assert c.enqueue_sweep({"sweep": {}})["execution"]["execution_id"] == "exec-sw-1"
+        assert c.enqueue_judge({"run_ids": ["run-1"]})["execution"]["execution_id"] == "exec-jg-1"
+        with pytest.raises(ValueError, match="invalid run_id"):
+            c.cancel_run("../escape")
+        with pytest.raises(ValueError, match="invalid run_id"):
+            c.get_rerun_spec("bad/id")
+
+    async def _exercise_async() -> None:
+        async with AsyncPlatformClient(
+            "http://provui.test", token="tok", transport=httpx.MockTransport(_handler)
+        ) as ac:
+            app = await ac.get_app("app://acme/fin/dev/proj/web")
+            assert app.profile_pin == "profile://acme/fin/dev/base?at=commit:abc1234"
+            listed = await ac.list_runs(surface="cli", include_internal=True)
+            assert listed == [{"run_id": "run-1", "surface": "cli", "include_internal": "true"}]
+            default_listed = await ac.list_runs(surface="cli")
+            assert default_listed == [{"run_id": "run-1", "surface": "cli", "include_internal": "false"}]
+            pre = await ac.preflight_run({"agent": {}}, runtime="bwrap", mode="strict")
+            assert pre == {"dry_run": True, "runtime": "bwrap", "mode": "strict"}
+            sub = await ac.submit_run({"agent": {}}, runtime="none", mode="lenient")
+            assert sub.execution_id == "exec-pr3-1"
+            comp = await ac.submit_and_wait({"agent": {}}, runtime="bwrap", mode="strict")
+            assert comp.run_id == "run-1"
+            assert (await ac.cancel_run("run-1"))["cancelled"] is True
+            assert (await ac.reconcile_executions())["reconciled_executions"] == []
+            assert "org: acme" in (await ac.get_rerun_spec("run-1"))["yaml"]
+            assert (await ac.lint_sweep({"sweep": {}}))["ok"] is True
+            assert (await ac.enqueue_sweep({"sweep": {}}))["execution"]["execution_id"] == "exec-sw-1"
+            assert (await ac.enqueue_judge({"run_ids": ["run-1"]}))["execution"]["execution_id"] == "exec-jg-1"
+            with pytest.raises(ValueError, match="invalid run_id"):
+                await ac.cancel_run("../escape")
+
+    asyncio.run(_exercise_async())

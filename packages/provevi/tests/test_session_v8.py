@@ -71,7 +71,7 @@ def _write_run(
 
 def test_v8_schema_records_and_queries_session_runs_chronologically(tmp_path: Path) -> None:
     """Runs sharing a session_id are persisted in provevi_runs and ordered chronologically."""
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION == 9
     db = tmp_path / "evidence.db"
     store = SqliteStore(db, create=True)
 

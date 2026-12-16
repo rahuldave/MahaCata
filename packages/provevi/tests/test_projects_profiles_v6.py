@@ -427,7 +427,7 @@ def test_profiles_inheritance_resolution_and_catalog_roundtrip(tmp_path: Path, m
 
 
 def test_sqlite_v6_project_rename_provevi_apps_and_v5_migration(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION == 9
     assert plain_project("project://acme/risk/prod/rev")
     assert not plain_project("project://acme/risk/prod/rev?at=branch:main")
     assert not plain_project("app://acme/risk/prod/rev")

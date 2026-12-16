@@ -56,6 +56,16 @@ def _validate_session_id(session_id: str) -> str:
     return session_id
 
 
+def _validate_surface(surface: str) -> str:
+    """Return a trimmed non-empty surface label without control characters."""
+    clean = surface.strip()
+    if not clean:
+        raise HTTPException(status_code=400, detail="surface must be a non-empty string")
+    if len(clean) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        raise HTTPException(status_code=400, detail=f"invalid surface: {surface!r}")
+    return clean
+
+
 def _sanitize_run_row(row: dict[str, Any]) -> dict[str, Any]:
     """Return a JSON-safe run summary without leaking host filesystem folder paths."""
     params = row.get("params") or {}
@@ -80,6 +90,7 @@ def _sanitize_run_row(row: dict[str, Any]) -> dict[str, Any]:
         "experiment_sha256": row.get("experiment_sha256"),
         "parent_run": row.get("parent_run"),
         "session_id": row.get("session_id"),
+        "surface": row.get("surface"),
         "started_at": row.get("started_at"),
         "ended_at": row.get("ended_at"),
         "pinned_bundle": row.get("pinned_bundle"),
@@ -681,6 +692,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
         experiment: str | None = Query(default=None),
         agent: str | None = Query(default=None),
         session_id: str | None = Query(default=None),
+        surface: str | None = Query(default=None),
         status: str | None = Query(default=None),
         include_internal: bool = Query(default=True),
         limit: int = Query(default=100, ge=1, le=500),
@@ -704,6 +716,8 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 candidate_sets.append(set(store.runs_of_agent(agent)))
             if session_id:
                 candidate_sets.append(set(store.runs_of_session(_validate_session_id(session_id))))
+            if surface:
+                candidate_sets.append(set(store.runs_of_surface(_validate_surface(surface))))
             all_ids = store.list_runs()
             if candidate_sets:
                 allowed = set.intersection(*candidate_sets)

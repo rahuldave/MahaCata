@@ -186,6 +186,11 @@ export function EvalWorkbenchView({
   // Sweep launcher state
   const [sweepYaml, setSweepYaml] = useState<string>(() => defaultSweepYaml(defaultOrg, initialExperiment));
   const [skipExisting, setSkipExisting] = useState<boolean>(true);
+  const [sweepRuntime, setSweepRuntime] = useState<string>("");
+  const [sweepSurface, setSweepSurface] = useState<string>("");
+  const [sweepProfilePin, setSweepProfilePin] = useState<string>("");
+  const [sweepSessionId, setSweepSessionId] = useState<string>("");
+  const [sweepExternalFacing, setSweepExternalFacing] = useState<boolean>(false);
   const [activeJob, setActiveJob] = useState<ExecutionRecord | null>(null);
   const [jobEvents, setJobEvents] = useState<LiveFeedItem[]>([]);
   const [jobRunning, setJobRunning] = useState(false);
@@ -209,6 +214,11 @@ export function EvalWorkbenchView({
   const [judgeRefText, setJudgeRefText] = useState<string>("");
   const [judgeTools, setJudgeTools] = useState<string>("");
   const [judgeRubric, setJudgeRubric] = useState<string>("Verify restated Q4 revenue figure appears accurately.");
+  const [judgeRuntime, setJudgeRuntime] = useState<string>("");
+  const [judgeSurface, setJudgeSurface] = useState<string>("");
+  const [judgeProfilePin, setJudgeProfilePin] = useState<string>("");
+  const [judgeSessionId, setJudgeSessionId] = useState<string>("");
+  const [judgeExternalFacing, setJudgeExternalFacing] = useState<boolean>(false);
   const [progressionRows, setProgressionRows] = useState<JudgeProgressionRow[]>([]);
 
   // Config editor state (Phase 5C-2)
@@ -585,7 +595,15 @@ export function EvalWorkbenchView({
     setError(null);
     setNotice(null);
     try {
-      const res = await enqueueEvalSweep({ sweep_yaml: sweepYaml, skip_existing: skipExisting });
+      const res = await enqueueEvalSweep({
+        sweep_yaml: sweepYaml,
+        skip_existing: skipExisting,
+        runtime: sweepRuntime.trim() || undefined,
+        surface: sweepSurface.trim() || undefined,
+        profile_pin: sweepProfilePin.trim() || undefined,
+        session_id: sweepSessionId.trim() || undefined,
+        external_facing: sweepExternalFacing || undefined,
+      });
       setNotice(`Enqueued sweep execution ${res.execution.execution_id}`);
       followJobStream(res.execution);
     } catch (err) {
@@ -757,6 +775,11 @@ export function EvalWorkbenchView({
         reference_text:
           judgeMode === "reference" && !judgeRefUri.trim() && judgeRefText.trim() ? judgeRefText.trim() : undefined,
         tools: judgeMode === "agentic" ? toolsList : undefined,
+        runtime: judgeRuntime.trim() || undefined,
+        surface: judgeSurface.trim() || undefined,
+        profile_pin: judgeProfilePin.trim() || undefined,
+        session_id: judgeSessionId.trim() || undefined,
+        external_facing: judgeExternalFacing || undefined,
       });
       setNotice(`Enqueued judge execution ${res.execution.execution_id}`);
       followJobStream(res.execution, () => void loadTabData());
@@ -1884,6 +1907,52 @@ export function EvalWorkbenchView({
                 rows={18}
                 className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
               />
+              <div className="mt-3 grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-5">
+                <select
+                  aria-label="Sweep runtime"
+                  value={sweepRuntime}
+                  onChange={(e) => setSweepRuntime(e.target.value)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+                >
+                  <option value="">Runtime: default</option>
+                  <option value="none">Runtime: none</option>
+                  <option value="bwrap">Runtime: bwrap</option>
+                  <option value="sandbox_exec">Runtime: sandbox_exec</option>
+                  <option value="single_container">Runtime: single_container</option>
+                </select>
+                <input
+                  type="text"
+                  aria-label="Sweep surface"
+                  value={sweepSurface}
+                  onChange={(e) => setSweepSurface(e.target.value)}
+                  placeholder="Optional surface"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                />
+                <input
+                  type="text"
+                  aria-label="Sweep profile pin"
+                  value={sweepProfilePin}
+                  onChange={(e) => setSweepProfilePin(e.target.value)}
+                  placeholder="Optional profile_pin"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                />
+                <input
+                  type="text"
+                  aria-label="Sweep session ID"
+                  value={sweepSessionId}
+                  onChange={(e) => setSweepSessionId(e.target.value)}
+                  placeholder="Optional session_id"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                />
+                <label className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={sweepExternalFacing}
+                    onChange={(e) => setSweepExternalFacing(e.target.checked)}
+                  />
+                  External-facing
+                </label>
+              </div>
               <div className="mt-4 flex flex-wrap items-center gap-3">
                 <button
                   type="button"
@@ -2185,6 +2254,52 @@ export function EvalWorkbenchView({
                 placeholder="Rubric description"
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
               />
+              <div className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-5">
+                <select
+                  aria-label="Judge runtime"
+                  value={judgeRuntime}
+                  onChange={(e) => setJudgeRuntime(e.target.value)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-slate-200"
+                >
+                  <option value="">Runtime: default</option>
+                  <option value="none">Runtime: none</option>
+                  <option value="bwrap">Runtime: bwrap</option>
+                  <option value="sandbox_exec">Runtime: sandbox_exec</option>
+                  <option value="single_container">Runtime: single_container</option>
+                </select>
+                <input
+                  type="text"
+                  aria-label="Judge surface"
+                  value={judgeSurface}
+                  onChange={(e) => setJudgeSurface(e.target.value)}
+                  placeholder="Optional surface"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                />
+                <input
+                  type="text"
+                  aria-label="Judge profile pin"
+                  value={judgeProfilePin}
+                  onChange={(e) => setJudgeProfilePin(e.target.value)}
+                  placeholder="Optional profile_pin"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                />
+                <input
+                  type="text"
+                  aria-label="Judge session ID"
+                  value={judgeSessionId}
+                  onChange={(e) => setJudgeSessionId(e.target.value)}
+                  placeholder="Optional session_id"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-white"
+                />
+                <label className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={judgeExternalFacing}
+                    onChange={(e) => setJudgeExternalFacing(e.target.checked)}
+                  />
+                  External-facing
+                </label>
+              </div>
               <button
                 type="button"
                 disabled={jobRunning}

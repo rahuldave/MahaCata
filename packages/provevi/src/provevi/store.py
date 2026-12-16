@@ -440,6 +440,22 @@ class QueryableEvidenceStore(EvidenceStore):
     ) -> list[str]:  # Matching run IDs ordered chronologically (oldest first)
         """List the runs sharing one session identifier."""
 
+    def runs_of_surface(
+        self,
+        surface: str,  # Invocation surface identifier such as "cli", "react_app", or "api"
+    ) -> list[str]:  # Matching run IDs ordered chronologically (oldest first)
+        """List the runs recorded with one invocation surface."""
+        clean = surface.strip() if isinstance(surface, str) else ""
+        if not clean:
+            return []
+        matched: list[tuple[str, str]] = []
+        for rid in self.list_runs():
+            row = self.run(rid)
+            if row is not None and row.get("surface") == clean:
+                matched.append((str(row.get("started_at") or ""), rid))
+        matched.sort()
+        return [rid for _, rid in matched]
+
     @abstractmethod
     def runs_of_profile(
         self,
