@@ -794,7 +794,7 @@ class SqliteStore(QueryableEvidenceStore):
 
         The check does not cover it, so prove looks under the runs root first."""
         rows = self._query("SELECT folder FROM provevi_runs WHERE run_id = ?", (run_id,))
-        return Path(rows[0][0]).parent if rows else None
+        return Path(rows[0][0]).parent if rows and rows[0][0] is not None else None
 
     # Queries across runs. Each returns plain values.
 
@@ -2261,7 +2261,7 @@ class SqliteRecord(RunRecord):
         name: str,  # The payload's SHA-256
     ) -> bytes | None:  # Its file's bytes; `None` when the file does not record it or it is not a regular file
         """Read the payload called name, if the file records it, rejecting symlinks and path traversal."""
-        if not name or "/" in name or "\\" in name or name in {".", ".."}:
+        if not name or "\x00" in name or "/" in name or "\\" in name or name in {".", ".."}:
             return None
         if not self._q("SELECT 1 FROM provevi_payloads WHERE run_id = ? AND sha256 = ?", (self.run_id, name)):
             return None

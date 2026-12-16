@@ -109,8 +109,15 @@ def _scope_hint(raw: dict, section: str, key: str) -> str:
 def _config_set(args: argparse.Namespace) -> None:
     """Handle `provc config set <kind> <key> <spec>`."""
     section = _CONFIG_KIND_TO_SECTION[args.kind]
+    if getattr(args, "stage", None) is not None and args.kind != "stage":
+        raise ConfigError("--stage is only valid when setting kind 'stage'")
     tenant, admin, scope = _resolve_config_scope(args.kind, args.tenant, args.config_tenant, args.admin)
-    spec = _parse_spec(args.spec, args.kind, args.key)
+    if args.kind == "stage" and getattr(args, "stage", None) is not None:
+        if not isinstance(args.spec, str) or not args.spec.strip():
+            raise ConfigError("stage value must be a non-empty selector string")
+        spec = args.spec.strip()
+    else:
+        spec = _parse_spec(args.spec, args.kind, args.key)
     source = open_config(args.config, writable=True)
     with source.locked():
         updated = copy.deepcopy(source.raw())
@@ -120,7 +127,13 @@ def _config_set(args: argparse.Namespace) -> None:
             container = updated.setdefault("tenants", {}).setdefault(tenant, {})
         else:
             container = updated
-        container.setdefault(section, {})[args.key] = spec
+        if args.kind == "stage" and getattr(args, "stage", None) is not None:
+            stages_map = container.setdefault(section, {}).setdefault(args.key, {})
+            if not isinstance(stages_map, dict):
+                raise ConfigError(f"stages.{args.key} must be a mapping")
+            stages_map[args.stage] = spec
+        else:
+            container.setdefault(section, {})[args.key] = spec
         validate_config(updated, source.location)
         source.save(updated)
     _print(
@@ -130,6 +143,7 @@ def _config_set(args: argparse.Namespace) -> None:
             "kind": args.kind,
             "section": section,
             "key": args.key,
+            **({"stage": args.stage} if getattr(args, "stage", None) is not None else {}),
             "scope": scope,
             "source": source.location,
         }
@@ -333,6 +347,7 @@ def main(
     cset.add_argument("kind", choices=tuple(_CONFIG_KIND_TO_SECTION), help="element kind")
     cset.add_argument("key", help="element key (logical URI, scheme name or store name)")
     cset.add_argument("spec", help="JSON/YAML mapping, @path/to/file.yaml, or - for stdin")
+    cset.add_argument("--stage", help="when kind is stage, set only this stage name under key")
     cset.add_argument("--tenant", dest="config_tenant", metavar="NAME", help="write under tenants.<name>.<section>")
     cset.add_argument("--admin", action="store_true", help="write under admin.<section>")
     cdel = cs.add_parser("delete", help="remove an entry, stage, scheme or store")

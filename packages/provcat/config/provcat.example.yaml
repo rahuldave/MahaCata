@@ -91,7 +91,7 @@ schemes:
     match:
       org: "[a-z0-9]{1,20}"
       env: "[a-z0-9][a-z0-9_-]{0,19}"
-      domain: "[a-z0-9][a-z0-9-]{0,36}"    # {org}-data-{domain} stays within 63
+      domain: "[a-z0-9](?:[a-z0-9-]{0,35}[a-z0-9])?"    # {org}-data-{domain} stays within 63
 
   # experiment://org/domain/env/project/name, a folder that holds experiment.yaml;
   # each commit of it is a version
@@ -104,7 +104,7 @@ schemes:
     match: &ml_names
       org: "[a-z0-9]{1,20}"
       env: "[a-z0-9][a-z0-9_-]{0,19}"
-      project: "[a-z0-9][a-z0-9-]{0,38}"   # {org}-ml-{project} stays within 63
+      project: "[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?"   # {org}-ml-{project} stays within 63
 
   # run://org/domain/env/project/experiment/run_id, a committed run bundle folder
   run:
@@ -165,7 +165,7 @@ schemes:
     tenant: org
     match:
       org: "[a-z0-9]{1,20}"
-      domain: "[a-z0-9][a-z0-9-]{0,36}"
+      domain: "[a-z0-9](?:[a-z0-9-]{0,35}[a-z0-9])?"
       env: "[a-z0-9][a-z0-9_-]{0,19}"
 
   # agent://org/domain/env/name, a committed folder holding agent.yaml
@@ -177,7 +177,7 @@ schemes:
     tenant: org
     match: &domain_names
       org: "[a-z0-9]{1,20}"
-      domain: "[a-z0-9][a-z0-9-]{0,36}"
+      domain: "[a-z0-9](?:[a-z0-9-]{0,35}[a-z0-9])?"
       env: "[a-z0-9][a-z0-9_-]{0,19}"
       name: "[a-z0-9][a-z0-9._-]{0,62}"
 

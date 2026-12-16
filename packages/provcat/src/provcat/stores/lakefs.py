@@ -297,7 +297,11 @@ class LakefsStore(S3Store):
         self._check_selector(uri)
         if len(uri.segments) < 2:
             raise UriError(f"{uri}: presigned read URLs require a file path under repository/ref/")
-        pinned = self.pin(uri, cache)
+        ref_seg = uri.segments[0]
+        if uri.selector is None and len(ref_seg) == 64 and all(ch in "0123456789abcdef" for ch in ref_seg):
+            pinned = uri
+        else:
+            pinned = self.pin(uri, cache)
         bucket, key = self.locate(pinned)
         self._head(pinned, bucket, key)
         return str(

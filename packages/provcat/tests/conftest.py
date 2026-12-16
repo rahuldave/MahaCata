@@ -350,6 +350,8 @@ def _free_port() -> int:
 
 
 def _container(image: str, inner: int, args_for_port) -> tuple[str, int]:
+    import http.client
+    import os
     import shutil
     import subprocess
     import time
@@ -364,18 +366,20 @@ def _container(image: str, inner: int, args_for_port) -> tuple[str, int]:
     cid = ""
     port = 0
     last_err: subprocess.CalledProcessError | None = None
-    for _ in range(3):
+    for attempt in range(3):
         port = _free_port()
         args = args_for_port(port) if callable(args_for_port) else args_for_port
+        cname = f"provcat-emu-{os.getpid()}-{port}-{attempt}"
         try:
             cid = subprocess.run(
-                ["docker", "run", "-d", "--rm", "-p", f"127.0.0.1:{port}:{inner}", image, *args],
+                ["docker", "run", "-d", "--rm", "--name", cname, "-p", f"127.0.0.1:{port}:{inner}", image, *args],
                 capture_output=True,
                 text=True,
                 check=True,
             ).stdout.strip()
             break
         except subprocess.CalledProcessError as exc:
+            subprocess.run(["docker", "rm", "-f", cname], capture_output=True)
             last_err = exc
     else:
         assert last_err is not None
@@ -390,7 +394,7 @@ def _container(image: str, inner: int, args_for_port) -> tuple[str, int]:
         except urllib.error.HTTPError:
             ready = True
             break  # the server answered
-        except OSError:
+        except (OSError, http.client.HTTPException):
             time.sleep(0.1)
     if not ready:
         _stop(cid)

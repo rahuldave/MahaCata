@@ -54,7 +54,7 @@ Every command but `config` takes a URI, logical or physical. These options go be
 | `provc merge URI --from REF [-m MSG] [--meta K=V] [--strategy S]` | Merges a branch, a tag or a commit into a lakeFS branch, and prints the URI pinned to the merge commit. `--strategy` is `source-wins` or `dest-wins`. |
 | `provc config show` | The configuration and its source. |
 | `provc config push --to etcd://...` | Copies the configuration into etcd. |
-| `provc config set KIND KEY SPEC [--tenant NAME] [--admin]` | Validates and saves an `entry`, `stage`, `scheme` or `store` in the configuration, and prints JSON. |
+| `provc config set KIND KEY SPEC [--stage NAME] [--tenant NAME] [--admin]` | Validates and saves an `entry`, `stage`, `scheme` or `store` in the configuration, and prints JSON. |
 | `provc config delete KIND KEY [--stage NAME] [--tenant NAME] [--admin] [--dry-run]` | Removes an `entry`, `stage`, `scheme` or `store`, or previews deletion impact with `--dry-run`, and prints JSON. |
 
 `-m MSG` is short for `--message MSG`. `commit` needs it, and `merge` uses an empty message without it. `--meta KEY=VALUE` can be given more than once.
@@ -63,7 +63,7 @@ Every command but `config` takes a URI, logical or physical. These options go be
 
 For `provc config set` and `provc config delete`, `KIND` is `entry`, `stage`, `scheme` or `store`. `SPEC` is an inline JSON or YAML mapping, `@path/to/file.yaml`, or `-` for standard input. Pass `--tenant NAME` to edit `tenants.<name>`, `--admin` to edit `admin`, or neither for the shared top-level section. Schemes are shared across tenants, so `scheme` refuses `--tenant` and `--admin`.
 
-With `provc config delete stage KEY --stage NAME`, provcat removes only that named stage under `KEY` and drops `KEY` when no stages remain. With `--dry-run`, provcat opens the configuration read-only and prints the deletion impact without saving changes.
+With `provc config set stage KEY SELECTOR --stage NAME`, provcat sets only that named stage under `KEY` without replacing sibling stages. With `provc config delete stage KEY --stage NAME`, provcat removes only that named stage under `KEY` and drops `KEY` when no stages remain. With `--dry-run`, provcat opens the configuration read-only and prints the deletion impact without saving changes.
 
 ## Catalog URIs
 

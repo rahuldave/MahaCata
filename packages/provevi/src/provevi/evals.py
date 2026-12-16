@@ -238,6 +238,8 @@ def elo_ratings_from_votes(
     model_resolver: Callable[[QueryableEvidenceStore, str], str] | None = None,  # Optional custom model lookup
 ) -> list[dict[str, Any]]:  # Sorted Elo leaderboard rows
     """Compute Elo ratings over a pre-filtered list of pairwise comparison votes."""
+    if group_by not in ("agent", "model", "run"):
+        raise ProveviError(f"group_by must be one of 'agent', 'model', 'run', got {group_by!r}")
     resolve_model = model_resolver or run_model_name
     matches: list[dict[str, str]] = []
     model_cache: dict[str, str] = {}

@@ -19,6 +19,8 @@ so the cached bytes always match the version recorded. ObjectStore in objects.py
 
 from __future__ import annotations
 
+import threading
+
 from ..errors import NotFound, StoreError, UriError
 from ..uri import Uri
 from . import register_driver
@@ -50,6 +52,7 @@ class GcsStore(ObjectStore):
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self._client = None
+        self._lock = threading.Lock()
 
     def _make_client(self):
         """Create a Google Cloud Storage client from store options."""
@@ -84,9 +87,11 @@ class GcsStore(ObjectStore):
         from google.auth.exceptions import GoogleAuthError
 
         try:
-            if self._client is None:
-                self._client = self._make_client()
-            return fn(self._client)
+            with self._lock:
+                if self._client is None:
+                    self._client = self._make_client()
+                client = self._client
+            return fn(client)
         except exceptions.NotFound as e:
             raise NotFound(f"{uri}: not found ({e.message})") from e
         except exceptions.PreconditionFailed as e:

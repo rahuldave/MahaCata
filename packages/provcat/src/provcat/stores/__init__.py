@@ -103,6 +103,8 @@ class Store(ABC):
         self.name = name
         self.options = dict(options or {})
         self.offline = offline
+        if credential_provider is not None and not callable(credential_provider):
+            raise ConfigError(f"stores.{name}: credential_provider must be callable")
         self.credential_provider = credential_provider
         types = self.option_types()
         unknown = set(self.options) - set(types)

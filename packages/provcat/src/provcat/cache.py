@@ -116,7 +116,8 @@ def _bytes_of(meta: dict | None) -> tuple | None:
     hash. A rewrite that only notes a new time or inode keeps them."""
     if meta is None:
         return None
-    f = meta.get("file") or {}
+    raw_f = meta.get("file")
+    f = raw_f if isinstance(raw_f, dict) else {}
     return meta.get("version"), f.get("size"), f.get("sha256")
 
 
@@ -630,10 +631,10 @@ def _clone(src: Path, dest: Path) -> None:
     """Copy src to dest, with a copy-on-write clone where the disk has one."""
     flags = {"darwin": ["-c"], "linux": ["--reflink=auto"]}.get(sys.platform)
     if flags is not None:
-        r = subprocess.run(["cp", *flags, "-R", str(src), str(dest)], capture_output=True)
+        r = subprocess.run(["cp", *flags, "-R", "--", str(src), str(dest)], capture_output=True)
         if r.returncode == 0:
             return
-        shutil.rmtree(dest, ignore_errors=True) if dest.is_dir() else dest.unlink(missing_ok=True)
+        _remove(dest)
     if src.is_dir():
         shutil.copytree(src, dest, symlinks=True)
     else:
@@ -657,6 +658,15 @@ def _freeze(p: Path, *, top: bool = True) -> None:
         p.chmod(0o444)
 
 
+def _thaw_file_mode(p: Path) -> int:
+    """Return writable file permissions preserving any existing execute bits."""
+    try:
+        exec_bits = os.lstat(p).st_mode & 0o111
+    except OSError:
+        exec_bits = 0
+    return 0o644 | exec_bits
+
+
 def _thaw(p: Path) -> None:
     """Restore write permissions on a plain file or directory tree without following symlinks."""
     if p.is_symlink():
@@ -666,9 +676,9 @@ def _thaw(p: Path) -> None:
         for f in p.rglob("*"):
             if f.is_symlink():
                 continue
-            f.chmod(0o755 if f.is_dir() else 0o644)
+            f.chmod(0o755 if f.is_dir() else _thaw_file_mode(f))
     elif p.exists():
-        p.chmod(0o644)
+        p.chmod(_thaw_file_mode(p))
 
 
 def copy_readonly(src: Path, dest: Path) -> None:

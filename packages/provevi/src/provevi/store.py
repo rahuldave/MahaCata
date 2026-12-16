@@ -131,7 +131,7 @@ def _safe_local_payload_path(
     check_evidence_ancestors: bool = False,
 ) -> Path | None:
     """Resolve a confined, non-symlink payload file under payloads_dir, or return None."""
-    if not name or "/" in name or "\\" in name or name in {".", ".."}:
+    if not name or "\x00" in name or "/" in name or "\\" in name or name in {".", ".."}:
         return None
     if payloads_dir.is_symlink() or not payloads_dir.is_dir():
         return None
@@ -315,10 +315,10 @@ class FolderRecord(RunRecord):
         name: str,  # The payload's name under `payloads/`: its SHA-256
     ) -> str | None:  # The SHA-256 of the file's bytes; `None` when it is missing
         """Hash the payload file called name. May raise OSError."""
-        p = self.folder / "payloads" / name
-        if not p.exists():
+        resolved = _safe_local_payload_path(self.folder / "payloads", name, check_evidence_ancestors=True)
+        if resolved is None:
             return None
-        return sha256_bytes(p.read_bytes())
+        return sha256_bytes(resolved.read_bytes())
 
     def payload_bytes(
         self,
@@ -451,8 +451,10 @@ class QueryableEvidenceStore(EvidenceStore):
         matched: list[tuple[str, str]] = []
         for rid in self.list_runs():
             row = self.run(rid)
-            if row is not None and row.get("surface") == clean:
-                matched.append((str(row.get("started_at") or ""), rid))
+            if row is not None:
+                raw_surface = row.get("surface")
+                if isinstance(raw_surface, str) and raw_surface.strip() == clean:
+                    matched.append((str(row.get("started_at") or ""), rid))
         matched.sort()
         return [rid for _, rid in matched]
 

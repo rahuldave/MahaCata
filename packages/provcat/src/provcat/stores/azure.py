@@ -25,6 +25,7 @@ The listings leave them out. ObjectStore in objects.py holds the rest.
 from __future__ import annotations
 
 import os
+import threading
 
 from ..errors import ConfigError, NotFound, StoreError, UriError
 from ..uri import Uri
@@ -64,12 +65,18 @@ class AzureStore(ObjectStore):
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self._clients = {}
+        self._lock = threading.Lock()
         if "{account}" not in self.options.get("account_url", _DEFAULT_URL):
             # Without it, every account in a URI would read the one endpoint.
             raise ConfigError(f"stores.{self.name}.account_url must contain {{account}}")
 
     def _service(self, account: str):
         """Return a cached BlobServiceClient for the given storage account."""
+        with self._lock:
+            return self._service_unlocked(account)
+
+    def _service_unlocked(self, account: str):
+        """Return or initialize a cached BlobServiceClient while holding self._lock."""
         if account not in self._clients:
             BlobServiceClient, _ = _sdk()
             env = self.options.get("connection_string_env")

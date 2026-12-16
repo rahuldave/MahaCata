@@ -1249,7 +1249,9 @@ def cmd_replay(args: Any) -> int:
 
 
 def _normalize_rel_path(rel: str) -> str:
-    """Validate a relative output path, rejecting empty, absolute or traversal segments."""
+    """Validate a relative output path, rejecting empty, absolute, backslash, NUL or traversal segments."""
+    if "\x00" in rel or "\\" in rel:
+        raise ProveviError(f"invalid output path {rel!r}")
     clean = rel.strip().lstrip("/")
     if not clean:
         raise ProveviError("output path must not be empty")
