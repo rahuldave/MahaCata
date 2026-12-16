@@ -56,7 +56,7 @@ from .jobs import (
     _safe_execution_log_path,
     execution_to_public_dict,
 )
-from .noun_api import _normalize_exp_uri, _validate_run_id, _validate_session_id
+from .noun_api import _normalize_exp_uri, _validate_run_id, _validate_session_id, _validate_surface
 from .tours import get_tour
 from .worker import (
     _BlockedFileStore,
@@ -1021,12 +1021,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 raise HTTPException(status_code=400, detail=str(exc)) from None
         parent_run = _validate_run_id(payload.parent_run) if payload.parent_run else None
         session_id = _validate_session_id(payload.session_id) if payload.session_id is not None else None
-        surface: str | None = None
-        if payload.surface is not None:
-            clean_surface = payload.surface.strip()
-            if not clean_surface:
-                raise HTTPException(status_code=400, detail="surface must be a non-empty string")
-            surface = clean_surface
+        surface = _validate_surface(payload.surface) if payload.surface is not None else None
         rf, eff_profile_pin = _build_and_validate_run_file(payload, principal)
 
         # Forbid overriding server evidence store path from client run requests.

@@ -57,6 +57,7 @@ import type {
   ProjectRecord,
   ProjectShowResponse,
   ProjectsListResponse,
+  ReconcileExecutionsResponse,
   RegisterTourProjectsResponse,
   RerunSpecResponse,
   Role,
@@ -257,6 +258,8 @@ export function fetchRuns(filters?: {
   app?: string;
   experiment?: string;
   agent?: string;
+  session_id?: string;
+  surface?: string;
   status?: string;
   include_internal?: boolean;
   limit?: number;
@@ -266,6 +269,8 @@ export function fetchRuns(filters?: {
   if (filters?.app) params.set("app", filters.app);
   if (filters?.experiment) params.set("experiment", filters.experiment);
   if (filters?.agent) params.set("agent", filters.agent);
+  if (filters?.session_id) params.set("session_id", filters.session_id);
+  if (filters?.surface) params.set("surface", filters.surface);
   if (filters?.status) params.set("status", filters.status);
   if (filters?.include_internal !== undefined) params.set("include_internal", String(filters.include_internal));
   if (filters?.limit) params.set("limit", String(filters.limit));
@@ -305,6 +310,10 @@ export function cancelExecution(
   executionId: string,
 ): Promise<{ cancelled: boolean; execution: ExecutionRecord; grant_id: string }> {
   return requestJson(`/api/v1/executions/${encodeURIComponent(executionId)}`, { method: "DELETE" });
+}
+
+export function reconcileExecutions(): Promise<ReconcileExecutionsResponse> {
+  return requestJson<ReconcileExecutionsResponse>("/api/v1/executions/reconcile", { method: "POST" });
 }
 
 export function createRun(payload: CreateRunPayload): Promise<CreateRunResponse> {
@@ -485,7 +494,14 @@ export function createEvalPairwise(payload: {
 export function enqueueEvalSweep(payload: {
   sweep_yaml?: string;
   sweep?: Record<string, unknown>;
+  mode?: string;
+  bundle_scheme?: string;
   skip_existing?: boolean;
+  profile_pin?: string;
+  surface?: string;
+  external_facing?: boolean;
+  runtime?: string;
+  session_id?: string;
 }): Promise<{ execution: ExecutionRecord; grant_id: string }> {
   return requestJson<{ execution: ExecutionRecord; grant_id: string }>("/api/v1/evals/sweeps", {
     method: "POST",
@@ -508,6 +524,15 @@ export function enqueueEvalJudge(payload: {
   reference_text?: string;
   tools?: string[];
   stage_candidate_bundle?: boolean;
+  profile_pin?: string;
+  app?: string;
+  project?: string;
+  bundle_scheme?: string;
+  evidence_mode?: string;
+  surface?: string;
+  external_facing?: boolean;
+  runtime?: string;
+  session_id?: string;
 }): Promise<{ execution: ExecutionRecord; grant_id: string }> {
   return requestJson<{ execution: ExecutionRecord; grant_id: string }>("/api/v1/evals/judges", {
     method: "POST",

@@ -187,7 +187,14 @@ export function EvidenceWorkspace({
               .filter(Boolean)
           : [],
         tools: Array.isArray(rf.agent.tools) ? rf.agent.tools.map(String) : [],
+        mcpServers: Array.isArray(rf.agent.mcp_servers) ? rf.agent.mcp_servers.map(String) : [],
+        provcatRoPrefixes: Array.isArray(rf.agent.provcat_ro_prefixes)
+          ? rf.agent.provcat_ro_prefixes.map(String)
+          : [],
         stream: typeof rf.agent.stream === "boolean" ? rf.agent.stream : true,
+        profilePin: typeof rf.profile_pin === "string" ? rf.profile_pin : (data?.run.profile_pin ?? undefined),
+        surface: data?.run.surface ?? undefined,
+        sessionId: data?.run.session_id ?? undefined,
         yaml: res.yaml,
       });
       setLauncherKey((k) => k + 1);
@@ -340,6 +347,16 @@ export function EvidenceWorkspace({
                   </span>
                 )}
                 {run.mode && <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-300">mode: {run.mode}</span>}
+                {run.surface && (
+                  <span className="rounded bg-cyan-950/80 px-2 py-0.5 font-mono text-cyan-300">
+                    surface: {run.surface}
+                  </span>
+                )}
+                {run.session_id && (
+                  <span className="rounded bg-indigo-950/80 px-2 py-0.5 font-mono text-indigo-300">
+                    session: {run.session_id}
+                  </span>
+                )}
                 {run.model && <span className="font-mono text-slate-400">{run.model}</span>}
                 <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-slate-300">
                   {data.events.length} events &middot; {data.spans.length} spans

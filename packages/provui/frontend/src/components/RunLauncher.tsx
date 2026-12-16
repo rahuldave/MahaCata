@@ -19,7 +19,15 @@ export interface RunLauncherInitial {
   instructions?: string;
   inputs?: string[];
   tools?: string[];
+  mcpServers?: string[];
+  provcatRoPrefixes?: string[];
   stream?: boolean;
+  sessionId?: string;
+  profilePin?: string;
+  surface?: string;
+  externalFacing?: boolean;
+  runtime?: string;
+  evidenceMode?: string;
   yaml?: string;
 }
 
@@ -57,8 +65,16 @@ export function RunLauncher({
   const [prompt, setPrompt] = useState(initial?.prompt ?? "");
   const [inputsText, setInputsText] = useState((initial?.inputs ?? []).join("\n"));
   const [toolsText, setToolsText] = useState((initial?.tools ?? []).join(", "));
+  const [mcpServersText, setMcpServersText] = useState((initial?.mcpServers ?? []).join(", "));
+  const [roPrefixesText, setRoPrefixesText] = useState((initial?.provcatRoPrefixes ?? []).join(", "));
   const [streamReply, setStreamReply] = useState(initial?.stream ?? true);
   const [bundleScheme, setBundleScheme] = useState(initial?.bundleScheme ?? "");
+  const [sessionId, setSessionId] = useState(initial?.sessionId ?? "");
+  const [profilePin, setProfilePin] = useState(initial?.profilePin ?? "");
+  const [surface, setSurface] = useState(initial?.surface ?? "");
+  const [externalFacing, setExternalFacing] = useState(initial?.externalFacing ?? false);
+  const [runtime, setRuntime] = useState(initial?.runtime ?? "");
+  const [evidenceMode, setEvidenceMode] = useState(initial?.evidenceMode ?? "");
   const [liveLevel, setLiveLevel] = useState<"names" | "usage" | "bodies">("bodies");
   const [mockResponse, setMockResponse] = useState("");
   const [yamlText, setYamlText] = useState(
@@ -75,17 +91,39 @@ export function RunLauncher({
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  const canUseMock = mode === "yaml" || (backend.trim() === "litellm" && parsedTools.length === 0);
+  const parsedMcpServers = mcpServersText
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const parsedRoPrefixes = roPrefixesText
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const canUseMock =
+    mode === "yaml" ||
+    (backend.trim() === "litellm" &&
+      parsedTools.length === 0 &&
+      parsedMcpServers.length === 0 &&
+      parsedRoPrefixes.length === 0);
 
   function buildPayload(dryRun: boolean) {
     const cleanMock = canUseMock && mockResponse.trim() ? mockResponse.trim() : null;
+    const sharedOptions = {
+      parent_run: parentRun.trim() || null,
+      session_id: sessionId.trim() || null,
+      profile_pin: profilePin.trim() || null,
+      surface: surface.trim() || null,
+      external_facing: externalFacing,
+      runtime: runtime.trim() || null,
+      mode: evidenceMode.trim() || null,
+      dry_run: dryRun,
+      mock_response: cleanMock,
+      live_level: liveLevel,
+    };
     if (mode === "yaml") {
       return {
         yaml: yamlText,
-        parent_run: parentRun.trim() || null,
-        dry_run: dryRun,
-        mock_response: cleanMock,
-        live_level: liveLevel,
+        ...sharedOptions,
       };
     }
     const inputs = inputsText
@@ -108,15 +146,14 @@ export function RunLauncher({
         prompt: prompt.trim(),
         inputs,
         tools: parsedTools,
+        ...(parsedMcpServers.length > 0 ? { mcp_servers: parsedMcpServers } : {}),
+        ...(parsedRoPrefixes.length > 0 ? { provcat_ro_prefixes: parsedRoPrefixes } : {}),
         stream: streamReply,
       },
       project: projectUri.trim() || null,
       app: appUri.trim() || null,
       experiment: expUri.trim() || null,
-      parent_run: parentRun.trim() || null,
-      dry_run: dryRun,
-      mock_response: cleanMock,
-      live_level: liveLevel,
+      ...sharedOptions,
     };
   }
 
@@ -235,12 +272,14 @@ export function RunLauncher({
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
             />
             <select
+              aria-label="Agent backend"
               value={backend}
               onChange={(e) => setBackend(e.target.value)}
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
             >
               <option value="litellm">litellm</option>
               <option value="pydantic-ai">pydantic-ai</option>
+              <option value="workflow">workflow</option>
             </select>
             <input
               value={model}
@@ -289,6 +328,20 @@ export function RunLauncher({
               className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
             />
           </div>
+          <div className="grid gap-2 md:grid-cols-2">
+            <input
+              value={mcpServersText}
+              onChange={(e) => setMcpServersText(e.target.value)}
+              placeholder="Optional MCP servers (comma-separated mcp:// URIs)"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+            />
+            <input
+              value={roPrefixesText}
+              onChange={(e) => setRoPrefixesText(e.target.value)}
+              placeholder="Optional provcat RO prefixes (comma-separated)"
+              className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+            />
+          </div>
           <label className="flex items-center gap-2 text-slate-300">
             <input type="checkbox" checked={streamReply} onChange={(e) => setStreamReply(e.target.checked)} />
             Stream model reply deltas (`stream: true`)
@@ -310,6 +363,60 @@ export function RunLauncher({
           />
         </div>
       )}
+
+      <div className="grid gap-2 md:grid-cols-4">
+        <select
+          aria-label="Execution runtime"
+          value={runtime}
+          onChange={(e) => setRuntime(e.target.value)}
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+        >
+          <option value="">Runtime: default</option>
+          <option value="none">Runtime: none</option>
+          <option value="bwrap">Runtime: bwrap</option>
+          <option value="sandbox_exec">Runtime: sandbox_exec</option>
+          <option value="single_container">Runtime: single_container</option>
+        </select>
+        <select
+          aria-label="Evidence mode"
+          value={evidenceMode}
+          onChange={(e) => setEvidenceMode(e.target.value)}
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-white"
+        >
+          <option value="">Mode: default</option>
+          <option value="lenient">Mode: lenient</option>
+          <option value="strict">Mode: strict</option>
+        </select>
+        <input
+          value={surface}
+          onChange={(e) => setSurface(e.target.value)}
+          placeholder="Optional surface (e.g. react_app, cli)"
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+        />
+        <input
+          value={sessionId}
+          onChange={(e) => setSessionId(e.target.value)}
+          placeholder="Optional session_id"
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+        />
+      </div>
+
+      <div className="grid gap-2 md:grid-cols-2">
+        <input
+          value={profilePin}
+          onChange={(e) => setProfilePin(e.target.value)}
+          placeholder="Optional profile_pin (profile://...?at=...)"
+          className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-white"
+        />
+        <label className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-slate-300">
+          <input
+            type="checkbox"
+            checked={externalFacing}
+            onChange={(e) => setExternalFacing(e.target.checked)}
+          />
+          External-facing surface (`external_facing: true`)
+        </label>
+      </div>
 
       <div className="grid gap-2 md:grid-cols-2">
         <input

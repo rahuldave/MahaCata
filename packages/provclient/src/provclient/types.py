@@ -22,6 +22,7 @@ class AppSummary:
     name: str  # Application short name
     status: str  # Lifecycle status such as "active", "draft" or "retired"
     profile_uri: str | None = None  # Bound profile:// URI when declared on the app
+    profile_pin: str | None = None  # Pinned profile:// URI@commit when committed on the app
     default_experiment: str | None = None  # Default experiment:// URI for runs under this app
     surfaces: tuple[str, ...] = ()  # Allowed access surfaces declared on the app
     raw: dict[str, Any] = field(default_factory=dict)  # Full JSON payload returned by provui

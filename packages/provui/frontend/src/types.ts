@@ -396,6 +396,8 @@ export interface RunSummary {
   experiment_pin: string | null;
   experiment_sha256: string | null;
   parent_run: string | null;
+  session_id?: string | null;
+  surface?: string | null;
   started_at: string | null;
   ended_at: string | null;
   pinned_bundle: string | null;
@@ -601,6 +603,11 @@ export interface ExecutionDetailResponse {
   grant_id: string;
 }
 
+export interface ReconcileExecutionsResponse {
+  reconciled_executions: ExecutionRecord[];
+  grant_id: string;
+}
+
 export interface CreateRunPayload {
   yaml?: string;
   run?: Record<string, unknown>;
@@ -610,6 +617,12 @@ export interface CreateRunPayload {
   experiment?: string | null;
   telemetry?: Record<string, unknown> | null;
   parent_run?: string | null;
+  session_id?: string | null;
+  profile_pin?: string | null;
+  surface?: string | null;
+  external_facing?: boolean;
+  runtime?: string | null;
+  mode?: string | null;
   dry_run?: boolean;
   mock_response?: string | null;
   live_level?: "names" | "usage" | "bodies";

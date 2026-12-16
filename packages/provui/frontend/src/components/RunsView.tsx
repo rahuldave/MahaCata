@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, cancelExecution, fetchAgents, fetchExecutions, fetchRuns, showAgent } from "../api";
+import {
+  ApiError,
+  cancelExecution,
+  fetchAgents,
+  fetchExecutions,
+  fetchRuns,
+  reconcileExecutions,
+  showAgent,
+} from "../api";
 import type { AgentDetailResponse, AgentsListResponse, ExecutionsListResponse, RunsListResponse } from "../types";
 import { appUriToPath, auditPath, expUriToPath, runPath, userAppUriToPath } from "../urlState";
 import { EvidenceWorkspace } from "./EvidenceWorkspace";
@@ -52,7 +60,11 @@ export function RunsView({
   const [streamJobId, setStreamJobId] = useState<string | null>(null);
   const [showLauncher, setShowLauncher] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>(initialStatusFilter);
+  const [surfaceFilter, setSurfaceFilter] = useState<string>("");
+  const [sessionFilter, setSessionFilter] = useState<string>("");
   const [includeInternal, setIncludeInternal] = useState(false);
+  const [reconciling, setReconciling] = useState(false);
+  const [reconcileNotice, setReconcileNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -80,14 +92,50 @@ export function RunsView({
 
   useEffect(() => {
     if (runId) return;
+    let alive = true;
     setError(null);
     setShowLauncher(false);
-    fetchRuns({ status: statusFilter || undefined, include_internal: includeInternal })
-      .then(setListData)
-      .catch(handleApiError);
     loadJobs();
-    fetchAgents().then(setAgentsData).catch(handleApiError);
-  }, [runId, statusFilter, includeInternal, handleApiError, loadJobs]);
+    fetchAgents()
+      .then((res) => {
+        if (alive) setAgentsData(res);
+      })
+      .catch((err) => {
+        if (alive) handleApiError(err);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [runId, handleApiError, loadJobs]);
+
+  useEffect(() => {
+    if (runId) return;
+    const cleanSurface = surfaceFilter.trim();
+    const cleanSession = sessionFilter.trim();
+    if (cleanSession && (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(cleanSession) || cleanSession.includes(".."))) {
+      return;
+    }
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      setError(null);
+      fetchRuns({
+        status: statusFilter || undefined,
+        surface: cleanSurface || undefined,
+        session_id: cleanSession || undefined,
+        include_internal: includeInternal,
+      })
+        .then((res) => {
+          if (alive) setListData(res);
+        })
+        .catch((err) => {
+          if (alive) handleApiError(err);
+        });
+    }, cleanSurface || cleanSession ? 250 : 0);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [runId, statusFilter, surfaceFilter, sessionFilter, includeInternal, handleApiError]);
 
   useEffect(() => {
     if (runId || !initialAgentName) {
@@ -114,6 +162,24 @@ export function RunsView({
       loadJobs();
     } catch (err) {
       handleApiError(err);
+    }
+  }
+
+  async function handleReconcileJobs() {
+    setReconciling(true);
+    setError(null);
+    setReconcileNotice(null);
+    try {
+      const res = await reconcileExecutions();
+      const count = res.reconciled_executions.length;
+      setReconcileNotice(
+        count === 0 ? "No stale executions found." : `Reconciled ${count} stale execution${count === 1 ? "" : "s"}.`,
+      );
+      loadJobs();
+    } catch (err) {
+      handleApiError(err);
+    } finally {
+      setReconciling(false);
     }
   }
 
@@ -145,7 +211,9 @@ export function RunsView({
       (r.project_uri || "").toLowerCase().includes(q) ||
       (r.app_uri || "").toLowerCase().includes(q) ||
       (r.experiment_id || "").toLowerCase().includes(q) ||
-      (r.actor || "").toLowerCase().includes(q)
+      (r.actor || "").toLowerCase().includes(q) ||
+      (r.surface || "").toLowerCase().includes(q) ||
+      (r.session_id || "").toLowerCase().includes(q)
     );
   });
 
@@ -187,6 +255,20 @@ export function RunsView({
                 />
                 Show DAG &amp; judge runs
               </label>
+              <input
+                aria-label="Filter by surface"
+                value={surfaceFilter}
+                onChange={(e) => setSurfaceFilter(e.target.value)}
+                placeholder="Surface (e.g. react_app)"
+                className="w-40 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
+              />
+              <input
+                aria-label="Filter by session ID"
+                value={sessionFilter}
+                onChange={(e) => setSessionFilter(e.target.value)}
+                placeholder="Session ID"
+                className="w-36 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
+              />
               <select
                 aria-label="Filter by run status"
                 value={statusFilter}
@@ -254,17 +336,28 @@ export function RunsView({
 
       {auditTab === "jobs" && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between text-xs text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <span>
               Workers active: {jobsData?.running_count ?? 0} / {jobsData?.max_concurrent_jobs ?? 0}
+              {reconcileNotice && <span className="ml-3 text-emerald-300">{reconcileNotice}</span>}
             </span>
-            <button
-              type="button"
-              onClick={loadJobs}
-              className="rounded-lg border border-slate-700 px-3 py-1 text-slate-300 hover:border-slate-500"
-            >
-              Refresh Queue
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={reconciling}
+                onClick={() => void handleReconcileJobs()}
+                className="rounded-lg border border-amber-700/80 px-3 py-1 text-amber-200 hover:border-amber-500 disabled:opacity-50"
+              >
+                {reconciling ? "Reconciling..." : "Reconcile Stale"}
+              </button>
+              <button
+                type="button"
+                onClick={loadJobs}
+                className="rounded-lg border border-slate-700 px-3 py-1 text-slate-300 hover:border-slate-500"
+              >
+                Refresh Queue
+              </button>
+            </div>
           </div>
           {streamJobId && (
             <LiveFeedPanel
@@ -441,6 +534,11 @@ export function RunsView({
                     {r.run_kind && r.run_kind !== "agent" && (
                       <span className="ml-1.5 rounded bg-amber-950/70 px-1.5 py-0.5 text-[10px] text-amber-300">
                         {r.run_kind}
+                      </span>
+                    )}
+                    {r.surface && (
+                      <span className="ml-1.5 rounded bg-cyan-950/70 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                        {r.surface}
                       </span>
                     )}
                   </td>

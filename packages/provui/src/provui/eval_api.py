@@ -59,7 +59,7 @@ from .evidence_api import _LEVEL_ORDER, _redact_mlflow_tracking_uri
 from .guard import api_router, current_grant, current_principal, from_path, require
 from .identity import Principal
 from .jobs import JobSupervisor, execution_to_public_dict
-from .noun_api import _sanitize_run_row, _validate_run_id
+from .noun_api import _sanitize_run_row, _validate_run_id, _validate_surface
 from .worker import (
     _ALLOWED_JUDGE_BACKENDS,
     _METRIC_NAME_RE,
@@ -1708,11 +1708,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             canon_derived = _canon_no_sel(derived_project)
             _broker_check(request, principal, action="catalog.read", resource=canon_derived)
             _broker_check(request, principal, action="run.create", resource=canon_derived)
-        sweep_surface: str | None = None
-        if payload.surface is not None:
-            if not payload.surface.strip():
-                raise HTTPException(status_code=400, detail="surface must be a non-empty string")
-            sweep_surface = payload.surface.strip()
+        sweep_surface = _validate_surface(payload.surface) if payload.surface is not None else None
         if spec.app is not None and spec.project is not None:
             from provevi.apps import project_of_app as _project_of_app
 
@@ -2006,12 +2002,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 judge_runtime = _normalize_runtime_name(payload.runtime)
             except ProvrunError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
-        judge_surface: str | None = None
-        if payload.surface is not None:
-            clean_j_surf = payload.surface.strip()
-            if not clean_j_surf:
-                raise HTTPException(status_code=400, detail="surface must be a non-empty string")
-            judge_surface = clean_j_surf
+        judge_surface = _validate_surface(payload.surface) if payload.surface is not None else None
         judge_session_id: str | None = None
         if payload.session_id is not None:
             if not _valid_session_id(payload.session_id):

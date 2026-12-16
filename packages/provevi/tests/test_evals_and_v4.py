@@ -199,7 +199,7 @@ def test_sqlite_v4_assessments_pairwise_elo_summary_and_mlflow(tmp_path: Path, m
     db_path = tmp_path / "evidence.db"
     runs_root = tmp_path / "runs"
     store = SqliteStore(db_path)
-    assert SCHEMA_VERSION == 8
+    assert SCHEMA_VERSION == 9
 
     # Empty store summary & elo return clean defaults.
     empty_sum = store.summary()

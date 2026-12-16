@@ -157,6 +157,21 @@ def test_session_id_end_to_end_and_bodies_gated_sse_artifacts(tmp_path: Path) ->
         }
         assert client.post("/api/v1/runs", json=bad_payload, headers=headers).status_code == 400
         assert client.get("/api/v1/runs", params={"session_id": "../escape"}, headers=headers).status_code == 400
+        for bad_surface in ("   ", "bad\nsurface", "x" * 129):
+            assert (
+                client.post(
+                    "/api/v1/runs",
+                    json={
+                        "run": {"org": "acme", "domain": "benefits", "env": "dev"},
+                        "agent": {"name": "nav", "backend": "litellm", "model": "gpt-4o-mini", "prompt": "hi"},
+                        "surface": bad_surface,
+                        "mock_response": "ok",
+                    },
+                    headers=headers,
+                ).status_code
+                == 400
+            )
+            assert client.get("/api/v1/runs", params={"surface": bad_surface}, headers=headers).status_code == 400
         assert client.get("/api/v1/sessions/bad..sid/runs", headers=headers).status_code == 400
 
         # Preflight echoes session_id.
@@ -170,6 +185,7 @@ def test_session_id_end_to_end_and_bodies_gated_sse_artifacts(tmp_path: Path) ->
                 "output_schema": {"type": "object", "required": ["answer"]},
             },
             "session_id": "sess-ui-001",
+            "surface": "react_app",
             "mock_response": '{"answer": "first"}',
             "dry_run": True,
         }
@@ -235,6 +251,7 @@ def test_session_id_end_to_end_and_bodies_gated_sse_artifacts(tmp_path: Path) ->
             "run": {"org": "acme", "domain": "benefits", "env": "dev"},
             "agent": {"name": "nav", "backend": "litellm", "model": "gpt-4o-mini", "prompt": "turn 2"},
             "session_id": "sess-ui-001",
+            "surface": "web/v2",
             "parent_run": rid1,
             "mock_response": "second",
         }
@@ -259,6 +276,25 @@ def test_session_id_end_to_end_and_bodies_gated_sse_artifacts(tmp_path: Path) ->
         runs_resp = client.get("/api/v1/runs", params={"session_id": "sess-ui-001"}, headers=headers)
         assert runs_resp.status_code == 200
         assert {r["run_id"] for r in runs_resp.json()["runs"]} == {rid1, rid2}
+
+        # GET /api/v1/runs?surface=... filters by surface, and run/evidence endpoints expose surface.
+        react_runs = client.get("/api/v1/runs", params={"surface": "react_app"}, headers=headers)
+        assert react_runs.status_code == 200
+        assert [r["run_id"] for r in react_runs.json()["runs"]] == [rid1]
+        assert react_runs.json()["runs"][0]["surface"] == "react_app"
+
+        web_v2_runs = client.get("/api/v1/runs", params={"surface": "web/v2"}, headers=headers)
+        assert web_v2_runs.status_code == 200
+        assert [r["run_id"] for r in web_v2_runs.json()["runs"]] == [rid2]
+        assert web_v2_runs.json()["runs"][0]["surface"] == "web/v2"
+
+        show_resp = client.get(f"/api/v1/runs/{rid1}", headers=headers)
+        assert show_resp.status_code == 200
+        assert show_resp.json()["run"]["surface"] == "react_app"
+
+        ev_resp = client.get(f"/api/v1/evidence/runs/{rid1}", headers=headers)
+        assert ev_resp.status_code == 200
+        assert ev_resp.json()["run"]["surface"] == "react_app"
 
 
 def test_sessions_endpoint_unconfigured_store_and_worker_helpers(tmp_path: Path) -> None:
