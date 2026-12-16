@@ -2,7 +2,9 @@
 title: External application service and web app integration specification
 ---
 
-This specification defines how an external service for an agent application and its user-facing web site integrate with MahaCata as a managed `app://` access surface. It connects the current `provcat`, `provrun`, `provevi`, and `provui` implementation on `main` to the planned Docker, `mcp://` service, stakeholder view, and reusable agent-as-MCP phases.
+This specification defines how an external service for an agent application and its user-facing web site integrate with MahaCata as a managed `app://` access surface.
+
+> **Implementation status.** Phases A, B, and C below are built on `main`. That includes `app://` runtime invariants, `profile_pin` inheritance, `SecretLease` backend injection, `provclient`, Schema v8 `session_id` and Schema v9 `surface`, `code+pkg://` + `WorkflowBackend`, `mcp://` + `BrokerGateway` + `provcat-ro`, and the ported `examples/benefits_navigator/` v1/v2 app and CLI. Phase D (ACL/RBAC `PermissionBroker`, `EntraAuthProvider` OIDC/PKCE, canary traffic weights) and cataloged `api://` surfaces remain deferred.
 
 ## Summary
 
@@ -61,12 +63,12 @@ The table below maps every concept in the reference service and its web site to 
 | Application access YAML and `DemoAccess` | `PermissionBroker` and `ResourceBroker` | `provui.broker.PermissionBroker`, `provrun.access.ResourceBroker` | Replace `AllowAllBroker` and `StubBroker` defaults with profile-aware policy enforcement. |
 | YAML profiles and `ProfileResolver` | `profile://org/domain/env/name` (`profile.yaml`) | `provevi.profiles.read_profile_chain()`, `ProfilePolicy` | Store in `provcat`, translate typed `{value}` wrappers if imported, and bind via `profile_pin`. |
 | Data source YAML and CSV/FTS5 snapshot | `data://`, `dataset://`, `data+table://` | `provcat.Catalog`, `provrun.resolve.ProvcatResolver`, `LocalBindStager` | Pin immutable `?at=commit:` trees for staged reads; move live FTS5 or SQL queries behind `mcp://`. |
-| Tool and capability registries | `tool://<name>` and planned `mcp://org/domain/env/name` | `provrun.tools.ToolRegistry`, `AgentSpec.tools` | Expose external lookup and retrieval capabilities as Streamable HTTP `mcp://` servers. |
-| `workflows.yaml` (`workflow_ref`) | `agent://org/domain/env/name` or custom `Backend` | `provrun.models.AgentManifest`, `provrun.backends.Backend` | Model deterministic pipelines as a `provrun` `Backend` or `mcp://` tool service. |
+| Tool and capability registries | `tool://<name>` and `mcp://org/domain/env/name` | `provrun.tools.ToolRegistry`, `provcat.mcp`, `provrun.mcp_gateway.BrokerGateway` | Expose external lookup and retrieval capabilities as Streamable HTTP `mcp://` servers. |
+| `workflows.yaml` (`workflow_ref`) | `agent://org/domain/env/name` or `code+pkg://org/domain/env/name` | `provrun.models.AgentManifest`, `provrun.backends.WorkflowBackend` | Model deterministic pipelines as cataloged `code+pkg://` workers or `mcp://` tool services. |
 | Global MLflow experiment env var | `experiment://org/domain/env/project/exp_name` | `provevi.experiments`, `provevi.mlflow_copy`, `provrun.otel` | Resolve `default_experiment` or `canary_experiments` per run; export post-seal via `TelemetryPolicy`. |
-| In-process `PlatformClient` | External HTTP/SSE client SDK | Planned thin client over `provui` `/api/v1/*` | Replace in-process `Runtime` calls with authenticated HTTP submission and SSE streaming. |
-| `RunRequest` payload | `CreateRunPayload` and `RunFile` | `provui.jobs_api.CreateRunPayload`, `provrun.spec.RunFile` | Bind `app`, `experiment`, `profile_pin`, `parent_run`, and structured inputs on `POST /api/v1/runs`. |
-| `runs.sqlite3` and `build_evidence()` | `evidence.db` (Schema v7), `executions.db`, `run://` | `provevi.sqlite.SqliteStore`, `provrun.orchestrator.ExecutionStore` | Record lifecycle in `executions.db`, hash-chained events in `evidence.db`, and commit `run://` bundles. |
+| In-process `PlatformClient` | External HTTP/SSE client SDK | `provclient` (`PlatformClient`, `AsyncPlatformClient`) over `provui` `/api/v1/*` | Replace in-process `Runtime` calls with authenticated HTTP submission and SSE streaming. |
+| `RunRequest` payload | `CreateRunPayload` and `RunFile` | `provui.jobs_api.CreateRunPayload`, `provrun.spec.RunFile` | Bind `app`, `experiment`, `profile_pin`, `parent_run`, `session_id`, `surface`, and structured inputs on `POST /api/v1/runs`. |
+| `runs.sqlite3` and `build_evidence()` | `evidence.db` (Schema v9), `executions.db`, `run://` | `provevi.sqlite.SqliteStore`, `provrun.orchestrator.ExecutionStore` | Record lifecycle in `executions.db`, hash-chained events in `evidence.db`, and commit `run://` bundles. |
 | Reference catalog web UI | `provui` single pane of glass | `packages/provui` (`provu serve`) | Retire the duplicate catalog HTML UI and deep-link to `/runs/{run_id}` and `/apps/...`. |
 | Reference domain web app | Managed external `app://` access surface | External static or BFF app calling `/api/v1/*` | Keep the domain form and answer cards, backed solely by MahaCata APIs. |
 
@@ -113,17 +115,17 @@ apps:
 
 ### `profile://` pins and surface checks
 
-On `main`, `GET /api/v1/projects/apps/show` displays `profile_uri`, `profile_pin`, and pin drift. When a caller passes `profile_pin`, `provrun.runner` enforces the compiled `ProfilePolicy`. External web apps still lack two runtime checks for automatic enforcement:
+`GET /api/v1/projects/apps/show` displays `profile_uri`, `profile_pin`, and pin drift, and `POST /api/v1/runs` (`provui.jobs_api`) and `provrun.runner` enforce two automatic runtime checks (implemented in Phase A):
 
-1. **Automatic `profile_pin` inheritance.** Neither `POST /api/v1/runs` (`provui.jobs_api`) nor `_run_agent()` (`provrun.runner`) loads `app_record.app.profile_pin` when a caller passes `app://` without an explicit `profile_pin`. When `app` is present, the platform must inherit `app.profile_pin` automatically and reject mismatched or unpinned overrides in `strict` mode.
-2. **Lifecycle and surface checks.** Code on `main` does not check `AppManifest.status` (`draft`, `active`, `paused`, `retired`) or validate the caller's `surface` (for example `react_app` or `api`) against `profile.surfaces.allowed_surface_types` and `surfaces.external_facing_allowed`. The submission path must reject runs on `paused` or `retired` apps, restrict `draft` apps to `dev`, and deny disallowed surfaces before it enqueues work.
+1. **Automatic `profile_pin` inheritance.** When a caller passes `app://` without an explicit `profile_pin`, `POST /api/v1/runs` and `provrun.runner` inherit `app_record.app.profile_pin` automatically and reject mismatched or unpinned overrides in `strict` mode.
+2. **Lifecycle and surface checks.** Both entrypoints check `AppManifest.status` (`draft`, `active`, `paused`, `retired`) and validate the caller's `surface` (for example `react_app`, `cli`, or `api`) against `app.surfaces`, `profile.surfaces.allowed_surface_types`, and `surfaces.external_facing_allowed`. Runs on `paused` or `retired` apps are rejected, `draft` apps run only in `dev`, and disallowed surfaces fail before work starts.
 
 ### Experiment bindings for `default_experiment` and `canary_experiments`
 
-`provrun.runner` resolves an omitted `experiment` in four steps. First it checks explicit `experiment`, then `app.default_experiment`, then `project.default_experiment`, and finally the `default` project. Safe rollouts for an external web app need two additions:
+`provrun.runner` resolves an omitted `experiment` in four steps. It checks explicit `experiment`, then `app.default_experiment`, then `project.default_experiment`, and finally the `default` project. Safe rollouts for an external web app rely on two rules:
 
-- **Experiment allowlist per app.** If an external app passes an explicit `experiment`, the platform must check that the URI matches `app.default_experiment`, `app.canary_experiments`, or `app.experiments`. That check stops a client from sending production traffic to an unapproved experiment.
-- **Deterministic canary selection.** The `apps:` config needs a routing rule (weighted percentage or an authorized cohort header) to select between `default_experiment` and `canary_experiments`. The runner must stamp the chosen `experiment`, `experiment_pin`, and `app_instance` into `run_created`.
+- **Experiment allowlist per app (built in Phase A).** When an external app passes an explicit `experiment`, the platform checks that the URI matches `app.default_experiment`, `app.canary_experiments`, or `app.experiments`, stopping traffic from targeting an unapproved experiment.
+- **Deterministic canary selection (deferred to Phase D).** A future `apps:` routing rule (weighted percentage or an authorized cohort header) will select between `default_experiment` and `canary_experiments`, stamping the chosen `experiment`, `experiment_pin`, and `app_instance` into `run_created`.
 
 ### HTTP API calls without a shadow store
 
@@ -167,35 +169,35 @@ MahaCata's `provui` already has the asynchronous SSE endpoints that the referenc
 - `GET /api/v1/executions/{execution_id}/events` and `GET /api/v1/runs/{run_id}/events` stream numbered SSE frames (`id: <n>\ndata: <json>\n\n`). Both endpoints honor `Last-Event-ID` and `?after=`, filter fields by visibility level (`names`, `usage`, `bodies`), scrub host paths, and replay sealed runs from `provevi.live.replay()`.
 - `DELETE /api/v1/executions/{execution_id}` and `DELETE /api/v1/runs/{run_id}` cancel queued or active executions across CLI and web runs.
 
-External web apps need four additions to this invocation contract:
+Four contract rules govern external web app invocation:
 
-1. **Unified `Orchestrator` dispatch.** `provui.jobs.JobSupervisor.dispatch()` still spawns `provui.worker` with its own subprocess loop instead of calling `LocalProcessOrchestrator.submit()`. Consolidating `provui` onto `LocalProcessOrchestrator` gives every run one builder for worker environments, one lease lifecycle, and one reconciliation path.
-2. **Optional bounded sync wait.** For short deterministic workflows, `POST /api/v1/runs` can accept an optional `?wait=true&timeout_s=30` query parameter. A matching `submit_and_wait()` method in a thin HTTP SDK waits for `ExecutionHandle` to finish or returns `202` on timeout.
-3. **Structured output artifacts.** When an app uses `AgentSpec.output_schema` or a deterministic workflow, the run writes `/output/response.json` beside `/output/response.txt`. When the SSE `done` frame includes `run_id`, `status`, and paths to output artifacts, the web UI can render estimates, citations, and issues quickly.
-4. **Schema validation for app inputs.** External apps supply typed fields (for example record ID, reference ID, as-of date, and question) rather than raw prompt strings. `AppManifest` or its bound `agent://` or `Backend` contract should declare an optional `input_schema` that the platform validates before it enqueues a run.
+1. **Unified `Orchestrator` dispatch (built in Phase A / Spec 1).** `provui.jobs.JobSupervisor` delegates execution lifecycle, worker environment building (`build_worker_env`), lease cleanup, and reconciliation through `Orchestrator(ABC)` (`launch_claimed()`, `release_leases()`, `reconcile()`) rather than copying host `os.environ`.
+2. **Non-blocking submission with SDK wait (built in Phase B).** `POST /api/v1/runs` stays strictly `202 Accepted` plus SSE, and `provclient` provides `submit_and_wait()` to stream until completion and optionally fetch one output artifact.
+3. **Structured output artifacts (built in Phase B).** When an app uses `AgentSpec.output_schema` or `WorkflowBackend`, the run writes `/output/response.json` beside `/output/response.txt`, and `bodies`-level terminal SSE `done` frames include relative `artifacts` paths.
+4. **Schema validation for app inputs (optional future work).** External apps pass structured input dicts inside `/input/_request.json`; optional declarative `input_schema` validation on `AppManifest` remains a future enhancement.
 
 ### Multi-turn session and thread lineage
 
-The reference service supports only single-shot questions. MahaCata already passes `parent_run` to `run_agent()`, accepts `CreateRunPayload.parent_run`, records it in `run_created` and `provevi_runs.parent_run`, and exposes `SqliteStore.child_runs(run_id)`. Multi-turn conversational web apps require three additions:
+Multi-turn conversational web apps use `parent_run` chaining (`SqliteStore.child_runs(run_id)`) plus three session and surface capabilities (built in Phase B and PR 3):
 
-- **Indexed `session_id` (or root `thread_run_id`).** Record `session_id` in `run_created` data and index a `session_id TEXT` column on `provevi_runs` (Schema v8). Each turn links to the previous turn through `parent_run`, and one `session_id` groups the whole conversation.
-- **Query helpers and API for threads.** Add `SqliteStore.runs_of_session(session_id)` and `GET /api/v1/sessions/{session_id}/runs`, filtered per item by `PermissionBroker`. A web client can then reload conversation history without keeping a shadow chat database.
-- **Explicit context carryover.** Pass outputs or summaries from earlier turns into the next turn through pinned `run://.../output/...` input URIs or bounded payloads of message history in `inputs/manifest.json`. Because those references stay pinned, `build_rerun_spec()` can reproduce the run deterministically.
+- **Indexed `session_id` and `surface` (Schemas v8 and v9).** `run_created` records `session_id` and `surface`, indexed on `provevi_runs` with backfill and tamper verification. Each turn links to the previous turn through `parent_run`, and one `session_id` groups the whole conversation.
+- **Query helpers and API for threads.** `SqliteStore.runs_of_session(session_id)`, `SqliteStore.runs_of_surface(surface)`, `GET /api/v1/sessions/{session_id}/runs`, and `GET /api/v1/runs?session_id=...&surface=...` (filtered per item by `PermissionBroker`) let web clients reload history without a shadow database.
+- **Explicit context carryover.** Pass outputs or summaries from earlier turns into the next turn through pinned `run://.../output/...` input URIs so `build_rerun_spec()` reproduces each run deterministically.
 
 ### `experiment_id` and `app_uri` headers across agent and tool calls
 
-When an external app triggers a run, `run_created` already stamps `project`, `app_instance` (`app_uri`), `profile_pin`, `experiment`, `experiment_pin`, `experiment_sha256`, and root OTel `trace_id` and `span_id`. Three rules preserve lineage when that agent calls remote tools or sub-agents over `mcp://` (Streamable HTTP MCP):
+When an external app triggers a run, `run_created` stamps `project`, `app_instance` (`app_uri`), `profile_pin`, `experiment`, `experiment_pin`, `experiment_sha256`, `session_id`, `surface`, and root OTel `trace_id` and `span_id`. Three rules preserve lineage when an agent calls tools or sub-agents over `mcp://` (Streamable HTTP MCP):
 
-1. **Propagate signed provenance headers.** Outbound `mcp://` and sub-agent calls send `X-Mahacata-Parent-Run`, `X-Mahacata-Experiment-Id`, `X-Mahacata-Experiment-Pin`, `X-Mahacata-App-Uri`, `X-Mahacata-Profile-Pin`, `X-Mahacata-Grant-Id`, and W3C `traceparent` / `tracestate`. Calls never forward raw user `Authorization` secrets.
-2. **Record every call in the caller's evidence.** The host MCP client records `tool_called` with the `mcp://` URI, `grant_id`, latency, and redacted arguments and results in the calling run's `EvidenceRecorder`. A reusable `agent://` MCP service opens its own child `RunContext` linked through `parent_run`, `experiment`, and `app_uri` from verified headers.
-3. **Align `mcp://` URI grammar in `ResourceBroker`.** On `main`, `nouns-and-uris-spec.md` defines 4-segment `mcp://org/domain/env/name`. In `provrun.access.ResourceBroker.decide()`, the code checks `u.authority` against `allowed_mcp_servers` (for `mcp://server/path` URIs) and returns early before it checks `ctx.org` and `ctx.env`. Fix this mismatch before cataloged `mcp://` services start.
+1. **Propagate signed provenance headers (built in Spec 2).** `BrokerGateway` signs and forwards `X-Mahacata-Parent-Run`, `X-Mahacata-Experiment-Id`, `X-Mahacata-Experiment-Pin`, `X-Mahacata-App-Uri`, `X-Mahacata-Profile-Pin`, `X-Mahacata-Grant-Id`, and W3C `traceparent` / `tracestate` when `propagate_provenance` is enabled, without forwarding raw user `Authorization` secrets.
+2. **Record every call in the caller's evidence (built in Spec 2).** `BrokerGateway` records `observed` `tool_called` events with the `mcp://` URI, `grant_id`, latency, and redacted arguments and results in the calling run's `EvidenceRecorder`. Future Agent-as-MCP services will open linked child runs from verified headers.
+3. **4-segment `mcp://` URI enforcement in `ResourceBroker` (built in Phase C / Spec 2).** `ResourceBroker.decide()` and `check_mcp_uri()` enforce 4-segment `mcp://org/domain/env/name` URIs against `ctx.org`, `ctx.env` (unless permitted in `allowed_cross_env_mcps`), and `ProfilePolicy.allowed_mcp_servers`.
 
 ### Secrets and LLM credentials in `SecretsManager`
 
-MahaCata already implements `provrun.secrets.SecretsManager` (`LocalEnvSecretsManager`, `LocalEncryptedSecretsManager`, and `AzureKeyVaultSecretsManager`), `SecretLease`, `ModelEndpoint.credential_ref`, and `LocalProcessOrchestrator._resolve_leases()` + `_build_worker_env()`. Two gaps remain on `main`:
+MahaCata implements `provrun.secrets.SecretsManager` (`LocalEnvSecretsManager`, `LocalEncryptedSecretsManager`, and `AzureKeyVaultSecretsManager`), `SecretLease`, `ModelEndpoint.credential_ref`, and `LocalProcessOrchestrator` lease resolution with `build_worker_env()`. Both initial Phase A gaps are now closed:
 
-- **`JobSupervisor._worker_env()` forwards ambient secrets from the host.** In `packages/provui/src/provui/jobs.py`, `_worker_env()` copies `os.environ` minus only `PROVUI_SESSION_SECRET` and `PROVUI_USERS_FILE`. Forwarding the host environment leaks API keys for providers and cloud credentials into every web worker until web dispatch moves onto `LocalProcessOrchestrator` and `_build_worker_env()`.
-- **`runner.py` leases `SecretLease` objects without passing them to backends.** `_run_agent()` resolves `model_manifest.endpoint.credential_ref` into `active_leases` and revokes them in `finally:`, but as noted on `RunSpec.env`, no backend reads it yet. Backends (`LiteLLMBackend`, `PydanticAIBackend`) and future `HostProxyManager` LLM/MCP proxies must read leased credentials from `SecretLease` rather than ambient environment variables of the process.
+- **Isolated worker environment (`build_worker_env`).** `JobSupervisor` no longer copies ambient host `os.environ`; workers receive only scrubbed baseline vars plus host-leased `SecretLease` references through `Orchestrator.launch_claimed()`.
+- **Backend credential injection.** `run_agent()` passes leased credentials into `RunSpec.env` (redacted from `repr()` and evidence), `LiteLLMBackend` receives per-call `api_key`, `PydanticAIBackend` injects credentials via `provider_factory`, and `BrokerGateway` injects upstream MCP credentials host-side. Active leases revoke in `finally:`.
 
 ### Evidence writes to `provevi` and `executions.db`
 
@@ -208,15 +210,15 @@ When an external app runs deterministic domain code (for example tabular lookups
 
 ## Gap analysis and phased implementation plan
 
-The table below compares what exists on `main` with what must change across packages to support external `app://` services.
+The table below compares what exists on `main` with what remains deferred for external `app://` apps (updated after Phases A to C and Specs 1 and 2 landed).
 
-| Area | Available on `main` today | Missing or broken for external `app://` apps |
+| Area | Available on `main` today | Remaining deferred work |
 |---|---|---|
-| `provcat` | `projects:` and `apps:` config sections, `RESERVED_APP_NAMES`, rooted `LocalStore` commits, `CatalogFileSystem.sync_readonly()`. | No `mcp://` scheme or `mcp.yaml` discovery; `ResourceBroker` `mcp://` org/env handling differs from `nouns-and-uris-spec.md`. |
-| `provevi` | `AppManifest` / `AppRecord`, Schema v7 (no `provevi_apps`), `read_profile_chain()`, `ProfilePolicy`, `SqliteStore.runs_of_app()`, `runs_of_profile()`. | No `session_id` column or `runs_of_session()` query; profile loader rejects reference `{value, type}` wrapper fields unless translated. |
-| `provrun` | `Orchestrator`, `ExecutionStore`, `LocalProcessOrchestrator`, `SecretsManager`, `ResourceBroker`, `run_agent(..., parent_run=...)`, `LiveFeed`. | `runner.py` does not inherit `app.profile_pin`; `active_leases` are never injected into backends or `RunSpec.env`; no `mcp://` client, provenance headers, or deterministic workflow `Backend`; no `app` status/surface/experiment-allowlist checks. |
-| `provui` | `/api/v1/projects/apps*`, `/api/v1/runs`, `/api/v1/executions*`, SSE with `Last-Event-ID`, `PasswordFileAuthProvider` (`/auth/token`). | Uses `AllowAllBroker` and `StubBroker`; `JobSupervisor._worker_env()` leaks ambient env vars instead of delegating to `LocalProcessOrchestrator`; `ROLES` excludes app-level roles; no sync-wait option or session endpoints. |
-| External app surface | Reference standalone FastAPI UI + deterministic workflow + FTS5 builder + `PlatformClient`. | Coupled in-process to local SQLite and snapshots; needs thin HTTP/SSE client SDK replacing local `RunStore` and duplicate catalog UI. |
+| `provcat` | `projects:` and `apps:` config sections, `RESERVED_APP_NAMES`, rooted `LocalStore` commits, `NodeBlobCache`, `CatalogFileSystem.sync_readonly()`, `mcp://` (`mcp.yaml`) validation/discovery (`provcat.mcp`). | Cataloged `api://` manifests (deferred). |
+| `provevi` | `AppManifest` / `AppRecord`, Schema v9 (`session_id` + `runs_of_session()`, `surface` + `runs_of_surface()`), `read_profile_chain()`, `convert_wrapped_profile()`, `ProfilePolicy`, `QueryableEvidenceStore` (`runs_of_app()`, `runs_of_profile()`). | Optional CLI wrapper around `convert_wrapped_profile()`. |
+| `provrun` | `Orchestrator`, `ExecutionStore(ABC)`, `LocalProcessOrchestrator`, `LocalDockerOrchestrator`, `SecretsManager` lease injection into backends, `ResourceBroker` + `app.profile_pin`/status/surface/experiment invariants, `WorkflowBackend` (`code+pkg://`), `BrokerGateway` + `provcat-ro` + signed provenance headers, `PydanticAIBackend` `broker_gateway_toolset()`. | Remote SSH / fleet orchestrators, `api://` proxy, Agent-as-MCP export (`provr export-mcp`). |
+| `provui` | `/api/v1/projects/apps*`, `/api/v1/runs` (`?session_id=`, `?surface=`), `/api/v1/sessions/{session_id}/runs`, `/api/v1/executions*` (delegated through `Orchestrator` ABC), SSE with `Last-Event-ID`, `PasswordFileAuthProvider` (`/auth/token`). | Replace `AllowAllBroker` with ACL/RBAC `PermissionBroker`; add `EntraAuthProvider` OIDC/PKCE and canary traffic weights. |
+| External app surface | Thin `provclient` (`PlatformClient` / `AsyncPlatformClient`) HTTP/SSE SDK with `submit_and_wait()`, plus ported `examples/benefits_navigator/` (v1, v2, and port-free CLI) with zero internal imports or shadow DB. | Production IdP / browser direct-to-`provui` OIDC deployment. |
 
 ### Phased work plan aligned to MahaCata's roadmap
 

@@ -10,23 +10,31 @@ MahaCata answers that in three ways. First, code names its data by a name that s
 
 When the run file names a store for runs, MahaCata commits the record and the agent's answers there together, under the name of the run. A reviewer can then ask which runs read a file, and which version each one saw. They can also check that no one has changed an answer or the record since.
 
-MahaCata is three Python packages that work together.
+MahaCata is five Python packages that work together.
 
-- **provcat** resolves catalog URIs. A catalog URI names a dataset, a model, a prompt or some code in words that stay the same when the storage changes. provcat turns it into the URI of a store, such as S3, lakeFS, GitHub or Hugging Face, or into a pinned version. It reads the object, or fetches it into a local cache and returns the path. A local file needs no cache. It writes to every store except GitHub and Hugging Face. It commits in lakeFS and in versioned buckets, branches in lakeFS and in any bucket, and merges in lakeFS. It makes read-only snapshots of pinned versions.
-- **provrun** runs agents and model calls on data that provcat resolves. It asks a broker for each input, stages provcat's read-only snapshots of them and runs the agent. It records the evidence of the run as a chain of hashed events.
-- **provevi** stores, reads and checks the evidence of runs. Its command is `prove`. Phases 1 to 5 of its seven are built. They give a SQLite store that answers questions across runs, a telemetry policy that provrun applies, and a copy of each run in MLflow. They also give a live feed of a run, and they keep experiments as versioned objects in the catalog. Each run names its experiment at its version. [What provevi does](provevi-features.md) shows it with examples, and [its tour](provevi-tour.md) runs them. [The design](provevi-design.md) and [the plan](provevi-plan.md) say what comes next.
+- **provcat** resolves catalog URIs. A catalog URI names a dataset, a model, a prompt, an MCP service or some code in words that stay the same when the storage changes. provcat turns it into the URI of a store, such as S3, lakeFS, GitHub or Hugging Face, or into a pinned version. It reads the object, or fetches it into a local cache (or node-level `NodeBlobCache`) and returns the path. Rooted `file` stores commit locally in `.provcat/`. It writes to every store except GitHub and Hugging Face, commits in rooted `file`, lakeFS and versioned buckets, branches in lakeFS and in any bucket, and merges in lakeFS. It makes read-only snapshots of pinned versions.
+- **provrun** runs agents, workflows and model calls on data that provcat resolves. It asks a broker for each input and stages provcat's read-only snapshots into uniform mounts. It runs the agent in-process or isolated (`bwrap`, `sandbox-exec` or hardened Docker), brokers MCP tools and `provcat-ro` demand paging, and records hashed evidence events.
+- **provevi** stores, reads and checks the evidence of runs. Its command is `prove`. Its SQLite store (Schema v9) answers questions across runs, projects, apps, profiles, sessions and surfaces. It runs evaluations and pairwise Elo rankings, applies a telemetry policy, serves live feeds, verifies local folders or catalog bundles, and copies runs to MLflow. [What provevi does](provevi-features.md) shows it with examples, and [its tour](provevi-tour.md) runs them. [The design](provevi-design.md) and [the plan](provevi-plan.md) say what comes next.
+- **provui** is the unified control-plane API and React web UI. Its command is `provu`. It authenticates users, enforces broker permissions, manages catalog nouns, runs isolated jobs, streams live Server-Sent Events and serves the Evidence Workspace and Eval Workbench. Read [provui](provui.md).
+- **provclient** is the thin `httpx`-only Python SDK (`PlatformClient` and `AsyncPlatformClient`) that lets external web applications and CLI tools call `provui` without importing internal MahaCata packages. Read [External app integration](app-integration.md).
 
-provrun depends on provevi and provcat, and provevi depends on provcat. provcat depends on neither. [What MahaCata does](overview.md) follows one file through all three.
+provrun depends on provevi and provcat, provevi depends on provcat, and provui depends on provcat, provevi and provrun. provcat and provclient depend on none of the other MahaCata packages. [What MahaCata does](overview.md) follows one file through the core pipeline.
 
 ## Start here
 
 | To do this | Read |
 |---|---|
-| Learn the three packages together, by running an agent on a report and checking what it did | [The tutorial](tutorial.md) |
+| Learn the three core packages together, by running an agent on a report and checking what it did | [The tutorial](tutorial.md) |
+| Look up every logical URI scheme, segment rule, store driver and selector | [Nouns and URIs](nouns-and-uris.md) |
 | Learn provcat alone, step by step | [The provcat tutorial](provcat-tutorial.md) |
 | Learn provrun alone, step by step | [The provrun tutorial](provrun-tutorial.md) |
 | Learn provevi alone, step by step | [The provevi tutorial](provevi-tutorial.md) |
-| See how the three packages work together, with one example from each | [What MahaCata does](overview.md) |
+| See how the packages work together, with one example from each | [What MahaCata does](overview.md) |
+| Run the web control plane and Eval Workbench (`provu`) | [provui](provui.md) |
+| Connect an external web app or CLI through `provclient` | [External app integration](app-integration.md) |
+| Walk through an end-to-end financial analysis evaluation and sweep | [Financial analysis tutorial](financial-analysis-tutorial.md) and [walkthrough](financial-analysis-walkthrough.md) |
+| Run isolated `code+pkg://` workers (`bwrap` and Docker), `BrokerGateway` MCP and `provcat-ro` demand paging | [Sandbox and MCP tour](sandbox-mcp-tour.md) |
+| Walk through the Benefits Navigator staging app and its v1-to-v2 migration | [Benefits Navigator tour](benefits-navigator-tour.md) and [migration tour](benefits-migration-tour.md) |
 | See what provcat does, with examples | [What provcat does](provcat-features.md) |
 | Run provcat on your own machine, step by step | [A runnable tour of provcat](tour.md) |
 | See what provrun does, with examples | [What provrun does](provrun-features.md) |
@@ -46,7 +54,7 @@ provrun depends on provevi and provcat, and provevi depends on provcat. provcat 
 
 ## Install
 
-You need Python 3.13 and [uv](https://docs.astral.sh/uv/). provcat, provrun and provevi are not on PyPI, so clone the repository:
+You need Python 3.13 and [uv](https://docs.astral.sh/uv/). The workspace packages are not on PyPI, so clone the repository:
 
 ```
 git clone https://github.com/rahuldave/MahaCata
@@ -54,6 +62,8 @@ cd MahaCata
 uv sync
 uv run provc --help
 uv run provr --help
+uv run prove --help
+uv run provu --help
 ```
 
 ## This site

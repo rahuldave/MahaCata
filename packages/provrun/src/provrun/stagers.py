@@ -162,7 +162,7 @@ class Stager(ABC):
 
 
 class LocalBindStager(Stager):
-    """Copies granted input and skill snapshots read-only into bind-mountable run folders."""
+    """Stages read-only input, skill, context-pack, paged and tools_bin mounts plus writable workspace folders."""
 
     def _stage_into(
         self,

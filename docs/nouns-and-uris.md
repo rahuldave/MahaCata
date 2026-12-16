@@ -49,6 +49,7 @@ Five rules keep the hierarchy consistent across CLIs, Python APIs, and the web U
 | Skill bundle | `skill://org/domain/env/project/<name>` | 5+ | Catalog folder (`SKILL.md` + files) | `local:///skills/{org}/{domain}/{env}/{project}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Reference answer | `answer://org/domain/env/project/<path>` | 5+ | Catalog file | `local:///answers/{org}/{domain}/{env}/{project}/{path}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Governance profile | `profile://org/domain/env/name` | 4 | Catalog folder (`profile.yaml`) | `local:///profiles/{org}/{domain}/{env}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| MCP service | `mcp://org/domain/env/name` | 4 | Catalog folder (`mcp.yaml`) | `local:///mcps/{org}/{domain}/{env}/{name}` or `lakefs-{org}://{org}-ml-{domain}/{env}/mcps/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Code package | `code+pkg://org/domain/env/name` | 4 | Catalog folder (`code.yaml`) | `local:///code/{org}/{domain}/{env}/{name}` or `lakefs-{org}://{org}-ml-{domain}/{env}/code/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Code path | `code://org/repo/env/<path>` | 3+ | Remote Git / Hub repo | `github://{org}/{repo}/{path}?at=branch:{env}` or `hf://models/...` | `github`, `hf` (read-only) |
 
@@ -79,7 +80,7 @@ Run `provc resolve URI` to print every resolution step for any logical URI in yo
 | `az` | `az://container/blob` | `?at=version:` and `?at=commit:` via `.provcat/` | Azure credentials / account URL | Versioned Azure Blob containers |
 | `lakefs` | `lakefs://repo/ref/path` | `?at=branch:`, `tag:`, `commit:`, `ts:` | S3 gateway + lakeFS REST API keys | Multi-tenant versioned data and ML repos |
 | `github` | `github://owner/repo/path` | `?at=branch:`, `tag:`, `commit:`, `ts:` | `GITHUB_TOKEN` / `GH_TOKEN` / `gh auth` | Read-only source code |
-| `hf` | `hf://models\|datasets\|spaces/owner/repo/path` | `?at=branch:`, `tag:`, `commit:` | `HF_TOKEN` / `hf auth` | Read-only Hub weights and datasets |
+| `hf` | `hf://models\|datasets\|spaces/owner/repo/path` | `?at=branch:`, `tag:`, `commit:`, `ts:` | `HF_TOKEN` / `hf auth` | Read-only Hub weights and datasets |
 | SQLite store | `sqlite:///path/evidence.db` | Append-only hash-chained rows | Local SQLite path | Evidence index and evaluation store (`prove`, `provr`, `provui`) |
 
 ## Selectors (`?at=...`)
@@ -91,4 +92,4 @@ Run `provc resolve URI` to print every resolution step for any logical URI in yo
 | `?at=branch:<name>` | Moving branch head | `lakefs`, `github`, `hf`, bucket schemes with `{ref}` |
 | `?at=tag:<name>` | Named immutable tag | `lakefs`, `github`, `hf` |
 | `?at=stage:<name>` | Alias defined in `stages:` (for example `production`) | Any logical scheme via `provcat` resolver |
-| `?at=ts:<iso8601>` | Commit at or before a UTC timestamp | `lakefs`, `github` |
+| `?at=ts:<iso8601>` | Commit at or before a UTC timestamp | `lakefs`, `github`, `hf` |

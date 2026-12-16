@@ -134,6 +134,10 @@ Inside `bwrap --unshare-net`, `worker_v2.py` reads `members.csv` from `/input/`,
 
 Run the comparison helper against `evidence.db` to inspect the exact difference between the `v1` and `v2` runs:
 
+```bash
+uv run python tours/benefits-migration/tour_steps.py compare /tmp/mahacata-benefits-migration
+```
+
 ```json
 {
   "rerun_v2_inputs": [

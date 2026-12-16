@@ -1881,7 +1881,7 @@ def main(
 
     # rerun-spec
     rr = sub.add_parser("rerun-spec", help="output a runnable run.yaml reconstructed from a past run")
-    rr.add_argument("run_id", metavar="RUN_ID", help="recorded run ID or run folder path")
+    rr.add_argument("run_id", metavar="RUN_ID", help="recorded run ID (or run folder path with FileStore)")
     _add_store_runs_overrides(rr)
     rr.add_argument("--json", action="store_true", help="output JSON instead of YAML")
     rr.set_defaults(fn=cmd_rerun_spec)
@@ -1919,7 +1919,13 @@ def main(
         help="serving endpoint kind (direct, openai_compatible, azure_foundry, bedrock, vertex)",
     )
     md_wr.add_argument("--base-url", help="serving endpoint http(s) base URL")
-    md_wr.add_argument("--credential-ref", help="credential reference (env:VAR, vault:KEY, or role:ARN)")
+    md_wr.add_argument(
+        "--credential-ref",
+        help=(
+            "credential reference (env:VAR, local-vault:KEY, azure-kv:VAULT/SECRET, "
+            "or auth-file:PATH; vault:/role: reserved)"
+        ),
+    )
     md_wr.add_argument("--allowed-env", action="append", help="permitted environment name (repeatable)")
     md_wr.add_argument("--json", action="store_true", help="output JSON")
     md_wr.set_defaults(fn=cmd_model)

@@ -23,12 +23,12 @@ Every sandbox runtime (`bwrap`, local Docker, and remote VM container) presents 
 
 | Path inside sandbox | Mode | Backing store | Bundled on exit? | Purpose |
 |---|---|---|---|---|
-| `/input/<name>` | `:ro` (`0o555`/`0o444`) | Node cache CoW projection of pinned `data://` / `run://` / `prompt://` URIs | No (digests recorded in `manifest.json`) | Declared immutable inputs plus `/input/_request.json` (`_request.json` reserved in `_validate_stage_names()`) |
+| `/input/<name>` | `:ro` (`0o555`/`0o444`) | Node cache CoW projection of pinned `data://` / `run://` / `prompt://` URIs | No (digests recorded in `events.jsonl`) | Declared immutable inputs plus `/input/_request.json` (`_request.json` reserved in `_validate_stage_names()`) |
 | `/paged/<digest>` | `:ro` (separate mountpoint from `/input`) | Host-writable sibling directory populated on demand when agent invokes `provcat.stage` and bind-mounted `:ro` into the sandbox | No (each page-in recorded as `input_staged`) | Lazy demand-paged catalog artifacts (kept outside `/input` so `/input`'s `0o555` `tree_digest` stays immutable) |
-| `/skills/<name>` | `:ro` (`0o555`/`0o444`) | Node cache CoW projection of pinned `skill://` folders | No (digests recorded in `manifest.json`) | Versioned skill bundles (`SKILL.md` and scripts) |
-| `/context/packs/<name>` | `:ro` (`0o555`/`0o444`) | Node cache CoW projection of pinned context packs or read-only prior trace sets | No (digests recorded in `manifest.json`) | Curated file-based context packs |
+| `/skills/<name>` | `:ro` (`0o555`/`0o444`) | Node cache CoW projection of pinned `skill://` folders | No (digests recorded in `events.jsonl`) | Versioned skill bundles (`SKILL.md` and scripts) |
+| `/context/packs/<name>` | `:ro` (`0o555`/`0o444`) | Node cache CoW projection of pinned context packs or read-only prior trace sets | No (digests recorded in `events.jsonl`) | Curated file-based context packs |
 | `/tools/bin` | `:ro` | Optional thin CLI helpers (`mcp-call`) | No | Lets `bash`-first agents invoke Broker MCP tools and pipe to `jq` / `grep` |
-| `/workspace` | `:rw` (optional) | Per-run CoW overlay over pinned repo or `code+pkg://` tree | No (explicit diff/patch + outputs copied to `/output`) | Mutable coding workspace for freeform harnesses (`claude -p`, `codex`); symlinks allowed inside `/workspace` |
+| `/workspace` | `:rw` (optional) | Per-run CoW copy or overlay over pinned repo or `code+pkg://` tree (kernel `mount -t overlay` requires host `CAP_SYS_ADMIN`; rootless Linux and macOS use copy-on-write / file copy) | No (explicit diff/patch + outputs copied to `/output`) | Mutable coding workspace for freeform harnesses (`claude -p`, `codex`); symlinks allowed inside `/workspace` |
 | `/output` | `:rw` | Per-run host directory | **Yes** (sealed into `run://` bundle) | Final artifacts (`/output/response.json`, `/output/response.txt`, exported reports/patches); symlinks remain forbidden by `Outputter.collect()` |
 | `/scratch` | `:rw` | Ephemeral per-run tmpfs or host dir | No (discarded after exit) | Temporary intermediate files, filtered MCP results, scratch scripts |
 

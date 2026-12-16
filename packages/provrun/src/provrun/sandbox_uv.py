@@ -6,14 +6,16 @@ contract:
 - Caches third-party dependencies per ``<python_abi>-<lockfile_sha256>`` with
   ``uv sync --frozen --no-install-project`` so two code commits sharing one
   ``uv.lock`` never collide via editable ``.pth`` files.
-- On Linux, launches ``bwrap`` with literal ``/input`` (``:ro``), ``/skills``
-  (``:ro``), ``/code`` (``:ro``), ``/output`` (``:rw``), ``/scratch`` (``:rw``),
-  ``--unshare-user``, ``--unshare-net``, ``--unshare-pid``, ``--die-with-parent``
-  and ``--clearenv``.
+- On Linux, launches ``bwrap`` with read-only ``/input``, ``/paged``, ``/skills``,
+  ``/context/packs``, ``/tools/bin`` and ``/code`` mounts plus writable
+  ``/workspace``, ``/output`` and ``/scratch`` mounts. It binds an optional
+  ``/run/mahacata/broker.sock`` socket and passes ``--unshare-user``,
+  ``--unshare-net``, ``--unshare-pid``, ``--die-with-parent`` and ``--clearenv``.
 - On macOS, launches ``sandbox-exec`` with a generated Seatbelt profile denying
-  network access, restricting file reads to macOS system roots, Python/venv
-  prefixes, allowed worker folders, and ``events.ndjson``, and restricting file
-  writes to ``output``, ``scratch``, ``events.ndjson``, and ``/dev/null``.
+  network access except an optional literal host Broker Gateway Unix socket.
+  It restricts file reads to system roots, Python/venv prefixes, approved host
+  worker folders and ``events.ndjson``, and limits writes to ``workspace``,
+  ``output``, ``scratch``, ``events.ndjson`` and ``/dev/null``.
 """
 
 from __future__ import annotations

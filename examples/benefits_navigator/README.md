@@ -4,7 +4,7 @@ Benefits Navigator is a reference external web application built on MahaCata.
 
 Every browser submission runs through a stateless FastAPI web adapter (`benefits_navigator.web`) that calls `provui` exclusively over HTTP and Server-Sent Events using `provclient.AsyncPlatformClient`. The web adapter has no local database and never imports `provcat`, `provevi`, `provrun` or `provui`.
 
-Each interaction runs the deterministic `benefits_v1` workflow in `staging` (`strict` evidence mode), records hash-chained `tool_called` steps under `experiment://acme/benefits/staging/navigator/online-staging`, commits an immutable `run://` bundle and verifies it with `verify_run(require_bundle=True)`.
+Each interaction runs an isolated cataloged `code+pkg://` workflow in `staging` (`strict` evidence mode). v1 runs `code+pkg://acme/benefits/staging/benefits-v1`, while v2 runs `code+pkg://acme/benefits/staging/benefits-v2` with `provcat-ro` demand paging and brokered `mcp://acme/benefits/staging/provider-lookup`. Every run records hash-chained `tool_called` steps under `experiment://acme/benefits/staging/navigator/online-staging`, commits an immutable `run://` bundle and verifies it with `verify_run(require_bundle=True)`. A port-free CLI (`uv run python -m benefits_navigator.cli`) also supports `--mode api` (`provclient.PlatformClient`, `surface="cli"`) and `--mode direct`.
 
 ## Quick start
 
@@ -40,4 +40,4 @@ Each interaction runs the deterministic `benefits_v1` workflow in `staging` (`st
 
 ## Walkthrough
 
-Read [Benefits Navigator app tour](../../docs/benefits-navigator-tour.md) for a step-by-step visual guide with live screenshots of the app, canary routing, governance enforcement and `provui` audit views. See [External app integration](../../docs/app-integration.md) for the platform contract.
+Read [Benefits Navigator app tour](../../docs/benefits-navigator-tour.md) for a step-by-step visual guide with live screenshots of the app, canary routing, governance enforcement and `provui` audit views, and [Benefits Navigator migration tour](../../docs/benefits-migration-tour.md) for the v1-to-v2 migration and port-free CLI. See [External app integration](../../docs/app-integration.md) for the platform contract.

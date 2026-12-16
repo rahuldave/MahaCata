@@ -2,6 +2,8 @@
 
 ## Summary
 
+> **Implementation status.** Sections 1 and 2 below record the original pre-Phase-0 audit that motivated this spec. The single-store invariant, `Orchestrator(ABC)`, `ExecutionStore(ABC)` (`executions.db`), `LocalProcessOrchestrator`, `LocalDockerOrchestrator`, `SecretsManager`, `ResourceBroker`, `ProfilePolicy`, and `LocalBindStager` in Section 3 are now built on `main`. Multi-container Compose and remote orchestrators remain deferred.
+
 This document audits `provcat`, `provrun`, `provevi`, and `provui`, and specifies an `Orchestrator` control plane inside `provrun`. The core idea is to introduce `Orchestrator` first and refactor current local runs and `provui`'s `JobSupervisor` onto `LocalProcessOrchestrator` before adding any Docker code. Once every local run, DAG sweep, and judge pass flows through `Orchestrator`, containerized execution plugs in cleanly in two stages. First comes a single local Docker container for the whole flow, and second comes multi-container Docker Compose per-node DAG execution. The same `Orchestrator` contract also acts as the tracking and control seam for future remote orchestrators such as Kubernetes Jobs, Argo, Azure Container Apps, or cloud orbs.
 
 The existing codebase provides four strong foundations. Those foundations are immutable `provcat` pinning and `tree_digest` snapshots, the `/input`, `/output`, `/scratch`, and `/skills` layout in `RunSpec`, the async `Backend`/`RunHandle` interface, and `DagRunExecutor`'s child-run lineage model. Six architectural gaps block safe containerized execution and unified tracking today. First, `provrun` has no `Orchestrator` seam, leaving `JobSupervisor` trapped inside `provui`. Second, `profile.yaml` enforcement is passive, catalog reads happen before `Broker`, and store drivers and workers use ambient credentials. Third, `Stager` and `EvidenceRecorder` are host-path and in-process coupled, and DAG handoff is sequential and single-file.
@@ -58,7 +60,7 @@ Every piece of durable state has exactly one owning package and store:
 | Store | Owner | Purpose |
 |---|---|---|
 | `provcat.yaml` / `etcd://` and `LocalCache` | `provcat` (`provc`) | Catalog config (`stores`, `schemes`, `entries`, `stages`, `projects`), cache, and committed manifests (`model://`, `agent://`, `profile://`, `prompt://`, `experiment://`, `mcp://`, `answer://`, `saved_filters`) |
-| `evidence.db` and `<runs_root>/<run_id>/` | `provevi` (`prove`) | Immutable hash-chained run evidence, payloads, assessments and pairwise votes (Schema v7; `apps:` lives in `provcat` config) |
+| `evidence.db` and `<runs_root>/<run_id>/` | `provevi` (`prove`) | Immutable hash-chained run evidence, payloads, assessments and pairwise votes (Schema v9; `apps:` lives in `provcat` config) |
 | `executions.db` and `<work_dir>/<execution_id>/` | `provrun` (`provr`) | Single mutable execution registry (`provrun_executions`), worker event logs, and outputs for both CLI and web runs |
 | Encrypted secrets vault (`PROVRUN_VAULT_PATH`) | `provrun` (`provr`) | Host-side encrypted `local-vault:` credentials |
 | Users file (`PROVUI_USERS_FILE`) | `provui` (`provu`) | Web-only login credentials and session signing |
@@ -66,7 +68,7 @@ Every piece of durable state has exactly one owning package and store:
 Four consequences follow directly from this rule:
 
 1. **Delete `jobs.db` and `/api/v1/jobs*`.** `provui` keeps no `provui_jobs` table, no `JobStore`, no `PROVUI_JOBS_DB`, and no `job-*` IDs. Both `provr` and `provui` submit, list, stream, cancel, and reconcile executions in `executions.db` (`PROVEVI_EXECUTIONS_DB`, defaulting to sibling `executions.db` beside `evidence.db`). The web frontend and HTTP API expose only `/api/v1/executions*`.
-2. **Core packages never read `PROVUI_*` variables.** `provevi` and `provrun` read `PROVEVI_STORE` and `PROVEVI_EXECUTIONS_DB` only. `provui` reads those same core variables (with `provu serve --store` and `--executions-db` overrides).
+2. **Core packages never read `PROVUI_*` variables.** `provevi` and `provrun` read `PROVEVI_STORE` and `PROVEVI_EXECUTIONS_DB` only. `provui` reads those same core variables (with `provu serve --evidence-db` and `--executions-db` overrides).
 3. **One execution schema, one SSE streamer, and one redactor.** `ExecutionStore` defines one ID format (`exec-<YYYYMMDDTHHMMSSZ>-<hex8>`), one status enum (`queued`, `running`, `completed`, `failed`, `cancelled`, with no `"error"` alias), and one kind enum (`single_run`, `dag_sweep`, `judge_pass`, `mlflow_copy`, `tour`). All web and CLI runs flow through one serializer (`execution_to_public_dict`), one path redactor, one safe-file confinement check, and one SSE streamer (`_tail_execution_sse`, shared by `/api/v1/executions/{id}/events` and `/api/v1/runs/{run_id}/events`).
 4. **Core owns domain helpers; web delegates.** Logic that `provui` previously copied from CLIs (`rerun-spec` reconstruction, manifest discovery, trace waterfalls, Elo and summary rollups, saved-filter CRUD, and duplicate run-verify endpoints) moves into core `provrun`/`provevi`/`provcat` helpers called directly by `provui`. Legacy 4-segment `apps:` config fallbacks, `InProcessStager`, `EvidenceRecorder.payloads`, and runtime `inspect.signature` version shims are retired rather than maintained.
 

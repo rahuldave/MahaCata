@@ -102,7 +102,7 @@ The orchestrator prepares seven directories and the worker environment variables
 - `/output` (`:rw`) receives final artifacts written by the worker (`/output/response.json` and/or `/output/response.txt` plus any declared output files). Symlinks in `/output` remain forbidden by `Outputter.collect()`.
 - `/scratch` (`:rw`) holds ephemeral temporary files discarded after exit.
 - `/workspace` (`:rw`, optional for code harnesses) holds mutable code checkouts where symlinks such as `.venv`, `node_modules`, and `.git` are allowed. On exit, the harness exports a clean diff/patch or explicit artifact files into `/output`.
-- `PROVRUN_REQUEST_PATH` defaults to `/input/_request.json`, and `PROVRUN_EVENTS_OUT` points to an append-only NDJSON outbox stream or host-monitored pipe. When the profile permits brokered MCP or LLM proxy calls, the orchestrator also injects `PROVRUN_BROKER_URL`, `PROVRUN_BROKER_TOKEN` (a short-lived per-run scoped token), and (for LLM harnesses) `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` pointing at that same broker bridge.
+- `PROVRUN_REQUEST_PATH` defaults to `/input/_request.json`, and `PROVRUN_EVENTS_OUT` points to an append-only regular NDJSON file (`/run/provrun-events/events.ndjson` in `bwrap` and Docker; avoid POSIX FIFOs so open/close ordering never deadlocks). `PYTHONPATH=/code/src:/code` exposes both `src/`-layout and flat packages. When the profile permits brokered MCP or LLM proxy calls, the orchestrator also injects `PROVRUN_BROKER_URL` / `PROVRUN_BROKER_SOCKET`, `PROVRUN_BROKER_TOKEN` (a short-lived per-run scoped token), and (for future LLM harnesses) `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` pointing at that same broker bridge.
 
 ### 4.3 NDJSON outbox events and host verification
 
@@ -125,7 +125,7 @@ Developers need sub-second edit-test loops on custom Python code without losing 
 | Tier | Runtime | Startup | Source Pin | Policy / Strict Mode |
 |---|---|---|---|---|
 | **Local `dev` (Linux)** | Isolated per-app `uv` venv + `bubblewrap` (`bwrap`) | ~15–50 ms | Forge commit + `uv.lock` (or `dirty: true` local dir) | `mode="lenient"` only; `bwrap` mounts literal `/input` `:ro`, `/output` `:rw`, `--unshare-net`, `--unshare-pid`, `--die-with-parent`, `--clearenv` |
-| **Local `dev` (macOS)** | Isolated per-app `uv` venv + `sandbox-exec` (best-effort) | ~20–60 ms | Forge commit + `uv.lock` (or `dirty: true` local dir) | `mode="lenient"` only; path-confined via env vars (no mount namespaces); optional local container for Linux parity |
+| **Local `dev` (macOS)** | Isolated per-app `uv` venv + `sandbox-exec` (Seatbelt) | ~20–60 ms | Forge commit + `uv.lock` (or `dirty: true` local dir) | `mode="lenient"` only; Seatbelt denies network (except optional literal host Broker Gateway Unix socket) and restricts reads/writes to approved host folders; optional local container for Linux parity |
 | **Local `dev-parity`** | `LocalDockerOrchestrator` with source bind-mount into cached deps image | ~0.5–1.5 s | Local dir or forge commit + deps image digest | Tests exact Linux ABI and OCI hardening locally before pushing |
 | **`staging` / `prod`** | `LocalDockerOrchestrator` or remote container runtime | ~0.5–3 s | Mandatory `source.commit` + `image@sha256:...` | Mandatory `mode="strict"`; `local_uv` and `code_dirty: true` rejected at preflight |
 
@@ -249,9 +249,9 @@ The main machine runs the Uber Control Plane (`provui` + `provrun` orchestrator 
                                              └────────────────────────────────┘
 ```
 
-### 8.1 Control Plane HTTP contract
+### 8.1 Control Plane HTTP contract (deferred to Step 3 / remote workers)
 
-Trusted host-side orchestrator runners and remote VM worker shims (never untrusted agent containers) talk to the main machine over one authenticated HTTPS/mTLS control plane API.
+Trusted host-side orchestrator runners and remote VM worker shims (never untrusted agent containers) will talk to the main machine over one authenticated HTTPS/mTLS control plane API (including `HttpExecutionStore` claim and status routes alongside the endpoints below).
 
 - `POST /api/v1/internal/executions/{execution_id}/heartbeat` sends liveness, state transitions, and container ID registration for crash reconciliation.
 - `POST /api/v1/internal/executions/{execution_id}/events` ingests batched NDJSON outbox events into `TraceImporter` and `EvidenceRecorder` instead of direct SQLite writes from remote hosts.

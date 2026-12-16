@@ -106,6 +106,8 @@ On any scheme, a selector that nothing uses is refused, so a read never gets the
 
 External MCP servers, Agent-as-MCP exports, and built-in broker MCP services register under `mcp://org/domain/env/name` folders holding an `mcp.yaml` manifest (`api_version: provcat.mcp/v1`). Use `parse_mcp_manifest`, `read_mcp`, `write_mcp`, and `list_mcps` in `provcat.mcp` to validate, commit, read, and discover `external_mcp`, `agent_mcp`, and `builtin_mcp` manifests without embedding raw secrets. Isolated workflow workers call brokered tools through `/tools/bin/mcp-call`; `PydanticAIBackend` exposes them directly as a native PydanticAI toolset via `broker_gateway_toolset` in `provrun.backends.pydantic_ai`.
 
+Isolated workflow packages register under `code+pkg://org/domain/env/name` folders holding a `code.yaml` manifest (`api_version: provrun.code/v1`). They pin the source repository, commit SHA, entrypoint, runtime (`runtime.local_uv` with `sandbox: bwrap`, `sandbox_exec` or `none`, and/or `runtime.container`), lockfile or container image digest, and attestation mode. See [Nouns and URIs](nouns-and-uris.md) for the complete table of logical URI schemes and segment rules.
+
 ## Stores
 
 A store is a named instance of a driver. Every driver reads. All but `github` and `hf` also write, as [the design](design.md#writes) explains. The stores `file`, `s3`, `github`, `gs`, `az` and `hf` exist without configuration. So a logical scheme cannot use one of those six names. The configuration can add more, for example a store `lakefs` that uses the `lakefs` driver with the lakeFS endpoint.
