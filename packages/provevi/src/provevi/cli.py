@@ -1030,7 +1030,9 @@ def main(
     prof_write.set_defaults(fn=cmd_profile_write)
 
     # agents & agent show|diff
-    sub.add_parser("agents", help="list the agent classes of the runs").set_defaults(fn=cmd_agents)
+    ag_ls = sub.add_parser("agents", help="list the agent classes of the runs")
+    _add_store_override(ag_ls)
+    ag_ls.set_defaults(fn=cmd_agents)
     g = sub.add_parser("agent", help="show or diff observed versions of an agent class")
     gs = g.add_subparsers(dest="what", required=True)
     gshow = gs.add_parser("show", help="show an agent class's versions and their runs")
@@ -1048,9 +1050,11 @@ def main(
     # access, show, telemetry, policy
     a = sub.add_parser("access", help="print the grants and refusals of a run")
     a.add_argument("run")
+    _add_store_override(a)
     a.set_defaults(fn=cmd_access)
     s = sub.add_parser("show", help="print the events of a run")
     s.add_argument("run")
+    _add_store_override(s)
     s.set_defaults(fn=cmd_show)
     t = sub.add_parser(
         "telemetry", help="print what the telemetry policy blocked in a run, and the problems the run found"
@@ -1101,6 +1105,7 @@ def main(
     asmt_add.add_argument("--scale-min", type=float, help="optional numeric scale minimum")
     asmt_add.add_argument("--scale-max", type=float, help="optional numeric scale maximum")
     asmt_add.add_argument("--rubric", help="optional rubric description stored in assessment metadata")
+    _add_store_override(asmt_add)
     asmt_add.add_argument("--json", action="store_true", help="print JSON output")
     asmt_add.set_defaults(fn=cmd_assess_add)
     asmt_list = asmt_sub.add_parser("list", help="list recorded assessments")
@@ -1110,10 +1115,12 @@ def main(
     asmt_list.add_argument("--name", help="filter by metric name")
     asmt_list.add_argument("--source", choices=["human", "judge", "code", "imported"], help="filter by source")
     asmt_list.add_argument("--experiment", metavar="URI", help="filter by experiment URI")
+    _add_store_override(asmt_list)
     asmt_list.add_argument("--json", action="store_true", help="print JSON output")
     asmt_list.set_defaults(fn=cmd_assess_list)
     asmt_del = asmt_sub.add_parser("delete", help="delete one assessment by ID")
     asmt_del.add_argument("id", help="assessment ID to remove")
+    _add_store_override(asmt_del)
     asmt_del.add_argument("--json", action="store_true", help="print JSON output")
     asmt_del.set_defaults(fn=cmd_assess_delete)
 
@@ -1128,12 +1135,14 @@ def main(
     pw_add.add_argument("--question", required=True, help="question key shared by both candidate runs")
     pw_add.add_argument("--rationale", help="optional vote rationale")
     pw_add.add_argument("--created-by", help="voter identity")
+    _add_store_override(pw_add)
     pw_add.add_argument("--json", action="store_true", help="print JSON output")
     pw_add.set_defaults(fn=cmd_pairwise_add)
     pw_list = pw_sub.add_parser("list", help="list pairwise votes")
     pw_list.add_argument("--experiment", metavar="URI", help="filter by experiment URI")
     pw_list.add_argument("--question", help="filter by question key")
     pw_list.add_argument("--run", help="filter to votes involving this run ID")
+    _add_store_override(pw_list)
     pw_list.add_argument("--json", action="store_true", help="print JSON output")
     pw_list.set_defaults(fn=cmd_pairwise_list)
 
@@ -1141,6 +1150,7 @@ def main(
     el = sub.add_parser("elo", help="rank agents, models or runs by Elo rating from pairwise votes")
     el.add_argument("--experiment", metavar="URI", help="filter votes by experiment URI")
     el.add_argument("--group-by", choices=["agent", "model", "run"], default="agent", help="rating grouping")
+    _add_store_override(el)
     el.add_argument("--json", action="store_true", help="print JSON output")
     el.set_defaults(fn=cmd_elo)
 
@@ -1151,6 +1161,7 @@ def main(
     sm.add_argument("--project", "--app", dest="app", metavar="URI", help="filter by project or application URI")
     sm.add_argument("--experiment", metavar="URI", help="filter by experiment URI")
     sm.add_argument("--actor", help="filter by actor")
+    _add_store_override(sm)
     sm.add_argument("--json", action="store_true", help="print JSON output")
     sm.set_defaults(fn=cmd_summary)
 

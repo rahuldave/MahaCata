@@ -137,6 +137,7 @@ class CatalogTransaction(Transaction):
         self.message = message
         self.metadata = metadata
         self.committed_uri: str | None = None
+        self._started_unentered: bool = False
 
     def __call__(
         self,
@@ -146,11 +147,24 @@ class CatalogTransaction(Transaction):
         metadata: dict[str, str] | None = None,  # Optional commit metadata key-value pairs
     ) -> CatalogTransaction:  # Configured transaction context manager
         """Configure a transaction that optionally commits a folder on clean exit."""
+        if self.fs._intrans:
+            raise UriError("nested catalog transactions are not supported")
         if commit_folder is not None and not message:
             raise UriError(f"{commit_folder}: a transactional commit needs a message")
         txn = CatalogTransaction(self.fs, commit_folder=commit_folder, message=message, metadata=metadata)
         self.fs._transaction = txn
         return txn
+
+    def start(self) -> None:
+        """Start the transaction, refusing nested transactions."""
+        if self.fs is None:
+            raise UriError("nested catalog transactions are not supported")
+        if self.fs._intrans:
+            if self._started_unentered and self.fs._transaction is self:
+                self._started_unentered = False
+                return
+            raise UriError("nested catalog transactions are not supported")
+        super().start()
 
     def complete(
         self,
@@ -195,6 +209,14 @@ class CatalogFileSystem(AbstractFileSystem):
 
             catalog = Catalog.open()
         self.catalog = catalog
+
+    def start_transaction(self) -> CatalogTransaction:  # Active write transaction context manager
+        """Begin a write transaction, refusing nested transactions."""
+        if self._intrans:
+            raise UriError("nested catalog transactions are not supported")
+        txn = super().start_transaction()
+        txn._started_unentered = True
+        return txn
 
     @classmethod
     def over(
@@ -466,6 +488,8 @@ class CatalogFileSystem(AbstractFileSystem):
         ):
             u = parse(self._strip_protocol(str(rpath)))
             try:
+                if not recursive and not self.catalog.offline and self.catalog.stat(u).kind == "folder":
+                    return
                 fetched = self.catalog.fetch(u)
             except NotFound as e:
                 raise _missing(e) from e

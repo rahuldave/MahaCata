@@ -74,9 +74,12 @@ class S3Store(ObjectStore):
             import botocore.session
 
             creds = self._provided_credentials()
-            access_key = creds.get("AWS_ACCESS_KEY_ID") or creds.get("aws_access_key_id")
-            secret_key = creds.get("AWS_SECRET_ACCESS_KEY") or creds.get("aws_secret_access_key")
-            session_token = creds.get("AWS_SESSION_TOKEN") or creds.get("aws_session_token")
+            raw_ak = creds.get("AWS_ACCESS_KEY_ID") or creds.get("aws_access_key_id")
+            raw_sk = creds.get("AWS_SECRET_ACCESS_KEY") or creds.get("aws_secret_access_key")
+            raw_st = creds.get("AWS_SESSION_TOKEN") or creds.get("aws_session_token")
+            access_key = str(raw_ak).strip() if raw_ak is not None else ""
+            secret_key = str(raw_sk).strip() if raw_sk is not None else ""
+            session_token = str(raw_st).strip() if raw_st is not None else ""
             region = (
                 self.options.get("region")
                 or creds.get("AWS_DEFAULT_REGION")
@@ -89,13 +92,15 @@ class S3Store(ObjectStore):
                 session_vars={
                     "profile": (None, None, None, None),
                     "region": (None, None, None, None),
+                    "config_file": (None, None, None, None),
+                    "credentials_file": (None, None, None, None),
                 }
             )
             return boto3.session.Session(
-                aws_access_key_id=str(access_key),
-                aws_secret_access_key=str(secret_key),
-                aws_session_token=str(session_token) if session_token else None,
-                region_name=str(region) if region else "us-east-1",
+                aws_access_key_id=access_key,
+                aws_secret_access_key=secret_key,
+                aws_session_token=session_token or None,
+                region_name=str(region).strip() if region else "us-east-1",
                 botocore_session=bc_session,
             )
         try:

@@ -196,6 +196,9 @@ class NodeBlobCache(Cache):
         if target.is_symlink():
             target.unlink(missing_ok=True)
             return
+        if target.is_dir():
+            with contextlib.suppress(OSError):
+                target.chmod(0o755)
         old_dir = Path(tempfile.mkdtemp(dir=self._tmpdir(), prefix="old-"))
         try:
             os.replace(target, old_dir / "x")
@@ -215,6 +218,8 @@ class NodeBlobCache(Cache):
         digest: str,  # 64-character lowercase hex SHA-256 digest
     ) -> Path:  # Sharded path blobs/sha256/<ab>/<cd>/<digest>
         """Return the sharded blob path for a validated SHA-256 digest."""
+        if not isinstance(digest, str):
+            raise StoreError(f"invalid SHA-256 blob digest {digest!r}")
         clean = digest.strip().lower()
         if not _SHA256_RE.fullmatch(clean):
             raise StoreError(f"invalid SHA-256 blob digest {digest!r}")
@@ -383,7 +388,8 @@ class NodeBlobCache(Cache):
             resolved = p.resolve()
         except OSError:
             return None
-        if not resolved.is_relative_to(self.root) or not resolved.is_dir():
+        allowed_roots = (self.root / NODE_META / "folders", self.root / "store")
+        if not any(resolved.is_relative_to(ar) for ar in allowed_roots) or not resolved.is_dir():
             return None
         return resolved
 
@@ -653,11 +659,40 @@ class NodeBlobCache(Cache):
                 assert_distinct_inodes(blob, staged)
             else:
                 staged.mkdir(parents=True, exist_ok=True)
+                dir_parts_list: list[tuple[str, ...]] = []
+                seen_dirs: set[tuple[str, ...]] = set()
                 for rel_dir in empty_dirs:
-                    parts = [_check_segment(part) for part in rel_dir.split("/")]
-                    staged.joinpath(*parts).mkdir(parents=True, exist_ok=True)
+                    if not isinstance(rel_dir, str) or not rel_dir or rel_dir.startswith("/") or rel_dir.endswith("/"):
+                        raise StoreError(f"invalid relative directory path {rel_dir!r}")
+                    parts = tuple(_check_segment(part) for part in rel_dir.split("/"))
+                    dir_parts_list.append(parts)
+                    for idx in range(1, len(parts) + 1):
+                        seen_dirs.add(parts[:idx])
+                file_entries: list[tuple[tuple[str, ...], str, str]] = []
+                seen_files: set[tuple[str, ...]] = set()
                 for rel_path, blob_sha in file_list:
-                    parts = [_check_segment(part) for part in rel_path.split("/")]
+                    if (
+                        not isinstance(rel_path, str)
+                        or not rel_path
+                        or rel_path.startswith("/")
+                        or rel_path.endswith("/")
+                    ):
+                        raise StoreError(f"invalid relative file path {rel_path!r}")
+                    parts = tuple(_check_segment(part) for part in rel_path.split("/"))
+                    if parts in seen_files:
+                        raise StoreError(f"duplicate file path {rel_path!r} in snapshot {name!r}")
+                    if parts in seen_dirs:
+                        raise StoreError(f"path collision between file and folder at {rel_path!r}")
+                    for idx in range(1, len(parts)):
+                        prefix = parts[:idx]
+                        if prefix in seen_files:
+                            raise StoreError(f"path collision between file and folder at {'/'.join(prefix)!r}")
+                        seen_dirs.add(prefix)
+                    seen_files.add(parts)
+                    file_entries.append((parts, rel_path, blob_sha))
+                for parts in dir_parts_list:
+                    staged.joinpath(*parts).mkdir(parents=True, exist_ok=True)
+                for parts, rel_path, blob_sha in file_entries:
                     blob = self.get_blob(blob_sha)
                     if blob is None:
                         raise StoreError(f"missing or corrupt blob {blob_sha} for {rel_path!r}")

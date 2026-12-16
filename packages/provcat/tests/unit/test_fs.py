@@ -115,7 +115,8 @@ def test_a_read_keeps_the_version_of_its_open(tmp_path):
     MovingStore.head = "v2"
     assert f.read() == b"one" and f.pinned.selector == Selector("commit", "v1")
     f.close()
-    assert c.open_file("m:///x").read() == b"two"
+    with c.open_file("m:///x") as f2:
+        assert f2.read() == b"two"
 
 
 def test_a_folder_or_a_bad_mode_is_refused(cat):

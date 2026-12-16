@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .errors import EvidenceError
+from .errors import EvidenceError, ProveviError
 from .events import EvidenceEvent, sha256_bytes
 
 __all__ = [
@@ -321,6 +321,8 @@ def read_bundle_file(
         raise EvidenceError(f"invalid relative bundle path {rel_path!r}")
     try:
         target = parse(pinned_bundle)
+        if target.selector is None:
+            raise EvidenceError(f"bundle URI {pinned_bundle!r} is not pinned; expected ?at= selector")
         for seg in parts:
             target = target.child(seg)
     except ProvcatError as e:
@@ -329,7 +331,7 @@ def read_bundle_file(
     try:
         with fs.open(str(target), "rb") as f:
             return f.read()
-    except (FileNotFoundError, NotFound):
+    except (FileNotFoundError, IsADirectoryError, NotFound):
         return None
 
 
@@ -508,7 +510,10 @@ def verify_run(
         from .store import QueryableEvidenceStore
 
         if pinned is None and isinstance(store, QueryableEvidenceStore):
-            stored = store.run(run_folder.name)
+            try:
+                stored = store.run(run_folder.name)
+            except ProveviError as e:
+                return RunCheck(run_folder.name, problems=[f"cannot read run {run_folder.name} from store: {e}"])
             if isinstance(stored, dict) and isinstance(stored.get("pinned_bundle"), str):
                 pinned = stored["pinned_bundle"]
         if pinned and catalog is not None:

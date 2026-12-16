@@ -266,6 +266,8 @@ class Catalog:
             lambda r: self._driver(r.physical).issue_presigned_read(
                 r.physical, self.cache, expires_seconds=expires_seconds
             ),
+            presigned=True,
+            expires_seconds=expires_seconds,
         )
 
     def issue_presigned_read_for_snapshot(
@@ -281,6 +283,8 @@ class Catalog:
         target_logical = logical
         expected_physical = resolved_base
         if rel_path:
+            if snap.kind == "file":
+                raise StoreError(f"rel_path {rel_path!r} is not allowed for file snapshot {snap.uri}")
             for part in rel_path.split("/"):
                 target_physical = target_physical.child(part)
                 expected_physical = expected_physical.child(part)

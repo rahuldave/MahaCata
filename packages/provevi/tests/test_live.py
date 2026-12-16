@@ -479,7 +479,7 @@ def test_replay_falls_back_to_runs_root_and_pinned_bundle(tmp_path):
         ),
         encoding="utf-8",
     )
-    cat = Catalog(YamlConfig(cfg_path).load())
+    cat = Catalog(YamlConfig(cfg_path).load(), cache_root=tmp_path / "cache")
     bundle_base = f"run://acme/risk/dev/credit/default/{RUN}"
     for f in (moved_runs / RUN).rglob("*"):
         if f.is_file():

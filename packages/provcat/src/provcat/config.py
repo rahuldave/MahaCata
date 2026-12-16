@@ -476,8 +476,19 @@ class YamlConfig(ConfigSource):
         checked = check(cfg, self.location)
         # Validate tenant isolation and section rules before touching disk.
         view(checked, None, self.location)
-        text = yaml.safe_dump(checked, sort_keys=False, allow_unicode=True)
+
+        def _plain(obj: object) -> object:
+            """Recursively convert dict and list subclasses to plain Python containers."""
+            if isinstance(obj, dict):
+                return {k: _plain(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_plain(v) for v in obj]
+            return obj
+
+        text = yaml.safe_dump(_plain(checked), sort_keys=False, allow_unicode=True)
         with self.locked():
+            if self.path.is_symlink():
+                raise ConfigError(f"{self.path}: refusing to overwrite symbolic link config")
             self.path.parent.mkdir(parents=True, exist_ok=True)
             existing_mode: int | None = None
             if self.path.exists():
