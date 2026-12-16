@@ -582,12 +582,14 @@ def resolve_web_route_requirements(
 
 
 def verify_web_route_coverage() -> None:
-    """Startup check confirming every declared SPA route prefix has a broker mapping."""
+    """Startup check confirming every declared SPA route prefix has an explicit broker mapping."""
     for prefix in DECLARED_SPA_PREFIXES:
         path = "/" if not prefix else f"/{prefix}"
         reqs = resolve_web_route_requirements(path)
         if not reqs or not all(a and r for a, r in reqs):  # pragma: no cover - defensive invariant
             raise ConfigError(f"SPA route prefix {path!r} has no PermissionBroker mapping")
+        if prefix and reqs == [("dashboard.read", "*")]:  # pragma: no cover - catches unmapped prefixes
+            raise ConfigError(f"SPA route prefix {path!r} fell through to the default dashboard.read fallback")
 
 
 def _access_denied_html(grant_id: str, policy: str) -> str:

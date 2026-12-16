@@ -277,7 +277,7 @@ export interface DeleteElementResponse {
   grant_id: string;
 }
 
-export interface AppManifest {
+export interface ProjectManifest {
   kind: "agent" | "eval" | "workflow" | "service";
   description: string;
   owner: string;
@@ -289,18 +289,11 @@ export interface AppManifest {
   supports_online: boolean;
 }
 
-export interface AppRecord {
-  uri: string;
-  sha256: string;
-  tenant?: string | null;
-  app: AppManifest;
-}
-
 export interface ProjectRecord {
   uri: string;
   sha256: string;
   tenant?: string | null;
-  project: AppManifest;
+  project: ProjectManifest;
 }
 
 export interface ProjectsListResponse {
@@ -346,29 +339,6 @@ export interface ProjectAppsListResponse {
 
 export interface RegisterTourProjectsResponse {
   registered: ProjectRecord[];
-  count: number;
-  org: string;
-  domain: string;
-  env: string;
-  grant_id: string;
-}
-
-export interface AppsListResponse {
-  configured: boolean;
-  writable?: boolean;
-  apps: AppRecord[];
-  errors?: { uri: string; error: string }[];
-  grant_id: string;
-}
-
-export interface AppShowResponse {
-  app: AppRecord;
-  commits: CatalogCommit[];
-  grant_id: string;
-}
-
-export interface RegisterTourAppsResponse {
-  registered: AppRecord[];
   count: number;
   org: string;
   domain: string;
@@ -449,6 +419,7 @@ export interface ExperimentDetailResponse {
   experiment: {
     id: string;
     uri: string;
+    project?: string | null;
     app: string | null;
     type: string | null;
     first_run: string | null;
@@ -459,6 +430,7 @@ export interface ExperimentDetailResponse {
       description: string;
       inputs: string[];
       metrics: string[];
+      project?: string;
       app?: string;
       type?: string;
     } | null;
@@ -473,6 +445,7 @@ export interface ExperimentCompareResponse {
   experiments: {
     id: string;
     uri: string;
+    project?: string | null;
     app: string | null;
     type: string | null;
     version_count: number;

@@ -46,11 +46,27 @@ export interface WorkflowDagDiagramProps {
 function stripYamlScalar(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return "";
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
-  ) {
-    return trimmed.slice(1, -1).trim();
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) {
+    const quote = trimmed[0];
+    let i = 1;
+    while (i < trimmed.length) {
+      if (quote === '"' && trimmed[i] === "\\" && i + 1 < trimmed.length) {
+        i += 2;
+        continue;
+      }
+      if (quote === "'" && trimmed[i] === "'" && trimmed[i + 1] === "'") {
+        i += 2;
+        continue;
+      }
+      if (trimmed[i] === quote) {
+        const rest = trimmed.slice(i + 1).trim();
+        if (!rest || rest.startsWith("#")) {
+          return trimmed.slice(1, i).trim();
+        }
+        break;
+      }
+      i += 1;
+    }
   }
   const commentIdx = trimmed.indexOf(" #");
   return (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
@@ -65,9 +81,23 @@ function parseInlineYamlList(raw: string): string[] {
     .filter(Boolean);
 }
 
+const MERMAID_RESERVED_IDS = new Set([
+  "end",
+  "subgraph",
+  "graph",
+  "flowchart",
+  "class",
+  "classdef",
+  "style",
+  "click",
+  "default",
+  "linkstyle",
+  "direction",
+]);
+
 function mermaidNodeId(questionId: string): string {
   let safe = questionId.replace(/[^A-Za-z0-9_]/g, "_");
-  if (!safe || /^[0-9]/.test(safe)) {
+  if (!safe || /^[0-9]/.test(safe) || MERMAID_RESERVED_IDS.has(safe.toLowerCase())) {
     safe = `q_${safe}`;
   }
   return safe;
@@ -274,6 +304,7 @@ export function parseSweepDagYaml(yamlText: string): ParsedDagResult {
   let inQuestions = false;
   let questionsIndent = -1;
   let itemIndent = -1;
+  let fieldIndent = -1;
   let blockScalarIndent = -1;
   let current: { id: string; depends_on: string[]; inputs: string[] } | null = null;
   let activeListField: "depends_on" | "inputs" | null = null;
@@ -295,6 +326,7 @@ export function parseSweepDagYaml(yamlText: string): ParsedDagResult {
         inQuestions = true;
         questionsIndent = indent;
         itemIndent = -1;
+        fieldIndent = -1;
         current = null;
         activeListField = null;
       }
@@ -305,6 +337,7 @@ export function parseSweepDagYaml(yamlText: string): ParsedDagResult {
     if (indent <= questionsIndent && !trimmed.startsWith("-")) {
       inQuestions = false;
       current = null;
+      fieldIndent = -1;
       activeListField = null;
       continue;
     }
@@ -331,6 +364,7 @@ export function parseSweepDagYaml(yamlText: string): ParsedDagResult {
     // Start of a new question sequence item.
     if (trimmed.startsWith("-") && (itemIndent < 0 || indent <= itemIndent)) {
       itemIndent = indent;
+      fieldIndent = -1;
       activeListField = null;
       current = { id: "", depends_on: [], inputs: [] };
       rawNodes.push(current);
@@ -351,6 +385,17 @@ export function parseSweepDagYaml(yamlText: string): ParsedDagResult {
     }
 
     if (!current) continue;
+
+    if (fieldIndent < 0 && indent > itemIndent) {
+      fieldIndent = indent;
+    }
+    // Skip deeply nested mappings (such as output_schema.properties.id) that are not top-level question fields.
+    if (fieldIndent >= 0 && indent > fieldIndent) {
+      if (/^[a-zA-Z0-9_]+:\s*[|>][-+]?\s*(#.*)?$/.test(trimmed)) {
+        blockScalarIndent = indent;
+      }
+      continue;
+    }
 
     if (/^[a-zA-Z0-9_]+:\s*[|>][-+]?\s*(#.*)?$/.test(trimmed)) {
       blockScalarIndent = indent;
@@ -473,8 +518,9 @@ const NODE_COLORS: Record<
 };
 
 function truncateLabel(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  return `${text.slice(0, maxChars - 1)}…`;
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return `${chars.slice(0, maxChars - 1).join("")}…`;
 }
 
 export function WorkflowDagDiagram({
@@ -490,7 +536,7 @@ export function WorkflowDagDiagram({
   compact = false,
 }: WorkflowDagDiagramProps) {
   const [viewMode, setViewMode] = useState<"diagram" | "mermaid">("diagram");
-  const [copied, setCopied] = useState(false);
+  const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
   const rawMarkerId = useId();
   const markerId = `dag-arrow-${rawMarkerId.replace(/[^A-Za-z0-9_-]/g, "")}`;
 
@@ -598,10 +644,11 @@ export function WorkflowDagDiagram({
     if (!graph.mermaid) return;
     try {
       await navigator.clipboard.writeText(graph.mermaid);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+      setCopyState("copied");
+      window.setTimeout(() => setCopyState("idle"), 1500);
     } catch {
-      setCopied(false);
+      setCopyState("error");
+      window.setTimeout(() => setCopyState("idle"), 2500);
     }
   };
 
@@ -648,7 +695,7 @@ export function WorkflowDagDiagram({
               onClick={() => void handleCopyMermaid()}
               className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-slate-300 hover:border-indigo-500 hover:text-white"
             >
-              {copied ? "Copied!" : "Copy Mermaid"}
+              {copyState === "copied" ? "Copied!" : copyState === "error" ? "Copy failed" : "Copy Mermaid"}
             </button>
           </div>
         )}

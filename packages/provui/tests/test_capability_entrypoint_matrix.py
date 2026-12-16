@@ -692,7 +692,7 @@ def test_pr2_r1_security_and_policy_regressions(tmp_path: Path, monkeypatch: pyt
                 "bundle_scheme": "file",
             },
         )
-        assert r_j_unconf.status_code == 400
+        assert r_j_unconf.status_code == 403
 
         # Mixed-env (dev + prod) with runtime="none" must fail preflight on prod (strict forbids runtime="none")
         r_j_mixed = client.post(
@@ -751,7 +751,7 @@ def test_pr2_r1_security_and_policy_regressions(tmp_path: Path, monkeypatch: pyt
         )
         assert r_lint_ovr.status_code == 200
 
-        # Unconfined judge reference asset returns 400
+        # Unconfined judge reference asset returns 403
         r_j_unconf_ref = client.post(
             "/api/v1/evals/judges",
             json={
@@ -761,7 +761,7 @@ def test_pr2_r1_security_and_policy_regressions(tmp_path: Path, monkeypatch: pyt
                 "reference_uri": "unrooted:///tmp/ref.txt",
             },
         )
-        assert r_j_unconf_ref.status_code == 400
+        assert r_j_unconf_ref.status_code == 403
 
         # --- R4 MF-2: offline mocked model:// with unset credential_ref works on POST /runs YAML and /sweeps ---
         cred_m_f = tmp_path / "api_cred_model.yaml"
@@ -961,7 +961,7 @@ def test_pr2_r1_security_and_policy_regressions(tmp_path: Path, monkeypatch: pyt
                     "profile_pin": c_pin,
                 },
             ).status_code
-            == 400
+            == 403
         )
         assert (
             c_anc.post(
@@ -976,7 +976,7 @@ def test_pr2_r1_security_and_policy_regressions(tmp_path: Path, monkeypatch: pyt
                     "profile_pin": c_pin,
                 },
             ).status_code
-            == 400
+            == 403
         )
 
     # --- Direct coverage for jobs.py optional fields and worker.py in-process run/sweep/judge branches ---

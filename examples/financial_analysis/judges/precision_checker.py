@@ -11,7 +11,10 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-__all__ = ["evaluate_precision", "infer_report_key", "make_precision_evaluator"]
+__all__ = ["evaluate", "evaluate_precision", "infer_report_key", "make_precision_evaluator"]
+
+_ACME_RE = re.compile(r"\bacme\b", re.IGNORECASE)
+_GLOBEX_RE = re.compile(r"\bglobex\b", re.IGNORECASE)
 
 _REPORT_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
     "acme_annual_report": (
@@ -38,9 +41,8 @@ def infer_report_key(response: str, run_row: dict[str, Any] | None = None) -> st
     """Infer whether a response targets Acme, Globex, or both annual reports."""
     if run_row and isinstance(run_row.get("report_key"), str) and run_row["report_key"]:
         return run_row["report_key"]
-    haystack = response.lower()
-    has_acme = "acme" in haystack
-    has_globex = "globex" in haystack
+    has_acme = bool(_ACME_RE.search(response))
+    has_globex = bool(_GLOBEX_RE.search(response))
     if has_acme and has_globex:
         return "both"
     if has_globex:
@@ -117,3 +119,6 @@ def make_precision_evaluator(
         return score, rationale
 
     return _evaluate
+
+
+evaluate = make_precision_evaluator()

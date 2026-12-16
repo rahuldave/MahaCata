@@ -1291,7 +1291,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                             }
                         },
                     )
-                ).status_code == 400
+                ).status_code == 403
                 assert (
                     await uac.post(
                         "/api/v1/evals/judges",
@@ -1302,7 +1302,7 @@ async def test_web_guard_catalog_first_bundles_inline_redaction_and_new_eval_api
                             "model": "model://acme/eval/dev/openai/bad",
                         },
                     )
-                ).status_code == 400
+                ).status_code == 403
 
             # worker._assert_sweep_confined & _execute_judge_job confinement branch
             import argparse
@@ -1523,7 +1523,9 @@ async def test_scoped_asset_and_deep_link_web_guard(tmp_path: Path) -> None:
         assert (
             await client.get("/projects/acme/risk/prod/rev/prompts/system", headers={"Accept": "text/html"})
         ).status_code == 403
-        assert (await client.get("/apps/acme/risk/prod/rev/skills", headers={"Accept": "text/html"})).status_code == 200
+        assert (
+            await client.get("/projects/acme/risk/prod/rev/skills", headers={"Accept": "text/html"})
+        ).status_code == 200
         # Experiment overview permitted, experiment-scoped skills denied
         assert (
             await client.get("/evaluations/acme/risk/dev/credit/qa/info", headers={"Accept": "text/html"})

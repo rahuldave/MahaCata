@@ -18,6 +18,7 @@ from moto.server import ThreadedMotoServer
 from examples.custom_executors.csv_retriever import CsvRetrieverExecutor, format_csv_text
 from examples.custom_executors.summary_executor import SummaryExecutor
 from examples.financial_analysis.judges.precision_checker import (
+    evaluate,
     evaluate_precision,
     infer_report_key,
     make_precision_evaluator,
@@ -69,9 +70,10 @@ def test_financial_calculator_script_and_tool_registry(capsys) -> None:
         "yoy_growth_pct": 12.0,
         "return_on_assets_pct": 7.9,
     }
-    # Zero denominators and NaN/None inputs never raise ZeroDivisionError.
+    # Zero denominators, NaN/None inputs, and overflowed non-finite ratios never emit inf/NaN.
     assert calc.compute_ratios(revenue=0.0, cogs=10.0, prior_revenue=0.0, total_assets=0.0) == {}
     assert calc.compute_ratios(revenue=float("nan"), cogs=10.0) == {}
+    assert calc.compute_ratios(revenue=1e-308, cogs=-1e308) == {}
 
     # CLI happy and error paths.
     rc_ok = calc.main(["--revenue", "142.3", "--cogs", "89.4", "--prior_revenue", "127.1"])
@@ -129,6 +131,8 @@ def test_precision_checker_judge_and_tutorial_manifests() -> None:
     assert infer_report_key("Globex Corporation reported strong results") == "globex_annual_report"
     assert infer_report_key("Acme Widgets overview") == "acme_annual_report"
     assert infer_report_key("Acme and Globex comparison") == "both"
+    assert infer_report_key("superacme and myglobexCorp") is None
+    assert evaluate("Acme reported $142.28M revenue.", {})[0] == 1.0
     assert (
         infer_report_key("Generic report", {"run_id": "run-1", "experiment_id": "experiment://acme/fin/dev/p/e"})
         is None
@@ -207,6 +211,11 @@ def test_custom_executors_csv_retriever_and_summary_executor(monkeypatch, tmp_pa
     tricky_plain = format_csv_text(tricky_csv, fmt="plain")
     assert tricky_plain.count("\n") == 1
     assert "Line 1 Line 2 Tab" in tricky_plain
+
+    # Header collision: existing extra_1 header is preserved and ragged values use extra_2.
+    collision_csv = "name,extra_1\nAcme,keep_me,ragged_val\n"
+    collision_json = json.loads(format_csv_text(collision_csv, fmt="json"))
+    assert collision_json == [{"name": "Acme", "extra_1": "keep_me", "extra_2": "ragged_val"}]
 
     with pytest.raises(ValueError, match="unsupported CSV format"):
         format_csv_text(csv_text, fmt="xml")
@@ -321,6 +330,119 @@ def test_custom_executors_csv_retriever_and_summary_executor(monkeypatch, tmp_pa
         bad_res = bad_exec.execute_sync()
         assert bad_res.summary_outcome.status != "completed"
         assert bad_res.answer_outcome is None
+
+        # CsvRetrieverExecutor falls back cleanly on unversioned file:// URI and accepts pre-pinned URIs.
+        plain_csv = tmp_path / "plain.csv"
+        plain_csv.write_text("col\nval\n", encoding="utf-8")
+        unver_cfg = tmp_path / "unver.yaml"
+        unver_cfg.write_text(yaml.safe_dump({"stores": {"file": {"driver": "file"}}}), encoding="utf-8")
+        unver_cat = Catalog(YamlConfig(unver_cfg).load())
+        unver_out = CsvRetrieverExecutor(
+            catalog=unver_cat,
+            csv_uri=f"file://{plain_csv}",
+            prompt="Read col.",
+            model="openai/gpt-4o-mini",
+            org="acme",
+            domain="finance",
+            env="dev",
+            actor="analyst@acme.example",
+            runs_root=runs_root,
+            mock_response="val",
+        ).execute_sync()
+        assert unver_out.status == "completed"
+        # MF-5 (R1): pre-selected logical URI keeps logical data:// scheme with pinned selector (never physical URI)
+        # and StoreError from catalog.pin falls back cleanly to original URI.
+        pre_selected_uri = f"{csv_uri}?at=branch:main"
+        pre_pinned_out = CsvRetrieverExecutor(
+            catalog=cat,
+            csv_uri=pre_selected_uri,
+            prompt="Read pinned.",
+            model="openai/gpt-4o-mini",
+            org="acme",
+            domain="finance",
+            env="dev",
+            actor="analyst@acme.example",
+            runs_root=runs_root,
+            store=store,
+            mock_response="ok",
+        ).execute_sync()
+        assert pre_pinned_out.status == "completed"
+        assert store.runs_reading(csv_uri)  # Logical data:// lineage preserved!
+        from provcat import StoreError
+
+        orig_pin = cat.pin
+        monkeypatch.setattr(cat, "pin", lambda _u: (_ for _ in ()).throw(StoreError("unpinnable")))
+        fallback_out = CsvRetrieverExecutor(
+            catalog=cat,
+            csv_uri=csv_uri,
+            prompt="Fallback pin.",
+            model="openai/gpt-4o-mini",
+            org="acme",
+            domain="finance",
+            env="dev",
+            actor="analyst@acme.example",
+            runs_root=runs_root,
+            mock_response="ok",
+        ).execute_sync()
+        assert fallback_out.status == "completed"
+        monkeypatch.setattr(cat, "pin", orig_pin)
+
+        # SummaryExecutor rejects symlinked output/response.txt and handles missing response.txt.
+        import examples.custom_executors.summary_executor as sum_mod
+
+        fake_run_dir = tmp_path / "sym_summary_run"
+        (fake_run_dir / "output").mkdir(parents=True)
+        outside_secret = tmp_path / "outside.txt"
+        outside_secret.write_text("SECRET", encoding="utf-8")
+        (fake_run_dir / "output" / "response.txt").symlink_to(outside_secret)
+
+        async def _fake_sym_run(*_a, **_k):
+            """Return a fake completed RunOutcome whose output/response.txt is a symlink."""
+            return SimpleNamespace(status="completed", folder=fake_run_dir, bundle=None, run_id="r-sym")
+
+        monkeypatch.setattr(sum_mod, "run_agent", _fake_sym_run)
+        with pytest.raises(ValueError, match="symlink"):
+            SummaryExecutor(
+                catalog=cat,
+                input_uri=report_uri,
+                prompt="Q",
+                model="openai/gpt-4o-mini",
+                org="acme",
+                domain="finance",
+                env="dev",
+                actor="analyst@acme.example",
+                runs_root=runs_root,
+            ).execute_sync()
+
+        # Directory at response.txt (non-file) raises ValueError; missing response.txt yields empty summary.
+        (fake_run_dir / "output" / "response.txt").unlink()
+        (fake_run_dir / "output" / "response.txt").mkdir()
+        with pytest.raises(ValueError, match="escapes"):
+            SummaryExecutor(
+                catalog=cat,
+                input_uri=report_uri,
+                prompt="Q",
+                model="openai/gpt-4o-mini",
+                org="acme",
+                domain="finance",
+                env="dev",
+                actor="analyst@acme.example",
+                runs_root=runs_root,
+            ).execute_sync()
+        (fake_run_dir / "output" / "response.txt").rmdir()
+        missing_res = SummaryExecutor(
+            catalog=cat,
+            input_uri=report_uri,
+            prompt="Q",
+            model="openai/gpt-4o-mini",
+            org="acme",
+            domain="finance",
+            env="dev",
+            actor="analyst@acme.example",
+            runs_root=runs_root,
+        ).execute_sync()
+        assert missing_res.summary_text == ""
+        monkeypatch.undo()
 
 
 def test_seed_demo_tutorial_profile_and_workbench_api(monkeypatch, tmp_path: Path) -> None:

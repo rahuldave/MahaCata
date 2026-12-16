@@ -835,26 +835,41 @@ export function RunDetailStepper({
               <button
                 type="button"
                 disabled={savingGrade}
-                onClick={() => {
-                  void Promise.all(
-                    judgeAssessments.map((ja) =>
-                      createEvalAssessment({
-                        target_kind: "run",
-                        target_id: run.run_id,
-                        name: ja.name,
-                        value: ja.value,
-                        rationale: `Agreed with judge (${ja.created_by ?? "judge"})`,
-                        source: "human",
-                      }),
-                    ),
-                  ).then(() => {
+                onClick={async () => {
+                  setSavingGrade(true);
+                  setGradeNotice(null);
+                  try {
+                    await Promise.all(
+                      judgeAssessments.map((ja) =>
+                        createEvalAssessment({
+                          target_kind: "run",
+                          target_id: run.run_id,
+                          name: ja.name,
+                          value: ja.value,
+                          rationale: `Agreed with judge (${ja.created_by ?? "judge"})`,
+                          source: "human",
+                        }),
+                      ),
+                    );
                     setGradeNotice(`Agreed with ${judgeAssessments.length} judge assessments.`);
                     onRefresh();
-                  });
+                  } catch (err) {
+                    if (err instanceof ApiError && err.status === 401) {
+                      onAuthExpired();
+                      return;
+                    }
+                    setGradeNotice(
+                      err instanceof Error ? err.message : "Failed to save bulk judge agreement.",
+                    );
+                  } finally {
+                    setSavingGrade(false);
+                  }
                 }}
-                className="w-full rounded-lg border border-emerald-700/70 bg-emerald-950/40 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50"
+                className="w-full rounded-lg border border-emerald-700/70 bg-emerald-950/40 px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-50"
               >
-                &check; Agree with All Judge Criteria ({judgeAssessments.length})
+                {savingGrade
+                  ? "Saving..."
+                  : `✓ Agree with All Judge Criteria (${judgeAssessments.length})`}
               </button>
             )}
 

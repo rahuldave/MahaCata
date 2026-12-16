@@ -419,7 +419,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                 ).status_code
                 == 400
             )
-            # Unrooted file:// input rejected synchronously with HTTP 400!
+            # Unrooted file:// input rejected synchronously with HTTP 403!
             assert (
                 client.post(
                     "/api/v1/evals/sweeps",
@@ -438,7 +438,7 @@ def test_workbench_demo_eval_api_and_worker_jobs_end_to_end(tmp_path: Path, monk
                         }
                     },
                 ).status_code
-                == 400
+                == 403
             )
 
             sweep_yaml = yaml.safe_dump(

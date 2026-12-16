@@ -7,7 +7,6 @@ import contextlib
 import json
 import re
 import tempfile
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -74,16 +73,6 @@ class MlflowCopyPayload(BaseModel):
     """Optional request body for POST /api/v1/evidence/runs/{run_id}/mlflow."""
 
     level: str | None = None
-
-
-def _is_int(value: Any) -> bool:
-    """Return True when value is an int and not a bool."""
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _is_num(value: Any) -> bool:
-    """Return True when value is an int or float and not a bool."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _build_mlflow_policy(tracking_uri: str, level: str) -> TelemetryPolicy:
@@ -196,19 +185,6 @@ def _redact_policy_source(raw: Any) -> str | None:
     return ", narrowed by ".join(sanitized)
 
 
-def _parse_iso_ms(raw: Any) -> float | None:
-    """Parse an ISO-8601 timestamp string into epoch milliseconds, or return None."""
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        return datetime.fromisoformat(text).timestamp() * 1000.0
-    except ValueError:
-        return None
-
-
 def _validate_rel_path(raw: str) -> str | None:
     """Validate a clean relative artifact path with no traversal, backslashes or control chars."""
     cleaned = raw.strip()
@@ -288,6 +264,58 @@ def _safe_run_folder(store: QueryableEvidenceStore, run_id: str, *, runs_root: P
         ):
             return folder
     return None
+
+
+def _has_symlinked_local_output(
+    store: QueryableEvidenceStore,
+    run_id: str,
+    rel_path: str,
+    *,
+    runs_root: Path | None = None,
+) -> bool:
+    """Return True if a local run folder, its output/ directory, or any component of rel_path is a symlink."""
+    candidates: list[Path] = []
+    raw_folder = store.run_folder(run_id)
+    if raw_folder is not None:
+        candidates.append(raw_folder)
+    if runs_root is not None:
+        candidates.append(runs_root / run_id)
+    for cand in candidates:
+        if cand.is_symlink():
+            return True
+        out_dir = cand / "output"
+        if out_dir.is_symlink():
+            return True
+        cur = out_dir
+        for part in Path(rel_path).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return True
+    return False
+
+
+def _has_symlinked_local_evidence(
+    store: QueryableEvidenceStore,
+    run_id: str,
+    *,
+    runs_root: Path | None = None,
+) -> bool:
+    """Return True if a local run folder, its evidence/ dir, or core evidence files are symlinks."""
+    candidates: list[Path] = []
+    raw_folder = store.run_folder(run_id)
+    if raw_folder is not None:
+        candidates.append(raw_folder)
+    if runs_root is not None:
+        candidates.append(runs_root / run_id)
+    for cand in candidates:
+        if cand.is_symlink():
+            return True
+        ev_dir = cand / "evidence"
+        if ev_dir.is_symlink():
+            return True
+        if (ev_dir / "events.jsonl").is_symlink() or (ev_dir / "manifest.json").is_symlink():
+            return True
+    return False
 
 
 def _has_symlinked_local_payload(
@@ -860,6 +888,8 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             if recorded_meta is None:
                 raise HTTPException(status_code=404, detail=f"no recorded output {rel!r} for run {safe_id}")
             runs_root = _runs_root_from_request(request)
+            if _has_symlinked_local_output(store, safe_id, rel, runs_root=runs_root):
+                raise HTTPException(status_code=403, detail=f"refusing to read symlinked local output {rel!r}")
             run_folder = _safe_run_folder(store, safe_id, runs_root=runs_root)
             if run_folder is not None:
                 target = _safe_output_file(run_folder, rel)
@@ -1197,6 +1227,10 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
             runs_root = _runs_root_from_request(request)
+            if _has_symlinked_local_evidence(store, safe_id, runs_root=runs_root):
+                raise HTTPException(
+                    status_code=403, detail=f"refusing to replay symlinked local evidence for {safe_id}"
+                )
             run_folder = _safe_run_folder(store, safe_id, runs_root=runs_root)
             ev_folder = (run_folder / "evidence") if run_folder is not None else None
             cat_opt = _open_bundle_catalog(

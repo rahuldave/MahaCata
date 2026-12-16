@@ -344,6 +344,27 @@ export function ScopedAssetsPanel({
                 </td>
                 <td className="px-2 py-2">
                   <div className="flex flex-wrap gap-1.5">
+                    {(() => {
+                      if (item.kind !== "folder" || !scopeCore) return null;
+                      const scopeSegs = canonicalSegments(scopeCore);
+                      const itemSegs = canonicalSegments(stripScheme(item.uri));
+                      if (
+                        itemSegs.length <= scopeSegs.length ||
+                        !scopeSegs.every((seg, idx) => itemSegs[idx].toLowerCase() === seg.toLowerCase())
+                      ) {
+                        return null;
+                      }
+                      const relSubpath = itemSegs.slice(scopeSegs.length).join("/");
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => onSelectSubpath(relSubpath)}
+                          className="rounded border border-indigo-700 px-2 py-0.5 text-[11px] text-indigo-300 hover:bg-indigo-950"
+                        >
+                          Open folder
+                        </button>
+                      );
+                    })()}
                     {item.kind === "file" && (
                       <>
                         <button
@@ -408,6 +429,28 @@ export function ScopedAssetsPanel({
                     {sp || "all prompts"}
                   </button>
                 ))}
+              </div>
+            )}
+            {subpath && (
+              <div className="flex items-center gap-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const segs = subpath.split("/").filter(Boolean);
+                    segs.pop();
+                    onSelectSubpath(segs.join("/"));
+                  }}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-300 hover:border-slate-500"
+                >
+                  &uarr; Up
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectSubpath("")}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-300 hover:border-slate-500"
+                >
+                  Root
+                </button>
               </div>
             )}
             {scopeCore && (

@@ -125,6 +125,7 @@ export function ProfilesView({
     if (!profileUri) return;
     setLoading(true);
     setError(null);
+    setDetail(null);
     setPreview(null);
     try {
       const target = versionAt ? `${profileUri}?at=${versionAt}` : profileUri;
@@ -133,6 +134,7 @@ export function ProfilesView({
       setFormUri(res.uri);
       setFormRawYaml(res.raw_yaml);
     } catch (err) {
+      setDetail(null);
       handleApiError(err);
     } finally {
       setLoading(false);
@@ -680,7 +682,15 @@ export function ProfilesView({
         <select
           aria-label="Filter by lifecycle status"
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
+          onChange={(e) => {
+            const nextStatus = e.target.value;
+            setStatusFilter(nextStatus);
+            const params = new URLSearchParams();
+            if (nextStatus) params.set("status", nextStatus);
+            if (levelFilter) params.set("level", levelFilter);
+            const qs = params.toString();
+            onNavigate(qs ? `/profiles?${qs}` : "/profiles", { replace: true });
+          }}
           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
         >
           <option value="">All statuses</option>
@@ -693,7 +703,15 @@ export function ProfilesView({
         <select
           aria-label="Filter by authority level"
           value={levelFilter}
-          onChange={(e) => setLevelFilter(e.target.value)}
+          onChange={(e) => {
+            const nextLevel = e.target.value;
+            setLevelFilter(nextLevel);
+            const params = new URLSearchParams();
+            if (statusFilter) params.set("status", statusFilter);
+            if (nextLevel) params.set("level", nextLevel);
+            const qs = params.toString();
+            onNavigate(qs ? `/profiles?${qs}` : "/profiles", { replace: true });
+          }}
           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
         >
           <option value="">All authority tiers</option>

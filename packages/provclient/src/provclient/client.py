@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from typing import Any
 from urllib.parse import quote
@@ -46,6 +48,45 @@ def _validate_level(level: str) -> str:
     if level not in _VALID_LEVELS:
         raise ValueError(f"level must be one of {sorted(_VALID_LEVELS)}, got {level!r}")
     return level
+
+
+def _validate_int_bounds(value: int, label: str, lo: int, hi: int) -> int:
+    """Ensure an integer parameter lies within [lo, hi] and is not a bool."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < lo or value > hi:
+        raise ValueError(f"{label} must be an integer between {lo} and {hi}, got {value!r}")
+    return value
+
+
+def _validate_timeout_opt(timeout_s: float | None) -> float | None:
+    """Validate an optional positive finite wall-clock timeout in seconds."""
+    if timeout_s is None:
+        return None
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)):
+        raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
+    val = float(timeout_s)
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
+    return val
+
+
+def _sse_timeout(base_timeout: float, timeout_s: float | None) -> httpx.Timeout:
+    """Build an httpx.Timeout for SSE streaming without premature short read timeouts."""
+    read_t = timeout_s if timeout_s is not None else None
+    return httpx.Timeout(connect=base_timeout, read=read_t, write=base_timeout, pool=base_timeout)
+
+
+def _decode_json_object(response: httpx.Response) -> dict[str, Any]:
+    """Decode a JSON object response body, wrapping invalid or non-object JSON in ProvclientError."""
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise ProvclientError(f"invalid JSON response from server: {exc}", status_code=response.status_code) from exc
+    if not isinstance(payload, dict):
+        raise ProvclientError(
+            f"expected JSON object from server, got {type(payload).__name__}",
+            status_code=response.status_code,
+        )
+    return dict(payload)
 
 
 def _extract_detail(response: httpx.Response) -> tuple[str, object]:
@@ -182,7 +223,7 @@ def _build_runs_query_params(
     limit: int = 100,
 ) -> dict[str, Any]:
     """Build query parameters for GET /api/v1/runs."""
-    params: dict[str, Any] = {"limit": limit}
+    params: dict[str, Any] = {"limit": _validate_int_bounds(limit, "limit", 1, 500)}
     if project is not None:
         params["project"] = project
     if app is not None:
@@ -272,6 +313,7 @@ class PlatformClient:
     ) -> None:
         self.base_url: str = base_url.rstrip("/")  # Normalized provui server base URL
         self._token: str | None = token
+        self._timeout: float = timeout
         self._client = httpx.Client(base_url=self.base_url, timeout=timeout, transport=transport)
 
     def __repr__(self) -> str:
@@ -299,16 +341,24 @@ class PlatformClient:
             headers.update(extra)
         return headers
 
+    def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """Send an HTTP request, wrap transport errors as ProvclientError, and raise for non-2xx responses."""
+        try:
+            resp = self._client.request(method, url, **kwargs)
+        except httpx.HTTPError as exc:
+            raise ProvclientError(f"HTTP request failed: {exc}") from exc
+        _raise_for_response(resp)
+        return resp
+
     def login(
         self,
         username: str,  # Account username in provui users.yaml
         password: str,  # Account password
     ) -> dict[str, Any]:  # Principal and expiry metadata returned by /auth/token
         """Sign in against ``POST /auth/token`` and store the issued bearer token."""
-        resp = self._client.post("/auth/token", json={"username": username, "password": password})
-        _raise_for_response(resp)
-        data = resp.json()
-        token = data.get("access_token") if isinstance(data, dict) else None
+        resp = self._request("POST", "/auth/token", json={"username": username, "password": password})
+        data = _decode_json_object(resp)
+        token = data.get("access_token")
         if not isinstance(token, str) or not token:
             raise AuthError("server response did not include an access_token", status_code=resp.status_code)
         self._token = token
@@ -323,13 +373,13 @@ class PlatformClient:
         app_uri: str,  # Five-segment app:// URI registered in provcat
     ) -> AppSummary:  # Parsed application metadata
         """Inspect one registered application via ``GET /api/v1/projects/apps/show``."""
-        resp = self._client.get(
+        resp = self._request(
+            "GET",
             "/api/v1/projects/apps/show",
             params={"uri": app_uri},
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
-        return _parse_app_summary(resp.json())
+        return _parse_app_summary(_decode_json_object(resp))
 
     def preflight_run(
         self,
@@ -340,9 +390,8 @@ class PlatformClient:
     ) -> dict[str, Any]:  # Server preflight response including grants and effective profile_pin
         """Validate a run request and inspect preflight broker grants with ``dry_run=True``."""
         body = _merge_run_options(payload, dry_run=True, runtime=runtime, mode=mode)
-        resp = self._client.post("/api/v1/runs", json=body, headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("POST", "/api/v1/runs", json=body, headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     def submit_run(
         self,
@@ -353,9 +402,8 @@ class PlatformClient:
     ) -> ExecutionSubmission:  # Accepted execution ID and initial status
         """Submit a run to ``POST /api/v1/runs`` with ``dry_run=False``."""
         body = _merge_run_options(payload, dry_run=False, runtime=runtime, mode=mode)
-        resp = self._client.post("/api/v1/runs", json=body, headers=self._auth_headers())
-        _raise_for_response(resp)
-        return _parse_submission(resp.json())
+        resp = self._request("POST", "/api/v1/runs", json=body, headers=self._auth_headers())
+        return _parse_submission(_decode_json_object(resp))
 
     def get_execution(
         self,
@@ -363,9 +411,8 @@ class PlatformClient:
     ) -> dict[str, Any]:  # Public execution summary and redacted log tail
         """Inspect one execution handle via ``GET /api/v1/executions/{execution_id}``."""
         eid = _validate_segment(execution_id, "execution_id")
-        resp = self._client.get(f"/api/v1/executions/{eid}", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("GET", f"/api/v1/executions/{eid}", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     def stream_events(
         self,
@@ -374,30 +421,39 @@ class PlatformClient:
         level: str = "bodies",  # Visibility level ("names", "usage" or "bodies")
         after: int = 0,  # Skip events with sequence number <= after
         last_event_id: int | None = None,  # Optional Last-Event-ID header value for reconnect resume
+        timeout_s: float | None = None,  # Optional overall wall-clock timeout in seconds for the SSE stream
     ) -> Iterator[StreamEvent]:  # Parsed SSE events ending with type="done"
         """Stream live or completed execution SSE events."""
         eid = _validate_segment(execution_id, "execution_id")
         safe_level = _validate_level(level)
+        eff_timeout = _validate_timeout_opt(timeout_s)
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
         extra = {"Accept": "text/event-stream"}
         if last_event_id is not None:
             extra["Last-Event-ID"] = str(int(last_event_id))
         parser = _SSEParser()
-        with self._client.stream(
-            "GET",
-            f"/api/v1/executions/{eid}/events",
-            params={"level": safe_level, "after": max(0, int(after))},
-            headers=self._auth_headers(extra),
-        ) as resp:
-            if not (200 <= resp.status_code < 300):
-                resp.read()
-                _raise_for_response(resp)
-            for line in resp.iter_lines():
-                ev = parser.feed(line)
-                if ev is not None:
-                    yield ev
-            tail = parser.flush()
-            if tail is not None:
-                yield tail
+        try:
+            with self._client.stream(
+                "GET",
+                f"/api/v1/executions/{eid}/events",
+                params={"level": safe_level, "after": max(0, int(after))},
+                headers=self._auth_headers(extra),
+                timeout=_sse_timeout(self._timeout, eff_timeout),
+            ) as resp:
+                if not (200 <= resp.status_code < 300):
+                    resp.read()
+                    _raise_for_response(resp)
+                for line in resp.iter_lines():
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise ProvclientError(f"SSE stream for {eid} exceeded timeout_s={eff_timeout}")
+                    ev = parser.feed(line)
+                    if ev is not None:
+                        yield ev
+                tail = parser.flush()
+                if tail is not None:
+                    yield tail
+        except httpx.HTTPError as exc:
+            raise ProvclientError(f"SSE stream request failed: {exc}") from exc
 
     def get_output(
         self,
@@ -409,13 +465,14 @@ class PlatformClient:
         """Fetch preview metadata and text for one recorded run output artifact."""
         rid = _validate_segment(run_id, "run_id")
         rel = _validate_artifact_path(artifact_path)
-        resp = self._client.get(
+        safe_max = _validate_int_bounds(max_bytes, "max_bytes", 64, 1_048_576)
+        resp = self._request(
+            "GET",
             f"/api/v1/evidence/runs/{rid}/outputs/{rel}",
-            params={"max_bytes": max_bytes},
+            params={"max_bytes": safe_max},
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
-        return dict(resp.json())
+        return _decode_json_object(resp)
 
     def get_output_bytes(
         self,
@@ -425,12 +482,12 @@ class PlatformClient:
         """Download full untruncated bytes for one recorded run output artifact."""
         rid = _validate_segment(run_id, "run_id")
         rel = _validate_artifact_path(artifact_path)
-        resp = self._client.get(
+        resp = self._request(
+            "GET",
             f"/api/v1/evidence/runs/{rid}/outputs/{rel}",
             params={"download": "true"},
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
         return bytes(resp.content)
 
     def get_output_json(
@@ -457,13 +514,13 @@ class PlatformClient:
         body: dict[str, Any] = {"require_bundle": bool(require_bundle)}
         if bundle is not None:
             body["bundle"] = bundle
-        resp = self._client.post(
+        resp = self._request(
+            "POST",
             f"/api/v1/evidence/runs/{rid}/verify",
             json=body,
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
-        return _parse_verification(resp.json())
+        return _parse_verification(_decode_json_object(resp))
 
     def list_runs(
         self,
@@ -490,10 +547,10 @@ class PlatformClient:
             include_internal=include_internal,
             limit=limit,
         )
-        resp = self._client.get("/api/v1/runs", params=params, headers=self._auth_headers())
-        _raise_for_response(resp)
-        data = resp.json()
-        runs = data.get("runs") if isinstance(data, dict) else []
+        resp = self._request("GET", "/api/v1/runs", params=params, headers=self._auth_headers())
+        data = _decode_json_object(resp)
+        raw_runs = data.get("runs")
+        runs = raw_runs if isinstance(raw_runs, list) else []
         return [dict(r) for r in runs if isinstance(r, dict)]
 
     def list_session_runs(
@@ -504,14 +561,16 @@ class PlatformClient:
     ) -> list[dict[str, Any]]:  # Chronological run summary records
         """List authorized runs belonging to ``session_id`` in chronological order."""
         sid = _validate_segment(session_id, "session_id")
-        resp = self._client.get(
+        safe_limit = _validate_int_bounds(limit, "limit", 1, 500)
+        resp = self._request(
+            "GET",
             f"/api/v1/sessions/{sid}/runs",
-            params={"limit": limit},
+            params={"limit": safe_limit},
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
-        data = resp.json()
-        runs = data.get("runs") if isinstance(data, dict) else []
+        data = _decode_json_object(resp)
+        raw_runs = data.get("runs")
+        runs = raw_runs if isinstance(raw_runs, list) else []
         return [dict(r) for r in runs if isinstance(r, dict)]
 
     def cancel_execution(
@@ -520,9 +579,8 @@ class PlatformClient:
     ) -> dict[str, Any]:  # Cancellation confirmation and updated execution handle
         """Cancel an active execution via ``DELETE /api/v1/executions/{execution_id}``."""
         eid = _validate_segment(execution_id, "execution_id")
-        resp = self._client.delete(f"/api/v1/executions/{eid}", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("DELETE", f"/api/v1/executions/{eid}", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     def cancel_run(
         self,
@@ -530,15 +588,13 @@ class PlatformClient:
     ) -> dict[str, Any]:  # Cancellation confirmation and updated execution handle
         """Cancel an active run via ``DELETE /api/v1/runs/{run_id}``."""
         rid = _validate_segment(run_id, "run_id")
-        resp = self._client.delete(f"/api/v1/runs/{rid}", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("DELETE", f"/api/v1/runs/{rid}", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
-    def reconcile_executions(self) -> dict[str, Any]:  # Reconciled execution summaries and count
+    def reconcile_executions(self) -> dict[str, Any]:  # Reconciled execution records and count
         """Reconcile stale running executions via ``POST /api/v1/executions/reconcile``."""
-        resp = self._client.post("/api/v1/executions/reconcile", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("POST", "/api/v1/executions/reconcile", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     def get_rerun_spec(
         self,
@@ -546,36 +602,32 @@ class PlatformClient:
     ) -> dict[str, Any]:  # Pinned rerun YAML spec and metadata returned by provui
         """Fetch the pinned rerun specification via ``GET /api/v1/runs/{run_id}/rerun-spec``."""
         rid = _validate_segment(run_id, "run_id")
-        resp = self._client.get(f"/api/v1/runs/{rid}/rerun-spec", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("GET", f"/api/v1/runs/{rid}/rerun-spec", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     def lint_sweep(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/evals/lint request payload
     ) -> dict[str, Any]:  # Lint issues and DAG preview returned by provui
         """Validate a sweep specification via ``POST /api/v1/evals/lint``."""
-        resp = self._client.post("/api/v1/evals/lint", json=dict(payload), headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("POST", "/api/v1/evals/lint", json=dict(payload), headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     def enqueue_sweep(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/evals/sweeps request payload
     ) -> dict[str, Any]:  # Queued execution handle returned by provui
         """Submit a DAG sweep via ``POST /api/v1/evals/sweeps``."""
-        resp = self._client.post("/api/v1/evals/sweeps", json=dict(payload), headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("POST", "/api/v1/evals/sweeps", json=dict(payload), headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     def enqueue_judge(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/evals/judges request payload
     ) -> dict[str, Any]:  # Queued judge execution handle returned by provui
         """Submit a judge evaluation pass via ``POST /api/v1/evals/judges``."""
-        resp = self._client.post("/api/v1/evals/judges", json=dict(payload), headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = self._request("POST", "/api/v1/evals/judges", json=dict(payload), headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     def submit_and_wait(
         self,
@@ -586,11 +638,12 @@ class PlatformClient:
         level: str = "bodies",  # Visibility level requested on the SSE stream
         on_event: Callable[[StreamEvent], Any] | None = None,  # Optional callback invoked for each SSE frame
         fetch_artifact: str | None = None,  # Optional relative output path fetched once the run completes
+        timeout_s: float | None = None,  # Optional overall wall-clock timeout in seconds for event streaming
     ) -> RunCompletion:  # Completed run summary, events and optional fetched artifact
         """Submit a run, stream events until ``done``, raise on failure and optionally fetch one output."""
         sub = self.submit_run(payload, runtime=runtime, mode=mode)
         events: list[StreamEvent] = []
-        for ev in self.stream_events(sub.execution_id, level=level):
+        for ev in self.stream_events(sub.execution_id, level=level, timeout_s=timeout_s):
             events.append(ev)
             if on_event is not None:
                 on_event(ev)
@@ -624,6 +677,7 @@ class AsyncPlatformClient:
     ) -> None:
         self.base_url: str = base_url.rstrip("/")  # Normalized provui server base URL
         self._token: str | None = token
+        self._timeout: float = timeout
         self._client = httpx.AsyncClient(base_url=self.base_url, timeout=timeout, transport=transport)
 
     def __repr__(self) -> str:
@@ -651,16 +705,24 @@ class AsyncPlatformClient:
             headers.update(extra)
         return headers
 
+    async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        """Send an async HTTP request, wrap transport errors as ProvclientError, and raise for non-2xx responses."""
+        try:
+            resp = await self._client.request(method, url, **kwargs)
+        except httpx.HTTPError as exc:
+            raise ProvclientError(f"HTTP request failed: {exc}") from exc
+        _raise_for_response(resp)
+        return resp
+
     async def login(
         self,
         username: str,  # Account username in provui users.yaml
         password: str,  # Account password
     ) -> dict[str, Any]:  # Principal and expiry metadata returned by /auth/token
         """Sign in against ``POST /auth/token`` and store the issued bearer token."""
-        resp = await self._client.post("/auth/token", json={"username": username, "password": password})
-        _raise_for_response(resp)
-        data = resp.json()
-        token = data.get("access_token") if isinstance(data, dict) else None
+        resp = await self._request("POST", "/auth/token", json={"username": username, "password": password})
+        data = _decode_json_object(resp)
+        token = data.get("access_token")
         if not isinstance(token, str) or not token:
             raise AuthError("server response did not include an access_token", status_code=resp.status_code)
         self._token = token
@@ -675,13 +737,13 @@ class AsyncPlatformClient:
         app_uri: str,  # Five-segment app:// URI registered in provcat
     ) -> AppSummary:  # Parsed application metadata
         """Inspect one registered application via ``GET /api/v1/projects/apps/show``."""
-        resp = await self._client.get(
+        resp = await self._request(
+            "GET",
             "/api/v1/projects/apps/show",
             params={"uri": app_uri},
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
-        return _parse_app_summary(resp.json())
+        return _parse_app_summary(_decode_json_object(resp))
 
     async def preflight_run(
         self,
@@ -692,9 +754,8 @@ class AsyncPlatformClient:
     ) -> dict[str, Any]:  # Server preflight response including grants and effective profile_pin
         """Validate a run request and inspect preflight broker grants with ``dry_run=True``."""
         body = _merge_run_options(payload, dry_run=True, runtime=runtime, mode=mode)
-        resp = await self._client.post("/api/v1/runs", json=body, headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("POST", "/api/v1/runs", json=body, headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     async def submit_run(
         self,
@@ -705,9 +766,8 @@ class AsyncPlatformClient:
     ) -> ExecutionSubmission:  # Accepted execution ID and initial status
         """Submit a run to ``POST /api/v1/runs`` with ``dry_run=False``."""
         body = _merge_run_options(payload, dry_run=False, runtime=runtime, mode=mode)
-        resp = await self._client.post("/api/v1/runs", json=body, headers=self._auth_headers())
-        _raise_for_response(resp)
-        return _parse_submission(resp.json())
+        resp = await self._request("POST", "/api/v1/runs", json=body, headers=self._auth_headers())
+        return _parse_submission(_decode_json_object(resp))
 
     async def get_execution(
         self,
@@ -715,9 +775,8 @@ class AsyncPlatformClient:
     ) -> dict[str, Any]:  # Public execution summary and redacted log tail
         """Inspect one execution handle via ``GET /api/v1/executions/{execution_id}``."""
         eid = _validate_segment(execution_id, "execution_id")
-        resp = await self._client.get(f"/api/v1/executions/{eid}", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("GET", f"/api/v1/executions/{eid}", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     async def stream_events(
         self,
@@ -726,30 +785,39 @@ class AsyncPlatformClient:
         level: str = "bodies",  # Visibility level ("names", "usage" or "bodies")
         after: int = 0,  # Skip events with sequence number <= after
         last_event_id: int | None = None,  # Optional Last-Event-ID header value for reconnect resume
+        timeout_s: float | None = None,  # Optional overall wall-clock timeout in seconds for the SSE stream
     ) -> AsyncIterator[StreamEvent]:  # Parsed SSE events ending with type="done"
         """Stream live or completed execution SSE events asynchronously."""
         eid = _validate_segment(execution_id, "execution_id")
         safe_level = _validate_level(level)
+        eff_timeout = _validate_timeout_opt(timeout_s)
+        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
         extra = {"Accept": "text/event-stream"}
         if last_event_id is not None:
             extra["Last-Event-ID"] = str(int(last_event_id))
         parser = _SSEParser()
-        async with self._client.stream(
-            "GET",
-            f"/api/v1/executions/{eid}/events",
-            params={"level": safe_level, "after": max(0, int(after))},
-            headers=self._auth_headers(extra),
-        ) as resp:
-            if not (200 <= resp.status_code < 300):
-                await resp.aread()
-                _raise_for_response(resp)
-            async for line in resp.aiter_lines():
-                ev = parser.feed(line)
-                if ev is not None:
-                    yield ev
-            tail = parser.flush()
-            if tail is not None:
-                yield tail
+        try:
+            async with self._client.stream(
+                "GET",
+                f"/api/v1/executions/{eid}/events",
+                params={"level": safe_level, "after": max(0, int(after))},
+                headers=self._auth_headers(extra),
+                timeout=_sse_timeout(self._timeout, eff_timeout),
+            ) as resp:
+                if not (200 <= resp.status_code < 300):
+                    await resp.aread()
+                    _raise_for_response(resp)
+                async for line in resp.aiter_lines():
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise ProvclientError(f"SSE stream for {eid} exceeded timeout_s={eff_timeout}")
+                    ev = parser.feed(line)
+                    if ev is not None:
+                        yield ev
+                tail = parser.flush()
+                if tail is not None:
+                    yield tail
+        except httpx.HTTPError as exc:
+            raise ProvclientError(f"SSE stream request failed: {exc}") from exc
 
     async def get_output(
         self,
@@ -761,13 +829,14 @@ class AsyncPlatformClient:
         """Fetch preview metadata and text for one recorded run output artifact."""
         rid = _validate_segment(run_id, "run_id")
         rel = _validate_artifact_path(artifact_path)
-        resp = await self._client.get(
+        safe_max = _validate_int_bounds(max_bytes, "max_bytes", 64, 1_048_576)
+        resp = await self._request(
+            "GET",
             f"/api/v1/evidence/runs/{rid}/outputs/{rel}",
-            params={"max_bytes": max_bytes},
+            params={"max_bytes": safe_max},
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
-        return dict(resp.json())
+        return _decode_json_object(resp)
 
     async def get_output_bytes(
         self,
@@ -777,12 +846,12 @@ class AsyncPlatformClient:
         """Download full untruncated bytes for one recorded run output artifact."""
         rid = _validate_segment(run_id, "run_id")
         rel = _validate_artifact_path(artifact_path)
-        resp = await self._client.get(
+        resp = await self._request(
+            "GET",
             f"/api/v1/evidence/runs/{rid}/outputs/{rel}",
             params={"download": "true"},
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
         return bytes(resp.content)
 
     async def get_output_json(
@@ -809,13 +878,13 @@ class AsyncPlatformClient:
         body: dict[str, Any] = {"require_bundle": bool(require_bundle)}
         if bundle is not None:
             body["bundle"] = bundle
-        resp = await self._client.post(
+        resp = await self._request(
+            "POST",
             f"/api/v1/evidence/runs/{rid}/verify",
             json=body,
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
-        return _parse_verification(resp.json())
+        return _parse_verification(_decode_json_object(resp))
 
     async def list_runs(
         self,
@@ -842,10 +911,10 @@ class AsyncPlatformClient:
             include_internal=include_internal,
             limit=limit,
         )
-        resp = await self._client.get("/api/v1/runs", params=params, headers=self._auth_headers())
-        _raise_for_response(resp)
-        data = resp.json()
-        runs = data.get("runs") if isinstance(data, dict) else []
+        resp = await self._request("GET", "/api/v1/runs", params=params, headers=self._auth_headers())
+        data = _decode_json_object(resp)
+        raw_runs = data.get("runs")
+        runs = raw_runs if isinstance(raw_runs, list) else []
         return [dict(r) for r in runs if isinstance(r, dict)]
 
     async def list_session_runs(
@@ -856,14 +925,16 @@ class AsyncPlatformClient:
     ) -> list[dict[str, Any]]:  # Chronological run summary records
         """List authorized runs belonging to ``session_id`` in chronological order."""
         sid = _validate_segment(session_id, "session_id")
-        resp = await self._client.get(
+        safe_limit = _validate_int_bounds(limit, "limit", 1, 500)
+        resp = await self._request(
+            "GET",
             f"/api/v1/sessions/{sid}/runs",
-            params={"limit": limit},
+            params={"limit": safe_limit},
             headers=self._auth_headers(),
         )
-        _raise_for_response(resp)
-        data = resp.json()
-        runs = data.get("runs") if isinstance(data, dict) else []
+        data = _decode_json_object(resp)
+        raw_runs = data.get("runs")
+        runs = raw_runs if isinstance(raw_runs, list) else []
         return [dict(r) for r in runs if isinstance(r, dict)]
 
     async def cancel_execution(
@@ -872,9 +943,8 @@ class AsyncPlatformClient:
     ) -> dict[str, Any]:  # Cancellation confirmation and updated execution handle
         """Cancel an active execution via ``DELETE /api/v1/executions/{execution_id}``."""
         eid = _validate_segment(execution_id, "execution_id")
-        resp = await self._client.delete(f"/api/v1/executions/{eid}", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("DELETE", f"/api/v1/executions/{eid}", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     async def cancel_run(
         self,
@@ -882,15 +952,13 @@ class AsyncPlatformClient:
     ) -> dict[str, Any]:  # Cancellation confirmation and updated execution handle
         """Cancel an active run via ``DELETE /api/v1/runs/{run_id}``."""
         rid = _validate_segment(run_id, "run_id")
-        resp = await self._client.delete(f"/api/v1/runs/{rid}", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("DELETE", f"/api/v1/runs/{rid}", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
-    async def reconcile_executions(self) -> dict[str, Any]:  # Reconciled execution summaries and count
+    async def reconcile_executions(self) -> dict[str, Any]:  # Reconciled execution records and count
         """Reconcile stale running executions via ``POST /api/v1/executions/reconcile``."""
-        resp = await self._client.post("/api/v1/executions/reconcile", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("POST", "/api/v1/executions/reconcile", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     async def get_rerun_spec(
         self,
@@ -898,36 +966,32 @@ class AsyncPlatformClient:
     ) -> dict[str, Any]:  # Pinned rerun YAML spec and metadata returned by provui
         """Fetch the pinned rerun specification via ``GET /api/v1/runs/{run_id}/rerun-spec``."""
         rid = _validate_segment(run_id, "run_id")
-        resp = await self._client.get(f"/api/v1/runs/{rid}/rerun-spec", headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("GET", f"/api/v1/runs/{rid}/rerun-spec", headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     async def lint_sweep(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/evals/lint request payload
     ) -> dict[str, Any]:  # Lint issues and DAG preview returned by provui
         """Validate a sweep specification via ``POST /api/v1/evals/lint``."""
-        resp = await self._client.post("/api/v1/evals/lint", json=dict(payload), headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("POST", "/api/v1/evals/lint", json=dict(payload), headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     async def enqueue_sweep(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/evals/sweeps request payload
     ) -> dict[str, Any]:  # Queued execution handle returned by provui
         """Submit a DAG sweep via ``POST /api/v1/evals/sweeps``."""
-        resp = await self._client.post("/api/v1/evals/sweeps", json=dict(payload), headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("POST", "/api/v1/evals/sweeps", json=dict(payload), headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     async def enqueue_judge(
         self,
         payload: Mapping[str, Any],  # POST /api/v1/evals/judges request payload
     ) -> dict[str, Any]:  # Queued judge execution handle returned by provui
         """Submit a judge evaluation pass via ``POST /api/v1/evals/judges``."""
-        resp = await self._client.post("/api/v1/evals/judges", json=dict(payload), headers=self._auth_headers())
-        _raise_for_response(resp)
-        return dict(resp.json())
+        resp = await self._request("POST", "/api/v1/evals/judges", json=dict(payload), headers=self._auth_headers())
+        return _decode_json_object(resp)
 
     async def submit_and_wait(
         self,
@@ -938,11 +1002,12 @@ class AsyncPlatformClient:
         level: str = "bodies",  # Visibility level requested on the SSE stream
         on_event: Callable[[StreamEvent], Any | Awaitable[Any]] | None = None,  # Optional sync or async event hook
         fetch_artifact: str | None = None,  # Optional relative output path fetched once the run completes
+        timeout_s: float | None = None,  # Optional overall wall-clock timeout in seconds for event streaming
     ) -> RunCompletion:  # Completed run summary, events and optional fetched artifact
         """Submit a run, stream events until ``done``, raise on failure and optionally fetch one output."""
         sub = await self.submit_run(payload, runtime=runtime, mode=mode)
         events: list[StreamEvent] = []
-        async for ev in self.stream_events(sub.execution_id, level=level):
+        async for ev in self.stream_events(sub.execution_id, level=level, timeout_s=timeout_s):
             events.append(ev)
             if on_event is not None:
                 maybe_awaitable = on_event(ev)

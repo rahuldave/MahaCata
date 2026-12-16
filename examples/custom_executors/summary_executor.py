@@ -115,8 +115,18 @@ class SummaryExecutor(RunExecutor):
         if summary_outcome.status != "completed":
             return SummaryRunResult(summary_outcome=summary_outcome, answer_outcome=None, summary_text="")
 
-        resp_file = summary_outcome.folder / "output" / "response.txt"
-        summary_text = resp_file.read_text(encoding="utf-8") if resp_file.is_file() else ""
+        run_dir = summary_outcome.folder.resolve()
+        out_dir = summary_outcome.folder / "output"
+        resp_file = out_dir / "response.txt"
+        if out_dir.is_symlink() or resp_file.is_symlink():
+            raise ValueError(f"refusing symlinked summary output under {summary_outcome.folder}")
+        if resp_file.exists():
+            resolved_resp = resp_file.resolve()
+            if not resolved_resp.is_relative_to(run_dir) or not resolved_resp.is_file():
+                raise ValueError(f"summary output escapes run folder: {resp_file}")
+            summary_text = resolved_resp.read_text(encoding="utf-8")
+        else:
+            summary_text = ""
 
         step2_inputs: list[InputSpec] = []
         step2_allow: list[str] = []

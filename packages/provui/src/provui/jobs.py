@@ -259,7 +259,10 @@ def _append_done_if_missing(
     if stream_path.is_symlink():
         return
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(stream_path), flags, 0o644)
+    try:
+        fd = os.open(str(stream_path), flags, 0o644)
+    except OSError:
+        return
     with os.fdopen(fd, "r+", encoding="utf-8", errors="replace") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
@@ -432,15 +435,26 @@ class JobSupervisor:
         """Return storage env var names needed by configured catalog drivers without forwarding LLM secrets."""
         if not self.catalog_config:
             return ()
-        cfg_path = Path(self.catalog_config)
-        if not cfg_path.is_file():
-            return ()
-        try:
-            from provcat import YamlConfig
+        extra_keys: list[str] = []
+        raw: Mapping[str, Any] = {}
+        if self.catalog_config.startswith("etcd://"):
+            extra_keys.extend(("PROVCAT_ETCD_USERNAME", "PROVCAT_ETCD_PASSWORD", "ETCDCTL_USER", "ETCDCTL_PASSWORD"))
+            try:
+                from provcat import open_config
 
-            raw = YamlConfig(cfg_path).raw()
-        except Exception:  # pragma: no cover - defensive catalog inspection guard
-            return ()
+                raw = open_config(self.catalog_config).raw()
+            except Exception:  # pragma: no cover - defensive etcd inspection guard
+                return tuple(dict.fromkeys(extra_keys))
+        else:
+            cfg_path = Path(self.catalog_config)
+            if not cfg_path.is_file():
+                return ()
+            try:
+                from provcat import YamlConfig
+
+                raw = YamlConfig(cfg_path).raw()
+            except Exception:  # pragma: no cover - defensive catalog inspection guard
+                return ()
         store_blocks: list[Mapping[str, Any]] = []
         if isinstance(raw.get("stores"), Mapping):
             store_blocks.append(raw["stores"])
@@ -463,13 +477,21 @@ class JobSupervisor:
             for spec in block.values()
             if isinstance(spec, Mapping)
         }
-        return _S3_ENV_KEYS if "s3" in drivers else ()
+        if "s3" in drivers:
+            extra_keys.extend(_S3_ENV_KEYS)
+        if "lakefs" in drivers:
+            extra_keys.extend(("LAKEFS_ACCESS_KEY_ID", "LAKEFS_SECRET_ACCESS_KEY", "LAKEFS_ENDPOINT"))
+        return tuple(dict.fromkeys(extra_keys))
 
     def _worker_runtime_config(self, handle: ExecutionHandle) -> RuntimeConfig:
         """Build a clean RuntimeConfig for a worker with explicit allowlisted env and leased credential_refs."""
         env_extra = tuple(k.strip() for k in os.environ.get("PROVUI_WORKER_ENV_ALLOWLIST", "").split(",") if k.strip())
         org = (handle.metadata or {}).get("org")
-        storage_env = self._storage_env_allowlist(org=org if isinstance(org, str) and org.strip() else None)
+        storage_env = (
+            ()
+            if handle.kind in {"tour", "mlflow_copy"}
+            else self._storage_env_allowlist(org=org if isinstance(org, str) and org.strip() else None)
+        )
         allowlist = tuple(dict.fromkeys((*storage_env, *self.worker_env_allowlist, *env_extra)))
         raw_refs = (handle.metadata or {}).get("credential_refs")
         cred_refs = (
@@ -524,10 +546,22 @@ class JobSupervisor:
             if handle.event_log_path and (handle.metadata or {}).get("source") == "provui":
                 safe = _safe_execution_log_path(handle.event_log_path, self.allowed_log_roots())
                 if safe is not None:
+                    done_rid = None if handle.kind == "judge_pass" else (handle.run_ids[0] if handle.run_ids else None)
+                    rec_arts: list[str] | None = None
+                    if done_rid and handle.status == "completed" and self.evidence_db is not None:
+                        try:
+                            from provevi import SqliteStore
+
+                            from .jobs_api import _run_output_artifacts
+
+                            rec_arts = _run_output_artifacts(SqliteStore(self.evidence_db), done_rid) or None
+                        except Exception:  # pragma: no cover - defensive reconcile artifact lookup
+                            rec_arts = None
                     _append_done_if_missing(
                         safe,
                         status=handle.status,
-                        run_id=handle.run_ids[0] if handle.run_ids else None,
+                        run_id=done_rid,
+                        artifacts=rec_arts,
                     )
         self.dispatch()
         return reconciled
@@ -1137,38 +1171,36 @@ class JobSupervisor:
                 ) from exc
         except Exception as exc:
             self._release_orchestrator_leases(eid)
-            _, transitioned = self.execution_store.transition_status(
+            if stream_path is not None:
+                safe = _safe_execution_log_path(str(stream_path), self.allowed_log_roots())
+                if safe is not None:
+                    _append_done_if_missing(safe, status="failed")
+            self.execution_store.transition_status(
                 eid,
                 "failed",
                 finished_at=_utc_now(),
                 error=f"failed to spawn worker: {exc}",
             )
-            if transitioned and stream_path is not None:
-                safe = _safe_execution_log_path(str(stream_path), self.allowed_log_roots())
-                if safe is not None:
-                    _append_done_if_missing(safe, status="failed")
             return False
 
         cancel_requested = bool(updated is not None and (updated.metadata or {}).get("cancel_requested"))
         if not transitioned or updated is None or cancel_requested:
             # Cancelled externally between claim and spawn: stop the worker immediately.
+            self._terminate_proc(proc)
+            self._release_orchestrator_leases(eid)
+            term_status = (
+                updated.status if updated is not None and updated.status in TERMINAL_EXECUTION_STATUSES else "cancelled"
+            )
+            safe = _safe_execution_log_path(str(stream_path), self.allowed_log_roots())
+            if safe is not None:
+                _append_done_if_missing(safe, status=term_status)
             if updated is not None and updated.status not in TERMINAL_EXECUTION_STATUSES:
-                updated, _ = self.execution_store.transition_status(
+                self.execution_store.transition_status(
                     eid,
                     "cancelled",
                     finished_at=_utc_now(),
                     error="cancelled by user",
                 )
-            self._terminate_pid(proc.pid)
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:  # pragma: no cover - immediate kill guard
-                pass
-            self._release_orchestrator_leases(eid)
-            term_status = updated.status if updated is not None else "cancelled"
-            safe = _safe_execution_log_path(str(stream_path), self.allowed_log_roots())
-            if safe is not None:
-                _append_done_if_missing(safe, status=term_status)
             return False
         self._procs[eid] = proc
         watcher = threading.Thread(
@@ -1199,6 +1231,13 @@ class JobSupervisor:
             else:
                 final_status = "failed"
                 err = f"worker exited with code {exit_code}"
+            cur_rid = (
+                None
+                if cur_h is not None and cur_h.kind == "judge_pass"
+                else (cur_h.run_ids[0] if cur_h is not None and cur_h.run_ids else None)
+            )
+            if cur_h is None or cur_h.status not in TERMINAL_EXECUTION_STATUSES:
+                _append_done_if_missing(stream_path, status=final_status, run_id=cur_rid, exit_code=exit_code)
             updated, transitioned = self.execution_store.transition_status(
                 execution_id,
                 final_status,
@@ -1206,17 +1245,30 @@ class JobSupervisor:
                 exit_code=exit_code,
                 error=err,
             )
-            if updated is not None:
-                rid = updated.run_ids[0] if updated.run_ids else None
-                if transitioned:
-                    _append_done_if_missing(stream_path, status=final_status, run_id=rid, exit_code=exit_code)
-                else:
-                    _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
+            if updated is not None and not transitioned:
+                rid = None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
+                _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
         finally:
             with self._lock:
                 self._procs.pop(execution_id, None)
                 self._cancelling.discard(execution_id)
         self.dispatch()
+
+    def _terminate_proc(self, proc: Any) -> None:
+        """Terminate a supervised worker handle whether backed by a local Popen pid or custom handle."""
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            self._terminate_pid(pid)
+        elif hasattr(proc, "terminate"):
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        if hasattr(proc, "wait"):
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:  # pragma: no cover - immediate kill guard
+                pass
 
     def _terminate_pid(self, pid: int) -> None:
         """Send SIGTERM to a worker process group, escalating to SIGKILL after grace period."""
@@ -1243,26 +1295,19 @@ class JobSupervisor:
         with self._lock:
             self._cancelling.add(execution_id)
         try:
-            self._terminate_pid(proc.pid)
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
+            self._terminate_proc(proc)
             self._release_orchestrator_leases(execution_id)
-            updated, transitioned = self.execution_store.transition_status(
+            done_rid = None if cur.kind == "judge_pass" else (cur.run_ids[0] if cur.run_ids else None)
+            if cur.event_log_path:
+                safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
+                if safe is not None:
+                    _append_done_if_missing(safe, status="cancelled", run_id=done_rid)
+            updated, _ = self.execution_store.transition_status(
                 execution_id,
                 "cancelled",
                 finished_at=_utc_now(),
                 error="cancelled by user",
             )
-            if transitioned and cur.event_log_path:
-                safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
-                if safe is not None:
-                    _append_done_if_missing(
-                        safe,
-                        status="cancelled",
-                        run_id=cur.run_ids[0] if cur.run_ids else None,
-                    )
         finally:
             with self._lock:
                 self._cancelling.discard(execution_id)
@@ -1287,6 +1332,7 @@ class JobSupervisor:
         if cur.status in TERMINAL_EXECUTION_STATUSES:
             return cur
         if cur.status == "queued":
+            done_rid = None if cur.kind == "judge_pass" else (cur.run_ids[0] if cur.run_ids else None)
             updated, transitioned = self.execution_store.transition_status(
                 execution_id,
                 "cancelled",
@@ -1295,14 +1341,11 @@ class JobSupervisor:
                 error="cancelled by user",
             )
             if transitioned:
+                self._release_orchestrator_leases(execution_id)
                 if cur.event_log_path and (cur.metadata or {}).get("source") == "provui":
                     safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
                     if safe is not None:
-                        _append_done_if_missing(
-                            safe,
-                            status="cancelled",
-                            run_id=cur.run_ids[0] if cur.run_ids else None,
-                        )
+                        _append_done_if_missing(safe, status="cancelled", run_id=done_rid)
                 return updated or cur
             if updated is None or updated.status in TERMINAL_EXECUTION_STATUSES:
                 return updated
@@ -1330,11 +1373,8 @@ class JobSupervisor:
         if cur.event_log_path and (cur.metadata or {}).get("source") == "provui":
             safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
             if safe is not None:
-                _append_done_if_missing(
-                    safe,
-                    status=updated.status,
-                    run_id=updated.run_ids[0] if updated.run_ids else None,
-                )
+                done_rid = None if cur.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
+                _append_done_if_missing(safe, status=updated.status, run_id=done_rid)
         self.dispatch()
         return updated
 
@@ -1346,23 +1386,17 @@ class JobSupervisor:
             for eid, _ in active:
                 self._cancelling.add(eid)
         for eid, proc in active:
-            self._terminate_pid(proc.pid)
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
+            self._terminate_proc(proc)
             self._release_orchestrator_leases(eid)
-            updated, transitioned = self.execution_store.transition_status(
+            cur = self.execution_store.get(eid)
+            if cur is not None and cur.event_log_path:
+                safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
+                if safe is not None:
+                    done_rid = None if cur.kind == "judge_pass" else (cur.run_ids[0] if cur.run_ids else None)
+                    _append_done_if_missing(safe, status="cancelled", run_id=done_rid)
+            self.execution_store.transition_status(
                 eid,
                 "cancelled",
                 finished_at=_utc_now(),
                 error="server shutting down",
             )
-            if transitioned and updated is not None and updated.event_log_path:
-                safe = _safe_execution_log_path(updated.event_log_path, self.allowed_log_roots())
-                if safe is not None:
-                    _append_done_if_missing(
-                        safe,
-                        status="cancelled",
-                        run_id=updated.run_ids[0] if updated.run_ids else None,
-                    )

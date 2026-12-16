@@ -130,6 +130,8 @@ export function AppsView({
     if (!appUri) return;
     setLoading(true);
     setError(null);
+    setDetail(null);
+    setConfirmDelete(false);
     try {
       const res = await showProjectApp(appUri);
       setDetail(res);
@@ -147,6 +149,7 @@ export function AppsView({
       setFormEntrypoints(res.app.entrypoints.join("\n"));
       setFormStatus(res.app.status);
     } catch (err) {
+      setDetail(null);
       handleApiError(err);
     } finally {
       setLoading(false);
@@ -510,6 +513,7 @@ export function AppsView({
               type="button"
               onClick={() => {
                 setActiveTab(tab);
+                setConfirmDelete(false);
                 onNavigate(userAppUriToPath(appUri, tab));
               }}
               className={`rounded-lg px-3.5 py-1.5 font-medium capitalize transition ${
@@ -803,7 +807,16 @@ export function AppsView({
         <select
           aria-label="Filter by project"
           value={projectFilter}
-          onChange={(e) => setProjectFilter(e.target.value)}
+          onChange={(e) => {
+            const nextProject = e.target.value;
+            setProjectFilter(nextProject);
+            const params = new URLSearchParams();
+            if (nextProject) params.set("project", nextProject);
+            if (statusFilter) params.set("status", statusFilter);
+            if (surfaceFilter) params.set("surface", surfaceFilter);
+            const qs = params.toString();
+            onNavigate(qs ? `/apps?${qs}` : "/apps", { replace: true });
+          }}
           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
         >
           <option value="">All projects</option>
@@ -816,7 +829,16 @@ export function AppsView({
         <select
           aria-label="Filter by status"
           value={statusFilter}
-          onChange={(e) => setStatusFilter(e.target.value)}
+          onChange={(e) => {
+            const nextStatus = e.target.value;
+            setStatusFilter(nextStatus);
+            const params = new URLSearchParams();
+            if (projectFilter) params.set("project", projectFilter);
+            if (nextStatus) params.set("status", nextStatus);
+            if (surfaceFilter) params.set("surface", surfaceFilter);
+            const qs = params.toString();
+            onNavigate(qs ? `/apps?${qs}` : "/apps", { replace: true });
+          }}
           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
         >
           <option value="">All statuses</option>
@@ -829,7 +851,16 @@ export function AppsView({
         <select
           aria-label="Filter by surface"
           value={surfaceFilter}
-          onChange={(e) => setSurfaceFilter(e.target.value)}
+          onChange={(e) => {
+            const nextSurface = e.target.value;
+            setSurfaceFilter(nextSurface);
+            const params = new URLSearchParams();
+            if (projectFilter) params.set("project", projectFilter);
+            if (statusFilter) params.set("status", statusFilter);
+            if (nextSurface) params.set("surface", nextSurface);
+            const qs = params.toString();
+            onNavigate(qs ? `/apps?${qs}` : "/apps", { replace: true });
+          }}
           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
         >
           <option value="">All surfaces</option>

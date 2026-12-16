@@ -83,7 +83,7 @@ flowchart TD
     O["provrun Orchestrator (control, tracking, status, events, cancel, reconcile)"]
     O --> B["1. ProfilePolicy + ResourceBroker (authorize URIs, tools, models, DB grants)"]
     O --> S["2. StagingTransport + CatalogFileSystem.sync_readonly (fsspec sync and mounts)"]
-    O --> M["3. HostProxyManager (DB MCP/DSN proxy, optional LLM and OTLP proxy)"]
+    O --> M["3. BrokerGateway (MCP proxy, provcat-ro, optional LLM and OTLP proxy)"]
     O --> R["4. Runtime Driver (LocalProcess -> LocalDocker single -> LocalDocker Compose -> RemoteOrchestrator)"]
     R --> E["5. Host Verify, TraceImporter, Outputter, RunContext.finish -> SqliteStore and run:// bundle"]
 ```

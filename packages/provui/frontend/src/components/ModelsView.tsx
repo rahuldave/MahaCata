@@ -227,6 +227,7 @@ export function ModelsView({
     if (!modelUri) return;
     setLoading(true);
     setError(null);
+    setDetail(null);
     try {
       const target = versionAt ? `${modelUri}?at=${versionAt}` : modelUri;
       const res = await showModel(target);
@@ -253,6 +254,7 @@ export function ModelsView({
         setFormClassMax(res.model.data_classification_max ?? "");
       }
     } catch (err) {
+      setDetail(null);
       handleApiError(err);
     } finally {
       setLoading(false);
@@ -903,7 +905,15 @@ export function ModelsView({
         <select
           aria-label="Filter by provider"
           value={providerFilter}
-          onChange={(e) => setProviderFilter(e.target.value)}
+          onChange={(e) => {
+            const nextProvider = e.target.value;
+            setProviderFilter(nextProvider);
+            const params = new URLSearchParams();
+            if (nextProvider) params.set("provider", nextProvider);
+            if (envFilter) params.set("env", envFilter);
+            const qs = params.toString();
+            onNavigate(qs ? `/models?${qs}` : "/models", { replace: true });
+          }}
           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200"
         >
           <option value="">All providers</option>
@@ -915,7 +925,15 @@ export function ModelsView({
         </select>
         <input
           value={envFilter}
-          onChange={(e) => setEnvFilter(e.target.value)}
+          onChange={(e) => {
+            const nextEnv = e.target.value;
+            setEnvFilter(nextEnv);
+            const params = new URLSearchParams();
+            if (providerFilter) params.set("provider", providerFilter);
+            if (nextEnv) params.set("env", nextEnv);
+            const qs = params.toString();
+            onNavigate(qs ? `/models?${qs}` : "/models", { replace: true });
+          }}
           placeholder="Filter env (e.g. prod)"
           className="w-40 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200 placeholder-slate-500"
         />

@@ -1509,7 +1509,7 @@ def test_phase5c2_provui_branch_coverage(env5c2, tmp_path: Path, monkeypatch: py
                     }
                 },
             ).status_code
-            == 400
+            == 403
         )
 
         # GET /config on missing experiment (2448-2449)
