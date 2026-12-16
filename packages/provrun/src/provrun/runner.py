@@ -256,6 +256,7 @@ async def run_agent(
     code_dir: str | Path | None = None,  # Optional dev-only local code directory for code+pkg:// worker runs
     execution_id: str | None = None,  # Optional orchestration execution ID propagated to container labels
     allow_http_loopback: bool = False,  # Operator opt-in allowing http://127.0.0.1 MCP upstreams in BrokerGateway
+    prompt_suffix: str | None = None,  # Optional suffix appended after resolving a prompt:// URI on agent.prompt
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -393,6 +394,7 @@ async def run_agent(
                 code_dir=code_dir,
                 execution_id=execution_id,
                 allow_http_loopback=allow_http_loopback,
+                prompt_suffix=prompt_suffix,
             )
     finally:
         if tel.routes is not None:
@@ -913,6 +915,8 @@ def preflight_isolated_sweep(
     on_code_source_uri: Callable[[str], None] | None = None,  # Optional callback for code.yaml source repo URIs
 ) -> IsolatedPreflightResult:  # Aggregated IsolatedPreflightResult across all sweep setups
     """Run ``preflight_isolated_run()`` across every setup in a ``SweepSpec`` before leasing or spawning."""
+    from provevi.profiles import NETWORK_MODES
+
     from .models import ModelResolver
 
     mres = ModelResolver()
@@ -967,7 +971,8 @@ def preflight_isolated_sweep(
         all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
         setup_settings = dict(setup.settings)
         if all_q_mock and eff_backend == "litellm" and not eff_tools and not eff_mcps and not eff_ro:
-            setup_settings.setdefault("mock_response", spec.questions[0].mock_response)
+            if setup_settings.get("mock_response") is None:
+                setup_settings["mock_response"] = spec.questions[0].mock_response
         syn_agent = AgentSpec(
             name=setup.name,
             backend=eff_backend,
@@ -1012,17 +1017,35 @@ def preflight_isolated_sweep(
         )
         if first_res is None:
             first_res = res
+            agg_net = res.network_mode
+            agg_runtimes: set[str] = {res.runtime} if res.runtime is not None else set()
+            agg_images: set[str] = {res.image} if res.image is not None else set()
+        else:
+            if NETWORK_MODES.index(res.network_mode) > NETWORK_MODES.index(agg_net):
+                agg_net = res.network_mode
+            if res.runtime is not None:
+                agg_runtimes.add(res.runtime)
+            if res.image is not None:
+                agg_images.add(res.image)
         all_cred_refs.extend(res.credential_refs)
 
     assert first_res is not None
+    # Validate any prompt:// URIs on questions[1:] (questions[0].prompt was checked in preflight_isolated_run).
+    for q in spec.questions[1:]:
+        if isinstance(q.prompt, str) and q.prompt.startswith("prompt://"):
+            if first_res.profile is not None:
+                first_res.profile.check_uri_scheme("prompt")
+            mres.resolve_prompt(catalog, q.prompt, mode=eff_mode)
+    agg_runtime = next(iter(agg_runtimes)) if len(agg_runtimes) == 1 else None
+    agg_image = next(iter(agg_images)) if len(agg_images) == 1 else None
     return IsolatedPreflightResult(
         profile=first_res.profile,
         profile_pin=first_res.profile_pin,
         project_uri=first_res.project_uri,
         app_uri=first_res.app_uri,
-        network_mode=first_res.network_mode,
-        runtime=first_res.runtime,
-        image=first_res.image,
+        network_mode=agg_net,
+        runtime=agg_runtime,
+        image=agg_image,
         credential_refs=tuple(dict.fromkeys(all_cred_refs)),
     )
 
@@ -1092,6 +1115,7 @@ async def _run_agent(
     code_dir: str | Path | None = None,
     execution_id: str | None = None,
     allow_http_loopback: bool = False,
+    prompt_suffix: str | None = None,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -1132,6 +1156,7 @@ async def _run_agent(
         use_resource_broker = (
             profile is not None
             or profile_pin is not None
+            or app is not None
             or secrets_manager is not None
             or bool(agent.mcp_servers)
             or bool(agent.provcat_ro_prefixes)
@@ -1472,7 +1497,12 @@ async def _run_agent(
                 )
                 extra_meta["prompt_pinned"] = prompt_pin
                 extra_meta["prompt_sha256"] = hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
-                exec_agent = replace(exec_agent, prompt=prompt_text)
+                exec_agent = replace(
+                    exec_agent,
+                    prompt=f"{prompt_text}{prompt_suffix}" if prompt_suffix else prompt_text,
+                )
+        elif not early_denied and prompt_suffix:
+            exec_agent = replace(exec_agent, prompt=f"{exec_agent.prompt}{prompt_suffix}")
 
         # 3b. Authorize and resolve code+pkg:// manifest and source directory (or dev-only --code-dir).
         resolved_code_manifest: Any = None
@@ -1868,6 +1898,10 @@ def _resolve_project_and_app(
             app_record = None
         except (ProveviError, ProvcatError) as e:
             raise RunSettingError(f"invalid app manifest for {canon_app}: {e}") from e
+        if app_record is not None and app_record.project_uri:
+            rec_proj = app_record.project_uri.split("?", 1)[0].rstrip("/")
+            if rec_proj != canon_project:
+                raise RunSettingError(f"app {canon_app} manifest belongs to project {rec_proj}, not {canon_project}")
         return project_record, app_record, canon_app
 
     if app is None:
@@ -1890,6 +1924,11 @@ def _resolve_project_and_app(
         app_record = None
     except (ProveviError, ProvcatError) as e:
         raise RunSettingError(f"invalid app manifest for {canon_app}: {e}") from e
+    if app_record is not None and app_record.project_uri:
+        rec_proj = app_record.project_uri.split("?", 1)[0].rstrip("/")
+        canon_derived = project_record.uri.split("?", 1)[0].rstrip("/")
+        if rec_proj != canon_derived:
+            raise RunSettingError(f"app {canon_app} manifest belongs to project {rec_proj}, not {canon_derived}")
     return project_record, app_record, canon_app
 
 

@@ -6,10 +6,15 @@ from provcat import hooks
 
 @pytest.fixture(autouse=True)
 def no_hooks(monkeypatch, tmp_path_factory):
-    """No test reads the hooks file or the app of the machine it runs on."""
+    """No test reads the hooks file or shared host cache/runs/DB directories."""
     monkeypatch.delenv("PROVCAT_APP", raising=False)
     monkeypatch.delenv("PROVCAT_HOOKS", raising=False)
     monkeypatch.delenv("PROVRUN_TELEMETRY_POLICY", raising=False)
+    iso_root = tmp_path_factory.mktemp("provrun-iso")
+    monkeypatch.setenv("XDG_DATA_HOME", str(iso_root / "xdg"))
+    monkeypatch.setenv("PROVRUN_RUNS", str(iso_root / "runs"))
+    monkeypatch.setenv("PROVCAT_CACHE", str(iso_root / "provcat-cache"))
+    monkeypatch.delenv("PROVEVI_EXECUTIONS_DB", raising=False)
     # A run records the telemetry variables, and a failed test can print them:
     # none from the machine's own shell may reach a test.
     import os

@@ -18,7 +18,9 @@ import asyncio
 import inspect
 import json
 import math
+import os
 import re
+import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
@@ -197,15 +199,59 @@ class WorkflowContext:
         """Resolve a relative path strictly inside ``output_dir``."""
         return _safe_rel_path(self.output_dir, rel_path, label="output")
 
+    def paged_path(
+        self,
+        rel_path: str,  # Relative file path under the run's read-only /paged directory
+    ) -> Path:  # Resolved Path confined inside paged_dir
+        """Resolve a relative path strictly inside ``paged_dir``."""
+        if self.paged_dir is None:
+            raise ValueError("paged_dir is not configured for this run")
+        return _safe_rel_path(self.paged_dir, rel_path, label="paged")
+
+    def skill_path(
+        self,
+        rel_path: str,  # Relative file path under the run's read-only /skills directory
+    ) -> Path:  # Resolved Path confined inside skills_dir
+        """Resolve a relative path strictly inside ``skills_dir``."""
+        if self.skills_dir is None:
+            raise ValueError("skills_dir is not configured for this run")
+        return _safe_rel_path(self.skills_dir, rel_path, label="skills")
+
+    def context_pack_path(
+        self,
+        rel_path: str,  # Relative file path under the run's read-only /context/packs directory
+    ) -> Path:  # Resolved Path confined inside context_packs_dir
+        """Resolve a relative path strictly inside ``context_packs_dir``."""
+        if self.context_packs_dir is None:
+            raise ValueError("context_packs_dir is not configured for this run")
+        return _safe_rel_path(self.context_packs_dir, rel_path, label="context_packs")
+
+    def workspace_path(
+        self,
+        rel_path: str,  # Relative file path under the run's writable /workspace directory
+    ) -> Path:  # Resolved Path confined inside workspace_dir
+        """Resolve a relative path strictly inside ``workspace_dir``."""
+        if self.workspace_dir is None:
+            raise ValueError("workspace_dir is not configured for this run")
+        return _safe_rel_path(self.workspace_dir, rel_path, label="workspace")
+
     def write_output_text(
         self,
         rel_path: str,  # Relative file path under /output (for example response.txt)
         text: str,  # UTF-8 text written to the artifact file
     ) -> Path:  # Written artifact Path inside output_dir
-        """Write UTF-8 text to a path-confined file under ``output_dir``."""
+        """Atomically write UTF-8 text to a path-confined file under ``output_dir``."""
         target = self.output_path(rel_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text, encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".wf-out-", suffix=".tmp")
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return target
 
     def write_output_json(
@@ -218,10 +264,13 @@ class WorkflowContext:
         return self.write_output_text(rel_path, payload)
 
     def _authorize_step(self, name: str) -> None:
-        """Enforce broker tool authorization (and ProfilePolicy tool rules) before running a workflow step."""
+        """Enforce agent.tools allowlist and broker tool authorization before running a workflow step."""
         if not isinstance(name, str) or not name.strip():
             raise ValueError("workflow step name must be a non-empty string")
-        grant = self._ctx.broker.authorize_tool(self._ctx, name.strip())
+        clean = name.strip()
+        if self._agent.tools and clean not in self._agent.tools:
+            raise RunSettingError(f"workflow step {clean!r} is not declared in agent.tools")
+        grant = self._ctx.broker.authorize_tool(self._ctx, clean)
         self._ctx.broker.record(self._ctx, grant, purpose="workflow_step")
 
     def step(
@@ -456,7 +505,7 @@ class WorkflowBackend(InProcessBackend):
             data={"workflow": wf_name, "inputs": len(run.inputs)},
         )
 
-        if inspect.iscoroutinefunction(wf_fn):
+        if inspect.iscoroutinefunction(wf_fn) or inspect.iscoroutinefunction(getattr(wf_fn, "__call__", None)):
             raw_out = await wf_fn(wf_ctx)
         else:
             raw_out = await asyncio.to_thread(wf_fn, wf_ctx)
@@ -467,10 +516,16 @@ class WorkflowBackend(InProcessBackend):
         if agent.output_schema is not None:
             import jsonschema
 
-            candidate: Any = result.data if result.data is not None else _loads_strict_json(result.text)
-            jsonschema.validate(instance=candidate, schema=agent.output_schema)
-            # Enforce strict RFC 8259 JSON (reject NaN/Infinity) before writing response.json.
-            json.dumps(candidate, allow_nan=False)
+            try:
+                candidate: Any = result.data if result.data is not None else _loads_strict_json(result.text)
+                jsonschema.validate(instance=candidate, schema=agent.output_schema)
+                # Enforce strict RFC 8259 JSON (reject NaN/Infinity) before writing response.json.
+                json.dumps(candidate, allow_nan=False)
+            except Exception:
+                stale_json = run.output_dir / "response.json"
+                if stale_json.exists() and not stale_json.is_symlink():
+                    stale_json.unlink(missing_ok=True)
+                raise
             has_json_output = True
             json_output = candidate
         elif has_json_output:

@@ -24,6 +24,7 @@ import asyncio
 import hashlib
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -438,6 +439,20 @@ def _resolve_python_entrypoint(
     return argv
 
 
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+def _touch_events_nofollow(events_path: Path) -> None:
+    """Create or truncate events.ndjson with O_NOFOLLOW and 0o600 permissions."""
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(events_path, flags, 0o600)
+    except OSError as exc:
+        raise ProvrunError(f"cannot open events file safely: {exc}") from None
+    os.close(fd)
+
+
 def _python_prefix_binds(python_bin: Path) -> list[str]:
     """Build read-only bwrap mount flags for host Python prefix roots outside /usr.
 
@@ -459,12 +474,17 @@ def _python_prefix_binds(python_bin: Path) -> list[str]:
 
     resolved_bin = python_bin.resolve()
     _add_ro_bind(resolved_bin.parent.parent, resolved_bin.parent.parent)
-    if python_bin.is_symlink():
-        raw_target = Path(os.readlink(python_bin))
-        if not raw_target.is_absolute():
-            raw_target = python_bin.parent / raw_target
-        target_prefix = raw_target.parent.parent
+    cur = python_bin
+    seen_links: set[Path] = set()
+    while cur.is_symlink() and len(seen_links) < 16:
+        if cur in seen_links:
+            raise ProvrunError(f"symlink loop detected while resolving python binary: {cur}")
+        seen_links.add(cur)
+        raw_target = Path(os.readlink(cur))
+        nxt = raw_target if raw_target.is_absolute() else (cur.parent / raw_target)
+        target_prefix = nxt.parent.parent
         _add_ro_bind(target_prefix.resolve(), target_prefix)
+        cur = nxt
     _add_ro_bind(python_bin.parent.parent.resolve(), python_bin.parent.parent)
     return args
 
@@ -606,13 +626,13 @@ def build_bwrap_command(
         ("tools_bin_dir", tools_bin_dir),
         ("broker_socket_path", broker_socket_path),
         ("broker_token_file", broker_token_file),
+        ("venv_dir", venv_dir),
     ):
         if mount_p is not None and mount_p.is_symlink():
             raise ProvrunError(f"{mount_lbl} must not be a symlink: {mount_p}")
     events_path = _validate_events_path(events_dir)
     if not events_path.exists():
-        events_path.parent.mkdir(parents=True, exist_ok=True)
-        events_path.touch()
+        _touch_events_nofollow(events_path)
     if workspace_dir is not None:
         cmd.extend(["--bind", str(workspace_dir.resolve()), "/workspace"])
     cmd.extend(["--bind", str(output_dir.resolve()), "/output"])
@@ -682,6 +702,8 @@ def build_bwrap_command(
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
+            if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
+                raise ProvrunError(f"invalid extra_env variable name {k!r}")
             if k not in env_vars and not _is_blocked_extra_env(k):
                 env_vars[k] = v
     for k, v in sorted(env_vars.items()):
@@ -800,13 +822,14 @@ def build_sandbox_exec_command(
     python_executable: Path | None = None,  # Host Python used when venv_dir is None
 ) -> tuple[list[str], dict[str, str]]:  # (argv, clean_env) for macOS sandbox-exec
     """Construct a hardened macOS ``sandbox-exec`` command and clean environment."""
+    if venv_dir is not None and venv_dir.is_symlink():
+        raise ProvrunError(f"venv_dir must not be a symlink: {venv_dir}")
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
     events_path = _validate_events_path(events_dir)
     if not events_path.exists():
-        events_path.parent.mkdir(parents=True, exist_ok=True)
-        events_path.touch()
+        _touch_events_nofollow(events_path)
     events_path = events_path.resolve()
 
     home_dir = Path.home().resolve()
@@ -911,6 +934,8 @@ def build_sandbox_exec_command(
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
+            if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
+                raise ProvrunError(f"invalid extra_env variable name {k!r}")
             if k not in env_vars and not _is_blocked_extra_env(k):
                 env_vars[k] = v
     cmd = [sandbox_exec_bin, "-p", profile, "--", *_resolve_python_entrypoint(entrypoint, python_bin=py_bin)]
@@ -980,6 +1005,8 @@ def _build_unisolated_command(
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
         for k, v in extra_env.items():
+            if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
+                raise ProvrunError(f"invalid extra_env variable name {k!r}")
             if k not in env_vars and not _is_blocked_extra_env(k):
                 env_vars[k] = v
     return _resolve_python_entrypoint(entrypoint, python_bin=py_bin), env_vars
@@ -1035,8 +1062,9 @@ async def run_sandboxed_worker(
     if events_dir.is_symlink():
         raise ProvrunError(f"worker events directory must not be a symlink: {events_dir}")
     events_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(events_dir, 0o700)
     events_path = _validate_events_path(events_dir)
-    events_path.write_bytes(b"")
+    _touch_events_nofollow(events_path)
 
     await asyncio.to_thread(write_worker_request, run.input_dir, request)
 

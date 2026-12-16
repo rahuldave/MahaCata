@@ -281,8 +281,12 @@ def format_sweep_dag_mermaid(
         lines.append(f'    {mid}["{label}"]')
         by_kind[node["kind"]].append(mid)
 
+    seen_edges: set[tuple[str, str]] = set()
     for edge in dag["edges"]:
-        lines.append(f"    {id_map[edge['from']]} --> {id_map[edge['to']]}")
+        pair = (id_map[edge["from"]], id_map[edge["to"]])
+        if pair not in seen_edges:
+            seen_edges.add(pair)
+            lines.append(f"    {pair[0]} --> {pair[1]}")
 
     lines.append("    classDef root fill:#dcfce7,stroke:#16a34a,color:#14532d")
     lines.append("    classDef dependent fill:#dbeafe,stroke:#2563eb,color:#1e3a8a")
@@ -658,6 +662,13 @@ def lint_sweep_spec(
                             mres.resolve_model(catalog, eff_model, env=spec.settings.env, mode="lenient")
                         except Exception as exc:
                             issues.append(LintIssue("error", f"setups[{idx}].model", str(exc)))
+                elif eff_model.startswith("code+pkg://"):
+                    from .code_pkg import read_code_pkg
+
+                    try:
+                        read_code_pkg(catalog, eff_model, mode="lenient")
+                    except Exception as exc:
+                        issues.append(LintIssue("error", f"setups[{idx}].model", str(exc)))
                 elif "model" in getattr(catalog.resolver, "specs", {}):
                     issues.append(
                         LintIssue(
@@ -687,13 +698,13 @@ def lint_sweep_spec(
             )
             mcp_prefix = f"setups[{idx}].mcp_servers" if setup.mcp_servers else f"setups[{idx}].agent.mcp_servers"
             if eff_mcps:
-                from provcat import validate_mcp_uri
+                from provcat import read_mcp, validate_mcp_uri
 
                 for m_idx, mcp_uri in enumerate(eff_mcps):
                     try:
                         validate_mcp_uri(mcp_uri)
-                        catalog.resolve(mcp_uri)
-                    except ProvcatError as exc:
+                        read_mcp(catalog, mcp_uri, strict=False)
+                    except (ProvcatError, ValueError) as exc:
                         issues.append(LintIssue("error", f"{mcp_prefix}[{m_idx}]", str(exc)))
         for idx, q in enumerate(spec.questions):
             if q.prompt.startswith("prompt://"):
@@ -877,6 +888,41 @@ def _find_existing_cell_run(
                 return None
             expected_instr_pin = ri_pin
             expected_instr_sha = hashlib.sha256(ri_text.encode("utf-8")).hexdigest()
+        if not expected_code_dirty:
+            from .code_pkg import read_code_pkg, resolve_code_pkg_uri
+            from .docker_orchestrator import extract_image_digest
+            from .runner import _parse_settings_runtime, _select_code_runtime
+
+            code_pkg_uri = resolve_code_pkg_uri(agent_spec.backend, agent_spec.model, agent_spec.settings)
+            if code_pkg_uri is not None:
+                try:
+                    cm = read_code_pkg(catalog, code_pkg_uri, mode=mode)
+                    eff_rt = _select_code_runtime(cm, agent_spec.settings, explicit_runtime=expected_runtime, mode=mode)
+                except Exception:
+                    return None
+                if expected_code_pin is None:
+                    expected_code_pin = cm.pinned_uri
+                expected_runtime = eff_rt
+                if (
+                    expected_runtime == "single_container"
+                    and expected_image_digest is None
+                    and cm.container is not None
+                ):
+                    extracted_digest = extract_image_digest(cm.container.image)
+                    if extracted_digest:
+                        expected_image_digest = extracted_digest
+            elif expected_runtime is None:
+                try:
+                    expected_runtime = _parse_settings_runtime(agent_spec.settings)
+                except Exception:
+                    return None
+    elif agent_spec is not None and expected_runtime is None and not expected_code_dirty:
+        from .runner import _parse_settings_runtime
+
+        try:
+            expected_runtime = _parse_settings_runtime(agent_spec.settings)
+        except Exception:
+            return None
 
     candidates = store.runs_of_agent(agent_id, version=spec_hash)
     for rid in reversed(candidates):
@@ -1061,6 +1107,7 @@ async def run_sweep(
     session_id: str | None = None,  # Optional session ID linking coordinator and cell runs
     allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers in BrokerGateway
     node_cache: str | Path | None = None,  # Optional NodeBlobCache root forwarded to orchestrated cell payloads
+    tool_registry: Any = None,  # Optional ToolRegistry passed to PydanticAIBackend for tool-using setups
 ) -> SweepResult:  # Aggregated sweep outcome
     """Execute a cartesian setups x questions DAG sweep through `DagRunExecutor`."""
     from .executors import DagRunExecutor
@@ -1092,6 +1139,7 @@ async def run_sweep(
         session_id=session_id,
         allow_http_loopback=allow_http_loopback,
         node_cache=node_cache,
+        tool_registry=tool_registry,
     ).execute()
 
 

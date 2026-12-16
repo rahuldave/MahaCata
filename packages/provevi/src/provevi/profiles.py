@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -257,7 +258,19 @@ def _check_control_loosening(
                 if isinstance(resolved.get(list_path[0]), Mapping):
                     warnings.append(f"{dotted} allowlist cleared from {p_items!r}")
             else:
-                added = [item for item in r_items if item not in p_items]
+                if list_path == ("access", "allowed_mcp_servers"):
+                    p_norm = {
+                        item.strip().split("?", 1)[0].rstrip("/").lower()
+                        for item in p_items
+                        if isinstance(item, str) and item.strip()
+                    }
+                    added = [
+                        item
+                        for item in r_items
+                        if not isinstance(item, str) or item.strip().split("?", 1)[0].rstrip("/").lower() not in p_norm
+                    ]
+                else:
+                    added = [item for item in r_items if item not in p_items]
                 if added:
                     warnings.append(f"{dotted} allowlist widened with {added!r}")
 
@@ -395,6 +408,10 @@ def _deep_merge_section(
         if policy == "strict" and k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
             raise ProveviError(f"strict parent profile forbids overriding {dotted}")
         status = "overridden" if k in p_val else "added"
+        if isinstance(p_val.get(k), dict) and not isinstance(v, Mapping):
+            prefix_dot = f"{dotted}."
+            for stale_key in [ok for ok in origins if ok.startswith(prefix_dot)]:
+                del origins[stale_key]
         p_val[k] = copy.deepcopy(v)
         _record_leaf_origins(dotted, v, status, origins)
 
@@ -448,6 +465,10 @@ def resolve_profile(
         else:
             if policy == "strict" and sec != "metadata" and c_val != p_val:
                 raise ProveviError(f"strict parent profile forbids overriding {sec}")
+            if isinstance(p_val, dict) and not isinstance(c_val, Mapping):
+                prefix_dot = f"{sec}."
+                for stale_key in [ok for ok in origins if ok.startswith(prefix_dot)]:
+                    del origins[stale_key]
             merged[sec] = copy.deepcopy(c_val)
             origins[sec] = "overridden"
 
@@ -497,8 +518,8 @@ def _as_pos_float_opt(doc: Mapping[str, Any], path: tuple[str, ...]) -> float | 
     present, val = _nested_get(doc, path)
     if not present or val is None:
         return None
-    if isinstance(val, bool) or not isinstance(val, (int, float)) or float(val) <= 0:
-        raise ProveviError(f"profile {'.'.join(path)} must be a positive number, not {val!r}")
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)) or float(val) <= 0:
+        raise ProveviError(f"profile {'.'.join(path)} must be a finite positive number, not {val!r}")
     return float(val)
 
 
@@ -528,6 +549,8 @@ def _model_matches_entry(candidate: str, entry: str) -> bool:
     ent = entry.strip()
     if cand == ent:
         return True
+    if not (cand.startswith("model://") or ent.startswith("model://")):
+        return cand.replace(":", "/", 1) == ent.replace(":", "/", 1)
     if not (cand.startswith("model://") and ent.startswith("model://")):
         return False
     cand_base, cand_sel = _canonical_model_folder(cand)
@@ -717,9 +740,17 @@ class ProfilePolicy:
         if allowed and clean not in allowed:
             raise ProveviError(f"profile policy forbids URI scheme {clean!r}; allowed: {sorted(allowed)}")
         if clean == "mcp" and self.allowed_mcp_servers:
-            allowed_norm = {s.strip().rstrip("/").lower() for s in self.allowed_mcp_servers if isinstance(s, str)}
+            allowed_norm = {
+                s.strip().split("?", 1)[0].rstrip("/").lower()
+                for s in self.allowed_mcp_servers
+                if isinstance(s, str) and s.strip()
+            }
             srv_norm = mcp_server.strip().lower() if isinstance(mcp_server, str) and mcp_server.strip() else None
-            uri_norm = mcp_uri.strip().rstrip("/").lower() if isinstance(mcp_uri, str) and mcp_uri.strip() else None
+            uri_norm = (
+                mcp_uri.strip().split("?", 1)[0].rstrip("/").lower()
+                if isinstance(mcp_uri, str) and mcp_uri.strip()
+                else None
+            )
             matched = (srv_norm is not None and srv_norm in allowed_norm) or (
                 uri_norm is not None and uri_norm in allowed_norm
             )
@@ -753,17 +784,41 @@ class ProfilePolicy:
         """Verify that agent timeout and request_limit stay within profile caps."""
         timeout = limits.get("timeout")
         if self.max_timeout is not None and timeout is not None:
-            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or float(timeout) > self.max_timeout:
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or not math.isfinite(float(timeout))
+                or float(timeout) <= 0
+                or float(timeout) > self.max_timeout
+            ):
                 raise ProveviError(
                     f"agent timeout {timeout!r} exceeds profile execution.max_timeout {self.max_timeout!r}"
                 )
         req_limit = limits.get("request_limit")
         if self.max_request_limit is not None and req_limit is not None:
-            if isinstance(req_limit, bool) or not isinstance(req_limit, int) or req_limit > self.max_request_limit:
+            if (
+                isinstance(req_limit, bool)
+                or not isinstance(req_limit, int)
+                or req_limit < 1
+                or req_limit > self.max_request_limit
+            ):
                 raise ProveviError(
                     f"agent request_limit {req_limit!r} exceeds profile execution.max_request_limit "
                     f"{self.max_request_limit!r}"
                 )
+
+    def check_db_access(
+        self,
+        *,
+        read_only: bool = True,  # Whether the requested database operation is read-only
+        rows: int | None = None,  # Optional requested or returned row count to check against max_rows
+    ) -> None:  # Nothing; raises ProveviError when db_read_only or max_rows is violated
+        """Verify that a database operation satisfies ``db_read_only`` and ``max_rows`` controls."""
+        if self.db_read_only and not read_only:
+            raise ProveviError("profile policy enforces data.db.read_only and forbids write database access")
+        if self.max_rows is not None and rows is not None:
+            if isinstance(rows, bool) or not isinstance(rows, int) or rows < 0 or rows > self.max_rows:
+                raise ProveviError(f"database row count {rows!r} exceeds profile data.db.max_rows {self.max_rows!r}")
 
     def allows_cross_env_mcp(
         self,
@@ -829,7 +884,12 @@ def compile_profile_policy(
         warnings = source.resolution.warnings
         sha = source.resolution.sha256
         if eff_pin is None and source.chain:
-            eff_pin = source.chain[-1].pinned_uri
+            raw_pin = source.chain[-1].pinned_uri
+            base_pin, sep_pin, query_pin = raw_pin.partition("?")
+            clean_pin = base_pin.rstrip("/")
+            if clean_pin.lower().endswith("/profile.yaml"):
+                clean_pin = clean_pin[: -len("/profile.yaml")]
+            eff_pin = f"{clean_pin}?{query_pin}" if sep_pin else clean_pin
     elif isinstance(source, ProfileResolution):
         doc = source.resolved
         warnings = source.warnings
@@ -1087,11 +1147,18 @@ def _unwrap_leaf(node: Any, path: str) -> Any:
                 _check_wrapper_type(unwrapped, node.get("type"), path)
                 allowed = node.get("allowed_values")
                 if isinstance(allowed, list) and allowed:
+
+                    def _matches_allowed(val: Any) -> bool:
+                        """Compare val against allowed without conflating bool and int."""
+                        return any(
+                            (isinstance(val, bool) == isinstance(cand, bool)) and val == cand for cand in allowed
+                        )
+
                     if isinstance(unwrapped, list):
-                        bad = [item for item in unwrapped if item not in allowed]
+                        bad = [item for item in unwrapped if not _matches_allowed(item)]
                         if bad:
                             raise ProveviError(f"{path}: value(s) {bad!r} not in allowed_values {allowed!r}")
-                    elif unwrapped not in allowed:
+                    elif not _matches_allowed(unwrapped):
                         raise ProveviError(f"{path}: value {unwrapped!r} not in allowed_values {allowed!r}")
             return unwrapped
         return {k: _unwrap_leaf(v, f"{path}.{k}") for k, v in node.items()}

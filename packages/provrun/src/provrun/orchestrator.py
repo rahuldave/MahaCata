@@ -212,8 +212,10 @@ class ExecutionPlan:
     def __post_init__(self) -> None:
         if self.kind not in EXECUTION_KINDS:
             raise RunSettingError(f"execution kind must be one of {EXECUTION_KINDS}; got {self.kind!r}")
-        if self.max_parallel < 1:
+        if isinstance(self.max_parallel, bool) or not isinstance(self.max_parallel, int) or self.max_parallel < 1:
             raise RunSettingError(f"max_parallel must be >= 1; got {self.max_parallel!r}")
+        if self.profile is not None and not isinstance(self.profile, ProfilePolicy):
+            raise RunSettingError(f"profile must be a ProfilePolicy or None; got {type(self.profile).__name__}")
 
 
 @dataclass(frozen=True)
@@ -1097,7 +1099,7 @@ def build_worker_env(
     for lease in leases:
         keys: list[str] = []
         for k, v in lease.env_vars.items():
-            if k in _NEVER_FORWARD_ENV_KEYS:
+            if k in _NEVER_FORWARD_ENV_KEYS or not k or any(ch in k for ch in ("=", "\x00", "\r", "\n")):
                 continue
             env[k] = v
             keys.append(k)
@@ -1225,6 +1227,21 @@ class LocalProcessOrchestrator(Orchestrator):
         self._cancelling: set[str] = set()
         self._results: dict[str, Any] = {}
         self._leases: dict[str, list[SecretLease]] = {}
+        self._max_cached_entries: int = 256
+
+    def _evict_finished(self) -> None:
+        """Bound in-memory task, waiter, and result caches by evicting oldest completed entries."""
+        for eid in [k for k, t in list(self._tasks.items()) if t.done()]:
+            if len(self._tasks) <= self._max_cached_entries:
+                break
+            self._tasks.pop(eid, None)
+        for eid in [k for k, t in list(self._proc_waiters.items()) if t.done()]:
+            if len(self._proc_waiters) <= self._max_cached_entries:
+                break
+            self._proc_waiters.pop(eid, None)
+        while len(self._results) > self._max_cached_entries:
+            oldest = next(iter(self._results))
+            self._results.pop(oldest, None)
 
     @staticmethod
     def _id_of(handle_or_id: ExecutionHandle | str) -> str:
@@ -1414,6 +1431,7 @@ class LocalProcessOrchestrator(Orchestrator):
                 finally:
                     self._revoke_leases(plan.execution_id)
                 self._results[plan.execution_id] = res
+                self._evict_finished()
                 run_ids = _extract_run_ids(res)
                 self.store.append_event(
                     event_log,
@@ -1599,53 +1617,57 @@ class LocalProcessOrchestrator(Orchestrator):
     async def _watch_subprocess(self, execution_id: str, proc: asyncio.subprocess.Process) -> ExecutionHandle:
         """Single-flight drain of subprocess pipes and final handle reconciliation."""
         try:
-            _, stderr_bytes = await proc.communicate()
-        finally:
-            self._procs.pop(execution_id, None)
-        result_path = self.work_dir / f"{execution_id}.result.json"
-        if result_path.is_file():
             try:
-                self._results[execution_id] = json.loads(result_path.read_text(encoding="utf-8"))
-            except ValueError:  # pragma: no cover - corrupt worker result guard
-                pass
-        cur = self.store.get(execution_id)
-        if cur is not None and cur.status not in TERMINAL_EXECUTION_STATUSES:
-            err_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
-            cancel_requested = execution_id in self._cancelling or bool((cur.metadata or {}).get("cancel_requested"))
-            if cancel_requested and proc.returncode != 0:
-                final_status = "cancelled"
-                err_val: str | None = "cancelled"
-            elif proc.returncode == 0:
-                final_status = "completed"
-                err_val = None
-            else:
-                final_status = "failed"
-                err_val = err_text or f"worker exited with code {proc.returncode}"
-            run_ids = _extract_run_ids(self._results.get(execution_id))
-            updated, transitioned = self.store.transition_status(
-                execution_id,
-                final_status,
-                run_ids=run_ids,
-                finished_at=_utc_now(),
-                exit_code=proc.returncode,
-                error=err_val,
-                metadata={"exit_code": proc.returncode},
-            )
-            if transitioned and cur.event_log_path:
-                self.store.append_event(
-                    cur.event_log_path,
-                    {
-                        "type": f"execution_{final_status}",
-                        "execution_id": execution_id,
-                        "exit_code": proc.returncode,
-                    },
+                _, stderr_bytes = await proc.communicate()
+            finally:
+                self._procs.pop(execution_id, None)
+            result_path = self.work_dir / f"{execution_id}.result.json"
+            if result_path.is_file():
+                try:
+                    self._results[execution_id] = json.loads(result_path.read_text(encoding="utf-8"))
+                    self._evict_finished()
+                except ValueError:  # pragma: no cover - corrupt worker result guard
+                    pass
+            cur = self.store.get(execution_id)
+            if cur is not None and cur.status not in TERMINAL_EXECUTION_STATUSES:
+                err_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+                cancel_requested = execution_id in self._cancelling or bool(
+                    (cur.metadata or {}).get("cancel_requested")
                 )
+                if cancel_requested and proc.returncode != 0:
+                    final_status = "cancelled"
+                    err_val: str | None = "cancelled"
+                elif proc.returncode == 0:
+                    final_status = "completed"
+                    err_val = None
+                else:
+                    final_status = "failed"
+                    err_val = err_text or f"worker exited with code {proc.returncode}"
+                run_ids = _extract_run_ids(self._results.get(execution_id))
+                updated, transitioned = self.store.transition_status(
+                    execution_id,
+                    final_status,
+                    run_ids=run_ids,
+                    finished_at=_utc_now(),
+                    exit_code=proc.returncode,
+                    error=err_val,
+                    metadata={"exit_code": proc.returncode},
+                )
+                if transitioned and cur.event_log_path:
+                    self.store.append_event(
+                        cur.event_log_path,
+                        {
+                            "type": f"execution_{final_status}",
+                            "execution_id": execution_id,
+                            "exit_code": proc.returncode,
+                        },
+                    )
+                assert updated is not None
+                return updated
+            assert cur is not None
+            return cur
+        finally:
             self._revoke_leases(execution_id)
-            assert updated is not None
-            return updated
-        self._revoke_leases(execution_id)
-        assert cur is not None
-        return cur
 
     async def status(
         self,
@@ -1708,8 +1730,14 @@ class LocalProcessOrchestrator(Orchestrator):
             task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):
+            except asyncio.CancelledError:
+                cur_task = asyncio.current_task()
+                if cur_task is not None and cur_task.cancelling() > 0:
+                    raise
+            except Exception:
                 pass
+            finally:
+                self._revoke_leases(eid)
             cur_after = self.store.get(eid)
             if cur_after is not None and cur_after.status not in TERMINAL_EXECUTION_STATUSES:
                 if cur_after.event_log_path:
@@ -1718,7 +1746,6 @@ class LocalProcessOrchestrator(Orchestrator):
                         {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
                     )
                 self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
-                self._revoke_leases(eid)
             return await self.status(eid)
 
         proc = self._procs.get(eid)

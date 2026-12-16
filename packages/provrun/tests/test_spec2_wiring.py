@@ -1111,6 +1111,10 @@ def test_provr_cli_and_orchestrator_worker_non_bwrap(
                 "app://acme/demo/dev/myproj/cliapp",
                 "--surface",
                 "cli",
+                "--runs",
+                str(tmp_path / "runs-app-deny"),
+                "--executions-db",
+                str(tmp_path / "app-deny-exec.db"),
                 "--isolated",
             ]
         )

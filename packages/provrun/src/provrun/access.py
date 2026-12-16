@@ -517,10 +517,12 @@ def check_mcp_uri(
     """Validate canonical 4-segment mcp://org/domain/env/name shape, org/env scope and ProfilePolicy."""
     if not u.authority or len(u.segments) != 3 or any(not seg for seg in u.segments):
         return "mcp:// URI must have form mcp://org/domain/env/name"
-    if u.authority.lower() != ctx.org.lower():
+    if "%" in u.authority or any("%" in seg for seg in u.segments):
+        return "mcp:// URI segments must not contain percent-encoding"
+    if u.authority != ctx.org:
         return f"org {u.authority!r} is not this run's org {ctx.org!r}"
     mcp_uri = str(u.without_selector()).rstrip("/")
-    if u.segments[1].lower() != ctx.env.lower():
+    if u.segments[1] != ctx.env:
         if profile is None or not profile.allows_cross_env_mcp(mcp_uri):
             return f"env {u.segments[1]!r} is not this run's env {ctx.env!r}"
     if profile is not None:

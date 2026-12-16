@@ -72,6 +72,8 @@ class AgentSpec:
             raise TypeError("agent spec: skills must be a list of URI strings")
         for s in self.skills:
             check_uri(s, "agent spec: skill")
+            if not s.startswith("skill://"):
+                raise ValueError(f"agent spec: skill must start with skill://; got {s!r}")
         if not isinstance(self.mcp_servers, list) or not all(isinstance(m, str) for m in self.mcp_servers):
             raise TypeError("agent spec: mcp_servers must be a list of mcp:// URI strings")
         for m in self.mcp_servers:
@@ -103,7 +105,7 @@ class AgentSpec:
         d = dict(d)
         unknown = set(d) - set(cls.__dataclass_fields__)
         if unknown:
-            raise ValueError(f"agent spec: unknown keys {sorted(unknown)}")
+            raise ValueError(f"agent spec: unknown keys {sorted(unknown, key=repr)}")
         for k in ("name", "backend", "model", "prompt", "instructions"):
             if k in d and not isinstance(d[k], str):
                 raise TypeError(f"agent spec: {k} must be a string")
@@ -259,7 +261,7 @@ def _parse_run_doc(doc: Any, where: str) -> tuple[dict, AgentSpec, Any, str | No
         raise RunFileError(f"{where}: a run file is a mapping with run and agent sections")
     unknown = set(doc) - {"run", "agent", "telemetry", "experiment", "app", "project"}
     if unknown:
-        raise RunFileError(f"{where}: unknown sections {sorted(unknown)}")
+        raise RunFileError(f"{where}: unknown sections {sorted(unknown, key=repr)}")
     if "agent" not in doc:
         raise RunFileError(f"{where}: no agent section")
     run = doc.get("run") or {}
@@ -336,7 +338,7 @@ class RunSettings:
         "Check the run section and make the settings. Raises RunFileError."
         unknown = set(d) - set(cls.KEYS)
         if unknown:
-            raise RunFileError(f"{where}: unknown keys {sorted(unknown)}")
+            raise RunFileError(f"{where}: unknown keys {sorted(unknown, key=repr)}")
         missing = [k for k in ("org", "domain", "env", "actor") if not d.get(k)]
         if missing:
             raise RunFileError(f"{where} needs {missing}")
@@ -448,7 +450,8 @@ def build_rerun_spec(
         record = store.read_run(run_id)
         staged_inputs = store.inputs(run_id)
     else:
-        folder = find_run(run_id, runs_dir)
+        eff_runs_dir = runs_dir if runs_dir is not None else getattr(store, "root", None)
+        folder = find_run(run_id, eff_runs_dir)
         ev_dir = folder / "evidence" if (folder / "evidence").is_dir() else folder
         record = FolderRecord(ev_dir)
 

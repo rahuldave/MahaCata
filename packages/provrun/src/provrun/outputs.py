@@ -48,6 +48,8 @@ class Outputter:
                 raise ValueError(f"{f} is not a plain file; the output folder holds plain files only")
             if not f.is_file():
                 continue
+            if f.lstat().st_nlink != 1:
+                raise ValueError(f"{f} has multiple hard links; the output folder holds plain files only")
             rel = f.relative_to(run.output_dir).as_posix()
             uri = f"{ctx.run_uri}/output/{rel}"
             with ctx.recorder.step("output_artifact_created", self.__class__.__name__, refs=[uri]) as step:

@@ -305,7 +305,7 @@ def _normalize_tool_schema(raw_schema: Any) -> dict[str, Any]:
         schema = dict(raw_schema)
         if "type" not in schema:
             schema["type"] = "object"
-        if schema.get("type") == "object" and "properties" not in schema:
+        if schema.get("type") == "object" and not isinstance(schema.get("properties"), Mapping):
             schema["properties"] = {}
         return schema
     return {"type": "object", "properties": {}}
@@ -347,6 +347,8 @@ def broker_gateway_toolset(
     clean_token = token.strip() if isinstance(token, str) else ""
     if not clean_token:
         raise ValueError("broker_gateway_toolset requires a non-empty token")
+    if isinstance(socket_path, Path) and not socket_path.parts:
+        raise ValueError("broker_gateway_toolset socket_path cannot be empty")
     clean_sock = Path(socket_path) if socket_path is not None and str(socket_path).strip() else None
     clean_url = broker_url.strip() if isinstance(broker_url, str) and broker_url.strip() else None
     if clean_sock is None and clean_url is None:
@@ -542,7 +544,7 @@ _PROVIDER_ENV_KWARGS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
     "openai-responses": (("api_key", ("OPENAI_API_KEY",)), ("base_url", ("OPENAI_BASE_URL",))),
     "openai-decisions": (("api_key", ("OPENAI_API_KEY",)), ("base_url", ("OPENAI_BASE_URL",))),
     "anthropic": (("api_key", ("ANTHROPIC_API_KEY",)), ("base_url", ("ANTHROPIC_BASE_URL",))),
-    "google": (("api_key", ("GEMINI_API_KEY", "GOOGLE_API_KEY")), ("base_url", ("GOOGLE_BASE_URL",))),
+    "google": (("api_key", ("GOOGLE_API_KEY", "GEMINI_API_KEY")), ("base_url", ("GOOGLE_BASE_URL",))),
     "azure": (
         ("api_key", ("AZURE_OPENAI_API_KEY",)),
         ("azure_endpoint", ("AZURE_OPENAI_ENDPOINT",)),
@@ -714,18 +716,30 @@ class PydanticAIBackend(InProcessBackend):
             raise ValueError("the pydantic-ai backend runs in_process tools only")
         if tools:
             toolsets.append(FunctionToolset([t.fn for t in tools]))
-        if run.broker_socket_path is not None:
+        has_broker_sock = run.broker_socket_path is not None
+        has_broker_url = isinstance(run.broker_url, str) and bool(run.broker_url.strip())
+        if has_broker_sock or has_broker_url:
             if not run.broker_token or not run.execution_id:
                 raise RunSettingError(
-                    "PydanticAIBackend requires broker_token and execution_id alongside broker_socket_path"
+                    "PydanticAIBackend requires broker_token and execution_id alongside "
+                    "broker_socket_path or broker_url"
                 )
             raw_retries = agent.limits.get("retries", 2)
-            gw_retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) else 2
+            if isinstance(raw_retries, Mapping):
+                raw_tool_retries = raw_retries.get("tools", 2)
+                gw_retries = (
+                    raw_tool_retries
+                    if isinstance(raw_tool_retries, int) and not isinstance(raw_tool_retries, bool)
+                    else 2
+                )
+            else:
+                gw_retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) else 2
             toolsets.append(
                 broker_gateway_toolset(
                     execution_id=run.execution_id,
                     token=run.broker_token,
-                    socket_path=run.broker_socket_path,
+                    socket_path=run.broker_socket_path if has_broker_sock else None,
+                    broker_url=None if has_broker_sock else run.broker_url,
                     max_retries=max(0, gw_retries),
                 )
             )
@@ -756,9 +770,19 @@ class PydanticAIBackend(InProcessBackend):
             if run.paged_dir is not None and run.paged_dir.is_dir()
             else ""
         )
+        packs_note = (
+            f"\n[Context packs, read-only: {run.agent_context_packs}]"
+            if run.context_packs_dir is not None and run.context_packs_dir.is_dir()
+            else ""
+        )
+        workspace_note = (
+            f"\n[Workspace, writable: {run.agent_workspace}]"
+            if run.workspace_dir is not None and run.workspace_dir.is_dir()
+            else ""
+        )
         prompt = (
-            f"[Inputs, read-only: {listing}]{skills_note}{paged_note}\n[Write results under {run.agent_output}; "
-            f"work under {run.agent_scratch}]\n\n{agent.prompt}"
+            f"[Inputs, read-only: {listing}]{skills_note}{paged_note}{packs_note}{workspace_note}\n"
+            f"[Write results under {run.agent_output}; work under {run.agent_scratch}]\n\n{agent.prompt}"
         )
         ctx.recorder.emit(
             "prompt_rendered",
@@ -767,12 +791,19 @@ class PydanticAIBackend(InProcessBackend):
             payload={"instructions": agent.instructions, "prompt": prompt},
             data={"tools": agent.tools},
         )
+        default_req_limit = 25
+        if run.profile is not None and run.profile.max_request_limit is not None:
+            default_req_limit = min(default_req_limit, run.profile.max_request_limit)
+        raw_req_limit = agent.limits.get("request_limit")
+        eff_req_limit = default_req_limit if raw_req_limit is None else raw_req_limit
+        if run.profile is not None:
+            run.profile.check_limits({"request_limit": eff_req_limit})
         result = await pa.run(
             prompt,
             deps=RunDeps(sandbox, ctx),
             event_stream_handler=_stream_handler(ctx) if agent.stream else None,
             model_settings=agent.settings or None,
-            usage_limits=UsageLimits(request_limit=agent.limits.get("request_limit", 25)),
+            usage_limits=UsageLimits(request_limit=eff_req_limit),
         )
         output = result.output if isinstance(result.output, str) else json.dumps(result.output, default=str)
         messages = result.all_messages()

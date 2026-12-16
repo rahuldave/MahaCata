@@ -148,8 +148,12 @@ def broker_http_request(
             raise ProvrunError(f"request body must be valid finite JSON: {exc}") from None
         headers["Content-Type"] = "application/json"
 
+    if isinstance(socket_path, Path) and not socket_path.parts:
+        raise ProvrunError("PROVRUN_BROKER_SOCKET cannot be empty")
     sock_str = str(socket_path).strip() if socket_path is not None else ""
     url_str = broker_url.strip() if isinstance(broker_url, str) else ""
+    if sock_str and url_str:
+        raise ProvrunError("specify either socket_path or broker_url, not both")
     conn: http.client.HTTPConnection
     req_path = path
     if sock_str:
