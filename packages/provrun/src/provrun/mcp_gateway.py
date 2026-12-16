@@ -432,11 +432,12 @@ def _cap_value(val: Any, max_rows: int, depth: int) -> tuple[Any, bool]:
                         if inner_changed:
                             cur_item = {**cur_item, "text": json.dumps(capped_dict, allow_nan=False)}
                             item_changed = True
-                # Also recurse into non-text content dicts and any extra nested keys on content entries.
-                capped_extra, extra_changed = _cap_value(cur_item, max_rows, depth + 1)
-                if extra_changed:
-                    cur_item = capped_extra
-                    item_changed = True
+                # Recurse into non-text content dicts and nested values without extra depth on flat dicts.
+                if any(isinstance(v, (dict, list)) for v in cur_item.values()):
+                    capped_extra, extra_changed = _cap_value(cur_item, max_rows, depth + 1)
+                    if extra_changed:
+                        cur_item = capped_extra
+                        item_changed = True
                 if item_changed:
                     content_changed = True
                 new_content.append(cur_item)
@@ -1800,9 +1801,9 @@ def validate_mcp_and_paged_preflight(
         uri_org = parsed.authority
         uri_env = parsed.segments[1]
         srv_name = parsed.segments[2]
-        if uri_org.lower() != org.lower():
+        if uri_org != org:
             raise ProveviError(f"MCP URI {raw_uri!r} does not match run scope org={org!r} env={env!r}")
-        if uri_env.lower() != env.lower():
+        if uri_env != env:
             if profile is None or not profile.allows_cross_env_mcp(canon_folder):
                 raise ProveviError(f"MCP URI {raw_uri!r} does not match run scope org={org!r} env={env!r}")
         if has_paged and srv_name == PROVCAT_RO_BUILTIN_NAME:

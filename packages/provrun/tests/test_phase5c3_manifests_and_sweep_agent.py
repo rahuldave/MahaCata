@@ -252,7 +252,13 @@ def test_sweep_setup_agent_resolution_lint_and_execution(tmp_path: Path) -> None
     with pytest.raises(RunFileError, match="must specify model, models, or agent"):
         SweepSpec.from_dict({**sweep_doc, "setups": [{"name": "x", "backend": "litellm"}]})
 
-    # lint_sweep_spec catches missing explicit setup.model model:// URI and unresolvable skill URI
+    # Non-skill:// schemes in setup.skills are rejected up front by AgentSpec validation
+    with pytest.raises(RunFileError, match="skill must start with skill://"):
+        SweepSpec.from_dict(
+            {**sweep_doc, "setups": [{"name": "x", "agent": a_uri, "skills": ["unknown-scheme://a/b"]}]}
+        )
+
+    # lint_sweep_spec catches missing explicit setup.model model:// URI and unresolvable skill:// URI
     missing_model_lint = lint_sweep_spec(
         {
             **sweep_doc,
@@ -261,7 +267,7 @@ def test_sweep_setup_agent_resolution_lint_and_execution(tmp_path: Path) -> None
                     "name": "m",
                     "backend": "litellm",
                     "model": "model://acme/eval/dev/openai/missing",
-                    "skills": ["unknown-scheme://acme/risk/dev/sk"],
+                    "skills": ["skill://acme/too-short"],
                 }
             ],
         },

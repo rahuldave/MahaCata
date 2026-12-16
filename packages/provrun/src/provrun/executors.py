@@ -43,6 +43,7 @@ from .runner import (
     _own_experiment,
     _own_resource_uri,
     _resolve_project_and_app,
+    _valid_session_id,
     input_name,
     run_agent,
     run_file,
@@ -205,6 +206,7 @@ class DagRunExecutor(RunExecutor):
         session_id: str | None = None,  # Optional session ID linking coordinator and cell runs
         allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers in BrokerGateway
         node_cache: str | Path | None = None,  # Optional NodeBlobCache root forwarded to orchestrated cell payloads
+        tool_registry: Any = None,  # Optional ToolRegistry passed to PydanticAIBackend for tool-using setups
     ) -> None:
         if max_parallel < 1:
             raise RunSettingError(f"max_parallel must be >= 1; got {max_parallel!r}")
@@ -213,9 +215,17 @@ class DagRunExecutor(RunExecutor):
                 raise RunSettingError("surface must be a non-empty string")
             surface = surface.strip()
         if session_id is not None:
-            if not isinstance(session_id, str) or not session_id.strip():
-                raise RunSettingError("session_id must be a non-empty string")
+            if not _valid_session_id(session_id):
+                raise RunSettingError(f"session_id {session_id!r} must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}")
             session_id = session_id.strip()
+        if code_pin is not None:
+            if not isinstance(code_pin, str) or not code_pin.strip():
+                raise RunSettingError("code_pin must be a non-empty string")
+            code_pin = code_pin.strip()
+        if image_digest is not None:
+            if not isinstance(image_digest, str) or not image_digest.strip():
+                raise RunSettingError("image_digest must be a non-empty string")
+            image_digest = image_digest.strip()
         if not isinstance(allow_http_loopback, bool):
             raise RunSettingError(f"allow_http_loopback must be a bool; got {type(allow_http_loopback).__name__}")
         if orchestrator is not None and not isinstance(orchestrator, Orchestrator):
@@ -243,14 +253,13 @@ class DagRunExecutor(RunExecutor):
         self.orchestrator = orchestrator
         self.runtime_config = runtime_config
         self.runtime = norm_runtime
-        self.code_pin = code_pin.strip() if isinstance(code_pin, str) and code_pin.strip() else code_pin
-        self.image_digest = (
-            image_digest.strip() if isinstance(image_digest, str) and image_digest.strip() else image_digest
-        )
+        self.code_pin = code_pin
+        self.image_digest = image_digest
         self.code_dir = code_dir
         self.session_id = session_id
         self.allow_http_loopback = allow_http_loopback
         self.node_cache = node_cache
+        self.tool_registry = tool_registry
 
     async def execute(self) -> Any:  # SweepResult with coordinator dag_run_id and per-cell results
         """Open a DAG coordinator run, execute topological wavefront cells as child runs, and seal the coordinator."""
@@ -307,6 +316,10 @@ class DagRunExecutor(RunExecutor):
                     read_profile_chain(eff_catalog, eff_profile_pin), profile_pin=eff_profile_pin
                 )
                 _check_policy_surfaces([compiled_profile], self.surface, external_facing=self.external_facing)
+                if raw_project is not None:
+                    compiled_profile.check_uri_scheme("project")
+                if raw_app is not None:
+                    compiled_profile.check_uri_scheme("app")
             except (ProveviError, ProvcatError, OSError) as exc:
                 raise RunSettingError(str(exc)) from exc
         rc_rt = (
@@ -607,10 +620,15 @@ class DagRunExecutor(RunExecutor):
                         parsed_pin = parse_uri(upstream.pinned_bundle)
                         base = str(parsed_pin.without_selector())
                         if eff_bundle and upstream.run_id and not base.startswith(f"{eff_bundle}://"):
-                            base = (
+                            logical_base = (
                                 f"{eff_bundle}://{spec.settings.org}/{dag_b_domain}"
                                 f"/{dag_b_env}/{dag_b_project}/{dag_b_experiment}/{upstream.run_id}"
                             )
+                            logical_pin = eff_catalog.fs(register=False)._to_logical_pin(
+                                parse_uri(logical_base), parsed_pin
+                            )
+                            parsed_pin = parse_uri(logical_pin)
+                            base = str(parsed_pin.without_selector())
                         output_root = parse_uri(base).child("output")
 
                         def _pinned_child_uri(parts: tuple[str, ...]) -> str:
@@ -694,7 +712,13 @@ class DagRunExecutor(RunExecutor):
                 cell_runtime = sctx["eff_setup_runtime"]
                 all_inputs = [*question.inputs, *dep_inputs]
                 eff_settings = dict(setup.settings)
-                if question.mock_response is not None and eff_backend == "litellm" and not eff_tools:
+                if (
+                    question.mock_response is not None
+                    and eff_backend == "litellm"
+                    and not eff_tools
+                    and not eff_mcp_servers
+                    and not eff_provcat_ro_prefixes
+                ):
                     eff_settings["mock_response"] = question.mock_response
 
                 agent_spec = AgentSpec(
@@ -806,6 +830,11 @@ class DagRunExecutor(RunExecutor):
                 )
                 allow_list = list(spec.settings.allow) + dep_allow
                 child_run_id = make_child_run_id(dag_run_id, setup.name, question.id)
+                cell_backend = None
+                if self.tool_registry is not None and eff_backend == "pydantic-ai":
+                    from .backends.pydantic_ai import PydanticAIBackend
+
+                    cell_backend = PydanticAIBackend(registry=self.tool_registry)
                 single_exec = SingleRunExecutor(
                     agent_spec,
                     catalog=eff_catalog,
@@ -814,6 +843,7 @@ class DagRunExecutor(RunExecutor):
                     domain=spec.settings.domain,
                     env=spec.settings.env,
                     actor=spec.settings.actor,
+                    backend=cell_backend,
                     mode=eff_mode,
                     bundle_scheme=eff_bundle,
                     store=eff_store,
@@ -892,7 +922,11 @@ class DagRunExecutor(RunExecutor):
                         "runs_root": str(eff_root),
                         "mode": eff_mode,
                         "bundle_scheme": eff_bundle,
-                        "policy": str(self.policy) if isinstance(self.policy, (str, Path)) else None,
+                        "policy": (
+                            str(self.policy)
+                            if isinstance(self.policy, (str, Path))
+                            else (self.policy.to_dict() if hasattr(self.policy, "to_dict") else None)
+                        ),
                         "project": raw_project,
                         "app": raw_app,
                         "profile_pin": eff_profile_pin,
@@ -941,6 +975,8 @@ class DagRunExecutor(RunExecutor):
                     elif isinstance(res_obj, dict) and isinstance(res_obj.get("run_id"), str):
                         r_id = res_obj["run_id"]
                         r_status = str(res_obj.get("status") or cell_exec_outcome.handle.status)
+                        if cell_exec_outcome.handle.status in ("failed", "cancelled") and r_status == "completed":
+                            r_status = cell_exec_outcome.handle.status
                         r_folder = Path(res_obj["folder"]) if res_obj.get("folder") else None
                         resp_path = _safe_response_path(r_folder)
                         c_usd = _run_cost_usd(eff_store, r_id)
@@ -1104,9 +1140,20 @@ class JudgeExecutor(RunExecutor):
         self.surface = surface
         self.external_facing = external_facing
         self.runtime = _normalize_runtime_name(runtime)
+        if session_id is not None:
+            if not _valid_session_id(session_id):
+                raise RunSettingError(f"session_id {session_id!r} must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}")
+            session_id = session_id.strip()
         self.session_id = session_id
         self.allow_http_loopback = allow_http_loopback
         self.on_judge_run_id = on_judge_run_id
+
+    @staticmethod
+    def _compose_judge_prompt(base_prompt: str, suffix: str) -> tuple[str, str | None]:
+        """Keep prompt:// URIs intact for SingleRunExecutor governance and pinning, else concatenate inline."""
+        if base_prompt.startswith("prompt://"):
+            return base_prompt, suffix
+        return f"{base_prompt}{suffix}", None
 
     def _single_run_common_kwargs(self) -> dict[str, Any]:
         """Build governance, telemetry, and runtime kwargs forwarded to LLM judge SingleRunExecutor calls."""
@@ -1410,11 +1457,13 @@ class RubricJudge(JudgeExecutor):
         recorded: list[dict[str, Any]] = []
         for rid in self.run_ids:
             row, response_text = self._load_candidate(rid, eff_catalog)
-            prompt_text = (
-                f"{self.judge_spec.prompt}\n\n"
-                f"Rubric: {self.rubric}\n\n"
-                f"Candidate run {rid} output:\n{response_text}\n\n"
-                'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
+            prompt_text, prompt_suffix = self._compose_judge_prompt(
+                self.judge_spec.prompt,
+                (
+                    f"\n\nRubric: {self.rubric}\n\n"
+                    f"Candidate run {rid} output:\n{response_text}\n\n"
+                    'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
+                ),
             )
             per_run_spec = AgentSpec(
                 name=self.judge_spec.name,
@@ -1445,6 +1494,7 @@ class RubricJudge(JudgeExecutor):
                 experiment=judge_exp,
                 parent_run=rid,
                 run_kind="judge",
+                prompt_suffix=prompt_suffix,
                 **self._single_run_common_kwargs(),
             ).execute()
             if outcome.status != "completed":
@@ -1608,12 +1658,14 @@ class ReferenceJudge(JudgeExecutor):
                 )
             else:
                 assert eff_catalog is not None
-                prompt_text = (
-                    f"{self.judge_spec.prompt}\n\n"
-                    f"Rubric: {self.rubric}\n\n"
-                    f"Reference answer:\n{ref_text}\n\n"
-                    f"Candidate run {rid} output:\n{response_text}\n\n"
-                    'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
+                prompt_text, prompt_suffix = self._compose_judge_prompt(
+                    self.judge_spec.prompt,
+                    (
+                        f"\n\nRubric: {self.rubric}\n\n"
+                        f"Reference answer:\n{ref_text}\n\n"
+                        f"Candidate run {rid} output:\n{response_text}\n\n"
+                        'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
+                    ),
                 )
                 per_run_spec = AgentSpec(
                     name=self.judge_spec.name,
@@ -1644,6 +1696,7 @@ class ReferenceJudge(JudgeExecutor):
                     experiment=judge_exp,
                     parent_run=rid,
                     run_kind="judge",
+                    prompt_suffix=prompt_suffix,
                     **self._single_run_common_kwargs(),
                 ).execute()
                 if outcome.status != "completed":
@@ -1704,12 +1757,14 @@ class AgenticJudge(JudgeExecutor):
             pinned_bundle = row.get("pinned_bundle")
             if self.stage_candidate_bundle and isinstance(pinned_bundle, str) and pinned_bundle:
                 staged_inputs.append(InputSpec(uri=pinned_bundle, name="candidate"))
-            prompt_text = (
-                f"{self.judge_spec.prompt}\n\n"
-                f"Rubric: {self.rubric}\n\n"
-                f"Inspect any staged files under /input and evaluate candidate run {rid}.\n"
-                f"Candidate output:\n{response_text}\n\n"
-                'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
+            prompt_text, prompt_suffix = self._compose_judge_prompt(
+                self.judge_spec.prompt,
+                (
+                    f"\n\nRubric: {self.rubric}\n\n"
+                    f"Inspect any staged files under /input and evaluate candidate run {rid}.\n"
+                    f"Candidate output:\n{response_text}\n\n"
+                    'Respond as JSON: {"score": <number or bool>, "rationale": "<short reason>"}'
+                ),
             )
             per_run_spec = AgentSpec(
                 name=self.judge_spec.name,
@@ -1740,6 +1795,7 @@ class AgenticJudge(JudgeExecutor):
                 experiment=judge_exp,
                 parent_run=rid,
                 run_kind="judge",
+                prompt_suffix=prompt_suffix,
                 **self._single_run_common_kwargs(),
             ).execute()
             if outcome.status != "completed":
@@ -1835,12 +1891,14 @@ class EloJudge(JudgeExecutor):
                 rater = self.actor
             else:
                 assert self.judge_spec is not None and eff_catalog is not None
-                prompt_text = (
-                    f"{self.judge_spec.prompt}\n\n"
-                    f"Criterion ({self.metric_name}): {self.rubric}\n\n"
-                    f"Response A:\n{text_a}\n\n"
-                    f"Response B:\n{text_b}\n\n"
-                    'Respond as JSON: {"winner": "a" | "b" | "tie", "rationale": "<short reason>"}'
+                prompt_text, prompt_suffix = self._compose_judge_prompt(
+                    self.judge_spec.prompt,
+                    (
+                        f"\n\nCriterion ({self.metric_name}): {self.rubric}\n\n"
+                        f"Response A:\n{text_a}\n\n"
+                        f"Response B:\n{text_b}\n\n"
+                        'Respond as JSON: {"winner": "a" | "b" | "tie", "rationale": "<short reason>"}'
+                    ),
                 )
                 per_pair_spec = AgentSpec(
                     name=self.judge_spec.name,
@@ -1871,6 +1929,7 @@ class EloJudge(JudgeExecutor):
                     experiment=judge_exp,
                     parent_run=rid_a,
                     run_kind="judge",
+                    prompt_suffix=prompt_suffix,
                     **self._single_run_common_kwargs(),
                 ).execute()
                 if outcome.status != "completed":

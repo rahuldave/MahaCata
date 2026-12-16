@@ -21,6 +21,7 @@ kept, with a warning if it is not "true".
 from __future__ import annotations
 
 import base64
+import codecs
 import json
 import mimetypes
 import os
@@ -90,18 +91,20 @@ def _mime(name: str) -> str:
 
 
 def _is_utf8_text(path: Any) -> bool:
-    """Sniff up to 64 KiB of a file to detect extensionless UTF-8 text without NUL bytes."""
+    """Stream-sniff a file to verify valid UTF-8 text without NUL bytes across chunk boundaries."""
+    decoder = codecs.getincrementaldecoder("utf-8")()
     try:
         with path.open("rb") as f:
-            sample = f.read(65536)
-    except OSError:
-        return False
-    if b"\x00" in sample:
-        return False
-    try:
-        sample.decode("utf-8")
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                if b"\x00" in chunk:
+                    return False
+                decoder.decode(chunk, final=False)
+        decoder.decode(b"", final=True)
         return True
-    except UnicodeDecodeError:
+    except (OSError, UnicodeDecodeError):
         return False
 
 
@@ -171,9 +174,17 @@ _PROVIDER_KEY_ENV: dict[str, tuple[str, ...]] = {
     "openai": ("OPENAI_API_KEY",),
     "anthropic": ("ANTHROPIC_API_KEY",),
     "azure": ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY"),
+    "azure_ai": ("AZURE_AI_API_KEY", "AZURE_API_KEY"),
+    "azure-foundry": ("AZURE_AI_API_KEY", "AZURE_API_KEY"),
+    "bedrock": ("AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID"),
+    "aws-bedrock": ("AWS_BEARER_TOKEN_BEDROCK", "AWS_ACCESS_KEY_ID"),
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     "google": ("GOOGLE_API_KEY", "GEMINI_API_KEY"),
+    "vertex": ("GOOGLE_API_KEY",),
     "vertex_ai": ("GOOGLE_API_KEY",),
+    "gcp-vertex": ("GOOGLE_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "xai": ("XAI_API_KEY",),
     "groq": ("GROQ_API_KEY",),
     "openrouter": ("OPENROUTER_API_KEY",),
     "cohere": ("COHERE_API_KEY",),

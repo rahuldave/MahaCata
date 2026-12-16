@@ -71,6 +71,14 @@ def parse_credential_ref(
     return scheme, target
 
 
+def _check_env_key(key: str) -> str:
+    """Validate an environment variable name before inserting it into a SecretLease."""
+    clean = key.strip()
+    if not clean or any(ch in clean for ch in ("=", "\x00", "\r", "\n")):
+        raise SecretError(f"invalid environment variable name {key!r}")
+    return clean
+
+
 def _lease_expiry(ttl_seconds: int) -> str:
     """Compute an ISO-8601 UTC expiry timestamp ttl_seconds from now."""
     if ttl_seconds < 1:
@@ -199,7 +207,7 @@ class LocalEnvSecretsManager(SecretsManager):
                 val = env.get(key)
                 if not val:
                     raise SecretError(f"pre-leased environment variable {key!r} for {ref!r} is not set or empty")
-                dest = (
+                dest = _check_env_key(
                     target_env.strip() if len(keys) == 1 and isinstance(target_env, str) and target_env.strip() else key
                 )
                 found[dest] = val
@@ -217,7 +225,9 @@ class LocalEnvSecretsManager(SecretsManager):
             val = env.get(target)
             if not val:
                 raise SecretError(f"environment variable {target!r} for {ref!r} is not set or empty")
-            env_key = target_env.strip() if isinstance(target_env, str) and target_env.strip() else target
+            env_key = _check_env_key(
+                target_env.strip() if isinstance(target_env, str) and target_env.strip() else target
+            )
             return SecretLease(
                 ref=ref,
                 scheme=scheme,
@@ -373,7 +383,10 @@ class LocalEncryptedSecretsManager(SecretsManager):
         if not self.vault_path.exists():
             return {}
         try:
-            envelope = json.loads(self.vault_path.read_text(encoding="utf-8"))
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.vault_path, flags)
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                envelope = json.load(fh)
         except (OSError, ValueError) as exc:
             raise SecretError(f"cannot read encrypted vault: {exc}") from exc
         version = envelope.get("v") if isinstance(envelope, dict) else None
@@ -457,20 +470,21 @@ class LocalEncryptedSecretsManager(SecretsManager):
     ) -> bool:  # True if the key existed and was removed
         """Remove one secret key from the local encrypted vault."""
         self._check_not_symlink()
-        if not self.vault_path.parent.exists():
+        clean_key = key.strip()
+        if not clean_key or not self.vault_path.parent.exists():
             return False
         with self._vault_lock(exclusive=True):
             data = self._read_all()
-            if key not in data:
+            if clean_key not in data:
                 return False
-            del data[key]
+            del data[clean_key]
             self._write_all(data)
             return True
 
     def list_keys(self) -> list[str]:  # Sorted secret key names (never values)
         """Return the sorted list of secret key names stored in the vault."""
         self._check_not_symlink()
-        if not self.vault_path.exists():
+        if not self.vault_path.parent.exists():
             return []
         with self._vault_lock(exclusive=False):
             return sorted(self._read_all())
@@ -487,13 +501,13 @@ class LocalEncryptedSecretsManager(SecretsManager):
         if scheme != "local-vault":
             raise SecretError(f"{self.name} does not support {ref!r}")
         self._check_not_symlink()
-        if not self.vault_path.exists():
+        if not self.vault_path.parent.exists():
             raise SecretError(f"secret {target!r} was not found in local encrypted vault")
         with self._vault_lock(exclusive=False):
             data = self._read_all()
         if target not in data:
             raise SecretError(f"secret {target!r} was not found in local encrypted vault")
-        env_key = (
+        env_key = _check_env_key(
             target_env.strip()
             if isinstance(target_env, str) and target_env.strip()
             else target.upper().replace("/", "_").replace("-", "_")
@@ -578,7 +592,7 @@ class AzureKeyVaultSecretsManager(SecretsManager):
             raise SecretError(f"failed to fetch {ref!r} from Azure Key Vault: {exc}") from exc
         if not isinstance(val, str) or not val:
             raise SecretError(f"Azure Key Vault secret {ref!r} is empty")
-        env_key = (
+        env_key = _check_env_key(
             target_env.strip()
             if isinstance(target_env, str) and target_env.strip()
             else secret_name.upper().replace("-", "_")

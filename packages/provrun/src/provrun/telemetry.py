@@ -137,6 +137,11 @@ def load_policy(
     the file is bad."""
     if isinstance(policy, TelemetryPolicy):
         return policy
+    if isinstance(policy, Mapping):
+        try:
+            return TelemetryPolicy.from_dict(dict(policy))
+        except ProveviError as e:
+            raise RunSettingError(str(e)) from e
     path = policy if policy is not None else os.environ.get(POLICY_ENV) or None
     if path is None:
         return TelemetryPolicy.deny_all()

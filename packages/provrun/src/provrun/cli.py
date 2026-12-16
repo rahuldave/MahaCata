@@ -114,9 +114,7 @@ def _dry_run_preflight(
     raw_net_mode = rf.agent.settings.get("network_mode", "none")
     if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
         raise RunSettingError(f"agent.settings['network_mode'] must be a non-empty string, got {raw_net_mode!r}")
-    eff_net_mode = _validate_network_mode(raw_net_mode)
-    if eff_mode == "strict" and eff_net_mode != "none" and not (profile_pin or s.profile_pin):
-        raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
+    _validate_network_mode(raw_net_mode)
     if code_pkg_uri is not None:
         code_manifest = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
         eff_runtime = _select_code_runtime(
@@ -129,7 +127,22 @@ def _dry_run_preflight(
                     f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); "
                     f"got {code_manifest.container.image!r}"
                 )
-    elif code_dir is None:
+    elif code_dir is not None:
+        cdir_yaml = Path(code_dir).expanduser().resolve() / "code.yaml"
+        if cdir_yaml.is_file():
+            import hashlib
+
+            from .code_pkg import parse_code_manifest
+
+            raw_cbytes = cdir_yaml.read_bytes()
+            code_manifest = parse_code_manifest(
+                load_yaml(raw_cbytes.decode("utf-8")),
+                sha256=hashlib.sha256(raw_cbytes).hexdigest(),
+            )
+            eff_runtime = _select_code_runtime(
+                code_manifest, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
+            )
+    else:
         if eff_runtime == "single_container" or settings_rt == "single_container":
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
         model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode)
@@ -423,14 +436,23 @@ def cmd_run(args) -> int:
         inputs=tuple(i.uri for i in rf.agent.inputs),
     )
 
-    from .runner import _agent_uses_offline_mock
+    from .runner import _agent_uses_offline_mock, _valid_session_id
 
+    eff_session_id = getattr(args, "session_id", None)
+    if eff_session_id is not None and not _valid_session_id(eff_session_id):
+        raise RunSettingError(f"--session-id {eff_session_id!r} must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}")
+    tools_dir_arg = getattr(args, "tools_dir", None)
+    resolved_tools_dir: str | None = None
+    if tools_dir_arg is not None:
+        td_path = Path(tools_dir_arg).expanduser().resolve()
+        if not td_path.is_dir():
+            raise RunSettingError(f"--tools-dir must be an existing directory: {tools_dir_arg}")
+        resolved_tools_dir = str(td_path)
     has_run_governance = bool(args.profile_pin or rf.settings.profile_pin or args.app or rf.app)
     if args.isolated:
         from .runner import preflight_isolated_run
 
         eff_external_facing = bool(getattr(args, "external_facing", False))
-        eff_session_id = getattr(args, "session_id", None)
         pf = preflight_isolated_run(
             catalog,
             rf,
@@ -476,6 +498,7 @@ def cmd_run(args) -> int:
                 "surface": eff_surface,
                 "external_facing": eff_external_facing,
                 "allow_http_loopback": allow_loopback_mcp,
+                "tools_dir": resolved_tools_dir,
             },
         )
 
@@ -506,12 +529,50 @@ def cmd_run(args) -> int:
         resolved_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode)
         if resolved_rt == "single_container" and resolved_cm.container is not None:
             plan_image = resolved_cm.container.image
-    elif args.code_dir is None:
+    elif args.code_dir is not None:
+        cdir_yaml = Path(args.code_dir).expanduser().resolve() / "code.yaml"
+        if cdir_yaml.is_file():
+            from .code_pkg import parse_code_manifest
+
+            resolved_cm = parse_code_manifest(load_yaml(cdir_yaml.read_text(encoding="utf-8")))
+            resolved_rt = _select_code_runtime(
+                resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
+            )
+            if resolved_rt == "single_container" and resolved_cm.container is not None:
+                plan_image = resolved_cm.container.image
+    else:
+        if eff_runtime is not None and settings_rt is not None and eff_runtime != settings_rt:
+            raise RunSettingError(
+                f"explicit --runtime {eff_runtime!r} conflicts with agent.settings['runtime'] {settings_rt!r}"
+            )
         if eff_runtime == "single_container" or settings_rt == "single_container":
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
 
     use_docker_orch = resolved_rt == "single_container" or settings_rt == "single_container"
     orch: Any = LocalDockerOrchestrator(proc_orch.store) if use_docker_orch else proc_orch
+    plan_profile: Any = None
+    if use_docker_orch and has_run_governance:
+        from provevi import compile_profile_policy, read_profile_chain
+
+        from .runner import _resolve_project_and_app, validate_app_runtime
+
+        eff_pp = args.profile_pin or rf.settings.profile_pin
+        eff_app_uri = args.app or rf.app
+        eff_proj_uri = args.project or rf.project
+        if eff_app_uri is not None:
+            proj_rec, app_rec, _ = _resolve_project_and_app(catalog, eff_proj_uri, eff_app_uri)
+            if app_rec is not None:
+                eff_pp = validate_app_runtime(
+                    app_rec,
+                    env=rf.settings.env,
+                    mode=args.mode,
+                    experiment=rf.experiment,
+                    project_default_experiment=(proj_rec.project.default_experiment if proj_rec is not None else None),
+                    profile_pin=eff_pp,
+                    surface=eff_surface,
+                )
+        if eff_pp is not None:
+            plan_profile = compile_profile_policy(read_profile_chain(catalog, eff_pp), profile_pin=eff_pp)
 
     store = provevi.open_store(store_uri) if store_uri else None
     extra: dict[str, Any] = {}
@@ -533,6 +594,11 @@ def cmd_run(args) -> int:
         extra["session_id"] = args.session_id
     if allow_loopback_mcp:
         extra["allow_http_loopback"] = True
+    if resolved_tools_dir is not None and rf.agent.backend == "pydantic-ai":
+        from .backends.pydantic_ai import PydanticAIBackend
+        from .tools import ToolRegistry
+
+        extra["backend"] = PydanticAIBackend(registry=ToolRegistry([Path(resolved_tools_dir)]))
     need_run_sm = (
         has_run_governance
         or bool(rf.agent.mcp_servers)
@@ -553,6 +619,7 @@ def cmd_run(args) -> int:
         kind="single_run",
         run_settings=rf.settings,
         nodes=(node,),
+        profile=plan_profile,
         runtime_config=RuntimeConfig(topology=plan_topology, image=plan_image, network_mode=plan_net),
         requested_by=rf.settings.actor,
         payload=plan_payload,
@@ -618,7 +685,23 @@ def cmd_sweep(args) -> int:
     eff_external_facing = bool(getattr(args, "external_facing", False))
     eff_code_dir = getattr(args, "code_dir", None)
     eff_session_id = getattr(args, "session_id", None)
+    if eff_session_id is not None:
+        from .runner import _valid_session_id
+
+        if not _valid_session_id(eff_session_id):
+            raise RunSettingError(f"--session-id {eff_session_id!r} must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}")
     allow_loopback_mcp = bool(getattr(args, "allow_loopback_mcp", False))
+    tools_dir_arg = getattr(args, "tools_dir", None)
+    resolved_tools_dir_sw: str | None = None
+    sweep_tool_registry: Any = None
+    if tools_dir_arg is not None:
+        from .tools import ToolRegistry
+
+        td_sw_path = Path(tools_dir_arg).expanduser().resolve()
+        if not td_sw_path.is_dir():
+            raise RunSettingError(f"--tools-dir must be an existing directory: {tools_dir_arg}")
+        resolved_tools_dir_sw = str(td_sw_path)
+        sweep_tool_registry = ToolRegistry([td_sw_path])
     orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs)
     nodes = tuple(
         DagNodePlan(
@@ -681,6 +764,7 @@ def cmd_sweep(args) -> int:
                 "external_facing": eff_external_facing,
                 "session_id": eff_session_id,
                 "allow_http_loopback": allow_loopback_mcp,
+                "tools_dir": resolved_tools_dir_sw,
             },
         )
 
@@ -748,6 +832,7 @@ def cmd_sweep(args) -> int:
                     session_id=eff_session_id,
                     allow_http_loopback=allow_loopback_mcp,
                     node_cache=node_cache_arg,
+                    tool_registry=sweep_tool_registry,
                 )
             except BaseException as exc:
                 exc_box.append(exc)
@@ -1308,13 +1393,14 @@ def cmd_judge(args) -> int:
         exc_box: list[BaseException] = []
 
         async def _body() -> dict[str, Any]:
-            """Run judge pass and return target run IDs for handle tracking."""
+            """Run judge pass and return judge and target run IDs for handle tracking."""
+            judge_rids: list[str] = []
             try:
-                await _execute_judge_pass(args, store, target_runs, kind)
+                await _execute_judge_pass(args, store, target_runs, kind, on_judge_run_id=judge_rids.append)
             except BaseException as exc:
                 exc_box.append(exc)
                 raise
-            return {"run_ids": list(target_runs)}
+            return {"run_ids": judge_rids, "target_run_ids": list(target_runs)}
 
         handle = await orch.submit(plan, callable_fn=_body)
         await orch.wait(handle)
@@ -1325,14 +1411,26 @@ def cmd_judge(args) -> int:
     return asyncio.run(_tracked_judge())
 
 
-async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kind: str) -> None:
+async def _execute_judge_pass(
+    args: Any,
+    store: Any,
+    target_runs: list[str],
+    kind: str,
+    *,
+    on_judge_run_id: Any = None,
+) -> None:
     """Run one validated judge pass asynchronously and print its JSON output."""
     from provevi import ProveviError
 
     from .executors import AgenticJudge, EloJudge, ReferenceJudge
+    from .runner import _valid_session_id
     from .secrets import default_secrets_manager
     from .spec import AgentSpec
     from .sweep import run_judge_pass
+
+    eff_j_sid = getattr(args, "session_id", None)
+    if eff_j_sid is not None and not _valid_session_id(eff_j_sid):
+        raise RunSettingError(f"--session-id {eff_j_sid!r} must match [A-Za-z0-9][A-Za-z0-9._:-]{{0,127}}")
 
     def _open_judge_catalog() -> Catalog:
         """Open catalog for judge execution, honoring --node-cache when provided."""
@@ -1360,8 +1458,9 @@ async def _execute_judge_pass(args: Any, store: Any, target_runs: list[str], kin
         "surface": getattr(args, "surface", None),
         "external_facing": bool(getattr(args, "external_facing", False)),
         "runtime": getattr(args, "runtime", None),
-        "session_id": getattr(args, "session_id", None),
+        "session_id": eff_j_sid,
         "allow_http_loopback": bool(getattr(args, "allow_loopback_mcp", False)),
+        "on_judge_run_id": on_judge_run_id,
     }
 
     def _make_llm_spec(
@@ -1756,6 +1855,11 @@ def main(
         action="store_true",
         help="allow http://127.0.0.1 MCP upstreams in BrokerGateway for local development or demos",
     )
+    r.add_argument(
+        "--tools-dir",
+        type=Path,
+        help="folder of Python tool modules (each exporting TOOLS) loaded into ToolRegistry",
+    )
     r.set_defaults(fn=cmd_run)
 
     # sweep
@@ -1825,6 +1929,11 @@ def main(
         "--allow-loopback-mcp",
         action="store_true",
         help="allow http://127.0.0.1 MCP upstreams in BrokerGateway for local development or demos",
+    )
+    sw.add_argument(
+        "--tools-dir",
+        type=Path,
+        help="folder of Python tool modules (each exporting TOOLS) loaded into ToolRegistry",
     )
     sw.set_defaults(fn=cmd_sweep)
 

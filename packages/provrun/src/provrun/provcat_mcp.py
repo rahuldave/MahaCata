@@ -13,6 +13,7 @@ identically to upfront inputs.
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import math
 import os
@@ -987,6 +988,7 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                 "files": [{"index": i, "path": str(snap.path)} for i, snap in enumerate(candidates)],
             }
         )
+        worker_env = {k: v for k, v in os.environ.items() if k in ("LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT")}
         try:
             proc = subprocess.run(
                 [sys.executable, "-I", "-c", _REGEX_GREP_WORKER],
@@ -994,7 +996,7 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                 capture_output=True,
                 text=True,
                 timeout=self.grep_timeout_seconds,
-                env={},
+                env=worker_env,
                 check=False,
             )
         except subprocess.TimeoutExpired:
@@ -1074,25 +1076,28 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                     if len(matches) >= max_matches:
                         truncated = True
                         break
-                    files_scanned += 1
                     try:
-                        for line_no, raw_line in _iter_bounded_grep_lines(snap.path):
-                            text_line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                            haystack = text_line if case_sensitive else text_line.lower()
-                            if needle in haystack:
-                                matches.append(
-                                    {
-                                        "uri": str(snap.uri),
-                                        "pinned": str(snap.pinned),
-                                        "sha256": snap.digest,
-                                        "line": line_no,
-                                        "text": text_line[:_MAX_MATCH_LINE_CHARS],
-                                    }
-                                )
-                                per_file_counts[idx] = per_file_counts.get(idx, 0) + 1
-                                if len(matches) >= max_matches:
-                                    truncated = True
-                                    break
+                        lines_iter = iter(_iter_bounded_grep_lines(snap.path))
+                        first = next(lines_iter, None)
+                        files_scanned += 1
+                        if first is not None:
+                            for line_no, raw_line in itertools.chain((first,), lines_iter):
+                                text_line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                                haystack = text_line if case_sensitive else text_line.lower()
+                                if needle in haystack:
+                                    matches.append(
+                                        {
+                                            "uri": str(snap.uri),
+                                            "pinned": str(snap.pinned),
+                                            "sha256": snap.digest,
+                                            "line": line_no,
+                                            "text": text_line[:_MAX_MATCH_LINE_CHARS],
+                                        }
+                                    )
+                                    per_file_counts[idx] = per_file_counts.get(idx, 0) + 1
+                                    if len(matches) >= max_matches:
+                                        truncated = True
+                                        break
                     except OSError:
                         continue
             else:
@@ -1117,11 +1122,12 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                     )
                     per_file_counts[idx] = per_file_counts.get(idx, 0) + 1
 
-        for idx, count in per_file_counts.items():
-            snap = candidates[idx]
-            child_uri = str(snap.uri)
+        for idx in per_file_counts:
+            child_uri = str(candidates[idx].uri)
             if child_uri != uri_prefix:
                 session.request_access(child_uri, "pinned_read", purpose="provcat_ro:provcat.grep_match")
+        for idx, count in per_file_counts.items():
+            snap = candidates[idx]
             self._record_paged_input(
                 session,
                 snap,
@@ -1374,7 +1380,7 @@ class ProvcatReadOnlyMcp(BuiltinMcpHandler):
                     if is_dir:
                         os.chmod(dest, 0o555)
                 except McpGatewayError:
-                    _cleanup_readonly_path(tmp_dest)
+                    _cleanup_readonly_path(dest if placed_dest else tmp_dest)
                     raise
                 except (ProvcatError, OSError) as exc:
                     _cleanup_readonly_path(dest if placed_dest else tmp_dest)

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +47,24 @@ def run_worker_payload(
     result_path = Path(doc["result_path"])
     payload: dict[str, Any] = dict(doc.get("payload") or {})
 
+    prev_sigterm = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+
+        def _on_sigterm(_signum: int, _frame: Any) -> None:
+            """Stop any managed Docker containers tagged with this execution_id before exiting."""
+            try:
+                from .docker_orchestrator import LocalDockerOrchestrator
+
+                LocalDockerOrchestrator(store)._stop_containers_by_label(execution_id)
+            except Exception:
+                pass
+            raise SystemExit(143)
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+        installed_sigterm = True
+
     try:
         cat = _open_worker_catalog(payload.get("catalog_config"), payload.get("tenant"), payload.get("node_cache"))
         ev_store = open_store(payload["evidence_store"]) if payload.get("evidence_store") else None
@@ -80,6 +100,12 @@ def run_worker_payload(
             from .runner import _agent_uses_offline_mock
 
             optional_kw["execution_id"] = execution_id
+            tools_dir = payload.get("tools_dir")
+            if tools_dir is not None and rf.agent.backend == "pydantic-ai":
+                from .backends.pydantic_ai import PydanticAIBackend
+                from .tools import ToolRegistry
+
+                optional_kw["backend"] = PydanticAIBackend(registry=ToolRegistry([Path(tools_dir)]))
             eff_prof = payload.get("profile_pin") or rf.settings.profile_pin
             eff_app = payload.get("app") or rf.app
             if (os.environ.get("PROVRUN_LEASED_REFS") or eff_prof is not None or eff_app is not None) and not (
@@ -99,6 +125,12 @@ def run_worker_payload(
             err = None if ok else str(outcome.error or "run failed")
         elif kind == "dag_sweep":
             spec = SweepSpec.from_dict(payload["sweep_doc"], where="worker-sweep")
+            worker_tool_registry = None
+            tools_dir = payload.get("tools_dir")
+            if tools_dir is not None:
+                from .tools import ToolRegistry
+
+                worker_tool_registry = ToolRegistry([Path(tools_dir)])
             sw_res = DagRunExecutor(
                 spec,
                 catalog=cat,
@@ -122,12 +154,15 @@ def run_worker_payload(
                 session_id=payload.get("session_id"),
                 allow_http_loopback=bool(payload.get("allow_http_loopback", False)),
                 node_cache=payload.get("node_cache"),
+                tool_registry=worker_tool_registry,
                 secrets_manager=(
                     worker_secrets_manager()
                     if (
                         os.environ.get("PROVRUN_LEASED_REFS")
                         or payload.get("profile_pin") is not None
+                        or spec.settings.profile_pin is not None
                         or payload.get("app") is not None
+                        or spec.app is not None
                     )
                     else None
                 ),
@@ -173,6 +208,9 @@ def run_worker_payload(
         )
         print(f"provr: {exc}", file=sys.stderr)
         return exit_code
+    finally:
+        if installed_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 if __name__ == "__main__":  # pragma: no cover - subprocess entrypoint

@@ -831,7 +831,7 @@ class CatalogFileSystem(AbstractFileSystem):
             raise UriError(f"{rpath}: glob patterns are not allowed in sync_readonly")
         u = parse(raw)
         dst = Path(lpath)
-        if dst.is_symlink():
+        if dst.is_symlink() or dst.parent.is_symlink():
             raise UriError(f"{dst}: symlinks are not allowed as sync targets")
         if dst.exists():
             raise FileExistsError(f"{dst}: sync target already exists")

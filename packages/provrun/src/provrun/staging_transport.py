@@ -466,6 +466,12 @@ class RemoteStagingTransport:
                 f"presigned URL contains whitespace or control characters: {redact_presigned_url(url)}"
             )
         parsed = urllib.parse.urlsplit(url)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise InputCheckError(f"presigned URL has invalid port: {redact_presigned_url(url)}") from None
+        if port is not None and port == 0:
+            raise InputCheckError(f"presigned URL port must be 1..65535: {redact_presigned_url(url)}")
         if parsed.username is not None or parsed.password is not None:
             raise InputCheckError(f"presigned URL must not contain userinfo: {redact_presigned_url(url)}")
         scheme = parsed.scheme.lower()
@@ -504,9 +510,9 @@ class RemoteStagingTransport:
         except InputCheckError:
             raise
         except urllib.error.HTTPError as exc:
-            raise InputCheckError(
-                f"failed to fetch presigned blob {redact_presigned_url(url)}: HTTP {exc.code}"
-            ) from None
+            code = exc.code
+            exc.close()
+            raise InputCheckError(f"failed to fetch presigned blob {redact_presigned_url(url)}: HTTP {code}") from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             detail = type(exc).__name__
             raise InputCheckError(f"failed to fetch presigned blob {redact_presigned_url(url)}: {detail}") from None
@@ -549,9 +555,9 @@ class RemoteStagingTransport:
         except InputCheckError:
             raise
         except urllib.error.HTTPError as exc:
-            raise InputCheckError(
-                f"failed to fetch presigned blob {redact_presigned_url(url)}: HTTP {exc.code}"
-            ) from None
+            code = exc.code
+            exc.close()
+            raise InputCheckError(f"failed to fetch presigned blob {redact_presigned_url(url)}: HTTP {code}") from None
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
             detail = type(exc).__name__
             raise InputCheckError(f"failed to fetch presigned blob {redact_presigned_url(url)}: {detail}") from None
@@ -564,8 +570,11 @@ class RemoteStagingTransport:
         """Return a verified blob from ``NodeBlobCache``, streaming and checking SHA-256 on miss."""
         cached = self.cache.get_blob(ref.sha256)
         if cached is not None:
-            if cached.stat().st_size == ref.size:
-                return cached
+            try:
+                if cached.stat().st_size == ref.size:
+                    return cached
+            except OSError:
+                pass
         if ref.size > self.max_blob_bytes:
             raise InputCheckError(
                 f"blob {ref.sha256} declared size {ref.size} exceeds max_blob_bytes ({self.max_blob_bytes})"

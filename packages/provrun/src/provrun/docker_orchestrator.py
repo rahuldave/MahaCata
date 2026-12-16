@@ -90,7 +90,20 @@ _MEMORY_LIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[bBkKmMgG]?\Z")
 _CPU_LIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _RESERVED_CONTAINER_ENV = (
-    frozenset(_BLOCKED_EXTRA_ENV) | frozenset(_NEVER_FORWARD_ENV_KEYS) | frozenset({"PYTHONPATH", "PYTHONHOME"})
+    frozenset(_BLOCKED_EXTRA_ENV)
+    | frozenset(_NEVER_FORWARD_ENV_KEYS)
+    | frozenset(
+        {
+            "PATH",
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PROVRUN_SKILLS_DIR",
+            "PROVRUN_PAGED_DIR",
+            "PROVRUN_CONTEXT_PACKS_DIR",
+            "PROVRUN_WORKSPACE_DIR",
+            "PROVRUN_TOOLS_BIN_DIR",
+        }
+    )
 )
 _NETWORK_ORDER: dict[str, int] = {"none": 0, "internal": 1, "host": 2}
 _DEFAULT_CONTAINER_TIMEOUT = 120.0
@@ -852,6 +865,17 @@ class LocalDockerOrchestrator(Orchestrator):
         self._results: dict[str, Any] = {}
         self._leases: dict[str, list[SecretLease]] = {}
         self._cancelling: set[str] = set()
+        self._max_cached_entries: int = 256
+
+    def _evict_finished(self) -> None:
+        """Bound in-memory task and result caches by evicting oldest completed entries."""
+        for eid in [k for k, t in list(self._tasks.items()) if t.done()]:
+            if len(self._tasks) <= self._max_cached_entries:
+                break
+            self._tasks.pop(eid, None)
+        while len(self._results) > self._max_cached_entries:
+            oldest = next(iter(self._results))
+            self._results.pop(oldest, None)
 
     @staticmethod
     def _id_of(handle_or_id: ExecutionHandle | str) -> str:
@@ -999,57 +1023,57 @@ class LocalDockerOrchestrator(Orchestrator):
                 res = await callable_fn()
             except asyncio.CancelledError:
                 fin = _utc_now()
-                self.store.append_event(
-                    event_log,
-                    {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
-                )
-                updated = self.store.update_status(
+                updated, transitioned = self.store.transition_status(
                     plan.execution_id,
                     "cancelled",
                     finished_at=fin,
                     error="cancelled",
                 )
-                return updated or handle
-            except Exception as exc:
-                if plan.execution_id in self._cancelling:
-                    fin = _utc_now()
+                if transitioned:
                     self.store.append_event(
                         event_log,
                         {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
                     )
-                    updated = self.store.update_status(
+                return updated or handle
+            except Exception as exc:
+                if plan.execution_id in self._cancelling:
+                    fin = _utc_now()
+                    updated, transitioned = self.store.transition_status(
                         plan.execution_id,
                         "cancelled",
                         finished_at=fin,
                         error="cancelled",
                     )
+                    if transitioned:
+                        self.store.append_event(
+                            event_log,
+                            {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
+                        )
                     return updated or handle
                 fin = _utc_now()
                 err_text = f"{type(exc).__name__}: {exc}"
-                self.store.append_event(
-                    event_log,
-                    {"type": "execution_failed", "execution_id": plan.execution_id, "error": err_text, "ts": fin},
-                )
-                updated = self.store.update_status(
+                updated, transitioned = self.store.transition_status(
                     plan.execution_id,
                     "failed",
                     finished_at=fin,
                     error=err_text,
                 )
+                if transitioned:
+                    self.store.append_event(
+                        event_log,
+                        {"type": "execution_failed", "execution_id": plan.execution_id, "error": err_text, "ts": fin},
+                    )
                 return updated or handle
             else:
                 fin = _utc_now()
                 self._results[plan.execution_id] = res
+                self._evict_finished()
                 run_ids = _extract_run_ids(res)
                 res_json = (
                     res.to_dict() if hasattr(res, "to_dict") else (res if isinstance(res, (dict, list)) else None)
                 )
                 if plan.execution_id in self._cancelling:
-                    self.store.append_event(
-                        event_log,
-                        {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
-                    )
-                    updated = self.store.update_status(
+                    updated, transitioned = self.store.transition_status(
                         plan.execution_id,
                         "cancelled",
                         run_ids=run_ids,
@@ -1057,23 +1081,18 @@ class LocalDockerOrchestrator(Orchestrator):
                         error="cancelled",
                         result=res_json,
                     )
+                    if transitioned:
+                        self.store.append_event(
+                            event_log,
+                            {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
+                        )
                     return updated or handle
                 outcome_status = getattr(res, "status", None)
                 if outcome_status in ("failed", "cancelled"):
                     err_obj = getattr(res, "error", None)
                     err_text = str(err_obj) if err_obj is not None else f"execution {outcome_status}"
                     ev_type = "execution_cancelled" if outcome_status == "cancelled" else "execution_failed"
-                    self.store.append_event(
-                        event_log,
-                        {
-                            "type": ev_type,
-                            "execution_id": plan.execution_id,
-                            "run_ids": list(run_ids),
-                            "error": err_text,
-                            "ts": fin,
-                        },
-                    )
-                    updated = self.store.update_status(
+                    updated, transitioned = self.store.transition_status(
                         plan.execution_id,
                         outcome_status,
                         run_ids=run_ids,
@@ -1082,17 +1101,19 @@ class LocalDockerOrchestrator(Orchestrator):
                         error=err_text,
                         result=res_json,
                     )
+                    if transitioned:
+                        self.store.append_event(
+                            event_log,
+                            {
+                                "type": ev_type,
+                                "execution_id": plan.execution_id,
+                                "run_ids": list(run_ids),
+                                "error": err_text,
+                                "ts": fin,
+                            },
+                        )
                     return updated or handle
-                self.store.append_event(
-                    event_log,
-                    {
-                        "type": "execution_completed",
-                        "execution_id": plan.execution_id,
-                        "run_ids": list(run_ids),
-                        "ts": fin,
-                    },
-                )
-                updated = self.store.update_status(
+                updated, transitioned = self.store.transition_status(
                     plan.execution_id,
                     "completed",
                     run_ids=run_ids,
@@ -1100,6 +1121,16 @@ class LocalDockerOrchestrator(Orchestrator):
                     exit_code=0,
                     result=res_json,
                 )
+                if transitioned:
+                    self.store.append_event(
+                        event_log,
+                        {
+                            "type": "execution_completed",
+                            "execution_id": plan.execution_id,
+                            "run_ids": list(run_ids),
+                            "ts": fin,
+                        },
+                    )
                 return updated or handle
             finally:
                 self._cancelling.discard(plan.execution_id)
@@ -1188,26 +1219,32 @@ class LocalDockerOrchestrator(Orchestrator):
         if cur.status in TERMINAL_EXECUTION_STATUSES:
             return cur
         self._cancelling.add(eid)
-        self.store.mark_cancel_requested(eid)
-        await asyncio.to_thread(self._stop_containers_by_label, eid)
-        task = self._tasks.get(eid)
-        if task is not None and not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-        cur_after = await self.status(eid)
-        if cur_after.status in TERMINAL_EXECUTION_STATUSES:
+        try:
+            self.store.mark_cancel_requested(eid)
+            await asyncio.to_thread(self._stop_containers_by_label, eid)
+            task = self._tasks.get(eid)
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    cur_task = asyncio.current_task()
+                    if cur_task is not None and cur_task.cancelling() > 0:
+                        raise
+            cur_after = await self.status(eid)
+            if cur_after.status in TERMINAL_EXECUTION_STATUSES:
+                return cur_after
+            fin = _utc_now()
+            updated, transitioned = self.store.transition_status(eid, "cancelled", finished_at=fin, error="cancelled")
+            if transitioned and cur_after.event_log_path:
+                self.store.append_event(
+                    cur_after.event_log_path,
+                    {"type": "execution_cancelled", "execution_id": eid, "ts": fin},
+                )
+            return updated or await self.status(eid)
+        finally:
+            self._cancelling.discard(eid)
             self.release_leases(eid)
-            return cur_after
-        fin = _utc_now()
-        if cur_after.event_log_path:
-            self.store.append_event(
-                cur_after.event_log_path,
-                {"type": "execution_cancelled", "execution_id": eid, "ts": fin},
-            )
-        updated = self.store.update_status(eid, "cancelled", finished_at=fin, error="cancelled")
-        self.release_leases(eid)
-        return updated or await self.status(eid)
 
     async def wait(
         self,
@@ -1292,19 +1329,19 @@ class LocalDockerOrchestrator(Orchestrator):
             cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
             target_status = "cancelled" if cancel_requested else "failed"
             err_msg = "cancelled" if cancel_requested else "reconciled: container no longer running"
-            if handle.event_log_path:
-                ev_type = "execution_cancelled" if cancel_requested else "execution_failed"
-                ev_doc: dict[str, Any] = {"type": ev_type, "execution_id": handle.execution_id, "ts": now}
-                if not cancel_requested:
-                    ev_doc["error"] = err_msg
-                self.store.append_event(handle.event_log_path, ev_doc)
-            updated = self.store.update_status(
+            updated, did_transition = self.store.transition_status(
                 handle.execution_id,
                 target_status,
                 finished_at=now,
                 error=err_msg,
             )
-            if updated is not None:
+            if did_transition and handle.event_log_path:
+                ev_type = "execution_cancelled" if cancel_requested else "execution_failed"
+                ev_doc: dict[str, Any] = {"type": ev_type, "execution_id": handle.execution_id, "ts": now}
+                if not cancel_requested:
+                    ev_doc["error"] = err_msg
+                self.store.append_event(handle.event_log_path, ev_doc)
+            if did_transition and updated is not None:
                 transitioned.append(updated)
             self.release_leases(handle.execution_id)
         return transitioned

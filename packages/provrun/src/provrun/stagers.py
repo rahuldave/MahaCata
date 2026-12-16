@@ -10,6 +10,7 @@ the SHA-256 digests of both staged inputs and staged skills after the run.
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from pathlib import Path
@@ -269,7 +270,10 @@ class LocalBindStager(Stager):
     ) -> Path:  # Host path mounted read-only inside sandboxes at /paged
         """Create a separate sibling directory for demand-paged artifacts so /input remains immutable."""
         paged_dir = ctx.folder / "paged"
+        if paged_dir.is_symlink():
+            raise ValueError(f"paged directory must not be a symlink: {paged_dir}")
         paged_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(paged_dir, 0o755)
         run.paged_dir = paged_dir
         return paged_dir
 
@@ -283,6 +287,8 @@ class LocalBindStager(Stager):
         if run.workspace_dir is not None:
             raise ValueError("workspace has already been staged for this run")
         ws_dir = ctx.folder / "workspace"
+        if ws_dir.is_symlink() or ws_dir.exists():
+            raise ValueError(f"workspace directory already exists or is a symlink: {ws_dir}")
         if source is not None:
             src_path = Path(source)
             if src_path.is_symlink() or not src_path.is_dir():

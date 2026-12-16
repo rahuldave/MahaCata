@@ -82,7 +82,7 @@ def _check_credential_ref(ref: Any, where: str) -> str | None:
     text = ref.strip()
     if not text.startswith(_VALID_CRED_PREFIXES) or len(text.split(":", 1)[1].strip()) == 0:
         raise RunSettingError(
-            f"{where}: credential_ref {text!r} must use env:, local-vault:, azure-kv:, vault:, role: "
+            f"{where}: credential_ref must use env:, local-vault:, azure-kv:, vault:, role: "
             "or auth-file: (never a raw secret)"
         )
     return text
@@ -119,14 +119,14 @@ def _read_manifest_bytes(catalog: Catalog, pinned_uri: str, filename: str) -> by
         try:
             with fs.open(str(target), "rb") as f:
                 return f.read()
-        except (FileNotFoundError, NotFound) as e:
+        except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError) as e:
             raise RunSettingError(f"{pinned_uri}: missing {filename}") from e
     if not u.segments or u.segments[-1] != filename:
         raise RunSettingError(f"{pinned_uri}: cannot read manifest: file URI must end with {filename!r}")
     try:
         with fs.open(pinned_uri, "rb") as f:
             return f.read()
-    except (FileNotFoundError, NotFound) as e:
+    except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError) as e:
         raise RunSettingError(f"{pinned_uri}: cannot read manifest: {e}") from e
 
 
@@ -295,9 +295,10 @@ def parse_model_manifest(
     provider = str(doc.get("provider") or "").strip()
     if provider not in _VALID_PROVIDERS:
         raise RunSettingError(f"model {uri!r}: provider must be one of {sorted(_VALID_PROVIDERS)}")
-    pinned_model_id = str(doc.get("pinned_model_id") or "").strip()
-    if not pinned_model_id:
+    raw_pinned_model = doc.get("pinned_model_id")
+    if not isinstance(raw_pinned_model, str) or not raw_pinned_model.strip():
         raise RunSettingError(f"model {uri!r}: pinned_model_id must be a non-empty string")
+    pinned_model_id = raw_pinned_model.strip()
     backend = str(doc.get("backend") or "litellm").strip()
     if backend not in _VALID_BACKENDS:
         raise RunSettingError(f"model {uri!r}: backend must be one of {sorted(_VALID_BACKENDS)}")
@@ -496,7 +497,7 @@ def write_agent(
     if not isinstance(doc, Mapping):
         raise RunSettingError("agent manifest must be a mapping")
     org, folder_uri, file_uri = _split_manifest_folder_and_file(uri, "agent", "agent.yaml")
-    if org == "observed":
+    if org.lower() == "observed":
         raise RunSettingError(f"{uri}: org 'observed' is reserved for SQLite observed agent routes")
     payload = dict(doc)
     payload["uri"] = folder_uri
@@ -657,7 +658,7 @@ class ModelResolver:
         try:
             with fs.open(pinned, "rb") as f:
                 text = f.read().decode("utf-8")
-        except (FileNotFoundError, NotFound, UnicodeDecodeError, ProvcatError) as e:
+        except (FileNotFoundError, IsADirectoryError, NotFound, UnicodeDecodeError, ProvcatError) as e:
             raise RunSettingError(f"cannot read prompt {prompt_ref!r}: {e}") from e
         return text, pinned
 

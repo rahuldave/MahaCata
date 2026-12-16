@@ -148,6 +148,8 @@ class TraceImporter:
         if isinstance(raw_usage, Mapping):
             for k, v in raw_usage.items():
                 if isinstance(k, str) and not isinstance(v, bool) and isinstance(v, int):
+                    if v < 0:
+                        raise ProvrunError(f"worker event usage.{k} must be non-negative, got {v!r}")
                     self.usage[k] = self.usage.get(k, 0) + v
 
         tool = item.get("tool")

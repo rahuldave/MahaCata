@@ -212,6 +212,8 @@ class ContainerRuntime:
                 f"code.yaml runtime.container.attestation must be one of {ATTESTATION_MODES}, not {self.attestation!r}"
             )
         usr = self.user.strip() if isinstance(self.user, str) and self.user.strip() else "1000:1000"
+        if not re.fullmatch(r"\d+:\d+", usr):
+            raise RunSettingError(f"code.yaml runtime.container.user must be numeric uid:gid, got {self.user!r}")
         object.__setattr__(self, "image", img)
         object.__setattr__(self, "entrypoint", ep)
         object.__setattr__(self, "attestation", att)
@@ -302,6 +304,9 @@ def parse_code_manifest(
     raw_source = doc.get("source")
     if not isinstance(raw_source, Mapping):
         raise RunSettingError("code.yaml requires a 'source' mapping")
+    unknown_src = sorted(set(raw_source) - {"repo", "commit", "subdir", "lockfile", "lockfile_sha256"}, key=repr)
+    if unknown_src:
+        raise RunSettingError(f"code.yaml source has unknown keys: {', '.join(map(str, unknown_src))}")
     raw_lockfile = raw_source.get("lockfile", "uv.lock")
     source = CodeSource(
         repo=str(raw_source.get("repo") or ""),
@@ -313,11 +318,17 @@ def parse_code_manifest(
     raw_runtime = doc.get("runtime")
     if not isinstance(raw_runtime, Mapping):
         raise RunSettingError("code.yaml requires a 'runtime' mapping")
+    unknown_rt = sorted(set(raw_runtime) - {"local_uv", "container"}, key=repr)
+    if unknown_rt:
+        raise RunSettingError(f"code.yaml runtime has unknown keys: {', '.join(map(str, unknown_rt))}")
     local_uv: LocalUvRuntime | None = None
     if raw_runtime.get("local_uv") is not None:
         lu = raw_runtime["local_uv"]
         if not isinstance(lu, Mapping):
             raise RunSettingError("code.yaml runtime.local_uv must be a mapping")
+        unknown_lu = sorted(set(lu) - {"entrypoint", "python", "sandbox"}, key=repr)
+        if unknown_lu:
+            raise RunSettingError(f"code.yaml runtime.local_uv has unknown keys: {', '.join(map(str, unknown_lu))}")
         raw_lu_ep = lu.get("entrypoint")
         if not isinstance(raw_lu_ep, (list, tuple)):
             raise RunSettingError("code.yaml runtime.local_uv.entrypoint must be a non-empty list of strings")
@@ -333,6 +344,9 @@ def parse_code_manifest(
         ct = raw_runtime["container"]
         if not isinstance(ct, Mapping):
             raise RunSettingError("code.yaml runtime.container must be a mapping")
+        unknown_ct = sorted(set(ct) - {"image", "entrypoint", "attestation", "user"}, key=repr)
+        if unknown_ct:
+            raise RunSettingError(f"code.yaml runtime.container has unknown keys: {', '.join(map(str, unknown_ct))}")
         raw_ct_ep = ct.get("entrypoint")
         if not isinstance(raw_ct_ep, (list, tuple)):
             raise RunSettingError("code.yaml runtime.container.entrypoint must be a non-empty list of strings")
@@ -347,7 +361,17 @@ def parse_code_manifest(
     raw_io = doc.get("io_schema") or {}
     if not isinstance(raw_io, Mapping):
         raise RunSettingError("code.yaml io_schema must be a mapping")
-    io_schema = {str(k): str(v) for k, v in raw_io.items() if v is not None}
+    io_schema: dict[str, str] = {}
+    for k, v in raw_io.items():
+        if v is None:
+            continue
+        if not isinstance(v, str) or not v.strip():
+            raise RunSettingError(f"code.yaml io_schema.{k} must be a valid URI string")
+        try:
+            parse(v.strip())
+        except UriError as exc:
+            raise RunSettingError(f"code.yaml io_schema.{k} is not a valid URI: {exc}") from None
+        io_schema[str(k)] = v.strip()
     raw_api_ver = doc.get("api_version")
     raw_wire = doc.get("wire_protocol")
     return CodeManifest(
@@ -410,7 +434,10 @@ def read_code_pkg(
         pinned = folder
     if mode == "strict" and "?at=" not in pinned:
         raise RunSettingError(f"strict mode requires a pinned commit for code package {uri}")
-    raw_bytes = Path(snap.path).read_bytes()
+    snap_path = Path(snap.path)
+    if getattr(snap, "kind", "file") != "file" or snap_path.is_dir():
+        raise RunSettingError(f"cannot read code package {uri}: code.yaml must be a file, not a directory")
+    raw_bytes = snap_path.read_bytes()
     digest = hashlib.sha256(raw_bytes).hexdigest()
     try:
         parsed_yaml = yaml.safe_load(raw_bytes.decode("utf-8"))
