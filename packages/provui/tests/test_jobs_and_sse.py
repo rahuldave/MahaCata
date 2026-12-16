@@ -1785,9 +1785,9 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     )
     assert rc_tf == 1 and store.get(j_tf.execution_id).status == "failed"
 
-    # Trigger _forward_term in tour worker via self-signaling script
+    # Trigger _forward_term in tour worker via self-signaling script (exec replaces bash so no orphan sleep)
     (repo_e / "tours" / "provrun" / "run.sh").write_text(
-        f"#!/usr/bin/env bash\nkill -TERM {os.getpid()}\nexit 0\n",
+        f"#!/usr/bin/env bash\nkill -TERM {os.getpid()}\nexec sleep 5\n",
         encoding="utf-8",
     )
     j_tc = _seed_exec(store, kind="tour", status="running", actor="alice@example.com")
@@ -1813,6 +1813,10 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
     assert rc_tc == 143 and store.get(j_tc.execution_id).status == "cancelled"
 
     # Trigger _forward_term OSError branch when child.terminate() raises OSError
+    (repo_e / "tours" / "provrun" / "run.sh").write_text(
+        f"#!/usr/bin/env bash\nkill -TERM {os.getpid()}\nsleep 0.2\n",
+        encoding="utf-8",
+    )
     orig_term = worker_mod.subprocess.Popen.terminate
     monkeypatch.setattr(worker_mod.subprocess.Popen, "terminate", lambda _self: (_ for _ in ()).throw(OSError("gone")))
     j_tc2 = _seed_exec(store, kind="tour", status="running", actor="alice@example.com")

@@ -879,41 +879,54 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
     child_env["TOUR_S3_PORT"] = str(_free_loopback_port())
     child_env["TOUR_OTLP_PORT"] = str(_free_loopback_port())
 
-    # Inherit this worker's process group so SIGTERM/SIGKILL from JobSupervisor stops every tour child too.
-    child = subprocess.Popen(
-        cmd,
-        cwd=str(scratch_dir),
-        env=child_env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
     cancelled = False
+    child: subprocess.Popen[str] | None = None
 
     def _forward_term(_signum: int, _frame: Any) -> None:
         """Forward SIGTERM to the tour subprocess."""
         nonlocal cancelled
         cancelled = True
-        try:
-            child.terminate()
-        except OSError:
-            pass
+        if child is not None:
+            try:
+                child.terminate()
+            except OSError:
+                pass
 
-    signal.signal(signal.SIGTERM, _forward_term)
+    prev_sigterm = signal.signal(signal.SIGTERM, _forward_term)
+    try:
+        # Inherit this worker's process group so SIGTERM/SIGKILL from JobSupervisor stops every tour child too.
+        child = subprocess.Popen(
+            cmd,
+            cwd=str(scratch_dir),
+            env=child_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        if cancelled:  # pragma: no cover - SIGTERM arriving between signal() and Popen()
+            try:
+                child.terminate()
+            except OSError:
+                pass
 
-    seq = 0
-    with stream_path.open("a", encoding="utf-8") as stream_handle, log_path.open("a", encoding="utf-8") as log_handle:
-        assert child.stdout is not None
-        for line in child.stdout:
-            log_handle.write(line)
-            log_handle.flush()
-            seq += 1
-            stream_handle.write(json.dumps({"n": seq, "type": "log", "text": line}) + "\n")
-            stream_handle.flush()
+        seq = 0
+        with (
+            stream_path.open("a", encoding="utf-8") as stream_handle,
+            log_path.open("a", encoding="utf-8") as log_handle,
+        ):
+            assert child.stdout is not None
+            for line in child.stdout:
+                log_handle.write(line)
+                log_handle.flush()
+                seq += 1
+                stream_handle.write(json.dumps({"n": seq, "type": "log", "text": line}) + "\n")
+                stream_handle.flush()
 
-    rc = child.wait()
+        rc = child.wait()
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
     if cancelled:
         status = "cancelled"
         err_msg: str | None = "cancelled by user"
