@@ -34,6 +34,7 @@ from .errors import ProvrunError
 
 __all__ = [
     "MCP_CALL_BIN_NAME",
+    "broker_http_request",
     "mcp_call_main",
     "parse_cli_arguments",
     "render_mcp_call_script",
@@ -114,19 +115,30 @@ def _read_broker_token(env: Mapping[str, str]) -> str:
     return tok
 
 
-def _broker_request(
-    method: str,
-    path: str,
+def broker_http_request(
+    method: str,  # HTTP method ("GET" or "POST")
+    path: str,  # Request path such as "/api/v1/broker/<exec_id>/tools"
     *,
-    env: Mapping[str, str],
-    body: dict[str, Any] | None = None,
-    server_header: str | None = None,
-    timeout: float = 30.0,
-) -> tuple[int, dict[str, Any]]:
+    token: str,  # Per-run Broker Gateway bearer token
+    socket_path: str | Path | None = None,  # Unix domain socket path for host Broker Gateway
+    broker_url: str | None = None,  # Optional HTTP/HTTPS Broker Gateway URL when not using UDS
+    body: dict[str, Any] | None = None,  # Optional JSON request payload
+    server_header: str | None = None,  # Optional X-Mahacata-Mcp-Server routing header
+    timeout: float = 30.0,  # Socket timeout in seconds
+) -> tuple[int, dict[str, Any]]:  # (HTTP status code, decoded JSON object)
     """Send one authenticated HTTP request to the Broker Gateway over UDS or TCP."""
-    token = _read_broker_token(env)
-    headers: dict[str, str] = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    clean_token = token.strip() if isinstance(token, str) else ""
+    if not clean_token:
+        raise ProvrunError("PROVRUN_BROKER_TOKEN is required")
+    if any(ch in clean_token for ch in ("\r", "\n", "\x00")):
+        raise ProvrunError("broker token contains forbidden control characters")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ProvrunError(f"broker timeout must be a positive finite number, got {timeout!r}")
+
+    headers: dict[str, str] = {"Authorization": f"Bearer {clean_token}", "Accept": "application/json"}
     if server_header:
+        if any(ch in server_header for ch in ("\r", "\n", "\x00")):
+            raise ProvrunError("server header contains forbidden control characters")
         headers["X-Mahacata-Mcp-Server"] = server_header
     raw_body: bytes | None = None
     if body is not None:
@@ -136,15 +148,15 @@ def _broker_request(
             raise ProvrunError(f"request body must be valid finite JSON: {exc}") from None
         headers["Content-Type"] = "application/json"
 
-    sock_path = env.get("PROVRUN_BROKER_SOCKET", "").strip()
-    broker_url = env.get("PROVRUN_BROKER_URL", "").strip()
+    sock_str = str(socket_path).strip() if socket_path is not None else ""
+    url_str = broker_url.strip() if isinstance(broker_url, str) else ""
     conn: http.client.HTTPConnection
     req_path = path
-    if sock_path:
-        conn = _UnixHTTPConnection(sock_path, timeout=timeout)
-    elif broker_url:
+    if sock_str:
+        conn = _UnixHTTPConnection(sock_str, timeout=float(timeout))
+    elif url_str:
         try:
-            parsed = urllib.parse.urlsplit(broker_url)
+            parsed = urllib.parse.urlsplit(url_str)
             parsed_port = parsed.port
         except ValueError as exc:
             raise ProvrunError(f"invalid PROVRUN_BROKER_URL: {exc}") from None
@@ -154,9 +166,9 @@ def _broker_request(
             raise ProvrunError("invalid PROVRUN_BROKER_URL: port must be between 1 and 65535")
         port = parsed_port if parsed_port is not None else (443 if parsed.scheme == "https" else 80)
         if parsed.scheme == "https":
-            conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout)
+            conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=float(timeout))
         else:
-            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=timeout)
+            conn = http.client.HTTPConnection(parsed.hostname, port, timeout=float(timeout))
         base_path = parsed.path.rstrip("/")
         req_path = f"{base_path}{path}" if base_path else path
     else:
@@ -172,12 +184,41 @@ def _broker_request(
     finally:
         conn.close()
     try:
-        parsed_resp = json.loads(data.decode("utf-8")) if data else {}
+        parsed_resp = (
+            json.loads(data.decode("utf-8"), parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
+            if data
+            else {}
+        )
     except (UnicodeDecodeError, ValueError):
         raise ProvrunError(f"broker returned non-JSON response (HTTP {status})") from None
     if not isinstance(parsed_resp, dict):
         raise ProvrunError(f"broker returned unexpected JSON response (HTTP {status})")
     return status, parsed_resp
+
+
+def _broker_request(
+    method: str,
+    path: str,
+    *,
+    env: Mapping[str, str],
+    body: dict[str, Any] | None = None,
+    server_header: str | None = None,
+    timeout: float = 30.0,
+) -> tuple[int, dict[str, Any]]:
+    """Send one authenticated HTTP request to the Broker Gateway over UDS or TCP."""
+    token = _read_broker_token(env)
+    sock_path = env.get("PROVRUN_BROKER_SOCKET", "").strip() or None
+    broker_url = env.get("PROVRUN_BROKER_URL", "").strip() or None
+    return broker_http_request(
+        method,
+        path,
+        token=token,
+        socket_path=sock_path,
+        broker_url=broker_url,
+        body=body,
+        server_header=server_header,
+        timeout=timeout,
+    )
 
 
 def mcp_call_main(

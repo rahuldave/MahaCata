@@ -371,7 +371,7 @@ Mutable execution state (`ExecutionHandle` rows and NDJSON event logs) lives beh
 
 ### ResourceBroker, ProfilePolicy and LocalBindStager
 
-`run_agent()` also starts `BrokerGatewayServer` when `AgentSpec.mcp_servers` or `AgentSpec.provcat_ro_prefixes` is non-empty. It authorizes each `mcp://` URI before reading `mcp.yaml`, stages `/tools/bin/mcp-call` (and `/paged` through `Stager.prepare_paged_dir()` when `provcat_ro_prefixes` is set), and binds a per-run host Unix socket mounted at `/run/mahacata/broker.sock` in `bwrap` and Docker (or passed via `PROVRUN_BROKER_SOCKET` for `sandbox-exec`). It injects host-only credentials through `SecretsManager`, records `observed` tool events and `role="paged"` inputs, and removes the socket and session when the worker exits. Pass `allow_http_loopback=True` (or `--allow-loopback-mcp` on `provr run`) only for local loopback test servers.
+`run_agent()` also starts `BrokerGatewayServer` when `AgentSpec.mcp_servers` or `AgentSpec.provcat_ro_prefixes` is non-empty. It authorizes each `mcp://` URI before reading `mcp.yaml`, stages `/tools/bin/mcp-call` (and `/paged` through `Stager.prepare_paged_dir()` when `provcat_ro_prefixes` is set), and binds a per-run host Unix socket mounted at `/run/mahacata/broker.sock` in `bwrap` and Docker (or passed via `PROVRUN_BROKER_SOCKET` for `sandbox-exec`). In `PydanticAIBackend`, `broker_gateway_toolset()` connects to that Unix socket and exposes each policy-allowed MCP tool as `mcp__<server>__<tool>` beside the read-only `/paged` mount. `evidence_capability` skips duplicate recording for gateway tools so `BrokerGateway` writes one `observed` `tool_called` event per call. It injects host-only credentials through `SecretsManager`, records `observed` tool events and `role="paged"` inputs, and removes the socket and session when the worker exits. Pass `allow_http_loopback=True` (or `--allow-loopback-mcp` on `provr run`) only for local loopback test servers.
 
 Before leasing any credentials or spawning an isolated worker, both `provr run --isolated` and `provui`'s `POST /api/v1/runs` call the shared `preflight_isolated_run()` helper in `provrun.runner`. It compiles the governing `ProfilePolicy`, checks URI schemes, backend, limits, tools, surfaces, `code+pkg://` or local `--code-dir` manifests, `model://` policy and `mcp://` allowlists, and strict-mode rules, and returns only the credential references approved for host-side leasing.
 
@@ -500,7 +500,7 @@ The backend gives text output and no provider tools, so its runs have neither of
 
 Each `model_called` event lists the tool calls that the model asked for, under `tool_calls`. The list includes a call to an unknown tool, or a call with bad arguments. PydanticAI refuses such a call before the tool runs, so it has no `tool_called` event.
 
-The PydanticAI agent sees `/input` read-only, `/output` and `/scratch`. If the agent tries to write to `/input`, the sandbox refuses. The refusal is in the evidence as `step_failed`, and the model gets the refusal as a message, so it can try another way.
+The PydanticAI agent sees `/input` read-only, `/output` and `/scratch` (plus read-only `/paged` when `provcat_ro_prefixes` is set, and brokered MCP tools via `broker_gateway_toolset` when `mcp_servers` or `provcat_ro_prefixes` is set). If the agent tries to write to `/input`, the sandbox refuses. The refusal is in the evidence as `step_failed`, and the model gets the refusal as a message, so it can try another way.
 
 ## What the evidence holds
 

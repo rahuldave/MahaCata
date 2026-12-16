@@ -104,7 +104,7 @@ A logical URI reads a commit on the default branch of its scheme. A commit recor
 
 On any scheme, a selector that nothing uses is refused, so a read never gets the live files in place of a fixed version. `version:` needs `{version}` in the target, and `branch:`, `tag:` and `commit:` need `{ref}`. A target with `{at}`, a scheme with `pass_selector`, or a bucket that takes the selector in `?at=` also uses it.
 
-External MCP servers, Agent-as-MCP exports, and built-in broker MCP services register under `mcp://org/domain/env/name` folders holding an `mcp.yaml` manifest (`api_version: provcat.mcp/v1`). Use `parse_mcp_manifest`, `read_mcp`, `write_mcp`, and `list_mcps` in `provcat.mcp` to validate, commit, read, and discover `external_mcp`, `agent_mcp`, and `builtin_mcp` manifests without embedding raw secrets.
+External MCP servers, Agent-as-MCP exports, and built-in broker MCP services register under `mcp://org/domain/env/name` folders holding an `mcp.yaml` manifest (`api_version: provcat.mcp/v1`). Use `parse_mcp_manifest`, `read_mcp`, `write_mcp`, and `list_mcps` in `provcat.mcp` to validate, commit, read, and discover `external_mcp`, `agent_mcp`, and `builtin_mcp` manifests without embedding raw secrets. Isolated workflow workers call brokered tools through `/tools/bin/mcp-call`; `PydanticAIBackend` exposes them directly as a native PydanticAI toolset via `broker_gateway_toolset` in `provrun.backends.pydantic_ai`.
 
 ## Stores
 
