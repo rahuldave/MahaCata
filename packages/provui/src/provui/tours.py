@@ -119,6 +119,26 @@ TOURS: tuple[TourEntry, ...] = (
         supports_online=False,
         summary="Demonstrates verification, filtered replay, experiment queries and tamper checks.",
     ),
+    TourEntry(
+        id="sandbox-mcp",
+        title="Sandbox, MCP & provcat-ro Tour",
+        kind="tour",
+        app_kind="workflow",
+        package="provrun",
+        script="tours/sandbox-mcp/run.sh",
+        supports_online=False,
+        summary="Demonstrates bwrap sandboxing, BrokerGateway MCP, and provcat-ro demand paging.",
+    ),
+    TourEntry(
+        id="benefits-migration",
+        title="Benefits Navigator Migration Tour",
+        kind="tour",
+        app_kind="workflow",
+        package="all",
+        script="tours/benefits-migration/run.sh",
+        supports_online=False,
+        summary="Migrates Benefits Navigator from v1 to v2 across UX, CLI and provui.",
+    ),
 )
 
 _BY_ID: dict[str, TourEntry] = {entry.id: entry for entry in TOURS}

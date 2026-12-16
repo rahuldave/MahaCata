@@ -533,7 +533,7 @@ def _copy_in_process(run_id: str, store: Any, folder: Path, policy: Any, environ
     """Copy a sealed run into MLflow in a separate Python subprocess."""
     store_path = store.storage_path() if store is not None else None
     store_uri = store.storage_uri() if store is not None else None
-    if store_path is not None:
+    if store_path is not None and isinstance(store_uri, str) and store_uri.startswith("sqlite:"):
         where = {"kind": "sqlite", "path": str(Path(store_path).resolve())}
     elif store is None or store_uri == "file":
         # The runs root of this run, so that the copy's lock file is beside its runs.

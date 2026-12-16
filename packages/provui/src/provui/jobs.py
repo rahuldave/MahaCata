@@ -477,7 +477,15 @@ class JobSupervisor:
             if isinstance(raw_refs, list)
             else ()
         )
-        return RuntimeConfig(topology="subprocess", env_allowlist=allowlist, credential_refs=cred_refs)
+        raw_image = (handle.metadata or {}).get("image")
+        raw_net = (handle.metadata or {}).get("network_mode")
+        return RuntimeConfig(
+            topology="subprocess",
+            image=raw_image if isinstance(raw_image, str) and raw_image.strip() else None,
+            network_mode=raw_net if isinstance(raw_net, str) and raw_net.strip() else "none",
+            env_allowlist=allowlist,
+            credential_refs=cred_refs,
+        )
 
     def _release_orchestrator_leases(self, execution_id: str) -> None:
         """Revoke any host SecretLeases tracked for execution_id on the configured Orchestrator."""
@@ -502,6 +510,16 @@ class JobSupervisor:
         with self._lock:
             active_ids = tuple(set(self._procs.keys()) | self._spawning)
         reconciled = _run_coro_sync(self.orchestrator.reconcile(predicate=allow_execution, skip_ids=active_ids))
+        from provrun.docker_orchestrator import LocalDockerOrchestrator
+
+        if self.orchestrator.name != LocalDockerOrchestrator.name:
+            docker_rec = _run_coro_sync(
+                LocalDockerOrchestrator(self.execution_store).reconcile(
+                    predicate=allow_execution,
+                    skip_ids=active_ids,
+                )
+            )
+            reconciled.extend(docker_rec)
         for handle in reconciled:
             if handle.event_log_path and (handle.metadata or {}).get("source") == "provui":
                 safe = _safe_execution_log_path(handle.event_log_path, self.allowed_log_roots())
@@ -598,6 +616,11 @@ class JobSupervisor:
         profile_pin: str | None = None,  # Optional resolved profile:// pin forwarded to start_run
         surface: str | None = None,  # Optional app access surface label forwarded to start_run
         external_facing: bool = False,  # Whether this invocation is exposed to external callers
+        mode: str | None = None,  # Optional evidence mode override ("strict" or "lenient")
+        runtime: str | None = None,  # Optional normalized execution runtime forwarded to start_run
+        image: str | None = None,  # Optional preflighted OCI container image recorded in execution metadata
+        network_mode: str = "none",  # Preflighted sandbox/container network policy
+        base_policy: Mapping[str, Any] | None = None,  # Optional server TelemetryPolicy ceiling dict
         credential_refs: Iterable[str] = (),  # Optional SecretsManager credential_refs leased to the worker
         mock_response: str | None = None,  # Optional offline mock response for litellm runs
         live_level: str | None = "bodies",  # Live telemetry visibility level, or None for no live feed
@@ -624,6 +647,10 @@ class JobSupervisor:
             summary_params["surface"] = surface
         if session_id:
             summary_params["session_id"] = session_id
+        if mode:
+            summary_params["mode"] = mode
+        if runtime:
+            summary_params["runtime"] = runtime
         clean_refs = [str(r).strip() for r in credential_refs if isinstance(r, str) and r.strip()]
         spec_payload: dict[str, Any] = {
             "run_file": dict(run_file_dict),
@@ -639,11 +666,23 @@ class JobSupervisor:
             spec_payload["surface"] = surface
         if external_facing:
             spec_payload["external_facing"] = True
+        if mode:
+            spec_payload["mode"] = mode
+        if runtime:
+            spec_payload["runtime"] = runtime
+        if base_policy is not None:
+            spec_payload["base_policy"] = dict(base_policy)
         extra_meta: dict[str, Any] = {}
         if clean_refs:
             extra_meta["credential_refs"] = clean_refs
         if session_id:
             extra_meta["session_id"] = session_id
+        if runtime:
+            extra_meta["runtime"] = runtime
+        if image:
+            extra_meta["image"] = image
+        if network_mode and network_mode != "none":
+            extra_meta["network_mode"] = network_mode
         return self._enqueue_handle(
             kind="single_run",
             actor=actor,
@@ -700,6 +739,9 @@ class JobSupervisor:
         profile_pin: str | None = None,  # Optional resolved profile:// pin forwarded to run_sweep
         surface: str | None = None,  # Optional app access surface label forwarded to run_sweep
         external_facing: bool = False,  # Whether this sweep invocation is exposed to external callers
+        runtime: str | None = None,  # Optional normalized execution runtime forwarded to run_sweep
+        session_id: str | None = None,  # Optional logical session ID grouping sweep runs
+        base_policy: Mapping[str, Any] | None = None,  # Optional server TelemetryPolicy ceiling dict
         credential_refs: Iterable[str] = (),  # Optional SecretsManager credential_refs leased to the worker
         skip_existing: bool | None = None,  # Optional gap-fill override
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
@@ -718,6 +760,10 @@ class JobSupervisor:
             summary_params["profile_pin"] = profile_pin
         if surface:
             summary_params["surface"] = surface
+        if runtime:
+            summary_params["runtime"] = runtime
+        if session_id:
+            summary_params["session_id"] = session_id
         clean_refs = [str(r).strip() for r in credential_refs if isinstance(r, str) and r.strip()]
         spec_payload: dict[str, Any] = {
             "sweep": dict(sweep_dict),
@@ -734,12 +780,25 @@ class JobSupervisor:
             spec_payload["surface"] = surface
         if external_facing:
             spec_payload["external_facing"] = True
+        if runtime:
+            spec_payload["runtime"] = runtime
+        if session_id:
+            spec_payload["session_id"] = session_id
+        if base_policy is not None:
+            spec_payload["base_policy"] = dict(base_policy)
         run_block = sweep_dict.get("run") if isinstance(sweep_dict, Mapping) else {}
         scope = (
             {k: str(run_block[k]) for k in ("org", "domain", "env") if isinstance(run_block.get(k), str)}
             if isinstance(run_block, Mapping)
             else None
         )
+        extra_meta: dict[str, Any] = {}
+        if clean_refs:
+            extra_meta["credential_refs"] = clean_refs
+        if session_id:
+            extra_meta["session_id"] = session_id
+        if runtime:
+            extra_meta["runtime"] = runtime
         return self._enqueue_handle(
             kind="dag_sweep",
             actor=actor,
@@ -749,7 +808,7 @@ class JobSupervisor:
             scope=scope,
             params=summary_params,
             spec_payload=spec_payload,
-            extra_metadata={"credential_refs": clean_refs} if clean_refs else None,
+            extra_metadata=extra_meta or None,
             dispatch_now=dispatch_now,
         )
 
@@ -774,6 +833,17 @@ class JobSupervisor:
         scale_min: float = 0.0,  # Minimum score scale
         scale_max: float = 1.0,  # Maximum score scale
         experiment_uri: str | None = None,  # Optional experiment:// URI
+        project_uri: str | None = None,  # Optional cataloged project:// URI governing judge runs
+        app_uri: str | None = None,  # Optional cataloged app:// URI governing judge runs
+        profile_pin: str | None = None,  # Optional resolved profile:// pin governing judge runs
+        bundle_scheme: str | None = None,  # Optional bundle scheme for judge runs
+        evidence_mode: str | None = None,  # Optional evidence mode ("strict" or "lenient") for judge runs
+        surface: str | None = None,  # Optional surface label for judge runs
+        external_facing: bool = False,  # Whether this judge pass is exposed to external callers
+        runtime: str | None = None,  # Optional normalized execution runtime for judge runs
+        session_id: str | None = None,  # Optional logical session ID linking judge runs
+        telemetry: Mapping[str, Any] | None = None,  # Optional telemetry narrowing block for judge runs
+        base_policy: Mapping[str, Any] | None = None,  # Optional server TelemetryPolicy ceiling dict
         scope: Mapping[str, str] | None = None,  # Optional org/domain/env scope metadata for tenant storage isolation
         credential_refs: Iterable[str] = (),  # Optional SecretsManager credential_refs leased to the judge worker
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
@@ -804,20 +874,57 @@ class JobSupervisor:
             "scale_min": scale_min,
             "scale_max": scale_max,
         }
+        if project_uri:
+            spec_payload["project_uri"] = project_uri
+        if app_uri:
+            spec_payload["app_uri"] = app_uri
+        if profile_pin:
+            spec_payload["profile_pin"] = profile_pin
+        if bundle_scheme:
+            spec_payload["bundle_scheme"] = bundle_scheme
+        if evidence_mode:
+            spec_payload["evidence_mode"] = evidence_mode
+        if surface:
+            spec_payload["surface"] = surface
+        if external_facing:
+            spec_payload["external_facing"] = True
+        if runtime:
+            spec_payload["runtime"] = runtime
+        if session_id:
+            spec_payload["session_id"] = session_id
+        if telemetry is not None:
+            spec_payload["telemetry"] = dict(telemetry)
+        if base_policy is not None:
+            spec_payload["base_policy"] = dict(base_policy)
         summary_params: dict[str, Any] = {
             "mode": mode,
             "metric_name": metric_name,
             "run_count": len(target_rids),
         }
+        if profile_pin:
+            summary_params["profile_pin"] = profile_pin
+        if surface:
+            summary_params["surface"] = surface
+        if session_id:
+            summary_params["session_id"] = session_id
+        extra_meta: dict[str, Any] = {"target_run_ids": list(target_rids)}
+        if clean_refs:
+            extra_meta["credential_refs"] = clean_refs
+        if session_id:
+            extra_meta["session_id"] = session_id
+        if runtime:
+            extra_meta["runtime"] = runtime
         return self._enqueue_handle(
             kind="judge_pass",
             actor=actor,
+            project_uri=project_uri,
+            app_uri=app_uri,
             experiment_uri=experiment_uri,
             run_ids=target_rids,
             scope=scope,
             params=summary_params,
             spec_payload=spec_payload,
-            extra_metadata={"credential_refs": clean_refs} if clean_refs else None,
+            extra_metadata=extra_meta or None,
             dispatch_now=dispatch_now,
         )
 
@@ -996,6 +1103,8 @@ class JobSupervisor:
                     cmd.extend(["--catalog-cache", str(self.catalog_cache)])
                 if self.node_cache is not None:
                     cmd.extend(["--node-cache", str(self.node_cache)])
+                if self.allow_loopback_mcp:
+                    cmd.append("--allow-loopback-mcp")
             return cmd
         raise ProvuiError(f"execution kind {handle.kind!r} has no worker dispatcher")
 
@@ -1209,7 +1318,15 @@ class JobSupervisor:
             proc = self._procs.get(execution_id)
         if proc is not None:
             return await asyncio.to_thread(self._cancel_local_proc, execution_id, cur, proc)
-        updated = await self.orchestrator.cancel(execution_id)
+        from provrun.docker_orchestrator import LocalDockerOrchestrator
+
+        if (
+            cur.orchestrator_name == LocalDockerOrchestrator.name
+            and self.orchestrator.name != LocalDockerOrchestrator.name
+        ):
+            updated = await LocalDockerOrchestrator(self.execution_store).cancel(execution_id)
+        else:
+            updated = await self.orchestrator.cancel(execution_id)
         if cur.event_log_path and (cur.metadata or {}).get("source") == "provui":
             safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
             if safe is not None:

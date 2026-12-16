@@ -16,6 +16,7 @@ from .cache import META
 from .catalog import Catalog
 from .config import EtcdConfig, config_delete_impact, open_config, validate_config
 from .errors import ConfigError, ProvcatError, StoreError, UriError
+from .node_cache import NodeBlobCache
 from .stores import Store
 from .uri import parse
 
@@ -279,6 +280,11 @@ def main(
     ap = argparse.ArgumentParser("provc", description="Resolve, fetch and write catalog URIs.")
     ap.add_argument("--config", help="a YAML path or etcd://host:port/prefix (default: PROVCAT_CONFIG, ./provcat.yaml)")
     ap.add_argument("--cache", help="the cache folder (default: PROVCAT_CACHE, ~/.cache/provcat)")
+    ap.add_argument(
+        "--node-cache",
+        type=Path,
+        help="lock-free NodeBlobCache root directory (mutually exclusive with --cache)",
+    )
     ap.add_argument("--offline", action="store_true", help="use only the cache")
     ap.add_argument("--tenant", help="see only this tenant's part of the configuration (default: PROVCAT_TENANT)")
     sp = ap.add_subparsers(dest="cmd", required=True)
@@ -356,7 +362,14 @@ def main(
             elif args.ccmd == "delete":
                 _config_delete(args)
             return 0
-        cat = Catalog.open(args.config, cache_root=args.cache, offline=args.offline, tenant=args.tenant)
+        if args.cache and args.node_cache is not None:
+            raise ConfigError("cannot combine --cache and --node-cache")
+        if args.node_cache is not None:
+            cat = Catalog.open(
+                args.config, cache=NodeBlobCache(args.node_cache), offline=args.offline, tenant=args.tenant
+            )
+        else:
+            cat = Catalog.open(args.config, cache_root=args.cache, offline=args.offline, tenant=args.tenant)
         if args.cmd == "resolve":
             r = cat.resolve(args.uri)
             _print({"logical": str(r.logical), "physical": str(r.physical), "via": list(r.via)})

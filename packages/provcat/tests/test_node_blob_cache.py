@@ -793,3 +793,48 @@ def test_node_blob_cache_error_and_race_branches(tmp_path: Path, monkeypatch: py
         "s3", ["b", "vanish-unlink"], "v1", lambda d: (d / "ok.txt").write_text("vu", encoding="utf-8")
     )
     assert (installed_vu / "ok.txt").read_text(encoding="utf-8") == "vu"
+
+
+def test_provc_cli_node_cache_and_mutual_exclusion(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify provc --node-cache fetches through NodeBlobCache and rejects --cache + --node-cache."""
+    from provcat.cli import main as provc_main
+
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    src = tmp_path / "sample.txt"
+    src.write_text("hello-node-cache", encoding="utf-8")
+    cfg = tmp_path / "provcat.yaml"
+    cfg.write_text(
+        f"stores:\n  local:\n    driver: file\n    root: {store_root}\n",
+        encoding="utf-8",
+    )
+    node_cache_dir = tmp_path / "node-cache"
+    assert (
+        provc_main(["--config", str(cfg), "--node-cache", str(node_cache_dir), "put", "local:///doc.txt", str(src)])
+        == 0
+    )
+    capsys.readouterr()
+    assert provc_main(["--config", str(cfg), "--node-cache", str(node_cache_dir), "cat", "local:///doc.txt"]) == 0
+    assert capsys.readouterr().out == "hello-node-cache"
+    assert provc_main(["--config", str(cfg), "--node-cache", str(node_cache_dir), "fetch", "local:///doc.txt"]) == 0
+    fetched_path = Path(capsys.readouterr().out.strip())
+    assert fetched_path.read_text(encoding="utf-8") == "hello-node-cache"
+    # Legacy --cache path still works when --node-cache is omitted
+    assert provc_main(["--config", str(cfg), "--cache", str(tmp_path / "legacy-c"), "cat", "local:///doc.txt"]) == 0
+    assert capsys.readouterr().out == "hello-node-cache"
+
+    # --cache and --node-cache are mutually exclusive
+    rc_conflict = provc_main(
+        [
+            "--config",
+            str(cfg),
+            "--cache",
+            str(tmp_path / "c1"),
+            "--node-cache",
+            str(node_cache_dir),
+            "resolve",
+            "local:///doc.txt",
+        ]
+    )
+    assert rc_conflict == 1
+    assert "cannot combine --cache and --node-cache" in capsys.readouterr().err

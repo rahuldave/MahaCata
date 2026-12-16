@@ -77,11 +77,13 @@ def run_worker_payload(
             ):
                 if payload.get(key) is not None:
                     optional_kw[key] = payload[key]
+            from .runner import _agent_uses_offline_mock
+
             optional_kw["execution_id"] = execution_id
-            if (
-                os.environ.get("PROVRUN_LEASED_REFS")
-                or payload.get("profile_pin") is not None
-                or payload.get("app") is not None
+            eff_prof = payload.get("profile_pin") or rf.settings.profile_pin
+            eff_app = payload.get("app") or rf.app
+            if (os.environ.get("PROVRUN_LEASED_REFS") or eff_prof is not None or eff_app is not None) and not (
+                _agent_uses_offline_mock(rf.agent) and eff_prof is None and eff_app is None
             ):
                 optional_kw["secrets_manager"] = worker_secrets_manager()
             outcome = SingleRunExecutor(
@@ -113,6 +115,13 @@ def run_worker_payload(
                 stage_all_outputs=bool(payload.get("stage_all_outputs", False)),
                 surface=payload.get("surface"),
                 external_facing=bool(payload.get("external_facing", False)),
+                runtime=payload.get("runtime"),
+                code_pin=payload.get("code_pin"),
+                image_digest=payload.get("image_digest"),
+                code_dir=payload.get("code_dir"),
+                session_id=payload.get("session_id"),
+                allow_http_loopback=bool(payload.get("allow_http_loopback", False)),
+                node_cache=payload.get("node_cache"),
                 secrets_manager=(
                     worker_secrets_manager()
                     if (

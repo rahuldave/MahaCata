@@ -22,7 +22,7 @@ from provcat import Catalog
 from provevi import EvidenceStore, ProveviError, QueryableEvidenceStore, RunNotFound, find_run
 from provevi.telemetry import load_yaml
 
-from .errors import RunFileError
+from .errors import RunFileError, RunSettingError
 from .executors import _parse_judge_score as _parse_judge_score
 from .secrets import SecretsManager
 from .spec import AgentSpec, InputSpec, RunSettings, _input, check_uri
@@ -95,10 +95,21 @@ class SweepSetup:
     output_schema: dict[str, Any] | None = None  # Optional default JSON Schema for outputs
     agent: str | None = None  # Optional cataloged agent:// URI (with optional ?at=commit:...)
     skills: tuple[str, ...] = ()  # Optional skill:// folder URIs (overrides agent.yaml skills when non-empty)
+    mcp_servers: tuple[str, ...] = ()  # Optional cataloged mcp:// server URIs (overrides agent.yaml when non-empty)
+    provcat_ro_prefixes: tuple[str, ...] = ()  # Optional provcat-ro read-only URI prefixes
+    runtime: str | None = None  # Optional per-setup runtime override (bwrap, sandbox_exec, single_container, none)
 
     def __post_init__(self) -> None:
+        from .runner import _normalize_runtime_name
+
         if not isinstance(self.name, str) or not _ID_RE.fullmatch(self.name):
             raise RunFileError(f"sweep setup name {self.name!r} must match [A-Za-z0-9][A-Za-z0-9._-]{{0,63}}")
+        if self.runtime is not None:
+            try:
+                norm_rt = _normalize_runtime_name(self.runtime)
+            except RunSettingError as exc:
+                raise RunFileError(f"sweep setup {self.name!r}: {exc}") from exc
+            object.__setattr__(self, "runtime", norm_rt)
         if self.agent is not None:
             if not isinstance(self.agent, str) or not self.agent.startswith("agent://"):
                 raise RunFileError(f"sweep setup {self.name!r}: agent must be an agent:// URI")
@@ -118,6 +129,8 @@ class SweepSetup:
                 instructions=self.instructions,
                 skills=list(self.skills),
                 tools=list(self.tools),
+                mcp_servers=list(self.mcp_servers),
+                provcat_ro_prefixes=list(self.provcat_ro_prefixes),
                 settings=dict(self.settings),
                 limits=dict(self.limits),
                 stream=self.stream,
@@ -298,6 +311,9 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
             "instructions",
             "skills",
             "tools",
+            "mcp_servers",
+            "provcat_ro_prefixes",
+            "runtime",
             "settings",
             "limits",
             "stream",
@@ -351,6 +367,15 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
         tools_raw = raw.get("tools", [])
         if not isinstance(tools_raw, list) or not all(isinstance(t, str) for t in tools_raw):
             raise RunFileError(f"{where}: setups[{idx}].tools must be a list of strings")
+        mcp_raw = raw.get("mcp_servers", [])
+        if not isinstance(mcp_raw, list) or not all(isinstance(m, str) for m in mcp_raw):
+            raise RunFileError(f"{where}: setups[{idx}].mcp_servers must be a list of strings")
+        ro_raw = raw.get("provcat_ro_prefixes", [])
+        if not isinstance(ro_raw, list) or not all(isinstance(p, str) for p in ro_raw):
+            raise RunFileError(f"{where}: setups[{idx}].provcat_ro_prefixes must be a list of strings")
+        setup_rt = raw.get("runtime")
+        if setup_rt is not None and (not isinstance(setup_rt, str) or not setup_rt.strip()):
+            raise RunFileError(f"{where}: setups[{idx}].runtime must be a non-empty string when provided")
         settings_raw = raw["settings"] if "settings" in raw and raw["settings"] is not None else {}
         limits_raw = raw["limits"] if "limits" in raw and raw["limits"] is not None else {}
         if not isinstance(settings_raw, dict) or not isinstance(limits_raw, dict):
@@ -377,6 +402,9 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
                     output_schema=raw.get("output_schema"),
                     agent=agent_uri,
                     skills=tuple(skills_raw),
+                    mcp_servers=tuple(mcp_raw),
+                    provcat_ro_prefixes=tuple(ro_raw),
+                    runtime=setup_rt.strip() if isinstance(setup_rt, str) else None,
                 )
             )
     return tuple(expanded)
@@ -654,6 +682,19 @@ def lint_sweep_spec(
                     catalog.resolve(sk)
                 except ProvcatError as exc:
                     issues.append(LintIssue("error", f"{skills_prefix}[{sk_idx}]", str(exc)))
+            eff_mcps = (
+                setup.mcp_servers if setup.mcp_servers else (ag_manifest.mcp_servers if ag_manifest is not None else ())
+            )
+            mcp_prefix = f"setups[{idx}].mcp_servers" if setup.mcp_servers else f"setups[{idx}].agent.mcp_servers"
+            if eff_mcps:
+                from provcat import validate_mcp_uri
+
+                for m_idx, mcp_uri in enumerate(eff_mcps):
+                    try:
+                        validate_mcp_uri(mcp_uri)
+                        catalog.resolve(mcp_uri)
+                    except ProvcatError as exc:
+                        issues.append(LintIssue("error", f"{mcp_prefix}[{m_idx}]", str(exc)))
         for idx, q in enumerate(spec.questions):
             if q.prompt.startswith("prompt://"):
                 try:
@@ -757,6 +798,8 @@ def _find_existing_cell_run(
     expected_runtime: str | None = None,
     expected_code_pin: str | None = None,
     expected_image_digest: str | None = None,
+    expected_code_dirty: bool = False,
+    expected_code_tree_sha256: str | None = None,
 ) -> dict[str, Any] | None:
     """Find an already-completed sealed matching run in store for provenance-native gap-fill."""
 
@@ -926,6 +969,10 @@ def _find_existing_cell_run(
                     break
                 if ev_data.get("image_digest") != expected_image_digest:
                     break
+                if bool(ev_data.get("code_dirty")) != expected_code_dirty:
+                    break
+                if expected_code_dirty and ev_data.get("code_tree_sha256") != expected_code_tree_sha256:
+                    break
                 matched_created = True
                 break
         if matched_created:
@@ -1010,6 +1057,10 @@ async def run_sweep(
     runtime: str | None = None,  # Optional runtime label recorded on cell runs and matched by gap-fill
     code_pin: str | None = None,  # Optional pinned code+pkg:// URI recorded on cell runs and matched by gap-fill
     image_digest: str | None = None,  # Optional OCI image digest recorded on cell runs and matched by gap-fill
+    code_dir: str | Path | None = None,  # Optional local code package directory for dev workflow runs
+    session_id: str | None = None,  # Optional session ID linking coordinator and cell runs
+    allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers in BrokerGateway
+    node_cache: str | Path | None = None,  # Optional NodeBlobCache root forwarded to orchestrated cell payloads
 ) -> SweepResult:  # Aggregated sweep outcome
     """Execute a cartesian setups x questions DAG sweep through `DagRunExecutor`."""
     from .executors import DagRunExecutor
@@ -1037,6 +1088,10 @@ async def run_sweep(
         runtime=runtime,
         code_pin=code_pin,
         image_digest=image_digest,
+        code_dir=code_dir,
+        session_id=session_id,
+        allow_http_loopback=allow_http_loopback,
+        node_cache=node_cache,
     ).execute()
 
 
@@ -1067,6 +1122,19 @@ async def run_judge_pass(
     max_response_bytes: int = 256 * 1024,  # Maximum bytes read from each run's output/response.txt
     on_assessment: Callable[[dict[str, Any]], None] | None = None,  # Optional progress callback per recorded assessment
     secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for LLM judge model credentials
+    mode: str | None = None,  # Optional evidence mode ("strict" or "lenient") for judge runs
+    bundle_scheme: str | None = None,  # Optional bundle scheme for judge runs
+    policy: Any = None,  # Optional TelemetryPolicy or file path for judge runs
+    telemetry: dict[str, Any] | None = None,  # Optional telemetry narrowing block for judge runs
+    app: str | None = None,  # Optional app:// URI governing judge runs
+    project: str | None = None,  # Optional project:// URI governing judge runs
+    profile_pin: str | None = None,  # Optional pinned profile:// URI governing judge runs
+    surface: str | None = None,  # Optional surface label for judge runs
+    external_facing: bool = False,  # Whether this judge pass is exposed to external callers
+    runtime: str | None = None,  # Optional runtime label for judge runs
+    session_id: str | None = None,  # Optional session ID linking judge runs
+    allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers during judge runs
+    on_judge_run_id: Callable[[str], None] | None = None,  # Optional callback fired before each judge child run
 ) -> list[dict[str, Any]]:  # Recorded provevi assessment rows
     """Score a batch of runs via ``CodeJudge`` or ``RubricJudge`` and write assessments."""
     from .executors import CodeJudge, RubricJudge
@@ -1106,6 +1174,19 @@ async def run_judge_pass(
         max_response_bytes=max_response_bytes,
         on_assessment=on_assessment,
         secrets_manager=secrets_manager,
+        mode=mode,
+        bundle_scheme=bundle_scheme,
+        policy=policy,
+        telemetry=telemetry,
+        app=app,
+        project=project,
+        profile_pin=profile_pin,
+        surface=surface,
+        external_facing=external_facing,
+        runtime=runtime,
+        session_id=session_id,
+        allow_http_loopback=allow_http_loopback,
+        on_judge_run_id=on_judge_run_id,
     ).execute()
 
 

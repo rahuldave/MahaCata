@@ -1482,11 +1482,11 @@ async def test_register_builtin_tours_as_catalog_projects(tmp_path: Path, monkey
         assert tours_by_id["provrun"]["default_project_uri"] == "project://mahacata/tours/dev/provrun"
         assert "default_app_uri" not in tours_by_id["provrun"]
 
-        # Register all 7 built-in tours & tutorials into catalog config (defaults org to principal.org = acme).
+        # Register all 9 built-in tours & tutorials into catalog config (defaults org to principal.org = acme).
         reg_res = await client.post("/api/v1/projects/tours", headers=headers)
         assert reg_res.status_code == 200
         reg_body = reg_res.json()
-        assert reg_body["count"] == 7
+        assert reg_body["count"] == 9
         assert reg_body["org"] == "acme"
 
         # Re-registering the same tours is idempotent (no-op save).
@@ -1502,11 +1502,11 @@ async def test_register_builtin_tours_as_catalog_projects(tmp_path: Path, monkey
         assert kinds_by_uri["project://acme/tours/dev/provcat-tutorial"] == "workflow"
         assert kinds_by_uri["project://acme/tours/dev/provcat"] == "workflow"
 
-        # GET /api/v1/projects reads all 7 registered tour projects from YAML config with entrypoint & supports_online.
+        # GET /api/v1/projects reads all 9 registered tour projects from YAML config with entrypoint & supports_online.
         projs_res = await client.get("/api/v1/projects", headers=headers)
         assert projs_res.status_code == 200
         projs_by_uri = {p["uri"]: p for p in projs_res.json()["projects"]}
-        assert len(projs_by_uri) == 7
+        assert len(projs_by_uri) == 9
         assert projs_by_uri["project://acme/tours/dev/provrun"]["project"]["entrypoint"] == "tours/provrun/run.sh"
         assert projs_by_uri["project://acme/tours/dev/provrun"]["project"]["supports_online"] is True
         assert projs_by_uri["project://acme/tours/dev/provcat-tutorial"]["project"]["supports_online"] is False

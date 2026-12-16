@@ -121,6 +121,8 @@ class EnqueueSweepPayload(BaseModel):
     profile_pin: str | None = None
     surface: str | None = None
     external_facing: bool = False
+    runtime: str | None = None
+    session_id: str | None = None
 
 
 class EnqueueJudgePayload(BaseModel):
@@ -143,6 +145,16 @@ class EnqueueJudgePayload(BaseModel):
     stage_candidate_bundle: bool = True
     scale_min: float = 0.0
     scale_max: float = 1.0
+    profile_pin: str | None = None
+    app: str | None = None
+    project: str | None = None
+    bundle_scheme: str | None = None
+    evidence_mode: str | None = None
+    surface: str | None = None
+    external_facing: bool = False
+    runtime: str | None = None
+    session_id: str | None = None
+    telemetry: dict[str, Any] | None = None
 
 
 class SaveEvalConfigPayload(BaseModel):
@@ -261,11 +273,12 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
                 for m_item in setup_models:
                     if isinstance(m_item, str) and "://" in m_item:
                         referenced.append(m_item)
-            setup_skills = setup_item.get("skills")
-            if isinstance(setup_skills, (list, tuple)):
-                for sk in setup_skills:
-                    if isinstance(sk, str) and "://" in sk:
-                        referenced.append(sk)
+            for list_key in ("skills", "mcp_servers", "provcat_ro_prefixes"):
+                setup_uris = setup_item.get(list_key)
+                if isinstance(setup_uris, (list, tuple)):
+                    for item_u in setup_uris:
+                        if isinstance(item_u, str) and "://" in item_u:
+                            referenced.append(item_u)
             setup_settings = setup_item.get("settings")
             if isinstance(setup_settings, dict):
                 cp_val = setup_settings.get("code_pkg")
@@ -304,6 +317,9 @@ def _broker_resources_for_ref(raw_uri: str) -> list[str]:
         return list(dict.fromkeys([folder, file_base]))
     if canon.startswith("code+pkg://"):
         folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "code.yaml")
+        return list(dict.fromkeys([folder, file_base]))
+    if canon.startswith("mcp://"):
+        folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "mcp.yaml")
         return list(dict.fromkeys([folder, file_base]))
     return [canon]
 
@@ -436,6 +452,14 @@ def _authorize_and_lint_sweep(
                         has_skills_override = isinstance(raw_sk, (list, tuple)) and any(
                             isinstance(s, str) and bool(s.strip()) for s in raw_sk
                         )
+                        raw_mcps = setup_item.get("mcp_servers")
+                        has_mcp_override = isinstance(raw_mcps, (list, tuple)) and any(
+                            isinstance(m, str) and bool(m.strip()) for m in raw_mcps
+                        )
+                        raw_ro = setup_item.get("provcat_ro_prefixes")
+                        has_ro_override = isinstance(raw_ro, (list, tuple)) and any(
+                            isinstance(r, str) and bool(r.strip()) for r in raw_ro
+                        )
                         try:
                             transitive_all.extend(
                                 _expand_agent_manifest_uris(
@@ -444,6 +468,8 @@ def _authorize_and_lint_sweep(
                                     has_model_override=has_model_override,
                                     has_instr_override=has_instr_override,
                                     has_skills_override=has_skills_override,
+                                    has_mcp_override=has_mcp_override,
+                                    has_ro_override=has_ro_override,
                                 )
                             )
                         except ProvuiError as exc:
@@ -1765,6 +1791,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             if isinstance(raw_cp, str) and "://" in raw_cp:
                 direct_assets.append(raw_cp.strip())
             direct_assets.extend(getattr(setup, "skills", ()))
+            direct_assets.extend(getattr(setup, "mcp_servers", ()))
+            direct_assets.extend(getattr(setup, "provcat_ro_prefixes", ()))
+            if getattr(setup, "provcat_ro_prefixes", ()):
+                ro_u = f"mcp://{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/provcat-ro"
+                _broker_check(request, principal, action="run.create", resource=ro_u)
         for q in spec.questions:
             if "://" in q.prompt:
                 direct_assets.append(q.prompt)
@@ -1788,6 +1819,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         transitive_assets: list[str] = []
+        inherited_ro_flags: list[bool] = []
         for setup in spec.setups:
             if setup.agent and "://" in setup.agent:
                 try:
@@ -1798,38 +1830,20 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                             has_model_override=bool(setup.model.strip()),
                             has_instr_override=bool(setup.instructions and setup.instructions.strip()),
                             has_skills_override=bool(setup.skills),
+                            has_mcp_override=bool(getattr(setup, "mcp_servers", ())),
+                            has_ro_override=bool(getattr(setup, "provcat_ro_prefixes", ())),
+                            out_has_ro=inherited_ro_flags,
                         )
                     )
                 except ProvuiError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from None
+        if inherited_ro_flags:
+            ro_u = f"mcp://{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/provcat-ro"
+            _broker_check(request, principal, action="run.create", resource=ro_u)
         for t_uri in dict.fromkeys(transitive_assets):
             for res_u in _broker_resources_for_ref(t_uri):
                 _broker_check(request, principal, action="catalog.read", resource=res_u)
                 _broker_check(request, principal, action="run.create", resource=res_u)
-
-        if eff_profile_pin:
-            from provevi.profiles import compile_profile_policy, read_profile_chain
-            from provrun.runner import _check_policy_surfaces
-
-            def _check_sweep_profile_hop(hop_uri: str) -> None:
-                """Authorize and confine every ancestor profile URI before reading it."""
-                for res_u in _broker_resources_for_ref(hop_uri):
-                    _broker_check(request, principal, action="catalog.read", resource=res_u)
-                h_folder, h_file_sel, h_file_base = _manifest_folder_and_file_uris(hop_uri, "profile.yaml")
-                try:
-                    for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
-                        _assert_uri_confined(cat, h_u)
-                except ProvuiError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-            try:
-                pol = compile_profile_policy(
-                    read_profile_chain(cat, eff_profile_pin, on_visit=_check_sweep_profile_hop),
-                    profile_pin=eff_profile_pin,
-                )
-                _check_policy_surfaces([pol], sweep_surface, external_facing=payload.external_facing)
-            except (ProveviError, ProvcatError) as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from None
 
         try:
             _assert_sweep_confined(
@@ -1841,15 +1855,58 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         except ProvuiError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        from provrun.models import collect_model_credential_refs
+        from provrun.runner import _normalize_runtime_name, _valid_session_id, preflight_isolated_sweep
+
+        from .jobs_api import _build_server_base_telemetry_policy
+
+        sweep_runtime: str | None = None
+        if payload.runtime is not None:
+            try:
+                sweep_runtime = _normalize_runtime_name(payload.runtime)
+            except ProvrunError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+        sweep_session_id: str | None = None
+        if payload.session_id is not None:
+            if not _valid_session_id(payload.session_id):
+                raise HTTPException(status_code=400, detail="invalid session_id")
+            sweep_session_id = payload.session_id
 
         try:
-            sweep_cred_refs = collect_model_credential_refs(
+            sweep_base_policy, sweep_base_policy_doc = _build_server_base_telemetry_policy(request, live_level=None)
+            if spec.telemetry:
+                sweep_base_policy.narrow(spec.telemetry)
+        except ProveviError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        def _check_sweep_profile_hop_pf(hop_uri: str) -> None:
+            """Authorize and confine every ancestor profile URI during sweep preflight."""
+            for res_u in _broker_resources_for_ref(hop_uri):
+                _broker_check(request, principal, action="catalog.read", resource=res_u)
+            h_folder, h_file_sel, h_file_base = _manifest_folder_and_file_uris(hop_uri, "profile.yaml")
+            try:
+                for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
+                    _assert_uri_confined(cat, h_u)
+            except ProvuiError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            pf_sweep = preflight_isolated_sweep(
                 cat,
-                [s.model for s in spec.setups],
-                [s.agent for s in spec.setups if not s.model.strip()],
+                spec,
+                mode=payload.mode,
+                bundle_scheme=payload.bundle_scheme,
+                project=spec.project or derived_project,
+                app=spec.app,
+                profile_pin=eff_profile_pin,
+                runtime=sweep_runtime,
+                surface=sweep_surface,
+                external_facing=payload.external_facing,
+                resolve_app_metadata=False,
+                inherited_experiment=inherited_exp,
+                on_profile_visit=_check_sweep_profile_hop_pf,
             )
-        except (ProvrunError, ProvcatError) as exc:
+            sweep_cred_refs = list(pf_sweep.credential_refs)
+        except (ProvrunError, ProveviError, ProvcatError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
         try:
@@ -1865,6 +1922,9 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 profile_pin=eff_profile_pin,
                 surface=sweep_surface,
                 external_facing=payload.external_facing,
+                runtime=sweep_runtime,
+                session_id=sweep_session_id,
+                base_policy=sweep_base_policy_doc,
                 credential_refs=sweep_cred_refs,
             )
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
@@ -1930,16 +1990,77 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 )
             if payload.mock_response is not None and payload.backend != "litellm":
                 raise HTTPException(status_code=400, detail="mock_response is only supported for the litellm backend")
-        judge_assets = [
-            u for u in (clean_model, clean_instructions, clean_ref_uri) if isinstance(u, str) and "://" in u
-        ]
+        from provrun.runner import _normalize_runtime_name, _valid_session_id
+
+        from .jobs_api import _build_server_base_telemetry_policy
+
+        judge_ev_mode: str | None = None
+        if payload.evidence_mode is not None:
+            clean_ev_mode = payload.evidence_mode.strip().lower()
+            if clean_ev_mode not in {"strict", "lenient"}:
+                raise HTTPException(status_code=400, detail="evidence_mode must be 'strict' or 'lenient'")
+            judge_ev_mode = clean_ev_mode
+        judge_runtime: str | None = None
+        if payload.runtime is not None:
+            try:
+                judge_runtime = _normalize_runtime_name(payload.runtime)
+            except ProvrunError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+        judge_surface: str | None = None
+        if payload.surface is not None:
+            clean_j_surf = payload.surface.strip()
+            if not clean_j_surf:
+                raise HTTPException(status_code=400, detail="surface must be a non-empty string")
+            judge_surface = clean_j_surf
+        judge_session_id: str | None = None
+        if payload.session_id is not None:
+            if not _valid_session_id(payload.session_id):
+                raise HTTPException(status_code=400, detail="invalid session_id")
+            judge_session_id = payload.session_id
+        clean_j_profile = (
+            payload.profile_pin.strip()
+            if isinstance(payload.profile_pin, str) and payload.profile_pin.strip()
+            else None
+        )
+        clean_j_app = payload.app.strip() if isinstance(payload.app, str) and payload.app.strip() else None
+        clean_j_project = (
+            payload.project.strip() if isinstance(payload.project, str) and payload.project.strip() else None
+        )
+        clean_j_bundle = (
+            payload.bundle_scheme.strip()
+            if isinstance(payload.bundle_scheme, str) and payload.bundle_scheme.strip()
+            else None
+        )
+        try:
+            judge_base_policy, judge_base_policy_doc = _build_server_base_telemetry_policy(request, live_level=None)
+            if payload.telemetry:
+                judge_base_policy.narrow(payload.telemetry)
+        except ProveviError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        derived_j_project = _resolve_owner_project_uri(clean_j_project, clean_j_app, store)
+        judge_assets = list(
+            dict.fromkeys(
+                u
+                for u in (
+                    clean_model,
+                    clean_instructions,
+                    clean_ref_uri,
+                    clean_j_profile,
+                    clean_j_app,
+                    clean_j_project,
+                    derived_j_project,
+                )
+                if isinstance(u, str) and "://" in u
+            )
+        )
         # Authorize judge assets, explicit experiment, and caller run_ids BEFORE confinement/resolution
         # so denied callers always get 403 rather than leaking store layout (400) or run existence (404).
         for j_uri in judge_assets:
-            canon_j = _canon_no_sel(j_uri)
-            _broker_check(request, principal, action="catalog.read", resource=canon_j)
-            if uses_llm and j_uri != clean_ref_uri:
-                _broker_check(request, principal, action="run.create", resource=canon_j)
+            for res_u in _broker_resources_for_ref(j_uri):
+                _broker_check(request, principal, action="catalog.read", resource=res_u)
+                if uses_llm and j_uri != clean_ref_uri:
+                    _broker_check(request, principal, action="run.create", resource=res_u)
 
         explicit_exp, query_exp = _clean_exp_query(payload.experiment)
         if explicit_exp:
@@ -1959,25 +2080,6 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _authorize_eval_target(
                     request, principal, action="run.create", store=store, run_ids=pre_ids, experiment=explicit_exp
                 )
-        judge_cred_refs: list[str] = []
-        if judge_assets:
-            with _domain_errors(source=request.app.state.catalog_source):
-                j_cat, _ = _open_catalog(request, principal)
-            for name, st in list(j_cat.stores.items()):
-                if _is_unrooted_file(st):
-                    j_cat.stores[name] = _BlockedFileStore(name, {})
-            for j_uri in judge_assets:
-                try:
-                    _assert_uri_confined(j_cat, j_uri)
-                except ProvuiError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
-            if uses_llm and clean_model and clean_model.startswith("model://") and payload.mock_response is None:
-                from provrun.models import collect_model_credential_refs
-
-                try:
-                    judge_cred_refs = collect_model_credential_refs(j_cat, [clean_model])
-                except (ProvrunError, ProvcatError) as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from None
         target_ids = _resolve_target_run_ids(store, payload.run_ids, query_exp)
         if payload.mode == "elo" and len(target_ids) < 2:
             raise HTTPException(status_code=400, detail="elo mode requires at least two completed runs")
@@ -1991,13 +2093,129 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             _authorize_eval_target(
                 request, principal, action="run.create", store=store, run_ids=target_ids, experiment=explicit_exp
             )
+        target_rows = [r for rid in target_ids for r in (store.run(rid),) if isinstance(r, dict)]
         target_orgs = {
             str(r.get("org")).strip()
-            for rid in target_ids
-            for r in (store.run(rid),)
-            if isinstance(r, dict) and isinstance(r.get("org"), str) and str(r.get("org")).strip()
+            for r in target_rows
+            if isinstance(r.get("org"), str) and str(r.get("org")).strip()
         }
         judge_org = next(iter(target_orgs)) if len(target_orgs) == 1 else principal.org
+        judge_cred_refs: list[str] = []
+        if judge_assets or (uses_llm and clean_model) or clean_j_bundle:
+            with _domain_errors(source=request.app.state.catalog_source):
+                j_cat, _ = _open_catalog(request, principal)
+            for name, st in list(j_cat.stores.items()):
+                if _is_unrooted_file(st):
+                    j_cat.stores[name] = _BlockedFileStore(name, {})
+            for j_uri in judge_assets:
+                try:
+                    _assert_uri_confined(j_cat, j_uri)
+                except ProvuiError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+            distinct_scopes: list[tuple[str, str, str]] = list(
+                dict.fromkeys(
+                    (
+                        str(r.get("org") or judge_org or "default"),
+                        str(r.get("domain") or "eval"),
+                        str(r.get("env") or "dev"),
+                    )
+                    for r in target_rows
+                )
+            ) or [(judge_org or "default", "eval", "dev")]
+            if clean_j_bundle:
+                from provrun.spec import AgentSpec as _JAgentSpec, RunFile as _JRunFile, RunSettings as _JRunSettings
+
+                from .worker import _assert_bundle_scheme_confined
+
+                for s_org, s_domain, s_env in distinct_scopes:
+                    try:
+                        _assert_bundle_scheme_confined(
+                            j_cat,
+                            _JRunFile(
+                                settings=_JRunSettings(
+                                    org=s_org,
+                                    domain=s_domain,
+                                    env=s_env,
+                                    actor=principal.actor,
+                                    bundle_scheme=clean_j_bundle,
+                                ),
+                                agent=_JAgentSpec(
+                                    name=f"judge-{clean_metric}",
+                                    backend=payload.backend,
+                                    model=clean_model or "openai/gpt-4o-mini",
+                                    prompt="grade",
+                                ),
+                                experiment=explicit_exp,
+                                app=clean_j_app,
+                                project=clean_j_project,
+                            ),
+                        )
+                    except ProvuiError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if uses_llm and clean_model:
+                from provrun.runner import preflight_isolated_run
+                from provrun.spec import AgentSpec, RunFile, RunSettings
+
+                def _check_judge_profile_hop(hop_uri: str) -> None:
+                    """Authorize and confine every ancestor profile URI during judge preflight."""
+                    for res_u in _broker_resources_for_ref(hop_uri):
+                        _broker_check(request, principal, action="catalog.read", resource=res_u)
+                    h_folder, h_file_sel, h_file_base = _manifest_folder_and_file_uris(hop_uri, "profile.yaml")
+                    try:
+                        for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
+                            _assert_uri_confined(j_cat, h_u)
+                    except ProvuiError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+                agg_cred_refs: list[str] = []
+                for s_org, s_domain, s_env in distinct_scopes:
+                    syn_j_rf = RunFile(
+                        settings=RunSettings(
+                            org=s_org,
+                            domain=s_domain,
+                            env=s_env,
+                            actor=principal.actor,
+                            bundle_scheme=clean_j_bundle,
+                            profile_pin=clean_j_profile,
+                        ),
+                        agent=AgentSpec(
+                            name=f"judge-{clean_metric}",
+                            backend=payload.backend,
+                            model=clean_model,
+                            prompt="grade",
+                            instructions=clean_instructions or "",
+                            tools=list(payload.tools),
+                        ),
+                        experiment=explicit_exp,
+                        app=clean_j_app,
+                        project=clean_j_project,
+                        telemetry=payload.telemetry,
+                    )
+                    try:
+                        pf_j = preflight_isolated_run(
+                            j_cat,
+                            syn_j_rf,
+                            mode=judge_ev_mode,
+                            bundle_scheme=clean_j_bundle,
+                            project=clean_j_project,
+                            app=clean_j_app,
+                            profile_pin=clean_j_profile,
+                            runtime=judge_runtime,
+                            surface=judge_surface,
+                            external_facing=payload.external_facing,
+                            lease_model_credentials=(
+                                payload.mock_response is None or clean_j_profile is not None or clean_j_app is not None
+                            ),
+                            on_profile_visit=_check_judge_profile_hop,
+                        )
+                        agg_cred_refs.extend(pf_j.credential_refs)
+                        if pf_j.profile_pin is not None:
+                            for res_u in _broker_resources_for_ref(pf_j.profile_pin):
+                                _broker_check(request, principal, action="run.create", resource=res_u)
+                            clean_j_profile = pf_j.profile_pin
+                    except (ProvrunError, ProveviError, ProvcatError) as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from None
+                judge_cred_refs = list(dict.fromkeys(agg_cred_refs))
         try:
             rec = sup.enqueue_judge(
                 actor=principal.actor,
@@ -2018,6 +2236,17 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 scale_min=payload.scale_min,
                 scale_max=payload.scale_max,
                 experiment_uri=explicit_exp,
+                project_uri=clean_j_project,
+                app_uri=clean_j_app,
+                profile_pin=clean_j_profile,
+                bundle_scheme=clean_j_bundle,
+                evidence_mode=judge_ev_mode,
+                surface=judge_surface,
+                external_facing=payload.external_facing,
+                runtime=judge_runtime,
+                session_id=judge_session_id,
+                telemetry=payload.telemetry,
+                base_policy=judge_base_policy_doc,
                 scope={"org": judge_org} if judge_org else None,
                 credential_refs=judge_cred_refs,
             )

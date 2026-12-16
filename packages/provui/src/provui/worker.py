@@ -11,7 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ from provrun import (
     EloJudge,
     ReferenceJudge,
     RunFile,
+    RunSettings,
     SweepSpec,
     run_judge_pass,
     run_sweep,
@@ -400,6 +401,9 @@ def _expand_agent_manifest_uris(
     has_model_override: bool = False,
     has_instr_override: bool = False,
     has_skills_override: bool = False,
+    has_mcp_override: bool = False,
+    has_ro_override: bool = False,
+    out_has_ro: list[bool] | None = None,
 ) -> list[str]:
     """Read a confined agent.yaml manifest (resolving stage pins and file entries) and return active transitive URIs."""
     from provcat import parse
@@ -446,6 +450,19 @@ def _expand_agent_manifest_uris(
         for sk in manifest.skills:
             if "://" in sk:
                 transitive.append(sk)
+    if not has_mcp_override:
+        for mcp_u in manifest.mcp_servers:
+            if "://" in mcp_u:
+                transitive.append(mcp_u)
+                if mcp_u.startswith("mcp://"):
+                    mf_m, mfile_sel_m, mfile_base_m = _manifest_folder_and_file_uris(mcp_u, "mcp.yaml")
+                    transitive.extend([mf_m, mfile_sel_m, mfile_base_m])
+    if not has_ro_override:
+        for ro_u in manifest.provcat_ro_prefixes:
+            if "://" in ro_u:
+                transitive.append(ro_u)
+                if out_has_ro is not None:
+                    out_has_ro.append(True)
     return list(dict.fromkeys(transitive))
 
 
@@ -491,6 +508,8 @@ def _assert_sweep_confined(
                 has_model_override=bool(setup.model),
                 has_instr_override=bool(setup.instructions),
                 has_skills_override=bool(setup.skills),
+                has_mcp_override=bool(getattr(setup, "mcp_servers", ())),
+                has_ro_override=bool(getattr(setup, "provcat_ro_prefixes", ())),
             )
             if any(u.strip().startswith("code+pkg://") for u in expanded):
                 raise ProvuiError("code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs")
@@ -503,6 +522,12 @@ def _assert_sweep_confined(
         if setup.instructions and "://" in setup.instructions:
             uris.append(setup.instructions)
         uris.extend(getattr(setup, "skills", ()))
+        for mcp_u in getattr(setup, "mcp_servers", ()):
+            uris.append(mcp_u)
+            if isinstance(mcp_u, str) and mcp_u.startswith("mcp://"):
+                mf_m, mfile_sel_m, mfile_base_m = _manifest_folder_and_file_uris(mcp_u, "mcp.yaml")
+                uris.extend([mf_m, mfile_sel_m, mfile_base_m])
+        uris.extend(getattr(setup, "provcat_ro_prefixes", ()))
     for question in spec.questions:
         uris.extend(inp.uri for inp in question.inputs)
         if "://" in question.prompt:
@@ -518,6 +543,14 @@ def _assert_sweep_confined(
         uris.append(f"{exp_yaml}?at=commit:0000000")
     for uri in dict.fromkeys(uris):
         _assert_uri_confined(cat, uri)
+
+
+def _worker_telemetry_policy(spec_doc: Mapping[str, Any], *, live_level: str | None) -> TelemetryPolicy:
+    """Reconstruct the server's TelemetryPolicy ceiling from spec.json or fall back to _live_policy."""
+    raw_base = spec_doc.get("base_policy")
+    if isinstance(raw_base, Mapping):
+        return TelemetryPolicy.from_dict(dict(raw_base), source="provui")
+    return _live_policy(live_level)
 
 
 def _live_policy(level: str | None) -> TelemetryPolicy:
@@ -685,9 +718,13 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         "runs_root": Path(args.runs_root),
         "store": evidence_store,
         "parent_run": parent_run,
-        "policy": _live_policy(live_level),
+        "policy": _worker_telemetry_policy(spec_doc, live_level=live_level),
         "execution_id": eid,
     }
+    if spec_doc.get("mode"):
+        run_kwargs["mode"] = spec_doc["mode"]
+    if spec_doc.get("runtime"):
+        run_kwargs["runtime"] = spec_doc["runtime"]
     if profile_pin:
         run_kwargs["profile_pin"] = profile_pin
     if surface:
@@ -698,7 +735,11 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         run_kwargs["external_facing"] = True
     if getattr(args, "allow_loopback_mcp", False):
         run_kwargs["allow_http_loopback"] = True
-    if os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or rf.app:
+    from provrun.runner import _agent_uses_offline_mock
+
+    if (os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or rf.app) and not (
+        _agent_uses_offline_mock(rf.agent) and not profile_pin and not rf.app
+    ):
         from provrun.secrets import worker_secrets_manager
 
         run_kwargs["secrets_manager"] = worker_secrets_manager()
@@ -990,6 +1031,7 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         "runs_root": Path(args.runs_root),
         "mode": spec_doc.get("mode"),
         "bundle_scheme": spec_doc.get("bundle_scheme"),
+        "policy": _worker_telemetry_policy(spec_doc, live_level=None),
         "store": evidence_store,
         "project": owner_project,
         "app": spec_doc.get("app_uri") or spec.app,
@@ -1002,6 +1044,12 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         sweep_kwargs["surface"] = spec_doc["surface"]
     if spec_doc.get("external_facing"):
         sweep_kwargs["external_facing"] = True
+    if spec_doc.get("runtime"):
+        sweep_kwargs["runtime"] = spec_doc["runtime"]
+    if spec_doc.get("session_id"):
+        sweep_kwargs["session_id"] = spec_doc["session_id"]
+    if getattr(args, "allow_loopback_mcp", False):
+        sweep_kwargs["allow_http_loopback"] = True
     if os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or spec_doc.get("app_uri") or spec.app:
         from provrun.secrets import worker_secrets_manager
 
@@ -1129,6 +1177,40 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             for j_uri in (model, jspec.instructions):
                 if isinstance(j_uri, str) and "://" in j_uri:
                     _assert_uri_confined(cat, j_uri)
+            for owner_u in (
+                spec_doc.get("profile_pin"),
+                spec_doc.get("app_uri"),
+                spec_doc.get("project_uri"),
+            ):
+                if isinstance(owner_u, str) and "://" in owner_u:
+                    _assert_uri_confined(cat, owner_u)
+            j_bscheme = str(spec_doc.get("bundle_scheme") or "").strip() or None
+            if j_bscheme:
+                target_rows = [r for rid in run_ids for r in (evidence_store.run(rid),) if isinstance(r, dict)]
+                ode_triples = list(
+                    dict.fromkeys(
+                        (
+                            str(r.get("org") or "default"),
+                            str(r.get("domain") or "eval"),
+                            str(r.get("env") or "dev"),
+                        )
+                        for r in target_rows
+                    )
+                ) or [("default", "eval", "dev")]
+                for t_org, t_domain, t_env in ode_triples:
+                    dummy_jrf = RunFile(
+                        settings=RunSettings(
+                            org=t_org,
+                            domain=t_domain,
+                            env=t_env,
+                            actor=actor,
+                            bundle_scheme=j_bscheme,
+                        ),
+                        agent=jspec,
+                        project=str(spec_doc["project_uri"]).strip() if spec_doc.get("project_uri") else None,
+                        app=str(spec_doc["app_uri"]).strip() if spec_doc.get("app_uri") else None,
+                    )
+                    _assert_bundle_scheme_confined(cat, dummy_jrf)
         except ProvuiError as exc:
             return None, None, str(exc)
         return jspec, cat, None
@@ -1243,7 +1325,33 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
 
     from provrun.secrets import worker_secrets_manager
 
-    judge_sm = worker_secrets_manager() if os.environ.get("PROVRUN_LEASED_REFS") else None
+    j_profile_pin = str(spec_doc["profile_pin"]).strip() if spec_doc.get("profile_pin") else None
+    j_app_uri = str(spec_doc["app_uri"]).strip() if spec_doc.get("app_uri") else None
+    j_project_uri = str(spec_doc["project_uri"]).strip() if spec_doc.get("project_uri") else None
+    judge_sm = (
+        worker_secrets_manager() if (os.environ.get("PROVRUN_LEASED_REFS") or j_profile_pin or j_app_uri) else None
+    )
+
+    def _attach_judge_run(jrid: str) -> None:
+        """Register each generated judge child run_id on the owning judge_pass execution."""
+        exec_store.attach_run_id(eid, jrid)
+
+    judge_gov_kwargs: dict[str, Any] = {
+        "secrets_manager": judge_sm,
+        "mode": spec_doc.get("evidence_mode"),
+        "bundle_scheme": spec_doc.get("bundle_scheme"),
+        "policy": _worker_telemetry_policy(spec_doc, live_level=None),
+        "telemetry": spec_doc.get("telemetry"),
+        "app": j_app_uri,
+        "project": j_project_uri,
+        "profile_pin": j_profile_pin,
+        "surface": spec_doc.get("surface"),
+        "external_facing": bool(spec_doc.get("external_facing", False)),
+        "runtime": spec_doc.get("runtime"),
+        "session_id": spec_doc.get("session_id"),
+        "allow_http_loopback": bool(getattr(args, "allow_loopback_mcp", False)),
+        "on_judge_run_id": _attach_judge_run,
+    }
     loop = asyncio.get_running_loop()
     if mode == "reference":
         coro = ReferenceJudge(
@@ -1261,7 +1369,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             scale_max=scale_max,
             max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
             on_assessment=_emit_asmt,
-            secrets_manager=judge_sm,
+            **judge_gov_kwargs,
         ).execute()
     elif mode == "agentic":
         assert judge_spec is not None
@@ -1279,7 +1387,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             scale_max=scale_max,
             max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
             on_assessment=_emit_asmt,
-            secrets_manager=judge_sm,
+            **judge_gov_kwargs,
         ).execute()
     elif mode == "elo":
         if judge_spec is not None:
@@ -1294,7 +1402,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
                 actor=actor,
                 max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
                 on_assessment=_emit_asmt,
-                secrets_manager=judge_sm,
+                **judge_gov_kwargs,
             ).execute()
         else:
 
@@ -1332,7 +1440,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             scale_max=scale_max,
             max_response_bytes=_MAX_JUDGE_TEXT_CHARS,
             on_assessment=_emit_asmt,
-            secrets_manager=judge_sm,
+            **judge_gov_kwargs,
         )
     task = asyncio.create_task(coro)
     cancelled = False
@@ -1570,6 +1678,7 @@ def main(
             ep.add_argument("--catalog-config", default=None)
             ep.add_argument("--catalog-cache", default=None)
             ep.add_argument("--node-cache", default=None)
+            ep.add_argument("--allow-loopback-mcp", action="store_true")
 
     args = parser.parse_args(argv)
     if args.mode == "run":

@@ -146,7 +146,7 @@ def test_provui_config_cli_supervisor_and_worker_unit_paths(
         requested_by="op",
     )
     sweep_cmd = sup._build_worker_cmd(sweep_handle, sweep_dir, tmp_path / "l2", tmp_path / "s2")
-    assert "--node-cache" in sweep_cmd and "--allow-loopback-mcp" not in sweep_cmd
+    assert "--node-cache" in sweep_cmd and "--allow-loopback-mcp" in sweep_cmd
 
     # Exercise _open_worker_catalog with node_cache and _execute_judge_job scrubbing node_cache path.
     cat_nc = _open_worker_catalog(None, None, tmp_path / "nc3")
