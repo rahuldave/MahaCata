@@ -1,17 +1,24 @@
 """A PydanticAI agent with a filesystem sandbox, in this process.
 
-The agent sees three folders:
+The agent sees three core folders (plus optional read-only ``/paged``,
+``/skills``, ``/context/packs`` and writable ``/workspace``):
 
     /input     the staged inputs, read-only
     /output    what the run hands back, writable
     /scratch   working space, writable, not part of the bundle
 
+When the run starts a host ``BrokerGatewayServer`` (for ``mcp_servers`` or
+``provcat_ro_prefixes``), the backend attaches ``broker_gateway_toolset`` so
+the model calls brokered MCP tools directly over the per-run Unix socket.
+
 provrun, not the agent, writes the evidence. One PydanticAI capability,
 ``evidence_capability``, sees every step of the run:
 
 - each model request, streamed or not, writes ``model_called``;
-- each call of a function tool, from any toolset or capability, writes
-  ``tool_called``;
+- each call of a local function tool, from any toolset or capability, writes
+  ``tool_called`` (brokered MCP calls skip duplicate recording here because
+  ``BrokerGateway`` writes the single authoritative ``observed`` ``tool_called``
+  event itself);
 - a call that waits for approval, or is deferred, writes ``tool_called`` with
   ``deferred`` set, and writes it again when it runs;
 - the output tool, when the agent answers through one, writes ``tool_called``
@@ -31,24 +38,36 @@ After the run, the whole message history is imported as one
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
+import hashlib
 import inspect
 import json
+import math
 import os
+import re
 import threading
+import urllib.parse
+from collections.abc import Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .. import otel, telemetry
 from ..cost import estimate_call_cost, extract_usage_details
+from ..errors import ProvrunError, RunSettingError
+from ..mcp_cli import broker_http_request
+from ..mcp_gateway import McpGatewayError
 from . import InProcessBackend, Pieces, RunResult
 
 if TYPE_CHECKING:
     from pydantic_ai.capabilities import AbstractCapability
+    from pydantic_ai.toolsets import AbstractToolset
 
     from ..context import RunContext
     from ..spec import AgentSpec, RunSpec
     from ..tools import ToolRegistry
 
-__all__ = ["PydanticAIBackend", "evidence_capability"]
+__all__ = ["PydanticAIBackend", "broker_gateway_toolset", "evidence_capability"]
 
 
 def _needs():
@@ -201,6 +220,9 @@ def evidence_capability(
 
         async def wrap_tool_execute(self, run_ctx, *, call, tool_def, args, handler):
             """Record a tool_called step around one function tool execution."""
+            if _is_broker_gateway_tool(run_ctx, call.tool_name):
+                # BrokerGateway emits the authoritative observed tool_called event itself.
+                return await handler(args)
             name = call.tool_name
             try:
                 deferred = None
@@ -235,6 +257,279 @@ def evidence_capability(
             return result
 
     return EvidenceCapability()
+
+
+_BROKER_GATEWAY_SENTINEL: Any = object()
+_SAFE_TOOL_CHARS = re.compile(r"[^A-Za-z0-9_-]+")
+_MAX_TOOL_NAME_LEN = 64
+_RETRYABLE_GATEWAY_STATUSES: frozenset[int] = frozenset({400, 403, 404, 408, 413, 429, 502})
+
+
+def _is_broker_gateway_tool(run_ctx: Any, tool_name: str) -> bool:
+    """Return True only when tool_name resolves to a genuine BrokerGatewayToolset tool."""
+    tm = getattr(run_ctx, "tool_manager", None)
+    tools = getattr(tm, "tools", None)
+    if not isinstance(tools, Mapping):
+        return False
+    cur: Any = tools.get(tool_name)
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "_provrun_broker_gateway_sentinel", None) is _BROKER_GATEWAY_SENTINEL:
+            return True
+        cur = getattr(cur, "source_tool", None)
+    return False
+
+
+def _make_gateway_tool_name(server_name: str, tool_name: str, server_uri: str, used: set[str]) -> str:
+    """Build a provider-safe (<= 64 chars, [A-Za-z0-9_-]) unique MCP tool name."""
+    safe_srv = _SAFE_TOOL_CHARS.sub("_", server_name).strip("_") or "server"
+    safe_tool = _SAFE_TOOL_CHARS.sub("_", tool_name).strip("_") or "tool"
+    candidate = f"mcp__{safe_srv}__{safe_tool}"
+    if len(candidate) > _MAX_TOOL_NAME_LEN or candidate in used:
+        digest = hashlib.sha256(f"{server_uri}\0{tool_name}".encode()).hexdigest()[:8]
+        base = candidate[: _MAX_TOOL_NAME_LEN - 9].rstrip("_") or "mcp"
+        candidate = f"{base}_{digest}"
+        suffix = 1
+        while candidate in used:
+            tag = f"_{digest}_{suffix}"
+            candidate = f"{base[: _MAX_TOOL_NAME_LEN - len(tag)].rstrip('_') or 'mcp'}{tag}"
+            suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def _normalize_tool_schema(raw_schema: Any) -> dict[str, Any]:
+    """Normalize an MCP tool inputSchema into a valid JSON Schema object for PydanticAI."""
+    if isinstance(raw_schema, Mapping):
+        schema = dict(raw_schema)
+        if "type" not in schema:
+            schema["type"] = "object"
+        if schema.get("type") == "object" and "properties" not in schema:
+            schema["properties"] = {}
+        return schema
+    return {"type": "object", "properties": {}}
+
+
+def _extract_gateway_error(payload: Mapping[str, Any], status: int) -> str:
+    """Extract a readable error message from a BrokerGateway JSON or JSON-RPC response."""
+    err = payload.get("error")
+    if isinstance(err, Mapping):
+        msg = err.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+    if isinstance(err, str) and err.strip():
+        return err.strip()
+    return f"HTTP {status}"
+
+
+def broker_gateway_toolset(
+    *,
+    execution_id: str,  # Per-run Broker Gateway execution ID
+    token: str,  # Per-run Broker Gateway bearer token
+    socket_path: str | Path | None = None,  # Path to Broker Gateway Unix domain socket
+    broker_url: str | None = None,  # Optional HTTP/HTTPS Broker Gateway URL when not using UDS
+    timeout: float = 30.0,  # Per-request HTTP timeout in seconds
+    max_retries: int = 1,  # Maximum tool retries on ModelRetry
+    toolset_id: str | None = None,  # Optional explicit PydanticAI toolset ID
+) -> AbstractToolset[Any]:  # Native PydanticAI AbstractToolset proxying BrokerGateway MCP tools
+    """Create a PydanticAI toolset backed directly by provrun's BrokerGateway over UDS or HTTP.
+
+    Tool discovery runs once per agent run via ``GET /api/v1/broker/{execution_id}/tools``.
+    Each exposed tool is namespaced as ``mcp__<server>__<tool>`` and routed back to the
+    exact ``server_uri`` via ``POST /api/v1/broker/{execution_id}/mcp`` so all broker policy,
+    credential leasing, rate limits, response caps, and ``observed`` evidence apply.
+    """
+    _needs()
+    clean_exec = execution_id.strip() if isinstance(execution_id, str) else ""
+    if not clean_exec:
+        raise ValueError("broker_gateway_toolset requires a non-empty execution_id")
+    clean_token = token.strip() if isinstance(token, str) else ""
+    if not clean_token:
+        raise ValueError("broker_gateway_toolset requires a non-empty token")
+    clean_sock = Path(socket_path) if socket_path is not None and str(socket_path).strip() else None
+    clean_url = broker_url.strip() if isinstance(broker_url, str) and broker_url.strip() else None
+    if clean_sock is None and clean_url is None:
+        raise ValueError("broker_gateway_toolset requires socket_path or broker_url")
+    if clean_sock is not None and clean_url is not None:
+        raise ValueError("broker_gateway_toolset accepts either socket_path or broker_url, not both")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
+    if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
+        raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+
+    from pydantic_ai import ModelRetry
+    from pydantic_ai.mcp import TOOL_SCHEMA_VALIDATOR
+    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
+
+    quoted_exec = urllib.parse.quote(clean_exec, safe="")
+    eff_id = toolset_id if toolset_id is not None else f"broker-gateway:{clean_exec}"
+
+    @dataclasses.dataclass(kw_only=True)
+    class _BrokerGatewayToolsetTool(ToolsetTool[Any]):
+        """ToolsetTool subclass carrying an unspoofable marker for BrokerGateway evidence dedup."""
+
+        _provrun_broker_gateway_sentinel = _BROKER_GATEWAY_SENTINEL
+
+    class BrokerGatewayToolset(AbstractToolset[Any]):
+        """PydanticAI AbstractToolset proxying MCP tool discovery and calls through BrokerGateway."""
+
+        def __init__(self) -> None:
+            self._cached_tools: dict[str, ToolsetTool[Any]] | None = None
+            self._routes: dict[str, tuple[str, str, str]] = {}
+            self._req_id: int = 0
+
+        @property
+        def id(self) -> str | None:
+            """Return the unique identifier for this BrokerGateway toolset."""
+            return eff_id
+
+        async def for_run(self, ctx: Any) -> AbstractToolset[Any]:
+            """Return a fresh per-run toolset instance so tool caches stay isolated across runs."""
+            return BrokerGatewayToolset()
+
+        async def __aenter__(self) -> BrokerGatewayToolset:
+            """Reset per-run tool discovery cache upon entering an agent run."""
+            self._cached_tools = None
+            self._routes = {}
+            return self
+
+        async def __aexit__(self, *args: Any) -> bool | None:
+            """Clear cached tool definitions upon leaving an agent run."""
+            self._cached_tools = None
+            self._routes = {}
+            return None
+
+        async def get_tools(self, ctx: Any) -> dict[str, ToolsetTool[Any]]:
+            """Fetch and cache the policy-filtered MCP tool catalog from BrokerGateway once per run."""
+            if self._cached_tools is not None:
+                return self._cached_tools
+            try:
+                status, payload = await asyncio.to_thread(
+                    broker_http_request,
+                    "GET",
+                    f"/api/v1/broker/{quoted_exec}/tools",
+                    token=clean_token,
+                    socket_path=clean_sock,
+                    broker_url=clean_url,
+                    timeout=float(timeout),
+                )
+            except ProvrunError as exc:
+                raise McpGatewayError(f"BrokerGateway discovery transport error: {exc}", status_code=502) from exc
+            if status != 200:
+                msg = _extract_gateway_error(payload, status)
+                raise McpGatewayError(f"BrokerGateway tool discovery failed (HTTP {status}): {msg}", status_code=status)
+            raw_tools = payload.get("tools")
+            if not isinstance(raw_tools, list):
+                raise McpGatewayError("BrokerGateway /tools response missing list field 'tools'", status_code=502)
+
+            used: set[str] = set()
+            tools_map: dict[str, ToolsetTool[Any]] = {}
+            routes: dict[str, tuple[str, str, str]] = {}
+            for item in raw_tools:
+                if not isinstance(item, Mapping):
+                    continue
+                orig_name = str(item.get("name") or "").strip()
+                server_uri = str(item.get("server_uri") or "").strip()
+                server_name = str(item.get("server") or "").strip() or server_uri
+                if not orig_name or not server_uri:
+                    continue
+                exposed = _make_gateway_tool_name(server_name, orig_name, server_uri, used)
+                raw_desc = item.get("description")
+                desc_parts = [f"[MCP {server_name}]"]
+                if isinstance(raw_desc, str) and raw_desc.strip():
+                    desc_parts.append(raw_desc.strip())
+                tdef = ToolDefinition(
+                    name=exposed,
+                    description=" ".join(desc_parts),
+                    parameters_json_schema=_normalize_tool_schema(item.get("inputSchema")),
+                    metadata={
+                        "broker_gateway": True,
+                        "server_uri": server_uri,
+                        "server_name": server_name,
+                        "mcp_tool": orig_name,
+                    },
+                )
+                tools_map[exposed] = _BrokerGatewayToolsetTool(
+                    toolset=self,
+                    tool_def=tdef,
+                    max_retries=max_retries,
+                    args_validator=TOOL_SCHEMA_VALIDATOR,
+                )
+                routes[exposed] = (server_uri, orig_name, server_name)
+            self._cached_tools = tools_map
+            self._routes = routes
+            return tools_map
+
+        async def call_tool(
+            self,
+            name: str,
+            tool_args: dict[str, Any],
+            ctx: Any,
+            tool: ToolsetTool[Any],
+        ) -> Any:
+            """Execute one MCP tool call through BrokerGateway and map errors to ModelRetry or McpGatewayError."""
+            route = self._routes.get(name)
+            if route is None:
+                raise ModelRetry(f"Unknown broker gateway tool {name!r}")
+            server_uri, orig_name, server_name = route
+            if not isinstance(tool_args, Mapping):
+                raise ModelRetry(f"Arguments for {name!r} must be a JSON object")
+            args_dict = dict(tool_args)
+            try:
+                json.dumps(args_dict, allow_nan=False)
+            except (ValueError, TypeError) as exc:
+                raise ModelRetry(f"Arguments for {name!r} must be valid finite JSON: {exc}") from None
+            self._req_id += 1
+            rpc_body = {
+                "jsonrpc": "2.0",
+                "id": self._req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": orig_name,
+                    "arguments": args_dict,
+                    "_meta": {"server": server_uri},
+                },
+            }
+            try:
+                status, payload = await asyncio.to_thread(
+                    broker_http_request,
+                    "POST",
+                    f"/api/v1/broker/{quoted_exec}/mcp",
+                    token=clean_token,
+                    socket_path=clean_sock,
+                    broker_url=clean_url,
+                    body=rpc_body,
+                    server_header=server_uri,
+                    timeout=float(timeout),
+                )
+            except ProvrunError as exc:
+                raise McpGatewayError(f"BrokerGateway call transport error: {exc}", status_code=502) from exc
+
+            if status in _RETRYABLE_GATEWAY_STATUSES:
+                msg = _extract_gateway_error(payload, status)
+                raise ModelRetry(f"MCP tool {server_name}/{orig_name} failed (HTTP {status}): {msg}")
+            if status != 200:
+                msg = _extract_gateway_error(payload, status)
+                raise McpGatewayError(
+                    f"BrokerGateway call failed for {server_name}/{orig_name} (HTTP {status}): {msg}",
+                    status_code=status,
+                )
+            if payload.get("error") is not None:
+                msg = _extract_gateway_error(payload, status)
+                raise ModelRetry(f"MCP tool {server_name}/{orig_name} failed: {msg}")
+            if "result" not in payload:
+                raise McpGatewayError(
+                    f"BrokerGateway response for {server_name}/{orig_name} missing 'result'",
+                    status_code=502,
+                )
+            result = payload["result"]
+            if isinstance(result, Mapping) and result.get("isError") is True:
+                raise ModelRetry(f"MCP tool {server_name}/{orig_name} returned an error: {_dump(result)}")
+            return result
+
+    return BrokerGatewayToolset()
 
 
 _ENV_LOCK = threading.Lock()
@@ -419,6 +714,25 @@ class PydanticAIBackend(InProcessBackend):
             raise ValueError("the pydantic-ai backend runs in_process tools only")
         if tools:
             toolsets.append(FunctionToolset([t.fn for t in tools]))
+        if run.broker_socket_path is not None:
+            if not run.broker_token or not run.execution_id:
+                raise RunSettingError(
+                    "PydanticAIBackend requires broker_token and execution_id alongside broker_socket_path"
+                )
+            raw_retries = agent.limits.get("retries", 2)
+            gw_retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) else 2
+            toolsets.append(
+                broker_gateway_toolset(
+                    execution_id=run.execution_id,
+                    token=run.broker_token,
+                    socket_path=run.broker_socket_path,
+                    max_retries=max(0, gw_retries),
+                )
+            )
+        elif agent.mcp_servers or agent.provcat_ro_prefixes:
+            raise RunSettingError(
+                "PydanticAIBackend requires an active BrokerGateway session for mcp_servers or provcat_ro_prefixes"
+            )
         raw_model = self._model if self._model is not None else _infer_model_with_env(infer_model, agent.model, run.env)
         model = telemetry.pydantic_ai_model(raw_model, getattr(ctx, "telemetry", None))
         pa = Agent(
@@ -437,8 +751,13 @@ class PydanticAIBackend(InProcessBackend):
         )
         listing = ", ".join(i.agent_path for i in run.inputs) or "none"
         skills_note = f"\n[Skills, read-only: {', '.join(s.agent_path for s in run.skills)}]" if run.skills else ""
+        paged_note = (
+            f"\n[Demand-paged catalog files, read-only: {run.agent_paged}]"
+            if run.paged_dir is not None and run.paged_dir.is_dir()
+            else ""
+        )
         prompt = (
-            f"[Inputs, read-only: {listing}]{skills_note}\n[Write results under {run.agent_output}; "
+            f"[Inputs, read-only: {listing}]{skills_note}{paged_note}\n[Write results under {run.agent_output}; "
             f"work under {run.agent_scratch}]\n\n{agent.prompt}"
         )
         ctx.recorder.emit(
