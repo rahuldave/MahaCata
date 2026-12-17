@@ -2091,3 +2091,146 @@ def test_r1_fixes_app_derived_project_broker_symlinks_and_legacy_rejections(tmp_
         asyncio.run(_check())
     finally:
         sup.shutdown()
+
+
+def test_create_run_image_uri_rbac_and_confinement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """POST /api/v1/runs enforces catalog.read RBAC and confinement on container image:// URIs."""
+    from provcat import Catalog, ImageAttestation, ImageManifest, ImageSource, write_image
+    from provrun import CodeManifest, CodeSource, ContainerRuntime, write_code_pkg
+    from provui import jobs_api as jobs_api_mod
+
+    store_root = tmp_path / "cat_store"
+    store_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_path.write_text(
+        "stores:\n"
+        "  local:\n"
+        "    driver: file\n"
+        f"    root: {store_root}\n"
+        "    versioned: true\n"
+        "schemes:\n"
+        "  image:\n"
+        "    parts: [org, domain, env]\n"
+        "    rest: path\n"
+        "    pass_selector: true\n"
+        "    target: local:///images/{org}/{domain}/{env}/{path}\n"
+        "  code+pkg:\n"
+        "    parts: [org, domain, env]\n"
+        "    rest: path\n"
+        "    pass_selector: true\n"
+        "    target: local:///code/{org}/{domain}/{env}/{path}\n"
+        "  code:\n"
+        "    parts: [org, domain, env]\n"
+        "    rest: path\n"
+        "    pass_selector: true\n"
+        "    target: local:///repos/{org}/{domain}/{env}/{path}\n"
+        "  run:\n"
+        "    parts: [org, domain, env]\n"
+        "    rest: path\n"
+        "    pass_selector: true\n"
+        "    target: local:///runs/{org}/{domain}/{env}/{path}\n",
+        encoding="utf-8",
+    )
+    source = YamlConfig(cfg_path, writable=True)
+    cache_root = tmp_path / "cache"
+    cat = Catalog.open(source, cache_root=cache_root)
+    src_uri = "code://acme/risk/dev/worker-src"
+    src_local = tmp_path / "src_local"
+    src_local.mkdir()
+    (src_local / "worker.py").write_text("print('ok')\n", encoding="utf-8")
+    cat.put(f"{src_uri}/worker.py", src_local / "worker.py")
+    src_commit = cat.commit(src_uri, "seed").selector.value
+    img_m = ImageManifest(
+        kind="worker",
+        name="risk-img",
+        digest="sha256:" + "a" * 64,
+        source=ImageSource(kind="registry", ref="ghcr.io/acme/risk-img:v1", registry="ghcr.io"),
+        attestation=ImageAttestation(kind="mounted_source"),
+    )
+    img_pin, _ = write_image(cat, "image://acme/risk/dev/risk-img", img_m)
+    code_m = CodeManifest(
+        kind="workflow",
+        name="risk-pkg",
+        source=CodeSource(repo=src_uri, commit=src_commit),
+        container=ContainerRuntime(image=img_pin, entrypoint=("python", "/code/worker.py")),
+    )
+    code_pin, _ = write_code_pkg(cat, "code+pkg://acme/risk/dev/risk-pkg", code_m)
+
+    provider, headers, _ = _make_auth(tmp_path)
+    ev_store = SqliteStore(tmp_path / "evidence.db")
+    sup = JobSupervisor(
+        execution_store=SqliteExecutionStore(tmp_path / "executions.db"),
+        work_dir=tmp_path / "work",
+        runs_root=tmp_path / "runs",
+        evidence_db=tmp_path / "evidence.db",
+        catalog_config=cfg_path,
+        catalog_cache=cache_root,
+        max_concurrent_jobs=1,
+    )
+    denied_resources: set[str] = set()
+
+    class _SelectiveDenyBroker(AllowAllBroker):
+        def decide_action(self, request: ActionRequest) -> Grant:
+            if request.resource in denied_resources:
+                return Grant(
+                    id="g-deny-img",
+                    uri=request.resource,
+                    mode="read",
+                    decision="deny",
+                    reason=f"denied {request.action}:{request.resource}",
+                    expires_at=None,
+                    policy="test-img",
+                )
+            return super().decide_action(request)
+
+    app = create_app(
+        auth_provider=provider,
+        broker=_SelectiveDenyBroker(),
+        catalog_source=source,
+        catalog_cache=cache_root,
+        evidence_store=ev_store,
+        job_supervisor=sup,
+    )
+    run_payload = {
+        "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
+        "agent": {
+            "name": "w",
+            "backend": "workflow",
+            "model": code_pin,
+            "prompt": "hi",
+            "settings": {"runtime": "docker"},
+        },
+        "dry_run": True,
+    }
+
+    async def _check() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            # 1. Allowed dry_run passes _check_image_uri RBAC & confinement
+            ok = await client.post("/api/v1/runs", json=run_payload, headers=headers)
+            assert ok.status_code == 200, ok.text
+            assert ok.json()["dry_run"] is True
+
+            # 2. RBAC deny on image:// folder blocks with 403
+            denied_resources.add("image://acme/risk/dev/risk-img")
+            try:
+                r_deny = await client.post("/api/v1/runs", json=run_payload, headers=headers)
+                assert r_deny.status_code == 403
+            finally:
+                denied_resources.clear()
+
+            # 3. Confinement failure on image:// URI returns 403
+            orig_confine = jobs_api_mod._assert_uri_confined
+
+            def _fail_image_confine(c, u):
+                if u.startswith("image://"):
+                    raise ProvuiError("unconfined image URI")
+                return orig_confine(c, u)
+
+            monkeypatch.setattr(jobs_api_mod, "_assert_uri_confined", _fail_image_confine)
+            r_conf = await client.post("/api/v1/runs", json=run_payload, headers=headers)
+            assert r_conf.status_code == 403 and "unconfined" in r_conf.text
+
+    try:
+        asyncio.run(_check())
+    finally:
+        sup.shutdown()

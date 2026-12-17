@@ -220,13 +220,15 @@ The spots are `session`, `resolve`, `pin`, `stat`, `list`, `fetch`, `snapshot`, 
 | A fetch from GitHub or Hugging Face pins first. | It runs the `pin` spot and asks the store for the commit, and then it runs `fetch`. So a gate that must stop every call to the store goes under `"*"` or `pin`. |
 | `cache_root` moves the cache. | It takes the place of `cache.root` for that app. |
 
-provcat comes with three hooks:
+provcat and provrun ship with these built-in hooks:
 
 | Name | Kind | What it does |
 |---|---|---|
 | `provcat.log` | recorder | It writes one JSON line on stderr for each request: the spot, the logical and physical URIs, and the answer or the error. |
 | `provcat.logical_only` | gate | It refuses a physical URI, so the app reads and writes only through names. The names come from the configuration that the app opens. |
 | `provcat.image_basic_gate` | gate | It runs at the `admit` spot for `image://` writes and checks the URI shape, leaf name, non-root `user`, digest or `image_id`, and forbids `latest` in non-`dev` or `strict` mode. |
+| `provrun.image_registry_gate` | gate | It runs at the `admit` spot for `image://` writes and enforces `ProfilePolicy.check_image` on the image URI, source kind, registry host, and mirrors. |
+| `provrun.image_attestation_gate` | gate | It runs at the `admit` spot for `image://` writes and verifies `cosign` or `slsa` attestations under an isolated `DOCKER_CONFIG` directory before committing `image.yaml`. |
 
 A hook takes three arguments, `hook(ctx, req, next)`. `ctx` holds the app, the principal and the tenant. `req` holds the spot, the logical URI, the physical URI and the other arguments. `next(req)` runs the rest of the chain and returns the answer. A gate raises `provcat.AccessDenied`.
 

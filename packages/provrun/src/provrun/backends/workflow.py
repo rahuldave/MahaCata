@@ -430,7 +430,11 @@ class WorkflowBackend(InProcessBackend):
                     payload={
                         "code_pkg": manifest.uri or manifest.name,
                         "runtime": "single_container",
-                        "image": manifest.container.image,
+                        "image": (
+                            run.resolved_image.image_resolved_ref
+                            if run.resolved_image is not None and getattr(run.resolved_image, "image_resolved_ref", "")
+                            else manifest.container.image
+                        ),
                         "prompt": agent.prompt,
                         "settings": dict(agent.settings),
                     },
@@ -454,6 +458,9 @@ class WorkflowBackend(InProcessBackend):
                     execution_id=run.execution_id,
                     docker_bin=self._docker_bin,
                     attestation_verifier=self._attestation_verifier,
+                    resolved_image=run.resolved_image,
+                    catalog=ctx.catalog,
+                    env_name=ctx.env,
                 )
                 return RunResult(w_res.text, 0.0, usage=dict(w_res.usage))
 

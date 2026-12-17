@@ -75,7 +75,7 @@ def _dry_run_preflight(
 
     from .backends import load_backend
     from .code_pkg import read_code_pkg, resolve_code_pkg_uri
-    from .docker_orchestrator import _validate_network_mode, extract_image_digest
+    from .docker_orchestrator import _validate_network_mode
     from .models import ModelResolver
     from .runner import (
         _normalize_runtime_name,
@@ -116,23 +116,31 @@ def _dry_run_preflight(
         raise RunSettingError(f"agent.settings['network_mode'] must be a non-empty string, got {raw_net_mode!r}")
     _validate_network_mode(raw_net_mode)
     if code_pkg_uri is not None:
+        from .code_pkg import resolve_container_runtime
+
         code_manifest = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
         eff_runtime = _select_code_runtime(
             code_manifest, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
         )
+        eff_ct_dry = (
+            resolve_container_runtime(code_manifest, catalog=catalog, mode=eff_mode)
+            if eff_runtime == "single_container" and code_manifest.container is not None
+            else None
+        )
         if eff_runtime == "single_container" and eff_mode == "strict":
-            assert code_manifest.container is not None
-            if extract_image_digest(code_manifest.container.image) is None:
+            assert eff_ct_dry is not None
+            if not eff_ct_dry.digest:
                 raise RunSettingError(
-                    f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); "
-                    f"got {code_manifest.container.image!r}"
+                    "strict mode requires a SHA-256 digest-pinned container image (@sha256:...); "
+                    f"got {eff_ct_dry.resolved_ref!r}"
                 )
     elif code_dir is not None:
+        eff_ct_dry = None
         cdir_yaml = Path(code_dir).expanduser().resolve() / "code.yaml"
         if cdir_yaml.is_file():
             import hashlib
 
-            from .code_pkg import parse_code_manifest
+            from .code_pkg import parse_code_manifest, resolve_container_runtime
 
             raw_cbytes = cdir_yaml.read_bytes()
             code_manifest = parse_code_manifest(
@@ -142,7 +150,10 @@ def _dry_run_preflight(
             eff_runtime = _select_code_runtime(
                 code_manifest, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
             )
+            if eff_runtime == "single_container" and code_manifest.container is not None:
+                eff_ct_dry = resolve_container_runtime(code_manifest, catalog=catalog, mode=eff_mode)
     else:
+        eff_ct_dry = None
         if eff_runtime == "single_container" or settings_rt == "single_container":
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
         model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode)
@@ -278,20 +289,8 @@ def _dry_run_preflight(
             "code_sha256": code_manifest.sha256 if code_manifest is not None else None,
             "code_dirty": code_dir is not None,
             "runtime": eff_runtime,
-            "container_image": (
-                code_manifest.container.image
-                if code_manifest is not None
-                and code_manifest.container is not None
-                and eff_runtime == "single_container"
-                else None
-            ),
-            "image_digest": (
-                extract_image_digest(code_manifest.container.image)
-                if code_manifest is not None
-                and code_manifest.container is not None
-                and eff_runtime == "single_container"
-                else None
-            ),
+            "container_image": eff_ct_dry.resolved_ref if eff_ct_dry is not None else None,
+            "image_digest": (eff_ct_dry.digest or None) if eff_ct_dry is not None else None,
             "prompt_pinned": prompt_pinned,
             "instructions_pinned": instructions_pinned,
             "inputs": resolved_inputs,
@@ -549,7 +548,7 @@ def cmd_run(args) -> int:
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
 
     use_docker_orch = resolved_rt == "single_container" or settings_rt == "single_container"
-    orch: Any = LocalDockerOrchestrator(proc_orch.store) if use_docker_orch else proc_orch
+    orch: Any = LocalDockerOrchestrator(proc_orch.store, catalog=catalog) if use_docker_orch else proc_orch
     plan_profile: Any = None
     if use_docker_orch and has_run_governance:
         from provevi import compile_profile_policy, read_profile_chain
@@ -601,6 +600,7 @@ def cmd_run(args) -> int:
         extra["backend"] = PydanticAIBackend(registry=ToolRegistry([Path(resolved_tools_dir)]))
     need_run_sm = (
         has_run_governance
+        or use_docker_orch
         or bool(rf.agent.mcp_servers)
         or bool(rf.agent.provcat_ro_prefixes)
         or (not _agent_uses_offline_mock(rf.agent) and rf.agent.model.startswith("model://"))
@@ -667,7 +667,7 @@ def cmd_sweep(args) -> int:
     from provevi.telemetry import load_yaml
 
     from .orchestrator import DagNodePlan, ExecutionPlan, RuntimeConfig
-    from .runner import _normalize_runtime_name, preflight_isolated_sweep
+    from .runner import _normalize_runtime_name, _parse_settings_runtime, preflight_isolated_sweep
     from .secrets import default_secrets_manager
     from .sweep import SweepSpec, run_sweep
 
@@ -784,15 +784,26 @@ def cmd_sweep(args) -> int:
         return 0 if exec_out.handle.status == "completed" else 1
 
     all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
-    need_sweep_sm = has_sweep_governance or any(
-        bool(s.mcp_servers or s.provcat_ro_prefixes or s.agent)
-        or (
-            s.model.startswith("model://")
-            and not (
-                s.backend == "litellm" and not s.tools and (all_q_mock or s.settings.get("mock_response") is not None)
+    need_sweep_sm = (
+        has_sweep_governance
+        or eff_code_dir is not None
+        or eff_runtime == "single_container"
+        or any(
+            bool(s.mcp_servers or s.provcat_ro_prefixes or s.agent)
+            or s.model.startswith("code+pkg://")
+            or bool(s.settings.get("code_pkg"))
+            or _normalize_runtime_name(s.runtime) == "single_container"
+            or _parse_settings_runtime(s.settings) == "single_container"
+            or (
+                s.model.startswith("model://")
+                and not (
+                    s.backend == "litellm"
+                    and not s.tools
+                    and (all_q_mock or s.settings.get("mock_response") is not None)
+                )
             )
+            for s in spec.setups
         )
-        for s in spec.setups
     )
     store = provevi.open_store(store_uri) if store_uri else None
     plan = ExecutionPlan(

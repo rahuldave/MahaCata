@@ -372,10 +372,15 @@ def _assert_run_file_confined(
                             )
                         except RunSettingError:
                             eff_rt = None
+                        if manifest.container is not None and manifest.container.image.startswith("image://"):
+                            img_folder, img_file, img_sel_less = _manifest_folder_and_file_uris(
+                                manifest.container.image, "image.yaml"
+                            )
+                            uris.extend((img_folder, img_file, img_sel_less))
                         if (
                             eff_rt != "single_container"
                             or manifest.container is None
-                            or manifest.container.attestation == "mounted_source"
+                            or manifest.container.attestation in (None, "mounted_source")
                         ):
                             uris.append(manifest.source.repo)
                             uris.append(manifest.source.pinned_source_uri())

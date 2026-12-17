@@ -476,6 +476,17 @@ class QueryableEvidenceStore(EvidenceStore):
     ) -> dict[str, list[str]]:  # Mapping with exact_uri and pinned_model_id sorted run ID lists
         """Find runs that executed a cataloged model URI or matching serving model ID."""
 
+    def runs_of_image(
+        self,
+        image_uri: str,  # Logical image:// URI (selector stripped automatically)
+        *,
+        image_digest: str | None = None,  # Optional sha256:... OCI digest for org/env-scoped fallback matches
+        org: str | None = None,  # Required org scope for image_digest fallback matches
+        env: str | None = None,  # Required env scope for image_digest fallback matches
+    ) -> dict[str, list[str]]:  # Mapping with exact_uri and image_digest sorted run ID lists
+        """Find runs that executed a cataloged image URI or matching org/env-scoped OCI digest."""
+        return {"exact_uri": [], "image_digest": []}
+
     @abstractmethod
     def model_usage(
         self,

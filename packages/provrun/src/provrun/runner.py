@@ -257,6 +257,7 @@ async def run_agent(
     execution_id: str | None = None,  # Optional orchestration execution ID propagated to container labels
     allow_http_loopback: bool = False,  # Operator opt-in allowing http://127.0.0.1 MCP upstreams in BrokerGateway
     prompt_suffix: str | None = None,  # Optional suffix appended after resolving a prompt:// URI on agent.prompt
+    resolved_image: Any = None,  # Optional host-verified ResolvedImageContext for single_container runs
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -341,6 +342,11 @@ async def run_agent(
         image_digest = image_digest.strip()
     if not isinstance(allow_http_loopback, bool):
         raise RunSettingError(f"allow_http_loopback must be a bool; got {type(allow_http_loopback).__name__}")
+    if resolved_image is not None:
+        from .image_resolver import ResolvedImageContext
+
+        if not isinstance(resolved_image, ResolvedImageContext):
+            raise RunSettingError(f"resolved_image must be a ResolvedImageContext; got {type(resolved_image).__name__}")
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -395,6 +401,7 @@ async def run_agent(
                 execution_id=execution_id,
                 allow_http_loopback=allow_http_loopback,
                 prompt_suffix=prompt_suffix,
+                resolved_image=resolved_image,
             )
     finally:
         if tel.routes is not None:
@@ -419,6 +426,8 @@ def _own_resource_uri(uri: str | None) -> list[str]:
     if selector is None:
         return [uri]
     if selector.kind == "commit" and _COMMIT_ID.fullmatch(selector.value):
+        return [uri]
+    if selector.kind == "sha256" and _SHA256_ID.fullmatch(selector.value):
         return [uri]
     if selector.kind == "version" and bool(selector.value):
         return [uri]
@@ -601,8 +610,10 @@ class IsolatedPreflightResult:
     app_uri: str  # Effective app:// URI (or empty string)
     network_mode: str  # Validated container network mode (none, internal, host)
     runtime: str | None  # Effective runtime (bwrap, sandbox_exec, single_container, none, or None)
-    image: str | None  # Effective container image when runtime == single_container
+    image: str | None  # Effective container OCI image ref when runtime == single_container
     credential_refs: tuple[str, ...]  # Deduplicated credential refs authorized for host-side leasing
+    image_uri: str | None = None  # Logical image:// URI when container uses a cataloged image
+    setup_images: tuple[tuple[str, str], ...] = ()  # Per-setup (setup_name, image_ref_or_uri) for sweeps
 
 
 def _agent_uses_offline_mock(agent: AgentSpec) -> bool:
@@ -614,6 +625,84 @@ def _agent_uses_offline_mock(agent: AgentSpec) -> bool:
         and not agent.provcat_ro_prefixes
         and agent.settings.get("mock_response") is not None
     )
+
+
+def _preflight_container_image(
+    catalog: Catalog,
+    code_manifest: Any,
+    *,
+    org: str,
+    mode: str,
+    profile: ProfilePolicy | None,
+    container_image: str | None,
+    on_image_uri: Callable[[str], None] | None,
+) -> Any:
+    """Read-only host preflight for a container image (raw OCI ref or cataloged ``image://``)."""
+    from .code_pkg import _validate_oci_image_ref, resolve_container_runtime
+    from .image_resolver import _effective_registry_host, _safe_registry_config, map_ref_to_mirror
+
+    raw_img = _validate_oci_image_ref(
+        container_image if container_image is not None else code_manifest.container.image,
+        field_name="container_image",
+    )
+    if raw_img.startswith("image://"):
+        if profile is not None:
+            profile.check_uri_scheme("image")
+            profile.check_image(raw_img, resolved_ref=None, mode=mode)
+        if on_image_uri is not None:
+            on_image_uri(raw_img)
+    eff_ct = resolve_container_runtime(
+        code_manifest,
+        catalog=catalog,
+        mode=mode,
+        image_override=raw_img if container_image is not None else None,
+    )
+    if eff_ct.image_manifest is not None and eff_ct.image_manifest.source.kind == "registry":
+        _effective_registry_host(eff_ct.image_manifest.source)
+    if mode == "strict" and not eff_ct.digest:
+        raise RunSettingError(
+            f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); got {eff_ct.resolved_ref!r}"
+        )
+    if profile is not None:
+        if eff_ct.image_manifest is not None:
+            img_m = eff_ct.image_manifest
+            src_kind = img_m.source.kind
+            reg_ref = eff_ct.resolved_ref if src_kind == "registry" else None
+            all_mirrors: tuple[str, ...] = ()
+            if src_kind == "registry":
+                reg_host = _effective_registry_host(img_m.source)
+                reg_cfg = _safe_registry_config(catalog, reg_host, tenant=org)
+                all_mirrors = tuple(
+                    dict.fromkeys(
+                        [
+                            *(
+                                map_ref_to_mirror(img_m.source.ref, m, digest=img_m.digest)
+                                for m in img_m.source.mirrors
+                            ),
+                            *(
+                                map_ref_to_mirror(img_m.source.ref, str(m).strip(), digest=img_m.digest)
+                                for m in (reg_cfg.get("mirrors") or ())
+                                if isinstance(m, str) and m.strip()
+                            ),
+                        ]
+                    )
+                )
+            profile.check_image(
+                img_m.pinned_uri or img_m.uri,
+                origin=img_m.origin,
+                source_kind=src_kind,
+                resolved_ref=reg_ref,
+                mirrors=all_mirrors,
+                mode=mode,
+            )
+        else:
+            profile.check_image(
+                None,
+                raw_ref=eff_ct.resolved_ref,
+                resolved_ref=eff_ct.resolved_ref,
+                mode=mode,
+            )
+    return eff_ct
 
 
 def preflight_isolated_run(
@@ -634,13 +723,15 @@ def preflight_isolated_run(
     lease_model_credentials: bool | None = None,  # None auto-skips offline litellm mocks unless governed; bool forces
     on_profile_visit: Callable[[str], None] | None = None,  # Optional callback authorizing each profile chain hop
     on_code_source_uri: Callable[[str], None] | None = None,  # Optional callback authorizing code source URIs
+    on_image_uri: Callable[[str], None] | None = None,  # Optional callback authorizing container image:// URIs
+    container_image: str | None = None,  # Optional explicit container image ref or image:// URI override
 ) -> IsolatedPreflightResult:  # Validated profile, runtime, network_mode, image, and authorized credential_refs
     """Run all host-side policy, code, model, and MCP checks before leasing secrets or spawning a worker."""
     from provevi.profiles import _check_model_uri_preread
 
     from .backends.workflow import resolve_workflow_name
     from .code_pkg import parse_code_manifest, read_code_pkg, resolve_code_pkg_uri
-    from .docker_orchestrator import _validate_network_mode, extract_image_digest
+    from .docker_orchestrator import _validate_network_mode
     from .mcp_gateway import validate_mcp_and_paged_preflight
     from .models import ModelResolver
 
@@ -736,6 +827,7 @@ def preflight_isolated_run(
     settings_rt = _parse_settings_runtime(rf.agent.settings)
     eff_rt: str | None = norm_rt or settings_rt
     eff_image: str | None = None
+    eff_image_uri: str | None = None
     if code_dir is not None and eff_mode == "strict":
         raise RunSettingError("dirty local --code-dir execution is forbidden in strict mode")
     if code_pkg_uri is not None:
@@ -743,16 +835,24 @@ def preflight_isolated_run(
             iso_profile.check_code_pkg(code_pkg_uri, dirty=(code_dir is not None))
         resolved_cm = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
         eff_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=norm_rt, mode=eff_mode)
+        eff_ct = None
         if eff_rt == "single_container" and resolved_cm.container is not None:
-            eff_image = resolved_cm.container.image
-            if eff_mode == "strict" and extract_image_digest(eff_image) is None:
-                raise RunSettingError(
-                    f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); got {eff_image!r}"
-                )
+            eff_ct = _preflight_container_image(
+                catalog,
+                resolved_cm,
+                org=rf.settings.org,
+                mode=eff_mode,
+                profile=iso_profile,
+                container_image=container_image,
+                on_image_uri=on_image_uri,
+            )
+            eff_image = eff_ct.resolved_ref
+            if eff_ct.image.startswith("image://"):
+                eff_image_uri = eff_ct.image
         need_src_read = (
             eff_rt != "single_container"
             or resolved_cm.container is None
-            or resolved_cm.container.attestation == "mounted_source"
+            or (eff_ct.attestation if eff_ct is not None else resolved_cm.container.attestation) == "mounted_source"
         )
         if need_src_read:
             src_repo_uri = resolved_cm.source.repo
@@ -771,11 +871,16 @@ def preflight_isolated_run(
                     "profile execution.allowed_runtimes; use a digest-pinned container runtime"
                 )
         if iso_profile is not None:
+            is_local_daemon = (
+                eff_ct is not None
+                and eff_ct.image_manifest is not None
+                and eff_ct.image_manifest.source.kind != "registry"
+            )
             iso_profile.check_code_pkg(
                 resolved_cm.pinned_uri,
                 dirty=(code_dir is not None),
                 runtime=eff_rt,
-                image=resolved_cm.container.image if resolved_cm.container is not None else None,
+                image=None if is_local_daemon else eff_image,
             )
     elif code_dir is not None:
         if iso_profile is not None:
@@ -796,14 +901,31 @@ def preflight_isolated_run(
             sha256=hashlib.sha256(raw_manifest_bytes).hexdigest(),
         )
         eff_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=norm_rt, mode=eff_mode)
+        eff_ct = None
         if eff_rt == "single_container" and resolved_cm.container is not None:
-            eff_image = resolved_cm.container.image
+            eff_ct = _preflight_container_image(
+                catalog,
+                resolved_cm,
+                org=rf.settings.org,
+                mode=eff_mode,
+                profile=iso_profile,
+                container_image=container_image,
+                on_image_uri=on_image_uri,
+            )
+            eff_image = eff_ct.resolved_ref
+            if eff_ct.image.startswith("image://"):
+                eff_image_uri = eff_ct.image
         if iso_profile is not None:
+            is_local_daemon = (
+                eff_ct is not None
+                and eff_ct.image_manifest is not None
+                and eff_ct.image_manifest.source.kind != "registry"
+            )
             iso_profile.check_code_pkg(
                 None,
                 dirty=True,
                 runtime=eff_rt,
-                image=resolved_cm.container.image if resolved_cm.container is not None else None,
+                image=None if is_local_daemon else eff_image,
             )
     else:
         if norm_rt is not None and settings_rt is not None and norm_rt != settings_rt:
@@ -892,6 +1014,7 @@ def preflight_isolated_run(
         runtime=eff_rt,
         image=eff_image,
         credential_refs=tuple(dict.fromkeys([*model_cred_refs, *mcp_cred_refs])),
+        image_uri=eff_image_uri,
     )
 
 
@@ -913,6 +1036,7 @@ def preflight_isolated_sweep(
     lease_model_credentials: bool | None = None,  # None auto-skips offline litellm mocks per setup unless governed
     on_profile_visit: Callable[[str], None] | None = None,  # Optional callback invoked on every profile hop
     on_code_source_uri: Callable[[str], None] | None = None,  # Optional callback for code.yaml source repo URIs
+    on_image_uri: Callable[[str], None] | None = None,  # Optional callback for container image:// URIs
 ) -> IsolatedPreflightResult:  # Aggregated IsolatedPreflightResult across all sweep setups
     """Run ``preflight_isolated_run()`` across every setup in a ``SweepSpec`` before leasing or spawning."""
     from provevi.profiles import NETWORK_MODES
@@ -924,6 +1048,8 @@ def preflight_isolated_sweep(
     all_inputs = [inp for q in spec.questions for inp in q.inputs]
     first_prompt = spec.questions[0].prompt if spec.questions else "check"
     all_cred_refs: list[str] = []
+    setup_images_list: list[tuple[str, str]] = []
+    agg_image_uris: set[str] = set()
     first_res: IsolatedPreflightResult | None = None
     eff_project = project if project is not None else getattr(spec, "project", None)
     eff_app = app if app is not None else spec.app
@@ -1014,7 +1140,12 @@ def preflight_isolated_sweep(
             lease_model_credentials=lease_model_credentials,
             on_profile_visit=on_profile_visit,
             on_code_source_uri=on_code_source_uri,
+            on_image_uri=on_image_uri,
         )
+        if res.image_uri or res.image:
+            setup_images_list.append((setup.name, res.image_uri or res.image or ""))
+        if res.image_uri is not None:
+            agg_image_uris.add(res.image_uri)
         if first_res is None:
             first_res = res
             agg_net = res.network_mode
@@ -1038,6 +1169,7 @@ def preflight_isolated_sweep(
             mres.resolve_prompt(catalog, q.prompt, mode=eff_mode)
     agg_runtime = next(iter(agg_runtimes)) if len(agg_runtimes) == 1 else None
     agg_image = next(iter(agg_images)) if len(agg_images) == 1 else None
+    agg_image_uri = next(iter(agg_image_uris)) if len(agg_image_uris) == 1 else None
     return IsolatedPreflightResult(
         profile=first_res.profile,
         profile_pin=first_res.profile_pin,
@@ -1047,6 +1179,8 @@ def preflight_isolated_sweep(
         runtime=agg_runtime,
         image=agg_image,
         credential_refs=tuple(dict.fromkeys(all_cred_refs)),
+        image_uri=agg_image_uri,
+        setup_images=tuple(setup_images_list),
     )
 
 
@@ -1116,6 +1250,7 @@ async def _run_agent(
     execution_id: str | None = None,
     allow_http_loopback: bool = False,
     prompt_suffix: str | None = None,
+    resolved_image: Any = None,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -1142,7 +1277,7 @@ async def _run_agent(
     scope = RunScope(run_id, org, domain, env, actor)
 
     from .code_pkg import resolve_code_pkg_uri
-    from .docker_orchestrator import _validate_network_mode, extract_image_digest
+    from .docker_orchestrator import _validate_network_mode
 
     code_pkg_uri = resolve_code_pkg_uri(
         agent.backend,
@@ -1507,11 +1642,130 @@ async def _run_agent(
         # 3b. Authorize and resolve code+pkg:// manifest and source directory (or dev-only --code-dir).
         resolved_code_manifest: Any = None
         resolved_code_dir: Path | None = None
+        resolved_container_rt: Any = None
         eff_code_runtime: str | None = None
         eff_network_mode = "none"
         is_code_dirty = code_dir is not None
         if not early_denied and (code_pkg_uri is not None or code_dir is not None):
-            from .code_pkg import hash_code_tree, parse_code_manifest, read_code_pkg
+            from .code_pkg import hash_code_tree, parse_code_manifest, read_code_pkg, resolve_container_runtime
+            from .image_resolver import (
+                _effective_registry_host,
+                _safe_registry_config,
+                _verify_resolved_image_matches_runtime,
+                map_ref_to_mirror,
+            )
+
+            async def _resolve_and_check_container(cm: Any, *, dirty_flag: bool) -> Any:
+                """Authorize, resolve, and policy-check a code package's container runtime."""
+                nonlocal early_denied
+                if eff_code_runtime != "single_container" or cm.container is None:
+                    for pol in active_policies:
+                        try:
+                            pol.check_code_pkg(
+                                cm.pinned_uri or None,
+                                dirty=dirty_flag,
+                                runtime=eff_code_runtime,
+                                image=None,
+                            )
+                        except ProveviError as e:
+                            raise RunSettingError(str(e)) from e
+                    return None
+                raw_c_img = cm.container.image.strip()
+                if raw_c_img.startswith("image://"):
+                    for pol in active_policies:
+                        try:
+                            pol.check_uri_scheme("image")
+                            pol.check_image(raw_c_img, resolved_ref=None, mode=eff_mode)
+                        except ProveviError as e:
+                            raise RunSettingError(str(e)) from e
+                    if broker_is_default:
+                        broker.allow_uris(_own_resource_uri(raw_c_img))
+                    img_grant = await _decide_early_uri(broker, scope, raw_c_img, "pinned_read", "image")
+                    early_grants.append((img_grant, "image"))
+                    if not img_grant.granted:
+                        early_denied = True
+                        return None
+                eff_ct = await _off_loop(
+                    functools.partial(resolve_container_runtime, cm, catalog=catalog, mode=eff_mode)
+                )
+                if eff_mode == "strict" and not eff_ct.digest:
+                    raise RunSettingError(
+                        "strict mode requires a SHA-256 digest-pinned container image (@sha256:...); "
+                        f"got {eff_ct.resolved_ref!r}"
+                    )
+                src_kind = eff_ct.image_manifest.source.kind if eff_ct.image_manifest is not None else "registry"
+                if eff_ct.image_manifest is not None and src_kind == "registry":
+                    _effective_registry_host(eff_ct.image_manifest.source)
+                reg_ref = eff_ct.resolved_ref if src_kind == "registry" else None
+                for pol in active_policies:
+                    try:
+                        pol.check_code_pkg(
+                            cm.pinned_uri or None,
+                            dirty=dirty_flag,
+                            runtime=eff_code_runtime,
+                            image=reg_ref,
+                        )
+                        if eff_ct.image_manifest is not None:
+                            img_m = eff_ct.image_manifest
+                            all_mirrors: tuple[str, ...] = ()
+                            if src_kind == "registry":
+                                r_host = _effective_registry_host(img_m.source)
+                                r_cfg = _safe_registry_config(catalog, r_host, tenant=org)
+                                all_mirrors = tuple(
+                                    dict.fromkeys(
+                                        [
+                                            *(
+                                                map_ref_to_mirror(img_m.source.ref, m, digest=img_m.digest)
+                                                for m in img_m.source.mirrors
+                                            ),
+                                            *(
+                                                map_ref_to_mirror(img_m.source.ref, str(m).strip(), digest=img_m.digest)
+                                                for m in (r_cfg.get("mirrors") or ())
+                                                if isinstance(m, str) and m.strip()
+                                            ),
+                                        ]
+                                    )
+                                )
+                            pol.check_image(
+                                img_m.pinned_uri or img_m.uri,
+                                origin=img_m.origin,
+                                source_kind=src_kind,
+                                resolved_ref=reg_ref,
+                                mirrors=all_mirrors,
+                                mode=eff_mode,
+                            )
+                        else:
+                            pol.check_image(
+                                None,
+                                raw_ref=eff_ct.resolved_ref,
+                                resolved_ref=eff_ct.resolved_ref,
+                                mode=eff_mode,
+                            )
+                    except ProveviError as e:
+                        raise RunSettingError(str(e)) from e
+                if resolved_image is not None:
+                    _verify_resolved_image_matches_runtime(
+                        resolved_image,
+                        eff_ct,
+                        catalog=catalog,
+                        org=org,
+                        env=env,
+                        mode=eff_mode,
+                    )
+                    extra_meta.update(resolved_image.run_created_fields())
+                    extra_meta["container_image"] = resolved_image.image_resolved_ref or eff_ct.resolved_ref
+                else:
+                    extra_meta["container_image"] = eff_ct.resolved_ref
+                    if eff_ct.digest:
+                        extra_meta["image_digest"] = eff_ct.digest
+                    if eff_ct.image_manifest is not None:
+                        img_m = eff_ct.image_manifest
+                        extra_meta["image_uri"] = img_m.pinned_uri or img_m.uri
+                        extra_meta["image_yaml_sha256"] = img_m.sha256
+                        extra_meta["image_source_kind"] = img_m.source.kind
+                        if img_m.admission.checks:
+                            extra_meta["admission_checks"] = [c.to_dict() for c in img_m.admission.checks]
+                return eff_ct
 
             if is_code_dirty and eff_mode == "strict":
                 raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
@@ -1530,55 +1784,51 @@ async def _run_agent(
                         explicit_runtime=norm_runtime,
                         mode=eff_mode,
                     )
-                    for pol in active_policies:
-                        try:
-                            pol.check_code_pkg(
-                                resolved_code_manifest.pinned_uri,
-                                dirty=is_code_dirty,
-                                runtime=eff_code_runtime,
-                                image=(
-                                    resolved_code_manifest.container.image
-                                    if resolved_code_manifest.container is not None
-                                    else None
-                                ),
-                            )
-                        except ProveviError as e:
-                            raise RunSettingError(str(e)) from e
+                    resolved_container_rt = await _resolve_and_check_container(
+                        resolved_code_manifest, dirty_flag=is_code_dirty
+                    )
                     extra_meta["code_uri"] = resolved_code_manifest.uri
                     extra_meta["code_pin"] = resolved_code_manifest.pinned_uri
                     extra_meta["code_sha256"] = resolved_code_manifest.sha256
                     extra_meta["runtime"] = eff_code_runtime
-                    if eff_code_runtime == "single_container" and resolved_code_manifest.container is not None:
-                        extra_meta["container_image"] = resolved_code_manifest.container.image
-                        extracted_digest = extract_image_digest(resolved_code_manifest.container.image)
-                        if extracted_digest:
-                            extra_meta["image_digest"] = extracted_digest
-                    need_source_snapshot = (
-                        eff_code_runtime != "single_container"
-                        or resolved_code_manifest.container is None
-                        or resolved_code_manifest.container.attestation == "mounted_source"
-                    )
-                    if is_code_dirty:
-                        assert code_dir is not None
-                        resolved_code_dir = Path(code_dir).expanduser().resolve()
-                        extra_meta["code_dirty"] = True
-                        extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
-                    elif need_source_snapshot:
-                        src_uri = resolved_code_manifest.source.pinned_source_uri()
-                        if broker_is_default:
-                            broker.allow_uris(_own_resource_uri(src_uri))
-                        src_grant = await _decide_early_uri(broker, scope, src_uri, "pinned_read", "code_source")
-                        early_grants.append((src_grant, "code_source"))
-                        if not src_grant.granted:
-                            early_denied = True
-                        else:
-                            try:
-                                src_snap = await _off_loop(catalog.snapshot, src_uri)
-                            except (ProvcatError, OSError) as exc:
-                                raise RunSettingError(f"cannot snapshot code source {src_uri}: {exc}") from exc
-                            if src_snap.kind != "folder":
-                                raise RunSettingError(f"code source {src_uri} must be a folder, got {src_snap.kind!r}")
-                            resolved_code_dir = Path(src_snap.path)
+                    if not early_denied:
+                        eff_att = (
+                            resolved_container_rt.attestation
+                            if resolved_container_rt is not None
+                            else (
+                                resolved_code_manifest.container.attestation
+                                if resolved_code_manifest.container is not None
+                                else None
+                            )
+                        )
+                        need_source_snapshot = (
+                            eff_code_runtime != "single_container"
+                            or resolved_code_manifest.container is None
+                            or eff_att == "mounted_source"
+                        )
+                        if is_code_dirty:
+                            assert code_dir is not None
+                            resolved_code_dir = Path(code_dir).expanduser().resolve()
+                            extra_meta["code_dirty"] = True
+                            extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
+                        elif need_source_snapshot:
+                            src_uri = resolved_code_manifest.source.pinned_source_uri()
+                            if broker_is_default:
+                                broker.allow_uris(_own_resource_uri(src_uri))
+                            src_grant = await _decide_early_uri(broker, scope, src_uri, "pinned_read", "code_source")
+                            early_grants.append((src_grant, "code_source"))
+                            if not src_grant.granted:
+                                early_denied = True
+                            else:
+                                try:
+                                    src_snap = await _off_loop(catalog.snapshot, src_uri)
+                                except (ProvcatError, OSError) as exc:
+                                    raise RunSettingError(f"cannot snapshot code source {src_uri}: {exc}") from exc
+                                if src_snap.kind != "folder":
+                                    raise RunSettingError(
+                                        f"code source {src_uri} must be a folder, got {src_snap.kind!r}"
+                                    )
+                                resolved_code_dir = Path(src_snap.path)
             else:
                 assert code_dir is not None
                 resolved_code_dir = Path(code_dir).expanduser().resolve()
@@ -1602,29 +1852,11 @@ async def _run_agent(
                     explicit_runtime=norm_runtime,
                     mode=eff_mode,
                 )
-                for pol in active_policies:
-                    try:
-                        pol.check_code_pkg(
-                            None,
-                            dirty=True,
-                            runtime=eff_code_runtime,
-                            image=(
-                                resolved_code_manifest.container.image
-                                if resolved_code_manifest.container is not None
-                                else None
-                            ),
-                        )
-                    except ProveviError as e:
-                        raise RunSettingError(str(e)) from e
+                resolved_container_rt = await _resolve_and_check_container(resolved_code_manifest, dirty_flag=True)
                 extra_meta["code_dirty"] = True
                 extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
                 extra_meta["code_sha256"] = resolved_code_manifest.sha256
                 extra_meta["runtime"] = eff_code_runtime
-                if eff_code_runtime == "single_container" and resolved_code_manifest.container is not None:
-                    extra_meta["container_image"] = resolved_code_manifest.container.image
-                    extracted_digest = extract_image_digest(resolved_code_manifest.container.image)
-                    if extracted_digest:
-                        extra_meta["image_digest"] = extracted_digest
 
         raw_net_mode = agent.settings.get("network_mode", "none")
         if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
@@ -1645,6 +1877,17 @@ async def _run_agent(
             and (norm_runtime == "single_container" or settings_runtime == "single_container")
         ):
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
+
+        if (
+            not early_denied
+            and resolved_image is not None
+            and (
+                eff_code_runtime != "single_container"
+                or resolved_code_manifest is None
+                or resolved_code_manifest.container is None
+            )
+        ):
+            raise RunSettingError("resolved_image can only be passed for single_container runs")
 
         if run_kind != "agent":
             extra_meta["run_kind"] = run_kind
@@ -1845,6 +2088,8 @@ async def _run_agent(
                 profile_pin_str=lineage.get("profile_pin") or profile_pin or "",
                 experiment_pin_str=lineage.get("experiment_pin") or "",
                 allow_http_loopback=allow_http_loopback,
+                resolved_image=resolved_image,
+                resolved_container_rt=resolved_container_rt,
             )
             if error is not None:
                 root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
@@ -2018,6 +2263,7 @@ def _own_experiment(experiment: str | None) -> list[str]:
 
 
 _COMMIT_ID = re.compile(r"[0-9a-f]{7,64}")  # a commit ID in hex, as lakeFS, git and the object stores write it
+_SHA256_ID = re.compile(r"[0-9a-f]{64}")  # a lowercase SHA-256 hex digest for ?at=sha256: selectors
 
 
 def _check_parent(parent_run: str, store: EvidenceStore | None, runs_root: Path | None) -> None:
@@ -2120,6 +2366,8 @@ async def _steps(
     profile_pin_str: str = "",
     experiment_pin_str: str = "",
     allow_http_loopback: bool = False,
+    resolved_image: Any = None,
+    resolved_container_rt: Any = None,
 ) -> tuple[RunOutcome, BaseException | None]:
     """Run staging, optional BrokerGateway/provcat-ro setup, backend execution, verification and sealing."""
     stager = stager or LocalBindStager()
@@ -2157,6 +2405,61 @@ async def _steps(
         run.session_id = session_id
         run.parent_run = parent_run
         run.execution_id = execution_id
+        run.resolved_image = resolved_image
+        if (
+            run.resolved_image is None
+            and runtime == "single_container"
+            and resolved_container_rt is not None
+            and resolved_container_rt.image_manifest is not None
+            and getattr(backend, "name", None) == "workflow"
+            and catalog is not None
+        ):
+            from .image_resolver import ImageResolver
+
+            eff_sm = ctx.broker.secrets_manager
+            img_grant, img_manifest, img_lease = await _off_loop(
+                functools.partial(
+                    ctx.broker.authorize_container_image,
+                    ctx,
+                    resolved_container_rt.image,
+                    catalog=catalog,
+                    env=env,
+                    code_uri=(code_manifest.pinned_uri or code_manifest.uri) if code_manifest is not None else None,
+                    mode=eff_mode,
+                    secrets_manager=eff_sm,
+                )
+            )
+            try:
+                await _off_loop(functools.partial(ctx.broker.record, ctx, img_grant, purpose="container_image"))
+                backend_verifier = getattr(backend, "_attestation_verifier", None)
+                custom_v = (
+                    (lambda _ref: bool(backend_verifier(code_manifest)))
+                    if backend_verifier is not None and code_manifest is not None
+                    else None
+                )
+                run.resolved_image = await _off_loop(
+                    functools.partial(
+                        ImageResolver(
+                            docker_bin=getattr(backend, "_docker_bin", None),
+                            attestation_verifier=custom_v,
+                        ).ensure_image,
+                        img_grant,
+                        img_manifest,
+                        img_lease,
+                        catalog=catalog,
+                        env=env,
+                        secrets_manager=eff_sm,
+                        policy=profile,
+                        mode=eff_mode,
+                        expected_source_commit=(code_manifest.source.commit if code_manifest is not None else None),
+                        effective_user=resolved_container_rt.user,
+                        effective_attestation=resolved_container_rt.attestation,
+                        tenant=org,
+                    )
+                )
+            finally:
+                if img_lease is not None and eff_sm is not None:
+                    eff_sm.revoke(img_lease)
         if skill_snapshots:
             _validate_stage_names(skill_snapshots, "skill")
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)

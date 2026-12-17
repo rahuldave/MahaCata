@@ -169,16 +169,19 @@ class InProcessBackend(Backend):
     async def _supervise(self, ctx: RunContext, agent: AgentSpec, run: RunSpec) -> RunResult:
         """Run execute under timeout supervision and emit sandbox start and completion events."""
         name = self.__class__.__name__
+        start_data: dict[str, Any] = {
+            "agent": agent.name,
+            "backend": self.name,
+            "model": agent.model,
+            "inputs": [i.agent_path for i in run.inputs],
+        }
+        if run.resolved_image is not None and hasattr(run.resolved_image, "sandbox_started_fields"):
+            start_data.update(run.resolved_image.sandbox_started_fields())
         ctx.recorder.emit(
             "sandbox_started",
             name,
             refs=[ctx.run_uri],
-            data={
-                "agent": agent.name,
-                "backend": self.name,
-                "model": agent.model,
-                "inputs": [i.agent_path for i in run.inputs],
-            },
+            data=start_data,
         )
         start = time.monotonic()
         with ctx.active():

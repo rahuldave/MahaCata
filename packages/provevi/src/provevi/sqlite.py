@@ -961,6 +961,58 @@ class SqliteStore(QueryableEvidenceStore):
             "pinned_model_id": sorted(pinned_ids),
         }
 
+    def runs_of_image(
+        self,
+        image_uri: str,  # Logical image:// URI (selector stripped automatically)
+        *,
+        image_digest: str | None = None,  # Optional sha256:... OCI digest for org/env-scoped fallback matches
+        org: str | None = None,  # Required org scope for image_digest fallback matches
+        env: str | None = None,  # Required env scope for image_digest fallback matches
+    ) -> dict[str, list[str]]:  # Mapping with exact_uri and image_digest sorted run ID lists
+        """Find runs referencing ``image_uri`` on ``run_created``/``sandbox_started`` plus org/env digest matches."""
+        canon = image_uri.split("?", 1)[0].rstrip("/")
+        if canon.lower().endswith("/image.yaml"):
+            canon = canon[: -len("/image.yaml")]
+        exact_ids: set[str] = set()
+        digest_ids: set[str] = set()
+        target_digest = image_digest.strip().lower() if isinstance(image_digest, str) and image_digest.strip() else None
+
+        rows = self._query(
+            "SELECT e.run_id, r.org, r.env, e.data "
+            "FROM provevi_events e JOIN provevi_runs r ON r.run_id = e.run_id "
+            "WHERE e.type IN ('run_created', 'sandbox_started')"
+        )
+        for ev_row in rows:
+            try:
+                data = json.loads(ev_row["data"]) if isinstance(ev_row["data"], str) else {}
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            rid = ev_row["run_id"]
+            matched_exact = False
+            for key in ("image_uri", "image_pinned_uri"):
+                val = data.get(key)
+                if isinstance(val, str):
+                    clean_val = val.strip()
+                    if clean_val == canon or clean_val.startswith(f"{canon}?"):
+                        exact_ids.add(rid)
+                        matched_exact = True
+                        break
+            if not matched_exact and target_digest and org and env and ev_row["org"] == org and ev_row["env"] == env:
+                ev_digest = data.get("image_digest")
+                ev_resolved = data.get("image_resolved_ref")
+                if isinstance(ev_digest, str) and ev_digest.strip().lower() == target_digest:
+                    digest_ids.add(rid)
+                elif isinstance(ev_resolved, str) and ev_resolved.strip().lower().endswith(f"@{target_digest}"):
+                    digest_ids.add(rid)
+
+        digest_ids -= exact_ids
+        return {
+            "exact_uri": sorted(exact_ids),
+            "image_digest": sorted(digest_ids),
+        }
+
     def model_usage(
         self,
         run_ids: list[str] | tuple[str, ...],  # Caller-supplied, broker-approved run IDs to aggregate

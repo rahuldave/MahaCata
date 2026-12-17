@@ -21,7 +21,7 @@ import json
 import math
 import re
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -207,6 +207,8 @@ class DagRunExecutor(RunExecutor):
         allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers in BrokerGateway
         node_cache: str | Path | None = None,  # Optional NodeBlobCache root forwarded to orchestrated cell payloads
         tool_registry: Any = None,  # Optional ToolRegistry passed to PydanticAIBackend for tool-using setups
+        resolved_image: Any = None,  # Optional single host-verified ResolvedImageContext for container setups
+        resolved_images: Mapping[str, Any] | None = None,  # Optional per-setup ResolvedImageContext map
     ) -> None:
         if max_parallel < 1:
             raise RunSettingError(f"max_parallel must be >= 1; got {max_parallel!r}")
@@ -260,6 +262,8 @@ class DagRunExecutor(RunExecutor):
         self.allow_http_loopback = allow_http_loopback
         self.node_cache = node_cache
         self.tool_registry = tool_registry
+        self.resolved_image = resolved_image
+        self.resolved_images: dict[str, Any] = dict(resolved_images) if resolved_images is not None else {}
 
     async def execute(self) -> Any:  # SweepResult with coordinator dag_run_id and per-cell results
         """Open a DAG coordinator run, execute topological wavefront cells as child runs, and seal the coordinator."""
@@ -328,7 +332,12 @@ class DagRunExecutor(RunExecutor):
             else None
         )
         eff_runtime = self.runtime or rc_rt
-        eff_image_digest = self.image_digest or (self.runtime_config.image if self.runtime_config is not None else None)
+        raw_rc_image = self.runtime_config.image if self.runtime_config is not None else None
+        eff_image_digest = self.image_digest
+        if eff_image_digest is None and raw_rc_image is not None and not raw_rc_image.startswith("image://"):
+            from .docker_orchestrator import extract_image_digest
+
+            eff_image_digest = extract_image_digest(raw_rc_image) or raw_rc_image
         eff_exp = spec.experiment
         if eff_exp is None and app_record is not None and app_record.app.default_experiment is not None:
             eff_exp = app_record.app.default_experiment
@@ -835,6 +844,14 @@ class DagRunExecutor(RunExecutor):
                     from .backends.pydantic_ai import PydanticAIBackend
 
                     cell_backend = PydanticAIBackend(registry=self.tool_registry)
+                cell_resolved_image = self.resolved_images.get(setup.name)
+                if cell_resolved_image is None and cell_runtime == "single_container":
+                    cell_resolved_image = self.resolved_image
+                cell_image_digest = (
+                    cell_resolved_image.image_digest
+                    if cell_resolved_image is not None and getattr(cell_resolved_image, "image_digest", "")
+                    else eff_image_digest
+                )
                 single_exec = SingleRunExecutor(
                     agent_spec,
                     catalog=eff_catalog,
@@ -865,10 +882,11 @@ class DagRunExecutor(RunExecutor):
                     external_facing=self.external_facing,
                     runtime=cell_runtime,
                     code_pin=self.code_pin,
-                    image_digest=eff_image_digest,
+                    image_digest=cell_image_digest,
                     code_dir=self.code_dir,
                     session_id=self.session_id,
                     allow_http_loopback=self.allow_http_loopback,
+                    resolved_image=cell_resolved_image,
                 )
                 if self.orchestrator is not None:
                     cfg_src = getattr(eff_catalog, "config_source", None)
@@ -940,10 +958,15 @@ class DagRunExecutor(RunExecutor):
                         "external_facing": self.external_facing,
                         "runtime": cell_runtime,
                         "code_pin": self.code_pin,
-                        "image_digest": eff_image_digest,
+                        "image_digest": cell_image_digest,
                         "code_dir": str(self.code_dir) if self.code_dir is not None else None,
                         "session_id": self.session_id,
                         "allow_http_loopback": self.allow_http_loopback,
+                        "resolved_image": (
+                            cell_resolved_image.to_dict()
+                            if cell_resolved_image is not None and hasattr(cell_resolved_image, "to_dict")
+                            else None
+                        ),
                     }
                     cell_plan = ExecutionPlan(
                         kind="single_run",
