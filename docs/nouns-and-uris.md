@@ -91,5 +91,23 @@ Run `provc resolve URI` to print every resolution step for any logical URI in yo
 | `?at=version:<id>` | Immutable object version ID of one file | `s3`, `gcs`, `az` |
 | `?at=branch:<name>` | Moving branch head | `lakefs`, `github`, `hf`, bucket schemes with `{ref}` |
 | `?at=tag:<name>` | Named immutable tag | `lakefs`, `github`, `hf` |
-| `?at=stage:<name>` | Alias defined in `stages:` (for example `production`) | Any logical scheme via `provcat` resolver |
+| `?at=stage:<name>` | Movable commit alias defined in `stages:` (for example `active`, `canary`, or `production`) | Any logical scheme via `provcat` resolver |
 | `?at=ts:<iso8601>` | Commit at or before a UTC timestamp | `lakefs`, `github`, `hf` |
+
+### How `env`, `commit:`, and `stage:` differ
+
+The `env` segment in a URI path and the `?at=stage:` selector have different roles:
+
+- **`env` (`dev`, `staging`, `prod`) is the storage and governance boundary.** On `lakefs` and `github`, `env` picks the branch. On `env`-scoped bucket and rooted `file` stores, `env` picks the folder prefix. Writes in `dev` stay isolated from `prod`. A `prod` profile blocks cross-environment reads through `ProfilePolicy` allowlists (`allowed_models`, `allowed_code_uris`, `allowed_mcp_servers`, and `allowed_cross_env_mcps`) and model `allowed_envs` rules. A read with no `?at=` selector returns the current tip of that environment, which advances on each commit.
+- **`?at=commit:<id>` is one immutable snapshot inside that environment.** Once committed, a `commit:` pin never moves. Every run records resolved `commit:` pins in `evidence.db` so past runs stay reproducible.
+- **`?at=stage:<name>` is a movable release pointer inside one URI.** Even inside `prod`, an asset accumulates many commits over time. Entries under `stages:` in `provcat.yaml` or etcd let you label a selector inside that URI (typically a `commit:`) by rollout role, for example `active`, `canary`, and `rollback`:
+
+```yaml
+stages:
+  "data+table://acme/shared/prod/agreements/qa_outputs":
+    active: "commit:b8a2f9c"
+    canary: "commit:d4e5f6a"
+    rollback: "commit:91c0ab2"
+```
+
+When a run reads `?at=stage:active`, `provcat` resolves that stage to `commit:b8a2f9c` and records the immutable `commit:` in evidence. Some older `provcat` examples name a stage `stage:production` on a `.../prod/...` URI. In those examples, `prod` is the environment and `production` is only the stage alias that points to one commit inside `prod`.
