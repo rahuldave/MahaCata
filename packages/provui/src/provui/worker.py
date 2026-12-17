@@ -31,6 +31,7 @@ from provevi import ProveviError, QueryableEvidenceStore, SqliteStore, project_o
 from provevi.mlflow_copy import copy_run
 from provevi.telemetry import TelemetryPolicy, normal_endpoint
 from provrun import (
+    TERMINAL_EXECUTION_STATUSES,
     AgentSpec,
     AgenticJudge,
     EloJudge,
@@ -317,6 +318,8 @@ def _assert_run_file_confined(
     inherited_exp: str | None = None,
     *,
     read_code_manifests: bool = True,
+    runtime: str | None = None,
+    mode: str | None = None,
 ) -> None:
     """Raise ProvuiError if any URI or bundle_scheme in rf targets an unrooted host file:// store."""
     _assert_bundle_scheme_confined(cat, rf, inherited_exp=inherited_exp)
@@ -357,8 +360,25 @@ def _assert_run_file_confined(
                         if "cannot read code package" not in str(exc):
                             raise ProvuiError(str(exc)) from None
                     else:
-                        uris.append(manifest.source.repo)
-                        uris.append(manifest.source.pinned_source_uri())
+                        from provrun.runner import _select_code_runtime
+
+                        eff_mode = mode or ("strict" if rf.settings.env != "dev" else "lenient")
+                        try:
+                            eff_rt = _select_code_runtime(
+                                manifest,
+                                dict(rf.agent.settings),
+                                explicit_runtime=runtime,
+                                mode=eff_mode,
+                            )
+                        except RunSettingError:
+                            eff_rt = None
+                        if (
+                            eff_rt != "single_container"
+                            or manifest.container is None
+                            or manifest.container.attestation == "mounted_source"
+                        ):
+                            uris.append(manifest.source.repo)
+                            uris.append(manifest.source.pinned_source_uri())
     exp_uri = rf.experiment or inherited_exp
     if exp_uri:
         uris.append(exp_uri)
@@ -600,11 +620,19 @@ def _artifact_rel_paths(outcome: Any) -> list[str]:
         if rel is None:
             uri = getattr(art, "uri", None)
             if isinstance(uri, str):
-                if run_marker is not None and run_marker in uri:
-                    rel = uri.split(run_marker, 1)[1].lstrip("/")
-                elif "/output/" in uri:
-                    rel = uri.rsplit("/output/", 1)[1].lstrip("/")
-        if rel and not rel.startswith("/") and ".." not in Path(rel).parts and rel not in seen:
+                clean_uri = uri.split("?", 1)[0].split("#", 1)[0]
+                if run_marker is not None and run_marker in clean_uri:
+                    rel = clean_uri.split(run_marker, 1)[1].lstrip("/")
+                elif "/output/" in clean_uri:
+                    rel = clean_uri.rsplit("/output/", 1)[1].lstrip("/")
+        if (
+            rel
+            and not rel.startswith("/")
+            and "\\" not in rel
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in rel)
+            and all(part not in ("", ".", "..") for part in rel.split("/"))
+            and rel not in seen
+        ):
             seen.add(rel)
             out.append(rel)
     return out
@@ -622,7 +650,7 @@ def _finish_execution(
     error_message: str | None = None,
     artifacts: Iterable[str] | None = None,
 ) -> None:
-    """Atomically finalize an execution in executions.db before sealing its event stream."""
+    """Seal the event stream with a done frame before atomically finalizing status in executions.db."""
     kwargs: dict[str, Any] = {
         "finished_at": _utc_now(),
         "exit_code": exit_code,
@@ -632,9 +660,10 @@ def _finish_execution(
         kwargs["run_ids"] = tuple(run_ids)
     if result is not None:
         kwargs["result"] = result
-    updated, transitioned = exec_store.transition_status(execution_id, status, **kwargs)
-    if transitioned:
-        first_rid = updated.run_ids[0] if updated is not None and updated.run_ids else None
+    cur = exec_store.get(execution_id)
+    if cur is None or cur.status not in TERMINAL_EXECUTION_STATUSES:
+        preview_rids = tuple(run_ids) if run_ids is not None else (cur.run_ids if cur is not None else ())
+        first_rid = preview_rids[0] if preview_rids else None
         _append_done_if_missing(
             stream_path,
             status=status,
@@ -642,6 +671,7 @@ def _finish_execution(
             exit_code=exit_code,
             artifacts=artifacts,
         )
+    exec_store.transition_status(execution_id, status, **kwargs)
 
 
 async def _execute_run_job(args: argparse.Namespace) -> int:
@@ -699,7 +729,13 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
     try:
         for check_proj in dict.fromkeys(u for u in (owner_project, default_proj_uri) if u):
             _assert_uri_confined(catalog, check_proj)
-        _assert_run_file_confined(catalog, rf, inherited_exp=inherited_exp)
+        _assert_run_file_confined(
+            catalog,
+            rf,
+            inherited_exp=inherited_exp,
+            runtime=str(spec_doc["runtime"]).strip() if spec_doc.get("runtime") else None,
+            mode=str(spec_doc["mode"]).strip() if spec_doc.get("mode") else None,
+        )
         if profile_pin:
             _assert_uri_confined(catalog, profile_pin)
     except ProvuiError as exc:
@@ -735,6 +771,12 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         run_kwargs["external_facing"] = True
     if getattr(args, "allow_loopback_mcp", False):
         run_kwargs["allow_http_loopback"] = True
+    tools_dir = spec_doc.get("tools_dir")
+    if isinstance(tools_dir, str) and tools_dir.strip() and rf.agent.backend == "pydantic-ai":
+        from provrun.backends.pydantic_ai import PydanticAIBackend
+        from provrun.tools import ToolRegistry
+
+        run_kwargs["backend"] = PydanticAIBackend(registry=ToolRegistry([Path(tools_dir.strip())]))
     from provrun.runner import _agent_uses_offline_mock
 
     if (os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or rf.app) and not (
@@ -767,6 +809,7 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
             stream_handle.write(json.dumps(item) + "\n")
             stream_handle.flush()
 
+    worker_paths = (args.executions_db, args.evidence_db, args.runs_root, args.catalog_config, args.catalog_cache)
     try:
         outcome = await live.result()
     except asyncio.CancelledError:
@@ -783,6 +826,7 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         return 143
     except Exception as exc:  # pragma: no cover - surfaced in execution record
         rid = recorded_run_id or live.feed.run_id
+        safe_err = _scrub_paths(f"{exc.__class__.__name__}: {exc}", *worker_paths)
         _finish_execution(
             exec_store,
             eid,
@@ -790,17 +834,18 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
             status="failed",
             exit_code=1,
             run_ids=(rid,) if rid else None,
-            error_message=f"{exc.__class__.__name__}: {exc}",
+            error_message=safe_err,
         )
         return 1
 
     final_status = "cancelled" if cancelled else outcome.status
+    raw_outcome_err = f"{outcome.error.__class__.__name__}: {outcome.error}" if outcome.error else None
     result_summary: dict[str, Any] = {
         "run_id": outcome.run_id,
         "status": outcome.status,
         "bundle": outcome.bundle.uri,
         "pinned": outcome.bundle.pinned,
-        "error": f"{outcome.error.__class__.__name__}: {outcome.error}" if outcome.error else None,
+        "error": _scrub_paths(raw_outcome_err, *worker_paths) if raw_outcome_err else None,
     }
     _finish_execution(
         exec_store,
@@ -1063,6 +1108,11 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         sweep_kwargs["session_id"] = spec_doc["session_id"]
     if getattr(args, "allow_loopback_mcp", False):
         sweep_kwargs["allow_http_loopback"] = True
+    sw_tools_dir = spec_doc.get("tools_dir")
+    if isinstance(sw_tools_dir, str) and sw_tools_dir.strip():
+        from provrun.tools import ToolRegistry
+
+        sweep_kwargs["tool_registry"] = ToolRegistry([Path(sw_tools_dir.strip())])
     if os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or spec_doc.get("app_uri") or spec.app:
         from provrun.secrets import worker_secrets_manager
 
@@ -1336,13 +1386,18 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             handle.write(json.dumps({"n": seq, "type": "assessment", "assessment": asmt}) + "\n")
             handle.flush()
 
+    from provrun.runner import _agent_uses_offline_mock
     from provrun.secrets import worker_secrets_manager
 
     j_profile_pin = str(spec_doc["profile_pin"]).strip() if spec_doc.get("profile_pin") else None
     j_app_uri = str(spec_doc["app_uri"]).strip() if spec_doc.get("app_uri") else None
     j_project_uri = str(spec_doc["project_uri"]).strip() if spec_doc.get("project_uri") else None
+    judge_offline_mock = judge_spec is not None and _agent_uses_offline_mock(judge_spec)
     judge_sm = (
-        worker_secrets_manager() if (os.environ.get("PROVRUN_LEASED_REFS") or j_profile_pin or j_app_uri) else None
+        worker_secrets_manager()
+        if (os.environ.get("PROVRUN_LEASED_REFS") or j_profile_pin or j_app_uri)
+        and not (judge_offline_mock and not j_profile_pin and not j_app_uri)
+        else None
     )
 
     def _attach_judge_run(jrid: str) -> None:

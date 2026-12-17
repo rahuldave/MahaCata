@@ -266,19 +266,19 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
                 continue
             for k in ("agent", "model", "instructions"):
                 v = setup_item.get(k)
-                if isinstance(v, str) and "://" in v:
-                    referenced.append(v)
+                if isinstance(v, str) and "://" in v.strip():
+                    referenced.append(v.strip())
             setup_models = setup_item.get("models")
             if isinstance(setup_models, (list, tuple)):
                 for m_item in setup_models:
-                    if isinstance(m_item, str) and "://" in m_item:
-                        referenced.append(m_item)
+                    if isinstance(m_item, str) and "://" in m_item.strip():
+                        referenced.append(m_item.strip())
             for list_key in ("skills", "mcp_servers", "provcat_ro_prefixes"):
                 setup_uris = setup_item.get(list_key)
                 if isinstance(setup_uris, (list, tuple)):
                     for item_u in setup_uris:
-                        if isinstance(item_u, str) and "://" in item_u:
-                            referenced.append(item_u)
+                        if isinstance(item_u, str) and "://" in item_u.strip():
+                            referenced.append(item_u.strip())
             setup_settings = setup_item.get("settings")
             if isinstance(setup_settings, dict):
                 cp_val = setup_settings.get("code_pkg")
@@ -414,11 +414,12 @@ def _authorize_and_lint_sweep(
                         )
 
             def _check_confined(raw_u: str) -> None:
-                """Check store confinement on raw_u after broker authorization."""
+                """Check store confinement on raw_u and its expanded manifest file URIs after broker auth."""
                 try:
-                    _assert_uri_confined(cat, raw_u)
+                    for conf_u in dict.fromkeys((raw_u, *_broker_resources_for_ref(raw_u))):
+                        _assert_uri_confined(cat, conf_u)
                 except ProvuiError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                    raise HTTPException(status_code=403, detail=str(exc)) from None
 
             direct_uris = _extract_sweep_referenced_uris(parsed_doc)
             for raw_uri in direct_uris:
@@ -473,7 +474,7 @@ def _authorize_and_lint_sweep(
                                 )
                             )
                         except ProvuiError as exc:
-                            raise HTTPException(status_code=400, detail=str(exc)) from None
+                            raise HTTPException(status_code=403, detail=str(exc)) from None
                 dedup_transitive = list(dict.fromkeys(transitive_all))
                 for t_uri in dedup_transitive:
                     _check_broker_read(t_uri)
@@ -1686,7 +1687,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
 
         try:
             spec = SweepSpec.from_dict(sweep_doc, where="api:sweep")
-        except (ProvrunError, ValueError) as exc:
+        except (ProvrunError, ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if len(spec.setups) * len(spec.questions) > _MAX_SWEEP_CELLS:
             raise HTTPException(status_code=400, detail=f"sweep exceeds maximum of {_MAX_SWEEP_CELLS} cells")
@@ -1777,16 +1778,17 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _broker_check(request, principal, action="run.create", resource=_canon_no_sel(inp.uri))
         direct_assets: list[str] = []
         for setup in spec.setups:
-            if setup.agent and "://" in setup.agent:
-                direct_assets.append(setup.agent)
-            if "://" in setup.model:
-                direct_assets.append(setup.model)
-            if setup.instructions and "://" in setup.instructions:
-                direct_assets.append(setup.instructions)
+            if setup.agent and "://" in setup.agent.strip():
+                direct_assets.append(setup.agent.strip())
+            if "://" in setup.model.strip():
+                direct_assets.append(setup.model.strip())
+            if setup.instructions and "://" in setup.instructions.strip():
+                direct_assets.append(setup.instructions.strip())
             raw_cp = setup.settings.get("code_pkg") if isinstance(setup.settings, dict) else None
-            if isinstance(raw_cp, str) and "://" in raw_cp:
+            if isinstance(raw_cp, str) and "://" in raw_cp.strip():
                 direct_assets.append(raw_cp.strip())
-            direct_assets.extend(getattr(setup, "skills", ()))
+            raw_skills = getattr(setup, "skills", ())
+            direct_assets.extend(sk.strip() for sk in raw_skills)
             direct_assets.extend(getattr(setup, "mcp_servers", ()))
             direct_assets.extend(getattr(setup, "provcat_ro_prefixes", ()))
             if getattr(setup, "provcat_ro_prefixes", ()):
@@ -1812,7 +1814,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             try:
                 _assert_uri_confined(cat, owner_uri)
             except ProvuiError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         transitive_assets: list[str] = []
         inherited_ro_flags: list[bool] = []
@@ -1825,14 +1827,14 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                             setup.agent,
                             has_model_override=bool(setup.model.strip()),
                             has_instr_override=bool(setup.instructions and setup.instructions.strip()),
-                            has_skills_override=bool(setup.skills),
+                            has_skills_override=any(isinstance(s, str) and bool(s.strip()) for s in setup.skills),
                             has_mcp_override=bool(getattr(setup, "mcp_servers", ())),
                             has_ro_override=bool(getattr(setup, "provcat_ro_prefixes", ())),
                             out_has_ro=inherited_ro_flags,
                         )
                     )
                 except ProvuiError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from None
+                    raise HTTPException(status_code=403, detail=str(exc)) from None
         if inherited_ro_flags:
             ro_u = f"mcp://{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/provcat-ro"
             _broker_check(request, principal, action="run.create", resource=ro_u)
@@ -1849,7 +1851,8 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 inherited_exp=inherited_exp,
             )
         except ProvuiError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            status_code = 400 if "not supported in sweep jobs" in str(exc) else 403
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
         from provrun.runner import _normalize_runtime_name, _valid_session_id, preflight_isolated_sweep
 
@@ -1883,7 +1886,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
                     _assert_uri_confined(cat, h_u)
             except ProvuiError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         try:
             pf_sweep = preflight_isolated_sweep(
@@ -1910,7 +1913,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 actor=principal.actor,
                 sweep_dict=sweep_doc,
                 app_uri=spec.app,
-                project_uri=spec.project,
+                project_uri=spec.project or derived_project,
                 experiment_uri=eff_exp_canon,
                 mode=payload.mode,
                 bundle_scheme=payload.bundle_scheme,
@@ -1978,14 +1981,21 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         )
         if payload.mode in {"llm", "agentic"} and not clean_model:
             raise HTTPException(status_code=400, detail=f"{payload.mode} mode requires a model identifier")
+        if payload.tools and payload.mode != "agentic":
+            raise HTTPException(status_code=400, detail="tools are only supported for agentic judge mode")
         if uses_llm:
             if payload.backend not in _ALLOWED_JUDGE_BACKENDS:
                 raise HTTPException(
                     status_code=400,
                     detail=f"backend must be one of {', '.join(sorted(_ALLOWED_JUDGE_BACKENDS))}",
                 )
-            if payload.mock_response is not None and payload.backend != "litellm":
-                raise HTTPException(status_code=400, detail="mock_response is only supported for the litellm backend")
+            if payload.tools and payload.backend == "litellm":
+                raise HTTPException(status_code=400, detail="tools are not supported with the litellm backend")
+            if payload.mock_response is not None and (payload.backend != "litellm" or payload.tools):
+                raise HTTPException(
+                    status_code=400,
+                    detail="mock_response is only supported for the litellm backend without tools",
+                )
         from provrun.runner import _normalize_runtime_name, _valid_session_id
 
         from .jobs_api import _build_server_base_telemetry_policy
@@ -2102,23 +2112,32 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 try:
                     _assert_uri_confined(j_cat, j_uri)
                 except ProvuiError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
-            distinct_scopes: list[tuple[str, str, str]] = list(
+                    raise HTTPException(status_code=403, detail=str(exc)) from exc
+            eff_j_project = clean_j_project or derived_j_project
+            distinct_scopes: list[tuple[str, str, str, str | None]] = list(
                 dict.fromkeys(
                     (
                         str(r.get("org") or judge_org or "default"),
                         str(r.get("domain") or "eval"),
                         str(r.get("env") or "dev"),
+                        explicit_exp
+                        or (
+                            f"experiment://{str(r.get('experiment_id')).strip().lstrip('/')}"
+                            if not clean_j_app
+                            and isinstance(r.get("experiment_id"), str)
+                            and str(r.get("experiment_id")).strip()
+                            else None
+                        ),
                     )
                     for r in target_rows
                 )
-            ) or [(judge_org or "default", "eval", "dev")]
+            ) or [(judge_org or "default", "eval", "dev", explicit_exp)]
             if clean_j_bundle:
                 from provrun.spec import AgentSpec as _JAgentSpec, RunFile as _JRunFile, RunSettings as _JRunSettings
 
                 from .worker import _assert_bundle_scheme_confined
 
-                for s_org, s_domain, s_env in distinct_scopes:
+                for s_org, s_domain, s_env, s_exp in distinct_scopes:
                     try:
                         _assert_bundle_scheme_confined(
                             j_cat,
@@ -2136,13 +2155,13 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                                     model=clean_model or "openai/gpt-4o-mini",
                                     prompt="grade",
                                 ),
-                                experiment=explicit_exp,
+                                experiment=s_exp,
                                 app=clean_j_app,
-                                project=clean_j_project,
+                                project=eff_j_project,
                             ),
                         )
                     except ProvuiError as exc:
-                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                        raise HTTPException(status_code=403, detail=str(exc)) from exc
             if uses_llm and clean_model:
                 from provrun.runner import preflight_isolated_run
                 from provrun.spec import AgentSpec, RunFile, RunSettings
@@ -2156,10 +2175,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                         for h_u in dict.fromkeys((hop_uri, h_folder, h_file_sel, h_file_base)):
                             _assert_uri_confined(j_cat, h_u)
                     except ProvuiError as exc:
-                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+                        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
                 agg_cred_refs: list[str] = []
-                for s_org, s_domain, s_env in distinct_scopes:
+                eff_j_tools = list(payload.tools) if payload.mode == "agentic" else []
+                for s_org, s_domain, s_env, s_exp in distinct_scopes:
                     syn_j_rf = RunFile(
                         settings=RunSettings(
                             org=s_org,
@@ -2175,11 +2195,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                             model=clean_model,
                             prompt="grade",
                             instructions=clean_instructions or "",
-                            tools=list(payload.tools),
+                            tools=eff_j_tools,
                         ),
-                        experiment=explicit_exp,
+                        experiment=s_exp,
                         app=clean_j_app,
-                        project=clean_j_project,
+                        project=eff_j_project,
                         telemetry=payload.telemetry,
                     )
                     try:
@@ -2188,7 +2208,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                             syn_j_rf,
                             mode=judge_ev_mode,
                             bundle_scheme=clean_j_bundle,
-                            project=clean_j_project,
+                            project=eff_j_project,
                             app=clean_j_app,
                             profile_pin=clean_j_profile,
                             runtime=judge_runtime,
@@ -2222,12 +2242,12 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 mock_response=payload.mock_response,
                 reference_uri=clean_ref_uri,
                 reference_text=clean_ref_text,
-                tools=payload.tools,
+                tools=payload.tools if payload.mode == "agentic" else [],
                 stage_candidate_bundle=payload.stage_candidate_bundle,
                 scale_min=payload.scale_min,
                 scale_max=payload.scale_max,
                 experiment_uri=explicit_exp,
-                project_uri=clean_j_project,
+                project_uri=clean_j_project or derived_j_project,
                 app_uri=clean_j_app,
                 profile_pin=clean_j_profile,
                 bundle_scheme=clean_j_bundle,
@@ -2488,9 +2508,24 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                         }
                     )
 
-            # Assessments & disagreement check (gated by evidence.read).
+            # Assessments & disagreement check (gated by evidence.read, including span targets).
             can_ev = _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[rid])
-            asmts = [{**a, "run_id": rid} for a in store.assessments(run_id=rid)] if can_ev else []
+            asmts = (
+                [
+                    {**a, "run_id": rid}
+                    for a in store.assessments(run_id=rid)
+                    if a.get("target_kind") != "span"
+                    or _can_eval_target(
+                        request,
+                        principal,
+                        action="evidence.read",
+                        store=store,
+                        span_id=str(a.get("target_id") or ""),
+                    )
+                ]
+                if can_ev
+                else []
+            )
             scores_by_metric: dict[str, list[float]] = {}
             human_lbl: dict[str, str] = {}
             judge_lbl: dict[str, str] = {}
@@ -2506,7 +2541,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 if ns is not None:
                     scores_by_metric.setdefault(m_name, []).append(ns)
                 if val is not None:
-                    lbl = str(val).strip().lower()
+                    lbl = _agreement_label(val)
                     verdicts.add(lbl)
                     if a["source"] == "human":
                         human_lbl[m_name] = lbl

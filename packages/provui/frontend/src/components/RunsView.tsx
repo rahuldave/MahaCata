@@ -108,11 +108,15 @@ export function RunsView({
     };
   }, [runId, handleApiError, loadJobs]);
 
+  const cleanSessionFilter = sessionFilter.trim();
+  const sessionFilterInvalid =
+    cleanSessionFilter.length > 0 &&
+    (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(cleanSessionFilter) || cleanSessionFilter.includes(".."));
+
   useEffect(() => {
     if (runId) return;
     const cleanSurface = surfaceFilter.trim();
-    const cleanSession = sessionFilter.trim();
-    if (cleanSession && (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(cleanSession) || cleanSession.includes(".."))) {
+    if (sessionFilterInvalid) {
       return;
     }
     let alive = true;
@@ -121,7 +125,7 @@ export function RunsView({
       fetchRuns({
         status: statusFilter || undefined,
         surface: cleanSurface || undefined,
-        session_id: cleanSession || undefined,
+        session_id: cleanSessionFilter || undefined,
         include_internal: includeInternal,
       })
         .then((res) => {
@@ -130,12 +134,12 @@ export function RunsView({
         .catch((err) => {
           if (alive) handleApiError(err);
         });
-    }, cleanSurface || cleanSession ? 250 : 0);
+    }, cleanSurface || cleanSessionFilter ? 250 : 0);
     return () => {
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [runId, statusFilter, surfaceFilter, sessionFilter, includeInternal, handleApiError]);
+  }, [runId, statusFilter, surfaceFilter, cleanSessionFilter, sessionFilterInvalid, includeInternal, handleApiError]);
 
   useEffect(() => {
     if (runId || !initialAgentName) {
@@ -262,13 +266,23 @@ export function RunsView({
                 placeholder="Surface (e.g. react_app)"
                 className="w-40 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
               />
-              <input
-                aria-label="Filter by session ID"
-                value={sessionFilter}
-                onChange={(e) => setSessionFilter(e.target.value)}
-                placeholder="Session ID"
-                className="w-36 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
-              />
+              <div className="flex flex-col">
+                <input
+                  aria-label="Filter by session ID"
+                  aria-invalid={sessionFilterInvalid}
+                  value={sessionFilter}
+                  onChange={(e) => setSessionFilter(e.target.value)}
+                  placeholder="Session ID"
+                  className={`w-36 rounded-lg border bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white ${
+                    sessionFilterInvalid ? "border-amber-500" : "border-slate-700"
+                  }`}
+                />
+                {sessionFilterInvalid && (
+                  <span className="mt-0.5 text-[10px] text-amber-300">
+                    Use A-Z, 0-9, ., _, :, - (no &ldquo;..&rdquo;)
+                  </span>
+                )}
+              </div>
               <select
                 aria-label="Filter by run status"
                 value={statusFilter}

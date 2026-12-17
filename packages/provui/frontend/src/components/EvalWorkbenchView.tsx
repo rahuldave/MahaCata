@@ -196,6 +196,7 @@ export function EvalWorkbenchView({
   const [jobRunning, setJobRunning] = useState(false);
   const sseAbortRef = useRef<AbortController | null>(null);
   const loadSeqRef = useRef(0);
+  const lintSeqRef = useRef(0);
 
   // Inline human assessment state
   const [gradeRunId, setGradeRunId] = useState<string>("");
@@ -263,6 +264,13 @@ export function EvalWorkbenchView({
   useEffect(() => {
     setSelectedExp(initialExperiment);
   }, [initialExperiment]);
+
+  useEffect(() => {
+    lintSeqRef.current += 1;
+    setInfoDag(null);
+    setLintResult(null);
+    setLastLintedYaml(null);
+  }, [selectedExp]);
 
   useEffect(() => {
     setSelectedRunId(initialRunId);
@@ -505,8 +513,8 @@ export function EvalWorkbenchView({
       );
       return;
     }
-    if (/^setups:\s*$/m.test(cfgSweepYaml)) {
-      setCfgSweepYaml(cfgSweepYaml.replace(/^setups:\s*$/m, `setups:\n${block}`));
+    if (/^setups:\s*(\[\s*\])?\s*$/m.test(cfgSweepYaml)) {
+      setCfgSweepYaml(cfgSweepYaml.replace(/^setups:\s*(\[\s*\])?\s*$/m, `setups:\n${block}`));
     } else {
       setCfgSweepYaml(`${cfgSweepYaml.trimEnd()}\nsetups:\n${block}\n`);
     }
@@ -527,8 +535,15 @@ export function EvalWorkbenchView({
       lines.push(`    inputs: [${JSON.stringify(newQuestionInput.trim())}]`);
     }
     const block = lines.join("\n");
-    if (/^questions:\s*$/m.test(cfgSweepYaml)) {
-      setCfgSweepYaml(cfgSweepYaml.replace(/^questions:\s*$/m, `questions:\n${block}`));
+    if (!cfgSweepYaml.trim()) {
+      setCfgSweepYaml(
+        `run:\n  org: ${JSON.stringify(defaultOrg)}\n  domain: "eval"\n  env: "dev"\n  actor: ${JSON.stringify(defaultActor)}\nexperiment: ${JSON.stringify(selectedExp)}\nsetups:\n  - name: "candidate-1"\n    backend: "litellm"\n    model: "openai/gpt-4o-mini"\nquestions:\n${block}\n`,
+      );
+      setNewQuestionPrompt("");
+      return;
+    }
+    if (/^questions:\s*(\[\s*\])?\s*$/m.test(cfgSweepYaml)) {
+      setCfgSweepYaml(cfgSweepYaml.replace(/^questions:\s*(\[\s*\])?\s*$/m, `questions:\n${block}`));
     } else {
       setCfgSweepYaml(`${cfgSweepYaml.trimEnd()}\nquestions:\n${block}\n`);
     }
@@ -542,8 +557,9 @@ export function EvalWorkbenchView({
     setNotice(null);
     try {
       const res = await enqueueEvalSweep({ sweep_yaml: cfgSweepYaml });
-      setNotice(`Enqueued sweep execution ${res.execution.execution_id}.`);
       switchTab("jobs");
+      setNotice(`Enqueued sweep execution ${res.execution.execution_id}.`);
+      followJobStream(res.execution);
     } catch (err) {
       handleApiError(err);
     } finally {
@@ -574,19 +590,28 @@ export function EvalWorkbenchView({
   };
 
   const openStepperRun = (runId: string) => {
+    const nextFilters = activeTab === "runs" ? filters : {};
+    if (activeTab !== "runs") {
+      setFilters(nextFilters);
+    }
     setActiveTab("runs");
     setSelectedRunId(runId);
-    onNavigate(evalWorkbenchPath(selectedExp, "runs", filters, runId));
+    onNavigate(evalWorkbenchPath(selectedExp, "runs", nextFilters, runId));
   };
 
   const handleLintSweep = async () => {
+    const targetYaml = sweepYaml;
+    const seq = ++lintSeqRef.current;
     setError(null);
     setLintResult(null);
+    setLastLintedYaml(null);
     try {
-      const res = await lintEvalSweep({ sweep_yaml: sweepYaml });
+      const res = await lintEvalSweep({ sweep_yaml: targetYaml });
+      if (lintSeqRef.current !== seq) return;
       setLintResult(res);
-      setLastLintedYaml(sweepYaml);
+      setLastLintedYaml(targetYaml);
     } catch (err) {
+      if (lintSeqRef.current !== seq) return;
       handleApiError(err);
     }
   };

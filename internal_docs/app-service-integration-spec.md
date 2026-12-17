@@ -146,7 +146,7 @@ flowchart LR
     Web["External Web UI / BFF"] -->|"Bearer or Cookie + app:// + surface"| API["provui HTTP/SSE API (@require)"]
     API -->|"Principal + ActionRequest"| PB["PermissionBroker + ProfilePolicy"]
     API -->|"ExecutionPlan"| Orch["provrun Orchestrator + ExecutionStore (executions.db)"]
-    Orch -->|"SecretLease + _build_worker_env"| Sec["Host SecretsManager"]
+    Orch -->|"SecretLease + build_worker_env"| Sec["Host SecretsManager"]
     Orch -->|"Isolated Worker / Container"| Run["provrun Runner + ResourceBroker"]
     Run -->|"Provenance Headers + traceparent"| MCP["mcp:// Streamable HTTP Gateway / LLM"]
     Run -->|"Host Verify + Seal"| Ev["provevi SqliteStore (evidence.db) + run:// Bundle"]
@@ -224,7 +224,7 @@ The table below compares what exists on `main` with what remains deferred for ex
 
 #### Phase A: Pre-Docker and pre-MCP runtime hardening
 
-1. **Consolidate `provui` dispatch onto `LocalProcessOrchestrator`.** Retire `JobSupervisor._worker_env()` and custom `subprocess.Popen` code so all CLI and web executions share `_build_worker_env()`, `SecretsManager` lease injection, and `ExecutionStore`.
+1. **Consolidate `provui` dispatch onto `LocalProcessOrchestrator`.** Retire `JobSupervisor._worker_env()` and custom `subprocess.Popen` code so all CLI and web executions share `build_worker_env()`, `SecretsManager` lease injection, and `ExecutionStore`.
 2. **Wire `SecretLease` into `provrun` backends.** Pass `active_leases` (env bindings or proxy tokens on the host) from `_run_agent()` into `LiteLLMBackend`, `PydanticAIBackend`, and `RunSpec.env`. Never write secrets into `run_created` or `events.jsonl`.
 3. **Enforce runtime invariants for `app://` in `runner.py` and `jobs_api.py`.** Inherit `app_record.app.profile_pin` automatically when `app` is present, enforce `AppManifest.status`, check `surface` against `profile.surfaces`, and restrict `experiment` to `default_experiment`, `canary_experiments`, and `experiments`.
 4. **Add a converter for importing profiles.** Add a small translation script or CLI option that converts external typed-wrapper profiles (`{value, type, description, allowed_values}`) into MahaCata's flat `profile.yaml` layout. Keep `inheritance.parent` and `warnings` during conversion.
@@ -238,7 +238,7 @@ The table below compares what exists on `main` with what remains deferred for ex
 #### Phase C: Stage (a) `mcp://` gateway and live data retrieval
 
 1. **Standardize `mcp://` manifests and `ResourceBroker` alignment.** Add `mcp.yaml` resolution in `provcat` for `mcp://org/domain/env/name`. Align `ResourceBroker.decide()` to enforce org and env scopes alongside `allowed_mcp_servers`, and enforce `data.db.read_only` and `data.db.max_rows` from `ProfilePolicy`.
-2. **Build the Streamable HTTP MCP gateway (`HostProxyManager`).** Expose the reference service's FTS5 document retriever and lookups on verified CSV or SQL tables as cataloged `mcp://` services rather than in-process Python dictionaries. Forward signed provenance headers (`parent_run`, `experiment_id`, `experiment_pin`, `app_uri`, `grant_id`, `traceparent`) on every call.
+2. **Build the Streamable HTTP MCP gateway (`BrokerGateway`).** Expose the reference service's FTS5 document retriever and lookups on verified CSV or SQL tables as cataloged `mcp://` services rather than in-process Python dictionaries. Forward signed provenance headers (`parent_run`, `experiment_id`, `experiment_pin`, `app_uri`, `grant_id`, `traceparent`) on every call.
 
 #### Phase D: Stages (b) and (c) policy broker and ported `app://` web site
 

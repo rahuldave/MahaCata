@@ -137,6 +137,7 @@ Pass `--profile workbench` to also seed multi-backend catalog stores (versioned 
 | `PROVUI_REPO_ROOT` | auto-detected | Repository root containing allowlisted `tours/*/run.sh` scripts. |
 | `PROVUI_MLFLOW_TRACKING_URI` | unset | Server-approved MLflow tracking URI for verified evidence export. |
 | `PROVUI_MLFLOW_LEVEL` | `usage` | Maximum telemetry visibility level for MLflow copies (`names`, `usage` or `bodies`). |
+| `PROVUI_ORCHESTRATOR` | `local_process` | Execution orchestrator driver for `JobSupervisor` (`local_process`; per-run `runtime="single_container"` launches Docker workers while `JobSupervisor` reconciles and cancels `local_docker` handles). |
 
 ## HTTP routes
 

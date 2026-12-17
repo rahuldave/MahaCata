@@ -32,23 +32,29 @@ def compute_ratios(
 ) -> dict[str, float]:
     """Compute standard financial margin, growth and return ratios rounded to 1 decimal place."""
     results: dict[str, float] = {}
+
+    def _record(key: str, raw: float) -> None:
+        """Store a rounded ratio only when the computed float is finite."""
+        if math.isfinite(raw):
+            results[key] = round(raw, 1)
+
     if _is_valid_number(revenue) and revenue != 0:
         assert revenue is not None
         if _is_valid_number(cogs):
             assert cogs is not None
-            results["gross_margin_pct"] = round((revenue - cogs) / revenue * 100.0, 1)
+            _record("gross_margin_pct", (revenue - cogs) / revenue * 100.0)
         if _is_valid_number(net_income):
             assert net_income is not None
-            results["net_margin_pct"] = round(net_income / revenue * 100.0, 1)
+            _record("net_margin_pct", net_income / revenue * 100.0)
         if _is_valid_number(operating_income):
             assert operating_income is not None
-            results["operating_margin_pct"] = round(operating_income / revenue * 100.0, 1)
+            _record("operating_margin_pct", operating_income / revenue * 100.0)
     if _is_valid_number(revenue) and _is_valid_number(prior_revenue) and prior_revenue != 0:
         assert revenue is not None and prior_revenue is not None
-        results["yoy_growth_pct"] = round((revenue - prior_revenue) / prior_revenue * 100.0, 1)
+        _record("yoy_growth_pct", (revenue - prior_revenue) / prior_revenue * 100.0)
     if _is_valid_number(net_income) and _is_valid_number(total_assets) and total_assets != 0:
         assert net_income is not None and total_assets is not None
-        results["return_on_assets_pct"] = round(net_income / total_assets * 100.0, 1)
+        _record("return_on_assets_pct", net_income / total_assets * 100.0)
     return results
 
 

@@ -104,14 +104,16 @@ def _compatibility_basis(experiments: list[dict[str, Any]]) -> str:
     """Describe why a set of experiments is compatible for comparison."""
     if len(experiments) <= 1:
         return "same_experiment"
+    projects = {e.get("project") for e in experiments}
     apps = {e.get("app") for e in experiments}
     types = {e.get("type") for e in experiments}
+    same_project = len(projects) == 1 and next(iter(projects)) is not None
     same_app = len(apps) == 1 and next(iter(apps)) is not None
     same_type = len(types) == 1 and next(iter(types)) is not None
-    if same_app and same_type:
-        return "same_app_and_type"
-    if same_app:
-        return "same_app"
+    if (same_app or same_project) and same_type:
+        return "same_app_and_type" if same_app else "same_project_and_type"
+    if same_app or same_project:
+        return "same_app" if same_app else "same_project"
     if same_type:
         return "same_type"
     return "pairwise_compatible"
@@ -669,6 +671,7 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                     {
                         "id": rec["id"],
                         "uri": rec["uri"],
+                        "project": rec.get("project"),
                         "app": rec.get("app"),
                         "type": rec.get("type"),
                         "version_count": len(rec.get("versions") or []),

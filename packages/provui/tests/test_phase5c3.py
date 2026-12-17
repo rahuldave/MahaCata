@@ -829,7 +829,7 @@ def test_r2_mf2_enqueue_sweep_broker_before_confinement(tmp_path: Path, env5c3: 
     )
     assert r3.status_code == 403, r3.text
 
-    # 4. Granted unrooted agent -> 400 confinement rejection
+    # 4. Granted unrooted agent -> 403 confinement rejection
     r4 = client.post(
         "/api/v1/evals/sweeps",
         json={
@@ -840,9 +840,9 @@ def test_r2_mf2_enqueue_sweep_broker_before_confinement(tmp_path: Path, env5c3: 
             }
         },
     )
-    assert r4.status_code == 400, r4.text
+    assert r4.status_code == 403, r4.text
 
-    # 5. Granted unrooted project (no experiment) -> 400 confinement rejection before read_project
+    # 5. Granted unrooted project (no experiment) -> 403 confinement rejection before read_project
     r5 = client.post(
         "/api/v1/evals/sweeps",
         json={
@@ -854,9 +854,9 @@ def test_r2_mf2_enqueue_sweep_broker_before_confinement(tmp_path: Path, env5c3: 
             }
         },
     )
-    assert r5.status_code == 400, r5.text
+    assert r5.status_code == 403, r5.text
 
-    # 5b. Granted unrooted model (no agent) -> passes broker, caught by _assert_sweep_confined (400)
+    # 5b. Granted unrooted model (no agent) -> passes broker, caught by _assert_sweep_confined (403)
     r5b = client.post(
         "/api/v1/evals/sweeps",
         json={
@@ -867,7 +867,7 @@ def test_r2_mf2_enqueue_sweep_broker_before_confinement(tmp_path: Path, env5c3: 
             }
         },
     )
-    assert r5b.status_code == 400, r5b.text
+    assert r5b.status_code == 403, r5b.text
 
     # 6. Granted agent on confined store referencing DENIED transitive model -> 403 on enqueue_sweep!
     broker_m = _SelectiveDenyBroker([("catalog.read", "model://acme/eval/dev/openai/gpt-4o-mini")])
@@ -1879,7 +1879,7 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
             }
         },
     )
-    assert r_unr.status_code == 400
+    assert r_unr.status_code == 403
     monkeypatch.setattr(eval_mod, "_expand_agent_manifest_uris", lambda *_a, **_k: ["file:///etc/passwd"])
     r_unr2 = c.post(
         "/api/v1/evals/lint",
@@ -1891,7 +1891,7 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
             }
         },
     )
-    assert r_unr2.status_code == 400
+    assert r_unr2.status_code == 403
     monkeypatch.undo()
 
     # R4-MF-1 & R4-MF-2: Rooted LocalStore host paths are scrubbed from /evals/lint issues and /evals/assets errors!

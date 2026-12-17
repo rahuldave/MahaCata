@@ -471,5 +471,5 @@ What a bucket commit does not give:
 - **Hooks:** [access-notes.md](access-notes.md) gives the design of hooks, catalog entries and a file API, and the plan of pull requests.
 - **Built milestones (recorded here for history):**
   - Catalog logical schemes (`project://`, `app://`, `experiment://`, `model://`, `agent://`, `prompt://`, `skill://`, `answer://`, `profile://`, `code+pkg://`, `mcp://`, `run://`) and catalog-first `run://` bundle reading are built. See [Nouns and URIs](nouns-and-uris.md).
-  - `CatalogFileSystem` (`provcat.fs`) `fs.pin()`, `fs.commit()`, `with fs.transaction(commit_folder=...):`, `fs.sync_readonly()` and recursive `get`, `put`, `copy` and `rm` are built.
-  - Rooted `file` stores (`versioned: true`, the default) support local `.provcat/` commits and `?at=commit:<sha256>` pins, while unrooted (or `versioned: false`) `file` stores stay unversioned and are refused in `strict` mode.
+  - `CatalogFileSystem` (`provcat.fs`) `fs.pin()`, `fs.commit()`, `with fs.transaction(commit_folder=..., message=...):`, `fs.sync_readonly()` and recursive `get`, `put`, `copy` and `rm` are built.
+  - Rooted `file` stores (`versioned: true`, the default) support local `.provcat/` commits and `?at=commit:<sha256>` pins, while unrooted (or `versioned: false`) `file` stores stay unversioned and are refused in `strict` mode (`ModelResolver._check_strict_pin()` also requires an explicit `?at=commit:` or `?at=version:` pin in `strict` mode).

@@ -64,6 +64,27 @@ _TOUR_EXPERIMENTS: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _rmtree_readonly(path: Path) -> None:
+    """Remove a directory tree that may contain read-only (0555/0444) staged run inputs without following symlinks."""
+    if path.is_symlink():
+        path.unlink()
+        return
+    for root_dir, dir_names, file_names in os.walk(path, followlinks=False):
+        root_p = Path(root_dir)
+        if root_p.is_symlink():  # pragma: no cover - defensive guard
+            continue
+        os.chmod(root_p, 0o700)
+        for d in dir_names:
+            dp = root_p / d
+            if not dp.is_symlink():
+                os.chmod(dp, 0o700)
+        for f in file_names:
+            fp = root_p / f
+            if not fp.is_symlink():
+                os.chmod(fp, 0o600)
+    shutil.rmtree(path)
+
+
 def _ensure_versioned_bucket(client: Any, bucket: str) -> None:
     """Create a versioned S3 bucket if missing and enable object versioning."""
     existing = {b["Name"] for b in client.list_buckets().get("Buckets", [])}
@@ -154,6 +175,9 @@ def seed_demo(
 
         cache_root = root / "cache"
         runs_root = root / "runs"
+        if runs_root.is_symlink() or runs_root.exists():
+            _rmtree_readonly(runs_root)
+        runs_root.mkdir(parents=True, exist_ok=True)
         local_notes_dir = root / "local_notes"
         if local_notes_dir.exists():
             shutil.rmtree(local_notes_dir)
@@ -968,7 +992,10 @@ def seed_demo(
                     pairwise_created += 1
 
             # Verify every workbench run AFTER assessments and pairwise votes are written!
-            for rid in [*sweep_rids, alt_outcome.run_id]:
+            wb_verify_rids = [*sweep_rids, alt_outcome.run_id]
+            if sweep_res.dag_run_id:
+                wb_verify_rids.append(sweep_res.dag_run_id)
+            for rid in wb_verify_rids:
                 chk = verify_run(runs_root / rid, catalog=cat, store=store, require_bundle=True)
                 if not chk.ok:  # pragma: no cover - defensive verification guard
                     raise ProvuiError(f"workbench run {rid} failed verification: {chk.problems}")
@@ -1401,7 +1428,10 @@ def seed_demo(
                     )
                     pairwise_created += 1
 
-            for rid in tut_rids:
+            tut_verify_rids = list(tut_rids)
+            if tut_res.dag_run_id:
+                tut_verify_rids.append(tut_res.dag_run_id)
+            for rid in tut_verify_rids:
                 chk = verify_run(runs_root / rid, catalog=cat, store=store, require_bundle=True)
                 if not chk.ok:  # pragma: no cover - defensive verification guard
                     raise ProvuiError(f"tutorial run {rid} failed verification: {chk.problems}")

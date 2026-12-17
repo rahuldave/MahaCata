@@ -34,7 +34,6 @@ from provui.evidence_api import (
     _decode_utf8_preview,
     _event_output_rel_path,
     _extract_telemetry_governance,
-    _parse_iso_ms,
     _redact_mlflow_tracking_uri,
     _redact_policy_source,
     _request_output_rel_path,
@@ -64,12 +63,6 @@ def _make_auth(tmp_path: Path) -> tuple[PasswordFileAuthProvider, dict[str, str]
 
 
 def test_evidence_helpers_and_mlflow_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Timestamp parsing helpers
-    assert _parse_iso_ms(None) is None
-    assert _parse_iso_ms("") is None
-    assert _parse_iso_ms("not-a-timestamp") is None
-    assert _parse_iso_ms("2026-12-06T00:00:00Z") is not None
-
     # Output path normalization & symlink confinement helpers (preserves genuine output/ subfolder!)
     assert _request_output_rel_path(None) is None
     assert _request_output_rel_path("/output/response.txt") == "response.txt"

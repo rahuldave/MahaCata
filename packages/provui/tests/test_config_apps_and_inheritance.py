@@ -747,7 +747,7 @@ def test_mf3_mf5_mf6_readonly_redaction_experiment_rbac_and_judge_exclusion(
         assert r_unr_run.status_code == 403
         assert "unrooted" in r_unr_run.json()["detail"].lower()
         r_unr_sw = c_unrooted.post("/api/v1/evals/sweeps", json=bare_sweep_body)
-        assert r_unr_sw.status_code == 400
+        assert r_unr_sw.status_code == 403
 
         # R2 MF-2: Denied model URI on unrooted experiment hits broker FIRST (not confinement).
         denied_model = "model://acme/risk/dev/openai/secret"

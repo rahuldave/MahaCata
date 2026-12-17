@@ -289,7 +289,7 @@ provcat, provrun and provevi are each a library first. Each command line program
 
 For provevi this means:
 
-- **The receiver is a context manager,** for example `with provevi.receiver(store, run) as endpoint:`. An orchestrator that already runs a collector can skip it and pass its own span exporter.
+- **Run writers and telemetry hooks are explicit objects,** for example `store.open_run(run_id, folder)` and an in-process OpenTelemetry span filter on the caller's tracer provider rather than a hidden global receiver. An orchestrator that already runs a collector can attach its own span exporter alongside `TelemetryPolicy`.
 - **The store is an object the caller passes in,** never a global. Two stores can be open in one process.
 - **Every command is a function first.** The `prove` subcommands call library functions that return data (`list_runs`, `read_events`, `verify`, `verify_run`, `replay`, and `copy_run` in `provevi.mlflow_copy`, while `build_span_waterfall` backs `provui`), and the command prints them.
 

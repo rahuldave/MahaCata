@@ -13,7 +13,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
-from provcat import Catalog
+from provcat import Catalog, StoreError
 from provevi import SqliteStore
 from provrun import AgentSpec, InputSpec, RunOutcome, run_agent
 from provrun.executors import RunExecutor
@@ -58,7 +58,15 @@ def _normalize_csv_rows(text: str, max_rows: int | None) -> tuple[list[str], lis
         return [], []
     base_headers = [h for h in (reader.fieldnames or []) if h is not None]
     max_extra = max((len(r.get(None) or []) for r in raw_rows), default=0)
-    extra_headers = [f"extra_{i + 1}" for i in range(max_extra)]
+    used_headers = set(base_headers)
+    extra_headers: list[str] = []
+    next_extra = 1
+    while len(extra_headers) < max_extra:
+        cand = f"extra_{next_extra}"
+        next_extra += 1
+        if cand not in used_headers:
+            used_headers.add(cand)
+            extra_headers.append(cand)
     headers = [*base_headers, *extra_headers]
     normalized: list[dict[str, str]] = []
     for raw in raw_rows:
@@ -140,8 +148,17 @@ class CsvRetrieverExecutor(RunExecutor):
         self.mock_response = mock_response
 
     async def execute(self) -> RunOutcome:
-        """Read and format the CSV from provcat, then invoke run_agent() with the staged URI."""
-        raw_text = self.catalog.read(self.csv_uri).decode("utf-8-sig", errors="replace")
+        """Pin, read and format the CSV from provcat, then invoke run_agent() with the pinned URI."""
+        target_uri = self.csv_uri
+        try:
+            pinned = self.catalog.pin(self.csv_uri)
+        except StoreError:
+            target_uri = self.csv_uri
+        else:
+            sel = str(pinned).partition("?")[2]
+            base_uri = self.csv_uri.partition("?")[0]
+            target_uri = f"{base_uri}?{sel}" if sel else self.csv_uri
+        raw_text = self.catalog.read(target_uri).decode("utf-8-sig", errors="replace")
         formatted = format_csv_text(raw_text, fmt=self.fmt, max_rows=self.max_rows)
         full_prompt = f"## Retrieved CSV Data ({self.fmt})\n\n{formatted}\n\n## Question\n\n{self.prompt}"
         settings: dict[str, Any] = {}
@@ -153,7 +170,7 @@ class CsvRetrieverExecutor(RunExecutor):
             model=self.model,
             instructions=self.instructions,
             prompt=full_prompt,
-            inputs=(InputSpec(self.csv_uri),),
+            inputs=(InputSpec(target_uri),),
             settings=settings,
         )
         return await run_agent(

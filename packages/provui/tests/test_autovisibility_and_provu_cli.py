@@ -1688,7 +1688,7 @@ async def test_profile_pin_validation_unrooted_and_saved_filters_provcat(
             json={"sweep": base_sweep, "profile_pin": "profile://acme/finance/dev/p1?at=commit:abc"},
             headers=headers,
         )
-        assert r_sw_unrooted.status_code == 400
+        assert r_sw_unrooted.status_code == 403
 
         # eval_api.py: saved-filters skips .provcat silently
         r_sf = await client.get(

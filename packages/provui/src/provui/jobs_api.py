@@ -7,6 +7,7 @@ import dataclasses
 import difflib
 import json
 import re
+import time
 from collections.abc import AsyncIterator, Iterable, Mapping
 from typing import Any
 
@@ -607,6 +608,9 @@ def _run_output_artifacts(store: QueryableEvidenceStore | None, run_id: str) -> 
     return out
 
 
+_SSE_KEEPALIVE_INTERVAL_S = 15.0
+
+
 async def _tail_execution_sse(
     request: Request,
     supervisor: JobSupervisor,
@@ -623,6 +627,8 @@ async def _tail_execution_sse(
     byte_offset = 0
     pending = ""
     done_seen = False
+    last_emit = time.monotonic()
+    keepalive_interval = _SSE_KEEPALIVE_INTERVAL_S
 
     while True:
         if await request.is_disconnected():
@@ -667,6 +673,7 @@ async def _tail_execution_sse(
                         continue
                     if n is not None:
                         last_n = n
+                    last_emit = time.monotonic()
                     yield _sse_frame(filtered)
                     if filtered.get("type") == "done":
                         return
@@ -686,6 +693,10 @@ async def _tail_execution_sse(
                         synth["artifacts"] = arts
             yield _sse_frame(synth)
             return
+        now = time.monotonic()
+        if now - last_emit >= keepalive_interval:
+            last_emit = now
+            yield ": keepalive\n\n"
         await asyncio.sleep(0.05)
 
 
@@ -1028,8 +1039,9 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if rf.settings.store is not None:
             raise HTTPException(status_code=400, detail="run.store cannot be overridden via the web API")
 
-        # Validate mock_response compatibility and merge it into rf.agent.settings before preflight.
-        if payload.mock_response is not None:
+        # Validate mock_response compatibility (both top-level and embedded in agent.settings) before preflight.
+        has_embedded_mock = rf.agent.settings.get("mock_response") is not None
+        if payload.mock_response is not None or has_embedded_mock:
             if rf.agent.backend != "litellm" or rf.agent.tools or rf.agent.mcp_servers or rf.agent.provcat_ro_prefixes:
                 raise HTTPException(
                     status_code=400,
@@ -1038,6 +1050,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                         "mcp_servers or provcat_ro_prefixes"
                     ),
                 )
+        if payload.mock_response is not None:
             rf = dataclasses.replace(
                 rf,
                 agent=dataclasses.replace(
@@ -1294,7 +1307,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             rec = sup.enqueue_run(
                 actor=principal.actor,
                 run_file_dict=rf_dict,
-                project_uri=rf.project,
+                project_uri=rf.project or derived_project,
                 app_uri=rf.app,
                 experiment_uri=rf.experiment or inherited_exp,
                 parent_run=parent_run,

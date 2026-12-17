@@ -36,6 +36,8 @@ function shortName(uri: string): string {
 }
 
 function compatLabel(basis: string): string {
+  if (basis === "same_project_and_type") return "Compatible (same project & type)";
+  if (basis === "same_project") return "Compatible (same project)";
   if (basis === "same_app_and_type") return "Compatible (same app & type)";
   if (basis === "same_app") return "Compatible (same app)";
   if (basis === "same_type") return "Compatible (same type)";
@@ -300,7 +302,9 @@ export function ExperimentsView({
         {comparison && (
           <>
             <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-              {comparison.experiments.map((exp) => (
+              {comparison.experiments.map((exp) => {
+                const owner = exp.project || exp.app;
+                return (
                 <div key={exp.uri} className="rounded-xl border border-slate-800 bg-slate-900 p-4 text-xs">
                   <button
                     type="button"
@@ -311,13 +315,13 @@ export function ExperimentsView({
                   </button>
                   <p className="mt-1 break-all font-mono text-[11px] text-slate-400">{exp.uri}</p>
                   <div className="mt-2 flex flex-wrap gap-1.5 text-[11px]">
-                    {exp.app ? (
+                    {owner ? (
                       <button
                         type="button"
-                        onClick={() => onNavigate(appUriToPath(exp.app!))}
+                        onClick={() => onNavigate(appUriToPath(owner))}
                         className="rounded bg-indigo-950/80 px-1.5 py-0.5 text-indigo-300 hover:underline"
                       >
-                        app: {shortName(exp.app)}
+                        {owner.startsWith("project://") ? "project" : "app"}: {shortName(owner)}
                       </button>
                     ) : (
                       <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-400">standalone</span>
@@ -330,7 +334,8 @@ export function ExperimentsView({
                     </span>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
 
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
@@ -417,13 +422,14 @@ export function ExperimentsView({
                     type: {exp.type}
                   </button>
                 )}
-                {exp.app ? (
+                {exp.project || exp.app ? (
                   <button
                     type="button"
-                    onClick={() => onNavigate(appUriToPath(exp.app!))}
+                    onClick={() => onNavigate(appUriToPath((exp.project || exp.app)!))}
                     className="rounded border border-emerald-800 bg-emerald-950/50 px-2 py-0.5 text-emerald-300 hover:bg-emerald-900/60"
                   >
-                    App: {shortName(exp.app)}
+                    {(exp.project || exp.app)!.startsWith("project://") ? "Project" : "App"}:{" "}
+                    {shortName((exp.project || exp.app)!)}
                   </button>
                 ) : (
                   <span className="rounded bg-slate-800/80 px-2 py-0.5 text-slate-400">Standalone experiment</span>
@@ -466,7 +472,7 @@ export function ExperimentsView({
                       setExpUriForm(exp.uri);
                       setExpKindForm((exp.manifest?.kind as "agent-eval" | "ml") || "agent-eval");
                       setExpDescForm(exp.manifest?.description || "");
-                      setExpAppForm(exp.app || "");
+                      setExpAppForm(exp.project || exp.app || "");
                       setExpTypeForm(exp.type || "");
                       setExpInputsForm((exp.manifest?.inputs ?? []).join("\n"));
                       setExpMetricsForm((exp.manifest?.metrics ?? []).join(", "));
@@ -517,8 +523,8 @@ export function ExperimentsView({
               <RunLauncher
                 initial={{
                   experiment: exp.uri,
-                  project: exp.app?.startsWith("project://") ? exp.app : undefined,
-                  app: exp.app?.startsWith("app://") ? exp.app : undefined,
+                  project: (exp.project || exp.app)?.startsWith("project://") ? (exp.project || exp.app)! : undefined,
+                  app: (exp.app)?.startsWith("app://") ? exp.app : undefined,
                   inputs: exp.manifest?.inputs ?? [],
                 }}
                 defaultOrg={defaultOrg}
@@ -618,7 +624,9 @@ export function ExperimentsView({
                           {shortName(other.uri)}
                         </button>
                         <p className="truncate font-mono text-[11px] text-slate-400">
-                          {other.app ? `app: ${shortName(other.app)}` : "standalone"}
+                          {other.project || other.app
+                            ? `${(other.project || other.app)!.startsWith("project://") ? "project" : "app"}: ${shortName((other.project || other.app)!)}`
+                            : "standalone"}
                           {other.type ? ` · type: ${other.type}` : ""} &middot; {other.runs} run
                           {other.runs === 1 ? "" : "s"}
                         </p>
@@ -698,6 +706,7 @@ export function ExperimentsView({
     if (!q) return true;
     return (
       e.uri.toLowerCase().includes(q) ||
+      (e.project || "").toLowerCase().includes(q) ||
       (e.app || "").toLowerCase().includes(q) ||
       (e.type || "").toLowerCase().includes(q)
     );

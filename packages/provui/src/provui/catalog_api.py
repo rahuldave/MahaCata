@@ -2302,6 +2302,13 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         """Inspect one cataloged project (or legacy app) from provcat configuration."""
         source: ConfigSource = request.app.state.catalog_source
         broker: PermissionBroker = request.app.state.broker
+        # Check the canonical project:// URI before reading source to avoid a 403-vs-404 existence oracle.
+        canon_req = _canonical_uri_str(uri)
+        if canon_req.startswith("app://"):
+            alt_proj = f"project://{canon_req.removeprefix('app://')}"
+            pre_alt = broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=alt_proj))
+            if not pre_alt.granted:
+                raise AccessForbiddenError(pre_alt)
         with _domain_errors(source=source):
             try:
                 rec = read_project(source, uri, tenant=tenant)
@@ -2309,7 +2316,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 if "no project " in str(exc):
                     raise HTTPException(status_code=404, detail=str(exc)) from None
                 raise
-        if rec.uri != _canonical_uri_str(uri):
+        if rec.uri != canon_req:
             alt_grant = broker.decide_action(
                 ActionRequest(principal=principal, action="catalog.read", resource=rec.uri)
             )
@@ -2330,7 +2337,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             _, label = _source_display(source)
             raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
         _reject_interpolations(payload.model_dump(), "project")
-        with request.app.state.config_lock, _domain_errors(source=source):
+        with request.app.state.config_lock, source.locked(), _domain_errors(source=source):
             manifest = ProjectManifest(
                 kind=payload.kind,
                 description=payload.description,
@@ -2358,7 +2365,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if not _is_writable_source(source):
             _, label = _source_display(source)
             raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
-        with request.app.state.config_lock, _domain_errors(source=source):
+        with request.app.state.config_lock, source.locked(), _domain_errors(source=source):
             try:
                 deleted = delete_project(source, uri, tenant=tenant)
             except ProveviError as exc:
@@ -2455,9 +2462,13 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if isinstance(source, EmptyConfig):
             return {"configured": False, "apps": [], "grant_id": grant.id}
         broker: PermissionBroker = request.app.state.broker
+        clean_proj_filter: str | None = None
+        if project_uri is not None and project_uri.strip():
+            clean_proj_filter = _strict_selectorless_uri(project_uri, schemes=("project",), label="project_uri")
         with _domain_errors(source=source):
             cat, _ = _open_catalog(request, principal)
-            records = list_config_apps(cat, project=project_uri or None, status=status or None)
+        with _domain_errors(cat=cat, source=source):
+            records = list_config_apps(cat, project=clean_proj_filter, status=status or None)
         allowed = [
             rec.as_dict()
             for rec in records
@@ -2661,11 +2672,12 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         prof_base: str | None = None
         if payload.profile_uri:
             prof_base = _strict_selectorless_uri(payload.profile_uri, schemes=("profile",), label="profile_uri")
-            prof_grant = broker.decide_action(
-                ActionRequest(principal=principal, action="catalog.read", resource=prof_base)
-            )
-            if not prof_grant.granted:
-                raise AccessForbiddenError(prof_grant)
+            for prof_res in (prof_base, f"{prof_base}/profile.yaml"):
+                prof_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.read", resource=prof_res)
+                )
+                if not prof_grant.granted:
+                    raise AccessForbiddenError(prof_grant)
         clean_profile_pin: str | None = None
         if payload.profile_pin:
             try:
@@ -2677,13 +2689,16 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             if not parsed_pin.authority or not parsed_pin.segments:
                 raise HTTPException(status_code=400, detail="profile_pin must include an org and name")
             pin_base = str(parsed_pin.with_selector(None)).rstrip("/")
-            if prof_base is not None and pin_base != prof_base:
+            for pin_res in (pin_base, f"{pin_base}/profile.yaml"):
+                pin_grant = broker.decide_action(
+                    ActionRequest(principal=principal, action="catalog.read", resource=pin_res)
+                )
+                if not pin_grant.granted:
+                    raise AccessForbiddenError(pin_grant)
+            if prof_base is None:
+                raise HTTPException(status_code=400, detail="profile_pin requires profile_uri")
+            if pin_base != prof_base:
                 raise HTTPException(status_code=400, detail="profile_pin does not match profile_uri")
-            pin_grant = broker.decide_action(
-                ActionRequest(principal=principal, action="catalog.read", resource=pin_base)
-            )
-            if not pin_grant.granted:
-                raise AccessForbiddenError(pin_grant)
             clean_profile_pin = str(parsed_pin)
         for exp_raw in (
             ([payload.default_experiment] if payload.default_experiment else [])
@@ -2696,7 +2711,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             )
             if not exp_grant.granted:
                 raise AccessForbiddenError(exp_grant)
-        with request.app.state.config_lock, _domain_errors(source=source):
+        with request.app.state.config_lock, source.locked(), _domain_errors(source=source):
             manifest = AppManifest(
                 name=payload.name,
                 description=payload.description,
@@ -2740,7 +2755,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             )
             if not del_grant.granted:
                 raise AccessForbiddenError(del_grant)
-        with request.app.state.config_lock, _domain_errors(source=source):
+        with request.app.state.config_lock, source.locked(), _domain_errors(source=source):
             try:
                 if not _is_writable_source(source):
                     read_app(source, canon_app, tenant=tenant)
@@ -2915,19 +2930,21 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             _, file_store = _assert_safe_store(cat, file_with_sel)
             fs = cat.fs(register=False)
             try:
-                with fs.open(file_with_sel, "rb") as fh:
+                pinned_uri = fs.pin(file_with_sel)
+            except Exception:
+                pinned_uri = file_with_sel
+            if fs.isdir(pinned_uri):
+                raise HTTPException(status_code=404, detail=f"no model manifest at {folder_uri}: path is a directory")
+            try:
+                with fs.open(pinned_uri, "rb") as fh:
                     raw_bytes = fh.read()
-            except (FileNotFoundError, NotFound) as exc:
+            except (FileNotFoundError, IsADirectoryError, NotFound) as exc:
                 raise HTTPException(
                     status_code=404,
                     detail=_scrub_local_roots(
                         f"no model manifest at {folder_uri}: {exc}", _local_store_roots(cat=cat, source=source)
                     ),
                 ) from None
-            try:
-                pinned_uri = fs.pin(file_with_sel)
-            except Exception:
-                pinned_uri = file_with_sel
 
         raw_yaml = raw_bytes.decode("utf-8", errors="replace")
         digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -3156,19 +3173,21 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             _, file_store = _assert_safe_store(cat, file_with_sel)
             fs = cat.fs(register=False)
             try:
-                with fs.open(file_with_sel, "rb") as fh:
+                pinned_uri = fs.pin(file_with_sel)
+            except Exception:
+                pinned_uri = file_with_sel
+            if fs.isdir(pinned_uri):
+                raise HTTPException(status_code=404, detail=f"no agent manifest at {folder_uri}: path is a directory")
+            try:
+                with fs.open(pinned_uri, "rb") as fh:
                     raw_bytes = fh.read()
-            except (FileNotFoundError, NotFound) as exc:
+            except (FileNotFoundError, IsADirectoryError, NotFound) as exc:
                 raise HTTPException(
                     status_code=404,
                     detail=_scrub_local_roots(
                         f"no agent manifest at {folder_uri}: {exc}", _local_store_roots(cat=cat, source=source)
                     ),
                 ) from None
-            try:
-                pinned_uri = fs.pin(file_with_sel)
-            except Exception:
-                pinned_uri = file_with_sel
 
         raw_yaml = raw_bytes.decode("utf-8", errors="replace")
         digest = hashlib.sha256(raw_bytes).hexdigest()
@@ -3379,8 +3398,9 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             folder_uri = item["uri"]
             file_uri = item["file_uri"]
             checks = [folder_uri, file_uri]
-            if item.get("parent_uri"):
-                checks.append(str(item["parent_uri"]))
+            raw_parent = item.get("parent_uri")
+            if raw_parent and not str(raw_parent).endswith("://"):
+                checks.append(str(raw_parent))
             if not all(
                 broker.decide_action(ActionRequest(principal=principal, action="catalog.read", resource=r)).granted
                 for r in checks

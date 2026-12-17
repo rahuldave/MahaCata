@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -98,6 +99,7 @@ class AppConfig:
     repo_root: Path | None = None  # Optional repository root containing allowlisted tours/*/run.sh
     mlflow_tracking_uri: str | None = None  # Optional server-approved MLflow tracking URI
     mlflow_level: str = "usage"  # Maximum telemetry visibility level for MLflow copies
+    orchestrator: str = "local_process"  # Orchestrator driver name ("local_process")
 
     @classmethod
     def from_env(
@@ -155,6 +157,12 @@ class AppConfig:
         mlflow_level = env.get("PROVUI_MLFLOW_LEVEL", "usage").strip() or "usage"
         if mlflow_level not in LEVELS:
             raise ConfigError(f"PROVUI_MLFLOW_LEVEL must be one of {', '.join(LEVELS)}, got {mlflow_level!r}")
+        orch_name = env.get("PROVUI_ORCHESTRATOR", "local_process").strip() or "local_process"
+        if orch_name != "local_process":
+            raise ConfigError(
+                f"PROVUI_ORCHESTRATOR must be 'local_process' (use per-run runtime='single_container' for Docker), "
+                f"got {orch_name!r}"
+            )
         if mlflow_uri is not None:
             try:
                 _build_mlflow_policy(mlflow_uri, mlflow_level)
@@ -181,6 +189,7 @@ class AppConfig:
             repo_root=Path(repo_raw) if repo_raw else None,
             mlflow_tracking_uri=mlflow_uri,
             mlflow_level=mlflow_level,
+            orchestrator=orch_name,
         )
 
 
@@ -371,8 +380,12 @@ def _detect_repo_root(explicit: Path | None) -> Path | None:
     return None
 
 
-def _build_job_supervisor(cfg: AppConfig) -> JobSupervisor | None:
-    """Create a JobSupervisor backed directly by provrun ExecutionStore and LocalProcessOrchestrator."""
+def _build_job_supervisor(
+    cfg: AppConfig,
+    *,
+    orchestrator_factory: Any = None,
+) -> JobSupervisor | None:
+    """Create a JobSupervisor backed by provrun ExecutionStore and the configured Orchestrator."""
     exec_db = cfg.executions_db
     if exec_db is None and cfg.evidence_db is not None:
         exec_db = default_executions_db(cfg.evidence_db, environ={})
@@ -384,9 +397,13 @@ def _build_job_supervisor(cfg: AppConfig) -> JobSupervisor | None:
 
     exec_store = SqliteExecutionStore(exec_db)
     work_dir = exec_store.storage_dir() / "executions_work"
-    orchestrator = LocalProcessOrchestrator(
-        exec_store, work_dir=work_dir / "cli", secrets_manager=default_secrets_manager()
-    )
+    secrets_mgr = default_secrets_manager()
+    if orchestrator_factory is not None:
+        orchestrator = orchestrator_factory(exec_store, work_dir, secrets_mgr)
+    elif cfg.orchestrator == "local_process":
+        orchestrator = LocalProcessOrchestrator(exec_store, work_dir=work_dir / "cli", secrets_manager=secrets_mgr)
+    else:
+        raise ConfigError(f"unsupported orchestrator {cfg.orchestrator!r}")
     return JobSupervisor(
         exec_store,
         work_dir=work_dir,
