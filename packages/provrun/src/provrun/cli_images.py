@@ -51,6 +51,7 @@ from .image_resolver import (
     ImageResolver,
     ResolvedImageContext,
     _docker_inspect_json,
+    _isolated_docker_inspect_env,
     _resolve_remote_digest_via_docker,
     _safe_registry_config,
     _sanitized_host_env,
@@ -92,6 +93,7 @@ def _resolve_registry_digest(
     policy: ProfilePolicy | None = None,
     secrets_manager: SecretsManager | None = None,
     docker_bin: str | None = None,
+    ambient_credentials_allowed: bool | None = None,
 ) -> str:
     """Resolve the current OCI manifest ``sha256:`` digest for ``raw_ref`` via host ``SecretsManager``."""
     reg_host = resolve_registry_host(raw_ref)
@@ -100,7 +102,11 @@ def _resolve_registry_digest(
     eff_cred_ref = credential_ref or (
         reg_cfg.get("credential_ref") if isinstance(reg_cfg.get("credential_ref"), str) else None
     )
-    ambient_ok = (mode != "strict") if policy is None else policy.ambient_credentials_allowed
+    ambient_ok = (
+        ambient_credentials_allowed
+        if ambient_credentials_allowed is not None
+        else ((mode != "strict") if policy is None else policy.ambient_credentials_allowed)
+    )
     sm = secrets_manager or (default_secrets_manager() if eff_cred_ref else None)
     resolver = ImageResolver(docker_bin=docker_bin)
     binary = resolver._docker()
@@ -134,10 +140,12 @@ def _inspect_local_daemon_image(
     local_ref: str,
     *,
     docker_bin: str | None = None,
+    ambient_credentials_allowed: bool = True,
 ) -> tuple[str, str | None]:
     """Inspect ``local_ref`` in the local Docker daemon and return ``(image_id, optional_digest)``."""
     binary = ImageResolver(docker_bin=docker_bin)._docker()
-    info = _docker_inspect_json(binary, local_ref)
+    with _isolated_docker_inspect_env(ambient_credentials_allowed=ambient_credentials_allowed) as inspect_env:
+        info = _docker_inspect_json(binary, local_ref, env=inspect_env)
     if info is None:
         raise ProvrunError(f"local Docker image {local_ref!r} not found in daemon")
     image_id = str(info.get("Id") or "").strip()
@@ -360,8 +368,10 @@ def _cmd_images_register(args: argparse.Namespace) -> int:
     )
 
     if args.from_local:
-        if eff_mode == "strict":
-            raise RunSettingError(f"strict mode forbids registering local_daemon image {parsed_uri.folder_uri!r}")
+        if eff_mode == "strict" or parsed_uri.env != "dev":
+            raise RunSettingError(
+                f"non-dev/strict mode forbids registering local_daemon image {parsed_uri.folder_uri!r}"
+            )
         if args.mirror:
             raise RunSettingError("--mirror cannot be combined with --from-local")
         if args.credential_ref:
@@ -566,6 +576,10 @@ def _cmd_images_refresh(args: argparse.Namespace) -> int:
     _check_optional_profile(catalog, policy_obj, existing, org=parsed_uri.org, env=parsed_uri.env, mode=eff_mode)
 
     if existing.source.kind == "local_daemon":
+        if eff_mode == "strict" or parsed_uri.env != "dev":
+            raise RunSettingError(
+                f"non-dev/strict mode forbids refreshing local_daemon image {parsed_uri.folder_uri!r}"
+            )
         new_id, new_digest = _inspect_local_daemon_image(existing.source.ref)
         changed = (new_id != existing.image_id) or (new_digest is not None and new_digest != existing.digest)
         updated = replace(existing, image_id=new_id, digest=new_digest or existing.digest)
@@ -797,6 +811,7 @@ def materialize_host_image(
     allow: Sequence[str] = (),  # Extra broker allowlist entries
     secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager (defaults to default_secrets_manager)
     docker_bin: str | None = None,  # Optional explicit docker CLI path
+    ambient_credentials_allowed: bool | None = None,  # Optional override for ambient DOCKER_CONFIG/env passthrough
 ) -> ResolvedImageContext:  # Host-verified ResolvedImageContext ready for isolated worker payload
     """Authorize and materialize one container image on the host, revoking any registry lease before returning."""
     eff_sm = secrets_manager or default_secrets_manager()
@@ -847,6 +862,7 @@ def materialize_host_image(
             effective_user=eff_user,
             effective_attestation=eff_att,
             tenant=org,
+            ambient_credentials_allowed=ambient_credentials_allowed,
         )
     finally:
         if lease is not None:
@@ -863,6 +879,7 @@ def materialize_isolated_sweep_images(
     code_dir: str | Path | None = None,  # Optional dev-only local code directory
     secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager
     docker_bin: str | None = None,  # Optional explicit docker CLI path
+    ambient_credentials_allowed: bool | None = None,  # Optional override for ambient DOCKER_CONFIG/env passthrough
 ) -> dict[str, dict[str, Any]]:  # Mapping setup_name -> ResolvedImageContext.to_dict()
     """Materialize every container image needed by an isolated sweep on the host before spawning the worker."""
     if not setup_images:
@@ -919,6 +936,7 @@ def materialize_isolated_sweep_images(
                 allow=spec.settings.allow,
                 secrets_manager=eff_sm,
                 docker_bin=docker_bin,
+                ambient_credentials_allowed=ambient_credentials_allowed,
             )
             cache[cache_key] = ctx
         out[setup_name] = ctx.to_dict()

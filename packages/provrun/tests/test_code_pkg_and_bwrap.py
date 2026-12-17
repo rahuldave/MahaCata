@@ -1989,8 +1989,8 @@ def test_runner_cli_and_provui_confinement_for_code_pkg(tmp_path: Path) -> None:
         finally:
             ui_app.state.broker = orig_broker
 
-        # Sweeps & sweep lint reject code+pkg:// via settings['code_pkg'], model, or transitive agent:// (400),
-        # and still enforce PermissionBroker (403) before revealing layout.
+        # Sweeps & sweep lint now accept authorized, confined code+pkg:// via settings['code_pkg'],
+        # model, or transitive agent://, while enforcing PermissionBroker (403) on code+pkg:// and source URIs.
         from provrun.models import write_agent
 
         write_agent(
@@ -2003,7 +2003,7 @@ def test_runner_cli_and_provui_confinement_for_code_pkg(tmp_path: Path) -> None:
             },
             message="seed agent pointing to code+pkg",
         )
-        for bad_sweep_setup in (
+        for ok_sweep_setup in (
             {
                 "name": "s1",
                 "backend": "workflow",
@@ -2011,22 +2011,42 @@ def test_runner_cli_and_provui_confinement_for_code_pkg(tmp_path: Path) -> None:
                 "settings": {"code_pkg": "code+pkg://acme/demo/dev/echo-worker"},
             },
             {"name": "s2", "backend": "workflow", "model": "code+pkg://acme/demo/dev/echo-worker"},
-            {"name": "s3", "agent": "agent://acme/demo/dev/code-ag"},
+            {"name": "s3", "backend": "workflow", "agent": "agent://acme/demo/dev/code-ag"},
         ):
             sweep_body = {
                 "experiment": "experiment://acme/demo/dev/default/default",
                 "run": {"org": "acme", "domain": "demo", "env": "dev", "actor": "alice"},
-                "setups": [bad_sweep_setup],
+                "setups": [ok_sweep_setup],
                 "questions": [{"id": "q1", "prompt": "hi"}],
             }
-            r_sw = client.post("/api/v1/evals/sweeps", headers=auth_headers, json={"sweep": sweep_body})
-            assert r_sw.status_code == 400 and "code+pkg://" in r_sw.text, r_sw.text
             r_lint = client.post(
                 "/api/v1/evals/lint",
                 headers=auth_headers,
                 json={"sweep_yaml": yaml.safe_dump(sweep_body, sort_keys=False)},
             )
-            assert r_lint.status_code == 400 and "code+pkg://" in r_lint.text, r_lint.text
+            assert r_lint.status_code == 200 and r_lint.json()["ok"] is True, r_lint.text
+            r_sw = client.post("/api/v1/evals/sweeps", headers=auth_headers, json={"sweep": sweep_body})
+            assert r_sw.status_code == 202, r_sw.text
+
+        # Cross-org code+pkg:// source is still rejected with 403 on sweeps and sweep lint.
+        cross_sweep = {
+            "experiment": "experiment://acme/demo/dev/default/default",
+            "run": {"org": "acme", "domain": "demo", "env": "dev", "actor": "alice"},
+            "setups": [{"name": "cross", "backend": "workflow", "model": "code+pkg://acme/demo/dev/cross-org-src"}],
+            "questions": [{"id": "q1", "prompt": "hi"}],
+        }
+        ui_app.state.broker = _DenyOtherOrgBroker()
+        try:
+            r_sw_denied = client.post("/api/v1/evals/sweeps", headers=auth_headers, json={"sweep": cross_sweep})
+            assert r_sw_denied.status_code == 403, r_sw_denied.text
+            r_lint_denied = client.post(
+                "/api/v1/evals/lint",
+                headers=auth_headers,
+                json={"sweep_yaml": yaml.safe_dump(cross_sweep, sort_keys=False)},
+            )
+            assert r_lint_denied.status_code == 403, r_lint_denied.text
+        finally:
+            ui_app.state.broker = orig_broker
 
         # Defense-in-depth source confinement in jobs_api returns 403 if source URI fails _assert_uri_confined.
         import provui.jobs_api as _jobs_api

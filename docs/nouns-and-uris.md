@@ -51,6 +51,8 @@ Five rules keep the hierarchy consistent across CLIs, Python APIs, and the web U
 | Governance profile | `profile://org/domain/env/name` | 4 | Catalog folder (`profile.yaml`) | `local:///profiles/{org}/{domain}/{env}/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | MCP service | `mcp://org/domain/env/name` | 4 | Catalog folder (`mcp.yaml`) | `local:///mcps/{org}/{domain}/{env}/{name}` or `lakefs-{org}://{org}-ml-{domain}/{env}/mcps/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Code package | `code+pkg://org/domain/env/name` | 4 | Catalog folder (`code.yaml`) | `local:///code/{org}/{domain}/{env}/{name}` or `lakefs-{org}://{org}-ml-{domain}/{env}/code/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Container image (own) | `image://org/domain/env/name` | 4 | Catalog folder (`image.yaml`) | `local:///images/{org}/{domain}/{env}/{name}` or `lakefs-{org}://{org}-ml-{domain}/{env}/images/{name}` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
+| Container image (external) | `image://org/domain/env/ext/<registry>/<repo...>/<tag>` | 7+ | Catalog folder (`image.yaml`) | `local:///images/{org}/{domain}/{env}/ext/...` or `lakefs-{org}://{org}-ml-{domain}/{env}/images/ext/...` | `file` (rooted), `s3`, `gcs`, `az`, `lakefs` |
 | Code path | `code://org/repo/env/<path>` | 3+ | Remote Git / Hub repo | `github://{org}/{repo}/{path}?at=branch:{env}` or `hf://models/...` | `github`, `hf` (read-only) |
 
 Two operational identifiers are not catalog URIs:
@@ -93,6 +95,7 @@ Run `provc resolve URI` to print every resolution step for any logical URI in yo
 | `?at=tag:<name>` | Named immutable tag | `lakefs`, `github`, `hf` |
 | `?at=stage:<name>` | Movable commit alias defined in `stages:` (for example `active`, `canary`, or `production`) | Any logical scheme via `provcat` resolver |
 | `?at=ts:<iso8601>` | Commit at or before a UTC timestamp | `lakefs`, `github`, `hf` |
+| `?at=sha256:<hex>` | Committed `image.yaml` matching a 64-character lowercase SHA-256 OCI digest | `image://` via `provcat.read_image()` |
 
 ### How `env`, `commit:`, and `stage:` differ
 
@@ -110,4 +113,4 @@ stages:
     rollback: "commit:91c0ab2"
 ```
 
-When a run reads `?at=stage:active`, `provcat` resolves that stage to `commit:b8a2f9c` and records the immutable `commit:` in evidence. Some older `provcat` examples name a stage `stage:production` on a `.../prod/...` URI. In those examples, `prod` is the environment and `production` is only the stage alias that points to one commit inside `prod`.
+When a run reads `?at=stage:active`, `provcat` resolves that stage to `commit:b8a2f9c` and records the immutable `commit:` in evidence. Some older `provcat` examples name a stage `stage:production` on a `.../prod/...` URI. In those examples, `prod` is the environment and `production` is only the stage alias that points to one commit inside `prod`. On `image://` URIs, `?at=sha256:<hex>` adds a fourth selector that picks the committed `image.yaml` matching one immutable OCI image digest; see [Cataloged container images](images.md#how-env-commit-stage-and-sha256-differ).

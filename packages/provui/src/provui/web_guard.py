@@ -48,6 +48,7 @@ DECLARED_SPA_PREFIXES: tuple[str, ...] = (
     "evaluations",
     "models",
     "agents",
+    "images",
     "prompts",
     "skills",
     "answers",
@@ -554,6 +555,14 @@ def resolve_web_route_requirements(
             return [("catalog.read", f"agent://{_encode_path(agent_segs)}")]
         if str(q.get("tab") or "").strip().lower() == "observed":
             return [("run.read", "*")]
+        return [("catalog.read", "*")]
+
+    if head == "images":
+        if len(segs) >= 2:
+            img_segs = segs[1:]
+            if len(img_segs) >= 2 and img_segs[-1].lower() == "image.yaml":
+                img_segs = img_segs[:-1]
+            return [("catalog.read", f"image://{_encode_path(img_segs)}")]
         return [("catalog.read", "*")]
 
     if head in ("prompts", "skills", "answers"):

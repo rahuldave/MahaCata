@@ -34,6 +34,7 @@ website:
       - index.md
       - overview.md
       - nouns-and-uris.md
+      - images.md
       - tutorial.md
       - financial-analysis-tutorial.md
       - financial-analysis-walkthrough.md

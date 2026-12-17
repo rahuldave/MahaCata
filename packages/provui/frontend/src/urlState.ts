@@ -45,6 +45,13 @@ export interface RouteState {
   profileAt: string;
   profileStatus: string;
   profileLevel: string;
+  imageUri: string | null;
+  imageTab: string;
+  imageAt: string;
+  imageOrigin: string;
+  imageKind: string;
+  imageSourceKind: string;
+  imageEnv: string;
   userAppUri: string | null;
   userAppTab: string;
   userAppProject: string;
@@ -65,6 +72,7 @@ const VALID_AUDIT_TABS = new Set(["runs", "jobs", "agents"]);
 const VALID_SYSTEMS_TABS = new Set(["all", "stores", "schemes", "entries", "stages", "files", "policies"]);
 const VALID_APP_KINDS = new Set(["agent", "eval", "workflow", "service"]);
 const VALID_MODEL_TABS = new Set(["overview", "yaml", "runs", "permissions"]);
+const VALID_IMAGE_TABS = new Set(["overview", "yaml", "runs", "permissions"]);
 const VALID_AGENT_TABS = new Set(["overview", "graph", "yaml", "runs", "permissions"]);
 const VALID_PROFILE_TABS = new Set(["overview", "inheritance", "yaml", "bindings", "permissions"]);
 const VALID_USER_APP_TABS = new Set(["overview", "profile", "runs", "permissions"]);
@@ -145,6 +153,22 @@ export function modelUriToPath(uri: string, opts?: { tab?: string; at?: string }
   if (tab && tab !== "overview" && VALID_MODEL_TABS.has(tab)) params.set("tab", tab);
   const qs = params.toString();
   return `/models/${segs.map(canonicalSegment).join("/")}${qs ? `?${qs}` : ""}`;
+}
+
+export function imageUriToPath(uri: string, opts?: { tab?: string; at?: string }): string {
+  const [basePart, qsPart] = uri.split("?", 2);
+  const clean = basePart.replace(/^image:\/\//, "").replace(/^\/+|\/+$/g, "");
+  if (!clean) return "/images";
+  const segs = clean.split("/");
+  if (segs.length >= 2 && segs[segs.length - 1].toLowerCase() === "image.yaml") segs.pop();
+  const params = new URLSearchParams();
+  const atFromUri = qsPart && qsPart.startsWith("at=") ? qsPart.slice(3) : "";
+  const at = opts?.at ?? atFromUri;
+  if (at) params.set("at", at);
+  const tab = (opts?.tab ?? "").trim().toLowerCase();
+  if (tab && tab !== "overview" && VALID_IMAGE_TABS.has(tab)) params.set("tab", tab);
+  const qs = params.toString();
+  return `/images/${segs.map(canonicalSegment).join("/")}${qs ? `?${qs}` : ""}`;
 }
 
 export function agentUriToPath(uri: string, opts?: { tab?: string; at?: string }): string {
@@ -392,6 +416,14 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
   const profileStatus = params.get("status") ?? "";
   const profileLevel = params.get("level") ?? "";
 
+  let imageUri: string | null = null;
+  let imageTab = "overview";
+  const imageAt = params.get("at") ?? "";
+  const imageOrigin = params.get("origin") ?? "";
+  const imageKind = params.get("kind") ?? "";
+  const imageSourceKind = params.get("source_kind") ?? "";
+  const imageEnv = params.get("env") ?? "";
+
   let userAppUri: string | null = null;
   let userAppTab = "overview";
   const userAppProject = params.get("project") ?? "";
@@ -450,6 +482,15 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
       profileUri = `profile://${pSegs.map(encodeUriSegment).join("/")}`;
       const rawTab = (params.get("tab") ?? "overview").toLowerCase();
       profileTab = VALID_PROFILE_TABS.has(rawTab) ? rawTab : "overview";
+    }
+  } else if (head === "images") {
+    section = "images";
+    if (parts.length > 1) {
+      const iSegs = parts.slice(1);
+      if (iSegs.length >= 2 && iSegs[iSegs.length - 1].toLowerCase() === "image.yaml") iSegs.pop();
+      imageUri = `image://${iSegs.map(encodeUriSegment).join("/")}`;
+      const rawTab = (params.get("tab") ?? "overview").toLowerCase();
+      imageTab = VALID_IMAGE_TABS.has(rawTab) ? rawTab : "overview";
     }
   } else if (head === "experiments") {
     section = "experiments";
@@ -580,6 +621,13 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     profileAt,
     profileStatus,
     profileLevel,
+    imageUri,
+    imageTab,
+    imageAt,
+    imageOrigin,
+    imageKind,
+    imageSourceKind,
+    imageEnv,
     userAppUri,
     userAppTab,
     userAppProject,
@@ -684,6 +732,25 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
     if (route.profileTab !== "overview") {
       crumbs.push({ label: name, path: profileUriToPath(route.profileUri, { at: route.profileAt }) });
       crumbs.push({ label: route.profileTab });
+    } else {
+      crumbs.push({ label: name });
+    }
+    return crumbs;
+  }
+
+  if (route.section === "images") {
+    if (!route.imageUri) {
+      crumbs.push({ label: "Images" });
+      return crumbs;
+    }
+    crumbs.push({ label: "Images", path: "/images" });
+    const segs = route.imageUri.replace(/^image:\/\//, "").split("/").map(safeDecode);
+    const name = segs[segs.length - 1] || route.imageUri;
+    const scope = segs.slice(0, -1).join(" / ");
+    if (scope) crumbs.push({ label: scope });
+    if (route.imageTab !== "overview") {
+      crumbs.push({ label: name, path: imageUriToPath(route.imageUri, { at: route.imageAt }) });
+      crumbs.push({ label: route.imageTab });
     } else {
       crumbs.push({ label: name });
     }

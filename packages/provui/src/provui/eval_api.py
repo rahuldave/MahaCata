@@ -67,6 +67,7 @@ from .worker import (
     _assert_sweep_confined,
     _assert_uri_confined,
     _expand_agent_manifest_uris,
+    _expand_code_pkg_uris,
     _is_unrooted_file,
     _manifest_folder_and_file_uris,
     _resolve_inherited_experiment,
@@ -321,7 +322,19 @@ def _broker_resources_for_ref(raw_uri: str) -> list[str]:
     if canon.startswith("mcp://"):
         folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "mcp.yaml")
         return list(dict.fromkeys([folder, file_base]))
+    if canon.startswith("image://"):
+        folder, _, file_base = _manifest_folder_and_file_uris(raw_uri, "image.yaml")
+        return list(dict.fromkeys([folder, file_base]))
     return [canon]
+
+
+def _confine_or_403(cat: Any, *uris: str) -> None:
+    """Assert every URI resolves to a safe confined store, raising HTTP 403 otherwise."""
+    try:
+        for u in dict.fromkeys(uris):
+            _assert_uri_confined(cat, u)
+    except ProvuiError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
 
 
 def _build_sweep_dag_payload(
@@ -415,25 +428,35 @@ def _authorize_and_lint_sweep(
 
             def _check_confined(raw_u: str) -> None:
                 """Check store confinement on raw_u and its expanded manifest file URIs after broker auth."""
-                try:
-                    for conf_u in dict.fromkeys((raw_u, *_broker_resources_for_ref(raw_u))):
-                        _assert_uri_confined(cat, conf_u)
-                except ProvuiError as exc:
-                    raise HTTPException(status_code=403, detail=str(exc)) from None
+                _confine_or_403(cat, raw_u, *_broker_resources_for_ref(raw_u))
 
             direct_uris = _extract_sweep_referenced_uris(parsed_doc)
             for raw_uri in direct_uris:
                 _check_broker_read(raw_uri)
-            if any(u.strip().startswith("code+pkg://") for u in direct_uris):
-                raise HTTPException(
-                    status_code=400,
-                    detail="code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs",
-                )
             for raw_uri in direct_uris:
                 _check_confined(raw_uri)
+            raw_run_env = (
+                str((parsed_doc.get("run") or {}).get("env") or "dev")
+                if isinstance(parsed_doc.get("run"), dict)
+                else "dev"
+            )
+            code_pkg_transitive: list[str] = []
+            for raw_uri in direct_uris:
+                if raw_uri.strip().startswith("code+pkg://"):
+                    try:
+                        code_pkg_transitive.extend(
+                            _expand_code_pkg_uris(
+                                cat,
+                                raw_uri.strip(),
+                                settings={},
+                                env=raw_run_env,
+                            )
+                        )
+                    except ProvuiError as exc:
+                        raise HTTPException(status_code=403, detail=str(exc)) from None
             raw_setups = parsed_doc.get("setups")
             if isinstance(raw_setups, (list, tuple)):
-                transitive_all: list[str] = []
+                transitive_all: list[str] = list(code_pkg_transitive)
                 for setup_item in raw_setups:
                     if not isinstance(setup_item, dict):
                         continue
@@ -462,27 +485,36 @@ def _authorize_and_lint_sweep(
                             isinstance(r, str) and bool(r.strip()) for r in raw_ro
                         )
                         try:
-                            transitive_all.extend(
-                                _expand_agent_manifest_uris(
-                                    cat,
-                                    ag_clean,
-                                    has_model_override=has_model_override,
-                                    has_instr_override=has_instr_override,
-                                    has_skills_override=has_skills_override,
-                                    has_mcp_override=has_mcp_override,
-                                    has_ro_override=has_ro_override,
-                                )
+                            ag_exp = _expand_agent_manifest_uris(
+                                cat,
+                                ag_clean,
+                                has_model_override=has_model_override,
+                                has_instr_override=has_instr_override,
+                                has_skills_override=has_skills_override,
+                                has_mcp_override=has_mcp_override,
+                                has_ro_override=has_ro_override,
                             )
+                            transitive_all.extend(ag_exp)
+                            for exp_u in ag_exp:
+                                if exp_u.strip().startswith("code+pkg://"):
+                                    transitive_all.extend(
+                                        _expand_code_pkg_uris(
+                                            cat,
+                                            exp_u.strip(),
+                                            settings=setup_item.get("settings")
+                                            if isinstance(setup_item.get("settings"), dict)
+                                            else {},
+                                            env=raw_run_env,
+                                            runtime=setup_item.get("runtime")
+                                            if isinstance(setup_item.get("runtime"), str)
+                                            else None,
+                                        )
+                                    )
                         except ProvuiError as exc:
                             raise HTTPException(status_code=403, detail=str(exc)) from None
                 dedup_transitive = list(dict.fromkeys(transitive_all))
                 for t_uri in dedup_transitive:
                     _check_broker_read(t_uri)
-                if any(u.strip().startswith("code+pkg://") for u in dedup_transitive):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs",
-                    )
                 for t_uri in dedup_transitive:
                     _check_confined(t_uri)
     res = lint_sweep_spec(source, catalog=cat)
@@ -1849,10 +1881,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 spec,
                 bundle_scheme_override=payload.bundle_scheme,
                 inherited_exp=inherited_exp,
+                runtime=payload.runtime,
+                mode=payload.mode,
             )
         except ProvuiError as exc:
-            status_code = 400 if "not supported in sweep jobs" in str(exc) else 403
-            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         from provrun.runner import _normalize_runtime_name, _valid_session_id, preflight_isolated_sweep
 
@@ -1888,6 +1921,26 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             except ProvuiError as exc:
                 raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+        def _check_sweep_code_source_uri(src_u: str) -> None:
+            """Authorize and confine each code source URI required by a code+pkg sweep setup."""
+            canon_src = _canonical_uri_str(src_u).split("?", 1)[0].rstrip("/") or _canonical_uri_str(src_u)
+            _broker_check(request, principal, action="catalog.read", resource=canon_src)
+            _broker_check(request, principal, action="run.create", resource=canon_src)
+            _confine_or_403(cat, src_u)
+
+        def _check_sweep_image_uri(img_u: str) -> None:
+            """Authorize and confine each container image:// URI required by a sweep setup."""
+            img_folder, img_file_sel, img_file_base = _manifest_folder_and_file_uris(img_u, "image.yaml")
+            for res_u in dict.fromkeys(
+                (
+                    img_folder.split("?", 1)[0].rstrip("/"),
+                    img_file_base.split("?", 1)[0].rstrip("/"),
+                )
+            ):
+                _broker_check(request, principal, action="catalog.read", resource=res_u)
+                _broker_check(request, principal, action="run.create", resource=res_u)
+            _confine_or_403(cat, img_u, img_folder, img_file_sel, img_file_base)
+
         try:
             pf_sweep = preflight_isolated_sweep(
                 cat,
@@ -1903,10 +1956,41 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 resolve_app_metadata=False,
                 inherited_experiment=inherited_exp,
                 on_profile_visit=_check_sweep_profile_hop_pf,
+                on_code_source_uri=_check_sweep_code_source_uri,
+                on_image_uri=_check_sweep_image_uri,
             )
             sweep_cred_refs = list(pf_sweep.credential_refs)
         except (ProvrunError, ProveviError, ProvcatError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        sweep_resolved_images: dict[str, dict[str, Any]] = {}
+        if pf_sweep.setup_images:
+            from provrun.cli_images import materialize_isolated_sweep_images
+            from provrun.context import evidence_mode as _ev_mode
+
+            from .images_api import _prepare_web_image_secrets
+
+            eff_sw_mode = _ev_mode(spec.settings.env, payload.mode)
+            try:
+                web_sm = _prepare_web_image_secrets(
+                    request,
+                    cat,
+                    tuple(img_ref for _, img_ref in pf_sweep.setup_images),
+                    org=spec.settings.org,
+                    mode=eff_sw_mode,
+                )
+                sweep_resolved_images = materialize_isolated_sweep_images(
+                    cat,
+                    spec,
+                    setup_images=pf_sweep.setup_images,
+                    mode=eff_sw_mode,
+                    profile=pf_sweep.profile,
+                    secrets_manager=web_sm,
+                    ambient_credentials_allowed=False,
+                )
+            except (ProvrunError, ProveviError, ProvcatError) as exc:
+                roots = _local_store_roots(cat=cat, source=request.app.state.catalog_source)
+                raise HTTPException(status_code=400, detail=_scrub_local_roots(str(exc), roots)) from None
 
         try:
             rec = sup.enqueue_sweep(
@@ -1925,6 +2009,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 session_id=sweep_session_id,
                 base_policy=sweep_base_policy_doc,
                 credential_refs=sweep_cred_refs,
+                resolved_images=sweep_resolved_images or None,
             )
         except ProvuiError as exc:  # pragma: no cover - enqueue guard after validation
             raise HTTPException(status_code=400, detail=str(exc)) from exc
