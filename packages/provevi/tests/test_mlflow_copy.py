@@ -928,6 +928,8 @@ def test_a_copy_into_postgres(store):
 
     if shutil.which("docker") is None or subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
         pytest.skip("no docker")
+    if subprocess.run(["docker", "image", "inspect", "postgres:17-alpine"], capture_output=True).returncode != 0:
+        pytest.skip("pull postgres:17-alpine first: docker pull postgres:17-alpine")
     port = _free_port()
     name = f"provevi-pg-{port}"
     subprocess.run(

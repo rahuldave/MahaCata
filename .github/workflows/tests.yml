@@ -19,12 +19,59 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      # The emulator tests skip when their image is missing, so pull them here,
-      # with Postgres for provevi's copy test. Each pull is tried three times.
+      # Optional Docker Hub login when repository secrets are configured.
+      - env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
+            printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          fi
+      # The Docker tests skip when their image is missing, so pre-pull them here
+      # (failing fast if Docker itself is down, trying rate-limit-free mirrors
+      # before Docker Hub, and warning instead of aborting the whole suite if a
+      # Docker Hub image still rate-limits).
       - run: |
-          for image in fsouza/fake-gcs-server:1.52.2 mcr.microsoft.com/azure-storage/azurite:3.35.0 postgres:17-alpine; do
-            for try in 1 2 3; do docker pull -q "$image" && break; [ "$try" = 3 ] && exit 1; sleep 10; done
-          done
+          docker info >/dev/null
+          pull_image() {
+            local strict=0
+            if [ "$1" = "--strict" ]; then
+              strict=1
+              shift
+            fi
+            local target="$1"; shift
+            for src in "$@"; do
+              for try in 1 2 3; do
+                if docker pull -q "$src"; then
+                  if [ "$src" != "$target" ]; then
+                    docker tag "$src" "$target"
+                  fi
+                  return 0
+                fi
+                sleep 5
+              done
+            done
+            docker info >/dev/null
+            if [ "$strict" -eq 1 ]; then
+              echo "::error::Could not pull required image $target."
+              return 1
+            fi
+            echo "::warning::Could not pull $target from mirrors or upstream; tests needing it will skip."
+            return 0
+          }
+          pull_image "fsouza/fake-gcs-server:1.52.2" \
+            "mirror.gcr.io/fsouza/fake-gcs-server:1.52.2" \
+            "fsouza/fake-gcs-server:1.52.2"
+          pull_image --strict "mcr.microsoft.com/azure-storage/azurite:3.35.0" \
+            "mcr.microsoft.com/azure-storage/azurite:3.35.0"
+          pull_image "postgres:17-alpine" \
+            "mirror.gcr.io/library/postgres:17-alpine" \
+            "public.ecr.aws/docker/library/postgres:17-alpine" \
+            "postgres:17-alpine"
+          pull_image "python:3.13-slim" \
+            "mirror.gcr.io/library/python:3.13-slim" \
+            "public.ecr.aws/docker/library/python:3.13-slim" \
+            "python:3.13-slim"
       # grep_file calls ripgrep; local code+pkg:// isolation uses bubblewrap with an AppArmor userns profile.
       - run: |
           sudo apt-get update -q && sudo apt-get install -y -q ripgrep bubblewrap
