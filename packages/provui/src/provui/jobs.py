@@ -317,6 +317,7 @@ class JobSupervisor:
         cancel_grace_seconds: float = 5.0,  # Seconds between SIGTERM and SIGKILL on cancel
         orchestrator: Orchestrator | None = None,  # Optional provrun Orchestrator driver
         worker_env_allowlist: Iterable[str] = (),  # Extra host env var names explicitly allowlisted for workers
+        secrets_manager: Any = None,  # Optional host SecretsManager shared with app.state
     ) -> None:
         if max_concurrent_jobs < 1:
             raise ProvuiError("max_concurrent_jobs must be at least 1")
@@ -335,6 +336,7 @@ class JobSupervisor:
         self.worker_env_allowlist: tuple[str, ...] = tuple(
             k.strip() for k in worker_env_allowlist if isinstance(k, str) and k.strip()
         )
+        self.secrets_manager = secrets_manager
         if execution_store is not None:
             self.execution_store = execution_store
         elif orchestrator is not None and isinstance(getattr(orchestrator, "store", None), ExecutionStore):
@@ -656,6 +658,7 @@ class JobSupervisor:
         network_mode: str = "none",  # Preflighted sandbox/container network policy
         base_policy: Mapping[str, Any] | None = None,  # Optional server TelemetryPolicy ceiling dict
         credential_refs: Iterable[str] = (),  # Optional SecretsManager credential_refs leased to the worker
+        resolved_image: Mapping[str, Any] | None = None,  # Optional host-verified ResolvedImageContext dict
         mock_response: str | None = None,  # Optional offline mock response for litellm runs
         live_level: str | None = "bodies",  # Live telemetry visibility level, or None for no live feed
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
@@ -706,6 +709,8 @@ class JobSupervisor:
             spec_payload["runtime"] = runtime
         if base_policy is not None:
             spec_payload["base_policy"] = dict(base_policy)
+        if resolved_image is not None:
+            spec_payload["resolved_image"] = dict(resolved_image)
         extra_meta: dict[str, Any] = {}
         if clean_refs:
             extra_meta["credential_refs"] = clean_refs
@@ -777,6 +782,7 @@ class JobSupervisor:
         session_id: str | None = None,  # Optional logical session ID grouping sweep runs
         base_policy: Mapping[str, Any] | None = None,  # Optional server TelemetryPolicy ceiling dict
         credential_refs: Iterable[str] = (),  # Optional SecretsManager credential_refs leased to the worker
+        resolved_images: Mapping[str, Mapping[str, Any]] | None = None,  # Optional per-setup ResolvedImageContext map
         skip_existing: bool | None = None,  # Optional gap-fill override
         dispatch_now: bool = True,  # Spawn a worker immediately when capacity allows
     ) -> ExecutionHandle:  # Enqueued or newly started ExecutionHandle
@@ -820,6 +826,8 @@ class JobSupervisor:
             spec_payload["session_id"] = session_id
         if base_policy is not None:
             spec_payload["base_policy"] = dict(base_policy)
+        if resolved_images:
+            spec_payload["resolved_images"] = {str(k): dict(v) for k, v in resolved_images.items()}
         run_block = sweep_dict.get("run") if isinstance(sweep_dict, Mapping) else {}
         scope = (
             {k: str(run_block[k]) for k in ("org", "domain", "env") if isinstance(run_block.get(k), str)}

@@ -497,6 +497,8 @@ def image_basic_gate(
         if is_non_dev and (tag == "latest" or (parsed_uri.origin == "ext" and parsed_uri.name == "latest")):
             raise AccessDenied(f"{req.logical}: floating tag 'latest' is forbidden in non-dev/strict mode")
     elif manifest.source.kind == "local_daemon":
+        if is_non_dev:
+            raise AccessDenied(f"{req.logical}: local_daemon image is forbidden in non-dev/strict mode")
         if not manifest.image_id:
             raise AccessDenied(f"{req.logical}: local_daemon image requires an image_id")
 

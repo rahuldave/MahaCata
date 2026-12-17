@@ -20,6 +20,7 @@ from provcat import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_conf
 from provevi import LEVELS, ProveviError, QueryableEvidenceStore, SqliteStore
 from provrun.access import Grant
 from provrun.orchestrator import LocalProcessOrchestrator, SqliteExecutionStore, default_executions_db
+from provrun.secrets import SecretsManager, default_secrets_manager
 
 from .auth import AuthProvider, PasswordFileAuthProvider
 from .broker import AllowAllBroker, PermissionBroker
@@ -36,6 +37,7 @@ from .guard import (
     verify_route_guards,
 )
 from .identity import ROLES, Principal
+from .images_api import images_api_router
 from .jobs import JobSupervisor
 from .jobs_api import jobs_api_router
 from .noun_api import noun_api_router
@@ -416,6 +418,7 @@ def _build_job_supervisor(
         runs_root=runs_root,
         repo_root=_detect_repo_root(cfg.repo_root),
         orchestrator=orchestrator,
+        secrets_manager=secrets_mgr,
     )
 
 
@@ -431,6 +434,7 @@ def create_app(
     job_supervisor: JobSupervisor | None = None,  # Optional out-of-process JobSupervisor for Phase 3 jobs
     mlflow_tracking_uri: str | None = None,  # Optional server-approved MLflow tracking URI
     mlflow_level: str = "usage",  # Maximum visibility level for MLflow copies (names, usage, bodies)
+    secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager for image/registry operations
     extra_routers: Iterable[APIRouter] = (),  # Optional additional routers to register
 ) -> FastAPI:  # Configured FastAPI application with verified /api/v1 route guards
     """Create the provui FastAPI application and verify all /api/v1 route guards."""
@@ -463,6 +467,12 @@ def create_app(
     app.state.node_cache = node_cache
     app.state.evidence_store = evidence_store
     app.state.job_supervisor = job_supervisor
+    sup_sm = getattr(job_supervisor, "secrets_manager", None) if job_supervisor is not None else None
+    app.state.secrets_manager = (
+        secrets_manager
+        if secrets_manager is not None
+        else (sup_sm if isinstance(sup_sm, SecretsManager) else default_secrets_manager())
+    )
     app.state.mlflow_tracking_uri = mlflow_tracking_uri
     app.state.mlflow_level = mlflow_level
     app.state.config_lock = threading.Lock()
@@ -484,6 +494,7 @@ def create_app(
     app.include_router(auth_provider.login_routes())
     app.include_router(_core_api_router())
     app.include_router(catalog_api_router())
+    app.include_router(images_api_router())
     app.include_router(noun_api_router())
     app.include_router(jobs_api_router())
     app.include_router(evidence_api_router())

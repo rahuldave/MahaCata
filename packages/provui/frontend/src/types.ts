@@ -11,6 +11,7 @@ export type SectionId =
   | "systems"
   | "models"
   | "agents"
+  | "images"
   | "profiles";
 
 export const ROLES: readonly Role[] = ["researcher", "user", "systems", "compliance", "executive"];
@@ -28,6 +29,7 @@ export const REGISTRY_SECTIONS: readonly { id: SectionId; label: string; path: s
   { id: "data", label: "Data", path: "/data" },
   { id: "models", label: "Models", path: "/models" },
   { id: "agents", label: "Agents", path: "/agents" },
+  { id: "images", label: "Images", path: "/images" },
   { id: "profiles", label: "Profiles", path: "/profiles" },
 ];
 
@@ -1534,6 +1536,110 @@ export interface ProjectAppShowResponse {
   permissions: {
     app: RegistryPermissionsMatrix;
     project: RegistryPermissionsMatrix;
+  };
+  grant_id: string;
+}
+
+export interface ImageAdmissionCheck {
+  hook: string;
+  status: string;
+  details: string;
+}
+
+export interface ImageSourceMeta {
+  kind: "registry" | "local_daemon";
+  ref: string;
+  registry?: string | null;
+  mirrors?: string[];
+  credential_ref?: string | null;
+  transport?: string | null;
+}
+
+export interface ImageLineageMeta {
+  source_code?: string | null;
+  dockerfile?: string | null;
+  lockfile_sha256?: string | null;
+  base_image?: string | null;
+}
+
+export interface ImageAttestationMeta {
+  kind: string;
+  issuer?: string | null;
+  subject?: string | null;
+  sbom_uri?: string | null;
+}
+
+export interface ImageAdmissionMeta {
+  admitted_at?: string | null;
+  checks?: ImageAdmissionCheck[];
+}
+
+export interface ImageManifestData {
+  uri: string;
+  pinned_uri: string;
+  sha256: string;
+  origin: "own" | "ext";
+  org: string;
+  domain: string;
+  env: string;
+  name: string;
+  kind: string;
+  description: string;
+  digest: string | null;
+  image_id: string | null;
+  platforms: string[];
+  user: string;
+  wire_protocol: string | null;
+  source: ImageSourceMeta;
+  lineage: ImageLineageMeta;
+  attestation: ImageAttestationMeta;
+  admission: ImageAdmissionMeta;
+}
+
+export interface ImageSummary extends Partial<ImageManifestData> {
+  uri: string;
+  origin: "own" | "ext";
+  org: string;
+  domain: string;
+  env: string;
+  name: string;
+  valid: boolean;
+  error: string | null;
+  store?: string;
+  driver?: string;
+  read_only?: boolean;
+  stages: Record<string, string>;
+  run_count: number;
+  exact_run_count?: number;
+  digest_run_count?: number;
+}
+
+export interface ImagesListResponse {
+  images: ImageSummary[];
+  count: number;
+  grant_id: string;
+}
+
+export interface ImageDetailResponse {
+  uri: string;
+  pinned: string;
+  sha256: string;
+  origin: "own" | "ext";
+  env: string;
+  valid: boolean;
+  error: string | null;
+  image: ImageManifestData;
+  raw_yaml: string;
+  commits: CatalogCommit[];
+  stages: Record<string, string>;
+  lineage: ImageLineageMeta;
+  admission: ImageAdmissionMeta;
+  writable: boolean;
+  capabilities: Record<string, boolean>;
+  permissions: RegistryPermissionsMatrix;
+  runs: {
+    exact_uri: RegistryRunRow[];
+    image_digest: RegistryRunRow[];
   };
   grant_id: string;
 }

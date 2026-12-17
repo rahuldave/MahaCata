@@ -41,6 +41,8 @@ import type {
   ExecutionDetailResponse,
   ExecutionRecord,
   ExecutionsListResponse,
+  ImageDetailResponse,
+  ImagesListResponse,
   JudgeProgressionResponse,
   LineageResponse,
   LintResultResponse,
@@ -748,6 +750,73 @@ export function saveProfile(payload: {
   message?: string;
 }): Promise<{ uri: string; pinned: string; sha256: string; grant_id: string }> {
   return requestJson<{ uri: string; pinned: string; sha256: string; grant_id: string }>("/api/v1/profiles", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchImages(filters?: {
+  origin?: string;
+  env?: string;
+  kind?: string;
+  source_kind?: string;
+  q?: string;
+}): Promise<ImagesListResponse> {
+  const params = new URLSearchParams();
+  if (filters?.origin) params.set("origin", filters.origin);
+  if (filters?.env) params.set("env", filters.env);
+  if (filters?.kind) params.set("kind", filters.kind);
+  if (filters?.source_kind) params.set("source_kind", filters.source_kind);
+  if (filters?.q) params.set("q", filters.q);
+  const qs = params.toString();
+  return requestJson<ImagesListResponse>(qs ? `/api/v1/images?${qs}` : "/api/v1/images");
+}
+
+export function fetchImageDetail(uri: string): Promise<ImageDetailResponse> {
+  return requestJson<ImageDetailResponse>(`/api/v1/images/detail?uri=${encodeURIComponent(uri)}`);
+}
+
+export function registerImage(payload: {
+  uri?: string;
+  from_registry?: string;
+  from_local?: string;
+  import_external?: boolean;
+  org?: string;
+  domain?: string;
+  env?: string;
+  kind?: string;
+  user?: string;
+  description?: string;
+  attestation?: string;
+  message?: string;
+}): Promise<{
+  uri: string;
+  pinned: string;
+  sha256: string;
+  digest: string | null;
+  image_id: string | null;
+  grant_id: string;
+}> {
+  return requestJson("/api/v1/images/register", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function refreshImage(payload: {
+  uri: string;
+  mode?: string;
+  message?: string;
+}): Promise<{
+  uri: string;
+  pinned: string;
+  sha256: string;
+  changed: boolean;
+  digest: string | null;
+  image_id: string | null;
+  grant_id: string;
+}> {
+  return requestJson("/api/v1/images/refresh", {
     method: "POST",
     body: JSON.stringify(payload),
   });

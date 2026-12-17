@@ -312,6 +312,59 @@ def _resolve_inherited_experiment(
     return None
 
 
+def _expand_code_pkg_uris(
+    cat: Catalog,
+    code_pkg_uri: str,
+    *,
+    settings: Mapping[str, Any],
+    env: str,
+    runtime: str | None = None,
+    mode: str | None = None,
+    read_code_manifests: bool = True,
+) -> list[str]:
+    """Confine a ``code+pkg://`` folder/manifest and return its transitive ``image://`` and source URIs."""
+    clean_val = code_pkg_uri.strip()
+    _, c_with_sel, c_base = _manifest_folder_and_file_uris(clean_val, "code.yaml")
+    out = [clean_val, c_with_sel, c_base]
+    _assert_uri_confined(cat, clean_val)
+    _assert_uri_confined(cat, c_with_sel)
+    _assert_uri_confined(cat, c_base)
+    if not read_code_manifests:
+        return out
+    from provrun.code_pkg import read_code_pkg
+    from provrun.errors import RunSettingError
+
+    try:
+        manifest = read_code_pkg(cat, clean_val, mode="lenient")
+    except RunSettingError as exc:
+        if "cannot read code package" not in str(exc):
+            raise ProvuiError(str(exc)) from None
+        return out
+    from provrun.runner import _select_code_runtime
+
+    eff_mode = mode or ("strict" if env != "dev" else "lenient")
+    try:
+        eff_rt = _select_code_runtime(
+            manifest,
+            dict(settings),
+            explicit_runtime=runtime,
+            mode=eff_mode,
+        )
+    except RunSettingError:
+        eff_rt = None
+    if manifest.container is not None and manifest.container.image.startswith("image://"):
+        img_folder, img_file, img_sel_less = _manifest_folder_and_file_uris(manifest.container.image, "image.yaml")
+        out.extend((img_folder, img_file, img_sel_less))
+    if (
+        eff_rt != "single_container"
+        or manifest.container is None
+        or manifest.container.attestation in (None, "mounted_source")
+    ):
+        out.append(manifest.source.repo)
+        out.append(manifest.source.pinned_source_uri())
+    return list(dict.fromkeys(out))
+
+
 def _assert_run_file_confined(
     cat: Catalog,
     rf: RunFile,
@@ -343,47 +396,17 @@ def _assert_run_file_confined(
             clean_val = field_val.strip()
             uris.append(clean_val)
             if clean_val.startswith("code+pkg://"):
-                _, c_with_sel, c_base = _manifest_folder_and_file_uris(clean_val, "code.yaml")
-                uris.extend([c_with_sel, c_base])
-                _assert_uri_confined(cat, clean_val)
-                _assert_uri_confined(cat, c_with_sel)
-                _assert_uri_confined(cat, c_base)
-                if read_code_manifests:
-                    from provrun.code_pkg import read_code_pkg
-                    from provrun.errors import RunSettingError
-
-                    try:
-                        manifest = read_code_pkg(cat, clean_val, mode="lenient")
-                    except RunSettingError as exc:
-                        # Only ignore missing packages (downstream preflight reports 400/404);
-                        # re-raise confinement violations and malformed manifests.
-                        if "cannot read code package" not in str(exc):
-                            raise ProvuiError(str(exc)) from None
-                    else:
-                        from provrun.runner import _select_code_runtime
-
-                        eff_mode = mode or ("strict" if rf.settings.env != "dev" else "lenient")
-                        try:
-                            eff_rt = _select_code_runtime(
-                                manifest,
-                                dict(rf.agent.settings),
-                                explicit_runtime=runtime,
-                                mode=eff_mode,
-                            )
-                        except RunSettingError:
-                            eff_rt = None
-                        if manifest.container is not None and manifest.container.image.startswith("image://"):
-                            img_folder, img_file, img_sel_less = _manifest_folder_and_file_uris(
-                                manifest.container.image, "image.yaml"
-                            )
-                            uris.extend((img_folder, img_file, img_sel_less))
-                        if (
-                            eff_rt != "single_container"
-                            or manifest.container is None
-                            or manifest.container.attestation in (None, "mounted_source")
-                        ):
-                            uris.append(manifest.source.repo)
-                            uris.append(manifest.source.pinned_source_uri())
+                uris.extend(
+                    _expand_code_pkg_uris(
+                        cat,
+                        clean_val,
+                        settings=rf.agent.settings,
+                        env=rf.settings.env,
+                        runtime=runtime,
+                        mode=mode,
+                        read_code_manifests=read_code_manifests,
+                    )
+                )
     exp_uri = rf.experiment or inherited_exp
     if exp_uri:
         uris.append(exp_uri)
@@ -497,6 +520,8 @@ def _assert_sweep_confined(
     *,
     bundle_scheme_override: str | None = None,
     inherited_exp: str | None = None,
+    runtime: str | None = None,
+    mode: str | None = None,
 ) -> None:
     """Raise ProvuiError if any URI or bundle_scheme in a SweepSpec targets an unrooted file:// store."""
     eff_scheme = bundle_scheme_override or spec.settings.bundle_scheme
@@ -519,11 +544,13 @@ def _assert_sweep_confined(
         if owner_uri and "://" in owner_uri:
             uris.append(owner_uri)
     for setup in spec.setups:
+        setup_rt = setup.runtime or runtime
         raw_cp = setup.settings.get("code_pkg") if isinstance(setup.settings, dict) else None
-        if setup.model.strip().startswith("code+pkg://") or (
-            isinstance(raw_cp, str) and raw_cp.strip().startswith("code+pkg://")
-        ):
-            raise ProvuiError("code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs")
+        setup_code_uris: list[str] = []
+        if setup.model.strip().startswith("code+pkg://"):
+            setup_code_uris.append(setup.model.strip())
+        if isinstance(raw_cp, str) and raw_cp.strip().startswith("code+pkg://"):
+            setup_code_uris.append(raw_cp.strip())
         if setup.agent and "://" in setup.agent:
             af, afile_sel, afile_base = _manifest_folder_and_file_uris(setup.agent, "agent.yaml")
             uris.extend([setup.agent, af, afile_sel, afile_base])
@@ -536,9 +563,21 @@ def _assert_sweep_confined(
                 has_mcp_override=bool(getattr(setup, "mcp_servers", ())),
                 has_ro_override=bool(getattr(setup, "provcat_ro_prefixes", ())),
             )
-            if any(u.strip().startswith("code+pkg://") for u in expanded):
-                raise ProvuiError("code+pkg:// packages are not supported in sweep jobs; run them via /api/v1/runs")
+            for exp_u in expanded:
+                if exp_u.strip().startswith("code+pkg://"):
+                    setup_code_uris.append(exp_u.strip())
             uris.extend(expanded)
+        for cp_u in dict.fromkeys(setup_code_uris):
+            uris.extend(
+                _expand_code_pkg_uris(
+                    cat,
+                    cp_u,
+                    settings=setup.settings,
+                    env=spec.settings.env,
+                    runtime=setup_rt,
+                    mode=mode,
+                )
+            )
         if "://" in setup.model:
             uris.append(setup.model)
             if setup.model.startswith("model://"):
@@ -774,6 +813,10 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         run_kwargs["session_id"] = session_id
     if spec_doc.get("external_facing"):
         run_kwargs["external_facing"] = True
+    if isinstance(spec_doc.get("resolved_image"), dict):
+        from provrun.image_resolver import ResolvedImageContext
+
+        run_kwargs["resolved_image"] = ResolvedImageContext.from_dict(spec_doc["resolved_image"])
     if getattr(args, "allow_loopback_mcp", False):
         run_kwargs["allow_http_loopback"] = True
     tools_dir = spec_doc.get("tools_dir")
@@ -1050,6 +1093,8 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
             spec,
             bundle_scheme_override=spec_doc.get("bundle_scheme"),
             inherited_exp=inherited_exp,
+            runtime=str(spec_doc["runtime"]).strip() if spec_doc.get("runtime") else None,
+            mode=str(spec_doc["mode"]).strip() if spec_doc.get("mode") else None,
         )
         if profile_pin:
             _assert_uri_confined(catalog, profile_pin)
@@ -1111,6 +1156,14 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         sweep_kwargs["runtime"] = spec_doc["runtime"]
     if spec_doc.get("session_id"):
         sweep_kwargs["session_id"] = spec_doc["session_id"]
+    if isinstance(spec_doc.get("resolved_images"), dict):
+        from provrun.image_resolver import ResolvedImageContext
+
+        sweep_kwargs["resolved_images"] = {
+            str(k): ResolvedImageContext.from_dict(v)
+            for k, v in spec_doc["resolved_images"].items()
+            if isinstance(v, dict)
+        }
     if getattr(args, "allow_loopback_mcp", False):
         sweep_kwargs["allow_http_loopback"] = True
     sw_tools_dir = spec_doc.get("tools_dir")

@@ -457,6 +457,16 @@ def _sanitized_host_env(
     return env
 
 
+@contextlib.contextmanager
+def _isolated_docker_inspect_env(*, ambient_credentials_allowed: bool) -> Iterator[dict[str, str] | None]:
+    """Yield an isolated host env with an empty ``DOCKER_CONFIG`` when ambient credentials are disallowed."""
+    if ambient_credentials_allowed:
+        yield None
+        return
+    with ephemeral_docker_config() as cfg_dir:
+        yield _sanitized_host_env(cfg_dir, ambient_credentials_allowed=False)
+
+
 def _write_docker_config_atomic(config_dir: Path, payload: Mapping[str, Any]) -> Path:
     """Atomically write ``config.json`` with mode ``0o600`` inside a ``0o700`` host directory."""
     if config_dir.is_symlink():
@@ -879,18 +889,19 @@ class ImageResolver:
         )
         if digest is None:
             docker_bin = self._docker()
-            local_info = _docker_inspect_json(docker_bin, raw_ref)
+            ambient_ok = (
+                ambient_credentials_allowed
+                if ambient_credentials_allowed is not None
+                else ((mode != "strict") if policy is None else policy.ambient_credentials_allowed)
+            )
+            with _isolated_docker_inspect_env(ambient_credentials_allowed=ambient_ok) as inspect_env:
+                local_info = _docker_inspect_json(docker_bin, raw_ref, env=inspect_env)
             if local_info is not None:
                 for rd in local_info.get("RepoDigests") or []:
                     if isinstance(rd, str) and "@sha256:" in rd:
                         digest = "sha256:" + rd.split("@sha256:", 1)[1].strip()
                         break
             if digest is None:
-                ambient_ok = (
-                    ambient_credentials_allowed
-                    if ambient_credentials_allowed is not None
-                    else (True if policy is None else policy.ambient_credentials_allowed)
-                )
                 lease: SecretLease | None = None
                 creds: tuple[str, str] | None = None
                 cred_ref = reg_cfg.get("credential_ref")
@@ -953,6 +964,7 @@ class ImageResolver:
         effective_user: str | None = None,  # Optional override/inherited non-root user
         effective_attestation: str | None = None,  # Optional override/inherited attestation kind
         tenant: str | None = None,  # Optional tenant org for registries: lookup on legacy raw refs
+        ambient_credentials_allowed: bool | None = None,  # Optional override for ambient DOCKER_CONFIG/env passthrough
     ) -> ResolvedImageContext:  # Verified ResolvedImageContext for RunSpec / docker run --pull=never
         """Verify attestation, pull missing images via per-host ``DOCKER_CONFIG``, and return ResolvedImageContext."""
         if not grant.granted:
@@ -960,10 +972,18 @@ class ImageResolver:
                 secrets_manager.revoke(lease)
             raise ProvrunError(f"container image denied by broker: {grant.reason}")
 
-        ambient_ok = True if policy is None else policy.ambient_credentials_allowed
+        ambient_ok = (
+            ambient_credentials_allowed
+            if ambient_credentials_allowed is not None
+            else ((mode != "strict") if policy is None else policy.ambient_credentials_allowed)
+        )
         lease_id = lease.lease_id if lease is not None else grant.lease_id
 
+        inspect_stack = contextlib.ExitStack()
         try:
+            inspect_env = inspect_stack.enter_context(
+                _isolated_docker_inspect_env(ambient_credentials_allowed=ambient_ok)
+            )
             docker_bin = self._docker()
             # Legacy raw OCI string path (when no cataloged ImageManifest is used)
             if manifest is None:
@@ -993,7 +1013,7 @@ class ImageResolver:
                         resolved_ref=clean_raw,
                         mode=mode,
                     )
-                info = _docker_inspect_json(docker_bin, clean_raw)
+                info = _docker_inspect_json(docker_bin, clean_raw, env=inspect_env)
                 if info is None:
                     default_user = reg_cfg.get("username") if isinstance(reg_cfg.get("username"), str) else None
                     creds = (
@@ -1022,7 +1042,7 @@ class ImageResolver:
                         if proc.returncode != 0:
                             detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
                             raise ProvrunError(f"docker pull failed for {clean_raw!r}: {detail}")
-                    info = _docker_inspect_json(docker_bin, clean_raw)
+                    info = _docker_inspect_json(docker_bin, clean_raw, env=inspect_env)
                     if info is None:
                         raise ProvrunError(f"pulled image {clean_raw!r} not found in local Docker daemon")
                 img_id = str(info.get("Id") or "").strip()
@@ -1056,9 +1076,9 @@ class ImageResolver:
                     )
                 if mode == "strict":
                     raise RunSettingError(f"strict mode forbids local_daemon image {manifest.uri or manifest.name!r}")
-                info = _docker_inspect_json(docker_bin, manifest.source.ref)
+                info = _docker_inspect_json(docker_bin, manifest.source.ref, env=inspect_env)
                 if info is None and manifest.image_id:
-                    info = _docker_inspect_json(docker_bin, manifest.image_id)
+                    info = _docker_inspect_json(docker_bin, manifest.image_id, env=inspect_env)
                 if info is None:
                     raise ProvrunError(
                         f"local_daemon image {manifest.source.ref!r} ({manifest.image_id}) is not present in Docker"
@@ -1164,11 +1184,13 @@ class ImageResolver:
             resolved_ref = ""
             actual_id = ""
             if digest:
-                cached = _find_local_image_by_digest(docker_bin, digest, [canonical_pull_ref, *mirror_pull_refs])
+                cached = _find_local_image_by_digest(
+                    docker_bin, digest, [canonical_pull_ref, *mirror_pull_refs], env=inspect_env
+                )
                 if cached is not None:
                     resolved_ref, actual_id = cached
             else:
-                info = _docker_inspect_json(docker_bin, canonical_pull_ref)
+                info = _docker_inspect_json(docker_bin, canonical_pull_ref, env=inspect_env)
                 if info is not None:
                     resolved_ref = canonical_pull_ref
                     actual_id = str(info.get("Id") or "").strip()
@@ -1193,7 +1215,7 @@ class ImageResolver:
                             env=m_env,
                         )
                     if proc.returncode == 0:
-                        info = _docker_inspect_json(docker_bin, m_ref)
+                        info = _docker_inspect_json(docker_bin, m_ref, env=inspect_env)
                         if info is not None:
                             rds = [str(d).strip() for d in (info.get("RepoDigests") or []) if isinstance(d, str)]
                             m_aliases = _repo_aliases(m_ref)
@@ -1236,7 +1258,7 @@ class ImageResolver:
                         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
                         mirror_note = f"; mirror attempts: {'; '.join(pull_errors)}" if pull_errors else ""
                         raise ProvrunError(f"docker pull failed for {canonical_pull_ref!r}: {detail}{mirror_note}")
-                    info = _docker_inspect_json(docker_bin, canonical_pull_ref)
+                    info = _docker_inspect_json(docker_bin, canonical_pull_ref, env=inspect_env)
                     if info is None:
                         raise ProvrunError(f"pulled image {canonical_pull_ref!r} not found in local Docker daemon")
                     actual_id = str(info.get("Id") or "").strip()
@@ -1271,6 +1293,7 @@ class ImageResolver:
                 registry_lease_id=lease_id,
             )
         finally:
+            inspect_stack.close()
             if lease is not None and secrets_manager is not None:
                 secrets_manager.revoke(lease)
 

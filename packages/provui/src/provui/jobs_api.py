@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from provcat import ConfigError, NotFound, StoreError, UriError, parse
+from provcat import ConfigError, NotFound, ProvcatError, StoreError, UriError, parse
 from provevi import (
     LEVELS,
     EvidenceEvent,
@@ -1252,11 +1252,12 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             def _check_code_source_uri(src_u: str) -> None:
                 """Authorize and confine each code source URI required by a code+pkg manifest."""
                 canon_src = _canonical_uri_str(src_u).split("?", 1)[0].rstrip("/") or _canonical_uri_str(src_u)
-                src_grant = broker.decide_action(
-                    ActionRequest(principal=principal, action="catalog.read", resource=canon_src)
-                )
-                if not src_grant.granted:
-                    raise AccessForbiddenError(src_grant)
+                for action_name in ("catalog.read", "run.create"):
+                    src_grant = broker.decide_action(
+                        ActionRequest(principal=principal, action=action_name, resource=canon_src)
+                    )
+                    if not src_grant.granted:
+                        raise AccessForbiddenError(src_grant)
                 try:
                     _assert_uri_confined(cat, src_u)
                 except ProvuiError as exc:
@@ -1271,11 +1272,12 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                         img_file_base.split("?", 1)[0].rstrip("/"),
                     )
                 ):
-                    img_grant = broker.decide_action(
-                        ActionRequest(principal=principal, action="catalog.read", resource=res_u)
-                    )
-                    if not img_grant.granted:
-                        raise AccessForbiddenError(img_grant)
+                    for action_name in ("catalog.read", "run.create"):
+                        img_grant = broker.decide_action(
+                            ActionRequest(principal=principal, action=action_name, resource=res_u)
+                        )
+                        if not img_grant.granted:
+                            raise AccessForbiddenError(img_grant)
                 for c_u in dict.fromkeys((img_u, img_folder, img_file_sel, img_file_base)):
                     try:
                         _assert_uri_confined(cat, c_u)
@@ -1316,12 +1318,62 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     "runtime": pf.runtime,
                     "network_mode": pf.network_mode,
                     "image": pf.image,
+                    "image_uri": pf.image_uri,
                     "live_level": effective_live,
                     "telemetry_policy_sha256": effective_policy.digest(),
                     "grants": preflight_grants,
                     "grant_id": grant.id,
                 },
             )
+
+        resolved_image_doc: dict[str, Any] | None = None
+        if pf.runtime == "single_container" and (pf.image_uri or pf.image):
+            from provrun.cli_images import _resolve_code_manifest_for_host, materialize_host_image
+            from provrun.context import evidence_mode as _ev_mode
+
+            from .catalog_api import _local_store_roots, _scrub_local_roots
+
+            eff_mat_mode = _ev_mode(rf.settings.env, eff_mode_arg)
+            cat_source = request.app.state.catalog_source
+            with _domain_errors(cat=cat, source=cat_source):
+                try:
+                    host_cm = _resolve_code_manifest_for_host(
+                        cat,
+                        backend=rf.agent.backend,
+                        model=rf.agent.model,
+                        settings=dict(rf.agent.settings),
+                        code_dir=None,
+                        mode=eff_mat_mode,
+                    )
+                    from .images_api import _prepare_web_image_secrets
+
+                    target_img = pf.image_uri or pf.image or ""
+                    web_sm = _prepare_web_image_secrets(
+                        request,
+                        cat,
+                        (target_img,),
+                        org=rf.settings.org,
+                        mode=eff_mat_mode,
+                    )
+                    resolved_image_doc = materialize_host_image(
+                        cat,
+                        target_img,
+                        org=rf.settings.org,
+                        domain=rf.settings.domain,
+                        env=rf.settings.env,
+                        actor=principal.actor,
+                        mode=eff_mat_mode,
+                        profile=pf.profile,
+                        code_manifest=host_cm,
+                        allow=rf.settings.allow,
+                        secrets_manager=web_sm,
+                        ambient_credentials_allowed=False,
+                    ).to_dict()
+                except (ProvrunError, ProveviError, ProvcatError) as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=_scrub_local_roots(str(exc), _local_store_roots(cat=cat, source=cat_source)),
+                    ) from None
 
         sup = _require_supervisor(request)
         try:
@@ -1342,6 +1394,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 network_mode=pf.network_mode,
                 base_policy=base_policy_doc,
                 credential_refs=cred_refs,
+                resolved_image=resolved_image_doc,
                 mock_response=payload.mock_response,
                 live_level=effective_live,
             )

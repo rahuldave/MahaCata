@@ -30,6 +30,7 @@ import { DataView } from "./DataView";
 import { EvalWorkbenchView } from "./EvalWorkbenchView";
 import { ExperimentsView } from "./ExperimentsView";
 import { HelpTip } from "./HelpTip";
+import { ImagesView } from "./ImagesView";
 import { ModelsView } from "./ModelsView";
 import { ProfilesView } from "./ProfilesView";
 import { ProjectsView } from "./ProjectsView";
@@ -515,6 +516,21 @@ export function AppShell({
               initialStatus={route.profileStatus}
               initialLevel={route.profileLevel}
               defaultOrg={session.principal.org}
+              searchQuery={route.q}
+              onNavigate={onNavigate}
+              onAuthExpired={onAuthExpired}
+            />
+          )}
+
+          {route.section === "images" && (
+            <ImagesView
+              imageUri={route.imageUri}
+              initialTab={route.imageTab}
+              versionAt={route.imageAt}
+              initialOrigin={route.imageOrigin}
+              initialKind={route.imageKind}
+              initialSourceKind={route.imageSourceKind}
+              initialEnv={route.imageEnv}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}
