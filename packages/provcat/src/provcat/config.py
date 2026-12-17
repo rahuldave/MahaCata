@@ -67,11 +67,26 @@ __all__ = [
     "config_delete_impact",
 ]
 
-SECTIONS = ("stores", "schemes", "stages", "entries", "projects", "apps", "cache", "tenants", "admin")
-TENANT_SECTIONS = ("stores", "stages", "entries", "projects", "apps", "cache")
+SECTIONS = ("stores", "schemes", "stages", "entries", "projects", "apps", "registries", "cache", "tenants", "admin")
+TENANT_SECTIONS = ("stores", "stages", "entries", "projects", "apps", "registries", "cache")
 DEFAULT_FILE = "provcat.yaml"
 TENANT_NAME = re.compile(r"[a-z0-9]{1,20}")  # as the org in the example schemes
 RESERVED_APP_NAMES = frozenset({"overview", "apps", "runs", "profile", "prompts", "skills", "answers", "permissions"})
+_REGISTRY_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,252}(?::[0-9]{1,5})?\Z")
+_REGISTRY_KEYS = frozenset({"credential_ref", "username", "username_ref", "mirrors", "insecure_http"})
+_CRED_REF_RE = re.compile(r"^(?:env|local-vault|azure-kv|vault|role|auth-file):[^\s\x00-\x1f\x7f]+\Z")
+_FORBIDDEN_REG_KEY_PARTS: tuple[str, ...] = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "key",
+    "bearer",
+    "credential",
+    "cookie",
+    "value",
+)
+_MIRROR_ENTRY_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,252}(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]{0,127})*\Z")
 
 
 class _FileLockState:
@@ -169,6 +184,55 @@ def _check_apps(apps: dict, where: str, tenant: str | None = None) -> None:
     )
 
 
+def _check_registries(registries: dict, where: str, *, allow_interpolation: bool = True) -> None:
+    """Validate a registries configuration mapping of registry hostnames to non-secret auth and mirror rules."""
+    for host, raw in registries.items():
+        if not isinstance(host, str) or not _REGISTRY_HOST_RE.fullmatch(host) or ".." in host:
+            raise ConfigError(f"{where}: invalid registry host {host!r}; use a lowercase hostname with optional :port")
+        if not isinstance(raw, dict):
+            raise ConfigError(f"{where}: registries.{host} must be a mapping")
+        for key in raw:
+            key_lower = str(key).lower()
+            if key_lower not in _REGISTRY_KEYS and any(part in key_lower for part in _FORBIDDEN_REG_KEY_PARTS):
+                raise ConfigError(
+                    f"{where}: registries.{host} forbids raw secret key {key!r}; use credential_ref instead"
+                )
+        unknown = sorted(str(k) for k in raw if k not in _REGISTRY_KEYS)
+        if unknown:
+            raise ConfigError(f"{where}: registries.{host} has unknown keys: {unknown}")
+        for ref_field in ("credential_ref", "username_ref"):
+            val = raw.get(ref_field)
+            if val is not None:
+                if not isinstance(val, str) or not val.strip():
+                    raise ConfigError(f"{where}: registries.{host}.{ref_field} must be null or a non-empty string")
+                if not (allow_interpolation and _has_interpolation(val)):
+                    if not _CRED_REF_RE.fullmatch(val.strip()):
+                        raise ConfigError(
+                            f"{where}: registries.{host}.{ref_field} must use env:, local-vault:, azure-kv:, "
+                            "vault:, role:, or auth-file: (never a raw secret)"
+                        )
+        username = raw.get("username")
+        if username is not None:
+            if not isinstance(username, str) or not username.strip():
+                raise ConfigError(f"{where}: registries.{host}.username must be null or a non-empty string")
+        mirrors = raw.get("mirrors")
+        if mirrors is not None:
+            if not isinstance(mirrors, list):
+                raise ConfigError(f"{where}: registries.{host}.mirrors must be a list of mirror prefixes")
+            for idx, m in enumerate(mirrors):
+                if not isinstance(m, str) or not m.strip():
+                    raise ConfigError(f"{where}: registries.{host}.mirrors[{idx}] must be a non-empty string")
+                if not (allow_interpolation and _has_interpolation(m)):
+                    clean_m = m.strip().rstrip("/")
+                    if "://" in clean_m or ".." in clean_m or not _MIRROR_ENTRY_RE.fullmatch(clean_m):
+                        raise ConfigError(
+                            f"{where}: registries.{host}.mirrors[{idx}] {m!r} must be a lowercase host or host/prefix"
+                        )
+        insecure = raw.get("insecure_http")
+        if insecure is not None and not isinstance(insecure, bool):
+            raise ConfigError(f"{where}: registries.{host}.insecure_http must be a boolean")
+
+
 def check(cfg: object, where: str) -> dict:
     """Return cfg if it is a dict of known sections that hold dicts."""
     if cfg is None:
@@ -184,6 +248,8 @@ def check(cfg: object, where: str) -> dict:
         _check_projects(cfg["projects"], f"{where}: projects")
     if "apps" in cfg:
         _check_apps(cfg["apps"], f"{where}: apps")
+    if "registries" in cfg:
+        _check_registries(cfg["registries"], f"{where}: registries")
     parts = [(f"tenants.{n}", p) for n, p in cfg.get("tenants", {}).items()]
     for name in cfg.get("tenants", {}):
         if not isinstance(name, str) or not TENANT_NAME.fullmatch(name):
@@ -204,6 +270,8 @@ def check(cfg: object, where: str) -> dict:
             _check_projects(part["projects"], f"{where}: {label}.projects")
         if "apps" in part:
             _check_apps(part["apps"], f"{where}: {label}.apps")
+        if "registries" in part:
+            _check_registries(part["registries"], f"{where}: {label}.registries")
     return cfg
 
 
@@ -265,6 +333,8 @@ def _check_part(cfg: dict, name: str, part: dict, where: str) -> None:
         _check_projects(part["projects"], f"{where}: tenants.{name}", tenant=name)
     if "apps" in part:
         _check_apps(part["apps"], f"{where}: tenants.{name}", tenant=name)
+    if "registries" in part:
+        _check_registries(part["registries"], f"{where}: tenants.{name}.registries")
 
 
 class View(dict):
@@ -274,9 +344,16 @@ class View(dict):
         self,
         cfg: dict,  # The sections of the view
         tenant: str | None,  # The tenant whose view it is; None for the admin's
+        *,
+        tenant_registries: dict[str, dict[str, dict]] | None = None,  # Per-tenant registries in admin view
     ):
         super().__init__(cfg)
         self.tenant = tenant
+        self.tenant_registries: dict[str, dict[str, dict]] = (
+            {t: {h: dict(v) for h, v in regs.items()} for t, regs in tenant_registries.items()}
+            if tenant_registries
+            else {}
+        )
 
 
 def _name(section: str, key: str) -> str:
@@ -307,6 +384,7 @@ def view(cfg: dict, tenant: str | None = None, where: str = "config") -> View:
         parts = [("admin", cfg.get("admin", {}))] + [(f"tenants.{n}", tenants[n]) for n in sorted(tenants)]
     else:
         parts = [(f"tenants.{tenant}", tenants[tenant])]
+    tenant_registries: dict[str, dict[str, dict]] = {}
     for label, part in parts:
         if label != "admin":
             _check_part(cfg, label.split(".", 1)[1], part, where)
@@ -318,9 +396,21 @@ def view(cfg: dict, tenant: str | None = None, where: str = "config") -> View:
                     raise ConfigError(f"{where}: {label}.{section}.{key} is also named elsewhere")
                 names.add(_name(section, key))
                 mine[key] = value
+        if "registries" in part:
+            if tenant is not None:
+                mine_regs = out.setdefault("registries", {})
+                for host, spec in part["registries"].items():
+                    mine_regs[host] = dict(spec)
+            elif label == "admin":
+                mine_regs = out.setdefault("registries", {})
+                for host, spec in part["registries"].items():
+                    mine_regs[host] = dict(spec)
+            else:
+                t_name = label.split(".", 1)[1]
+                tenant_registries[t_name] = {host: dict(spec) for host, spec in part["registries"].items()}
         if "cache" in part and (label == "admin") == (tenant is None):
             out["cache"] = part["cache"]  # each view takes its own part's cache
-    return View({k: v for k, v in out.items() if v or k in cfg}, tenant)
+    return View({k: v for k, v in out.items() if v or k in cfg}, tenant, tenant_registries=tenant_registries)
 
 
 def _interpolate(cfg: dict, where: str) -> dict:
@@ -364,7 +454,16 @@ class ConfigSource(ABC):
         cannot reach into another part."""
         tenant = tenant or None
         cut = view(self.raw_for(tenant), tenant, self.location)
-        return View(check(_interpolate(dict(cut), self.location), self.location), tenant)
+        interp_tenant_regs: dict[str, dict[str, dict]] = {}
+        for t_name, regs in cut.tenant_registries.items():
+            resolved_regs = _interpolate(dict(regs), f"{self.location}: tenants.{t_name}.registries")
+            _check_registries(resolved_regs, f"{self.location}: tenants.{t_name}.registries", allow_interpolation=False)
+            interp_tenant_regs[t_name] = resolved_regs
+        resolved_cut = _interpolate(dict(cut), self.location)
+        checked = check(resolved_cut, self.location)
+        if "registries" in checked:
+            _check_registries(checked["registries"], f"{self.location}: registries", allow_interpolation=False)
+        return View(checked, tenant, tenant_registries=interp_tenant_regs)
 
     def save(
         self,
@@ -828,6 +927,11 @@ def validate_config(
                     sel = parse_selector(target)
                     if sel.kind == "stage":
                         raise ConfigError(f"{where}: stages.{stage_uri}.{stage_name} points at another stage")
+                    if parsed_stage.scheme == "image" and sel.kind != "commit":
+                        raise ConfigError(
+                            f"{where}: stages.{stage_uri}.{stage_name}: image:// stage targets must use commit:, "
+                            f"got {target!r}"
+                        )
 
         resolver = TemplateResolver(
             v.get("schemes"),

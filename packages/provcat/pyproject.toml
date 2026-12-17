@@ -16,6 +16,7 @@ provc = "provcat.cli:main"
 [project.entry-points."provcat.hooks"]
 "provcat.log" = "provcat.hooks:log"
 "provcat.logical_only" = "provcat.hooks:logical_only"
+"provcat.image_basic_gate" = "provcat.hooks:image_basic_gate"
 
 [project.optional-dependencies]
 gcs = [
