@@ -74,6 +74,7 @@ To call another model, change `model` in the run file, and set the key of its pr
 | `provr rerun-spec RUN_ID` | Reconstructs a validated runnable `run.yaml` (or JSON with `--json`) from a recorded leaf run's `run_created` event and staged inputs. |
 | `provr model list\|show\|write` | Lists, inspects, validates and commits cataloged `model://` manifests (`--config`, `--tenant`, `--file`, `-m`, `--provider`, `--pinned-model-id`, `--backend`, `--endpoint-kind`, `--base-url`, `--credential-ref`, `--allowed-env`, `--json`). |
 | `provr agent list\|show\|write` | Lists, inspects, validates and commits cataloged `agent://` manifests (`--config`, `--tenant`, `--file`, `-m`, `--model`, `--system-prompt`, `--skill`, `--tool`, `--json`). |
+| `provr images list\|show\|register\|import\|refresh\|uri` | Lists, inspects, registers (`--from-registry` or `--from-local`), imports (`ext/...`), refreshes and canonicalizes cataloged `image://` container manifests. |
 | `provr judge [RUN ...]` | Scores completed runs with `code`, `rubric`, `reference`, `agentic` or `elo` judges and writes assessments or Elo votes to SQLite. |
 | `provr show RUN` | Prints the events of a run, one line for each, as `prove show` does. |
 | `provr verify RUN` | Checks the evidence, the outputs, the committed bundle and the experiment of a run. It calls the same code as `prove verify`. |
@@ -104,6 +105,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | `--isolated` | Runs the execution in an isolated subprocess worker with an allowlisted environment that strips ambient credentials. |
 | `--code-dir DIR` | Dev-only local directory override for a `code+pkg://` worker. Marks the run `code_dirty: true`, records `code_tree_sha256`, and fails in `strict` mode. |
 | `--runtime NAME` | Selects the execution runtime: `bwrap`, `sandbox_exec`, `none`, `single_container`, or `docker` (alias for `single_container`). |
+| `--container-image REF` | Overrides `runtime.container.image` in `code.yaml` with a cataloged `image://` URI or OCI reference on `single_container` runs. |
 | `--surface NAME` | App access surface label checked against `surfaces.allowed_surface_types` on the governing profile, for example `cli`, `api` or `react_app`. |
 | `--external-facing` | Marks the invocation as externally facing and checks `surfaces.external_facing_allowed` on the governing profile. |
 | `--session-id ID` | Links the run to an interaction session identifier recorded in SQLite. |
@@ -111,7 +113,7 @@ These options go before the command name (and `run`, `sweep`, `rerun-spec` and `
 | `--allow-loopback-mcp` | Permits `http://127.0.0.1` MCP upstreams inside `BrokerGateway` for local development or offline demos. |
 | `--tools-dir DIR` | Folder of Python tool modules (each exporting `TOOLS`) loaded into `ToolRegistry` for `pydantic-ai` runs. |
 
-`provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--project`, `--app`, `--profile-pin`, `--surface`, `--external-facing`, `--runtime`, `--code-dir`, `--session-id`, `--node-cache`, `--allow-loopback-mcp`, `--tools-dir DIR`, `--no-skip-existing`, `--max-parallel N`, `--executions-db PATH` and `--isolated` after the sweep file. Each setup in `sweep.yaml` (and each cataloged `agent.yaml` manifest) can also set `mcp_servers` and `provcat_ro_prefixes`, and a sweep setup can set `runtime`. When `--isolated` is set, `provr sweep` runs `preflight_isolated_sweep()` across every setup before leasing secrets or spawning a worker. `--max-parallel` bounds concurrent cells inside each topological wavefront (default `1`).
+`provr sweep` takes `--config`, `--tenant`, `--mode`, `--bundle-scheme`, `--policy`, `--project`, `--app`, `--profile-pin`, `--surface`, `--external-facing`, `--runtime`, `--code-dir`, `--session-id`, `--node-cache`, `--allow-loopback-mcp`, `--tools-dir DIR`, `--no-skip-existing`, `--max-parallel N`, `--executions-db PATH` and `--isolated` after the sweep file. Each setup in `sweep.yaml` (and each cataloged `agent.yaml` manifest) can also set `mcp_servers` and `provcat_ro_prefixes`, and a sweep setup can set `runtime`. When `--isolated` is set, `provr sweep` runs `preflight_isolated_sweep()` across every setup and materializes any `single_container` images on the host before leasing secrets or spawning a worker. `--max-parallel` bounds concurrent cells inside each topological wavefront (default `1`).
 
 `--profile-pin`, `--surface` and `--session-id` are recorded on both the coordinator run and every cell run. A 5-segment `--app` URI auto-resolves its parent project the same way as `provr run`. The command prints the sweep summary JSON (`total_cells`, `completed`, `executed`, `skipped`, `failed`, `skipped_dependency`, `total_cost_usd`, `cells`) and exits 0 when every cell completes (or 1 if any cell fails or is skipped due to a failed dependency).
 

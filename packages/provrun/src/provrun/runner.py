@@ -258,6 +258,7 @@ async def run_agent(
     allow_http_loopback: bool = False,  # Operator opt-in allowing http://127.0.0.1 MCP upstreams in BrokerGateway
     prompt_suffix: str | None = None,  # Optional suffix appended after resolving a prompt:// URI on agent.prompt
     resolved_image: Any = None,  # Optional host-verified ResolvedImageContext for single_container runs
+    container_image: str | None = None,  # Optional container OCI ref or image:// URI overriding code.yaml
 ) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
     """Run one agent spec once, and seal its evidence and bundle.
 
@@ -347,6 +348,10 @@ async def run_agent(
 
         if not isinstance(resolved_image, ResolvedImageContext):
             raise RunSettingError(f"resolved_image must be a ResolvedImageContext; got {type(resolved_image).__name__}")
+    if container_image is not None:
+        from .code_pkg import _validate_oci_image_ref
+
+        container_image = _validate_oci_image_ref(container_image, field_name="container_image")
     tel = Telemetry.prepare(load_policy(policy), telemetry, evidence_mode(env, mode))
     try:
         # The start's checks scan the libraries, which takes a fifth of a second,
@@ -402,6 +407,7 @@ async def run_agent(
                 allow_http_loopback=allow_http_loopback,
                 prompt_suffix=prompt_suffix,
                 resolved_image=resolved_image,
+                container_image=container_image,
             )
     finally:
         if tel.routes is not None:
@@ -823,6 +829,10 @@ def preflight_isolated_run(
         if rf.agent.model.startswith("model://"):
             iso_profile.check_uri_scheme("model")
 
+    if container_image is not None:
+        from .code_pkg import _validate_oci_image_ref
+
+        container_image = _validate_oci_image_ref(container_image, field_name="container_image")
     norm_rt = _normalize_runtime_name(runtime)
     settings_rt = _parse_settings_runtime(rf.agent.settings)
     eff_rt: str | None = norm_rt or settings_rt
@@ -849,6 +859,8 @@ def preflight_isolated_run(
             eff_image = eff_ct.resolved_ref
             if eff_ct.image.startswith("image://"):
                 eff_image_uri = eff_ct.image
+        elif container_image is not None:
+            raise RunSettingError("container_image can only be passed for single_container runs")
         need_src_read = (
             eff_rt != "single_container"
             or resolved_cm.container is None
@@ -915,6 +927,8 @@ def preflight_isolated_run(
             eff_image = eff_ct.resolved_ref
             if eff_ct.image.startswith("image://"):
                 eff_image_uri = eff_ct.image
+        elif container_image is not None:
+            raise RunSettingError("container_image can only be passed for single_container runs")
         if iso_profile is not None:
             is_local_daemon = (
                 eff_ct is not None
@@ -934,6 +948,8 @@ def preflight_isolated_run(
             )
         if norm_rt == "single_container" or settings_rt == "single_container":
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
+        if container_image is not None:
+            raise RunSettingError("container_image can only be passed for single_container runs")
         if iso_profile is not None and eff_rt is not None:
             iso_profile.check_code_pkg(runtime=eff_rt)
 
@@ -1251,6 +1267,7 @@ async def _run_agent(
     allow_http_loopback: bool = False,
     prompt_suffix: str | None = None,
     resolved_image: Any = None,
+    container_image: str | None = None,
 ) -> RunOutcome:
     """Validate settings, authorize resources before reads, open the run context, and execute run steps."""
     if backend is None:
@@ -1655,10 +1672,12 @@ async def _run_agent(
                 map_ref_to_mirror,
             )
 
-            async def _resolve_and_check_container(cm: Any, *, dirty_flag: bool) -> Any:
+            async def _resolve_and_check_container(cm: Any, *, dirty_flag: bool) -> tuple[Any, Any]:
                 """Authorize, resolve, and policy-check a code package's container runtime."""
                 nonlocal early_denied
                 if eff_code_runtime != "single_container" or cm.container is None:
+                    if container_image is not None:
+                        raise RunSettingError("container_image can only be passed for single_container runs")
                     for pol in active_policies:
                         try:
                             pol.check_code_pkg(
@@ -1669,8 +1688,11 @@ async def _run_agent(
                             )
                         except ProveviError as e:
                             raise RunSettingError(str(e)) from e
-                    return None
-                raw_c_img = cm.container.image.strip()
+                    return None, cm
+                raw_c_img = container_image.strip() if container_image is not None else cm.container.image.strip()
+                eff_cm = (
+                    replace(cm, container=replace(cm.container, image=raw_c_img)) if container_image is not None else cm
+                )
                 if raw_c_img.startswith("image://"):
                     for pol in active_policies:
                         try:
@@ -1684,9 +1706,15 @@ async def _run_agent(
                     early_grants.append((img_grant, "image"))
                     if not img_grant.granted:
                         early_denied = True
-                        return None
+                        return None, eff_cm
                 eff_ct = await _off_loop(
-                    functools.partial(resolve_container_runtime, cm, catalog=catalog, mode=eff_mode)
+                    functools.partial(
+                        resolve_container_runtime,
+                        cm,
+                        catalog=catalog,
+                        mode=eff_mode,
+                        image_override=raw_c_img if container_image is not None else None,
+                    )
                 )
                 if eff_mode == "strict" and not eff_ct.digest:
                     raise RunSettingError(
@@ -1765,7 +1793,7 @@ async def _run_agent(
                         extra_meta["image_source_kind"] = img_m.source.kind
                         if img_m.admission.checks:
                             extra_meta["admission_checks"] = [c.to_dict() for c in img_m.admission.checks]
-                return eff_ct
+                return eff_ct, eff_cm
 
             if is_code_dirty and eff_mode == "strict":
                 raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
@@ -1784,7 +1812,7 @@ async def _run_agent(
                         explicit_runtime=norm_runtime,
                         mode=eff_mode,
                     )
-                    resolved_container_rt = await _resolve_and_check_container(
+                    resolved_container_rt, resolved_code_manifest = await _resolve_and_check_container(
                         resolved_code_manifest, dirty_flag=is_code_dirty
                     )
                     extra_meta["code_uri"] = resolved_code_manifest.uri
@@ -1852,7 +1880,9 @@ async def _run_agent(
                     explicit_runtime=norm_runtime,
                     mode=eff_mode,
                 )
-                resolved_container_rt = await _resolve_and_check_container(resolved_code_manifest, dirty_flag=True)
+                resolved_container_rt, resolved_code_manifest = await _resolve_and_check_container(
+                    resolved_code_manifest, dirty_flag=True
+                )
                 extra_meta["code_dirty"] = True
                 extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
                 extra_meta["code_sha256"] = resolved_code_manifest.sha256
@@ -1877,6 +1907,17 @@ async def _run_agent(
             and (norm_runtime == "single_container" or settings_runtime == "single_container")
         ):
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
+
+        if (
+            not early_denied
+            and container_image is not None
+            and (
+                eff_code_runtime != "single_container"
+                or resolved_code_manifest is None
+                or resolved_code_manifest.container is None
+            )
+        ):
+            raise RunSettingError("container_image can only be passed for single_container runs")
 
         if (
             not early_denied

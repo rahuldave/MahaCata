@@ -93,6 +93,7 @@ def run_worker_payload(
                 "code_pin",
                 "image_digest",
                 "code_dir",
+                "container_image",
                 "allow_http_loopback",
             ):
                 if payload.get(key) is not None:

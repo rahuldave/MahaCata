@@ -1,0 +1,16 @@
+api_version: provcat.image/v1
+kind: worker
+name: benefits-navigator-worker
+description: Minimal non-root Python 3.13 worker container for the Benefits Navigator example
+image_id: sha256:0000000000000000000000000000000000000000000000000000000000000000
+user: "1000:1000"
+wire_protocol: provrun-worker-v1
+source:
+  kind: local_daemon
+  ref: mahacata/benefits-navigator-worker:local
+  transport: local_only
+lineage:
+  source_code: code+pkg://acme/benefits/staging/benefits-v1
+  dockerfile: Dockerfile
+attestation:
+  kind: mounted_source

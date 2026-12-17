@@ -7,6 +7,7 @@
 - `provr rerun-spec RUN` reconstructs a runnable `run.yaml` from a recorded run.
 - `provr model list|show|write` inspects and publishes cataloged `model://` manifests.
 - `provr agent list|show|write` inspects and publishes cataloged `agent://` manifests.
+- `provr images list|show|register|import|refresh|uri` manages cataloged `image://` container manifests.
 - `provr judge [RUN ...]` scores completed runs with code, rubric, reference, agentic or Elo judges.
 - `provr show RUN` prints the events of a run.
 - `provr verify RUN` checks the hash chain, the payloads and the outputs.
@@ -69,6 +70,7 @@ def _dry_run_preflight(
     runtime: str | None = None,
     surface: str | None = None,
     external_facing: bool = False,
+    container_image: str | None = None,
 ) -> dict[str, Any]:
     """Validate RunFile and resolve model, code+pkg, prompt, input, skill, project, experiment and profile pins."""
     from provevi import ProveviError, read_experiment
@@ -123,10 +125,17 @@ def _dry_run_preflight(
             code_manifest, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
         )
         eff_ct_dry = (
-            resolve_container_runtime(code_manifest, catalog=catalog, mode=eff_mode)
+            resolve_container_runtime(
+                code_manifest,
+                catalog=catalog,
+                mode=eff_mode,
+                image_override=container_image,
+            )
             if eff_runtime == "single_container" and code_manifest.container is not None
             else None
         )
+        if container_image is not None and eff_ct_dry is None:
+            raise RunSettingError("--container-image can only be used with single_container runs")
         if eff_runtime == "single_container" and eff_mode == "strict":
             assert eff_ct_dry is not None
             if not eff_ct_dry.digest:
@@ -151,9 +160,18 @@ def _dry_run_preflight(
                 code_manifest, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
             )
             if eff_runtime == "single_container" and code_manifest.container is not None:
-                eff_ct_dry = resolve_container_runtime(code_manifest, catalog=catalog, mode=eff_mode)
+                eff_ct_dry = resolve_container_runtime(
+                    code_manifest,
+                    catalog=catalog,
+                    mode=eff_mode,
+                    image_override=container_image,
+                )
+        if container_image is not None and eff_ct_dry is None:
+            raise RunSettingError("--container-image can only be used with single_container runs")
     else:
         eff_ct_dry = None
+        if container_image is not None:
+            raise RunSettingError("--container-image requires a code+pkg:// manifest or --code-dir")
         if eff_runtime == "single_container" or settings_rt == "single_container":
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
         model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode)
@@ -247,6 +265,7 @@ def _dry_run_preflight(
         surface=surface,
         external_facing=external_facing,
         lease_model_credentials=False,
+        container_image=container_image,
     )
     if pf_res.profile_pin is not None:
         resolved_profile_pin = pf_res.profile_pin
@@ -290,6 +309,11 @@ def _dry_run_preflight(
             "code_dirty": code_dir is not None,
             "runtime": eff_runtime,
             "container_image": eff_ct_dry.resolved_ref if eff_ct_dry is not None else None,
+            "image_uri": (
+                (eff_ct_dry.image_manifest.pinned_uri or eff_ct_dry.image_manifest.uri)
+                if eff_ct_dry is not None and eff_ct_dry.image_manifest is not None
+                else None
+            ),
             "image_digest": (eff_ct_dry.digest or None) if eff_ct_dry is not None else None,
             "prompt_pinned": prompt_pinned,
             "instructions_pinned": instructions_pinned,
@@ -397,6 +421,7 @@ def cmd_run(args) -> int:
     store_uri = _resolve_store_uri(args.store, rf.settings.store)
     eff_runtime = _normalize_runtime_name(getattr(args, "runtime", None))
     eff_surface = getattr(args, "surface", None)
+    eff_container_image = getattr(args, "container_image", None)
     allow_loopback_mcp = bool(getattr(args, "allow_loopback_mcp", False))
 
     if args.dry_run:
@@ -423,6 +448,7 @@ def cmd_run(args) -> int:
             runtime=eff_runtime,
             surface=eff_surface,
             external_facing=bool(getattr(args, "external_facing", False)),
+            container_image=eff_container_image,
         )
         print(json.dumps(summary, indent=2))
         return 0
@@ -449,6 +475,7 @@ def cmd_run(args) -> int:
         resolved_tools_dir = str(td_path)
     has_run_governance = bool(args.profile_pin or rf.settings.profile_pin or args.app or rf.app)
     if args.isolated:
+        from .cli_images import _resolve_code_manifest_for_host, materialize_host_image
         from .runner import preflight_isolated_run
 
         eff_external_facing = bool(getattr(args, "external_facing", False))
@@ -464,7 +491,57 @@ def cmd_run(args) -> int:
             runtime=eff_runtime,
             surface=eff_surface,
             external_facing=eff_external_facing,
+            container_image=eff_container_image,
         )
+        iso_resolved_image_doc: dict[str, Any] | None = None
+        if pf.runtime == "single_container" and (pf.image_uri or pf.image):
+            eff_iso_mode = evidence_mode(rf.settings.env, args.mode)
+            iso_cm = _resolve_code_manifest_for_host(
+                catalog,
+                backend=rf.agent.backend,
+                model=rf.agent.model,
+                settings=dict(rf.agent.settings),
+                code_dir=args.code_dir,
+                mode=eff_iso_mode,
+            )
+            iso_resolved_image_doc = materialize_host_image(
+                catalog,
+                pf.image_uri or pf.image or "",
+                org=rf.settings.org,
+                domain=rf.settings.domain,
+                env=rf.settings.env,
+                actor=rf.settings.actor,
+                mode=eff_iso_mode,
+                profile=pf.profile,
+                code_manifest=iso_cm,
+                allow=rf.settings.allow,
+            ).to_dict()
+        iso_payload: dict[str, Any] = {
+            "run_file": _run_file_to_payload_dict(rf),
+            "catalog_config": str(args.config) if args.config is not None else None,
+            "tenant": args.tenant,
+            "node_cache": str(node_cache_arg) if node_cache_arg is not None else None,
+            "evidence_store": store_uri,
+            "runs_root": str(args.runs) if args.runs is not None else None,
+            "mode": args.mode,
+            "bundle_scheme": args.bundle_scheme,
+            "policy": str(args.policy) if args.policy is not None else None,
+            "app": args.app,
+            "project": args.project,
+            "profile_pin": args.profile_pin,
+            "parent_run": args.parent_run,
+            "session_id": eff_session_id,
+            "code_dir": str(args.code_dir) if args.code_dir is not None else None,
+            "runtime": eff_runtime,
+            "surface": eff_surface,
+            "external_facing": eff_external_facing,
+            "allow_http_loopback": allow_loopback_mcp,
+            "tools_dir": resolved_tools_dir,
+        }
+        if eff_container_image is not None:
+            iso_payload["container_image"] = eff_container_image
+        if iso_resolved_image_doc is not None:
+            iso_payload["resolved_image"] = iso_resolved_image_doc
         plan = ExecutionPlan(
             kind="single_run",
             run_settings=rf.settings,
@@ -477,28 +554,7 @@ def cmd_run(args) -> int:
                 credential_refs=pf.credential_refs,
             ),
             requested_by=rf.settings.actor,
-            payload={
-                "run_file": _run_file_to_payload_dict(rf),
-                "catalog_config": str(args.config) if args.config is not None else None,
-                "tenant": args.tenant,
-                "node_cache": str(node_cache_arg) if node_cache_arg is not None else None,
-                "evidence_store": store_uri,
-                "runs_root": str(args.runs) if args.runs is not None else None,
-                "mode": args.mode,
-                "bundle_scheme": args.bundle_scheme,
-                "policy": str(args.policy) if args.policy is not None else None,
-                "app": args.app,
-                "project": args.project,
-                "profile_pin": args.profile_pin,
-                "parent_run": args.parent_run,
-                "session_id": eff_session_id,
-                "code_dir": str(args.code_dir) if args.code_dir is not None else None,
-                "runtime": eff_runtime,
-                "surface": eff_surface,
-                "external_facing": eff_external_facing,
-                "allow_http_loopback": allow_loopback_mcp,
-                "tools_dir": resolved_tools_dir,
-            },
+            payload=iso_payload,
         )
 
         async def _run_sub() -> Any:
@@ -527,7 +583,9 @@ def cmd_run(args) -> int:
         resolved_cm = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
         resolved_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode)
         if resolved_rt == "single_container" and resolved_cm.container is not None:
-            plan_image = resolved_cm.container.image
+            plan_image = eff_container_image or resolved_cm.container.image
+        elif eff_container_image is not None:
+            raise RunSettingError("--container-image can only be used with single_container runs")
     elif args.code_dir is not None:
         cdir_yaml = Path(args.code_dir).expanduser().resolve() / "code.yaml"
         if cdir_yaml.is_file():
@@ -538,8 +596,12 @@ def cmd_run(args) -> int:
                 resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
             )
             if resolved_rt == "single_container" and resolved_cm.container is not None:
-                plan_image = resolved_cm.container.image
+                plan_image = eff_container_image or resolved_cm.container.image
+        if eff_container_image is not None and plan_image is None:
+            raise RunSettingError("--container-image can only be used with single_container runs")
     else:
+        if eff_container_image is not None:
+            raise RunSettingError("--container-image requires a code+pkg:// manifest or --code-dir")
         if eff_runtime is not None and settings_rt is not None and eff_runtime != settings_rt:
             raise RunSettingError(
                 f"explicit --runtime {eff_runtime!r} conflicts with agent.settings['runtime'] {settings_rt!r}"
@@ -585,6 +647,8 @@ def cmd_run(args) -> int:
         extra["code_dir"] = str(args.code_dir)
     if eff_runtime is not None:
         extra["runtime"] = eff_runtime
+    if eff_container_image is not None:
+        extra["container_image"] = eff_container_image
     if eff_surface is not None:
         extra["surface"] = eff_surface
     if getattr(args, "external_facing", False):
@@ -717,6 +781,8 @@ def cmd_sweep(args) -> int:
 
     has_sweep_governance = bool(args.profile_pin or spec.settings.profile_pin or args.app or spec.app)
     if args.isolated:
+        from .cli_images import materialize_isolated_sweep_images
+
         sweep_doc = load_yaml(Path(args.sweepfile).read_text(encoding="utf-8"))
         pf = preflight_isolated_sweep(
             catalog,
@@ -731,6 +797,42 @@ def cmd_sweep(args) -> int:
             surface=eff_surface,
             external_facing=eff_external_facing,
         )
+        iso_sweep_images = (
+            materialize_isolated_sweep_images(
+                catalog,
+                spec,
+                setup_images=pf.setup_images,
+                mode=evidence_mode(spec.settings.env, args.mode),
+                profile=pf.profile,
+                code_dir=eff_code_dir,
+            )
+            if pf.setup_images
+            else {}
+        )
+        sw_iso_payload: dict[str, Any] = {
+            "sweep_doc": sweep_doc,
+            "catalog_config": str(args.config) if args.config is not None else None,
+            "tenant": args.tenant,
+            "node_cache": str(node_cache_arg) if node_cache_arg is not None else None,
+            "evidence_store": store_uri,
+            "runs_root": str(args.runs) if args.runs is not None else None,
+            "mode": args.mode,
+            "bundle_scheme": args.bundle_scheme,
+            "policy": str(args.policy) if args.policy is not None else None,
+            "app": args.app,
+            "project": args.project,
+            "profile_pin": args.profile_pin,
+            "skip_existing": False if args.no_skip_existing else None,
+            "runtime": eff_runtime,
+            "code_dir": str(eff_code_dir) if eff_code_dir is not None else None,
+            "surface": eff_surface,
+            "external_facing": eff_external_facing,
+            "session_id": eff_session_id,
+            "allow_http_loopback": allow_loopback_mcp,
+            "tools_dir": resolved_tools_dir_sw,
+        }
+        if iso_sweep_images:
+            sw_iso_payload["resolved_images"] = iso_sweep_images
         plan = ExecutionPlan(
             kind="dag_sweep",
             run_settings=spec.settings,
@@ -744,28 +846,7 @@ def cmd_sweep(args) -> int:
             ),
             requested_by=spec.settings.actor,
             max_parallel=args.max_parallel,
-            payload={
-                "sweep_doc": sweep_doc,
-                "catalog_config": str(args.config) if args.config is not None else None,
-                "tenant": args.tenant,
-                "node_cache": str(node_cache_arg) if node_cache_arg is not None else None,
-                "evidence_store": store_uri,
-                "runs_root": str(args.runs) if args.runs is not None else None,
-                "mode": args.mode,
-                "bundle_scheme": args.bundle_scheme,
-                "policy": str(args.policy) if args.policy is not None else None,
-                "app": args.app,
-                "project": args.project,
-                "profile_pin": args.profile_pin,
-                "skip_existing": False if args.no_skip_existing else None,
-                "runtime": eff_runtime,
-                "code_dir": str(eff_code_dir) if eff_code_dir is not None else None,
-                "surface": eff_surface,
-                "external_facing": eff_external_facing,
-                "session_id": eff_session_id,
-                "allow_http_loopback": allow_loopback_mcp,
-                "tools_dir": resolved_tools_dir_sw,
-            },
+            payload=sw_iso_payload,
         )
 
         async def _sweep_sub() -> Any:
@@ -1844,6 +1925,10 @@ def main(
         help="execution runtime for code+pkg:// runs (docker is an alias for single_container)",
     )
     r.add_argument(
+        "--container-image",
+        help="container image:// URI or OCI reference overriding code.yaml runtime.container.image",
+    )
+    r.add_argument(
         "--surface",
         help="app access surface label checked against profile surfaces.allowed_surface_types (for example cli or api)",
     )
@@ -2078,6 +2163,11 @@ def main(
     ag_wr.add_argument("--tool", action="append", help="allowed tool name (repeatable)")
     ag_wr.add_argument("--json", action="store_true", help="output JSON")
     ag_wr.set_defaults(fn=cmd_agent)
+
+    # images list|show|register|import|refresh|uri
+    from .cli_images import add_images_subparser
+
+    add_images_subparser(sub)
 
     # judge
     jd = sub.add_parser("judge", help="score completed runs with code, rubric, reference, agentic or Elo judges")

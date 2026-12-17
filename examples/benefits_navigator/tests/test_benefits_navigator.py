@@ -188,6 +188,32 @@ def test_workflow_unit_worker_and_edge_branches(tmp_path: Path) -> None:
     assert docker_pkg.local_uv is not None and docker_pkg.local_uv.sandbox == "bwrap"
     assert docker_pkg.container is not None and docker_pkg.container.image == "mahacata/benefits-navigator-worker:local"
     assert docker_pkg.container.attestation == "mounted_source"
+
+    # Cataloged image:// bootstrap: requires image_digest in strict staging unless allow_unpinned_container=True.
+    from benefits_navigator.schema import IMAGE_URI
+    from provcat import read_image
+
+    with pytest.raises(ValueError, match="image_digest"):
+        bootstrap_workspace(tmp_path / "ws_img_unpinned", container_image=IMAGE_URI)
+
+    img_dig = "sha256:" + "b" * 64
+    ws_img = bootstrap_workspace(tmp_path / "ws_img", container_image=IMAGE_URI, image_digest=img_dig)
+    ws_img2 = bootstrap_workspace(tmp_path / "ws_img", container_image=IMAGE_URI, image_digest=img_dig)
+    assert ws_img2.image_pin == ws_img.image_pin
+    assert ws_img.image_pin.startswith(f"{IMAGE_URI}?at=commit:")
+    img_cat = Catalog.open(YamlConfig(ws_img.catalog_config), cache_root=ws_img.catalog_cache)
+    img_pkg = read_code_pkg(img_cat, ws_img.code_pkg_pin)
+    assert img_pkg.container is not None and img_pkg.container.image == ws_img.image_pin
+    img_rec = read_image(img_cat, ws_img.image_pin, mode="strict")
+    assert img_rec.digest == img_dig
+
+    ws_img_local = bootstrap_workspace(
+        tmp_path / "ws_img_local",
+        container_image=IMAGE_URI,
+        allow_unpinned_container=True,
+    )
+    local_img_cat = Catalog.open(YamlConfig(ws_img_local.catalog_config), cache_root=ws_img_local.catalog_cache)
+    assert read_image(local_img_cat, ws_img_local.image_pin, mode="lenient").source.kind == "local_daemon"
     import json as _json
     import stat
 
