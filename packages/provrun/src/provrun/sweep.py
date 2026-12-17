@@ -889,8 +889,7 @@ def _find_existing_cell_run(
             expected_instr_pin = ri_pin
             expected_instr_sha = hashlib.sha256(ri_text.encode("utf-8")).hexdigest()
         if not expected_code_dirty:
-            from .code_pkg import read_code_pkg, resolve_code_pkg_uri
-            from .docker_orchestrator import extract_image_digest
+            from .code_pkg import read_code_pkg, resolve_code_pkg_uri, resolve_container_runtime
             from .runner import _parse_settings_runtime, _select_code_runtime
 
             code_pkg_uri = resolve_code_pkg_uri(agent_spec.backend, agent_spec.model, agent_spec.settings)
@@ -908,9 +907,12 @@ def _find_existing_cell_run(
                     and expected_image_digest is None
                     and cm.container is not None
                 ):
-                    extracted_digest = extract_image_digest(cm.container.image)
-                    if extracted_digest:
-                        expected_image_digest = extracted_digest
+                    try:
+                        eff_ct = resolve_container_runtime(cm, catalog=catalog, mode=mode)
+                    except Exception:
+                        return None
+                    if eff_ct.digest:
+                        expected_image_digest = eff_ct.digest
             elif expected_runtime is None:
                 try:
                     expected_runtime = _parse_settings_runtime(agent_spec.settings)
@@ -1108,6 +1110,8 @@ async def run_sweep(
     allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers in BrokerGateway
     node_cache: str | Path | None = None,  # Optional NodeBlobCache root forwarded to orchestrated cell payloads
     tool_registry: Any = None,  # Optional ToolRegistry passed to PydanticAIBackend for tool-using setups
+    resolved_image: Any = None,  # Optional single host-verified ResolvedImageContext for container setups
+    resolved_images: dict[str, Any] | None = None,  # Optional per-setup ResolvedImageContext map
 ) -> SweepResult:  # Aggregated sweep outcome
     """Execute a cartesian setups x questions DAG sweep through `DagRunExecutor`."""
     from .executors import DagRunExecutor
@@ -1140,6 +1144,8 @@ async def run_sweep(
         allow_http_loopback=allow_http_loopback,
         node_cache=node_cache,
         tool_registry=tool_registry,
+        resolved_image=resolved_image,
+        resolved_images=resolved_images,
     ).execute()
 
 

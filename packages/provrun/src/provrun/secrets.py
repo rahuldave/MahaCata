@@ -17,8 +17,10 @@ import json
 import os
 import re
 import secrets as std_secrets
+import shutil
 import struct
 import tempfile
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -127,6 +129,43 @@ class SecretsManager(ABC):
 
     name: str = "secrets"
 
+    def _lease_state(self) -> tuple[threading.Lock, set[str], dict[str, list[Path]]]:
+        """Lazily initialize per-manager lease revocation and temp-path cleanup state."""
+        lock = getattr(self, "_revocation_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._revocation_lock = lock
+            self._revoked_lease_ids: set[str] = set()
+            self._lease_temp_paths: dict[str, list[Path]] = {}
+        return lock, self._revoked_lease_ids, self._lease_temp_paths
+
+    def register_temp_path(
+        self,
+        lease_id: str,  # Lease identifier owning the temporary host auth path
+        path: str | Path,  # Host temporary file or directory removed on revoke()
+    ) -> None:  # Nothing
+        """Associate a temporary host auth path (such as an ephemeral DOCKER_CONFIG dir) with ``lease_id``."""
+        target = Path(path)
+        lock, revoked, temp_paths = self._lease_state()
+        already_revoked = False
+        with lock:
+            if lease_id in revoked:
+                already_revoked = True
+            else:
+                temp_paths.setdefault(lease_id, []).append(target)
+        if already_revoked:
+            _purge_temp_auth_path(target)
+
+    def is_revoked(
+        self,
+        lease_id: SecretLease | str,  # Lease object or lease_id string to query
+    ) -> bool:  # True when revoke() was called for lease_id
+        """Return True when ``lease_id`` has been revoked on this manager."""
+        lid = lease_id.lease_id if isinstance(lease_id, SecretLease) else str(lease_id)
+        lock, revoked, _ = self._lease_state()
+        with lock:
+            return lid in revoked
+
     @abstractmethod
     def supports(
         self,
@@ -148,7 +187,22 @@ class SecretsManager(ABC):
         self,
         lease: SecretLease,  # Lease previously returned by resolve()
     ) -> None:  # Nothing
-        """Revoke a lease when backed by dynamic credentials (no-op for static leases)."""
+        """Mark ``lease`` revoked and delete any temporary host auth directories registered for it."""
+        lock, revoked, temp_paths = self._lease_state()
+        with lock:
+            revoked.add(lease.lease_id)
+            paths = temp_paths.pop(lease.lease_id, [])
+        for p in paths:
+            _purge_temp_auth_path(p)
+
+
+def _purge_temp_auth_path(path: Path) -> None:
+    """Securely remove a host temporary auth file or directory without following symlinks."""
+    with contextlib.suppress(OSError):
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
 
 
 class LocalEnvSecretsManager(SecretsManager):
@@ -638,6 +692,22 @@ class ChainedSecretsManager(SecretsManager):
             if mgr.supports(ref):
                 return mgr.resolve(ref, target_env=target_env, ttl_seconds=ttl_seconds)
         raise SecretError(f"no configured SecretsManager supports {ref!r}")
+
+    def revoke(
+        self,
+        lease: SecretLease,  # Lease previously returned by resolve()
+    ) -> None:  # Nothing
+        """Revoke ``lease`` on this chain and forward revocation to every child manager."""
+        super().revoke(lease)
+        for mgr in self.managers:
+            mgr.revoke(lease)
+
+    def is_revoked(
+        self,
+        lease_id: SecretLease | str,  # Lease object or lease_id string to query
+    ) -> bool:  # True when revoked on this chain or any child manager
+        """Return True when ``lease_id`` has been revoked on this chain or any child manager."""
+        return super().is_revoked(lease_id) or any(mgr.is_revoked(lease_id) for mgr in self.managers)
 
 
 def default_secrets_manager(

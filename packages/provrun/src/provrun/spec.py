@@ -227,6 +227,7 @@ class RunSpec:
     session_id: str | None = None  # Optional multi-turn session ID forwarded to worker request
     parent_run: str | None = None  # Optional parent run ID forwarded to worker request
     execution_id: str | None = None  # Optional orchestration execution ID propagated to container labels
+    resolved_image: Any = None  # Optional host-verified ResolvedImageContext for single_container runs
 
 
 def _check_named_uri(value: Any, label: str, scheme: str, where: str) -> str:

@@ -25,9 +25,25 @@ from typing import TYPE_CHECKING, Any
 
 from provevi import ProfilePolicy, ProveviError
 
-from .code_pkg import CodeManifest, _validate_oci_image_ref
+from .code_pkg import (
+    ATTESTATION_MODES,
+    CodeManifest,
+    _validate_oci_image_ref,
+    resolve_container_runtime,
+)
 from .context import evidence_mode
 from .errors import ProvrunError, RunSettingError
+from .image_resolver import (
+    ImageResolver,
+    ResolvedImageContext,
+    _docker_inspect_json,
+    _effective_registry_host,
+    _safe_registry_config,
+    _sanitized_host_env,
+    _verify_resolved_image_matches_runtime,
+    ephemeral_docker_config,
+    map_ref_to_mirror,
+)
 from .orchestrator import (
     _NEVER_FORWARD_ENV_KEYS,
     _QUEUED_RECONCILE_GRACE_SECONDS,
@@ -59,6 +75,8 @@ from .worker_protocol import (
 )
 
 if TYPE_CHECKING:
+    from provcat import Catalog
+
     from .context import RunContext
     from .spec import RunSpec
 
@@ -82,6 +100,7 @@ DOCKER_LABEL_MANAGED = "com.mahacata.managed"
 DOCKER_NETWORK_MODES: tuple[str, ...] = ("none", "internal", "host")
 
 _IMAGE_DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})\Z")
+_SHA256_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 _UID_GID_RE = re.compile(r"^([0-9]+):([0-9]+)\Z")
 _CONTAINER_NAME_SAFE_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _CONTAINER_NAME_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -282,12 +301,21 @@ def verify_container_attestation(
     cosign_bin: str | None = None,  # Optional explicit path to the cosign binary
     cosign_key: str | None = None,  # Optional public key path or URI for cosign --key verification
     certificate_identity: str | None = None,  # Optional OIDC certificate identity for keyless cosign verification
+    certificate_identity_regexp: str | None = None,  # Optional OIDC identity regexp for keyless cosign verification
     certificate_oidc_issuer: str | None = None,  # Optional OIDC issuer URL for keyless cosign verification
+    env: Mapping[str, str] | None = None,  # Optional explicit subprocess environment (for ephemeral DOCKER_CONFIG)
+    resolved_image_ref: str | None = None,  # Optional resolved OCI ref when manifest.container.image is image://
+    attestation_override: str | None = None,  # Optional resolved effective attestation kind from image.yaml
 ) -> str:  # Verified image digest string (sha256:<64 hex>) or empty string in lenient untagged mode
     """Verify container image digest pinning and source-correspondence attestation."""
     if manifest.container is None:
         raise RunSettingError(f"code package {manifest.name!r} has no runtime.container section")
-    clean_img = _validate_oci_image_ref(manifest.container.image, field_name="runtime.container.image")
+    raw_img = resolved_image_ref if resolved_image_ref is not None else manifest.container.image
+    clean_img = _validate_oci_image_ref(raw_img, field_name="runtime.container.image")
+    if clean_img.startswith("image://"):
+        raise RunSettingError(
+            f"container image {clean_img!r} must be resolved from the catalog before attestation verification"
+        )
     digest = extract_image_digest(clean_img)
     if mode == "strict":
         if dirty:
@@ -296,7 +324,7 @@ def verify_container_attestation(
             raise RunSettingError(
                 f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); got {clean_img!r}"
             )
-        att = manifest.container.attestation
+        att = attestation_override if attestation_override is not None else (manifest.container.attestation or "none")
         if att == "mounted_source":
             if code_dir is None or not Path(code_dir).is_dir():
                 raise RunSettingError(
@@ -325,16 +353,33 @@ def verify_container_attestation(
                             _validate_safe_option(certificate_oidc_issuer, label="certificate_oidc_issuer"),
                         ]
                     )
+                elif certificate_identity_regexp and certificate_oidc_issuer:
+                    id_flags.extend(
+                        [
+                            "--certificate-identity-regexp",
+                            _validate_safe_option(certificate_identity_regexp, label="certificate_identity_regexp"),
+                            "--certificate-oidc-issuer",
+                            _validate_safe_option(certificate_oidc_issuer, label="certificate_oidc_issuer"),
+                        ]
+                    )
                 else:
                     raise RunSettingError(
                         f"strict mode {att} verification for {clean_img!r} requires cosign_key, "
-                        "certificate_identity + certificate_oidc_issuer, or an explicit attestation_verifier"
+                        "certificate_identity/certificate_identity_regexp + certificate_oidc_issuer, "
+                        "or an explicit attestation_verifier"
                     )
                 if att == "cosign":
                     cmd = [cb, "verify", *id_flags, clean_img]
                 else:
                     cmd = [cb, "verify-attestation", "--type", "slsaprovenance", *id_flags, clean_img]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                    env=dict(env) if env is not None else None,
+                )
                 if proc.returncode != 0:
                     detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
                     raise RunSettingError(f"container {att} attestation failed for {clean_img!r}: {detail}")
@@ -343,6 +388,11 @@ def verify_container_attestation(
                         f"container slsa provenance for {clean_img!r} does not match "
                         f"source.commit {manifest.source.commit!r}"
                     )
+        else:
+            raise RunSettingError(
+                f"strict mode forbids container attestation kind {att!r} for {clean_img!r}; "
+                f"allowed: {ATTESTATION_MODES}"
+            )
     return digest or ""
 
 
@@ -419,10 +469,18 @@ def build_docker_run_command(
     cpu_limit: str | None = None,  # Optional Docker --cpus cap (for example "2")
     pids_limit: int = _DEFAULT_PIDS_LIMIT,  # Maximum PIDs inside the container
     extra_env: Mapping[str, str] | None = None,  # Optional non-secret environment variables
+    pull_policy: str | None = None,  # Optional Docker --pull policy ("always", "missing", or "never")
     docker_bin: str = "docker",  # Path to the docker binary
 ) -> list[str]:  # Complete docker run argv ready for subprocess execution
     """Construct a hardened ``docker run`` command enforcing read-only rootfs and dropped capabilities."""
     clean_img = _validate_oci_image_ref(image, field_name="container image")
+    if clean_img.startswith("image://"):
+        raise RunSettingError(f"container image {clean_img!r} must be resolved before calling build_docker_run_command")
+    clean_pull: str | None = None
+    if pull_policy is not None:
+        clean_pull = pull_policy.strip().lower()
+        if clean_pull not in ("always", "missing", "never"):
+            raise RunSettingError(f"pull_policy must be 'always', 'missing', or 'never', got {pull_policy!r}")
     if not entrypoint:
         raise RunSettingError("container entrypoint must be non-empty")
     ep0 = _validate_safe_option(entrypoint[0], label="container entrypoint[0]")
@@ -486,6 +544,7 @@ def build_docker_run_command(
         docker_bin,
         "run",
         "--rm",
+        *(["--pull", clean_pull] if clean_pull is not None else []),
         "--name",
         clean_name,
         "--label",
@@ -657,6 +716,10 @@ async def run_container_worker(
     cosign_key: str | None = None,  # Optional public key path or URI for cosign --key verification
     certificate_identity: str | None = None,  # Optional OIDC certificate identity for keyless cosign verification
     certificate_oidc_issuer: str | None = None,  # Optional OIDC issuer URL for keyless cosign verification
+    resolved_image: ResolvedImageContext | None = None,  # Optional host-verified image context (--pull=never)
+    catalog: Catalog | None = None,  # Optional provcat Catalog for resolving image:// manifests
+    secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for host-side image pull auth
+    env_name: str = "dev",  # Lifecycle environment used when resolving image:// directly
 ) -> WorkerRunResult:  # Validated output summary, parsed JSON, usage, and imported event count
     """Run one ``provrun-worker-v1`` process inside a hardened single OCI container."""
     if manifest.container is None:
@@ -664,32 +727,257 @@ async def run_container_worker(
     clean_net = _validate_network_mode(network_mode, profile=profile)
     if mode == "strict" and clean_net != "none" and profile is None:
         raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
-    if profile is not None:
-        try:
-            profile.check_code_pkg(
-                manifest.pinned_uri or manifest.uri or None,
-                dirty=dirty,
-                runtime="single_container",
-                image=manifest.container.image,
-            )
-        except ProveviError as exc:
-            raise RunSettingError(str(exc)) from exc
 
-    mount_code_dir = code_dir if (manifest.container.attestation == "mounted_source" or dirty) else None
-    verify_container_attestation(
-        manifest,
-        mode=mode,
-        code_dir=mount_code_dir,
-        dirty=dirty,
-        attestation_verifier=attestation_verifier,
-        cosign_key=cosign_key,
-        certificate_identity=certificate_identity,
-        certificate_oidc_issuer=certificate_oidc_issuer,
-    )
+    eff_resolved = resolved_image
+    pull_policy: str | None = None
+    eff_user: str
+    eff_att: str
+    eff_run_image: str
+
+    if eff_resolved is not None:
+        eff_user = _validate_container_user(eff_resolved.user, mode=mode)
+        eff_att = eff_resolved.attestation_kind
+        eff_run_image = eff_resolved.image_resolved_ref or eff_resolved.image_id
+        pull_policy = "never"
+        eff_ct_check = (
+            resolve_container_runtime(manifest, catalog=catalog, mode=mode)
+            if (catalog is not None or not manifest.container.image.startswith("image://"))
+            else None
+        )
+        img_policy_uri, img_origin, img_src_kind, img_mirrors = _verify_resolved_image_matches_runtime(
+            eff_resolved,
+            eff_ct_check,
+            image_ref_or_uri=manifest.container.image,
+            catalog=catalog,
+            org=getattr(ctx, "org", None),
+            env=env_name,
+            mode=mode,
+            expected_user=manifest.container.user,
+            expected_attestation=manifest.container.attestation,
+        )
+        reg_ref = eff_run_image if img_src_kind == "registry" else None
+        if profile is not None:
+            try:
+                if manifest.container.image.strip().startswith("image://") or img_policy_uri is not None:
+                    profile.check_uri_scheme("image")
+                profile.check_code_pkg(
+                    manifest.pinned_uri or manifest.uri or None,
+                    dirty=dirty,
+                    runtime="single_container",
+                    image=reg_ref,
+                )
+                profile.check_image(
+                    img_policy_uri,
+                    raw_ref=None if img_policy_uri else eff_run_image,
+                    origin=img_origin,
+                    source_kind=img_src_kind,
+                    resolved_ref=reg_ref,
+                    mirrors=img_mirrors,
+                    mode=mode,
+                )
+            except ProveviError as exc:
+                raise RunSettingError(str(exc)) from exc
+        mount_code_dir = code_dir if (eff_att == "mounted_source" or dirty) else None
+        if mode == "strict":
+            if dirty:
+                raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
+            if eff_att == "mounted_source" and (mount_code_dir is None or not Path(mount_code_dir).is_dir()):
+                raise RunSettingError(
+                    f"container attestation 'mounted_source' requires a verified source snapshot for {manifest.name!r}"
+                )
+    else:
+        eff_rt = resolve_container_runtime(manifest, catalog=catalog, mode=mode)
+        eff_user = eff_rt.user
+        eff_att = eff_rt.attestation
+        eff_run_image = eff_rt.resolved_ref
+        src_kind = eff_rt.image_manifest.source.kind if eff_rt.image_manifest is not None else "registry"
+        reg_ref = eff_rt.resolved_ref if src_kind == "registry" else None
+        img_policy_uri = (
+            (eff_rt.image_manifest.pinned_uri or eff_rt.image_manifest.uri)
+            if eff_rt.image_manifest is not None
+            else None
+        )
+        mapped_mirrors: tuple[str, ...] = ()
+        if eff_rt.image_manifest is not None and src_kind == "registry":
+            r_host = _effective_registry_host(eff_rt.image_manifest.source)
+            r_cfg = _safe_registry_config(catalog, r_host, tenant=getattr(ctx, "org", None))
+            mapped_mirrors = tuple(
+                dict.fromkeys(
+                    [
+                        *(
+                            map_ref_to_mirror(eff_rt.image_manifest.source.ref, m, digest=eff_rt.image_manifest.digest)
+                            for m in eff_rt.image_manifest.source.mirrors
+                        ),
+                        *(
+                            map_ref_to_mirror(
+                                eff_rt.image_manifest.source.ref, str(m).strip(), digest=eff_rt.image_manifest.digest
+                            )
+                            for m in (r_cfg.get("mirrors") or ())
+                            if isinstance(m, str) and m.strip()
+                        ),
+                    ]
+                )
+            )
+        if profile is not None:
+            try:
+                if manifest.container.image.strip().startswith("image://") or img_policy_uri is not None:
+                    profile.check_uri_scheme("image")
+                profile.check_code_pkg(
+                    manifest.pinned_uri or manifest.uri or None,
+                    dirty=dirty,
+                    runtime="single_container",
+                    image=reg_ref,
+                )
+                profile.check_image(
+                    img_policy_uri,
+                    raw_ref=None if eff_rt.image_manifest is not None else eff_rt.resolved_ref,
+                    origin=eff_rt.image_manifest.origin if eff_rt.image_manifest is not None else None,
+                    source_kind=src_kind,
+                    resolved_ref=reg_ref,
+                    mirrors=mapped_mirrors,
+                    mode=mode,
+                )
+            except ProveviError as exc:
+                raise RunSettingError(str(exc)) from exc
+        mount_code_dir = code_dir if (eff_att == "mounted_source" or dirty) else None
+        if eff_rt.image_manifest is not None:
+            if catalog is None:
+                raise RunSettingError(f"catalog is required to resolve container image {manifest.container.image!r}")
+            eff_sm = secrets_manager if secrets_manager is not None else ctx.broker.secrets_manager
+            img_grant, img_manifest, img_lease = ctx.broker.authorize_container_image(
+                ctx,
+                manifest.container.image,
+                catalog=catalog,
+                env=env_name,
+                code_uri=manifest.pinned_uri or manifest.uri or None,
+                mode=mode,
+                secrets_manager=eff_sm,
+            )
+            try:
+                ctx.broker.record(ctx, img_grant, purpose="container_image")
+                custom_v = (
+                    (lambda _ref: bool(attestation_verifier(manifest))) if attestation_verifier is not None else None
+                )
+                eff_resolved = await asyncio.to_thread(
+                    ImageResolver(
+                        docker_bin=docker_bin,
+                        cosign_key=cosign_key,
+                        attestation_verifier=custom_v,
+                    ).ensure_image,
+                    img_grant,
+                    img_manifest,
+                    img_lease,
+                    catalog=catalog,
+                    env=env_name,
+                    secrets_manager=eff_sm,
+                    policy=profile,
+                    mode=mode,
+                    expected_source_commit=manifest.source.commit,
+                    effective_user=eff_user,
+                    effective_attestation=eff_att,
+                    tenant=getattr(ctx, "org", None),
+                )
+            finally:
+                if img_lease is not None and eff_sm is not None:
+                    eff_sm.revoke(img_lease)
+            eff_run_image = eff_resolved.image_resolved_ref or eff_resolved.image_id
+            pull_policy = "never"
+            if mode == "strict":
+                if dirty:
+                    raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
+                if eff_att == "mounted_source" and (mount_code_dir is None or not Path(mount_code_dir).is_dir()):
+                    raise RunSettingError(
+                        "container attestation 'mounted_source' requires a verified source snapshot for "
+                        f"{manifest.name!r}"
+                    )
+        else:
+            ambient_ok = True if profile is None else profile.ambient_credentials_allowed
+            if not ambient_ok:
+                with ephemeral_docker_config(registry_host=None, credentials=None) as iso_cfg:
+                    iso_env = _sanitized_host_env(iso_cfg, ambient_credentials_allowed=False)
+                    verify_container_attestation(
+                        manifest,
+                        mode=mode,
+                        code_dir=mount_code_dir,
+                        dirty=dirty,
+                        attestation_verifier=attestation_verifier,
+                        cosign_key=cosign_key,
+                        certificate_identity=certificate_identity,
+                        certificate_oidc_issuer=certificate_oidc_issuer,
+                        env=iso_env,
+                        resolved_image_ref=eff_run_image,
+                        attestation_override=eff_att,
+                    )
+                eff_sm = secrets_manager if secrets_manager is not None else ctx.broker.secrets_manager
+                img_grant, _, img_lease = ctx.broker.authorize_container_image(
+                    ctx,
+                    eff_run_image,
+                    catalog=catalog,
+                    env=env_name,
+                    code_uri=manifest.pinned_uri or manifest.uri or None,
+                    mode=mode,
+                    secrets_manager=eff_sm,
+                )
+                try:
+                    ctx.broker.record(ctx, img_grant, purpose="container_image")
+                    eff_resolved = await asyncio.to_thread(
+                        ImageResolver(docker_bin=docker_bin).ensure_image,
+                        img_grant,
+                        None,
+                        img_lease,
+                        catalog=catalog,
+                        env=env_name,
+                        secrets_manager=eff_sm,
+                        policy=profile,
+                        mode=mode,
+                        raw_image_ref=eff_run_image,
+                        effective_user=eff_user,
+                        effective_attestation=eff_att,
+                        tenant=getattr(ctx, "org", None),
+                    )
+                finally:
+                    if img_lease is not None and eff_sm is not None:
+                        eff_sm.revoke(img_lease)
+                eff_run_image = eff_resolved.image_resolved_ref or eff_resolved.image_id
+                pull_policy = "never"
+            else:
+                verify_container_attestation(
+                    manifest,
+                    mode=mode,
+                    code_dir=mount_code_dir,
+                    dirty=dirty,
+                    attestation_verifier=attestation_verifier,
+                    cosign_key=cosign_key,
+                    certificate_identity=certificate_identity,
+                    certificate_oidc_issuer=certificate_oidc_issuer,
+                    resolved_image_ref=eff_run_image,
+                    attestation_override=eff_att,
+                )
 
     probe = await asyncio.to_thread(probe_docker, docker_bin=docker_bin)
     if not probe.ok or not probe.binary:
         raise ProvrunError(f"docker preflight failed: {probe.error}. {probe.remediation}")
+
+    if eff_resolved is not None:
+        if not _SHA256_IMAGE_ID_RE.fullmatch(eff_resolved.image_id or ""):
+            raise ProvrunError(
+                f"resolved container image {eff_run_image!r} has invalid image_id {eff_resolved.image_id!r}"
+            )
+        local_info = await asyncio.to_thread(_docker_inspect_json, probe.binary, eff_run_image)
+        if local_info is None and eff_run_image != eff_resolved.image_id:
+            local_info = await asyncio.to_thread(_docker_inspect_json, probe.binary, eff_resolved.image_id)
+            if local_info is not None:
+                eff_run_image = eff_resolved.image_id
+        if local_info is None:
+            raise ProvrunError(
+                f"pre-resolved container image {eff_run_image!r} ({eff_resolved.image_id}) is absent from local Docker"
+            )
+        actual_id = str(local_info.get("Id") or "").strip()
+        if actual_id != eff_resolved.image_id:
+            raise ProvrunError(
+                f"local Docker image ID mismatch for {eff_run_image!r}: expected {eff_resolved.image_id!r}, "
+                f"got {actual_id!r}"
+            )
 
     events_dir = ctx.folder / "worker_events"
     if events_dir.is_symlink():
@@ -710,7 +998,7 @@ async def run_container_worker(
     # Keep input_dir frozen read-only (0o555/0o444) and isolate host worker_events at 0o700.
     # When container UID differs from host UID (for example 1000:1000 on a UID-1001 CI runner),
     # temporarily apply sticky 0o1777 on output/scratch and 0o666 on the 0o700-guarded events file.
-    uid_differs = manifest.container.user.strip() != f"{os.getuid()}:{os.getgid()}"
+    uid_differs = eff_user.strip() != f"{os.getuid()}:{os.getgid()}"
     events_path.chmod(0o666 if uid_differs else 0o600)
     if uid_differs:
         with contextlib.suppress(OSError):
@@ -728,7 +1016,7 @@ async def run_container_worker(
             internal_net = await asyncio.to_thread(_create_internal_network, probe.binary, eff_exec_id)
 
         argv = build_docker_run_command(
-            image=manifest.container.image,
+            image=eff_run_image,
             entrypoint=manifest.container.entrypoint,
             container_name=container_name,
             execution_id=eff_exec_id,
@@ -750,8 +1038,9 @@ async def run_container_worker(
             pass_broker_token_env=bool(run.broker_token),
             network_mode=clean_net,
             internal_network_name=internal_net,
-            user=manifest.container.user,
+            user=eff_user,
             mode=mode,
+            pull_policy=pull_policy,
             docker_bin=probe.binary,
         )
 
@@ -825,7 +1114,7 @@ async def run_container_worker(
         )
     except PermissionError as exc:
         raise ProvrunError(
-            f"cannot read container output written by user {manifest.container.user!r}: {exc}; "
+            f"cannot read container output written by user {eff_user!r}: {exc}; "
             "ensure container writes world-readable artifacts or matches the host UID:GID"
         ) from exc
     return WorkerRunResult(
@@ -850,6 +1139,7 @@ class LocalDockerOrchestrator(Orchestrator):
         work_dir: str | Path | None = None,  # Folder storing NDJSON execution event logs
         secrets_manager: SecretsManager | None = None,  # Host-side SecretsManager for credential_refs
         docker_bin: str | None = None,  # Optional explicit path to the docker CLI binary
+        catalog: Catalog | None = None,  # Optional provcat Catalog for resolving image:// URIs in plans
         environ: Mapping[str, str] | None = None,  # Optional host environment mapping
     ) -> None:
         self.store = store if store is not None else SqliteExecutionStore(default_executions_db(environ=environ))
@@ -860,6 +1150,7 @@ class LocalDockerOrchestrator(Orchestrator):
         self.secrets_manager = (
             secrets_manager if secrets_manager is not None else default_secrets_manager(environ=environ)
         )
+        self.catalog = catalog
         self._docker_bin = docker_bin
         self._tasks: dict[str, asyncio.Task[ExecutionHandle]] = {}
         self._results: dict[str, Any] = {}
@@ -930,9 +1221,113 @@ class LocalDockerOrchestrator(Orchestrator):
         )
         if eff_mode == "strict" and clean_net != "none" and plan.profile is None:
             raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
+        resolved_img_ref: str | None = plan.runtime_config.image
+        resolved_img_uri: str | None = None
+        resolved_img_origin: str | None = None
+        resolved_img_source_kind: str = "registry"
+        resolved_img_mirrors: tuple[str, ...] = ()
         if plan.runtime_config.image is not None:
-            _validate_oci_image_ref(plan.runtime_config.image, field_name="runtime_config.image")
-            if eff_mode == "strict" and extract_image_digest(plan.runtime_config.image) is None:
+            canon_plan_img = _validate_oci_image_ref(plan.runtime_config.image, field_name="runtime_config.image")
+            resolved_img_ref = canon_plan_img
+            has_pre_resolved = "resolved_image" in plan.payload and plan.payload.get("resolved_image") is not None
+            if has_pre_resolved:
+                raw_pre = plan.payload.get("resolved_image")
+                if not isinstance(raw_pre, Mapping) or not raw_pre.get("image_resolved_ref"):
+                    raise RunSettingError(
+                        "plan.payload['resolved_image'] must be a valid ResolvedImageContext mapping "
+                        "with non-empty image_resolved_ref"
+                    )
+                pre_ctx = ResolvedImageContext.from_dict(raw_pre)
+                plan_img_manifest = None
+                if canon_plan_img.startswith("image://") and self.catalog is not None:
+                    from provcat import ConfigError, read_image
+
+                    try:
+                        plan_img_manifest = read_image(self.catalog, canon_plan_img, mode=eff_mode)
+                    except ConfigError as exc:
+                        raise RunSettingError(f"cannot resolve image {plan.runtime_config.image!r}: {exc}") from exc
+                (
+                    resolved_img_uri,
+                    resolved_img_origin,
+                    resolved_img_source_kind,
+                    resolved_img_mirrors,
+                ) = _verify_resolved_image_matches_runtime(
+                    pre_ctx,
+                    image_ref_or_uri=canon_plan_img,
+                    image_manifest=plan_img_manifest,
+                    catalog=self.catalog,
+                    org=plan.run_settings.org,
+                    env=plan.run_settings.env,
+                    mode=eff_mode,
+                )
+                resolved_img_ref = pre_ctx.image_resolved_ref
+            elif canon_plan_img.startswith("image://"):
+                if self.catalog is None:
+                    raise RunSettingError(
+                        "LocalDockerOrchestrator requires catalog or pre-resolved 'resolved_image' in plan.payload "
+                        f"to validate image URI {plan.runtime_config.image!r}"
+                    )
+                from provcat import ConfigError, read_image
+
+                try:
+                    img_manifest = read_image(self.catalog, canon_plan_img, mode=eff_mode)
+                except ConfigError as exc:
+                    raise RunSettingError(f"cannot resolve image {plan.runtime_config.image!r}: {exc}") from exc
+                resolved_img_uri = img_manifest.pinned_uri or img_manifest.uri
+                resolved_img_origin = img_manifest.origin
+                resolved_img_source_kind = img_manifest.source.kind
+                _validate_container_user(img_manifest.user, mode=eff_mode)
+                if eff_mode == "strict":
+                    if resolved_img_source_kind != "registry":
+                        raise RunSettingError(
+                            f"strict mode forbids {resolved_img_source_kind!r} image {plan.runtime_config.image!r}"
+                        )
+                    if not img_manifest.digest:
+                        raise RunSettingError(
+                            "strict mode requires a digest-pinned image (@sha256:...); "
+                            f"got {plan.runtime_config.image!r}"
+                        )
+                    if img_manifest.attestation.kind not in ATTESTATION_MODES:
+                        raise RunSettingError(
+                            f"strict mode forbids container attestation kind {img_manifest.attestation.kind!r} "
+                            f"for {plan.runtime_config.image!r}; allowed: {ATTESTATION_MODES}"
+                        )
+                if img_manifest.source.kind == "registry":
+                    r_host = _effective_registry_host(img_manifest.source)
+                    r_cfg = _safe_registry_config(self.catalog, r_host, tenant=plan.run_settings.org)
+                    if r_cfg.get("insecure_http") is True and (eff_mode == "strict" or plan.run_settings.env != "dev"):
+                        raise RunSettingError(
+                            f"registries.{r_host}.insecure_http=true is forbidden outside dev/lenient mode"
+                        )
+                    head = img_manifest.source.ref.split("@", 1)[0]
+                    if "/" in head:
+                        pref, last = head.rsplit("/", 1)
+                        base_no_tag = f"{pref}/{last.rsplit(':', 1)[0]}" if ":" in last else head
+                    else:
+                        base_no_tag = head.split(":", 1)[0]
+                    resolved_img_ref = (
+                        f"{base_no_tag}@{img_manifest.digest}" if img_manifest.digest else img_manifest.source.ref
+                    )
+                    resolved_img_mirrors = tuple(
+                        dict.fromkeys(
+                            [
+                                *(
+                                    map_ref_to_mirror(img_manifest.source.ref, m, digest=img_manifest.digest)
+                                    for m in img_manifest.source.mirrors
+                                ),
+                                *(
+                                    map_ref_to_mirror(
+                                        img_manifest.source.ref, str(m).strip(), digest=img_manifest.digest
+                                    )
+                                    for m in (r_cfg.get("mirrors") or ())
+                                    if isinstance(m, str) and m.strip()
+                                ),
+                            ]
+                        )
+                    )
+                else:
+                    resolved_img_ref = img_manifest.image_id or img_manifest.source.ref
+            elif eff_mode == "strict" and extract_image_digest(canon_plan_img) is None:
                 raise RunSettingError(
                     f"strict mode requires a digest-pinned image (@sha256:...); got {plan.runtime_config.image!r}"
                 )
@@ -941,6 +1336,7 @@ class LocalDockerOrchestrator(Orchestrator):
                 raise RunSettingError(
                     "profile policy restricts allowed_image_registries and requires an explicit runtime_config.image"
                 )
+            reg_ref_for_pol = resolved_img_ref if resolved_img_source_kind == "registry" else None
             try:
                 plan.profile.check_runtime(
                     topology="single_container",
@@ -951,8 +1347,20 @@ class LocalDockerOrchestrator(Orchestrator):
                 )
                 plan.profile.check_code_pkg(
                     runtime="single_container",
-                    image=plan.runtime_config.image,
+                    image=reg_ref_for_pol,
                 )
+                if plan.runtime_config.image is not None:
+                    if plan.runtime_config.image.strip().startswith("image://") or resolved_img_uri is not None:
+                        plan.profile.check_uri_scheme("image")
+                    plan.profile.check_image(
+                        resolved_img_uri,
+                        raw_ref=None if resolved_img_uri else resolved_img_ref,
+                        origin=resolved_img_origin,
+                        source_kind=resolved_img_source_kind,
+                        resolved_ref=reg_ref_for_pol,
+                        mirrors=resolved_img_mirrors,
+                        mode=eff_mode,
+                    )
             except ProveviError as exc:
                 raise RunSettingError(str(exc)) from exc
 

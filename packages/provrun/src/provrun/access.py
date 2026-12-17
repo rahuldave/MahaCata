@@ -69,9 +69,10 @@ MODES = ("mounted_snapshot", "pinned_read", "mounted_readwrite", "retrieval", "a
 GRANTED_BY_STUB = ("mounted_snapshot", "pinned_read")
 GRANTED_BY_RESOURCE_BROKER = ("mounted_snapshot", "pinned_read", "retrieval", "api")
 RESOURCE_SCHEMES: frozenset[str] = frozenset(
-    {"profile", "project", "app", "experiment", "agent", "model", "prompt", "skill", "mcp", "code+pkg"}
+    {"profile", "project", "app", "experiment", "agent", "model", "prompt", "skill", "mcp", "code+pkg", "image"}
 )
 _COMMIT_HEX = re.compile(r"[0-9a-f]{7,64}")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class AccessDenied(ProvrunError):
@@ -351,6 +352,295 @@ class Broker(ABC):
             None,
         )
 
+    def authorize_container_image(
+        self,
+        ctx: RunContext | RunScope,  # RunContext or RunScope requesting container image access
+        image_ref: str,  # Cataloged image:// URI or raw OCI image reference
+        *,
+        catalog: Any = None,  # Optional provcat Catalog resolving image:// and registries:
+        env: str | None = None,  # Optional environment override (defaults to ctx.env)
+        code_uri: str | None = None,  # Optional owning code+pkg:// URI
+        mode: str = "lenient",  # Evidence mode: "lenient" or "strict"
+        secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager override
+        auto_register: bool = False,  # Whether to allow on-the-fly auto-registration on catalog miss
+    ) -> tuple[Grant, Any, SecretLease | None]:  # (Grant, ImageManifest | None, SecretLease | None)
+        """Authorize a container image (``image://`` or raw OCI ref) and lease its host registry credential."""
+        from provcat import ConfigError, ProvcatError, read_image, validate_image_uri
+
+        from .image_resolver import ImageResolver, resolve_registry_host
+
+        clean_ref = image_ref.strip() if isinstance(image_ref, str) else ""
+        uri = clean_ref if "://" in clean_ref else f"oci://{clean_ref}"
+        policy_name = self.__class__.__name__
+        eff_env = env or getattr(ctx, "env", "dev")
+        eff_sm = secrets_manager if secrets_manager is not None else self.secrets_manager
+        profiles = self.effective_profiles()
+
+        def _deny(reason: str) -> tuple[Grant, Any, SecretLease | None]:
+            """Build a denied container-image Grant tuple with no manifest or lease."""
+            return (
+                Grant(f"grant-{secrets.token_hex(6)}", uri, "pinned_read", "deny", reason, None, policy_name),
+                None,
+                None,
+            )
+
+        if not clean_ref:
+            return _deny("container image reference must be non-empty")
+
+        manifest = None
+        reg_host: str | None = None
+        cred_ref: str | None = None
+        tenant_org = getattr(ctx, "org", None)
+
+        if clean_ref.startswith("image://"):
+            try:
+                parsed_u = validate_image_uri(clean_ref)
+            except ConfigError as exc:
+                return _deny(str(exc))
+            tenant_org = tenant_org or parsed_u.org
+            for prof in profiles:
+                try:
+                    prof.check_uri_scheme("image")
+                    prof.check_image(parsed_u.uri, origin=parsed_u.origin, mode=mode)
+                except ProveviError as exc:
+                    return _deny(str(exc))
+            uri_grant = self.decide(ctx, clean_ref, "pinned_read", "image")
+            if not uri_grant.granted:
+                return uri_grant, None, None
+            if catalog is None:
+                return _deny(f"catalog is required to resolve {clean_ref!r}")
+            try:
+                manifest = read_image(catalog, clean_ref, mode=mode)
+            except ProvcatError as exc:
+                return _deny(f"cannot read image manifest {clean_ref!r}: {exc}")
+            from .image_resolver import _effective_registry_host, _strip_tag_and_digest, map_ref_to_mirror
+
+            if manifest.source.kind == "registry":
+                try:
+                    reg_host = _effective_registry_host(manifest.source)
+                except ProvrunError as exc:
+                    return _deny(str(exc))
+                base_no_tag = _strip_tag_and_digest(manifest.source.ref)
+                resolved_ref = f"{base_no_tag}@{manifest.digest}" if manifest.digest else manifest.source.ref
+            else:
+                reg_host = None
+                resolved_ref = None
+            try:
+                reg_cfg = (
+                    catalog.registry_config(reg_host, tenant=tenant_org)
+                    if (reg_host is not None and catalog is not None)
+                    else None
+                ) or {}
+            except ProvcatError as exc:
+                return _deny(str(exc))
+            all_mirrors: list[str] = []
+            if manifest.source.kind == "registry":
+                for m in manifest.source.mirrors:
+                    mapped = map_ref_to_mirror(manifest.source.ref, m, digest=manifest.digest)
+                    if mapped not in all_mirrors:
+                        all_mirrors.append(mapped)
+                for m in reg_cfg.get("mirrors") or ():
+                    if isinstance(m, str) and m.strip():
+                        mapped = map_ref_to_mirror(manifest.source.ref, m.strip(), digest=manifest.digest)
+                        if mapped not in all_mirrors:
+                            all_mirrors.append(mapped)
+            for prof in profiles:
+                try:
+                    prof.check_image(
+                        manifest.pinned_uri or parsed_u.uri,
+                        origin=parsed_u.origin,
+                        source_kind=manifest.source.kind,
+                        resolved_ref=resolved_ref,
+                        mirrors=all_mirrors,
+                        mode=mode,
+                    )
+                except ProveviError as exc:
+                    return _deny(str(exc))
+            if manifest.source.kind == "registry":
+                if reg_cfg.get("insecure_http") is True and (mode == "strict" or eff_env != "dev"):
+                    return _deny(f"registries.{reg_host}.insecure_http=true is forbidden outside dev/lenient mode")
+                cred_ref = manifest.source.credential_ref or reg_cfg.get("credential_ref")
+        else:
+            from provcat import canonicalize_external_image_uri
+
+            from .code_pkg import _validate_oci_image_ref
+            from .docker_orchestrator import extract_image_digest
+            from .image_resolver import _effective_registry_host, _strip_tag_and_digest, map_ref_to_mirror
+
+            try:
+                clean_ref = _validate_oci_image_ref(clean_ref, field_name="container_image")
+            except ProvrunError as exc:
+                return _deny(str(exc))
+            if mode == "strict" and not auto_register and extract_image_digest(clean_ref) is None:
+                return _deny(
+                    f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); got {clean_ref!r}"
+                )
+            reg_host = resolve_registry_host(clean_ref)
+            try:
+                reg_cfg = (catalog.registry_config(reg_host, tenant=tenant_org) if catalog is not None else None) or {}
+            except ProvcatError as exc:
+                return _deny(str(exc))
+            if reg_cfg.get("insecure_http") is True and (mode == "strict" or eff_env != "dev"):
+                return _deny(f"registries.{reg_host}.insecure_http=true is forbidden outside dev/lenient mode")
+            mirrors = [
+                map_ref_to_mirror(clean_ref, str(m).strip())
+                for m in (reg_cfg.get("mirrors") or ())
+                if isinstance(m, str) and m.strip()
+            ]
+            if auto_register:
+                if mode == "strict" and (
+                    not profiles or not all(p.effective_image_auto_register(mode="strict") for p in profiles)
+                ):
+                    return _deny("on-the-fly image auto-registration is forbidden in strict mode")
+                if catalog is None or not tenant_org or not getattr(ctx, "domain", None):
+                    return _deny("auto_register requires catalog, org, and domain")
+                try:
+                    canon_uri = canonicalize_external_image_uri(
+                        clean_ref,
+                        org=tenant_org,
+                        domain=ctx.domain,
+                        env=eff_env,
+                        mode=mode,
+                    )
+                except ConfigError as exc:
+                    return _deny(str(exc))
+                for prof in profiles:
+                    try:
+                        prof.check_uri_scheme("image")
+                        prof.check_image(
+                            canon_uri,
+                            raw_ref=clean_ref,
+                            origin="ext",
+                            source_kind="registry",
+                            resolved_ref=clean_ref,
+                            mirrors=mirrors,
+                            mode=mode,
+                            auto_register=True,
+                        )
+                    except ProveviError as exc:
+                        return _deny(str(exc))
+                auto_grant = self.decide(ctx, canon_uri, "pinned_read", "image")
+                if not auto_grant.granted:
+                    return auto_grant, None, None
+                ambient_ok = all(p.ambient_credentials_allowed for p in profiles)
+                try:
+                    resolver = ImageResolver()
+                    manifest = resolver.auto_register_external_image(
+                        catalog,
+                        clean_ref,
+                        org=tenant_org,
+                        domain=ctx.domain,
+                        env=eff_env,
+                        mode=mode,
+                        policy=None,
+                        secrets_manager=eff_sm,
+                        ambient_credentials_allowed=ambient_ok,
+                    )
+                except (ProvrunError, ProveviError, ConfigError, Exception) as exc:
+                    return _deny(f"auto-registration failed for {clean_ref!r}: {exc}")
+                # Re-validate the returned (possibly pre-existing) manifest against all active profiles and registries:.
+                if manifest.source.kind == "registry":
+                    try:
+                        reg_host = _effective_registry_host(manifest.source)
+                    except ProvrunError as exc:
+                        return _deny(str(exc))
+                    try:
+                        reg_cfg = catalog.registry_config(reg_host, tenant=tenant_org) or {}
+                    except ProvcatError as exc:
+                        return _deny(str(exc))
+                    if reg_cfg.get("insecure_http") is True and (mode == "strict" or eff_env != "dev"):
+                        return _deny(f"registries.{reg_host}.insecure_http=true is forbidden outside dev/lenient mode")
+                    base_no_tag = _strip_tag_and_digest(manifest.source.ref)
+                    m_resolved_ref: str | None = (
+                        f"{base_no_tag}@{manifest.digest}" if manifest.digest else manifest.source.ref
+                    )
+                    m_mirrors = list(
+                        dict.fromkeys(
+                            [
+                                *(
+                                    map_ref_to_mirror(manifest.source.ref, m, digest=manifest.digest)
+                                    for m in manifest.source.mirrors
+                                ),
+                                *(
+                                    map_ref_to_mirror(manifest.source.ref, str(m).strip(), digest=manifest.digest)
+                                    for m in (reg_cfg.get("mirrors") or ())
+                                    if isinstance(m, str) and m.strip()
+                                ),
+                            ]
+                        )
+                    )
+                    cred_ref = manifest.source.credential_ref or reg_cfg.get("credential_ref")
+                else:
+                    reg_host = None
+                    m_resolved_ref = None
+                    m_mirrors = []
+                    cred_ref = None
+                for prof in profiles:
+                    try:
+                        prof.check_image(
+                            manifest.pinned_uri or manifest.uri,
+                            origin=manifest.origin,
+                            source_kind=manifest.source.kind,
+                            resolved_ref=m_resolved_ref,
+                            mirrors=m_mirrors,
+                            mode=mode,
+                        )
+                    except ProveviError as exc:
+                        return _deny(str(exc))
+                uri = manifest.pinned_uri or manifest.uri
+            else:
+                for prof in profiles:
+                    try:
+                        prof.check_image(
+                            raw_ref=clean_ref,
+                            source_kind="registry",
+                            resolved_ref=clean_ref,
+                            mirrors=mirrors,
+                            mode=mode,
+                            auto_register=False,
+                        )
+                    except ProveviError as exc:
+                        return _deny(str(exc))
+                cred_ref = reg_cfg.get("credential_ref")
+
+        expires = (datetime.now(UTC) + timedelta(hours=1)).isoformat(timespec="seconds")
+        if cred_ref is not None:
+            if eff_sm is None:
+                return _deny(f"no SecretsManager configured for registry credential_ref {cred_ref!r}")
+            try:
+                lease = eff_sm.resolve(str(cred_ref))
+            except SecretError as exc:
+                return _deny(f"registry credential resolution failed: {exc}")
+            return (
+                Grant(
+                    f"grant-{secrets.token_hex(6)}",
+                    uri,
+                    "pinned_read",
+                    "grant",
+                    "container image and registry lease authorized",
+                    expires,
+                    policy_name,
+                    lease_id=lease.lease_id,
+                    lease_ref=lease.ref,
+                ),
+                manifest,
+                lease,
+            )
+
+        return (
+            Grant(
+                f"grant-{secrets.token_hex(6)}",
+                uri,
+                "pinned_read",
+                "grant",
+                "container image authorized",
+                expires,
+                policy_name,
+            ),
+            manifest,
+            None,
+        )
+
     def authorize_mcp(
         self,
         ctx: RunContext | RunScope,  # RunContext or RunScope requesting MCP access
@@ -484,7 +774,13 @@ class StubBroker(Broker):
         if mode not in GRANTED_BY_STUB:
             return answer(False, f"the stub broker grants only {' and '.join(GRANTED_BY_STUB)}, not {mode}")
         if u.selector is not None:
-            if not any(parse(entry) == u for entry in self.allow if "?at=" in entry):
+            is_sha256_pin = (
+                u.scheme == "image"
+                and u.selector.kind == "sha256"
+                and _SHA256_HEX.fullmatch(u.selector.value) is not None
+            )
+            exact_sel = any(parse(entry) == u for entry in self.allow if "?at=" in entry)
+            if not exact_sel and not (is_sha256_pin and self._allowed(str(u.without_selector()))):
                 return answer(
                     False,
                     f"the selector ?at={u.selector} is not in the allow list; "
@@ -668,8 +964,14 @@ class ResourceBroker(Broker):
 
         if u.selector is not None:
             is_immutable_pin = (
-                u.selector.kind == "commit" and _COMMIT_HEX.fullmatch(u.selector.value) is not None
-            ) or (u.selector.kind == "version" and bool(u.selector.value))
+                (u.selector.kind == "commit" and _COMMIT_HEX.fullmatch(u.selector.value) is not None)
+                or (u.selector.kind == "version" and bool(u.selector.value))
+                or (
+                    u.scheme == "image"
+                    and u.selector.kind == "sha256"
+                    and _SHA256_HEX.fullmatch(u.selector.value) is not None
+                )
+            )
             exact_match = any("?at=" in entry and parse(entry) == u for entry in self.allow if _is_valid_uri(entry))
             if not exact_match and not (is_immutable_pin and self._allowed(str(u.without_selector()))):
                 return self._make_grant(
@@ -960,3 +1262,27 @@ class _ProfileBoundBroker(Broker):
             except ProveviError as exc:
                 return self._deny(f"tool://{tool_name}", "api", str(exc))
         return self.inner.authorize_mcp(ctx, mcp_uri, mode=mode, tool_name=tool_name, purpose=purpose)
+
+    def authorize_container_image(
+        self,
+        ctx: RunContext | RunScope,
+        image_ref: str,
+        *,
+        catalog: Any = None,
+        env: str | None = None,
+        code_uri: str | None = None,
+        mode: str = "lenient",
+        secrets_manager: SecretsManager | None = None,
+        auto_register: bool = False,
+    ) -> tuple[Grant, Any, SecretLease | None]:
+        """Enforce outer ProfilePolicy image rules and host SecretsManager leasing via Broker base."""
+        return super().authorize_container_image(
+            ctx,
+            image_ref,
+            catalog=catalog,
+            env=env,
+            code_uri=code_uri,
+            mode=mode,
+            secrets_manager=secrets_manager if secrets_manager is not None else self.secrets_manager,
+            auto_register=auto_register,
+        )

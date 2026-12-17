@@ -1262,6 +1262,26 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 except ProvuiError as exc:
                     raise HTTPException(status_code=403, detail=str(exc)) from None
 
+            def _check_image_uri(img_u: str) -> None:
+                """Authorize and confine each container image:// URI before reading image.yaml."""
+                img_folder, img_file_sel, img_file_base = _manifest_folder_and_file_uris(img_u, "image.yaml")
+                for res_u in dict.fromkeys(
+                    (
+                        img_folder.split("?", 1)[0].rstrip("/"),
+                        img_file_base.split("?", 1)[0].rstrip("/"),
+                    )
+                ):
+                    img_grant = broker.decide_action(
+                        ActionRequest(principal=principal, action="catalog.read", resource=res_u)
+                    )
+                    if not img_grant.granted:
+                        raise AccessForbiddenError(img_grant)
+                for c_u in dict.fromkeys((img_u, img_folder, img_file_sel, img_file_base)):
+                    try:
+                        _assert_uri_confined(cat, c_u)
+                    except ProvuiError as exc:
+                        raise HTTPException(status_code=403, detail=str(exc)) from None
+
             pf = preflight_isolated_run(
                 cat,
                 rf,
@@ -1276,6 +1296,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 inherited_experiment=inherited_exp,
                 on_profile_visit=_check_profile_hop,
                 on_code_source_uri=_check_code_source_uri,
+                on_image_uri=_check_image_uri,
             )
             cred_refs = list(pf.credential_refs)
 

@@ -45,6 +45,10 @@ local-bind = "provrun.stagers:LocalBindStager"
 grep_file = "provrun.tools.grep:grep_file"
 add_note = "provrun.tools.note:add_note"
 
+[project.entry-points."provcat.hooks"]
+"provrun.image_registry_gate" = "provrun.image_resolver:image_registry_gate"
+"provrun.image_attestation_gate" = "provrun.image_resolver:image_attestation_gate"
+
 [tool.uv.sources]
 provcat = { workspace = true }
 provevi = { workspace = true }

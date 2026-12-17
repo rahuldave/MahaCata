@@ -12,9 +12,11 @@ from __future__ import annotations
 import copy
 import fnmatch
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+
+from urllib.parse import unquote
 
 import yaml
 
@@ -195,6 +197,9 @@ def _check_control_loosening(
         (("evidence", "bundle_required"), False),
         (("data", "db", "read_only"), False),
         (("execution", "allow_dirty_code"), True),
+        (("execution", "allow_external_images"), True),
+        (("execution", "image_auto_register"), True),
+        (("execution", "require_cataloged_images"), False),
         (("delegation", "enabled"), True),
     )
     for path, looser_val in bool_rules:
@@ -208,6 +213,19 @@ def _check_control_loosening(
                 warnings.append(f"{dotted} cleared from {p_val!r}")
         elif r_val == looser_val:
             warnings.append(f"{dotted} loosened from {p_val!r} to {r_val!r}")
+
+    # Default-deny image booleans under strict profiles: even when the parent omitted
+    # allow_external_images or image_auto_register, setting them to True in a child is a loosening.
+    for optin_bool_path in (
+        ("execution", "allow_external_images"),
+        ("execution", "image_auto_register"),
+    ):
+        p_ok, p_val = _nested_get(parent, optin_bool_path)
+        if p_ok and p_val is not None:
+            continue  # Handled by bool_rules above
+        _, r_val = _nested_get(resolved, optin_bool_path)
+        if r_val is True:
+            warnings.append(f"{'.'.join(optin_bool_path)} enabled from omitted strict default (False) to True")
 
     net_path = ("sandbox", "network_mode")
     p_ok, p_net = _nested_get(parent, net_path)
@@ -245,6 +263,8 @@ def _check_control_loosening(
         ("execution", "allowed_backends"),
         ("execution", "allowed_code_uris"),
         ("execution", "allowed_runtimes"),
+        ("execution", "allowed_images"),
+        ("execution", "allowed_image_sources"),
         ("execution", "allowed_image_registries"),
         ("access", "allowed_schemes"),
         ("access", "allowed_mcp_servers"),
@@ -295,6 +315,19 @@ def _check_control_loosening(
             ]
             if added:
                 warnings.append(f"{'.'.join(opt_path)} widened with {added!r}")
+
+    # Default strict allowed_image_sources is ["registry"]: enabling any non-registry source
+    # (such as local_daemon) when parent omitted allowed_image_sources is a loosening.
+    p_src_ok, p_srcs = _nested_get(parent, ("execution", "allowed_image_sources"))
+    if not p_src_ok or p_srcs is None:
+        _, r_srcs = _nested_get(resolved, ("execution", "allowed_image_sources"))
+        if isinstance(r_srcs, list):
+            extra_srcs = [s for s in r_srcs if isinstance(s, str) and s.strip().lower() != "registry"]
+            if extra_srcs:
+                warnings.append(
+                    "execution.allowed_image_sources widened beyond omitted strict default "
+                    f"['registry'] with {extra_srcs!r}"
+                )
 
     denylist_paths = (
         ("tools", "denied_tools"),
@@ -405,6 +438,13 @@ def _deep_merge_section(
             continue
         if policy == "strict" and sec == "access" and k == "allowed_cross_env_mcps" and k not in p_val and v:
             raise ProveviError(f"strict parent profile forbids enabling {dotted}")
+        if policy == "strict" and sec == "execution" and k not in p_val:
+            if k in ("allow_external_images", "image_auto_register") and v is True:
+                raise ProveviError(f"strict parent profile forbids enabling {dotted}")
+            if k == "allowed_image_sources" and isinstance(v, list):
+                extra = [s for s in v if not isinstance(s, str) or s.strip().lower() != "registry"]
+                if extra:
+                    raise ProveviError(f"strict parent profile forbids widening {dotted} with {extra!r}")
         if policy == "strict" and k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
             raise ProveviError(f"strict parent profile forbids overriding {dotted}")
         status = "overridden" if k in p_val else "added"
@@ -456,6 +496,18 @@ def resolve_profile(
                 and c_val.get("allowed_cross_env_mcps")
             ):
                 raise ProveviError("strict parent profile forbids enabling access.allowed_cross_env_mcps")
+            if policy == "strict" and sec == "execution" and isinstance(c_val, Mapping):
+                if c_val.get("allow_external_images") is True:
+                    raise ProveviError("strict parent profile forbids enabling execution.allow_external_images")
+                if c_val.get("image_auto_register") is True:
+                    raise ProveviError("strict parent profile forbids enabling execution.image_auto_register")
+                c_srcs = c_val.get("allowed_image_sources")
+                if isinstance(c_srcs, list):
+                    extra = [s for s in c_srcs if not isinstance(s, str) or s.strip().lower() != "registry"]
+                    if extra:
+                        raise ProveviError(
+                            f"strict parent profile forbids widening execution.allowed_image_sources with {extra!r}"
+                        )
             merged[sec] = copy.deepcopy(c_val)
             _record_leaf_origins(sec, c_val, "added", origins)
             continue
@@ -493,6 +545,16 @@ def _as_bool_opt(doc: Mapping[str, Any], path: tuple[str, ...], default: bool) -
     return val
 
 
+def _as_bool_nullable(doc: Mapping[str, Any], path: tuple[str, ...]) -> bool | None:
+    """Validate an optional boolean field at path, preserving None when omitted."""
+    present, val = _nested_get(doc, path)
+    if not present or val is None:
+        return None
+    if not isinstance(val, bool):
+        raise ProveviError(f"profile {'.'.join(path)} must be true or false, not {val!r}")
+    return val
+
+
 def _as_str_tuple(doc: Mapping[str, Any], path: tuple[str, ...]) -> tuple[str, ...]:
     """Validate an optional list of non-empty strings at path."""
     present, val = _nested_get(doc, path)
@@ -501,6 +563,94 @@ def _as_str_tuple(doc: Mapping[str, Any], path: tuple[str, ...]) -> tuple[str, .
     if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
         raise ProveviError(f"profile {'.'.join(path)} must be a list of non-empty strings")
     return tuple(x.strip() for x in val)
+
+
+def _as_str_tuple_nullable(doc: Mapping[str, Any], path: tuple[str, ...]) -> tuple[str, ...] | None:
+    """Validate an optional list of non-empty strings at path, preserving None when omitted."""
+    present, val = _nested_get(doc, path)
+    if not present or val is None:
+        return None
+    if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+        raise ProveviError(f"profile {'.'.join(path)} must be a list of non-empty strings")
+    return tuple(x.strip() for x in val)
+
+
+def _canonical_docker_hub_ref(ref: str) -> str:
+    """Normalize short Docker Hub OCI refs (``python@sha256:...`` -> ``docker.io/library/python@sha256:...``)."""
+    clean = ref.strip()
+    head, sep, tail = clean.partition("@")
+    if "/" not in head:
+        return f"docker.io/library/{head}{sep}{tail}"
+    first, rest = head.split("/", 1)
+    first_low = first.lower()
+    if "." in first or ":" in first or first_low == "localhost":
+        if first_low in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+            if "/" not in rest:
+                return f"docker.io/library/{rest}{sep}{tail}"
+            return f"docker.io/{rest}{sep}{tail}"
+        return clean
+    return f"docker.io/{head}{sep}{tail}"
+
+
+def _registry_prefix_matches(candidate: str, prefix: str) -> bool:
+    """Return True when candidate equals prefix or continues with '/', '@', or an OCI ':tag' (not ':port/...')."""
+    clean_cand = candidate.strip()
+    clean_pref = prefix.strip().rstrip("/")
+    if not clean_cand or not clean_pref:
+        return False
+    for cand in (clean_cand, _canonical_docker_hub_ref(clean_cand)):
+        if cand == clean_pref:
+            return True
+        if cand.startswith(clean_pref + "/") or cand.startswith(clean_pref + "@"):
+            return True
+        if cand.startswith(clean_pref + ":"):
+            # ':' is an OCI tag separator only if no '/' appears before any '@digest' suffix.
+            after_colon = cand[len(clean_pref) + 1 :]
+            before_digest = after_colon.split("@", 1)[0]
+            if "/" not in before_digest:
+                return True
+    return False
+
+
+def _split_image_uri_and_selector(raw: str) -> tuple[str, str | None]:
+    """Normalize and percent-decode an image:// URI into ``(selectorless_folder_uri, selector_str_or_None)``."""
+    text = raw.strip()
+    base, sep, query = text.partition("?")
+    clean_base = base.rstrip("/")
+    if "://" in clean_base:
+        scheme, rest = clean_base.split("://", 1)
+        decoded_parts = [unquote(seg) for seg in rest.split("/") if seg]
+        if decoded_parts and decoded_parts[-1].lower() == "image.yaml":
+            decoded_parts = decoded_parts[:-1]
+        clean_base = f"{scheme.lower()}://{'/'.join(decoded_parts)}"
+    elif clean_base.lower().endswith("/image.yaml"):
+        clean_base = clean_base[: -len("/image.yaml")]
+    sel = unquote(query[3:]) if sep and query.startswith("at=") else (unquote(query) if sep else None)
+    return clean_base, sel
+
+
+def _image_uri_origin(base_uri: str) -> str:
+    """Return 'ext' when percent-decoded image://org/domain/env/ext/... else 'own'."""
+    rest = base_uri.split("://", 1)[1] if "://" in base_uri else base_uri
+    parts = [unquote(p) for p in rest.split("/") if p]
+    return "ext" if len(parts) >= 4 and parts[3].lower() == "ext" else "own"
+
+
+def _image_uri_matches_pattern(candidate_uri: str, pattern: str) -> bool:
+    """Match an image:// URI against an allowlist pattern while keeping own wildcards disjoint from /ext/."""
+    cand_base, cand_sel = _split_image_uri_and_selector(candidate_uri)
+    pat_base, pat_sel = _split_image_uri_and_selector(pattern)
+    if not cand_base.startswith("image://") or not pat_base.startswith("image://"):
+        return False
+    cand_origin = _image_uri_origin(cand_base)
+    pat_origin = _image_uri_origin(pat_base)
+    if cand_origin != pat_origin:
+        return False
+    if not fnmatch.fnmatchcase(cand_base, pat_base):
+        return False
+    if pat_sel is not None:
+        return cand_sel is not None and fnmatch.fnmatchcase(cand_sel, pat_sel)
+    return True
 
 
 def _as_pos_int_opt(doc: Mapping[str, Any], path: tuple[str, ...]) -> int | None:
@@ -591,7 +741,12 @@ class ProfilePolicy:
     allow_dirty_code: bool = False  # Allow unpinned local working-tree code runs in dev mode
     allowed_code_uris: tuple[str, ...] = ()  # Non-empty allowlist of permitted code+pkg:// URI patterns
     allowed_runtimes: tuple[str, ...] = ()  # Non-empty allowlist of permitted execution runtimes
+    allowed_images: tuple[str, ...] = ()  # Non-empty segment-aware allowlist of permitted image:// URIs
+    allow_external_images: bool | None = None  # Permit ext/ images; None resolves True in lenient, False in strict
+    allowed_image_sources: tuple[str, ...] | None = None  # Permitted image sources; None -> registry+local / registry
     allowed_image_registries: tuple[str, ...] = ()  # Non-empty allowlist of permitted container image registry prefixes
+    require_cataloged_images: bool = False  # Reject raw OCI image strings when True
+    image_auto_register: bool | None = None  # On-the-fly catalog minting; None -> True in lenient, False in strict
     allowed_schemes: tuple[str, ...] = ()  # Non-empty allowlist of permitted URI schemes
     denied_schemes: tuple[str, ...] = ()  # Denylist of forbidden URI schemes
     allowed_mcp_servers: tuple[str, ...] = ()  # Non-empty allowlist of permitted mcp:// server names or URIs
@@ -682,17 +837,119 @@ class ProfilePolicy:
                 )
         if image is not None and self.allowed_image_registries:
             clean_img = image.strip()
-            reg_ok = False
-            for reg in self.allowed_image_registries:
-                prefix = reg.strip().rstrip("/")
-                if clean_img == prefix or clean_img.startswith(prefix + "/"):
-                    reg_ok = True
-                    break
-            if not reg_ok:
+            if not any(_registry_prefix_matches(clean_img, reg) for reg in self.allowed_image_registries):
                 raise ProveviError(
                     f"profile policy forbids container image {clean_img!r}; "
                     f"allowed registries: {list(self.allowed_image_registries)}"
                 )
+
+    def effective_allow_external_images(
+        self,
+        *,
+        mode: str = "lenient",  # Evidence mode: "lenient" or "strict"
+    ) -> bool:  # Effective external-image allowance
+        """Return whether external ``image://.../ext/...`` URIs are permitted in ``mode``."""
+        if self.allow_external_images is not None:
+            return self.allow_external_images
+        return mode.strip().lower() != "strict"
+
+    def effective_allowed_image_sources(
+        self,
+        *,
+        mode: str = "lenient",  # Evidence mode: "lenient" or "strict"
+    ) -> tuple[str, ...]:  # Permitted image source.kind values
+        """Return the effective permitted ``source.kind`` tuple for ``mode``."""
+        if self.allowed_image_sources is not None:
+            return self.allowed_image_sources
+        return ("registry",) if mode.strip().lower() == "strict" else ("registry", "local_daemon")
+
+    def effective_image_auto_register(
+        self,
+        *,
+        mode: str = "lenient",  # Evidence mode: "lenient" or "strict"
+    ) -> bool:  # Whether on-the-fly catalog minting is permitted
+        """Return whether on-the-fly external image registration is permitted in ``mode``."""
+        if self.image_auto_register is not None:
+            return self.image_auto_register
+        return mode.strip().lower() != "strict"
+
+    def check_image(
+        self,
+        image_uri: str | None = None,  # Optional cataloged image:// URI (with or without ?at= selector)
+        *,
+        raw_ref: str | None = None,  # Optional uncataloged raw OCI image string
+        origin: str | None = None,  # Optional explicit image origin ("own" or "ext")
+        source_kind: str | None = None,  # Optional source.kind ("registry" or "local_daemon")
+        resolved_ref: str | None = None,  # Optional resolved OCI ref checked against allowed_image_registries
+        mirrors: Sequence[str] = (),  # Optional mirror refs checked against allowed_image_registries
+        mode: str = "lenient",  # Evidence mode: "lenient" or "strict"
+        auto_register: bool = False,  # True when checking permission to mint a missing catalog image entry
+    ) -> None:  # Nothing; raises ProveviError on any image policy violation
+        """Verify cataloged and raw container image references, sources, registries, mirrors, and auto-registration."""
+        clean_mode = mode.strip().lower() if isinstance(mode, str) else "lenient"
+        if self.require_cataloged_images and (raw_ref is not None or image_uri is None):
+            raise ProveviError(
+                "profile policy requires cataloged image:// URIs and forbids raw image reference "
+                f"{raw_ref or resolved_ref!r}"
+            )
+        if auto_register and not self.effective_image_auto_register(mode=clean_mode):
+            raise ProveviError(
+                "profile policy forbids on-the-fly image auto-registration (execution.image_auto_register is false)"
+            )
+        eff_origin = origin
+        if image_uri is not None:
+            clean_uri = image_uri.strip()
+            norm_base, _ = _split_image_uri_and_selector(clean_uri)
+            if not norm_base.startswith("image://"):
+                raise ProveviError(f"profile policy expected an image:// URI, got {clean_uri!r}")
+            if eff_origin is None:
+                eff_origin = _image_uri_origin(norm_base)
+            if eff_origin == "ext" and not self.effective_allow_external_images(mode=clean_mode):
+                raise ProveviError(
+                    f"profile policy forbids external image {clean_uri!r} (execution.allow_external_images is false)"
+                )
+            if self.allowed_images:
+                if not any(_image_uri_matches_pattern(clean_uri, pat) for pat in self.allowed_images):
+                    raise ProveviError(
+                        f"profile policy forbids container image {clean_uri!r}; "
+                        f"allowed images: {list(self.allowed_images)}"
+                    )
+        else:
+            if self.allowed_images:
+                raise ProveviError(
+                    f"profile policy restricts execution.allowed_images {list(self.allowed_images)} and forbids "
+                    f"uncataloged image reference {raw_ref or resolved_ref!r}"
+                )
+            if eff_origin == "ext" and not self.effective_allow_external_images(mode=clean_mode):
+                raise ProveviError("profile policy forbids external images (execution.allow_external_images is false)")
+
+        if source_kind is not None:
+            clean_sk = source_kind.strip().lower()
+            allowed_sources = tuple(s.strip().lower() for s in self.effective_allowed_image_sources(mode=clean_mode))
+            if clean_sk not in allowed_sources:
+                raise ProveviError(
+                    f"profile policy forbids image source kind {clean_sk!r}; allowed: {list(allowed_sources)}"
+                )
+
+        if self.allowed_image_registries:
+            refs_to_check: list[str] = []
+            if resolved_ref is not None and resolved_ref.strip():
+                refs_to_check.append(resolved_ref.strip())
+            elif raw_ref is not None and raw_ref.strip():
+                refs_to_check.append(raw_ref.strip())
+            for m in mirrors:
+                if isinstance(m, str) and m.strip():
+                    refs_to_check.append(m.strip())
+            if source_kind is not None and source_kind.strip().lower() == "registry" and not refs_to_check:
+                raise ProveviError(
+                    "profile policy restricts allowed_image_registries and requires a resolved registry image reference"
+                )
+            for ref in refs_to_check:
+                if not any(_registry_prefix_matches(ref, reg) for reg in self.allowed_image_registries):
+                    raise ProveviError(
+                        f"profile policy forbids container image or mirror {ref!r}; "
+                        f"allowed registries: {list(self.allowed_image_registries)}"
+                    )
 
     def check_model(
         self,
@@ -855,7 +1112,14 @@ class ProfilePolicy:
             "allow_dirty_code": self.allow_dirty_code,
             "allowed_code_uris": list(self.allowed_code_uris),
             "allowed_runtimes": list(self.allowed_runtimes),
+            "allowed_images": list(self.allowed_images),
+            "allow_external_images": self.allow_external_images,
+            "allowed_image_sources": list(self.allowed_image_sources)
+            if self.allowed_image_sources is not None
+            else None,
             "allowed_image_registries": list(self.allowed_image_registries),
+            "require_cataloged_images": self.require_cataloged_images,
+            "image_auto_register": self.image_auto_register,
             "allowed_schemes": list(self.allowed_schemes),
             "denied_schemes": list(self.denied_schemes),
             "allowed_mcp_servers": list(self.allowed_mcp_servers),
@@ -913,6 +1177,15 @@ def compile_profile_policy(
 
     allowed_schemes = tuple(s.lower() for s in _as_str_tuple(doc, ("access", "allowed_schemes")))
     denied_schemes = tuple(s.lower() for s in _as_str_tuple(doc, ("access", "denied_schemes")))
+    allowed_image_sources = _as_str_tuple_nullable(doc, ("execution", "allowed_image_sources"))
+    if allowed_image_sources is not None:
+        valid_sources = ("registry", "local_daemon")
+        bad_sources = [s for s in allowed_image_sources if s not in valid_sources]
+        if bad_sources:
+            raise ProveviError(
+                f"profile execution.allowed_image_sources contains unsupported source kind(s) "
+                f"{bad_sources!r}; allowed: {valid_sources}"
+            )
 
     return ProfilePolicy(
         network_mode=net_mode,
@@ -933,7 +1206,12 @@ def compile_profile_policy(
         allow_dirty_code=_as_bool_opt(doc, ("execution", "allow_dirty_code"), False),
         allowed_code_uris=_as_str_tuple(doc, ("execution", "allowed_code_uris")),
         allowed_runtimes=_as_str_tuple(doc, ("execution", "allowed_runtimes")),
+        allowed_images=_as_str_tuple(doc, ("execution", "allowed_images")),
+        allow_external_images=_as_bool_nullable(doc, ("execution", "allow_external_images")),
+        allowed_image_sources=allowed_image_sources,
         allowed_image_registries=_as_str_tuple(doc, ("execution", "allowed_image_registries")),
+        require_cataloged_images=_as_bool_opt(doc, ("execution", "require_cataloged_images"), False),
+        image_auto_register=_as_bool_nullable(doc, ("execution", "image_auto_register")),
         allowed_schemes=allowed_schemes,
         denied_schemes=denied_schemes,
         allowed_mcp_servers=_as_str_tuple(doc, ("access", "allowed_mcp_servers")),

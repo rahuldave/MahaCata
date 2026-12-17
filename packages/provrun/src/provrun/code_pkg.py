@@ -30,19 +30,22 @@ if TYPE_CHECKING:
 __all__ = [
     "ALLOWED_CODE_SOURCE_SCHEMES",
     "ATTESTATION_MODES",
+    "ATTESTATION_STRENGTH",
     "CODE_API_VERSION",
     "CODE_KINDS",
+    "LOCAL_SANDBOX_MODES",
+    "WIRE_PROTOCOLS",
     "CodeManifest",
     "CodeSource",
     "ContainerRuntime",
-    "LOCAL_SANDBOX_MODES",
     "LocalUvRuntime",
-    "WIRE_PROTOCOLS",
+    "ResolvedContainerRuntime",
     "hash_code_tree",
     "list_code_pkgs",
     "parse_code_manifest",
     "read_code_pkg",
     "resolve_code_pkg_uri",
+    "resolve_container_runtime",
     "resolve_local_sandbox",
     "write_code_pkg",
 ]
@@ -51,6 +54,7 @@ CODE_API_VERSION = "provrun.code/v1"
 CODE_KINDS: tuple[str, ...] = ("workflow", "agent", "tool", "harness")
 LOCAL_SANDBOX_MODES: tuple[str, ...] = ("bwrap", "sandbox_exec", "none")
 ATTESTATION_MODES: tuple[str, ...] = ("cosign", "slsa", "mounted_source")
+ATTESTATION_STRENGTH: Mapping[str, int] = {"none": 0, "mounted_source": 1, "cosign": 2, "slsa": 2}
 WIRE_PROTOCOLS: tuple[str, ...] = ("provrun-worker-v1",)
 ALLOWED_CODE_SOURCE_SCHEMES: tuple[str, ...] = ("code+pkg", "code", "github", "hf")
 
@@ -179,18 +183,25 @@ class LocalUvRuntime:
 
 
 def _validate_oci_image_ref(raw: Any, *, field_name: str = "code.yaml runtime.container.image") -> str:
-    """Validate an OCI image reference and reject CLI flag injection, control chars, or traversal."""
+    """Validate an OCI image reference (or ``image://`` URI) and reject flag injection or traversal."""
     img = raw.strip() if isinstance(raw, str) else ""
-    if (
-        not img
-        or img.startswith("-")
-        or ".." in img
-        or "//" in img
-        or ":@" in img
-        or img.endswith("/")
-        or not _OCI_IMAGE_RE.fullmatch(img)
-    ):
+    if not img or img.startswith("-"):
         raise RunSettingError(f"{field_name} must be a valid image ref, not {raw!r}")
+    if img.startswith("image://"):
+        from provcat import ConfigError, validate_image_uri
+
+        try:
+            return validate_image_uri(img).uri
+        except ConfigError as exc:
+            raise RunSettingError(f"{field_name} invalid image:// URI: {exc}") from exc
+    if "//" in img or ":@" in img or img.endswith("/") or not _OCI_IMAGE_RE.fullmatch(img):
+        raise RunSettingError(f"{field_name} must be a valid image ref, not {raw!r}")
+    head = img.split("@", 1)[0]
+    parts = head.split("/")
+    for idx, seg in enumerate(parts):
+        check_seg = seg.rsplit(":", 1)[0] if idx == len(parts) - 1 and ":" in seg else seg
+        if check_seg in ("", ".", ".."):
+            raise RunSettingError(f"{field_name} must be a valid image ref, not {raw!r}")
     return img
 
 
@@ -198,39 +209,162 @@ def _validate_oci_image_ref(raw: Any, *, field_name: str = "code.yaml runtime.co
 class ContainerRuntime:
     """Immutable OCI container runtime settings for staging and production."""
 
-    image: str  # OCI image reference (must include @sha256:... in strict mode)
+    image: str  # Cataloged image:// URI or raw OCI image reference (must pin digest in strict mode)
     entrypoint: tuple[str, ...]  # Command argv executed inside the container
-    attestation: str = "mounted_source"  # Source correspondence proof: cosign, slsa, or mounted_source
-    user: str = "1000:1000"  # Non-root UID:GID passed to the container runtime
+    attestation: str | None = None  # Source correspondence proof (None inherits from image.yaml when image://)
+    user: str | None = None  # Non-root UID:GID (None inherits from image.yaml when image://)
 
     def __post_init__(self) -> None:
         img = _validate_oci_image_ref(self.image)
         ep = _check_entrypoint(self.entrypoint, field_name="runtime.container.entrypoint")
-        att = self.attestation.strip().lower() if isinstance(self.attestation, str) else ""
-        if att not in ATTESTATION_MODES:
-            raise RunSettingError(
-                f"code.yaml runtime.container.attestation must be one of {ATTESTATION_MODES}, not {self.attestation!r}"
-            )
-        usr = self.user.strip() if isinstance(self.user, str) and self.user.strip() else "1000:1000"
-        if not re.fullmatch(r"\d+:\d+", usr):
-            raise RunSettingError(f"code.yaml runtime.container.user must be numeric uid:gid, got {self.user!r}")
+        is_catalog_uri = img.startswith("image://")
+
+        if self.attestation is None:
+            att: str | None = None if is_catalog_uri else "mounted_source"
+        else:
+            clean_att = self.attestation.strip().lower() if isinstance(self.attestation, str) else ""
+            if clean_att not in ATTESTATION_MODES:
+                raise RunSettingError(
+                    f"code.yaml runtime.container.attestation must be one of {ATTESTATION_MODES}, "
+                    f"not {self.attestation!r}"
+                )
+            att = clean_att
+
+        if self.user is None:
+            usr: str | None = None if is_catalog_uri else "1000:1000"
+        else:
+            clean_usr = self.user.strip() if isinstance(self.user, str) and self.user.strip() else ""
+            if not clean_usr:
+                usr = None if is_catalog_uri else "1000:1000"
+            elif not re.fullmatch(r"^[0-9]+:[0-9]+\Z", clean_usr):
+                raise RunSettingError(f"code.yaml runtime.container.user must be numeric uid:gid, got {self.user!r}")
+            else:
+                usr = clean_usr
+
         object.__setattr__(self, "image", img)
         object.__setattr__(self, "entrypoint", ep)
         object.__setattr__(self, "attestation", att)
         object.__setattr__(self, "user", usr)
 
-    def has_digest_pin(self) -> bool:  # True when image ends with @sha256:<64 hex>
-        """Return True when the container image is pinned by an immutable SHA-256 digest."""
-        return _IMAGE_DIGEST_RE.search(self.image) is not None
+    def is_catalog_image(self) -> bool:  # True when image is a cataloged image:// URI
+        """Return True when ``image`` references a cataloged ``image://`` manifest."""
+        return self.image.startswith("image://")
+
+    def has_digest_pin(self) -> bool:  # True when image ends with @sha256:<64 hex> or ?at=sha256:<64 hex>
+        """Return True when the container image carries an immutable SHA-256 digest pin."""
+        return _IMAGE_DIGEST_RE.search(self.image) is not None or "?at=sha256:" in self.image
 
     def to_dict(self) -> dict[str, Any]:  # JSON/YAML-serializable mapping
         """Serialize this ContainerRuntime to a plain dictionary."""
-        return {
+        out: dict[str, Any] = {
             "image": self.image,
-            "attestation": self.attestation,
             "entrypoint": list(self.entrypoint),
-            "user": self.user,
         }
+        if self.attestation is not None:
+            out["attestation"] = self.attestation
+        if self.user is not None:
+            out["user"] = self.user
+        return out
+
+
+@dataclass(frozen=True)
+class ResolvedContainerRuntime:
+    """Effective non-None container runtime settings after resolving any ``image://`` reference."""
+
+    image: str  # Original image ref or image:// URI
+    resolved_ref: str  # Effective OCI ref (with @sha256:<digest> when pinned in image.yaml)
+    digest: str  # Verified sha256:<64-hex> digest or empty string
+    entrypoint: tuple[str, ...]  # Container argv entrypoint
+    attestation: str  # Effective attestation kind (mounted_source, cosign, slsa, or none)
+    user: str  # Effective numeric uid:gid
+    image_manifest: Any = None  # Resolved provcat.ImageManifest when image:// was used
+
+
+def resolve_container_runtime(
+    manifest: CodeManifest,  # Validated CodeManifest declaring runtime.container
+    *,
+    catalog: Catalog | None = None,  # Open provcat Catalog required when image is image://
+    mode: str = "lenient",  # Evidence mode: "lenient" or "strict"
+    image_override: str | None = None,  # Optional explicit container image override
+) -> ResolvedContainerRuntime:  # Effective non-None container runtime fields and optional ImageManifest
+    """Resolve ``manifest.container`` against ``image.yaml`` (when ``image://``), enforcing strict inheritance rules."""
+    if manifest.container is None:
+        raise RunSettingError(f"code package {manifest.name!r} has no runtime.container section")
+    ct = manifest.container
+    target_image = _validate_oci_image_ref(image_override, field_name="container_image") if image_override else ct.image
+
+    if not target_image.startswith("image://"):
+        dig_match = _IMAGE_DIGEST_RE.search(target_image)
+        dig = dig_match.group(0)[1:] if dig_match else ""
+        return ResolvedContainerRuntime(
+            image=target_image,
+            resolved_ref=target_image,
+            digest=dig,
+            entrypoint=ct.entrypoint,
+            attestation=ct.attestation or "mounted_source",
+            user=ct.user or "1000:1000",
+            image_manifest=None,
+        )
+
+    if catalog is None:
+        raise RunSettingError(f"catalog is required to resolve container image {target_image!r}")
+    from provcat import ConfigError, read_image
+
+    try:
+        img_manifest = read_image(catalog, target_image, mode=mode)
+    except ConfigError as exc:
+        raise RunSettingError(f"cannot resolve container image {target_image!r}: {exc}") from exc
+
+    img_user = img_manifest.user
+    if ct.user is not None:
+        if mode == "strict" and ct.user != img_user:
+            raise RunSettingError(
+                f"strict mode requires code.yaml runtime.container.user {ct.user!r} to match "
+                f"image.yaml user {img_user!r}"
+            )
+        eff_user = ct.user
+    else:
+        eff_user = img_user
+    if mode == "strict":
+        uid_s, _, gid_s = eff_user.partition(":")
+        if int(uid_s) == 0 or int(gid_s) == 0:
+            raise RunSettingError(f"strict mode forbids root container user {eff_user!r}")
+
+    img_att = img_manifest.attestation.kind
+    if ct.attestation is not None:
+        if mode == "strict" and ATTESTATION_STRENGTH.get(ct.attestation, -1) < ATTESTATION_STRENGTH.get(img_att, 0):
+            raise RunSettingError(
+                f"strict mode forbids weakening image.yaml attestation {img_att!r} to {ct.attestation!r} in code.yaml"
+            )
+        eff_att = ct.attestation
+    else:
+        eff_att = img_att
+    if mode == "strict" and eff_att not in ATTESTATION_MODES:
+        raise RunSettingError(
+            f"strict mode requires attestation in {ATTESTATION_MODES}, got {eff_att!r} from {target_image!r}"
+        )
+
+    dig = img_manifest.digest or ""
+    if img_manifest.source.kind == "registry":
+        head = img_manifest.source.ref.split("@", 1)[0]
+        if "/" in head:
+            pref, last = head.rsplit("/", 1)
+            base_no_tag = f"{pref}/{last.rsplit(':', 1)[0]}" if ":" in last else head
+        else:
+            base_no_tag = head.split(":", 1)[0]
+        resolved_ref = f"{base_no_tag}@{dig}" if dig else img_manifest.source.ref
+    else:
+        resolved_ref = img_manifest.image_id or img_manifest.source.ref
+
+    return ResolvedContainerRuntime(
+        image=target_image,
+        resolved_ref=resolved_ref,
+        digest=dig,
+        entrypoint=ct.entrypoint,
+        attestation=eff_att,
+        user=eff_user,
+        image_manifest=img_manifest,
+    )
 
 
 @dataclass(frozen=True)
@@ -355,8 +489,8 @@ def parse_code_manifest(
         container = ContainerRuntime(
             image=str(ct.get("image") or ""),
             entrypoint=tuple(raw_ct_ep),
-            attestation="mounted_source" if raw_ct_att is None else str(raw_ct_att),
-            user="1000:1000" if raw_ct_user is None else str(raw_ct_user),
+            attestation=None if raw_ct_att is None else str(raw_ct_att),
+            user=None if raw_ct_user is None else str(raw_ct_user),
         )
     raw_io = doc.get("io_schema") or {}
     if not isinstance(raw_io, Mapping):

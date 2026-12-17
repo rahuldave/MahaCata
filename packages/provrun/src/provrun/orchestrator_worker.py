@@ -100,6 +100,10 @@ def run_worker_payload(
             from .runner import _agent_uses_offline_mock
 
             optional_kw["execution_id"] = execution_id
+            if isinstance(payload.get("resolved_image"), dict):
+                from .image_resolver import ResolvedImageContext
+
+                optional_kw["resolved_image"] = ResolvedImageContext.from_dict(payload["resolved_image"])
             tools_dir = payload.get("tools_dir")
             if tools_dir is not None and rf.agent.backend == "pydantic-ai":
                 from .backends.pydantic_ai import PydanticAIBackend
@@ -131,6 +135,20 @@ def run_worker_payload(
                 from .tools import ToolRegistry
 
                 worker_tool_registry = ToolRegistry([Path(tools_dir)])
+            worker_resolved_image = None
+            if isinstance(payload.get("resolved_image"), dict):
+                from .image_resolver import ResolvedImageContext
+
+                worker_resolved_image = ResolvedImageContext.from_dict(payload["resolved_image"])
+            worker_resolved_images = None
+            if isinstance(payload.get("resolved_images"), dict):
+                from .image_resolver import ResolvedImageContext
+
+                worker_resolved_images = {
+                    str(k): ResolvedImageContext.from_dict(v)
+                    for k, v in payload["resolved_images"].items()
+                    if isinstance(v, dict)
+                }
             sw_res = DagRunExecutor(
                 spec,
                 catalog=cat,
@@ -155,6 +173,8 @@ def run_worker_payload(
                 allow_http_loopback=bool(payload.get("allow_http_loopback", False)),
                 node_cache=payload.get("node_cache"),
                 tool_registry=worker_tool_registry,
+                resolved_image=worker_resolved_image,
+                resolved_images=worker_resolved_images,
                 secrets_manager=(
                     worker_secrets_manager()
                     if (
