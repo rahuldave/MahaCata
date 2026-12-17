@@ -23,6 +23,7 @@ __all__ = [
     "DATA_INPUT_URIS",
     "DEFAULT_CLINIC_MCP_URL",
     "EXPERIMENT_URI",
+    "IMAGE_URI",
     "PLANS_PREFIX_URI",
     "PROFILE_URI",
     "PROFILE_V2_URI",
@@ -44,6 +45,7 @@ PROFILE_URI = "profile://acme/benefits/staging/navigator-app"
 PROFILE_V2_URI = "profile://acme/benefits/staging/navigator-app-v2"
 CODE_PKG_URI = "code+pkg://acme/benefits/staging/benefits-v1"
 CODE_PKG_V2_URI = "code+pkg://acme/benefits/staging/benefits-v2"
+IMAGE_URI = "image://acme/benefits/staging/benefits-navigator-worker"
 WORKFLOW_MODEL = CODE_PKG_URI
 PLANS_PREFIX_URI = "data://acme/benefits/staging/plans"
 PROVIDER_MCP_URI = "mcp://acme/benefits/staging/provider-lookup"

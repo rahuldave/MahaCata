@@ -13,7 +13,7 @@ runtime:
     entrypoint: ["python", "-m", "worker"]
     sandbox: bwrap
   container:
-    image: mahacata/financial-analysis-worker:local
+    image: image://acme/finance/dev/financial-analysis-worker
     entrypoint: ["python", "-m", "worker"]
     attestation: mounted_source
     user: "1000:1000"

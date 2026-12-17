@@ -10,7 +10,8 @@ This example folder provides four progressive evaluation workflows built on `pro
 - `tools/financial_calculator.py` registers `financial_calculator` for `provrun.tools.ToolRegistry`.
 - `judges/precision_checker.py` scores exact revenue figures (`has_exact_figures`) and conciseness (`word_efficiency`) for `provrun.run_judge_pass()`.
 - `reference_answers/` holds manual gold answers for every question and report pair.
-- `manifests/` holds progressive sweep specs from Tutorial 0 (`tutorial0_quickstart.yaml`) through Tutorial 3 (`tutorial3_evaluation.yaml`).
+- `code.yaml`, `image.yaml`, `Dockerfile` and `worker.py` package the pure-stdlib financial ratio worker (`code+pkg://acme/finance/dev/financial-analysis-v1` and `image://acme/finance/dev/financial-analysis-worker`) for `bwrap` and hardened Docker execution.
+- `manifests/` holds progressive sweep specs from Tutorial 0 (`tutorial0_quickstart.yaml`) through Tutorial 3 (`tutorial3_evaluation.yaml`), plus `docker_code_eval_sweep.yaml` for a Docker `code+pkg://` + `image://` doc/question evaluation sweep.
 
 ## Question dependency graph
 

@@ -1,0 +1,23 @@
+# Docker code+pkg:// + image:// doc/question evaluation sweep over Acme and Globex annual reports.
+run:
+  org: acme
+  domain: finance
+  env: dev
+  actor: analyst@acme.example
+  bundle_scheme: run
+project: project://acme/finance/dev/annual-report-analysis
+experiment: experiment://acme/finance/dev/annual-report-analysis/docker-code-eval
+setups:
+  - name: financial-worker-docker
+    backend: workflow
+    model: code+pkg://acme/finance/dev/financial-analysis-v1
+    runtime: single_container
+questions:
+  - id: acme_financials
+    prompt: Extract Acme Widgets Incorporated FY2025 revenue, YoY growth, and margin ratios from the annual report.
+    inputs:
+      - data://acme/finance/dev/reports/acme_annual_report.txt
+  - id: globex_financials
+    prompt: Extract Globex Corporation FY2025 revenue, YoY growth, and margin ratios from the annual report.
+    inputs:
+      - data://acme/finance/dev/reports/globex_annual_report.txt

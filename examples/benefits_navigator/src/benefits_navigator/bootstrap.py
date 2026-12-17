@@ -22,12 +22,18 @@ import yaml
 
 from provcat import (
     Catalog,
+    ImageAttestation,
+    ImageLineage,
+    ImageManifest,
+    ImageSource,
     McpAuthConfig,
     McpManifest,
     McpPolicyConfig,
     NodeBlobCache,
     StoreError,
     YamlConfig,
+    validate_image_uri,
+    write_image,
     write_mcp,
 )
 from provevi import (
@@ -162,6 +168,7 @@ class WorkspacePaths:
     code_pkg_v2_pin: str = ""
     profile_v2_pin: str = ""
     provider_mcp_pin: str = ""
+    image_pin: str = ""
 
 
 def _commit_if_changed(fs: Any, folder_uri: str, *, message: str) -> str:
@@ -290,22 +297,61 @@ def _ensure_mcp_manifest(cat: Catalog, fs: Any, uri: str, manifest: McpManifest,
     return pin
 
 
+def _ensure_image_manifest(
+    cat: Catalog,
+    fs: Any,
+    uri: str,
+    manifest: ImageManifest,
+    *,
+    mode: str,
+    message: str,
+) -> str:
+    """Commit image.yaml at uri idempotently and return its pinned image:// URI."""
+    parsed = validate_image_uri(uri)
+    desired_doc = manifest.to_dict()
+    try:
+        existing_raw = fs.cat_file(f"{parsed.folder_uri}/image.yaml")
+        existing_doc = yaml.safe_load(existing_raw.decode("utf-8")) or {}
+        existing_cmp = {k: v for k, v in existing_doc.items() if k != "admission"}
+        desired_cmp = {k: v for k, v in desired_doc.items() if k != "admission"}
+        if existing_cmp == desired_cmp:
+            raw_pin = str(fs.pin(parsed.folder_uri))
+            sel = raw_pin.split("?at=", 1)[1] if "?at=" in raw_pin else ""
+            return f"{parsed.folder_uri}?at={sel}" if sel else parsed.folder_uri
+    except Exception:
+        pass
+    pin, _ = write_image(cat, parsed.folder_uri, manifest, message=message, mode=mode)
+    return pin
+
+
 def bootstrap_workspace(
     workspace_dir: str | Path,  # Output folder holding catalog store, YAML config, SQLite DBs and users.yaml
     *,
     user_password: str = "demo-nav-pass-123",  # Demo password written into scrypt-hashed users.yaml
     operator_password: str = "demo-ops-pass-123",  # Operator password written into scrypt-hashed users.yaml
-    container_image: str | None = None,  # Optional OCI image reference for single_container runs
-    allow_unpinned_container: bool = False,  # Permit mutable :tag images (for lenient --runtime docker testing only)
+    container_image: str | None = None,  # Optional image:// URI or raw OCI ref for single_container runs
+    image_digest: str | None = None,  # Optional sha256:<64-hex> digest when registering a cataloged image:// URI
+    image_source_ref: str = "ghcr.io/acme/benefits-navigator-worker:v1",  # Registry ref for cataloged image://
+    allow_unpinned_container: bool = False,  # Permit mutable :tag / local_daemon images for lenient testing only
     clinic_mcp_url: str = DEFAULT_CLINIC_MCP_URL,  # Upstream HTTP JSON-RPC URL for mcp://.../provider-lookup
 ) -> WorkspacePaths:  # Paths and pinned catalog URIs for the bootstrapped staging workspace
     """Create and seed a complete staging MahaCata workspace for Benefits Navigator.
 
-    When ``container_image`` is set, strict staging runs default to ``single_container``
-    instead of ``local_uv``, which requires a SHA-256 digest-pinned image (``@sha256:...``).
-    Pass ``allow_unpinned_container=True`` only when testing mutable local tags in lenient mode.
+    When ``container_image`` is an ``image://`` URI, ``bootstrap_workspace`` registers its
+    ``image.yaml`` manifest in the catalog and points ``code.yaml`` at the pinned ``image://`` URI.
+    When ``container_image`` is a raw OCI ref, strict staging runs require a SHA-256 digest pin
+    (``@sha256:...``) unless ``allow_unpinned_container=True`` is passed for lenient local testing.
     """
-    if container_image and "@sha256:" not in container_image and not allow_unpinned_container:
+    is_cataloged_img = bool(container_image and container_image.startswith("image://"))
+    if is_cataloged_img:
+        assert container_image is not None
+        validate_image_uri(container_image)
+        if not image_digest and not allow_unpinned_container:
+            raise ValueError(
+                "cataloged image:// container_image in a staging workspace requires image_digest='sha256:...' "
+                "so strict web runs do not fail; pass allow_unpinned_container=True only for lenient local testing"
+            )
+    elif container_image and "@sha256:" not in container_image and not allow_unpinned_container:
         raise ValueError(
             "container_image in a staging workspace must be SHA-256 digest-pinned (@sha256:...) "
             "so strict web runs do not fail; pass allow_unpinned_container=True only for lenient local testing"
@@ -371,6 +417,12 @@ def bootstrap_workspace(
                 "target": "local:///mcps/{org}/{domain}/{env}/{name}/{path}",
                 "pass_selector": True,
             },
+            "image": {
+                "parts": ["org", "domain", "env"],
+                "rest": "path",
+                "target": "local:///images/{org}/{domain}/{env}/{path}",
+                "pass_selector": True,
+            },
         },
         "cache": {"root": str(cache_root)},
     }
@@ -397,6 +449,55 @@ def bootstrap_workspace(
         message="seed synthetic benefits tables and plan docs",
     )
 
+    # 1a. Optionally register cataloged image:// manifest before writing code.yaml.
+    image_pin = ""
+    eff_container_image = container_image
+    if is_cataloged_img and container_image is not None:
+        parsed_img = validate_image_uri(container_image)
+        if image_digest:
+            img_manifest = ImageManifest(
+                kind="worker",
+                name=parsed_img.name,
+                description="Benefits Navigator container worker image",
+                digest=image_digest,
+                user="1000:1000",
+                wire_protocol="provrun-worker-v1",
+                source=ImageSource(kind="registry", ref=image_source_ref),
+                lineage=ImageLineage(source_code=CODE_PKG_URI, dockerfile="Dockerfile"),
+                attestation=ImageAttestation(kind="mounted_source"),
+                uri=parsed_img.folder_uri,
+                origin=parsed_img.origin,
+            )
+            img_mode = "strict"
+        else:
+            img_manifest = ImageManifest(
+                kind="worker",
+                name=parsed_img.name,
+                description="Benefits Navigator local daemon worker image",
+                image_id="sha256:" + "0" * 64,
+                user="1000:1000",
+                wire_protocol="provrun-worker-v1",
+                source=ImageSource(
+                    kind="local_daemon",
+                    ref="mahacata/benefits-navigator-worker:local",
+                    transport="local_only",
+                ),
+                lineage=ImageLineage(source_code=CODE_PKG_URI, dockerfile="Dockerfile"),
+                attestation=ImageAttestation(kind="mounted_source"),
+                uri=parsed_img.folder_uri,
+                origin=parsed_img.origin,
+            )
+            img_mode = "lenient"
+        image_pin = _ensure_image_manifest(
+            cat,
+            fs,
+            parsed_img.folder_uri,
+            img_manifest,
+            mode=img_mode,
+            message=f"commit {parsed_img.name} image.yaml manifest",
+        )
+        eff_container_image = image_pin
+
     # 1b. Commit pure-stdlib benefits-v1 (upfront 9 inputs) AND benefits-v2 (NodeBlobCache + provcat-ro + MCP).
     pkg_src_dir = Path(__file__).resolve().parent
     v1_files = {fname: (pkg_src_dir / fname).read_bytes() for fname in ("__init__.py", "workflow.py", "worker.py")}
@@ -408,7 +509,7 @@ def bootstrap_workspace(
         description="Deterministic physical therapy coverage check workflow over staged tables and plan summaries",
         src_files=v1_files,
         entrypoint=("python", "-m", "benefits_navigator.worker"),
-        container_image=container_image,
+        container_image=eff_container_image,
     )
     v2_files = {fname: (pkg_src_dir / fname).read_bytes() for fname in ("__init__.py", "workflow.py", "worker_v2.py")}
     code_pkg_v2_pin = _ensure_code_pkg(
@@ -422,7 +523,7 @@ def bootstrap_workspace(
         ),
         src_files=v2_files,
         entrypoint=("python", "-m", "benefits_navigator.worker_v2"),
-        container_image=container_image,
+        container_image=eff_container_image,
     )
 
     # 1c. Commit cataloged mcp:// manifest for the host-brokered clinic directory service.
@@ -459,7 +560,7 @@ def bootstrap_workspace(
             "access": {
                 "access_broker_required": True,
                 "ambient_credentials_allowed": False,
-                "allowed_schemes": ["data", "profile", "project", "app", "experiment", "run", "code+pkg"],
+                "allowed_schemes": ["data", "profile", "project", "app", "experiment", "run", "code+pkg", "image"],
             },
             "evidence": {"bundle_required": True},
         },
@@ -492,7 +593,17 @@ def bootstrap_workspace(
             "access": {
                 "access_broker_required": True,
                 "ambient_credentials_allowed": False,
-                "allowed_schemes": ["data", "profile", "project", "app", "experiment", "run", "code+pkg", "mcp"],
+                "allowed_schemes": [
+                    "data",
+                    "profile",
+                    "project",
+                    "app",
+                    "experiment",
+                    "run",
+                    "code+pkg",
+                    "mcp",
+                    "image",
+                ],
             },
             "evidence": {"bundle_required": True},
         },
@@ -654,6 +765,7 @@ def bootstrap_workspace(
         code_pkg_v2_pin=code_pkg_v2_pin,
         profile_v2_pin=profile_v2_pin,
         provider_mcp_pin=provider_mcp_pin,
+        image_pin=image_pin,
     )
 
 
