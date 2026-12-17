@@ -2366,6 +2366,8 @@ def test_live_docker_hardened_examples_and_isolation(tmp_path: Path) -> None:
     if not probe.ok or not probe.binary:
         pytest.skip(f"Docker daemon unavailable: {probe.error}")
     docker_bin = probe.binary
+    if subprocess.run([docker_bin, "image", "inspect", "python:3.13-slim"], capture_output=True).returncode != 0:
+        pytest.skip("pull python:3.13-slim first: docker pull python:3.13-slim")
 
     fin_tag = f"mahacata-test-fin:{os.getpid()}"
     ben_tag = f"mahacata-test-ben:{os.getpid()}"
