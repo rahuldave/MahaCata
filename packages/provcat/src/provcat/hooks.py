@@ -60,7 +60,7 @@ import yaml
 from .errors import ConfigError, ProvcatError
 from .uri import Uri
 
-__all__ = ["AccessDenied", "Context", "Request", "Hooks", "Proxy", "load", "log", "logical_only"]
+__all__ = ["AccessDenied", "Context", "Request", "Hooks", "Proxy", "image_basic_gate", "load", "log", "logical_only"]
 
 #: The lifecycle spots. A spot can run inside another: fetch inside open or snapshot, put inside close.
 SPOTS = (
@@ -77,6 +77,7 @@ SPOTS = (
     "put",
     "delete",
     "commit",
+    "admit",
     "branch",
     "merge",
     "log",
@@ -450,4 +451,57 @@ def logical_only(
     configuration can name any place. The session spot always passes."""
     if req.spot != "session" and req.logical is None:
         raise AccessDenied(f"{req.physical}: app {ctx.app or 'default'} reads and writes only logical URIs")
+    return next(req)
+
+
+def image_basic_gate(
+    ctx: Context,  # Who uses the catalog
+    req: Request,  # The request at this spot
+    next: Callable[[Request], Any],  # The rest of the chain and the work
+) -> Any:  # What next returns; AccessDenied when an image manifest fails basic admission checks
+    """An admission gate for ``image://`` manifests checking URI shape, non-root user, digest and ``latest`` tag."""
+    if req.spot != "admit" or req.args.get("kind") != "image":
+        return next(req)
+    from .images import parse_image_manifest, validate_image_uri
+
+    if req.logical is None:
+        raise AccessDenied("image admission requires a logical image:// URI")
+    try:
+        parsed_uri = validate_image_uri(str(req.logical))
+    except ProvcatError as exc:
+        raise AccessDenied(f"invalid image URI {req.logical}: {exc}") from exc
+
+    raw_manifest = req.args.get("manifest")
+    if not isinstance(raw_manifest, Mapping):
+        raise AccessDenied(f"{req.logical}: image admission requires a manifest mapping")
+    try:
+        manifest = parse_image_manifest(raw_manifest, uri=parsed_uri.folder_uri, origin=parsed_uri.origin)
+    except ProvcatError as exc:
+        raise AccessDenied(f"{req.logical}: invalid image manifest: {exc}") from exc
+    if manifest.name != parsed_uri.name:
+        raise AccessDenied(
+            f"{req.logical}: image.yaml name {manifest.name!r} does not match URI leaf segment {parsed_uri.name!r}"
+        )
+
+    uid_str, _, gid_str = manifest.user.partition(":")
+    if int(uid_str) == 0 or int(gid_str) == 0:
+        raise AccessDenied(f"{req.logical}: container user {manifest.user!r} must be non-root (uid != 0 and gid != 0)")
+
+    mode = str(req.args.get("mode") or "lenient").strip().lower()
+    is_non_dev = parsed_uri.env != "dev" or mode == "strict"
+    if manifest.source.kind == "registry":
+        if is_non_dev and not manifest.digest:
+            raise AccessDenied(f"{req.logical}: registry image requires a pinned sha256 digest in non-dev/strict mode")
+        ref_last = manifest.source.ref.rsplit("/", 1)[-1].split("@", 1)[0]
+        tag = ref_last.rsplit(":", 1)[1] if ":" in ref_last else ""
+        if is_non_dev and (tag == "latest" or (parsed_uri.origin == "ext" and parsed_uri.name == "latest")):
+            raise AccessDenied(f"{req.logical}: floating tag 'latest' is forbidden in non-dev/strict mode")
+    elif manifest.source.kind == "local_daemon":
+        if not manifest.image_id:
+            raise AccessDenied(f"{req.logical}: local_daemon image requires an image_id")
+
+    checks = req.args.get("checks")
+    if isinstance(checks, list):
+        detail = f"digest={manifest.digest or manifest.image_id or 'unpinned'}; user={manifest.user}"
+        checks.append({"hook": "provcat.image_basic_gate", "status": "passed", "details": detail})
     return next(req)

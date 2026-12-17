@@ -87,6 +87,7 @@ In the example configuration, the org is the tenant and the first part of every 
 | `version:N` | Fill `{version}` in the template, for a model version. |
 | `stage:NAME` | Look up NAME in the `stages` section and use the selector stored there. |
 | `ts:TIME` | Use the newest commit of the branch made at or before TIME. TIME is a date, a date and time, or Unix seconds. The `lakefs`, `github` and `hf` drivers resolve it. A GitHub or Hugging Face URI names a branch other than the default as `ts:BRANCH@TIME`. |
+| `sha256:HEX` | Match a 64-character lowercase SHA-256 OCI digest on `image://` manifests (`read_image` matches the committed `image.yaml` carrying that digest; store paths reject `sha256:`). |
 
 A stage pointer is not the same as the `env` segment in a URI path. The `env` segment (`dev`, `staging`, `prod`) sets the environment branch or folder prefix and the governance isolation boundary. A `commit:` selector picks one immutable snapshot inside that environment. A `stage:` selector is a movable alias, such as `active`, `canary`, or `production`, that points to a stored selector (typically a `commit:`) inside that URI. See [Nouns, URIs, and resolution](nouns-and-uris.md#how-env-commit-and-stage-differ) for an example.
 
@@ -109,6 +110,8 @@ On any scheme, a selector that nothing uses is refused, so a read never gets the
 External MCP servers, Agent-as-MCP exports, and built-in broker MCP services register under `mcp://org/domain/env/name` folders holding an `mcp.yaml` manifest (`api_version: provcat.mcp/v1`). Use `parse_mcp_manifest`, `read_mcp`, `write_mcp`, and `list_mcps` in `provcat.mcp` to validate, commit, read, and discover `external_mcp`, `agent_mcp`, and `builtin_mcp` manifests without embedding raw secrets. Isolated workflow workers call brokered tools through `/tools/bin/mcp-call`; `PydanticAIBackend` exposes them directly as a native PydanticAI toolset via `broker_gateway_toolset` in `provrun.backends.pydantic_ai`.
 
 Isolated workflow packages register under `code+pkg://org/domain/env/name` folders holding a `code.yaml` manifest (`api_version: provrun.code/v1`). They pin the source repository, commit SHA, entrypoint, runtime (`runtime.local_uv` with `sandbox: bwrap`, `sandbox_exec` or `none`, and/or `runtime.container`), lockfile or container image digest, and attestation mode. See [Nouns and URIs](nouns-and-uris.md) for the complete table of logical URI schemes and segment rules.
+
+Cataloged container images register under `image://org/domain/env/name` (first-party default, reserving `ext`) or `image://org/domain/env/ext/<registry>/<repo...>/<tag>` (external images normalized by `canonicalize_external_image_uri`). Each folder holds an `image.yaml` manifest (`api_version: provcat.image/v1`) read, written, and discovered by `provcat.images`. Tenant-scoped `registries:` sections in `provcat.yaml` or etcd map registry hostnames to `credential_ref`, optional `username`, `mirrors`, and `insecure_http` without storing raw secrets (`Catalog.registry_config`).
 
 ## Stores
 
@@ -203,7 +206,7 @@ apps:
     fetch: [provcat.logical_only]
 ```
 
-The spots are `session`, `resolve`, `pin`, `stat`, `list`, `fetch`, `snapshot`, `open`, `read_block`, `close`, `put`, `delete`, `commit`, `branch`, `merge` and `log`.
+The spots are `session`, `resolve`, `pin`, `stat`, `list`, `fetch`, `snapshot`, `open`, `read_block`, `close`, `put`, `delete`, `commit`, `admit`, `branch`, `merge` and `log`.
 
 | Rule | What it means |
 |---|---|
@@ -217,12 +220,13 @@ The spots are `session`, `resolve`, `pin`, `stat`, `list`, `fetch`, `snapshot`, 
 | A fetch from GitHub or Hugging Face pins first. | It runs the `pin` spot and asks the store for the commit, and then it runs `fetch`. So a gate that must stop every call to the store goes under `"*"` or `pin`. |
 | `cache_root` moves the cache. | It takes the place of `cache.root` for that app. |
 
-provcat comes with two hooks:
+provcat comes with three hooks:
 
 | Name | Kind | What it does |
 |---|---|---|
 | `provcat.log` | recorder | It writes one JSON line on stderr for each request: the spot, the logical and physical URIs, and the answer or the error. |
 | `provcat.logical_only` | gate | It refuses a physical URI, so the app reads and writes only through names. The names come from the configuration that the app opens. |
+| `provcat.image_basic_gate` | gate | It runs at the `admit` spot for `image://` writes and checks the URI shape, leaf name, non-root `user`, digest or `image_id`, and forbids `latest` in non-`dev` or `strict` mode. |
 
 A hook takes three arguments, `hook(ctx, req, next)`. `ctx` holds the app, the principal and the tenant. `req` holds the spot, the logical URI, the physical URI and the other arguments. `next(req)` runs the rest of the chain and returns the answer. A gate raises `provcat.AccessDenied`.
 

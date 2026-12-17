@@ -23,7 +23,8 @@ from .errors import UriError
 __all__ = ["Selector", "Uri", "parse"]
 
 _SCHEME = re.compile(r"[a-z][a-z0-9+.-]*")
-_KIND = re.compile(r"[a-z]+")
+_KIND = re.compile(r"[a-z][a-z0-9]*")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SAFE = "-._~!$&'()*+,;=:@"
 _SAFE_QUERY = _SAFE.replace("&", "") + "/"
 
@@ -32,7 +33,7 @@ _SAFE_QUERY = _SAFE.replace("&", "") + "/"
 class Selector:
     """The ``?at=kind:value`` part of a URI, for example ``branch:main``."""
 
-    kind: str  # The kind of version, such as branch, tag, commit, version, stage or ts
+    kind: str  # The kind of version, such as branch, tag, commit, version, stage, ts or sha256
     value: str  # The name or the value, such as main
 
     def __str__(self) -> str:
@@ -44,6 +45,8 @@ def parse_selector(text: str) -> Selector:
     kind, sep, value = text.partition(":")
     if not sep or not _KIND.fullmatch(kind) or not value:
         raise UriError(f"selector must look like kind:value, got {text!r}")
+    if kind == "sha256" and not _SHA256_HEX_RE.fullmatch(value):
+        raise UriError(f"sha256 selector must carry 64 lowercase hex characters, got {text!r}")
     return Selector(kind, value)
 
 

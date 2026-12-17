@@ -102,13 +102,20 @@ class Catalog:
             proxy = _hooks.process_proxy(app)
             self.app = _hooks.process_app()
         cfg = check(config or {}, "config")
+        self._tenant_registries: dict[str, dict[str, dict[str, Any]]] = {}
         if isinstance(cfg, View):
             if cfg.tenant != tenant:
                 raise ConfigError(
                     f"this configuration is the view of {cfg.tenant or 'the admin'}, not of {tenant or 'the admin'}"
                 )
+            self._tenant_registries = {
+                t: {h: dict(spec) for h, spec in regs.items()} for t, regs in cfg.tenant_registries.items()
+            }
         elif "tenants" in cfg or "admin" in cfg:
             cfg = view(cfg, tenant)
+            self._tenant_registries = {
+                t: {h: dict(spec) for h, spec in regs.items()} for t, regs in cfg.tenant_registries.items()
+            }
         elif tenant is not None:
             raise ConfigError(f"no tenant {tenant!r}: the configuration has no tenants section")
         self.tenant = tenant
@@ -148,6 +155,30 @@ class Catalog:
         """Whether store name keeps refs in its path; None for no such store."""
         store = self.stores.get(name)
         return None if store is None else getattr(store, "refs_in_path", True)
+
+    def registry_config(
+        self,
+        host: str,  # Registry hostname (for example docker.io, ghcr.io, or localhost:5000)
+        *,
+        tenant: str | None = None,  # Optional tenant org when querying from an admin catalog view
+    ) -> dict[str, Any] | None:  # Registry config copy, or None when unconfigured
+        """Return the configured registry entry for ``host``, respecting tenant isolation."""
+        norm = host.strip().lower()
+        if norm in ("index.docker.io", "registry-1.docker.io"):
+            norm = "docker.io"
+        if self.tenant is not None:
+            if tenant is not None and tenant != self.tenant:
+                raise ResolveError(
+                    f"catalog for tenant {self.tenant!r} cannot read registry config for tenant {tenant!r}"
+                )
+            entry = (self.config.get("registries") or {}).get(norm)
+            return dict(entry) if isinstance(entry, dict) else None
+        if tenant is not None:
+            t_regs = self._tenant_registries.get(tenant) or {}
+            if norm in t_regs:
+                return dict(t_regs[norm])
+        entry = (self.config.get("registries") or {}).get(norm)
+        return dict(entry) if isinstance(entry, dict) else None
 
     def close(self) -> None:  # Nothing; a hook at close may still raise
         """End the session: the hooks at the session spot see event close."""
