@@ -88,6 +88,8 @@ In the example configuration, the org is the tenant and the first part of every 
 | `stage:NAME` | Look up NAME in the `stages` section and use the selector stored there. |
 | `ts:TIME` | Use the newest commit of the branch made at or before TIME. TIME is a date, a date and time, or Unix seconds. The `lakefs`, `github` and `hf` drivers resolve it. A GitHub or Hugging Face URI names a branch other than the default as `ts:BRANCH@TIME`. |
 
+A stage pointer is not the same as the `env` segment in a URI path. The `env` segment (`dev`, `staging`, `prod`) sets the environment branch or folder prefix and the governance isolation boundary. A `commit:` selector picks one immutable snapshot inside that environment. A `stage:` selector is a movable alias, such as `active`, `canary`, or `production`, that points to a stored selector (typically a `commit:`) inside that URI. See [Nouns, URIs, and resolution](nouns-and-uris.md#how-env-commit-and-stage-differ) for an example.
+
 A bucket is a store of the `s3`, `gcs` or `azure` driver. A bucket keeps only branches in its path, and a fixed version goes in `?at=`. A bucket scheme is a logical scheme whose target is a bucket, such as `files` in the example. On a bucket scheme, the selectors work like this:
 
 | Selector | On a bucket scheme |
