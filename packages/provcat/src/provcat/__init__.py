@@ -5,7 +5,16 @@ from .catalog import Catalog, Snapshot
 from .node_cache import NodeBlobCache, assert_distinct_inodes, project_readonly, project_writable
 from .config import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
 from .discover import ManifestDiscovery, discover_manifest_folders, discover_manifest_folders_detailed
-from .errors import ConfigError, NotFound, OfflineMiss, ProvcatError, ResolveError, StoreError, UriError
+from .errors import (
+    ConfigError,
+    ImageNotFoundError,
+    NotFound,
+    OfflineMiss,
+    ProvcatError,
+    ResolveError,
+    StoreError,
+    UriError,
+)
 from .hooks import AccessDenied, Context, Hooks, Request, image_basic_gate
 from .images import (
     IMAGE_API_VERSION,
@@ -78,6 +87,7 @@ __all__ = [
     "ImageAttestation",
     "ImageLineage",
     "ImageManifest",
+    "ImageNotFoundError",
     "ImageSource",
     "LOCAL_DAEMON_TRANSPORTS",
     "LocalCache",

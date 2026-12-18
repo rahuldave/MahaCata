@@ -7,6 +7,7 @@ __all__ = [
     "ResolveError",
     "StoreError",
     "NotFound",
+    "ImageNotFoundError",
     "OfflineMiss",
 ]
 
@@ -33,6 +34,10 @@ class StoreError(ProvcatError):
 
 class NotFound(StoreError):
     """The object or folder that a URI names does not exist."""
+
+
+class ImageNotFoundError(NotFound, ConfigError):
+    """An ``image.yaml`` manifest does not exist in the catalog."""
 
 
 class OfflineMiss(StoreError):

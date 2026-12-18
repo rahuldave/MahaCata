@@ -45,7 +45,7 @@ stages:
 
 When a run references `image://acme/finance/prod/financial-analysis-worker?at=stage:active`, `provcat` resolves `stage:active` to its `commit:` pin and records the immutable `commit:` in evidence.
 
-- **`?at=sha256:<hex>` selects the committed `image.yaml` with that OCI manifest digest.** `read_image()` checks the latest commit first and then walks earlier commits on that `image://` folder until it finds the manifest where `digest` matches `sha256:<hex>`.
+- **`?at=sha256:<hex>` selects the committed `image.yaml` with that OCI manifest digest.** `read_image()` checks the latest commit first and then walks earlier commits on that `image://` folder until it finds the manifest where `digest` matches `sha256:<hex>`. `read_image()` raises `ImageNotFoundError` (a subclass of `NotFound` and `ConfigError`) when no manifest exists, propagates `AccessDenied` from read hooks, and raises `ConfigError` for malformed manifests or `strict`-mode rejections.
 
 ## The `image.yaml` manifest
 
@@ -116,7 +116,7 @@ Admission hooks check images on commit, and `ProfilePolicy` controls which image
    - `allow_external_images` controls whether `ext/` images may run (defaults to `false` in `strict`, `true` in `lenient`).
    - `allowed_image_sources` lists permitted `source.kind` values (defaults to `["registry"]` in `strict`).
    - `require_cataloged_images` rejects raw OCI refs even in `dev` when set to `true`.
-   - `image_auto_register` controls whether MahaCata registers raw OCI refs on the fly in `dev` (defaults to `false` in `strict`).
+   - `image_auto_register` controls whether MahaCata registers raw OCI refs or canonical unregistered `image://.../ext/...` URIs on the fly in `dev` (defaults to `false` in `strict`; never overwrites an existing manifest).
 
 ## CLI workflow (`provr images`)
 
