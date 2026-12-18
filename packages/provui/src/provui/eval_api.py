@@ -265,7 +265,7 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
         for setup_item in raw_setups:
             if not isinstance(setup_item, dict):
                 continue
-            for k in ("agent", "model", "instructions"):
+            for k in ("agent", "model", "instructions", "workspace_uri"):
                 v = setup_item.get(k)
                 if isinstance(v, str) and "://" in v.strip():
                     referenced.append(v.strip())
@@ -1849,6 +1849,8 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 direct_assets.append(setup.model.strip())
             if setup.instructions and "://" in setup.instructions.strip():
                 direct_assets.append(setup.instructions.strip())
+            if getattr(setup, "workspace_uri", None) and "://" in str(setup.workspace_uri).strip():
+                direct_assets.append(str(setup.workspace_uri).strip())
             raw_cp = setup.settings.get("code_pkg") if isinstance(setup.settings, dict) else None
             if isinstance(raw_cp, str) and "://" in raw_cp.strip():
                 direct_assets.append(raw_cp.strip())

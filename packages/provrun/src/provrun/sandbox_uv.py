@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import os
 import platform
 import re
@@ -41,6 +42,8 @@ from provevi import ProveviError
 
 from .backends.workflow import _safe_rel_path
 from .errors import ProvrunError, RunSettingError
+from .mcp_cli import RELAY_EXEC_BIN_NAME, stage_tools_bin
+from .mcp_gateway import TcpToUdsRelay
 from .worker_protocol import (
     TraceImporter,
     WorkerRequest,
@@ -68,6 +71,7 @@ __all__ = [
 ]
 
 _DEFAULT_WORKER_TIMEOUT = 120.0
+_DEFAULT_RELAY_IDLE_TIMEOUT = 300.0
 _BWRAP_SYSTEM_LINKS = ("/bin", "/sbin", "/lib", "/lib64")
 _SANDBOX_EXEC_PROBE_PROFILE = "(version 1)(allow default)(deny network*)(deny file-link)(deny file-clone)"
 _MACOS_SYSTEM_READ_ROOTS: tuple[str, ...] = (
@@ -119,6 +123,7 @@ _BLOCKED_EXTRA_ENV = frozenset(
         "PROVRUN_BROKER_URL",
         "PROVRUN_EXECUTION_ID",
         "PROVRUN_TOOLS_BIN_DIR",
+        "PROVRUN_RELAY_IDLE_TIMEOUT",
     }
 )
 _UV_SAFE_ENV_KEYS = frozenset(
@@ -545,6 +550,30 @@ def _validate_sandbox_mount_target(raw: str, *, label: str) -> str:
     return norm
 
 
+def _validate_relay_idle_timeout(value: float) -> float:
+    """Validate that relay_idle_timeout is a positive finite number of seconds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ProvrunError(f"relay_idle_timeout must be a positive finite number, got {value!r}")
+    return float(value)
+
+
+def _write_broker_token_file(token: str) -> tuple[tempfile.TemporaryDirectory[str], Path]:
+    """Write a short-lived broker bearer token into a 0o700 temp dir with mode 0o400."""
+    tmp_dir = tempfile.TemporaryDirectory(prefix="mahacata-tok-")
+    try:
+        os.chmod(tmp_dir.name, 0o700)
+        tok_file = Path(tmp_dir.name) / "broker.token"
+        fd = os.open(str(tok_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+        try:
+            os.write(fd, token.encode("utf-8"))
+        finally:
+            os.close(fd)
+        return tmp_dir, tok_file
+    except BaseException:
+        tmp_dir.cleanup()
+        raise
+
+
 def build_bwrap_command(
     *,
     entrypoint: tuple[str, ...],  # Worker command argv
@@ -564,6 +593,8 @@ def build_bwrap_command(
     broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
     broker_token_file: Path | None = None,  # Read-only host token file bound at /run/mahacata/broker.token
     execution_id: str | None = None,  # Optional execution ID exposed via PROVRUN_EXECUTION_ID
+    enable_loopback_relay: bool = False,  # When True with broker_socket_path, wrap with in-sandbox provrun-relay-exec
+    relay_idle_timeout: float = _DEFAULT_RELAY_IDLE_TIMEOUT,  # Idle timeout (s) for in-sandbox loopback relay
     venv_dir: Path | None = None,  # Optional cached uv virtualenv mounted read-only
     extra_env: Mapping[str, str] | None = None,  # Optional non-secret / leased env vars for the worker
     bwrap_bin: str = "bwrap",  # Path to the bwrap binary
@@ -700,6 +731,12 @@ def build_bwrap_command(
         env_vars["PROVRUN_BROKER_TOKEN_FILE"] = "/run/mahacata/broker.token"
     if execution_id:
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
+    use_in_ns_relay = bool(enable_loopback_relay and broker_socket_path is not None and not broker_url)
+    if use_in_ns_relay:
+        eff_idle = _validate_relay_idle_timeout(relay_idle_timeout)
+        if tools_bin_dir is None:
+            raise ProvrunError("enable_loopback_relay requires tools_bin_dir containing provrun-relay-exec")
+        env_vars["PROVRUN_RELAY_IDLE_TIMEOUT"] = str(eff_idle)
     if extra_env:
         for k, v in extra_env.items():
             if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
@@ -710,7 +747,12 @@ def build_bwrap_command(
         cmd.extend(["--setenv", k, v])
 
     cmd.append("--")
-    cmd.extend(_resolve_python_entrypoint(entrypoint, python_bin=py_bin))
+    resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
+    if use_in_ns_relay:
+        relay_script = f"{clean_tools_bin.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
+        cmd.extend([str(py_bin), relay_script, "--", *resolved_ep])
+    else:
+        cmd.extend(resolved_ep)
     return cmd
 
 
@@ -814,7 +856,10 @@ def build_sandbox_exec_command(
     tools_bin_dir: Path | None = None,  # Optional read-only /tools/bin helper directory
     broker_socket_path: Path | None = None,  # Optional host Broker Gateway Unix socket path
     broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
-    broker_token: str | None = None,  # Optional per-run Broker Gateway bearer token
+    broker_token_file: Path | None = None,  # Optional 0o400 host token file path (never in spawn env)
+    broker_tcp_port: int | None = None,  # Optional exact localhost TCP port allowed for host TcpToUdsRelay
+    wrap_with_relay_exec: bool = False,  # When True, wrap entrypoint with staged provrun-relay-exec
+    relay_env_only: bool = False,  # When True, pass --env-only so provrun-relay-exec never opens a TCP listener
     execution_id: str | None = None,  # Optional execution ID exposed via PROVRUN_EXECUTION_ID
     venv_dir: Path | None = None,  # Optional cached uv virtualenv allowed read-only
     extra_env: Mapping[str, str] | None = None,  # Optional non-secret / leased env vars for the worker
@@ -824,6 +869,17 @@ def build_sandbox_exec_command(
     """Construct a hardened macOS ``sandbox-exec`` command and clean environment."""
     if venv_dir is not None and venv_dir.is_symlink():
         raise ProvrunError(f"venv_dir must not be a symlink: {venv_dir}")
+    if broker_token_file is not None and broker_token_file.is_symlink():
+        raise ProvrunError(f"broker_token_file must not be a symlink: {broker_token_file}")
+    if broker_tcp_port is not None:
+        if (
+            isinstance(broker_tcp_port, bool)
+            or not isinstance(broker_tcp_port, int)
+            or not (1 <= broker_tcp_port <= 65535)
+        ):
+            raise ProvrunError(f"broker_tcp_port must be an integer between 1 and 65535, got {broker_tcp_port!r}")
+    if wrap_with_relay_exec and tools_bin_dir is None:
+        raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir containing provrun-relay-exec")
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
@@ -866,19 +922,24 @@ def build_sandbox_exec_command(
     for lit_path in py_literals:
         read_rules_lines.append(f'  (literal "{_sbpl_quote(lit_path)}")')
     read_rules_lines.append(f'  (literal "{_sbpl_quote(events_path)}")')
+    if broker_token_file is not None:
+        read_rules_lines.append(f'  (literal "{_sbpl_quote(broker_token_file)}")')
     read_rules = "\n".join(read_rules_lines)
 
     rw_subpaths = [output_dir, scratch_dir]
     if workspace_dir is not None:
         rw_subpaths.append(workspace_dir)
     rw_rules = "\n".join(f'  (subpath "{_sbpl_quote(p)}")' for p in rw_subpaths)
-    broker_net_rule = ""
+    broker_net_lines: list[str] = []
     if broker_socket_path is not None:
         if broker_socket_path.is_symlink():
             raise ProvrunError(f"broker_socket_path must not be a symlink: {broker_socket_path}")
-        broker_net_rule = (
+        broker_net_lines.append(
             f'(allow network-outbound (remote unix-socket (path-literal "{_sbpl_quote(broker_socket_path)}")))\n'
         )
+    if broker_tcp_port is not None:
+        broker_net_lines.append(f'(allow network-outbound (remote tcp "localhost:{broker_tcp_port}"))\n')
+    broker_net_rule = "".join(broker_net_lines)
     profile = (
         "(version 1)\n"
         "(allow default)\n"
@@ -928,8 +989,8 @@ def build_sandbox_exec_command(
         env_vars["PROVRUN_BROKER_SOCKET"] = str(broker_socket_path.resolve())
     if broker_url:
         env_vars["PROVRUN_BROKER_URL"] = broker_url
-    if broker_token:
-        env_vars["PROVRUN_BROKER_TOKEN"] = broker_token
+    if broker_token_file is not None:
+        env_vars["PROVRUN_BROKER_TOKEN_FILE"] = str(broker_token_file.resolve())
     if execution_id:
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
     if extra_env:
@@ -938,7 +999,15 @@ def build_sandbox_exec_command(
                 raise ProvrunError(f"invalid extra_env variable name {k!r}")
             if k not in env_vars and not _is_blocked_extra_env(k):
                 env_vars[k] = v
-    cmd = [sandbox_exec_bin, "-p", profile, "--", *_resolve_python_entrypoint(entrypoint, python_bin=py_bin)]
+    resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
+    if wrap_with_relay_exec:
+        assert tools_bin_dir is not None
+        relay_script = str((tools_bin_dir / RELAY_EXEC_BIN_NAME).resolve())
+        relay_flags = ["--env-only"] if relay_env_only else []
+        wrapped_ep = [str(py_bin), relay_script, *relay_flags, "--", *resolved_ep]
+    else:
+        wrapped_ep = resolved_ep
+    cmd = [sandbox_exec_bin, "-p", profile, "--", *wrapped_ep]
     return cmd, env_vars
 
 
@@ -958,6 +1027,8 @@ def _build_unisolated_command(
     broker_socket_path: Path | None = None,
     broker_url: str | None = None,
     broker_token: str | None = None,
+    broker_token_file: Path | None = None,
+    wrap_with_relay_exec: bool = False,
     execution_id: str | None = None,
     venv_dir: Path | None,
     extra_env: Mapping[str, str] | None,
@@ -999,7 +1070,9 @@ def _build_unisolated_command(
         env_vars["PROVRUN_BROKER_SOCKET"] = str(broker_socket_path.resolve())
     if broker_url:
         env_vars["PROVRUN_BROKER_URL"] = broker_url
-    if broker_token:
+    if broker_token_file is not None:
+        env_vars["PROVRUN_BROKER_TOKEN_FILE"] = str(broker_token_file.resolve())
+    elif broker_token:
         env_vars["PROVRUN_BROKER_TOKEN"] = broker_token
     if execution_id:
         env_vars["PROVRUN_EXECUTION_ID"] = execution_id
@@ -1009,7 +1082,11 @@ def _build_unisolated_command(
                 raise ProvrunError(f"invalid extra_env variable name {k!r}")
             if k not in env_vars and not _is_blocked_extra_env(k):
                 env_vars[k] = v
-    return _resolve_python_entrypoint(entrypoint, python_bin=py_bin), env_vars
+    resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
+    if wrap_with_relay_exec and tools_bin_dir is not None:
+        relay_script = str((tools_bin_dir / RELAY_EXEC_BIN_NAME).resolve())
+        return [str(py_bin), relay_script, "--", *resolved_ep], env_vars
+    return resolved_ep, env_vars
 
 
 async def run_sandboxed_worker(
@@ -1029,6 +1106,8 @@ async def run_sandboxed_worker(
     timeout: float = _DEFAULT_WORKER_TIMEOUT,  # Maximum worker runtime in seconds
     on_event: Callable[[dict[str, Any]], None] | None = None,  # Optional live worker event callback
     extra_env: Mapping[str, str] | None = None,  # Optional allowlisted or leased env vars
+    enable_loopback_relay: bool = True,  # Automatically start TcpToUdsRelay when broker_socket_path is set
+    relay_idle_timeout: float = _DEFAULT_RELAY_IDLE_TIMEOUT,  # Idle timeout (s) for automatic sandbox relays
 ) -> WorkerRunResult:  # Validated output summary, parsed JSON, usage, and event count
     """Run one ``provrun-worker-v1`` process inside ``bwrap``, ``sandbox-exec``, or dev subprocess."""
     clean_sandbox = sandbox.strip().lower()
@@ -1049,6 +1128,7 @@ async def run_sandboxed_worker(
             profile.check_code_pkg(dirty=dirty, runtime=clean_sandbox)
         except ProveviError as exc:
             raise RunSettingError(str(exc)) from exc
+    eff_relay_idle = _validate_relay_idle_timeout(relay_idle_timeout)
 
     venv_dir = await asyncio.to_thread(
         ensure_uv_venv,
@@ -1071,21 +1151,22 @@ async def run_sandboxed_worker(
     spawn_env: dict[str, str] | None
     cwd: str | None = None
     token_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    tools_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    host_relay: TcpToUdsRelay | None = None
     try:
+        needs_relay = bool(enable_loopback_relay and run.broker_socket_path is not None and not run.broker_url)
+        eff_tools_bin = run.tools_bin_dir
+        if (needs_relay or (clean_sandbox == "sandbox_exec" and run.broker_token)) and eff_tools_bin is None:
+            tools_tmp_dir = tempfile.TemporaryDirectory(prefix="mahacata-tools-")
+            eff_tools_bin = stage_tools_bin(Path(tools_tmp_dir.name) / "tools_bin")
+        tok_file: Path | None = None
+        if run.broker_token and (clean_sandbox in ("bwrap", "sandbox_exec") or needs_relay):
+            token_tmp_dir, tok_file = _write_broker_token_file(run.broker_token)
+
         if clean_sandbox == "bwrap":
             probe = await asyncio.to_thread(probe_bwrap)
             if not probe.ok or not probe.binary:
                 raise ProvrunError(f"bwrap sandbox preflight failed: {probe.error}. {probe.remediation}")
-            tok_file: Path | None = None
-            if run.broker_token:
-                token_tmp_dir = tempfile.TemporaryDirectory(prefix="mahacata-tok-")
-                os.chmod(token_tmp_dir.name, 0o700)
-                tok_file = Path(token_tmp_dir.name) / "broker.token"
-                fd = os.open(str(tok_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
-                try:
-                    os.write(fd, run.broker_token.encode("utf-8"))
-                finally:
-                    os.close(fd)
             argv = build_bwrap_command(
                 entrypoint=entrypoint,
                 code_dir=code_dir,
@@ -1097,13 +1178,15 @@ async def run_sandboxed_worker(
                 paged_dir=run.paged_dir,
                 context_packs_dir=run.context_packs_dir,
                 workspace_dir=run.workspace_dir,
-                tools_bin_dir=run.tools_bin_dir,
+                tools_bin_dir=eff_tools_bin,
                 agent_tools_bin=run.agent_tools_bin,
                 broker_socket_path=run.broker_socket_path,
                 agent_broker_socket=run.agent_broker_socket,
                 broker_url=run.broker_url,
                 broker_token_file=tok_file,
                 execution_id=request.execution_id or run.execution_id,
+                enable_loopback_relay=needs_relay,
+                relay_idle_timeout=eff_relay_idle,
                 venv_dir=venv_dir,
                 extra_env=extra_env,
                 bwrap_bin=probe.binary,
@@ -1114,6 +1197,20 @@ async def run_sandboxed_worker(
             sb_probe = await asyncio.to_thread(probe_sandbox_exec)
             if not sb_probe.ok or not sb_probe.binary:
                 raise ProvrunError(f"sandbox-exec preflight failed: {sb_probe.error}. {sb_probe.remediation}")
+            eff_broker_url = run.broker_url
+            eff_broker_sock = run.broker_socket_path
+            eff_tcp_port: int | None = None
+            if needs_relay:
+                assert run.broker_socket_path is not None
+                host_relay = TcpToUdsRelay(
+                    run.broker_socket_path,
+                    host="127.0.0.1",
+                    port=0,
+                    idle_timeout=eff_relay_idle,
+                ).start()
+                eff_broker_url = host_relay.url
+                eff_tcp_port = host_relay.bound_port
+                eff_broker_sock = None
             argv, spawn_env = build_sandbox_exec_command(
                 entrypoint=entrypoint,
                 code_dir=code_dir,
@@ -1125,10 +1222,13 @@ async def run_sandboxed_worker(
                 paged_dir=run.paged_dir,
                 context_packs_dir=run.context_packs_dir,
                 workspace_dir=run.workspace_dir,
-                tools_bin_dir=run.tools_bin_dir,
-                broker_socket_path=run.broker_socket_path,
-                broker_url=run.broker_url,
-                broker_token=run.broker_token,
+                tools_bin_dir=eff_tools_bin,
+                broker_socket_path=eff_broker_sock,
+                broker_url=eff_broker_url,
+                broker_token_file=tok_file,
+                broker_tcp_port=eff_tcp_port,
+                wrap_with_relay_exec=bool(needs_relay or tok_file is not None),
+                relay_env_only=not needs_relay,
                 execution_id=request.execution_id or run.execution_id,
                 venv_dir=venv_dir,
                 extra_env=extra_env,
@@ -1136,6 +1236,18 @@ async def run_sandboxed_worker(
             )
             cwd = str(code_dir.resolve())
         else:
+            eff_broker_url = run.broker_url
+            eff_broker_sock = run.broker_socket_path
+            if needs_relay:
+                assert run.broker_socket_path is not None
+                host_relay = TcpToUdsRelay(
+                    run.broker_socket_path,
+                    host="127.0.0.1",
+                    port=0,
+                    idle_timeout=eff_relay_idle,
+                ).start()
+                eff_broker_url = host_relay.url
+                eff_broker_sock = None
             argv, spawn_env = _build_unisolated_command(
                 entrypoint=entrypoint,
                 code_dir=code_dir,
@@ -1147,10 +1259,12 @@ async def run_sandboxed_worker(
                 paged_dir=run.paged_dir,
                 context_packs_dir=run.context_packs_dir,
                 workspace_dir=run.workspace_dir,
-                tools_bin_dir=run.tools_bin_dir,
-                broker_socket_path=run.broker_socket_path,
-                broker_url=run.broker_url,
-                broker_token=run.broker_token,
+                tools_bin_dir=eff_tools_bin,
+                broker_socket_path=eff_broker_sock,
+                broker_url=eff_broker_url,
+                broker_token=None if tok_file is not None else run.broker_token,
+                broker_token_file=tok_file,
+                wrap_with_relay_exec=needs_relay,
                 execution_id=request.execution_id or run.execution_id,
                 venv_dir=venv_dir,
                 extra_env=extra_env,
@@ -1206,8 +1320,12 @@ async def run_sandboxed_worker(
                     pass
             raise
     finally:
+        if host_relay is not None:
+            host_relay.close()
         if token_tmp_dir is not None:
             token_tmp_dir.cleanup()
+        if tools_tmp_dir is not None:
+            tools_tmp_dir.cleanup()
 
     text_val, json_val = await asyncio.to_thread(
         collect_worker_output,

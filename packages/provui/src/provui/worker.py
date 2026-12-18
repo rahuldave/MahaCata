@@ -356,6 +356,8 @@ def _expand_code_pkg_uris(
     if manifest.container is not None and manifest.container.image.startswith("image://"):
         img_folder, img_file, img_sel_less = _manifest_folder_and_file_uris(manifest.container.image, "image.yaml")
         out.extend((img_folder, img_file, img_sel_less))
+    if manifest.workspace_uri and "://" in manifest.workspace_uri:
+        out.append(manifest.workspace_uri)
     if (
         eff_rt != "single_container"
         or manifest.container is None
@@ -391,6 +393,7 @@ def _assert_run_file_confined(
         rf.agent.model,
         rf.agent.prompt,
         rf.agent.instructions,
+        rf.agent.workspace_uri,
         rf.agent.settings.get("code_pkg"),
     ):
         if isinstance(field_val, str) and "://" in field_val:
@@ -586,6 +589,8 @@ def _assert_sweep_confined(
                 uris.extend([mf, mfile_sel, mfile_base])
         if setup.instructions and "://" in setup.instructions:
             uris.append(setup.instructions)
+        if getattr(setup, "workspace_uri", None) and "://" in str(setup.workspace_uri):
+            uris.append(str(setup.workspace_uri))
         uris.extend(getattr(setup, "skills", ()))
         for mcp_u in getattr(setup, "mcp_servers", ()):
             uris.append(mcp_u)

@@ -1170,6 +1170,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             rf.agent.model,
             rf.agent.prompt,
             rf.agent.instructions,
+            rf.agent.workspace_uri,
             rf.agent.settings.get("code_pkg"),
         ):
             if isinstance(field_val, str) and "://" in field_val:

@@ -97,6 +97,9 @@ class SweepSetup:
     skills: tuple[str, ...] = ()  # Optional skill:// folder URIs (overrides agent.yaml skills when non-empty)
     mcp_servers: tuple[str, ...] = ()  # Optional cataloged mcp:// server URIs (overrides agent.yaml when non-empty)
     provcat_ro_prefixes: tuple[str, ...] = ()  # Optional provcat-ro read-only URI prefixes
+    workspace_uri: str | None = None  # Optional catalog folder URI projected writable at /workspace
+    workspace_mode: str | None = None  # Optional workspace mode ("writable")
+    workspace_export_patch: bool = False  # When True, host exports /output/workspace.patch before sealing
     runtime: str | None = None  # Optional per-setup runtime override (bwrap, sandbox_exec, single_container, none)
 
     def __post_init__(self) -> None:
@@ -131,6 +134,9 @@ class SweepSetup:
                 tools=list(self.tools),
                 mcp_servers=list(self.mcp_servers),
                 provcat_ro_prefixes=list(self.provcat_ro_prefixes),
+                workspace_uri=self.workspace_uri,
+                workspace_mode=self.workspace_mode,
+                workspace_export_patch=self.workspace_export_patch,
                 settings=dict(self.settings),
                 limits=dict(self.limits),
                 stream=self.stream,
@@ -317,6 +323,9 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
             "tools",
             "mcp_servers",
             "provcat_ro_prefixes",
+            "workspace_uri",
+            "workspace_mode",
+            "workspace_export_patch",
             "runtime",
             "settings",
             "limits",
@@ -377,6 +386,15 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
         ro_raw = raw.get("provcat_ro_prefixes", [])
         if not isinstance(ro_raw, list) or not all(isinstance(p, str) for p in ro_raw):
             raise RunFileError(f"{where}: setups[{idx}].provcat_ro_prefixes must be a list of strings")
+        ws_uri_raw = raw.get("workspace_uri")
+        if ws_uri_raw is not None and (not isinstance(ws_uri_raw, str) or not ws_uri_raw.strip()):
+            raise RunFileError(f"{where}: setups[{idx}].workspace_uri must be a non-empty URI string when provided")
+        ws_mode_raw = raw.get("workspace_mode")
+        if ws_mode_raw is not None and (not isinstance(ws_mode_raw, str) or not ws_mode_raw.strip()):
+            raise RunFileError(f"{where}: setups[{idx}].workspace_mode must be a non-empty string when provided")
+        ws_patch_raw = raw.get("workspace_export_patch", False)
+        if not isinstance(ws_patch_raw, bool):
+            raise RunFileError(f"{where}: setups[{idx}].workspace_export_patch must be true or false")
         setup_rt = raw.get("runtime")
         if setup_rt is not None and (not isinstance(setup_rt, str) or not setup_rt.strip()):
             raise RunFileError(f"{where}: setups[{idx}].runtime must be a non-empty string when provided")
@@ -408,6 +426,9 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
                     skills=tuple(skills_raw),
                     mcp_servers=tuple(mcp_raw),
                     provcat_ro_prefixes=tuple(ro_raw),
+                    workspace_uri=ws_uri_raw.strip() if isinstance(ws_uri_raw, str) else None,
+                    workspace_mode=ws_mode_raw.strip() if isinstance(ws_mode_raw, str) else None,
+                    workspace_export_patch=ws_patch_raw,
                     runtime=setup_rt.strip() if isinstance(setup_rt, str) else None,
                 )
             )
@@ -961,8 +982,8 @@ def _find_existing_cell_run(
         raw_staged = [
             inp
             for inp in store.inputs(rid)
-            if inp.get("role") not in ("context_pack", "paged")
-            and not str(inp.get("agent_path") or "").startswith(("/context/packs/", "/paged/", "paged:"))
+            if inp.get("role") not in ("context_pack", "paged", "workspace")
+            and not str(inp.get("agent_path") or "").startswith(("/context/packs/", "/paged/", "paged:", "/workspace"))
         ]
         if expected_input_digests is not None:
             staged_digests = tuple(

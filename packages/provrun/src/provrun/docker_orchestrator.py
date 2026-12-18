@@ -14,8 +14,11 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
+import tempfile
+import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -47,6 +50,7 @@ from .image_resolver import (
     map_ref_to_mirror,
     resolve_registry_host,
 )
+from .mcp_cli import RELAY_EXEC_BIN_NAME, stage_tools_bin
 from .orchestrator import (
     _NEVER_FORWARD_ENV_KEYS,
     _QUEUED_RECONCILE_GRACE_SECONDS,
@@ -63,10 +67,12 @@ from .orchestrator import (
 )
 from .sandbox_uv import (
     _BLOCKED_EXTRA_ENV,
+    _DEFAULT_RELAY_IDLE_TIMEOUT,
     WorkerRunResult,
     _is_blocked_extra_env,
     _paths_overlap,
     _pythonpath_entries,
+    _validate_relay_idle_timeout,
     _validate_sandbox_mount_target,
 )
 from .secrets import SecretLease, SecretsManager, default_secrets_manager
@@ -86,11 +92,13 @@ if TYPE_CHECKING:
 __all__ = [
     "DOCKER_LABEL_EXECUTION_ID",
     "DOCKER_LABEL_MANAGED",
+    "DOCKER_LABEL_ROLE",
     "DOCKER_LABEL_RUN_ID",
     "DOCKER_NETWORK_MODES",
     "DockerProbeResult",
     "LocalDockerOrchestrator",
     "build_docker_run_command",
+    "build_docker_sidecar_command",
     "extract_image_digest",
     "probe_docker",
     "run_container_worker",
@@ -100,6 +108,11 @@ __all__ = [
 DOCKER_LABEL_EXECUTION_ID = "com.mahacata.execution_id"
 DOCKER_LABEL_RUN_ID = "com.mahacata.run_id"
 DOCKER_LABEL_MANAGED = "com.mahacata.managed"
+DOCKER_LABEL_ROLE = "com.mahacata.role"
+DOCKER_ROLE_WORKER = "worker"
+DOCKER_ROLE_SIDECAR = "sidecar"
+DOCKER_SIDECAR_ALIAS = "broker"
+DOCKER_SIDECAR_PORT = 8080
 DOCKER_NETWORK_MODES: tuple[str, ...] = ("none", "internal", "host")
 
 _IMAGE_DIGEST_RE = re.compile(r"@(sha256:[0-9a-f]{64})\Z")
@@ -130,6 +143,7 @@ _RESERVED_CONTAINER_ENV = (
 _NETWORK_ORDER: dict[str, int] = {"none": 0, "internal": 1, "host": 2}
 _DEFAULT_CONTAINER_TIMEOUT = 120.0
 _DEFAULT_PIDS_LIMIT = 256
+_UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -441,6 +455,157 @@ def _remove_internal_network(docker_bin: str, net_name: str) -> None:
         pass
 
 
+def _safe_sidecar_name(execution_id: str, run_id: str) -> str:
+    """Build a valid Docker sidecar container name scoped to an execution and run."""
+    eid_part = _CONTAINER_NAME_SAFE_RE.sub("-", execution_id).strip("-")[:28] or "exec"
+    rid_part = _CONTAINER_NAME_SAFE_RE.sub("-", run_id).strip("-")[:16] or "run"
+    return f"mahacata-sidecar-{eid_part}-{rid_part}-{uuid.uuid4().hex[:6]}"
+
+
+def build_docker_sidecar_command(
+    *,
+    image: str,  # OCI image reference with Python 3 for the stdlib relay sidecar
+    container_name: str,  # Unique sidecar container name
+    execution_id: str,  # Execution ID attached as com.mahacata.execution_id label
+    run_id: str,  # Provevi run ID attached as com.mahacata.run_id label
+    internal_network_name: str,  # Per-execution --internal Docker bridge network name
+    broker_socket_path: Path,  # Host Broker Gateway Unix socket mounted into the sidecar only
+    tools_bin_dir: Path,  # Host read-only /tools/bin directory containing provrun-relay-exec
+    agent_tools_bin: str = "/tools/bin",  # Sidecar mount target for tools_bin_dir
+    agent_broker_socket: str = "/run/mahacata/broker.sock",  # Sidecar mount target for broker_socket_path
+    user: str | None = None,  # Sidecar uid:gid matching host socket owner (defaults to host uid:gid)
+    idle_timeout: float = _DEFAULT_RELAY_IDLE_TIMEOUT,  # Relay idle timeout in seconds
+    pull_policy: str | None = None,  # Optional Docker --pull policy ("always", "missing", or "never")
+    docker_bin: str = "docker",  # Path to the docker binary
+) -> list[str]:  # Complete detached docker run argv for the proxy sidecar container
+    """Construct a hardened detached ``docker run`` command for the per-execution broker proxy sidecar."""
+    clean_img = _validate_oci_image_ref(image, field_name="sidecar image")
+    if clean_img.startswith("image://"):
+        raise RunSettingError(
+            f"sidecar image {clean_img!r} must be resolved before calling build_docker_sidecar_command"
+        )
+    clean_pull: str | None = None
+    if pull_policy is not None:
+        clean_pull = pull_policy.strip().lower()
+        if clean_pull not in ("always", "missing", "never"):
+            raise RunSettingError(f"pull_policy must be 'always', 'missing', or 'never', got {pull_policy!r}")
+    clean_name = _validate_cli_token(container_name, pattern=_CONTAINER_NAME_VALID_RE, label="name")
+    clean_exec_id = _validate_cli_token(execution_id, pattern=_LABEL_ID_VALID_RE, label="execution_id")
+    clean_run_id = _validate_cli_token(run_id, pattern=_LABEL_ID_VALID_RE, label="run_id")
+    docker_net = _validate_cli_token(
+        internal_network_name, pattern=_CONTAINER_NAME_VALID_RE, label="internal_network_name"
+    )
+    eff_user = _validate_container_user(
+        user if user is not None else f"{os.getuid()}:{os.getgid()}",
+        mode="lenient",
+    )
+    eff_idle = _validate_relay_idle_timeout(idle_timeout)
+    host_tools_bin = _validate_mount_path(tools_bin_dir, label="tools_bin_dir", reject_symlink=True, must_be_dir=True)
+    host_broker_sock = _validate_mount_path(broker_socket_path, label="broker_socket_path", reject_symlink=True)
+    clean_tools_bin = _validate_sandbox_mount_target(agent_tools_bin, label="agent_tools_bin")
+    clean_broker_sock = _validate_sandbox_mount_target(agent_broker_socket, label="agent_broker_socket")
+    if _paths_overlap(clean_tools_bin, clean_broker_sock):
+        raise ProvrunError(
+            f"agent_tools_bin ({clean_tools_bin!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
+        )
+    relay_bin = f"{clean_tools_bin.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
+    return [
+        docker_bin,
+        "run",
+        "-d",
+        "--rm",
+        *(["--pull", clean_pull] if clean_pull is not None else []),
+        "--name",
+        clean_name,
+        "--label",
+        f"{DOCKER_LABEL_MANAGED}=true",
+        "--label",
+        f"{DOCKER_LABEL_EXECUTION_ID}={clean_exec_id}",
+        "--label",
+        f"{DOCKER_LABEL_RUN_ID}={clean_run_id}",
+        "--label",
+        f"{DOCKER_LABEL_ROLE}={DOCKER_ROLE_SIDECAR}",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--pids-limit=64",
+        "--memory=128m",
+        "--user",
+        eff_user,
+        "--network",
+        docker_net,
+        "--network-alias",
+        DOCKER_SIDECAR_ALIAS,
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=32m",
+        "-v",
+        f"{host_tools_bin}:{clean_tools_bin}:ro",
+        "-v",
+        f"{host_broker_sock}:{clean_broker_sock}:rw",
+        "-e",
+        "PYTHONUNBUFFERED=1",
+        "-e",
+        "PYTHONDONTWRITEBYTECODE=1",
+        "--entrypoint",
+        relay_bin,
+        clean_img,
+        "--sidecar-listen",
+        f"0.0.0.0:{DOCKER_SIDECAR_PORT}",
+        "--socket",
+        clean_broker_sock,
+        "--idle-timeout",
+        str(eff_idle),
+    ]
+
+
+def _start_and_wait_sidecar(
+    docker_bin: str,
+    argv: list[str],
+    sidecar_name: str,
+    *,
+    timeout: float = 15.0,
+) -> None:
+    """Start the proxy sidecar container and wait until it logs READY on stdout."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            raise ProvrunError(f"failed to start Docker broker proxy sidecar {sidecar_name}: {detail}")
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        last_logs = ""
+        while time.monotonic() < deadline:
+            logs = subprocess.run(
+                [docker_bin, "logs", sidecar_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            combined = f"{logs.stdout or ''}\n{logs.stderr or ''}"
+            last_logs = combined.strip()
+            if "READY " in combined:
+                return
+            insp = subprocess.run(
+                [docker_bin, "inspect", "--format", "{{.State.Running}}", sidecar_name],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if insp.returncode != 0 or insp.stdout.strip().lower() != "true":
+                raise ProvrunError(
+                    f"Docker broker proxy sidecar {sidecar_name} exited before becoming ready: {last_logs or 'no logs'}"
+                )
+            time.sleep(0.05)
+        raise ProvrunError(
+            f"Docker broker proxy sidecar {sidecar_name} timed out waiting for READY after {timeout}s: "
+            f"{last_logs or 'no logs'}"
+        )
+    except BaseException:
+        _force_remove_container(docker_bin, sidecar_name)
+        raise
+
+
 def build_docker_run_command(
     *,
     image: str,  # OCI image reference
@@ -462,7 +627,9 @@ def build_docker_run_command(
     broker_socket_path: Path | None = None,  # Host Broker Gateway UDS bound at /run/mahacata/broker.sock
     agent_broker_socket: str = "/run/mahacata/broker.sock",  # Container mount target for broker_socket_path
     broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
-    pass_broker_token_env: bool = False,  # When True, pass -e PROVRUN_BROKER_TOKEN (value inherited via subprocess env)
+    broker_token_file: Path | None = None,  # Optional host token file mounted :ro at /run/mahacata/broker.token
+    wrap_with_relay_exec: bool = False,  # When True, wrap entrypoint with /tools/bin/provrun-relay-exec
+    relay_env_only: bool = False,  # When True, pass --env-only so provrun-relay-exec never opens a TCP listener
     container_path: str | None = None,  # Optional base PATH preserved when prepending agent_tools_bin
     network_mode: str = "none",  # Container network mode (none, internal, host)
     internal_network_name: str | None = None,  # Verified --internal Docker network name when network_mode="internal"
@@ -541,6 +708,13 @@ def build_docker_run_command(
         if broker_socket_path is not None
         else None
     )
+    host_broker_tok: Path | None = None
+    if broker_token_file is not None:
+        host_broker_tok = _validate_mount_path(broker_token_file, label="broker_token_file", reject_symlink=True)
+        if not host_broker_tok.is_file():
+            raise RunSettingError(f"container broker_token_file must be a regular file: {broker_token_file}")
+    if wrap_with_relay_exec and host_tools_bin is None:
+        raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir containing provrun-relay-exec")
     host_code = _validate_mount_path(code_dir, label="code_dir", must_be_dir=True) if code_dir is not None else None
 
     cmd: list[str] = [
@@ -556,6 +730,8 @@ def build_docker_run_command(
         f"{DOCKER_LABEL_EXECUTION_ID}={clean_exec_id}",
         "--label",
         f"{DOCKER_LABEL_RUN_ID}={clean_run_id}",
+        "--label",
+        f"{DOCKER_LABEL_ROLE}={DOCKER_ROLE_WORKER}",
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",
@@ -569,6 +745,8 @@ def build_docker_run_command(
         "--tmpfs",
         "/run/provrun-events:rw,noexec,nosuid,size=16m",
     ]
+    if host_broker_tok is not None:
+        cmd.extend(["--tmpfs", "/run/mahacata:rw,noexec,nosuid,size=4m"])
     if memory_limit is not None:
         clean_mem = _validate_cli_token(str(memory_limit), pattern=_MEMORY_LIMIT_RE, label="memory_limit")
         cmd.extend(["--memory", clean_mem])
@@ -595,6 +773,11 @@ def build_docker_run_command(
         raise ProvrunError(
             f"agent_tools_bin ({clean_tools_bin!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
         )
+    if host_broker_tok is not None:
+        if host_tools_bin is not None and _paths_overlap(clean_tools_bin, "/run/mahacata/broker.token"):
+            raise ProvrunError(f"agent_tools_bin ({clean_tools_bin!r}) must not overlap /run/mahacata/broker.token")
+        if host_broker_sock is not None and _paths_overlap(clean_broker_sock, "/run/mahacata/broker.token"):
+            raise ProvrunError("agent_broker_socket must not collide with /run/mahacata/broker.token")
     if host_tools_bin is not None:
         cmd.extend(["-v", f"{host_tools_bin}:{clean_tools_bin}:ro"])
     if host_code is not None:
@@ -606,6 +789,8 @@ def build_docker_run_command(
     cmd.extend(["-v", f"{host_events}:/run/provrun-events/events.ndjson:rw"])
     if host_broker_sock is not None:
         cmd.extend(["-v", f"{host_broker_sock}:{clean_broker_sock}:rw"])
+    if host_broker_tok is not None:
+        cmd.extend(["-v", f"{host_broker_tok}:/run/mahacata/broker.token:ro"])
     cmd.extend(["--workdir", "/code" if host_code is not None else "/scratch"])
 
     env_vars: dict[str, str] = {
@@ -640,6 +825,8 @@ def build_docker_run_command(
         env_vars["PROVRUN_BROKER_SOCKET"] = clean_broker_sock
     if broker_url:
         env_vars["PROVRUN_BROKER_URL"] = broker_url
+    if host_broker_tok is not None:
+        env_vars["PROVRUN_BROKER_TOKEN_FILE"] = "/run/mahacata/broker.token"
     env_vars["PROVRUN_EXECUTION_ID"] = clean_exec_id
     if host_code is not None:
         env_vars["PYTHONPATH"] = _pythonpath_entries("/code", host_code)
@@ -651,10 +838,13 @@ def build_docker_run_command(
                 env_vars[k] = str(v)
     for k, v in sorted(env_vars.items()):
         cmd.extend(["-e", f"{k}={v}"])
-    if pass_broker_token_env:
-        cmd.extend(["-e", "PROVRUN_BROKER_TOKEN"])
 
-    cmd.extend(["--entrypoint", ep0, clean_img, *entrypoint[1:]])
+    if wrap_with_relay_exec:
+        relay_bin = f"{clean_tools_bin.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
+        relay_flags = ["--env-only"] if relay_env_only else []
+        cmd.extend(["--entrypoint", relay_bin, clean_img, *relay_flags, "--", ep0, *entrypoint[1:]])
+    else:
+        cmd.extend(["--entrypoint", ep0, clean_img, *entrypoint[1:]])
     return cmd
 
 
@@ -723,6 +913,8 @@ async def run_container_worker(
     catalog: Catalog | None = None,  # Optional provcat Catalog for resolving image:// manifests
     secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for host-side image pull auth
     env_name: str = "dev",  # Lifecycle environment used when resolving image:// directly
+    sidecar_image: str | None = None,  # Optional OCI image for the broker proxy sidecar (defaults to worker image)
+    relay_idle_timeout: float = _DEFAULT_RELAY_IDLE_TIMEOUT,  # Idle timeout (s) for the broker proxy sidecar
 ) -> WorkerRunResult:  # Validated output summary, parsed JSON, usage, and imported event count
     """Run one ``provrun-worker-v1`` process inside a hardened single OCI container."""
     if manifest.container is None:
@@ -730,6 +922,7 @@ async def run_container_worker(
     clean_net = _validate_network_mode(network_mode, profile=profile)
     if mode == "strict" and clean_net != "none" and profile is None:
         raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
+    eff_relay_idle = _validate_relay_idle_timeout(relay_idle_timeout)
 
     eff_resolved = resolved_image
     pull_policy: str | None = None
@@ -1031,11 +1224,98 @@ async def run_container_worker(
 
     eff_exec_id = execution_id or request.execution_id or run.execution_id or f"run-{ctx.run_id}"
     container_name = _safe_container_name(eff_exec_id, ctx.run_id)
+    sidecar_name = _safe_sidecar_name(eff_exec_id, ctx.run_id)
+    needs_sidecar = bool(run.broker_socket_path is not None and not run.broker_url and clean_net != "host")
+    eff_net = "internal" if needs_sidecar else clean_net
     internal_net: str | None = None
+    sidecar_started = False
+    broker_tok_dir: Path | None = None
+    tok_file: Path | None = None
+    tools_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
-        if clean_net == "internal":
+        eff_tools_bin = run.tools_bin_dir
+        if (needs_sidecar or run.broker_token) and eff_tools_bin is None:
+            tools_tmp_dir = tempfile.TemporaryDirectory(prefix="mahacata-tools-")
+            eff_tools_bin = stage_tools_bin(Path(tools_tmp_dir.name) / "tools_bin")
+
+        if run.broker_token:
+            broker_tok_dir = ctx.folder / "broker_tok"
+            if broker_tok_dir.is_symlink():
+                raise ProvrunError(f"broker token directory must not be a symlink: {broker_tok_dir}")
+            broker_tok_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(broker_tok_dir, 0o700)
+            tok_file = broker_tok_dir / f"broker-{secrets.token_hex(16)}.token"
+            tok_mode = 0o444 if uid_differs else 0o400
+            fd = os.open(str(tok_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, tok_mode)
+            try:
+                os.write(fd, run.broker_token.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(tok_file, tok_mode)
+
+        if eff_net == "internal":
             internal_net = await asyncio.to_thread(_create_internal_network, probe.binary, eff_exec_id)
 
+        eff_worker_sock = run.broker_socket_path
+        eff_worker_url = run.broker_url
+        if needs_sidecar:
+            assert internal_net is not None
+            assert run.broker_socket_path is not None
+            assert eff_tools_bin is not None
+            if sidecar_image is not None:
+                from .image_resolver import _check_raw_oci_http_policy
+
+                sidecar_img = _validate_oci_image_ref(sidecar_image, field_name="sidecar image")
+                if sidecar_img.startswith("image://"):
+                    raise RunSettingError(
+                        f"sidecar image {sidecar_img!r} must be resolved before calling run_container_worker"
+                    )
+                if mode == "strict" and extract_image_digest(sidecar_img) is None:
+                    raise RunSettingError(
+                        f"strict mode requires digest-pinned sidecar image (image@sha256:...), got {sidecar_img!r}"
+                    )
+                _check_raw_oci_http_policy(
+                    catalog, sidecar_img, tenant=getattr(ctx, "org", None), env=env_name, mode=mode
+                )
+                if profile is not None:
+                    try:
+                        profile.check_image(
+                            None,
+                            raw_ref=sidecar_img,
+                            origin="ext",
+                            source_kind="registry",
+                            resolved_ref=sidecar_img,
+                            mode=mode,
+                        )
+                    except ProveviError as exc:
+                        raise RunSettingError(str(exc)) from exc
+                forbid_ambient_pull = mode == "strict" or (
+                    profile is not None and not profile.ambient_credentials_allowed
+                )
+                sidecar_pull: str | None = "never" if forbid_ambient_pull else None
+            else:
+                sidecar_img = eff_run_image
+                sidecar_pull = pull_policy
+            sidecar_argv = build_docker_sidecar_command(
+                image=sidecar_img,
+                container_name=sidecar_name,
+                execution_id=eff_exec_id,
+                run_id=ctx.run_id,
+                internal_network_name=internal_net,
+                broker_socket_path=run.broker_socket_path,
+                tools_bin_dir=eff_tools_bin,
+                agent_tools_bin=run.agent_tools_bin,
+                agent_broker_socket=run.agent_broker_socket,
+                idle_timeout=eff_relay_idle,
+                pull_policy=sidecar_pull,
+                docker_bin=probe.binary,
+            )
+            sidecar_started = True
+            await asyncio.to_thread(_start_and_wait_sidecar, probe.binary, sidecar_argv, sidecar_name)
+            eff_worker_sock = None
+            eff_worker_url = f"http://{DOCKER_SIDECAR_ALIAS}:{DOCKER_SIDECAR_PORT}"
+
+        wrap_worker = bool(needs_sidecar or tok_file is not None)
         argv = build_docker_run_command(
             image=eff_run_image,
             entrypoint=manifest.container.entrypoint,
@@ -1051,13 +1331,15 @@ async def run_container_worker(
             paged_dir=run.paged_dir,
             context_packs_dir=run.context_packs_dir,
             workspace_dir=run.workspace_dir,
-            tools_bin_dir=run.tools_bin_dir,
+            tools_bin_dir=eff_tools_bin,
             agent_tools_bin=run.agent_tools_bin,
-            broker_socket_path=run.broker_socket_path,
+            broker_socket_path=eff_worker_sock,
             agent_broker_socket=run.agent_broker_socket,
-            broker_url=run.broker_url,
-            pass_broker_token_env=bool(run.broker_token),
-            network_mode=clean_net,
+            broker_url=eff_worker_url,
+            broker_token_file=tok_file,
+            wrap_with_relay_exec=wrap_worker,
+            relay_env_only=not needs_sidecar,
+            network_mode=eff_net,
             internal_network_name=internal_net,
             user=eff_user,
             mode=mode,
@@ -1066,15 +1348,11 @@ async def run_container_worker(
         )
 
         importer = TraceImporter(ctx, events_path, on_event=on_event)
-        sub_env = dict(os.environ) if run.broker_token else None
-        if sub_env is not None and run.broker_token:
-            sub_env["PROVRUN_BROKER_TOKEN"] = run.broker_token
         proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=sub_env,
         )
         comm_task = asyncio.create_task(proc.communicate())
         loop = asyncio.get_running_loop()
@@ -1115,8 +1393,17 @@ async def run_container_worker(
                     pass
             raise
     finally:
+        if sidecar_started:
+            await asyncio.to_thread(_force_remove_container, probe.binary, sidecar_name)
         if internal_net is not None:
             await asyncio.to_thread(_remove_internal_network, probe.binary, internal_net)
+        if tok_file is not None:
+            with contextlib.suppress(OSError):
+                tok_file.unlink()
+        if broker_tok_dir is not None:
+            shutil.rmtree(broker_tok_dir, ignore_errors=True)
+        if tools_tmp_dir is not None:
+            tools_tmp_dir.cleanup()
         if uid_differs:
             with contextlib.suppress(OSError):
                 run.output_dir.chmod(0o755)
@@ -1685,6 +1972,30 @@ class LocalDockerOrchestrator(Orchestrator):
                 if "no such container" not in lower and "already in progress" not in lower:
                     raise ProvrunError(f"docker rm failed for container {cid}: {detail}")
 
+    def _remove_networks_by_label(self, execution_id: str) -> None:
+        """Remove managed Docker ``--internal`` networks carrying ``com.mahacata.execution_id=<execution_id>``."""
+        docker_bin = self._resolve_docker_bin()
+        ls = subprocess.run(
+            [
+                docker_bin,
+                "network",
+                "ls",
+                "-q",
+                "--filter",
+                f"label={DOCKER_LABEL_MANAGED}=true",
+                "--filter",
+                f"label={DOCKER_LABEL_EXECUTION_ID}={execution_id}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if ls.returncode != 0:
+            return
+        for nid in (line.strip() for line in ls.stdout.splitlines() if line.strip()):
+            _remove_internal_network(docker_bin, nid)
+
     async def cancel(
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
@@ -1698,6 +2009,7 @@ class LocalDockerOrchestrator(Orchestrator):
         try:
             self.store.mark_cancel_requested(eid)
             await asyncio.to_thread(self._stop_containers_by_label, eid)
+            await asyncio.to_thread(self._remove_networks_by_label, eid)
             task = self._tasks.get(eid)
             if task is not None and not task.done():
                 task.cancel()
@@ -1756,7 +2068,7 @@ class LocalDockerOrchestrator(Orchestrator):
             await asyncio.sleep(0.05)
 
     def _list_live_container_eids(self) -> set[str]:
-        """Query Docker for execution IDs of currently running managed containers."""
+        """Query Docker for execution IDs of currently running managed worker containers (excluding sidecars)."""
         docker_bin = self._resolve_docker_bin()
         proc = subprocess.run(
             [
@@ -1765,7 +2077,7 @@ class LocalDockerOrchestrator(Orchestrator):
                 "--filter",
                 f"label={DOCKER_LABEL_MANAGED}=true",
                 "--format",
-                f'{{{{.Label "{DOCKER_LABEL_EXECUTION_ID}"}}}}',
+                f'{{{{.Label "{DOCKER_LABEL_EXECUTION_ID}"}}}}\t{{{{.Label "{DOCKER_LABEL_ROLE}"}}}}',
             ],
             capture_output=True,
             text=True,
@@ -1775,7 +2087,159 @@ class LocalDockerOrchestrator(Orchestrator):
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"docker ps exited {proc.returncode}").strip()
             raise ProvrunError(f"docker reconcile query failed: {err}")
-        return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+        live: set[str] = set()
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            eid_part, _, role_part = line.partition("\t")
+            eid = eid_part.strip()
+            role = role_part.strip().lower()
+            if eid and role != DOCKER_ROLE_SIDECAR:
+                live.add(eid)
+        return live
+
+    @staticmethod
+    def _parse_docker_created_at(raw: str) -> datetime | None:
+        """Parse Docker's ``{{.CreatedAt}}`` timestamp string into an aware UTC datetime, or None."""
+        text = raw.strip()
+        if not text:
+            return None
+        # Docker formats CreatedAt as e.g. "2026-12-18 19:00:00 +0000 UTC" or ISO-8601 "2026-12-18T19:00:00Z".
+        try:
+            iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+            dt = datetime.fromisoformat(iso)
+            return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+        parts = text.split()
+        if len(parts) >= 3:
+            try:
+                time_part = parts[1].split(".", 1)[0]
+                dt = datetime.strptime(f"{parts[0]} {time_part} {parts[2]}", "%Y-%m-%d %H:%M:%S %z")
+                return dt.astimezone(timezone.utc)
+            except ValueError:
+                return None
+        return None
+
+    def _is_orphan_safe_to_sweep(
+        self,
+        eid: str,
+        created_raw: str,
+        *,
+        keep_eids: set[str],
+        terminal_eids: set[str],
+        min_orphan_age_seconds: float,
+        now_utc: datetime,
+    ) -> bool:
+        """Return True only when an unmanaged/terminal sidecar or network is safe to remove without racing startup."""
+        if eid in keep_eids:
+            return False
+        if eid in terminal_eids:
+            return True
+        created_dt = self._parse_docker_created_at(created_raw)
+        if created_dt is None:
+            return False
+        return (now_utc - created_dt).total_seconds() >= max(0.0, float(min_orphan_age_seconds))
+
+    def _cleanup_orphan_sidecars_and_networks(
+        self,
+        *,
+        keep_eids: set[str],
+        terminal_eids: set[str],
+        min_orphan_age_seconds: float = _QUEUED_RECONCILE_GRACE_SECONDS,
+    ) -> None:
+        """Stop/remove terminal or aged orphan sidecar containers and ``mahacata-net-*`` networks."""
+        docker_bin = self._resolve_docker_bin()
+        now_utc = datetime.now(timezone.utc)
+        ps = subprocess.run(
+            [
+                docker_bin,
+                "ps",
+                "-a",
+                "--filter",
+                f"label={DOCKER_LABEL_MANAGED}=true",
+                "--filter",
+                f"label={DOCKER_LABEL_ROLE}={DOCKER_ROLE_SIDECAR}",
+                "--format",
+                f'{{{{.ID}}}}\t{{{{.Label "{DOCKER_LABEL_EXECUTION_ID}"}}}}\t{{{{.CreatedAt}}}}',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if ps.returncode == 0:
+            for raw_line in ps.stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split("\t")
+                cid = parts[0].strip() if len(parts) >= 1 else ""
+                eid = parts[1].strip() if len(parts) >= 2 else ""
+                created_raw = parts[2].strip() if len(parts) >= 3 else ""
+                if cid and self._is_orphan_safe_to_sweep(
+                    eid,
+                    created_raw,
+                    keep_eids=keep_eids,
+                    terminal_eids=terminal_eids,
+                    min_orphan_age_seconds=min_orphan_age_seconds,
+                    now_utc=now_utc,
+                ):
+                    _force_remove_container(docker_bin, cid)
+        net_ls = subprocess.run(
+            [
+                docker_bin,
+                "network",
+                "ls",
+                "--filter",
+                f"label={DOCKER_LABEL_MANAGED}=true",
+                "--format",
+                f'{{{{.ID}}}}\t{{{{.Label "{DOCKER_LABEL_EXECUTION_ID}"}}}}\t{{{{.CreatedAt}}}}',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if net_ls.returncode == 0:
+            for raw_line in net_ls.stdout.splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = line.split("\t")
+                nid = parts[0].strip() if len(parts) >= 1 else ""
+                eid = parts[1].strip() if len(parts) >= 2 else ""
+                created_raw = parts[2].strip() if len(parts) >= 3 else ""
+                if nid and self._is_orphan_safe_to_sweep(
+                    eid,
+                    created_raw,
+                    keep_eids=keep_eids,
+                    terminal_eids=terminal_eids,
+                    min_orphan_age_seconds=min_orphan_age_seconds,
+                    now_utc=now_utc,
+                ):
+                    _remove_internal_network(docker_bin, nid)
+
+    def _sweep_orphan_resources(self, *, skip_ids: Iterable[str], grace_seconds: float) -> None:
+        """Refresh active, grace, live, and terminal execution sets and clean up safe orphans."""
+        fresh_skip = set(skip_ids) | {eid for eid, t in self._tasks.items() if not t.done()}
+        fresh_reconcilable = [h for h in self.store.list_reconcilable() if h.orchestrator_name == self.name]
+        fresh_grace = {
+            h.execution_id for h in fresh_reconcilable if self._is_within_startup_grace(h, grace_seconds=grace_seconds)
+        }
+        fresh_live = self._list_live_container_eids()
+        terminal_eids = {
+            h.execution_id
+            for h in self.store.list(limit=1000)
+            if h.orchestrator_name == self.name and h.status in TERMINAL_EXECUTION_STATUSES
+        }
+        orphan_age = max(float(grace_seconds), _UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS)
+        self._cleanup_orphan_sidecars_and_networks(
+            keep_eids=fresh_live | fresh_skip | fresh_grace,
+            terminal_eids=terminal_eids,
+            min_orphan_age_seconds=orphan_age,
+        )
 
     async def reconcile(
         self,
@@ -1784,17 +2248,26 @@ class LocalDockerOrchestrator(Orchestrator):
         skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
         grace_seconds: float = _QUEUED_RECONCILE_GRACE_SECONDS,  # Startup grace window before marking missing
     ) -> list[ExecutionHandle]:  # Handles marked failed/cancelled because their container is no longer running
-        """Inspect Docker container labels and mark orphaned executions as failed or cancelled."""
-        skip_set = set(skip_ids) | {eid for eid, t in self._tasks.items() if not t.done()}
+        """Inspect Docker container labels, mark orphaned executions, and clean up orphan sidecars and networks."""
+        caller_skip = frozenset(skip_ids)
+        skip_set = set(caller_skip) | {eid for eid, t in self._tasks.items() if not t.done()}
+        all_reconcilable = [h for h in self.store.list_reconcilable() if h.orchestrator_name == self.name]
+        grace_eids = {
+            h.execution_id for h in all_reconcilable if self._is_within_startup_grace(h, grace_seconds=grace_seconds)
+        }
         candidates = [
             h
-            for h in self.store.list_reconcilable()
-            if h.orchestrator_name == self.name
-            and h.execution_id not in skip_set
-            and not self._is_within_startup_grace(h, grace_seconds=grace_seconds)
+            for h in all_reconcilable
+            if h.execution_id not in skip_set
+            and h.execution_id not in grace_eids
             and (predicate is None or predicate(h))
         ]
         if not candidates:
+            if predicate is None:
+                with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
+                    await asyncio.to_thread(
+                        self._sweep_orphan_resources, skip_ids=caller_skip, grace_seconds=grace_seconds
+                    )
             return []
         live_eids = await asyncio.to_thread(self._list_live_container_eids)
         transitioned: list[ExecutionHandle] = []
@@ -1802,6 +2275,10 @@ class LocalDockerOrchestrator(Orchestrator):
         for handle in candidates:
             if handle.execution_id in live_eids:
                 continue
+            with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
+                await asyncio.to_thread(self._stop_containers_by_label, handle.execution_id)
+            with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
+                await asyncio.to_thread(self._remove_networks_by_label, handle.execution_id)
             cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
             target_status = "cancelled" if cancel_requested else "failed"
             err_msg = "cancelled" if cancel_requested else "reconciled: container no longer running"
@@ -1820,4 +2297,7 @@ class LocalDockerOrchestrator(Orchestrator):
             if did_transition and updated is not None:
                 transitioned.append(updated)
             self.release_leases(handle.execution_id)
+        if predicate is None:
+            with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
+                await asyncio.to_thread(self._sweep_orphan_resources, skip_ids=caller_skip, grace_seconds=grace_seconds)
         return transitioned
