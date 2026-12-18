@@ -129,7 +129,7 @@ So a run keeps them, records them, and sends provrun's own spans where they poin
 **Status: built.** [provevi's page](provevi.md#copy-a-run-into-mlflow) describes `copy_run`, `prove mlflow` and `prove ui`. provrun calls the copy when a run is sealed, as [provrun's page](provrun.md#copy-a-sealed-run-into-mlflow) says. That call is provrun's part of step 9. Decided on 2026-11-02:
 
 - **The copy is made after the seal,** from the evidence, not while the run goes on. So a slow or broken MLflow cannot harm a run, and the copy can be deleted and rebuilt.
-- **The evidence stays the record.** MLflow has no place for most of a run, its rows carry no hash chain, and its tables change often. It gives a viewer, search and assessments for free. A viewer of provevi's own may come later.
+- **The evidence stays the record.** MLflow has no place for most of a run, its rows carry no hash chain, and its tables change often. It gives an optional viewer and trace search, while `provui` now provides MahaCata's own web console over `provevi` directly.
 - **provevi finds the copy by its tag, `provrun.run_id`.** It records MLflow's run ID in no table of its own, and it writes no MLflow table directly. Step 1's experiment number and step 2's record of the run ID changed for this reason.
 - **The copy writes whole spans through MLflow's store**, not through MLflow's tracing client. The tracing client follows MLflow's global tracking URI, and it adds the user name, the script's path and the git commit to each trace. The store's `log_spans` serves a tracking server and a database alike, so one code path still serves each place.
 - **The copy uses two private parts of MLflow's client**, `_tracking_client.store` for `log_spans` and `_tracing_client` for `log_assessment`, which has no public call. It also calls the SQL store's `_hard_delete_run`, as `mlflow gc` does. A private part can change in any release. So provevi pins MLflow to 3.17, and its tests run against that release.
@@ -160,7 +160,7 @@ provevi writes all three through MLflow's client, `MlflowClient(tracking_uri=...
 
 ## Phase 5: experiments and agent classes
 
-**Status: built.** [The design](provevi-design.md#experiments-agents-and-workflows) says what an experiment, an agent class and a parent run are. Decided on 2026-11-05.
+**Status: built** (later migrations extended SQLite from Schema v2 through Schema v9 with projects, apps, profiles, assessments, pairwise votes, sessions, surfaces and `runs_of_image()`). [The design](provevi-design.md#experiments-agents-and-workflows) says what an experiment, an agent class and a parent run are. Decided on 2026-11-05.
 
 1. **provevi:** write the experiment file, `experiment.yaml`, and functions that write and commit it, and read it at a pin, through provcat.
 2. **provevi:** bring the store's schema to version 2. It keeps agent classes and their versions, derived from the runs, and the versions of each experiment that runs report. An earlier store's experiment rows become agent classes.
@@ -174,7 +174,7 @@ provevi writes all three through MLflow's client, `MlflowClient(tracking_uri=...
 
 **Done when:** an experiment has versions, each run names the version it ran, and `prove` lists the agent classes from the runs.
 
-**Later:** the design also names promoted agents at `agent://`, promoted flows at `workflow://`, and message events for swarms. It names context packs and events for outside calls too. None is planned yet.
+**Later:** promoted agents (`agent://`), read-only `/context/packs` staging and brokered `mcp://` external tool events are now built. Promoted flows (`workflow://`), cataloged `pack://` URIs and message events for swarms remain planned for later stages.
 
 ## Phase 6: Claude Code and Codex
 
@@ -205,7 +205,7 @@ An enterprise keeps its evidence in Postgres, not in SQLite. A small org keeps S
 
 ## Checks before each commit
 
-1. Run the tests of all three packages.
+1. Run the tests of all five workspace packages.
 2. Ask an adversarial reviewer, a subagent on the strongest model, to break the change. Fix each finding, with a test for each.
 3. Update the docs in the same commit, and check that the site builds, as `AGENTS.md` says.
 

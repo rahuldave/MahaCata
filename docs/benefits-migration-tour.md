@@ -257,7 +257,7 @@ Even with no `provui` server running, the exact same governance profile (`naviga
 
 ## Running `benefits-v2` in Docker
 
-The same `examples/benefits_navigator/Dockerfile` copies both `worker.py` (`v1`) and `worker_v2.py` (`v2`). Pass a digest-pinned image to `benefits_navigator.bootstrap --container-image <image>@sha256:...` and `benefits-v2` runs in `single_container` mode (`--network=none`, `--read-only`, `--cap-drop=ALL`) with the same `/run/mahacata/broker.sock`, `/tools/bin/mcp-call`, and `/paged` mounts.
+The same `examples/benefits_navigator/Dockerfile` copies both `worker.py` (`v1`) and `worker_v2.py` (`v2`). Pass either a cataloged `image://` URI or a digest-pinned OCI reference (`<image>@sha256:...`) to `benefits_navigator.bootstrap --container-image` and `benefits-v2` runs in `single_container` mode (`--network=none`, `--read-only`, `--cap-drop=ALL`) with the same `/run/mahacata/broker.sock`, `/tools/bin/mcp-call`, and `/paged` mounts. See [Cataloged container images](images.md).
 
 ## Where each migration piece lives
 

@@ -280,8 +280,8 @@ Before this, provevi called each agent class an experiment. Version 2 of the sto
 
 ### Context packs and outside information
 
-1. **A context pack is a named, versioned set of pinned inputs.** A run, an experiment or a promoted agent would name packs, and a run would record each pack's pin. Packs come before promotion, since a promoted agent's spec names the packs it needs. Packs are not built.
-2. **A tool may bring in outside information, such as a web search.** Each call would be an event that holds the query and the answer's hash, with the answer as a payload. A promoted agent's spec would say what it may reach, and a check would compare the two. Events for outside calls are not built. provrun's tools today, `grep` and `note`, reach nothing outside the run.
+1. **A context pack is a named, versioned set of pinned inputs.** `LocalBindStager` now stages read-only `/context/packs` folders and verifies them in `verify_inputs()`. A dedicated catalog `pack://` scheme is not built yet.
+2. **A tool may bring in outside information.** `BrokerGateway` handles approved `mcp://` external servers and built-in `provcat-ro` reads from inside air-gapped sandboxes. It logs each call as an `observed` `tool_called` event (and `input_staged` with `role="paged"` for paged reads), enforces `ProfilePolicy` and `mcp.yaml` limits, and injects host-only credentials. Built-in in-process tools (`grep_file`, `add_note`) still reach nothing outside `/input` and `/scratch`.
 
 ## Each package is a library first
 
@@ -302,7 +302,7 @@ Writing belongs to provrun, so the provevi command, `prove`, only reads, checks 
 
 | Command | What it does |
 |---|---|
-| `runs` | Lists the runs in a store (filterable by `--reading`, `--experiment`, `--project`, `--app`, `--agent`, `--status`, `--question` and `--model`; `SqliteStore` also queries by `session_id`, `surface` and `profile`, and `/api/v1/runs` queries by `session_id` and `surface`). |
+| `runs` | Lists the runs in a store (filterable by `--reading`, `--experiment`, `--project`, `--app`, `--agent`, `--status`, `--question` and `--model`; `SqliteStore` also queries by `session_id`, `surface`, `profile`, `agent_uri` and `image` via `runs_of_image()`, and `/api/v1/runs` queries by `session_id` and `surface`). |
 | `show RUN` | Prints the events of a run, with their spans. |
 | `trace RUN` | Prints a run's span tree. |
 | `verify RUN` | Checks the hash chain, the manifest, the outputs and the committed bundle. |
