@@ -274,7 +274,7 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
                 for m_item in setup_models:
                     if isinstance(m_item, str) and "://" in m_item.strip():
                         referenced.append(m_item.strip())
-            for list_key in ("skills", "mcp_servers", "provcat_ro_prefixes"):
+            for list_key in ("skills", "mcp_servers", "provcat_ro_prefixes", "llm_models"):
                 setup_uris = setup_item.get(list_key)
                 if isinstance(setup_uris, (list, tuple)):
                     for item_u in setup_uris:
@@ -515,6 +515,10 @@ def _authorize_and_lint_sweep(
                         has_ro_override = isinstance(raw_ro, (list, tuple)) and any(
                             isinstance(r, str) and bool(r.strip()) for r in raw_ro
                         )
+                        raw_llms = setup_item.get("llm_models")
+                        has_llm_models_override = isinstance(raw_llms, (list, tuple)) and any(
+                            isinstance(m, str) and bool(m.strip()) for m in raw_llms
+                        )
                         try:
                             ag_exp = _expand_agent_manifest_uris(
                                 cat,
@@ -524,6 +528,7 @@ def _authorize_and_lint_sweep(
                                 has_skills_override=has_skills_override,
                                 has_mcp_override=has_mcp_override,
                                 has_ro_override=has_ro_override,
+                                has_llm_models_override=has_llm_models_override,
                             )
                             transitive_all.extend(ag_exp)
                             for exp_u in ag_exp:
@@ -1858,6 +1863,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             direct_assets.extend(sk.strip() for sk in raw_skills)
             direct_assets.extend(getattr(setup, "mcp_servers", ()))
             direct_assets.extend(getattr(setup, "provcat_ro_prefixes", ()))
+            direct_assets.extend(getattr(setup, "llm_models", ()))
             if getattr(setup, "provcat_ro_prefixes", ()):
                 ro_u = f"mcp://{spec.settings.org}/{spec.settings.domain}/{spec.settings.env}/provcat-ro"
                 _broker_check(request, principal, action="run.create", resource=ro_u)
@@ -1897,6 +1903,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                             has_skills_override=any(isinstance(s, str) and bool(s.strip()) for s in setup.skills),
                             has_mcp_override=bool(getattr(setup, "mcp_servers", ())),
                             has_ro_override=bool(getattr(setup, "provcat_ro_prefixes", ())),
+                            has_llm_models_override=bool(getattr(setup, "llm_models", ())),
                             out_has_ro=inherited_ro_flags,
                         )
                     )
@@ -1976,6 +1983,19 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 _broker_check(request, principal, action="run.create", resource=res_u)
             _confine_or_403(cat, img_u, img_folder, img_file_sel, img_file_base)
 
+        def _check_sweep_llm_model_uri(lm_u: str) -> None:
+            """Authorize and confine each code.yaml llm_models model:// URI before reading model.yaml."""
+            lm_folder, lm_file_sel, lm_file_base = _manifest_folder_and_file_uris(lm_u, "model.yaml")
+            for res_u in dict.fromkeys(
+                (
+                    lm_folder.split("?", 1)[0].rstrip("/"),
+                    lm_file_base.split("?", 1)[0].rstrip("/"),
+                )
+            ):
+                _broker_check(request, principal, action="catalog.read", resource=res_u)
+                _broker_check(request, principal, action="run.create", resource=res_u)
+            _confine_or_403(cat, lm_u, lm_folder, lm_file_sel, lm_file_base)
+
         try:
             pf_sweep = preflight_isolated_sweep(
                 cat,
@@ -1993,6 +2013,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 on_profile_visit=_check_sweep_profile_hop_pf,
                 on_code_source_uri=_check_sweep_code_source_uri,
                 on_image_uri=_check_sweep_image_uri,
+                on_llm_model_uri=_check_sweep_llm_model_uri,
             )
             sweep_cred_refs = list(pf_sweep.credential_refs)
         except (ProvrunError, ProveviError, ProvcatError) as exc:

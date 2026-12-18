@@ -358,6 +358,12 @@ def _expand_code_pkg_uris(
         out.extend((img_folder, img_file, img_sel_less))
     if manifest.workspace_uri and "://" in manifest.workspace_uri:
         out.append(manifest.workspace_uri)
+    for lm_u in manifest.llm_models:
+        if "://" in lm_u:
+            out.append(lm_u)
+            if lm_u.startswith("model://"):
+                lm_folder, lm_file_sel, lm_file_base = _manifest_folder_and_file_uris(lm_u, "model.yaml")
+                out.extend((lm_folder, lm_file_sel, lm_file_base))
     if (
         eff_rt != "single_container"
         or manifest.container is None
@@ -387,6 +393,11 @@ def _assert_run_file_confined(
         uris.append(mcp_uri)
         _, m_with_sel, m_base = _manifest_folder_and_file_uris(mcp_uri, "mcp.yaml")
         uris.extend([m_with_sel, m_base])
+    for llm_uri in rf.agent.llm_models:
+        uris.append(llm_uri)
+        if llm_uri.startswith("model://"):
+            lm_f, lm_with_sel, lm_base = _manifest_folder_and_file_uris(llm_uri, "model.yaml")
+            uris.extend([lm_f, lm_with_sel, lm_base])
     for field_val in (
         rf.project,
         rf.app,
@@ -455,6 +466,7 @@ def _expand_agent_manifest_uris(
     has_skills_override: bool = False,
     has_mcp_override: bool = False,
     has_ro_override: bool = False,
+    has_llm_models_override: bool = False,
     out_has_ro: list[bool] | None = None,
 ) -> list[str]:
     """Read a confined agent.yaml manifest (resolving stage pins and file entries) and return active transitive URIs."""
@@ -515,6 +527,13 @@ def _expand_agent_manifest_uris(
                 transitive.append(ro_u)
                 if out_has_ro is not None:
                     out_has_ro.append(True)
+    if not has_llm_models_override:
+        for lm_u in manifest.llm_models:
+            if "://" in lm_u:
+                transitive.append(lm_u)
+                if lm_u.startswith("model://"):
+                    mf_l, mfile_sel_l, mfile_base_l = _manifest_folder_and_file_uris(lm_u, "model.yaml")
+                    transitive.extend([mf_l, mfile_sel_l, mfile_base_l])
     return list(dict.fromkeys(transitive))
 
 
@@ -566,6 +585,7 @@ def _assert_sweep_confined(
                 has_skills_override=bool(setup.skills),
                 has_mcp_override=bool(getattr(setup, "mcp_servers", ())),
                 has_ro_override=bool(getattr(setup, "provcat_ro_prefixes", ())),
+                has_llm_models_override=bool(getattr(setup, "llm_models", ())),
             )
             for exp_u in expanded:
                 if exp_u.strip().startswith("code+pkg://"):
@@ -598,6 +618,11 @@ def _assert_sweep_confined(
                 mf_m, mfile_sel_m, mfile_base_m = _manifest_folder_and_file_uris(mcp_u, "mcp.yaml")
                 uris.extend([mf_m, mfile_sel_m, mfile_base_m])
         uris.extend(getattr(setup, "provcat_ro_prefixes", ()))
+        for lm_u in getattr(setup, "llm_models", ()):
+            uris.append(lm_u)
+            if isinstance(lm_u, str) and lm_u.startswith("model://"):
+                mf_l, mfile_sel_l, mfile_base_l = _manifest_folder_and_file_uris(lm_u, "model.yaml")
+                uris.extend([mf_l, mfile_sel_l, mfile_base_l])
     for question in spec.questions:
         uris.extend(inp.uri for inp in question.inputs)
         if "://" in question.prompt:

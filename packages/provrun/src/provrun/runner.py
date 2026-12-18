@@ -629,6 +629,7 @@ def _agent_uses_offline_mock(agent: AgentSpec) -> bool:
         and not agent.tools
         and not agent.mcp_servers
         and not agent.provcat_ro_prefixes
+        and not agent.llm_models
         and agent.settings.get("mock_response") is not None
     )
 
@@ -734,6 +735,7 @@ def preflight_isolated_run(
     on_profile_visit: Callable[[str], None] | None = None,  # Optional callback authorizing each profile chain hop
     on_code_source_uri: Callable[[str], None] | None = None,  # Optional callback authorizing code source URIs
     on_image_uri: Callable[[str], None] | None = None,  # Optional callback authorizing container image:// URIs
+    on_llm_model_uri: Callable[[str], None] | None = None,  # Optional callback authorizing code.yaml llm_models URIs
     container_image: str | None = None,  # Optional explicit container image ref or image:// URI override
 ) -> IsolatedPreflightResult:  # Validated profile, runtime, network_mode, image, and authorized credential_refs
     """Run all host-side policy, code, model, and MCP checks before leasing secrets or spawning a worker."""
@@ -832,7 +834,7 @@ def preflight_isolated_run(
             iso_profile.check_uri_scheme("experiment")
         if code_pkg_uri is not None:
             iso_profile.check_uri_scheme(parse(code_pkg_uri).scheme)
-        if rf.agent.model.startswith("model://"):
+        if rf.agent.model.startswith("model://") or rf.agent.llm_models:
             iso_profile.check_uri_scheme("model")
 
     if container_image is not None:
@@ -844,6 +846,7 @@ def preflight_isolated_run(
     eff_rt: str | None = norm_rt or settings_rt
     eff_image: str | None = None
     eff_image_uri: str | None = None
+    code_llm_models: list[str] = []
     if code_dir is not None and eff_mode == "strict":
         raise RunSettingError("dirty local --code-dir execution is forbidden in strict mode")
     if code_pkg_uri is not None:
@@ -894,6 +897,13 @@ def preflight_isolated_run(
                 iso_profile.check_uri_scheme(parse(resolved_cm.workspace_uri).scheme)
             if on_code_source_uri is not None:
                 on_code_source_uri(resolved_cm.workspace_uri)
+        if resolved_cm.llm_models:
+            if iso_profile is not None:
+                iso_profile.check_uri_scheme("model")
+            for cm_llm in resolved_cm.llm_models:
+                if on_llm_model_uri is not None:
+                    on_llm_model_uri(cm_llm)
+                code_llm_models.append(cm_llm)
         if iso_profile is not None:
             is_local_daemon = (
                 eff_ct is not None
@@ -947,6 +957,13 @@ def preflight_isolated_run(
                 iso_profile.check_uri_scheme(parse(resolved_cm.workspace_uri).scheme)
             if on_code_source_uri is not None:
                 on_code_source_uri(resolved_cm.workspace_uri)
+        if resolved_cm.llm_models:
+            if iso_profile is not None:
+                iso_profile.check_uri_scheme("model")
+            for cm_llm in resolved_cm.llm_models:
+                if on_llm_model_uri is not None:
+                    on_llm_model_uri(cm_llm)
+                code_llm_models.append(cm_llm)
         if iso_profile is not None:
             is_local_daemon = (
                 eff_ct is not None
@@ -1020,6 +1037,34 @@ def preflight_isolated_run(
         if iso_profile is not None:
             iso_profile.check_model(rf.agent.model)
 
+    eff_llm_models = list(dict.fromkeys([*rf.agent.llm_models, *code_llm_models]))
+    if eff_llm_models:
+        if iso_profile is not None and not iso_profile.llm_proxy_enabled:
+            raise RunSettingError("profile policy disables Host LLM Egress Proxy")
+        for lm_uri in eff_llm_models:
+            if iso_profile is not None:
+                _check_model_uri_preread(iso_profile, lm_uri)
+            lm_manifest = ModelResolver().resolve_model(
+                catalog,
+                lm_uri,
+                env=rf.settings.env,
+                mode=eff_mode,
+            )
+            if lm_manifest is not None:
+                if iso_profile is not None:
+                    iso_profile.check_model(
+                        lm_uri,
+                        resolved_model_id=lm_manifest.pinned_model_id,
+                        pinned_model_uri=lm_manifest.pinned_uri,
+                        extra_model_ids=(
+                            f"{lm_manifest.provider}/{lm_manifest.pinned_model_id}",
+                            f"{lm_manifest.provider}:{lm_manifest.pinned_model_id}",
+                            lm_manifest.backend_model_id(lm_manifest.backend),
+                        ),
+                    )
+                if lm_manifest.endpoint.credential_ref:
+                    model_cred_refs.append(lm_manifest.endpoint.credential_ref)
+
     mcp_cred_refs = (
         validate_mcp_and_paged_preflight(
             catalog,
@@ -1071,6 +1116,7 @@ def preflight_isolated_sweep(
     on_profile_visit: Callable[[str], None] | None = None,  # Optional callback invoked on every profile hop
     on_code_source_uri: Callable[[str], None] | None = None,  # Optional callback for code.yaml source repo URIs
     on_image_uri: Callable[[str], None] | None = None,  # Optional callback for container image:// URIs
+    on_llm_model_uri: Callable[[str], None] | None = None,  # Optional callback for code.yaml llm_models URIs
 ) -> IsolatedPreflightResult:  # Aggregated IsolatedPreflightResult across all sweep setups
     """Run ``preflight_isolated_run()`` across every setup in a ``SweepSpec`` before leasing or spawning."""
     from provevi.profiles import NETWORK_MODES
@@ -1127,10 +1173,22 @@ def preflight_isolated_sweep(
             if setup.provcat_ro_prefixes
             else (list(resolved_agent.provcat_ro_prefixes) if resolved_agent is not None else [])
         )
+        eff_llm_models_sw = (
+            list(setup.llm_models)
+            if setup.llm_models
+            else (list(resolved_agent.llm_models) if resolved_agent is not None else [])
+        )
         eff_limits = {**(resolved_agent.limits if resolved_agent is not None else {}), **setup.limits}
         all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
         setup_settings = dict(setup.settings)
-        if all_q_mock and eff_backend == "litellm" and not eff_tools and not eff_mcps and not eff_ro:
+        if (
+            all_q_mock
+            and eff_backend == "litellm"
+            and not eff_tools
+            and not eff_mcps
+            and not eff_ro
+            and not eff_llm_models_sw
+        ):
             if setup_settings.get("mock_response") is None:
                 setup_settings["mock_response"] = spec.questions[0].mock_response
         syn_agent = AgentSpec(
@@ -1144,6 +1202,8 @@ def preflight_isolated_sweep(
             tools=eff_tools,
             mcp_servers=eff_mcps,
             provcat_ro_prefixes=eff_ro,
+            llm_models=eff_llm_models_sw,
+            otel_ingest=setup.otel_ingest,
             workspace_uri=setup.workspace_uri,
             workspace_mode=setup.workspace_mode,
             workspace_export_patch=setup.workspace_export_patch,
@@ -1178,6 +1238,7 @@ def preflight_isolated_sweep(
             on_profile_visit=on_profile_visit,
             on_code_source_uri=on_code_source_uri,
             on_image_uri=on_image_uri,
+            on_llm_model_uri=on_llm_model_uri,
         )
         if res.image_uri or res.image:
             setup_images_list.append((setup.name, res.image_uri or res.image or ""))
@@ -1333,6 +1394,8 @@ async def _run_agent(
             or secrets_manager is not None
             or bool(agent.mcp_servers)
             or bool(agent.provcat_ro_prefixes)
+            or bool(agent.llm_models)
+            or bool(agent.otel_ingest)
             or bool(agent.workspace_uri)
         )
         input_allow = (
@@ -1354,6 +1417,7 @@ async def _run_agent(
             + _own_resource_uri(app)
             + _own_resource_uri(code_pkg_uri)
             + _own_resource_uri(agent.workspace_uri)
+            + [u for m in agent.llm_models for u in _own_resource_uri(m)]
             + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
             + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
             + (_own_resource_uri(agent.prompt) if agent.prompt.startswith("prompt://") else [])
@@ -1449,6 +1513,7 @@ async def _run_agent(
                     + _own_resource_uri(app)
                     + _own_resource_uri(code_pkg_uri)
                     + _own_resource_uri(agent.workspace_uri)
+                    + [u for m in agent.llm_models for u in _own_resource_uri(m)]
                     + (_own_resource_uri(project_record.uri) if project_record is not None else [])
                     + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
                     + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
@@ -1923,20 +1988,86 @@ async def _run_agent(
         if (
             not early_denied
             and resolved_code_manifest is not None
-            and resolved_code_manifest.workspace_uri is not None
-            and agent.workspace_uri is None
+            and (
+                (resolved_code_manifest.workspace_uri is not None and agent.workspace_uri is None)
+                or bool(resolved_code_manifest.llm_models)
+                or bool(resolved_code_manifest.otel_ingest)
+            )
             and broker_is_default
             and isinstance(broker, StubBroker)
             and not isinstance(broker, ResourceBroker)
         ):
-            # Upgrade to ResourceBroker without auto-allowing code.yaml's workspace_uri;
-            # callers must authorize a package-declared workspace explicitly via allow or agent.workspace_uri.
+            # Upgrade to ResourceBroker without auto-allowing code.yaml's workspace_uri or llm_models;
+            # callers must authorize package-declared resources explicitly via allow or agent fields.
             broker = ResourceBroker(
                 list(broker.allow),
                 physical_schemes=catalog.stores.keys(),
                 profile=eff_profile,
                 secrets_manager=secrets_manager,
             )
+
+        llm_model_manifests: list[Any] = []
+        eff_llm_model_uris = list(
+            dict.fromkeys(
+                [
+                    *agent.llm_models,
+                    *(resolved_code_manifest.llm_models if resolved_code_manifest is not None else ()),
+                ]
+            )
+        )
+        if not early_denied and eff_llm_model_uris:
+            from provevi.profiles import _check_model_uri_preread
+
+            for pol in active_policies:
+                pol.check_uri_scheme("model")
+                if not pol.llm_proxy_enabled:
+                    raise RunSettingError("profile policy disables Host LLM Egress Proxy")
+            for lm_uri in eff_llm_model_uris:
+                for pol in active_policies:
+                    _check_model_uri_preread(pol, lm_uri)
+                lm_read_grant = await _decide_early_uri(broker, scope, lm_uri, "pinned_read", "model")
+                early_grants.append((lm_read_grant, "model"))
+                if not lm_read_grant.granted:
+                    early_denied = True
+                    break
+                lm_manifest = await _off_loop(
+                    functools.partial(
+                        ModelResolver().resolve_model,
+                        catalog,
+                        lm_uri,
+                        env=env,
+                        mode=eff_mode,
+                    )
+                )
+                if lm_manifest is not None:
+                    lm_extra_ids = (
+                        f"{lm_manifest.provider}/{lm_manifest.pinned_model_id}",
+                        f"{lm_manifest.provider}:{lm_manifest.pinned_model_id}",
+                        lm_manifest.backend_model_id(lm_manifest.backend),
+                    )
+                    for pol in active_policies:
+                        pol.check_model(
+                            lm_uri,
+                            resolved_model_id=lm_manifest.pinned_model_id,
+                            pinned_model_uri=lm_manifest.pinned_uri,
+                            extra_model_ids=lm_extra_ids,
+                        )
+                    lm_grant, _ = await _off_loop(
+                        functools.partial(
+                            broker.authorize_model,
+                            scope,
+                            lm_uri,
+                            credential_ref=None,
+                            resolved_model_id=lm_manifest.pinned_model_id,
+                            pinned_model_uri=lm_manifest.pinned_uri,
+                            extra_model_ids=lm_extra_ids,
+                        )
+                    )
+                    early_grants.append((lm_grant, "model"))
+                    if not lm_grant.granted:
+                        early_denied = True
+                        break
+                    llm_model_manifests.append(lm_manifest)
 
         raw_net_mode = agent.settings.get("network_mode", "none")
         if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
@@ -2181,6 +2312,7 @@ async def _run_agent(
                 allow_http_loopback=allow_http_loopback,
                 resolved_image=resolved_image,
                 resolved_container_rt=resolved_container_rt,
+                llm_model_manifests=tuple(llm_model_manifests),
             )
             if error is not None:
                 root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
@@ -2459,6 +2591,7 @@ async def _steps(
     allow_http_loopback: bool = False,
     resolved_image: Any = None,
     resolved_container_rt: Any = None,
+    llm_model_manifests: tuple[Any, ...] = (),
 ) -> tuple[RunOutcome, BaseException | None]:
     """Run staging, optional BrokerGateway/provcat-ro setup, backend execution, verification and sealing."""
     stager = stager or LocalBindStager()
@@ -2479,7 +2612,8 @@ async def _steps(
         snapshots = await _off_loop(_snapshots, ctx, agent)
         skill_snapshots = await _off_loop(_skill_snapshots, ctx, agent)
         needs_paged = bool(agent.provcat_ro_prefixes)
-        needs_gateway = bool(agent.mcp_servers or needs_paged)
+        eff_otel_ingest = bool(agent.otel_ingest or (code_manifest is not None and code_manifest.otel_ingest))
+        needs_gateway = bool(agent.mcp_servers or needs_paged or llm_model_manifests or eff_otel_ingest)
         _validate_stage_names(snapshots, "input")
         run = await _off_loop(stager.stage, ctx, snapshots)
         if needs_paged and run.paged_dir is None:
@@ -2585,11 +2719,16 @@ async def _steps(
         elif eff_ws_mode == "writable":
             await _off_loop(stager.stage_workspace, ctx, run, None)
         if needs_gateway:
-            if catalog is None:
+            if (agent.mcp_servers or needs_paged) and catalog is None:
                 raise RunSettingError("mcp_servers or provcat_ro_prefixes requires a catalog")
             from provcat import read_mcp, validate_mcp_uri
 
-            from .mcp_gateway import BrokerGateway, BrokerGatewayServer, ProvenanceContext
+            from .mcp_gateway import (
+                DEFAULT_LLM_REQUEST_TIMEOUT,
+                BrokerGateway,
+                BrokerGatewayServer,
+                ProvenanceContext,
+            )
             from .provcat_mcp import PROVCAT_RO_BUILTIN_NAME, ProvcatReadOnlyMcp, default_provcat_ro_manifest
 
             ro_uri = f"mcp://{org}/{domain}/{env}/{PROVCAT_RO_BUILTIN_NAME}"
@@ -2678,6 +2817,7 @@ async def _steps(
                     servers_map,
                     secrets_manager=ctx.broker.secrets_manager,
                     provenance=prov_ctx,
+                    allowed_model_manifests=llm_model_manifests,
                 )
             )
             if len(session.servers) < len(servers_map):
@@ -2709,7 +2849,7 @@ async def _steps(
             run.broker_socket_path = sock_path
             run.broker_token = session.bearer_token
             run.execution_id = gw_exec_id
-            gw_server = BrokerGatewayServer(gw, unix_socket=sock_path)
+            gw_server = BrokerGatewayServer(gw, unix_socket=sock_path, llm_request_timeout=DEFAULT_LLM_REQUEST_TIMEOUT)
             try:
                 await _off_loop(gw_server.start)
                 outcome.result = await backend.run(ctx, agent, run)

@@ -58,6 +58,8 @@ class AgentSpec:
     skills: list[str] = field(default_factory=list)  # Optional skill:// folder URIs staged read-only for the agent
     mcp_servers: list[str] = field(default_factory=list)  # Optional mcp:// catalog URIs served via BrokerGateway
     provcat_ro_prefixes: list[str] = field(default_factory=list)  # Optional provcat-ro demand-paging URI prefixes
+    llm_models: list[str] = field(default_factory=list)  # Optional model:// URIs served via Host LLM Egress Proxy
+    otel_ingest: bool = False  # Opt-in flag to start BrokerGateway OTLP ingest even without MCP or LLM models
     workspace_uri: str | None = None  # Optional catalog folder URI CoW-cloned writable at /workspace
     workspace_mode: str | None = None  # Optional workspace mode ("writable" creates /workspace even without URI)
     workspace_export_patch: bool = False  # When True, host writes /output/workspace.patch before sealing
@@ -96,6 +98,14 @@ class AgentSpec:
                 raise ValueError(f"agent spec: provcat_ro_prefix cannot use file://; got {p!r}")
             if parsed_p.selector is not None:
                 raise ValueError(f"agent spec: provcat_ro_prefix must not carry a ?at= selector; got {p!r}")
+        if not isinstance(self.llm_models, list) or not all(isinstance(m, str) for m in self.llm_models):
+            raise TypeError("agent spec: llm_models must be a list of model:// URI strings")
+        for m in self.llm_models:
+            check_uri(m, "agent spec: llm_model")
+            if not m.strip().startswith("model://"):
+                raise ValueError(f"agent spec: llm_model must start with model://; got {m!r}")
+        if not isinstance(self.otel_ingest, bool):
+            raise TypeError("agent spec: otel_ingest must be true or false")
         if self.workspace_uri is not None:
             check_uri(self.workspace_uri, "agent spec: workspace_uri")
             self.workspace_uri = self.workspace_uri.strip()
@@ -140,6 +150,12 @@ class AgentSpec:
             isinstance(p, str) for p in d.get("provcat_ro_prefixes", [])
         ):
             raise TypeError("agent spec: provcat_ro_prefixes must be a list of URI prefix strings")
+        if not isinstance(d.get("llm_models", []), list) or not all(
+            isinstance(m, str) for m in d.get("llm_models", [])
+        ):
+            raise TypeError("agent spec: llm_models must be a list of model:// URI strings")
+        if not isinstance(d.get("otel_ingest", False), bool):
+            raise TypeError("agent spec: otel_ingest must be true or false")
         if d.get("workspace_uri") is not None and not isinstance(d["workspace_uri"], str):
             raise TypeError("agent spec: workspace_uri must be a URI string")
         if d.get("workspace_mode") is not None and not isinstance(d["workspace_mode"], str):
@@ -164,6 +180,10 @@ class AgentSpec:
             out.pop("mcp_servers", None)
         if not out.get("provcat_ro_prefixes"):
             out.pop("provcat_ro_prefixes", None)
+        if not out.get("llm_models"):
+            out.pop("llm_models", None)
+        if not out.get("otel_ingest"):
+            out.pop("otel_ingest", None)
         if out.get("workspace_uri") is None:
             out.pop("workspace_uri", None)
         if out.get("workspace_mode") is None:
@@ -564,6 +584,10 @@ def build_rerun_spec(
         agent_section["mcp_servers"] = list(spec_dict["mcp_servers"])
     if spec_dict.get("provcat_ro_prefixes"):
         agent_section["provcat_ro_prefixes"] = list(spec_dict["provcat_ro_prefixes"])
+    if spec_dict.get("llm_models"):
+        agent_section["llm_models"] = list(spec_dict["llm_models"])
+    if spec_dict.get("otel_ingest"):
+        agent_section["otel_ingest"] = bool(spec_dict["otel_ingest"])
     if spec_dict.get("workspace_uri"):
         agent_section["workspace_uri"] = str(spec_dict["workspace_uri"])
     if spec_dict.get("workspace_mode"):

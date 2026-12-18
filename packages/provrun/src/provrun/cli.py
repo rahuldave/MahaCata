@@ -322,6 +322,8 @@ def _dry_run_preflight(
             "tools": list(rf.agent.tools),
             "mcp_servers": list(rf.agent.mcp_servers),
             "provcat_ro_prefixes": list(rf.agent.provcat_ro_prefixes),
+            "llm_models": list(rf.agent.llm_models),
+            "otel_ingest": bool(rf.agent.otel_ingest),
         },
     }
 
@@ -381,6 +383,8 @@ def _run_file_to_payload_dict(rf: Any) -> dict[str, Any]:
             "tools": list(rf.agent.tools),
             **({"mcp_servers": list(rf.agent.mcp_servers)} if rf.agent.mcp_servers else {}),
             **({"provcat_ro_prefixes": list(rf.agent.provcat_ro_prefixes)} if rf.agent.provcat_ro_prefixes else {}),
+            **({"llm_models": list(rf.agent.llm_models)} if rf.agent.llm_models else {}),
+            **({"otel_ingest": True} if rf.agent.otel_ingest else {}),
             "settings": dict(rf.agent.settings),
             "limits": dict(rf.agent.limits),
             "stream": rf.agent.stream,
@@ -579,6 +583,7 @@ def cmd_run(args) -> int:
     settings_rt = _parse_settings_runtime(rf.agent.settings)
     resolved_rt = eff_runtime
     plan_image: str | None = None
+    resolved_cm: Any = None
     if code_pkg_uri is not None:
         resolved_cm = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
         resolved_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode)
@@ -665,6 +670,8 @@ def cmd_run(args) -> int:
         or use_docker_orch
         or bool(rf.agent.mcp_servers)
         or bool(rf.agent.provcat_ro_prefixes)
+        or bool(rf.agent.llm_models)
+        or bool(resolved_cm is not None and resolved_cm.llm_models)
         or (not _agent_uses_offline_mock(rf.agent) and rf.agent.model.startswith("model://"))
     )
     if need_run_sm:
@@ -873,7 +880,7 @@ def cmd_sweep(args) -> int:
         or eff_code_dir is not None
         or eff_runtime == "single_container"
         or any(
-            bool(s.mcp_servers or s.provcat_ro_prefixes or s.agent)
+            bool(s.mcp_servers or s.provcat_ro_prefixes or s.llm_models or s.agent)
             or s.model.startswith("code+pkg://")
             or bool(s.settings.get("code_pkg"))
             or _normalize_runtime_name(s.runtime) == "single_container"
