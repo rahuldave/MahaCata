@@ -1762,20 +1762,27 @@ def test_r2_security_regressions_forged_ref_registry_mismatch_mirrors_and_strict
     with pytest.raises(RunSettingError, match="conflicts with container image URI"):
         LocalDockerOrchestrator(work_dir=tmp_path / "ex-empty")._validate_plan(empty_uri_plan)
 
-    # #3: source.registry != resolve_registry_host(source.ref) is rejected in Broker, ImageResolver, and runner
+    # #3: source.registry != resolve_registry_host(source.ref) is rejected upfront by ImageSource and Broker/Resolver
+    from provcat import ConfigError as ProvcatConfigError
+
+    with pytest.raises(ProvcatConfigError, match="does not match source.ref host"):
+        ImageSource(kind="registry", ref="local.reg:5000/app:v1", registry="docker.io")
+    mismatched_src = ImageSource(kind="registry", ref="local.reg:5000/app:v1", registry="local.reg:5000")
+    object.__setattr__(mismatched_src, "registry", "docker.io")
     mismatched_m = ImageManifest(
         kind="worker",
         name="mismatch",
         digest=DIGEST_A,
-        source=ImageSource(kind="registry", ref="local.reg:5000/app:v1", registry="docker.io"),
+        source=mismatched_src,
         attestation=ImageAttestation(kind="mounted_source"),
     )
-    mis_pin, _ = write_image(cat, "image://acme/fin/prod/mismatch", mismatched_m)
-    mis_rec = read_image(cat, mis_pin, mode="strict")
-    b_mis = ResourceBroker([mis_pin])
+    # Bypass write_image/read_image validation with an in-memory forged manifest to verify downstream defense-in-depth
+    from dataclasses import replace as dc_replace
+
     scope_prod = RunScope("r1", "acme", "fin", "prod", "alice")
-    g_mis, _, _ = b_mis.authorize_container_image(scope_prod, mis_pin, catalog=cat, env="prod", mode="strict")
-    assert not g_mis.granted and "does not match source.ref host" in g_mis.reason
+    mis_rec = dc_replace(
+        mismatched_m, uri="image://acme/fin/prod/mismatch", pinned_uri="image://acme/fin/prod/mismatch"
+    )
     with pytest.raises(RunSettingError, match="does not match source.ref host"):
         ImageResolver(docker_bin="/bin/true").ensure_image(
             Grant("g", mis_rec.uri, "pinned_read", "grant", "ok", None, "test"),
@@ -2878,11 +2885,13 @@ def test_prb_provrun_module_branch_coverage(tmp_path: Path, monkeypatch: pytest.
         .granted
     )
     # _effective_registry_host failure inside auto_register -> hits 546-547
+    bad_host_src = ImageSource(kind="registry", ref="ghcr.io/acme/x:v1", registry="ghcr.io")
+    object.__setattr__(bad_host_src, "registry", "evil.io")
     bad_host_m = ImageManifest(
         kind="worker",
         name="badh",
         digest=DIGEST_A,
-        source=ImageSource(kind="registry", ref="ghcr.io/acme/x:v1", registry="evil.io"),
+        source=bad_host_src,
     )
     monkeypatch.setattr(ImageResolver, "auto_register_external_image", lambda *a, **kw: bad_host_m)
     assert not b_auto.authorize_container_image(scope_dev, "python:3.13", catalog=cat, env="dev", auto_register=True)[
@@ -3675,9 +3684,10 @@ def test_prb_image_resolver_and_final_coverage(tmp_path: Path, monkeypatch: pyte
     )
     assert _resolve_remote_digest_via_docker(fake_mi_list, "ghcr.io/a/b:v1", env=os.environ) == DIGEST_A
     fake_mi_raw = _write_fake_executable(tmp_path / "d-mir", f"print('Digest: {DIGEST_B}')")
-    assert _resolve_remote_digest_via_docker(fake_mi_raw, "ghcr.io/a/b:v1", env=os.environ) == DIGEST_B
+    with pytest.raises(ProvrunError, match="returned no structured sha256 digest"):
+        _resolve_remote_digest_via_docker(fake_mi_raw, "ghcr.io/a/b:v1", env=os.environ)
     fake_mi_none = _write_fake_executable(tmp_path / "d-min", "print('no digest here')")
-    with pytest.raises(ProvrunError, match="returned no sha256 digest"):
+    with pytest.raises(ProvrunError, match="returned no structured sha256 digest"):
         _resolve_remote_digest_via_docker(fake_mi_none, "ghcr.io/a/b:v1", env=os.environ)
 
     # _verify_cosign_or_slsa (778, 795, 800, 805-806, 811)
@@ -3969,11 +3979,13 @@ def test_prb_image_resolver_and_final_coverage(tmp_path: Path, monkeypatch: pyte
             ),
             lambda _r: "x",
         )
+    cos_bad_src = ImageSource(kind="registry", ref="ghcr.io/acme/ir:v1", registry="ghcr.io")
+    object.__setattr__(cos_bad_src, "registry", "evil.io")
     cos_bad_host = ImageManifest(
         kind="worker",
         name="ir-img",
         digest=DIGEST_A,
-        source=ImageSource(kind="registry", ref="ghcr.io/acme/ir:v1", registry="evil.io"),
+        source=cos_bad_src,
         attestation=ImageAttestation(kind="cosign", issuer="https://issuer", subject="https://subj"),
     )
     with pytest.raises(AccessDenied):

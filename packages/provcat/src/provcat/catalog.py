@@ -36,6 +36,7 @@ the session spot again.
 
 from __future__ import annotations
 
+import copy
 import os
 import re
 import tempfile
@@ -166,19 +167,29 @@ class Catalog:
         norm = host.strip().lower()
         if norm in ("index.docker.io", "registry-1.docker.io"):
             norm = "docker.io"
+
+        def _lookup_registry(table: dict[str, Any] | None) -> dict[str, Any] | None:
+            """Return a deep copy of the matching registry entry, checking legacy Docker Hub aliases."""
+            if not isinstance(table, dict):
+                return None
+            keys = (norm, "index.docker.io", "registry-1.docker.io") if norm == "docker.io" else (norm,)
+            for key in keys:
+                val = table.get(key)
+                if isinstance(val, dict):
+                    return copy.deepcopy(val)
+            return None
+
         if self.tenant is not None:
             if tenant is not None and tenant != self.tenant:
                 raise ResolveError(
                     f"catalog for tenant {self.tenant!r} cannot read registry config for tenant {tenant!r}"
                 )
-            entry = (self.config.get("registries") or {}).get(norm)
-            return dict(entry) if isinstance(entry, dict) else None
+            return _lookup_registry(self.config.get("registries"))
         if tenant is not None:
-            t_regs = self._tenant_registries.get(tenant) or {}
-            if norm in t_regs:
-                return dict(t_regs[norm])
-        entry = (self.config.get("registries") or {}).get(norm)
-        return dict(entry) if isinstance(entry, dict) else None
+            found = _lookup_registry(self._tenant_registries.get(tenant))
+            if found is not None:
+                return found
+        return _lookup_registry(self.config.get("registries"))
 
     def close(self) -> None:  # Nothing; a hook at close may still raise
         """End the session: the hooks at the session spot see event close."""

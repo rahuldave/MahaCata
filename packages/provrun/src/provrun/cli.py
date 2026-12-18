@@ -583,20 +583,19 @@ def cmd_run(args) -> int:
         resolved_cm = read_code_pkg(catalog, code_pkg_uri, mode=eff_mode)
         resolved_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode)
         if resolved_rt == "single_container" and resolved_cm.container is not None:
-            plan_image = eff_container_image or resolved_cm.container.image
+            plan_image = eff_container_image if eff_container_image is not None else resolved_cm.container.image
         elif eff_container_image is not None:
             raise RunSettingError("--container-image can only be used with single_container runs")
     elif args.code_dir is not None:
         cdir_yaml = Path(args.code_dir).expanduser().resolve() / "code.yaml"
-        if cdir_yaml.is_file():
-            from .code_pkg import parse_code_manifest
+        if not cdir_yaml.is_file():
+            raise RunSettingError(f"--code-dir {args.code_dir!r} does not contain a code.yaml manifest")
+        from .code_pkg import parse_code_manifest
 
-            resolved_cm = parse_code_manifest(load_yaml(cdir_yaml.read_text(encoding="utf-8")))
-            resolved_rt = _select_code_runtime(
-                resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
-            )
-            if resolved_rt == "single_container" and resolved_cm.container is not None:
-                plan_image = eff_container_image or resolved_cm.container.image
+        resolved_cm = parse_code_manifest(load_yaml(cdir_yaml.read_text(encoding="utf-8")))
+        resolved_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode)
+        if resolved_rt == "single_container" and resolved_cm.container is not None:
+            plan_image = eff_container_image if eff_container_image is not None else resolved_cm.container.image
         if eff_container_image is not None and plan_image is None:
             raise RunSettingError("--container-image can only be used with single_container runs")
     else:
@@ -610,7 +609,6 @@ def cmd_run(args) -> int:
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
 
     use_docker_orch = resolved_rt == "single_container" or settings_rt == "single_container"
-    orch: Any = LocalDockerOrchestrator(proc_orch.store, catalog=catalog) if use_docker_orch else proc_orch
     plan_profile: Any = None
     if use_docker_orch and has_run_governance:
         from provevi import compile_profile_policy, read_profile_chain
@@ -673,6 +671,11 @@ def cmd_run(args) -> int:
         from .secrets import default_secrets_manager
 
         extra["secrets_manager"] = default_secrets_manager()
+    orch: Any = (
+        LocalDockerOrchestrator(proc_orch.store, catalog=catalog, secrets_manager=extra.get("secrets_manager"))
+        if use_docker_orch
+        else proc_orch
+    )
     plan_topology = "single_container" if use_docker_orch else "in_process"
     raw_net = rf.agent.settings.get("network_mode", "none")
     if not isinstance(raw_net, str) or not raw_net.strip():

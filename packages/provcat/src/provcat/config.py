@@ -189,6 +189,10 @@ def _check_registries(registries: dict, where: str, *, allow_interpolation: bool
     for host, raw in registries.items():
         if not isinstance(host, str) or not _REGISTRY_HOST_RE.fullmatch(host) or ".." in host:
             raise ConfigError(f"{where}: invalid registry host {host!r}; use a lowercase hostname with optional :port")
+        if host in ("index.docker.io", "registry-1.docker.io"):
+            raise ConfigError(
+                f"{where}: use canonical 'docker.io' instead of legacy Docker Hub alias {host!r} in registries"
+            )
         if not isinstance(raw, dict):
             raise ConfigError(f"{where}: registries.{host} must be a mapping")
         for key in raw:

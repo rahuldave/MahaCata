@@ -592,23 +592,40 @@ def _canonical_docker_hub_ref(ref: str) -> str:
     return f"docker.io/{head}{sep}{tail}"
 
 
+def _canonical_registry_prefix(prefix: str) -> str:
+    """Normalize legacy Docker Hub host aliases on a registry allowlist prefix."""
+    clean = prefix.strip().rstrip("/")
+    if not clean:
+        return ""
+    if "/" not in clean:
+        low = clean.lower()
+        return "docker.io" if low in ("docker.io", "index.docker.io", "registry-1.docker.io") else clean
+    first, rest = clean.split("/", 1)
+    if first.lower() in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+        return f"docker.io/{rest}"
+    return clean
+
+
 def _registry_prefix_matches(candidate: str, prefix: str) -> bool:
     """Return True when candidate equals prefix or continues with '/', '@', or an OCI ':tag' (not ':port/...')."""
     clean_cand = candidate.strip()
     clean_pref = prefix.strip().rstrip("/")
     if not clean_cand or not clean_pref:
         return False
-    for cand in (clean_cand, _canonical_docker_hub_ref(clean_cand)):
-        if cand == clean_pref:
-            return True
-        if cand.startswith(clean_pref + "/") or cand.startswith(clean_pref + "@"):
-            return True
-        if cand.startswith(clean_pref + ":"):
-            # ':' is an OCI tag separator only if no '/' appears before any '@digest' suffix.
-            after_colon = cand[len(clean_pref) + 1 :]
-            before_digest = after_colon.split("@", 1)[0]
-            if "/" not in before_digest:
+    prefs = tuple(dict.fromkeys((clean_pref, _canonical_registry_prefix(clean_pref))))
+    cands = tuple(dict.fromkeys((clean_cand, _canonical_docker_hub_ref(clean_cand))))
+    for pref in prefs:
+        for cand in cands:
+            if cand == pref:
                 return True
+            if cand.startswith(pref + "/") or cand.startswith(pref + "@"):
+                return True
+            if cand.startswith(pref + ":"):
+                # ':' is an OCI tag separator only if no '/' appears before any '@digest' suffix.
+                after_colon = cand[len(pref) + 1 :]
+                before_digest = after_colon.split("@", 1)[0]
+                if "/" not in before_digest:
+                    return True
     return False
 
 
@@ -636,6 +653,31 @@ def _image_uri_origin(base_uri: str) -> str:
     return "ext" if len(parts) >= 4 and parts[3].lower() == "ext" else "own"
 
 
+def _segment_glob_matches(candidate: str, pattern: str) -> bool:
+    """Match URI path segments where ``*`` matches within one segment and ``**`` spans zero or more segments."""
+    cand_segs = candidate.split("/")
+    pat_segs = pattern.split("/")
+
+    def _match(ci: int, pi: int) -> bool:
+        """Recursively match candidate segments starting at ``ci`` against pattern segments starting at ``pi``."""
+        if pi == len(pat_segs):
+            return ci == len(cand_segs)
+        pseg = pat_segs[pi]
+        if pseg == "**":
+            if _match(ci, pi + 1):
+                return True
+            if ci < len(cand_segs):
+                return _match(ci + 1, pi)
+            return False
+        if ci == len(cand_segs):
+            return False
+        if fnmatch.fnmatchcase(cand_segs[ci], pseg):
+            return _match(ci + 1, pi + 1)
+        return False
+
+    return _match(0, 0)
+
+
 def _image_uri_matches_pattern(candidate_uri: str, pattern: str) -> bool:
     """Match an image:// URI against an allowlist pattern while keeping own wildcards disjoint from /ext/."""
     cand_base, cand_sel = _split_image_uri_and_selector(candidate_uri)
@@ -646,7 +688,7 @@ def _image_uri_matches_pattern(candidate_uri: str, pattern: str) -> bool:
     pat_origin = _image_uri_origin(pat_base)
     if cand_origin != pat_origin:
         return False
-    if not fnmatch.fnmatchcase(cand_base, pat_base):
+    if not _segment_glob_matches(cand_base[len("image://") :], pat_base[len("image://") :]):
         return False
     if pat_sel is not None:
         return cand_sel is not None and fnmatch.fnmatchcase(cand_sel, pat_sel)
@@ -902,8 +944,14 @@ class ProfilePolicy:
             norm_base, _ = _split_image_uri_and_selector(clean_uri)
             if not norm_base.startswith("image://"):
                 raise ProveviError(f"profile policy expected an image:// URI, got {clean_uri!r}")
+            inferred_origin = _image_uri_origin(norm_base)
             if eff_origin is None:
-                eff_origin = _image_uri_origin(norm_base)
+                eff_origin = inferred_origin
+            elif eff_origin != inferred_origin:
+                raise ProveviError(
+                    f"profile policy image origin {eff_origin!r} conflicts with URI origin {inferred_origin!r} "
+                    f"for {clean_uri!r}"
+                )
             if eff_origin == "ext" and not self.effective_allow_external_images(mode=clean_mode):
                 raise ProveviError(
                     f"profile policy forbids external image {clean_uri!r} (execution.allow_external_images is false)"

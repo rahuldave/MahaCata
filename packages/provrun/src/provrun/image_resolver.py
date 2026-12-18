@@ -116,6 +116,49 @@ def _safe_registry_config(
         raise RunSettingError(str(exc)) from exc
 
 
+def _check_registry_and_mirrors_http_policy(
+    catalog: Catalog | None,
+    reg_host: str,
+    mapped_mirrors: Sequence[str],
+    *,
+    tenant: str | None = None,
+    env: str = "dev",
+    mode: str = "lenient",
+) -> None:
+    """Reject ``insecure_http: true`` on ``reg_host`` or any mapped mirror host outside ``dev``/``lenient``."""
+    if catalog is None or (mode != "strict" and env == "dev"):
+        return
+    checked: set[str] = set()
+    for host in (reg_host, *(resolve_registry_host(m) for m in mapped_mirrors)):
+        if host in checked:
+            continue
+        checked.add(host)
+        cfg = _safe_registry_config(catalog, host, tenant=tenant)
+        if cfg.get("insecure_http") is True:
+            raise RunSettingError(f"registries.{host}.insecure_http=true is forbidden outside dev/lenient mode")
+
+
+def _check_raw_oci_http_policy(
+    catalog: Catalog | None,
+    raw_ref: str,
+    *,
+    tenant: str | None = None,
+    env: str = "dev",
+    mode: str = "lenient",
+) -> None:
+    """Reject ``insecure_http: true`` on a raw OCI ref's host or configured mirrors outside ``dev``/``lenient``."""
+    if catalog is None or (mode != "strict" and env == "dev"):
+        return
+    reg_host = resolve_registry_host(raw_ref)
+    reg_cfg = _safe_registry_config(catalog, reg_host, tenant=tenant)
+    mapped = [
+        map_ref_to_mirror(raw_ref, str(m).strip())
+        for m in (reg_cfg.get("mirrors") or ())
+        if isinstance(m, str) and m.strip()
+    ]
+    _check_registry_and_mirrors_http_policy(catalog, reg_host, mapped, tenant=tenant, env=env, mode=mode)
+
+
 def _verify_resolved_image_matches_runtime(
     resolved_image: ResolvedImageContext,
     eff_ct: Any = None,
@@ -263,13 +306,9 @@ def _verify_resolved_image_matches_runtime(
                 reg_host = _effective_registry_host(img_m.source)
                 allowed_repos = _repo_aliases(img_m.source.ref)
                 raw_mirrors: list[str] = list(img_m.source.mirrors)
+                tenant = org or parsed_u.org
                 if catalog is not None:
-                    tenant = org or parsed_u.org
                     reg_cfg = _safe_registry_config(catalog, reg_host, tenant=tenant)
-                    if reg_cfg.get("insecure_http") is True and (mode == "strict" or env != "dev"):
-                        raise RunSettingError(
-                            f"registries.{reg_host}.insecure_http=true is forbidden outside dev/lenient mode"
-                        )
                     for cfg_m in reg_cfg.get("mirrors") or ():
                         if isinstance(cfg_m, str) and cfg_m.strip():
                             raw_mirrors.append(cfg_m.strip())
@@ -280,6 +319,9 @@ def _verify_resolved_image_matches_runtime(
                         m_list.append(mapped_m)
                     allowed_repos |= _repo_aliases(mapped_m)
                 mapped_mirrors = tuple(m_list)
+                _check_registry_and_mirrors_http_policy(
+                    catalog, reg_host, mapped_mirrors, tenant=tenant, env=env, mode=mode
+                )
                 res_ref = resolved_image.image_resolved_ref.strip()
                 if exp_dig:
                     if not res_ref.endswith(f"@{exp_dig}"):
@@ -294,6 +336,8 @@ def _verify_resolved_image_matches_runtime(
                     )
         else:
             res_ref = resolved_image.image_resolved_ref.strip()
+            if not res_ref:
+                raise RunSettingError("resolved_image ref must be non-empty")
             if resolved_image.image_source_kind == "registry":
                 if resolved_image.image_digest and not res_ref.endswith(f"@{resolved_image.image_digest}"):
                     raise RunSettingError(
@@ -329,6 +373,8 @@ def _verify_resolved_image_matches_runtime(
             f"container image digest ({exp_dig!r})"
         )
     res_ref = resolved_image.image_resolved_ref.strip()
+    if not res_ref:
+        raise RunSettingError("resolved_image ref must be non-empty")
     if exp_dig:
         if not res_ref.endswith(f"@{exp_dig}"):
             raise RunSettingError(f"resolved_image ref ({res_ref!r}) must be pinned to @{exp_dig}")
@@ -336,6 +382,7 @@ def _verify_resolved_image_matches_runtime(
         raise RunSettingError(f"resolved_image ref ({res_ref!r}) carries unexpected digest for unpinned image")
     if exp_raw_ref and _strip_tag_and_digest(res_ref) not in _repo_aliases(exp_raw_ref):
         raise RunSettingError(f"resolved_image ref ({res_ref!r}) conflicts with container image ({exp_raw_ref!r})")
+    _check_raw_oci_http_policy(catalog, res_ref, tenant=org, env=env, mode=mode)
     return None, None, "registry", ()
 
 
@@ -563,10 +610,16 @@ class ResolvedImageContext:
         checks = tuple({str(k): str(v) for k, v in item.items()} for item in checks_raw if isinstance(item, Mapping))
         raw_uri = str(raw.get("image_uri") or "").strip()
         if raw_uri:
-            raw_uri = validate_image_uri(raw_uri).folder_uri
+            try:
+                raw_uri = validate_image_uri(raw_uri).folder_uri
+            except ConfigError as exc:
+                raise RunSettingError(f"invalid resolved image_uri {raw_uri!r}: {exc}") from exc
         raw_pinned = str(raw.get("image_pinned_uri") or "").strip()
         if raw_pinned:
-            vp = validate_image_uri(raw_pinned)
+            try:
+                vp = validate_image_uri(raw_pinned)
+            except ConfigError as exc:
+                raise RunSettingError(f"invalid resolved image_pinned_uri {raw_pinned!r}: {exc}") from exc
             raw_pinned = f"{vp.folder_uri}?at={vp.selector}" if vp.selector is not None else vp.folder_uri
         raw_att_v = raw.get("attestation_verified", False)
         att_v = raw_att_v if isinstance(raw_att_v, bool) else str(raw_att_v).strip().lower() == "true"
@@ -740,10 +793,52 @@ def _resolve_remote_digest_via_docker(
             m = _SHA256_RE.fullmatch(desc["digest"].strip())
             if m:
                 return m.group(0)
-    m = _SHA256_RE.search(text)
-    if m:
-        return m.group(0)
-    raise ProvrunError(f"docker manifest inspect returned no sha256 digest for {ref!r}")
+    raise ProvrunError(f"docker manifest inspect returned no structured sha256 digest for {ref!r}")
+
+
+def _resolve_registry_username(
+    reg_cfg: Mapping[str, Any],
+    secrets_manager: SecretsManager | None,
+) -> str | None:
+    """Resolve explicit ``username`` or host ``username_ref`` from a registry config entry."""
+    raw_user = reg_cfg.get("username")
+    if isinstance(raw_user, str) and raw_user.strip():
+        return raw_user.strip()
+    user_ref = reg_cfg.get("username_ref")
+    if isinstance(user_ref, str) and user_ref.strip():
+        if secrets_manager is None:
+            raise RunSettingError(f"SecretsManager required to resolve registries username_ref {user_ref!r}")
+        user_lease = secrets_manager.resolve(user_ref.strip())
+        try:
+            vals = [v.strip() for v in user_lease.env_vars.values() if isinstance(v, str) and v.strip()]
+            if not vals:
+                raise RunSettingError(f"registries username_ref {user_ref!r} resolved to an empty value")
+            return vals[0]
+        finally:
+            secrets_manager.revoke(user_lease)
+    return None
+
+
+def _require_valid_image_id(image_id: str, label: str) -> str:
+    """Validate that a Docker daemon image ID is a non-empty ``sha256:<64-hex>`` digest."""
+    clean = image_id.strip()
+    if not _SHA256_RE.fullmatch(clean):
+        raise ProvrunError(f"Docker image {label!r} returned invalid image_id {image_id!r}")
+    return clean
+
+
+def _canonical_hub_source_ref(raw_ref: str) -> str:
+    """Normalize Docker Hub short and legacy alias refs for committed ``source.ref`` metadata."""
+    head = raw_ref.strip().split("@", 1)[0]
+    if "/" not in head:
+        return f"docker.io/library/{head}"
+    first, rest = head.split("/", 1)
+    first_low = first.lower()
+    if "." in first or ":" in first or first_low == "localhost":
+        if first_low in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+            return f"docker.io/library/{rest}" if "/" not in rest else f"docker.io/{rest}"
+        return head
+    return f"docker.io/{head}"
 
 
 def _validate_safe_cosign_arg(value: str, *, label: str) -> str:
@@ -857,13 +952,12 @@ class ImageResolver:
         parsed_u = validate_image_uri(canon_uri)
         reg_host = parsed_u.registry or "docker.io"
         reg_cfg = _safe_registry_config(catalog, reg_host, tenant=org)
-        if reg_cfg.get("insecure_http") is True and (mode == "strict" or env != "dev"):
-            raise RunSettingError(f"registries.{reg_host}.insecure_http=true is forbidden outside dev/lenient mode")
         mirrors = tuple(
             map_ref_to_mirror(raw_ref, str(m))
             for m in (reg_cfg.get("mirrors") or ())
             if isinstance(m, str) and m.strip()
         )
+        _check_registry_and_mirrors_http_policy(catalog, reg_host, mirrors, tenant=org, env=env, mode=mode)
 
         if policy is not None:
             policy.check_image(
@@ -878,9 +972,36 @@ class ImageResolver:
             )
 
         try:
-            return read_image(catalog, canon_uri, mode=mode)
+            existing = read_image(catalog, canon_uri, mode=mode)
         except ConfigError:
-            pass
+            existing = None
+        if existing is not None:
+            if policy is not None:
+                ex_ref = (
+                    f"{_strip_tag_and_digest(existing.source.ref)}@{existing.digest}"
+                    if existing.source.kind == "registry" and existing.digest
+                    else (existing.source.ref if existing.source.kind == "registry" else None)
+                )
+                ex_mirrors = tuple(
+                    dict.fromkeys(
+                        [
+                            *(
+                                map_ref_to_mirror(existing.source.ref, m, digest=existing.digest)
+                                for m in existing.source.mirrors
+                            ),
+                            *mirrors,
+                        ]
+                    )
+                )
+                policy.check_image(
+                    existing.pinned_uri or existing.uri,
+                    origin=existing.origin,
+                    source_kind=existing.source.kind,
+                    resolved_ref=ex_ref,
+                    mirrors=ex_mirrors,
+                    mode=mode,
+                )
+            return existing
 
         digest: str | None = (
             f"sha256:{parsed_u.selector.value}"
@@ -897,10 +1018,14 @@ class ImageResolver:
             with _isolated_docker_inspect_env(ambient_credentials_allowed=ambient_ok) as inspect_env:
                 local_info = _docker_inspect_json(docker_bin, raw_ref, env=inspect_env)
             if local_info is not None:
+                raw_aliases = _repo_aliases(raw_ref)
                 for rd in local_info.get("RepoDigests") or []:
                     if isinstance(rd, str) and "@sha256:" in rd:
-                        digest = "sha256:" + rd.split("@sha256:", 1)[1].strip()
-                        break
+                        rd_repo, rd_dig_hex = rd.split("@sha256:", 1)
+                        cand_dig = "sha256:" + rd_dig_hex.strip()
+                        if rd_repo.strip() in raw_aliases and _SHA256_RE.fullmatch(cand_dig):
+                            digest = cand_dig
+                            break
             if digest is None:
                 lease: SecretLease | None = None
                 creds: tuple[str, str] | None = None
@@ -908,9 +1033,10 @@ class ImageResolver:
                 try:
                     if cred_ref and secrets_manager is not None:
                         lease = secrets_manager.resolve(str(cred_ref))
+                        default_user = _resolve_registry_username(reg_cfg, secrets_manager)
                         creds = extract_credentials_from_lease(
                             lease,
-                            default_username=reg_cfg.get("username"),
+                            default_username=default_user,
                             registry_host=reg_host,
                         )
                     with ephemeral_docker_config(
@@ -928,7 +1054,7 @@ class ImageResolver:
                     if lease is not None and secrets_manager is not None:
                         secrets_manager.revoke(lease)
 
-        clean_ref = raw_ref.strip().split("@", 1)[0]
+        clean_ref = _canonical_hub_source_ref(raw_ref)
         manifest = ImageManifest(
             kind=kind,
             name=parsed_u.name,
@@ -945,6 +1071,7 @@ class ImageResolver:
             message=f"auto-register {raw_ref}",
             mode=mode,
             auto_registered=True,
+            policy=policy,
         )
         return read_image(catalog, pinned, mode=mode)
 
@@ -1001,10 +1128,7 @@ class ImageResolver:
                     )
                 reg_host = resolve_registry_host(clean_raw)
                 reg_cfg = _safe_registry_config(catalog, reg_host, tenant=tenant)
-                if reg_cfg.get("insecure_http") is True and (mode == "strict" or env != "dev"):
-                    raise RunSettingError(
-                        f"registries.{reg_host}.insecure_http=true is forbidden outside dev/lenient mode"
-                    )
+                _check_raw_oci_http_policy(catalog, clean_raw, tenant=tenant, env=env, mode=mode)
                 if policy is not None:
                     policy.check_image(
                         None,
@@ -1015,7 +1139,7 @@ class ImageResolver:
                     )
                 info = _docker_inspect_json(docker_bin, clean_raw, env=inspect_env)
                 if info is None:
-                    default_user = reg_cfg.get("username") if isinstance(reg_cfg.get("username"), str) else None
+                    default_user = _resolve_registry_username(reg_cfg, secrets_manager) if lease is not None else None
                     creds = (
                         extract_credentials_from_lease(lease, default_username=default_user, registry_host=reg_host)
                         if lease is not None
@@ -1045,7 +1169,7 @@ class ImageResolver:
                     info = _docker_inspect_json(docker_bin, clean_raw, env=inspect_env)
                     if info is None:
                         raise ProvrunError(f"pulled image {clean_raw!r} not found in local Docker daemon")
-                img_id = str(info.get("Id") or "").strip()
+                img_id = _require_valid_image_id(str(info.get("Id") or ""), clean_raw)
                 dig = ""
                 if "@sha256:" in clean_raw:
                     dig = "sha256:" + clean_raw.split("@sha256:", 1)[1].strip()
@@ -1083,7 +1207,7 @@ class ImageResolver:
                     raise ProvrunError(
                         f"local_daemon image {manifest.source.ref!r} ({manifest.image_id}) is not present in Docker"
                     )
-                actual_id = str(info.get("Id") or "").strip()
+                actual_id = _require_valid_image_id(str(info.get("Id") or ""), manifest.source.ref)
                 if manifest.image_id and actual_id != manifest.image_id:
                     raise ProvrunError(
                         f"local_daemon image {manifest.source.ref!r} has Id {actual_id!r}, "
@@ -1109,9 +1233,6 @@ class ImageResolver:
             tenant_org = tenant or (validate_image_uri(manifest.uri).org if manifest.uri else None)
             reg_cfg = _safe_registry_config(catalog, reg_host, tenant=tenant_org)
 
-            if reg_cfg.get("insecure_http") is True and (mode == "strict" or env != "dev"):
-                raise RunSettingError(f"registries.{reg_host}.insecure_http=true is forbidden outside dev/lenient mode")
-
             digest = manifest.digest
             if mode == "strict" and not digest:
                 raise RunSettingError(f"strict mode requires a sha256 digest in image.yaml for {manifest.uri!r}")
@@ -1119,7 +1240,7 @@ class ImageResolver:
             base_no_tag = _strip_tag_and_digest(manifest.source.ref)
             canonical_pull_ref = f"{base_no_tag}@{digest}" if digest else manifest.source.ref
 
-            # Collect mirrors from image.yaml and tenant registries: config, enforcing allowed_image_registries on all
+            # Collect mirrors from image.yaml and tenant registries: config, enforcing HTTP + registry policy on all
             raw_mirrors: list[str] = list(manifest.source.mirrors)
             for cfg_m in reg_cfg.get("mirrors") or ():
                 if isinstance(cfg_m, str) and cfg_m.strip() and cfg_m.strip() not in raw_mirrors:
@@ -1128,6 +1249,14 @@ class ImageResolver:
             if digest:
                 for m_entry in raw_mirrors:
                     mirror_pull_refs.append(map_ref_to_mirror(manifest.source.ref, m_entry, digest=digest))
+            _check_registry_and_mirrors_http_policy(
+                catalog,
+                reg_host,
+                mirror_pull_refs or [map_ref_to_mirror(manifest.source.ref, m) for m in raw_mirrors],
+                tenant=tenant_org,
+                env=env,
+                mode=mode,
+            )
             if policy is not None:
                 policy.check_image(
                     manifest.pinned_uri or manifest.uri or None,
@@ -1141,7 +1270,7 @@ class ImageResolver:
             # Extract canonical registry credentials (never forwarded to third-party mirrors)
             canonical_creds: tuple[str, str] | None = None
             if lease is not None:
-                default_user = reg_cfg.get("username") if isinstance(reg_cfg.get("username"), str) else None
+                default_user = _resolve_registry_username(reg_cfg, secrets_manager)
                 canonical_creds = extract_credentials_from_lease(
                     lease, default_username=default_user, registry_host=reg_host
                 )
@@ -1229,7 +1358,7 @@ class ImageResolver:
                             )
                             if matched_rd:
                                 resolved_ref = _normalize_repo_digest(matched_rd, m_ref, digest)
-                                actual_id = str(info.get("Id") or "").strip()
+                                actual_id = _require_valid_image_id(str(info.get("Id") or ""), m_ref)
                                 break
                             pull_errors.append(f"mirror {m_ref} digest mismatch (got {rds})")
                     else:
@@ -1261,7 +1390,7 @@ class ImageResolver:
                     info = _docker_inspect_json(docker_bin, canonical_pull_ref, env=inspect_env)
                     if info is None:
                         raise ProvrunError(f"pulled image {canonical_pull_ref!r} not found in local Docker daemon")
-                    actual_id = str(info.get("Id") or "").strip()
+                    actual_id = _require_valid_image_id(str(info.get("Id") or ""), canonical_pull_ref)
                     rds = [str(d).strip() for d in (info.get("RepoDigests") or []) if isinstance(d, str)]
                     if digest:
                         c_aliases = _repo_aliases(canonical_pull_ref)

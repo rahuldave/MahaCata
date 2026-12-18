@@ -593,6 +593,8 @@ class ModelResolver:
         if not isinstance(model_ref, str) or not model_ref.strip():
             raise RunSettingError("model must be a non-empty string")
         if not model_ref.startswith("model://"):
+            if model_ref.startswith("code+pkg://"):
+                return None
             has_model_scheme = "model" in getattr(catalog.resolver, "specs", {})
             if mode == "strict" and has_model_scheme:
                 raise RunSettingError(

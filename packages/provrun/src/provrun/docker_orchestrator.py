@@ -38,11 +38,14 @@ from .image_resolver import (
     ResolvedImageContext,
     _docker_inspect_json,
     _effective_registry_host,
+    _resolve_registry_username,
     _safe_registry_config,
     _sanitized_host_env,
     _verify_resolved_image_matches_runtime,
     ephemeral_docker_config,
+    extract_credentials_from_lease,
     map_ref_to_mirror,
+    resolve_registry_host,
 )
 from .orchestrator import (
     _NEVER_FORWARD_ENV_KEYS,
@@ -893,21 +896,6 @@ async def run_container_worker(
         else:
             ambient_ok = True if profile is None else profile.ambient_credentials_allowed
             if not ambient_ok:
-                with ephemeral_docker_config(registry_host=None, credentials=None) as iso_cfg:
-                    iso_env = _sanitized_host_env(iso_cfg, ambient_credentials_allowed=False)
-                    verify_container_attestation(
-                        manifest,
-                        mode=mode,
-                        code_dir=mount_code_dir,
-                        dirty=dirty,
-                        attestation_verifier=attestation_verifier,
-                        cosign_key=cosign_key,
-                        certificate_identity=certificate_identity,
-                        certificate_oidc_issuer=certificate_oidc_issuer,
-                        env=iso_env,
-                        resolved_image_ref=eff_run_image,
-                        attestation_override=eff_att,
-                    )
                 eff_sm = secrets_manager if secrets_manager is not None else ctx.broker.secrets_manager
                 img_grant, _, img_lease = ctx.broker.authorize_container_image(
                     ctx,
@@ -920,6 +908,34 @@ async def run_container_worker(
                 )
                 try:
                     ctx.broker.record(ctx, img_grant, purpose="container_image")
+                    reg_host = resolve_registry_host(eff_run_image)
+                    reg_cfg = _safe_registry_config(catalog, reg_host, tenant=getattr(ctx, "org", None))
+                    default_user = _resolve_registry_username(reg_cfg, eff_sm) if img_lease is not None else None
+                    att_creds = (
+                        extract_credentials_from_lease(img_lease, default_username=default_user, registry_host=reg_host)
+                        if img_lease is not None
+                        else None
+                    )
+                    with ephemeral_docker_config(
+                        registry_host=reg_host if att_creds else None,
+                        credentials=att_creds,
+                        secrets_manager=eff_sm,
+                        lease_id=img_lease.lease_id if img_lease is not None else None,
+                    ) as iso_cfg:
+                        iso_env = _sanitized_host_env(iso_cfg, ambient_credentials_allowed=False)
+                        verify_container_attestation(
+                            manifest,
+                            mode=mode,
+                            code_dir=mount_code_dir,
+                            dirty=dirty,
+                            attestation_verifier=attestation_verifier,
+                            cosign_key=cosign_key,
+                            certificate_identity=certificate_identity,
+                            certificate_oidc_issuer=certificate_oidc_issuer,
+                            env=iso_env,
+                            resolved_image_ref=eff_run_image,
+                            attestation_override=eff_att,
+                        )
                     eff_resolved = await asyncio.to_thread(
                         ImageResolver(docker_bin=docker_bin).ensure_image,
                         img_grant,
@@ -941,6 +957,11 @@ async def run_container_worker(
                 eff_run_image = eff_resolved.image_resolved_ref or eff_resolved.image_id
                 pull_policy = "never"
             else:
+                from .image_resolver import _check_raw_oci_http_policy
+
+                _check_raw_oci_http_policy(
+                    catalog, eff_run_image, tenant=getattr(ctx, "org", None), env=env_name, mode=mode
+                )
                 verify_container_attestation(
                     manifest,
                     mode=mode,
@@ -1293,12 +1314,10 @@ class LocalDockerOrchestrator(Orchestrator):
                             f"for {plan.runtime_config.image!r}; allowed: {ATTESTATION_MODES}"
                         )
                 if img_manifest.source.kind == "registry":
+                    from .image_resolver import _check_registry_and_mirrors_http_policy
+
                     r_host = _effective_registry_host(img_manifest.source)
                     r_cfg = _safe_registry_config(self.catalog, r_host, tenant=plan.run_settings.org)
-                    if r_cfg.get("insecure_http") is True and (eff_mode == "strict" or plan.run_settings.env != "dev"):
-                        raise RunSettingError(
-                            f"registries.{r_host}.insecure_http=true is forbidden outside dev/lenient mode"
-                        )
                     head = img_manifest.source.ref.split("@", 1)[0]
                     if "/" in head:
                         pref, last = head.rsplit("/", 1)
@@ -1325,12 +1344,58 @@ class LocalDockerOrchestrator(Orchestrator):
                             ]
                         )
                     )
+                    _check_registry_and_mirrors_http_policy(
+                        self.catalog,
+                        r_host,
+                        resolved_img_mirrors,
+                        tenant=plan.run_settings.org,
+                        env=plan.run_settings.env,
+                        mode=eff_mode,
+                    )
                 else:
                     resolved_img_ref = img_manifest.image_id or img_manifest.source.ref
-            elif eff_mode == "strict" and extract_image_digest(canon_plan_img) is None:
-                raise RunSettingError(
-                    f"strict mode requires a digest-pinned image (@sha256:...); got {plan.runtime_config.image!r}"
+            else:
+                from .image_resolver import _check_raw_oci_http_policy
+
+                if eff_mode == "strict" and extract_image_digest(canon_plan_img) is None:
+                    raise RunSettingError(
+                        f"strict mode requires a digest-pinned image (@sha256:...); got {plan.runtime_config.image!r}"
+                    )
+                _check_raw_oci_http_policy(
+                    self.catalog, canon_plan_img, tenant=plan.run_settings.org, env=plan.run_settings.env, mode=eff_mode
                 )
+        elif "resolved_image" in plan.payload and plan.payload.get("resolved_image") is not None:
+            raw_pre = plan.payload.get("resolved_image")
+            if not isinstance(raw_pre, Mapping) or not raw_pre.get("image_resolved_ref"):
+                raise RunSettingError(
+                    "plan.payload['resolved_image'] must be a valid ResolvedImageContext mapping "
+                    "with non-empty image_resolved_ref"
+                )
+            pre_ctx = ResolvedImageContext.from_dict(raw_pre)
+            plan_img_manifest = None
+            pre_ref_or_uri = pre_ctx.image_pinned_uri or pre_ctx.image_uri or pre_ctx.image_resolved_ref
+            if pre_ref_or_uri.startswith("image://") and self.catalog is not None:
+                from provcat import ConfigError, read_image
+
+                try:
+                    plan_img_manifest = read_image(self.catalog, pre_ref_or_uri, mode=eff_mode)
+                except ConfigError as exc:
+                    raise RunSettingError(f"cannot resolve image {pre_ref_or_uri!r}: {exc}") from exc
+            (
+                resolved_img_uri,
+                resolved_img_origin,
+                resolved_img_source_kind,
+                resolved_img_mirrors,
+            ) = _verify_resolved_image_matches_runtime(
+                pre_ctx,
+                image_ref_or_uri=pre_ref_or_uri,
+                image_manifest=plan_img_manifest,
+                catalog=self.catalog,
+                org=plan.run_settings.org,
+                env=plan.run_settings.env,
+                mode=eff_mode,
+            )
+            resolved_img_ref = pre_ctx.image_resolved_ref
         if plan.profile is not None:
             if plan.profile.allowed_image_registries and not plan.runtime_config.image:
                 raise RunSettingError(
@@ -1349,8 +1414,11 @@ class LocalDockerOrchestrator(Orchestrator):
                     runtime="single_container",
                     image=reg_ref_for_pol,
                 )
-                if plan.runtime_config.image is not None:
-                    if plan.runtime_config.image.strip().startswith("image://") or resolved_img_uri is not None:
+                if plan.runtime_config.image is not None or resolved_img_ref is not None:
+                    if (
+                        plan.runtime_config.image is not None
+                        and plan.runtime_config.image.strip().startswith("image://")
+                    ) or resolved_img_uri is not None:
                         plan.profile.check_uri_scheme("image")
                     plan.profile.check_image(
                         resolved_img_uri,

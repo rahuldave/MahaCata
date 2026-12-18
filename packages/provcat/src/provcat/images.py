@@ -25,7 +25,7 @@ import yaml
 
 from .discover import discover_manifest_folders_detailed
 from .errors import ConfigError, NotFound, ProvcatError, StoreError, UriError
-from .uri import Selector, Uri, _check_segment, parse
+from .uri import Selector, Uri, _check_segment, parse, parse_selector
 
 if TYPE_CHECKING:
     from .catalog import Catalog
@@ -64,7 +64,7 @@ _EXT_REPO_SEG_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}\Z")
 _EXT_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 _REGISTRY_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,252}(?::[0-9]{1,5})?\Z")
 _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
-_USER_RE = re.compile(r"^\d+:\d+\Z")
+_USER_RE = re.compile(r"^[0-9]+:[0-9]+\Z")
 _CRED_REF_RE = re.compile(r"^(?:env|local-vault|azure-kv|vault|role|auth-file):[^\s\x00-\x1f\x7f]+\Z")
 _MIRROR_REF_RE = re.compile(
     r"^[a-z0-9][a-z0-9.-]{0,252}(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]{0,127})*"
@@ -164,7 +164,9 @@ def _check_oci_ref_string(raw: Any, field_name: str) -> str:
     """Validate a raw OCI image reference without allowing CLI flags or path traversal segments."""
     if not isinstance(raw, str) or not raw.strip():
         raise ConfigError(f"{field_name} must be a non-empty OCI image reference")
-    ref = raw.strip()
+    if raw != raw.strip():
+        raise ConfigError(f"{field_name} must not have leading or trailing whitespace: {raw!r}")
+    ref = raw
     if ref.startswith("-") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in ref):
         raise ConfigError(f"{field_name} contains disallowed characters: {raw!r}")
     if "//" in ref or ref.startswith("/") or ref.endswith("/"):
@@ -206,6 +208,8 @@ def validate_image_uri(
         _check_segment(parsed.authority)
         for seg in parsed.segments:
             _check_segment(seg)
+        if parsed.selector is not None:
+            parse_selector(str(parsed.selector))
     except UriError as exc:
         raise ConfigError(f"invalid image URI {uri!r}: {exc}") from exc
     if parsed.scheme != "image":
@@ -405,16 +409,21 @@ class ImageSource:
         if clean_kind == "registry":
             if clean_transport is not None:
                 raise ConfigError("image.yaml source.transport is only valid when source.kind is 'local_daemon'")
-            if clean_reg is None:
-                first_part = clean_ref.split("@", 1)[0]
-                if "/" in first_part:
-                    cand = first_part.split("/", 1)[0].lower()
-                    if "." in cand or ":" in cand or cand == "localhost":
-                        clean_reg = "docker.io" if cand in _DOCKER_HUB_ALIASES else cand
-                    else:
-                        clean_reg = "docker.io"
+            first_part = clean_ref.split("@", 1)[0]
+            if "/" in first_part:
+                cand = first_part.split("/", 1)[0].lower()
+                if "." in cand or ":" in cand or cand == "localhost":
+                    inferred_reg = "docker.io" if cand in _DOCKER_HUB_ALIASES else cand
                 else:
-                    clean_reg = "docker.io"
+                    inferred_reg = "docker.io"
+            else:
+                inferred_reg = "docker.io"
+            if clean_reg is None:
+                clean_reg = inferred_reg
+            elif clean_reg != inferred_reg:
+                raise ConfigError(
+                    f"image.yaml source.registry {clean_reg!r} does not match source.ref host {inferred_reg!r}"
+                )
         else:
             if clean_reg is not None:
                 raise ConfigError("image.yaml source.registry is only valid when source.kind is 'registry'")
@@ -641,6 +650,8 @@ class ImageManifest:
         clean_name = self.name.strip()
 
         eff_origin = self.origin.strip().lower() if isinstance(self.origin, str) else ""
+        if eff_origin not in ("", "own", "ext"):
+            raise ConfigError(f"image.yaml origin must be 'own' or 'ext', not {self.origin!r}")
         clean_uri = self.uri.strip() if isinstance(self.uri, str) else ""
         if clean_uri:
             parsed_u = validate_image_uri(clean_uri)
@@ -761,11 +772,12 @@ def parse_image_manifest(
         raise ConfigError("image.yaml source must be a mapping")
     _check_no_raw_secret_keys("source", raw_source, allowed_ref_keys=frozenset({"credential_ref"}))
     _check_section_keys("source", raw_source, _SOURCE_KEYS)
+    raw_mirrors = raw_source.get("mirrors")
     source = ImageSource(
         kind=raw_source.get("kind", ""),
         ref=raw_source.get("ref", ""),
         registry=raw_source.get("registry"),
-        mirrors=raw_source.get("mirrors") or (),
+        mirrors=() if raw_mirrors is None else raw_mirrors,
         credential_ref=raw_source.get("credential_ref"),
         transport=raw_source.get("transport"),
     )
@@ -806,12 +818,14 @@ def parse_image_manifest(
         if not isinstance(raw_adm, Mapping):
             raise ConfigError("image.yaml admission must be a mapping")
         _check_section_keys("admission", raw_adm, _ADMISSION_KEYS)
+        raw_checks = raw_adm.get("checks")
         admission = ImageAdmission(
             admitted_at=raw_adm.get("admitted_at"),
-            checks=raw_adm.get("checks") or (),
+            checks=() if raw_checks is None else raw_checks,
         )
 
     raw_api_version = doc["api_version"] if "api_version" in doc else IMAGE_API_VERSION
+    raw_platforms = doc.get("platforms")
     return ImageManifest(
         api_version=raw_api_version,
         kind=doc.get("kind", ""),
@@ -819,7 +833,7 @@ def parse_image_manifest(
         description=doc.get("description", ""),
         digest=doc.get("digest"),
         image_id=doc.get("image_id"),
-        platforms=doc.get("platforms") or (),
+        platforms=() if raw_platforms is None else raw_platforms,
         user=doc.get("user", "1000:1000"),
         wire_protocol=doc.get("wire_protocol"),
         source=source,
@@ -965,6 +979,8 @@ def write_image(
     message: str = "commit image manifest",  # Commit message when the backing store supports commits
     mode: str = "lenient",  # Admission/evidence mode passed to admit hooks
     auto_registered: bool = False,  # True when minted automatically on cache/catalog miss
+    policy: Any = None,  # Optional governance policy forwarded to admit hooks
+    registry_credentials: Any = None,  # Optional host registry credentials forwarded to admit hooks
 ) -> tuple[str, str]:  # (pinned_uri, sha256) of the committed image.yaml
     """Validate, run catalog ``admit`` hooks, write, and commit ``image.yaml`` under an ``image://`` folder."""
     clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
@@ -1008,6 +1024,8 @@ def write_image(
                 parsed,
                 admission=ImageAdmission(admitted_at=admitted_at, checks=tuple(added)),
             )
+        else:
+            final_manifest = replace(parsed, admission=ImageAdmission())
         raw_bytes = yaml.safe_dump(final_manifest.to_dict(), sort_keys=False, allow_unicode=True).encode("utf-8")
         digest = hashlib.sha256(raw_bytes).hexdigest()
         catalog.put(parsed_uri.file_uri, raw_bytes)
@@ -1024,18 +1042,19 @@ def write_image(
                 raise
         return pinned, digest
 
-    return catalog._run(
-        "admit",
-        folder_obj,
-        physical_folder,
-        _commit_work,
-        kind="image",
-        manifest=parsed.to_dict(),
-        origin=parsed_uri.origin,
-        mode=clean_mode,
-        auto_registered=bool(auto_registered),
-        checks=checks_accumulator,
-    )
+    admit_kwargs: dict[str, Any] = {
+        "kind": "image",
+        "manifest": parsed.to_dict(),
+        "origin": parsed_uri.origin,
+        "mode": clean_mode,
+        "auto_registered": bool(auto_registered),
+        "checks": checks_accumulator,
+    }
+    if policy is not None:
+        admit_kwargs["policy"] = policy
+    if registry_credentials is not None:
+        admit_kwargs["registry_credentials"] = registry_credentials
+    return catalog._run("admit", folder_obj, physical_folder, _commit_work, **admit_kwargs)
 
 
 _ORG_STORE_VALUE_RE = re.compile(r"^[a-z0-9]+\Z")

@@ -441,20 +441,51 @@ def _authorize_and_lint_sweep(
                 else "dev"
             )
             code_pkg_transitive: list[str] = []
+            raw_setups = parsed_doc.get("setups")
+            setup_code_pkg_seen: set[str] = set()
+            if isinstance(raw_setups, (list, tuple)):
+                for setup_item in raw_setups:
+                    if not isinstance(setup_item, dict):
+                        continue
+                    s_settings = setup_item.get("settings") if isinstance(setup_item.get("settings"), dict) else {}
+                    s_runtime = setup_item.get("runtime") if isinstance(setup_item.get("runtime"), str) else None
+                    s_models: list[str] = []
+                    if isinstance(setup_item.get("model"), str):
+                        s_models.append(setup_item["model"])
+                    if isinstance(setup_item.get("models"), (list, tuple)):
+                        s_models.extend(m for m in setup_item["models"] if isinstance(m, str))
+                    if isinstance(s_settings.get("code_pkg"), str):
+                        s_models.append(s_settings["code_pkg"])
+                    for raw_m_uri in s_models:
+                        clean_m_uri = raw_m_uri.strip()
+                        if clean_m_uri.startswith("code+pkg://"):
+                            setup_code_pkg_seen.add(clean_m_uri)
+                            try:
+                                code_pkg_transitive.extend(
+                                    _expand_code_pkg_uris(
+                                        cat,
+                                        clean_m_uri,
+                                        settings=s_settings,
+                                        env=raw_run_env,
+                                        runtime=s_runtime,
+                                    )
+                                )
+                            except ProvuiError as exc:
+                                raise HTTPException(status_code=403, detail=str(exc)) from None
             for raw_uri in direct_uris:
-                if raw_uri.strip().startswith("code+pkg://"):
+                clean_raw = raw_uri.strip()
+                if clean_raw.startswith("code+pkg://") and clean_raw not in setup_code_pkg_seen:
                     try:
                         code_pkg_transitive.extend(
                             _expand_code_pkg_uris(
                                 cat,
-                                raw_uri.strip(),
+                                clean_raw,
                                 settings={},
                                 env=raw_run_env,
                             )
                         )
                     except ProvuiError as exc:
                         raise HTTPException(status_code=403, detail=str(exc)) from None
-            raw_setups = parsed_doc.get("setups")
             if isinstance(raw_setups, (list, tuple)):
                 transitive_all: list[str] = list(code_pkg_transitive)
                 for setup_item in raw_setups:
@@ -497,6 +528,8 @@ def _authorize_and_lint_sweep(
                             transitive_all.extend(ag_exp)
                             for exp_u in ag_exp:
                                 if exp_u.strip().startswith("code+pkg://"):
+                                    _check_broker_read(exp_u)
+                                    _check_confined(exp_u)
                                     transitive_all.extend(
                                         _expand_code_pkg_uris(
                                             cat,

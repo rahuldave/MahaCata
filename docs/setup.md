@@ -48,7 +48,7 @@ docker pull python:3.13-slim
 
 One provrun test needs ripgrep (the `rg` command) and skips without it. One provevi test copies evidence into Postgres with `postgres:17-alpine`.
 
-GitHub runs the same tests on each push to any branch, by the workflow `.github/workflows/tests.yml`. The workflow installs ripgrep and bubblewrap, and logs in to Docker Hub when you set the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets. It pre-pulls the four Docker images and tries registry mirrors before Docker Hub, so those tests run there too. It leaves out the system tests, and its output names each test that failed or skipped. See a commit's run with `gh run list --workflow tests.yml --commit "$(git rev-parse HEAD)"`.
+GitHub runs the same tests on each push to any branch, by the workflow `.github/workflows/tests.yml`. The workflow installs ripgrep and bubblewrap, and logs in to Docker Hub when you set the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets. It pulls Azurite directly from `mcr.microsoft.com` with no mirror, and pre-pulls the Docker Hub images using registry mirrors for official library images first, so those tests run there too. It leaves out the system tests, and its output names each test that failed or skipped. See a commit's run with `gh run list --workflow tests.yml --commit "$(git rev-parse HEAD)"`.
 
 `packages/provcat/tests/object_store_suite.py` holds one set of tests for every object store. The integration tests run it against moto, fake-gcs-server and Azurite. The system tests run it against real AWS, GCS, Azure and lakeFS. Each system test makes its own bucket and deletes it afterwards. It uses the cloud's Python SDK, or the REST API for lakeFS.
 

@@ -1037,3 +1037,113 @@ def test_images_complete_branch_coverage(tmp_path: Path, monkeypatch: pytest.Mon
         mp.setattr(cat2, "stat", _fake_stat)
         assert list_images(cat2, env="dev", kind="worker") == []
         assert list_images(cat2, env="prod") == []
+
+
+def test_pr2_minor_followups_provcat_images_and_registries(tmp_path: Path) -> None:
+    """Verify PR 2 provcat minors: Hub alias rejection, deepcopy, ASCII user, whitespace, origin, admit forwarding."""
+    from provcat.uri import Selector, Uri
+
+    def _mk_cat(sub: str, extra: dict | None = None, hooks: dict | None = None) -> Catalog:
+        sroot = tmp_path / sub / "store"
+        sroot.mkdir(parents=True, exist_ok=True)
+        cfg = {
+            "stores": {"local": {"driver": "file", "root": str(sroot), "versioned": True}},
+            "schemes": {
+                "image": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": "local:///images/{org}/{domain}/{env}/{path}",
+                    "pass_selector": True,
+                }
+            },
+            "cache": {"root": str(tmp_path / sub / "cache")},
+            **(extra or {}),
+        }
+        return Catalog(cfg, hooks=hooks)
+
+    # 1. Legacy Docker Hub alias keys rejected in registries: config validation
+    with pytest.raises(ConfigError, match="canonical 'docker.io'"):
+        _mk_cat("hub_alias", extra={"registries": {"index.docker.io": {"username": "u"}}})
+
+    # 2. Catalog.registry_config returns a deep copy and handles in-memory legacy alias keys
+    cat = _mk_cat(
+        "deep",
+        extra={"registries": {"docker.io": {"username": "u", "mirrors": ["mirror.gcr.io"]}}},
+    )
+    cfg_copy = cat.registry_config("docker.io")
+    assert cfg_copy is not None
+    cfg_copy["mirrors"].append("mutated.example")
+    assert cat.registry_config("docker.io")["mirrors"] == ["mirror.gcr.io"]
+
+    # 3. _USER_RE ASCII digits, _check_oci_ref_string whitespace, pre-built Uri.selector, unknown origin, falsy fields
+    with pytest.raises(ConfigError, match="numeric uid:gid"):
+        ImageManifest(
+            kind="worker",
+            name="u",
+            user="\u0661\u0660:\u0661\u0660",
+            source=ImageSource(kind="registry", ref="python:3.13"),
+        )
+    with pytest.raises(ConfigError, match="leading or trailing whitespace"):
+        ImageSource(kind="registry", ref=" python:3.13 ")
+    bad_uri = Uri(
+        scheme="image",
+        authority="acme",
+        segments=("fin", "dev", "w"),
+        selector=Selector(kind="commit", value=""),
+    )
+    with pytest.raises(ConfigError, match="invalid image URI"):
+        validate_image_uri(bad_uri)
+    with pytest.raises(ConfigError, match="origin must be"):
+        ImageManifest(
+            kind="worker",
+            name="w",
+            origin="bogus",
+            source=ImageSource(kind="registry", ref="python:3.13"),
+        )
+    with pytest.raises(ConfigError, match="mirrors must be a sequence"):
+        parse_image_manifest(
+            {"kind": "worker", "name": "w", "source": {"kind": "registry", "ref": "python:3.13", "mirrors": ""}}
+        )
+    with pytest.raises(ConfigError, match="checks must be a sequence"):
+        parse_image_manifest(
+            {
+                "kind": "worker",
+                "name": "w",
+                "source": {"kind": "registry", "ref": "python:3.13"},
+                "admission": {"checks": ""},
+            }
+        )
+    with pytest.raises(ConfigError, match="platforms must be a sequence"):
+        parse_image_manifest(
+            {"kind": "worker", "name": "w", "platforms": "", "source": {"kind": "registry", "ref": "python:3.13"}}
+        )
+
+    # 4. write_image resets stale admission when hooks emit no checks, and forwards policy & registry_credentials
+    seen_args: dict[str, object] = {}
+
+    def _capture_hook(ctx, req, nxt):
+        seen_args["policy"] = req.args.get("policy")
+        seen_args["registry_credentials"] = req.args.get("registry_credentials")
+        return nxt(req)
+
+    cat_h = _mk_cat("admit_fwd", hooks={"admit": [_capture_hook]})
+    stale_m = ImageManifest(
+        kind="worker",
+        name="stale",
+        digest=f"sha256:{DIGEST_A}",
+        source=ImageSource(kind="registry", ref="ghcr.io/acme/stale:v1"),
+        admission=ImageAdmission(
+            admitted_at="2026-01-01T00:00:00Z",
+            checks=(AdmissionCheck(hook="old", status="passed"),),
+        ),
+    )
+    pin, _ = write_image(
+        cat_h,
+        "image://acme/finance/dev/stale",
+        stale_m,
+        policy={"dummy": True},
+        registry_credentials=("u", "p"),
+    )
+    assert seen_args == {"policy": {"dummy": True}, "registry_credentials": ("u", "p")}
+    reloaded = read_image(cat_h, pin)
+    assert reloaded.admission.admitted_at is None and reloaded.admission.checks == ()

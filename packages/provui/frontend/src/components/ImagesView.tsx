@@ -202,6 +202,37 @@ export function ImagesView({
   const [sourceKindFilter, setSourceKindFilter] = useState(initialSourceKind);
   const [envFilter, setEnvFilter] = useState(initialEnv);
 
+  useEffect(() => {
+    setOriginFilter(initialOrigin);
+    setKindFilter(initialKind);
+    setSourceKindFilter(initialSourceKind);
+    setEnvFilter(initialEnv);
+  }, [initialOrigin, initialKind, initialSourceKind, initialEnv]);
+
+  const updateListFilters = useCallback(
+    (next: { origin?: string; kind?: string; sourceKind?: string; env?: string }) => {
+      const o = next.origin !== undefined ? next.origin : originFilter;
+      const k = next.kind !== undefined ? next.kind : kindFilter;
+      const s = next.sourceKind !== undefined ? next.sourceKind : sourceKindFilter;
+      const e = next.env !== undefined ? next.env : envFilter;
+      setOriginFilter(o);
+      setKindFilter(k);
+      setSourceKindFilter(s);
+      setEnvFilter(e);
+      if (!imageUri) {
+        const params = new URLSearchParams();
+        if (o) params.set("origin", o);
+        if (k) params.set("kind", k);
+        if (s) params.set("source_kind", s);
+        if (e) params.set("env", e);
+        if (searchQuery) params.set("q", searchQuery);
+        const qs = params.toString();
+        onNavigate(qs ? `/images?${qs}` : "/images");
+      }
+    },
+    [originFilter, kindFilter, sourceKindFilter, envFilter, imageUri, searchQuery, onNavigate],
+  );
+
   const loadList = useCallback(() => {
     let active = true;
     setLoading(true);
@@ -525,7 +556,7 @@ export function ImagesView({
         <select
           aria-label="Filter by origin"
           value={originFilter}
-          onChange={(e) => setOriginFilter(e.target.value)}
+          onChange={(e) => updateListFilters({ origin: e.target.value })}
           className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
         >
           <option value="">All origins</option>
@@ -535,7 +566,7 @@ export function ImagesView({
         <select
           aria-label="Filter by kind"
           value={kindFilter}
-          onChange={(e) => setKindFilter(e.target.value)}
+          onChange={(e) => updateListFilters({ kind: e.target.value })}
           className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
         >
           <option value="">All kinds</option>
@@ -548,7 +579,7 @@ export function ImagesView({
         <select
           aria-label="Filter by source"
           value={sourceKindFilter}
-          onChange={(e) => setSourceKindFilter(e.target.value)}
+          onChange={(e) => updateListFilters({ sourceKind: e.target.value })}
           className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200"
         >
           <option value="">All sources</option>
@@ -558,7 +589,7 @@ export function ImagesView({
         <input
           type="text"
           value={envFilter}
-          onChange={(e) => setEnvFilter(e.target.value)}
+          onChange={(e) => updateListFilters({ env: e.target.value })}
           placeholder="env (dev, staging, prod)"
           className="w-44 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 placeholder-slate-500"
         />

@@ -638,10 +638,11 @@ def _preflight_container_image(
     code_manifest: Any,
     *,
     org: str,
+    env: str = "dev",
     mode: str,
     profile: ProfilePolicy | None,
-    container_image: str | None,
-    on_image_uri: Callable[[str], None] | None,
+    container_image: str | None = None,
+    on_image_uri: Callable[[str], None] | None = None,
 ) -> Any:
     """Read-only host preflight for a container image (raw OCI ref or cataloged ``image://``)."""
     from .code_pkg import _validate_oci_image_ref, resolve_container_runtime
@@ -663,8 +664,30 @@ def _preflight_container_image(
         mode=mode,
         image_override=raw_img if container_image is not None else None,
     )
+    all_mirrors: tuple[str, ...] = ()
     if eff_ct.image_manifest is not None and eff_ct.image_manifest.source.kind == "registry":
-        _effective_registry_host(eff_ct.image_manifest.source)
+        from .image_resolver import _check_registry_and_mirrors_http_policy
+
+        img_m = eff_ct.image_manifest
+        reg_host = _effective_registry_host(img_m.source)
+        reg_cfg = _safe_registry_config(catalog, reg_host, tenant=org)
+        all_mirrors = tuple(
+            dict.fromkeys(
+                [
+                    *(map_ref_to_mirror(img_m.source.ref, m, digest=img_m.digest) for m in img_m.source.mirrors),
+                    *(
+                        map_ref_to_mirror(img_m.source.ref, str(m).strip(), digest=img_m.digest)
+                        for m in (reg_cfg.get("mirrors") or ())
+                        if isinstance(m, str) and m.strip()
+                    ),
+                ]
+            )
+        )
+        _check_registry_and_mirrors_http_policy(catalog, reg_host, all_mirrors, tenant=org, env=env, mode=mode)
+    elif eff_ct.image_manifest is None:
+        from .image_resolver import _check_raw_oci_http_policy
+
+        _check_raw_oci_http_policy(catalog, eff_ct.resolved_ref, tenant=org, env=env, mode=mode)
     if mode == "strict" and not eff_ct.digest:
         raise RunSettingError(
             f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); got {eff_ct.resolved_ref!r}"
@@ -674,25 +697,6 @@ def _preflight_container_image(
             img_m = eff_ct.image_manifest
             src_kind = img_m.source.kind
             reg_ref = eff_ct.resolved_ref if src_kind == "registry" else None
-            all_mirrors: tuple[str, ...] = ()
-            if src_kind == "registry":
-                reg_host = _effective_registry_host(img_m.source)
-                reg_cfg = _safe_registry_config(catalog, reg_host, tenant=org)
-                all_mirrors = tuple(
-                    dict.fromkeys(
-                        [
-                            *(
-                                map_ref_to_mirror(img_m.source.ref, m, digest=img_m.digest)
-                                for m in img_m.source.mirrors
-                            ),
-                            *(
-                                map_ref_to_mirror(img_m.source.ref, str(m).strip(), digest=img_m.digest)
-                                for m in (reg_cfg.get("mirrors") or ())
-                                if isinstance(m, str) and m.strip()
-                            ),
-                        ]
-                    )
-                )
             profile.check_image(
                 img_m.pinned_uri or img_m.uri,
                 origin=img_m.origin,
@@ -851,6 +855,7 @@ def preflight_isolated_run(
                 catalog,
                 resolved_cm,
                 org=rf.settings.org,
+                env=rf.settings.env,
                 mode=eff_mode,
                 profile=iso_profile,
                 container_image=container_image,
@@ -919,6 +924,7 @@ def preflight_isolated_run(
                 catalog,
                 resolved_cm,
                 org=rf.settings.org,
+                env=rf.settings.env,
                 mode=eff_mode,
                 profile=iso_profile,
                 container_image=container_image,
@@ -1722,8 +1728,35 @@ async def _run_agent(
                         f"got {eff_ct.resolved_ref!r}"
                     )
                 src_kind = eff_ct.image_manifest.source.kind if eff_ct.image_manifest is not None else "registry"
+                all_mirrors: tuple[str, ...] = ()
                 if eff_ct.image_manifest is not None and src_kind == "registry":
-                    _effective_registry_host(eff_ct.image_manifest.source)
+                    from .image_resolver import _check_registry_and_mirrors_http_policy
+
+                    img_m = eff_ct.image_manifest
+                    r_host = _effective_registry_host(img_m.source)
+                    r_cfg = _safe_registry_config(catalog, r_host, tenant=org)
+                    all_mirrors = tuple(
+                        dict.fromkeys(
+                            [
+                                *(
+                                    map_ref_to_mirror(img_m.source.ref, m, digest=img_m.digest)
+                                    for m in img_m.source.mirrors
+                                ),
+                                *(
+                                    map_ref_to_mirror(img_m.source.ref, str(m).strip(), digest=img_m.digest)
+                                    for m in (r_cfg.get("mirrors") or ())
+                                    if isinstance(m, str) and m.strip()
+                                ),
+                            ]
+                        )
+                    )
+                    _check_registry_and_mirrors_http_policy(
+                        catalog, r_host, all_mirrors, tenant=org, env=env, mode=eff_mode
+                    )
+                elif eff_ct.image_manifest is None:
+                    from .image_resolver import _check_raw_oci_http_policy
+
+                    _check_raw_oci_http_policy(catalog, eff_ct.resolved_ref, tenant=org, env=env, mode=eff_mode)
                 reg_ref = eff_ct.resolved_ref if src_kind == "registry" else None
                 for pol in active_policies:
                     try:
@@ -1735,25 +1768,6 @@ async def _run_agent(
                         )
                         if eff_ct.image_manifest is not None:
                             img_m = eff_ct.image_manifest
-                            all_mirrors: tuple[str, ...] = ()
-                            if src_kind == "registry":
-                                r_host = _effective_registry_host(img_m.source)
-                                r_cfg = _safe_registry_config(catalog, r_host, tenant=org)
-                                all_mirrors = tuple(
-                                    dict.fromkeys(
-                                        [
-                                            *(
-                                                map_ref_to_mirror(img_m.source.ref, m, digest=img_m.digest)
-                                                for m in img_m.source.mirrors
-                                            ),
-                                            *(
-                                                map_ref_to_mirror(img_m.source.ref, str(m).strip(), digest=img_m.digest)
-                                                for m in (r_cfg.get("mirrors") or ())
-                                                if isinstance(m, str) and m.strip()
-                                            ),
-                                        ]
-                                    )
-                                )
                             pol.check_image(
                                 img_m.pinned_uri or img_m.uri,
                                 origin=img_m.origin,

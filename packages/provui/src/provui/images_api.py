@@ -113,7 +113,7 @@ def _images_list_resource(request: Request) -> str:
     """Resolve the broker resource URI for ``GET /api/v1/images``."""
     prefix = request.query_params.get("prefix")
     if isinstance(prefix, str) and prefix.strip():
-        return prefix.strip().rstrip("/")
+        return prefix.strip().split("?", 1)[0].rstrip("/") or "image://"
     return "image://"
 
 
@@ -141,12 +141,6 @@ async def _image_body_resource(request: Request) -> str:
         return "image://"
     if not isinstance(data, Mapping):
         return "image://"
-    uri_val = data.get("uri")
-    if isinstance(uri_val, str) and uri_val.strip():
-        try:
-            return validate_image_uri(uri_val).folder_uri
-        except ConfigError:
-            return uri_val.strip().split("?", 1)[0].rstrip("/") or "image://"
     if data.get("import_external") and isinstance(data.get("from_registry"), str):
         org = str(data.get("org") or "").strip()
         domain = str(data.get("domain") or "").strip()
@@ -164,6 +158,12 @@ async def _image_body_resource(request: Request) -> str:
                 return validate_image_uri(canon).folder_uri
             except (ConfigError, ProvrunError):
                 return f"image://{org}/{domain}/{env}/ext"
+    uri_val = data.get("uri")
+    if isinstance(uri_val, str) and uri_val.strip():
+        try:
+            return validate_image_uri(uri_val).folder_uri
+        except ConfigError:
+            return uri_val.strip().split("?", 1)[0].rstrip("/") or "image://"
     return "image://"
 
 
@@ -367,6 +367,20 @@ def _prepare_web_image_secrets(
     return _web_image_secrets_manager(request, cat, org=org, registry_hosts=tuple(hosts))
 
 
+def _open_image_catalog(request: Request, principal: Principal, org: str | None) -> tuple[Any, Any]:
+    """Open a safe catalog scoped to ``org`` when configured as a tenant, otherwise the default view."""
+    eff_tenant: str | None = None
+    if org:
+        try:
+            raw_cfg = request.app.state.catalog_source.raw()
+            tenants = raw_cfg.get("tenants") if isinstance(raw_cfg, Mapping) else None
+            if isinstance(tenants, Mapping) and org in tenants:
+                eff_tenant = org
+        except Exception:
+            eff_tenant = None
+    return _open_safe_catalog(request, principal, tenant=eff_tenant)
+
+
 def _image_to_public_dict(manifest: ImageManifest) -> dict[str, Any]:
     """Serialize one ``ImageManifest`` into a clean public JSON dictionary."""
     parsed = validate_image_uri(manifest.uri)
@@ -451,6 +465,8 @@ def images_api_router() -> APIRouter:  # FastAPI APIRouter mounting /api/v1/imag
             try:
                 _, store_obj = _assert_safe_store(cat, parsed.file_uri)
                 manifest = read_image(cat, parsed.folder_uri, mode="lenient")
+            except HTTPException:
+                raise
             except Exception as exc:
                 entry_err: dict[str, Any] = {
                     "uri": parsed.folder_uri,
@@ -549,7 +565,7 @@ def images_api_router() -> APIRouter:  # FastAPI APIRouter mounting /api/v1/imag
 
         source: ConfigSource = request.app.state.catalog_source
         with _domain_errors(source=source):
-            cat, loaded_view = _open_safe_catalog(request, principal)
+            cat, loaded_view = _open_image_catalog(request, principal, parsed.org)
         roots = _local_store_roots(cat=cat, source=source)
 
         with _domain_errors(cat=cat, source=source):
@@ -702,7 +718,7 @@ def images_api_router() -> APIRouter:  # FastAPI APIRouter mounting /api/v1/imag
 
         source: ConfigSource = request.app.state.catalog_source
         with _domain_errors(source=source):
-            cat, _ = _open_safe_catalog(request, principal)
+            cat, _ = _open_image_catalog(request, principal, parsed_uri.org)
         roots = _local_store_roots(cat=cat, source=source)
 
         with _domain_errors(cat=cat, source=source):
@@ -876,14 +892,14 @@ def images_api_router() -> APIRouter:  # FastAPI APIRouter mounting /api/v1/imag
 
         source: ConfigSource = request.app.state.catalog_source
         with _domain_errors(source=source):
-            cat, _ = _open_safe_catalog(request, principal)
+            cat, _ = _open_image_catalog(request, principal, parsed_uri.org)
         roots = _local_store_roots(cat=cat, source=source)
 
         with _domain_errors(cat=cat, source=source):
             _assert_writable_image_stores(cat, parsed_uri.folder_uri, file_base)
             try:
-                existing = read_image(cat, parsed_uri.folder_uri, mode=eff_mode)
                 policy_obj = _authorize_and_compile_profile(request, principal, cat, payload.profile_pin)
+                existing = read_image(cat, parsed_uri.folder_uri, mode=eff_mode)
                 _check_optional_profile(
                     cat, policy_obj, existing, org=parsed_uri.org, env=parsed_uri.env, mode=eff_mode
                 )

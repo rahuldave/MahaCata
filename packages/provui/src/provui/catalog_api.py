@@ -34,11 +34,9 @@ from provcat import (
     YamlConfig,
     discover_manifest_folders_detailed,
 )
-from provcat.config import view as config_view
 from provcat.hooks import AccessDenied
-from provcat.resolver import TemplateResolver
-from provcat.stores import DEFAULT_STORES, Store, make_store
-from provcat.uri import _SAFE, _SCHEME, parse, parse_selector
+from provcat.stores import DEFAULT_STORES, Store
+from provcat.uri import _SAFE, parse
 from provevi import (
     APP_STATUSES,
     AppManifest,
@@ -546,43 +544,9 @@ def _uri_matches_prefix(uri_str: str, prefix: str) -> bool:
 
 def _validate_and_save(source: ConfigSource, updated: dict[str, Any]) -> None:
     """Validate scheme/store names, stages, resolver rules and tenant views before saving."""
-    for scheme_name in (updated.get("schemes") or {}).keys():
-        if not isinstance(scheme_name, str) or not _SCHEME.fullmatch(scheme_name):
-            raise ConfigError(f"invalid scheme name {scheme_name!r}")
+    from provcat.config import validate_config
 
-    tenant_names: list[str | None] = [None, *sorted((updated.get("tenants") or {}).keys())]
-    for tenant_name in tenant_names:
-        checked_view = config_view(updated, tenant_name, source.location)
-        stores_cfg = checked_view.get("stores") or {}
-        for store_name, spec in stores_cfg.items():
-            if not isinstance(store_name, str) or not _SCHEME.fullmatch(store_name):
-                raise ConfigError(f"invalid store name {store_name!r}")
-            if isinstance(spec, Mapping) and not any(
-                isinstance(v, str) and _INTERPOLATION_RE.search(v) for v in spec.values()
-            ):
-                make_store(store_name, dict(spec))
-
-        for stage_uri, stage_map in (checked_view.get("stages") or {}).items():
-            parsed_stage_uri = parse(stage_uri)
-            if parsed_stage_uri.selector is not None:
-                raise ConfigError(f"stages.{stage_uri}: stage keys must not carry ?at=")
-            for target in (stage_map or {}).values():
-                parse_selector(str(target))
-
-        resolver = TemplateResolver(
-            checked_view.get("schemes"),
-            checked_view.get("stages"),
-            checked_view.tenant,
-            checked_view.get("entries"),
-        )
-        known_stores = set(DEFAULT_STORES) | set(stores_cfg)
-        clash = sorted(n for n in known_stores if resolver.handles(n))
-        if clash:
-            raise ConfigError(f"{clash} are both stores and logical schemes; rename one")
-        for entry in resolver.entries.values():
-            if entry.store not in known_stores and resolver.serves(entry.key):
-                raise ConfigError(f"entries.{entry.key}: there is no store named {entry.store!r}")
-
+    validate_config(updated, source.location)
     source.save(updated)
 
 
@@ -1484,6 +1448,7 @@ def _discover_manifest_folders(
     *,
     default_org: str | None = None,
     warnings: list[str] | None = None,
+    max_depth: int = 8,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Bounded recursive discovery of folders containing ``filename`` under ``scheme://``."""
     extra_roots: list[tuple[str, str]] = []
@@ -1520,6 +1485,7 @@ def _discover_manifest_folders(
         safe_check=_safe_guard,
         max_items=_MAX_MANIFEST_SCAN,
         max_visits=_MAX_APPS_VISITS,
+        max_depth=max_depth,
     )
     if discovery.truncated:
         truncated = True

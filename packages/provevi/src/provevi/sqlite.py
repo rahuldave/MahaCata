@@ -991,15 +991,17 @@ class SqliteStore(QueryableEvidenceStore):
                 continue
             rid = ev_row["run_id"]
             matched_exact = False
-            for key in ("image_uri", "image_pinned_uri"):
-                val = data.get(key)
-                if isinstance(val, str):
-                    clean_val = val.strip()
-                    if clean_val == canon or clean_val.startswith(f"{canon}?"):
-                        exact_ids.add(rid)
-                        matched_exact = True
-                        break
-            if not matched_exact and target_digest and org and env and ev_row["org"] == org and ev_row["env"] == env:
+            org_env_ok = (org is None or ev_row["org"] == org) and (env is None or ev_row["env"] == env)
+            if org_env_ok:
+                for key in ("image_uri", "image_pinned_uri"):
+                    val = data.get(key)
+                    if isinstance(val, str):
+                        clean_val = val.strip()
+                        if clean_val == canon or clean_val.startswith(f"{canon}?"):
+                            exact_ids.add(rid)
+                            matched_exact = True
+                            break
+            if not matched_exact and target_digest and org and env and org_env_ok:
                 ev_digest = data.get("image_digest")
                 ev_resolved = data.get("image_resolved_ref")
                 if isinstance(ev_digest, str) and ev_digest.strip().lower() == target_digest:
