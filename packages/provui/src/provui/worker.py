@@ -340,14 +340,15 @@ def _expand_code_pkg_uris(
         if "cannot read code package" not in str(exc):
             raise ProvuiError(str(exc)) from None
         return out
-    from provrun.runner import _select_code_runtime
+    from provrun.runner import _normalize_runtime_name, _select_code_runtime
 
     eff_mode = mode or ("strict" if env != "dev" else "lenient")
     try:
+        norm_rt = _normalize_runtime_name(runtime) if runtime is not None else None
         eff_rt = _select_code_runtime(
             manifest,
             dict(settings),
-            explicit_runtime=runtime,
+            explicit_runtime=norm_rt,
             mode=eff_mode,
         )
     except RunSettingError:

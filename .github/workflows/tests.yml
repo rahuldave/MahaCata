@@ -25,12 +25,15 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
-            printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+            if ! printf '%s' "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin; then
+              echo "::warning::Docker Hub login failed; continuing unauthenticated for mirror pulls."
+            fi
           fi
       # The Docker tests skip when their image is missing, so pre-pull them here
-      # (failing fast if Docker itself is down, trying rate-limit-free mirrors
-      # before Docker Hub, and warning instead of aborting the whole suite if a
-      # Docker Hub image still rate-limits).
+      # (failing fast if Docker itself is down, pulling Azurite directly from
+      # mcr.microsoft.com, trying rate-limit-free mirrors before Docker Hub for
+      # official library images, and warning instead of aborting the whole suite
+      # if a Docker Hub image still rate-limits).
       - run: |
           docker info >/dev/null
           pull_image() {
@@ -48,7 +51,9 @@ jobs:
                   fi
                   return 0
                 fi
-                sleep 5
+                if [ "$try" -lt 3 ]; then
+                  sleep 5
+                fi
               done
             done
             docker info >/dev/null
@@ -60,7 +65,6 @@ jobs:
             return 0
           }
           pull_image "fsouza/fake-gcs-server:1.52.2" \
-            "mirror.gcr.io/fsouza/fake-gcs-server:1.52.2" \
             "fsouza/fake-gcs-server:1.52.2"
           pull_image --strict "mcr.microsoft.com/azure-storage/azurite:3.35.0" \
             "mcr.microsoft.com/azure-storage/azurite:3.35.0"

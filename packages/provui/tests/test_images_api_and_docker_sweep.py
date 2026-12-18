@@ -1098,7 +1098,7 @@ def test_images_api_and_sweep_edge_cases_and_error_paths(
             json={"uri": "image://acme/finance/dev/other-worker", "profile_pin": deny_file["prof_uri"]},
         )
         .status_code
-        == 400
+        == 403
     )
 
     # Profile pin denied during refresh of an existing image (covers HTTPException re-raise on refresh)
@@ -1644,3 +1644,133 @@ def test_round1_adversarial_security_and_policy_regressions(
 
     rc_cli_ref = provr_main(["images", "refresh", prod_local_uri, "--mode", "lenient"])
     assert rc_cli_ref != 0
+
+
+def test_pr2_minor_followups_provui(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PR 2 provui minors: re-export, prefix selector, import_external, 403 list, tenant, and sweep."""
+    import provui
+    from fastapi import HTTPException
+    from provui import images_api
+    from provui.catalog_api import _discover_manifest_folders, _validate_and_save
+    from provui.images_api import _image_body_resource, _images_list_resource
+
+    # 1. provui.__init__ re-exports images_api_router
+    assert provui.images_api_router is images_api.images_api_router
+
+    # 2. _images_list_resource strips ?at= selector; _image_body_resource checks import_external before uri
+    class _FakeReq:
+        def __init__(self, qp: dict[str, str], body_bytes: bytes = b"") -> None:
+            self.query_params = qp
+            self._b = body_bytes
+
+        async def body(self) -> bytes:
+            return self._b
+
+    assert _images_list_resource(_FakeReq({"prefix": "image://acme/fin/dev?at=stage:prod"})) == "image://acme/fin/dev"
+    both_body = json.dumps(
+        {
+            "uri": "image://acme/fin/dev/own-decoy",
+            "import_external": True,
+            "from_registry": "python:3.13-slim",
+            "org": "acme",
+            "domain": "fin",
+            "env": "dev",
+        }
+    ).encode()
+    assert (
+        asyncio.run(_image_body_resource(_FakeReq({}, both_body)))
+        == "image://acme/fin/dev/ext/docker.io/library/python/3.13-slim"
+    )
+
+    # 3. list_images_route propagates HTTPException (403) from _assert_safe_store
+    env = _build_provui_env(tmp_path / "main")
+    client: TestClient = env["client"]
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            images_api,
+            "_assert_safe_store",
+            lambda *_a, **_kw: (_ for _ in ()).throw(HTTPException(status_code=403, detail="unrooted")),
+        )
+        assert client.get("/api/v1/images").status_code == 403
+
+    # 4. _open_image_catalog handles source.raw() errors gracefully
+    env2 = _build_provui_env(tmp_path / "raw_err")
+    orig_raw = env2["app"].state.catalog_source.raw
+    raw_calls = [0]
+
+    def _flaky_raw():
+        raw_calls[0] += 1
+        if raw_calls[0] == 1:
+            raise RuntimeError("boom")
+        return orig_raw()
+
+    monkeypatch.setattr(env2["app"].state.catalog_source, "raw", _flaky_raw)
+    assert env2["client"].get(f"/api/v1/images/detail?uri={env2['img_uri']}").status_code == 200
+
+    # 5. catalog_api._validate_and_save rejects non-commit image:// stages; _discover_manifest_folders passes max_depth
+    src = YamlConfig(env["cfg_path"], writable=True)
+    bad_cfg = yaml.safe_load(env["cfg_path"].read_text(encoding="utf-8"))
+    bad_cfg.setdefault("stages", {})[env["img_uri"]] = {"bad": "branch:main"}
+    with pytest.raises(Exception, match="commit:"):
+        _validate_and_save(src, bad_cfg)
+    cat = Catalog.open(src)
+    items, _, _ = _discover_manifest_folders(cat, cat.config, "image", "image.yaml", max_depth=16)
+    assert any(it["uri"] == env["img_uri"] for it in items)
+
+    # 6. eval_api._authorize_and_lint_sweep checks broker/confinement BEFORE reading transitive code.yaml on setup.agent
+    code_pkg_u = "code+pkg://acme/finance/dev/financial-analysis-v1"
+    env3 = _build_provui_env(
+        tmp_path / "ag_deny",
+        broker=_SelectiveBroker(deny_prefixes=(code_pkg_u,)),
+    )
+    cat3 = Catalog.open(YamlConfig(env3["cfg_path"], writable=True))
+    ag_uri = "agent://acme/finance/dev/code-agent"
+    cat3.put(
+        f"{ag_uri}/agent.yaml",
+        yaml.safe_dump({"name": "code-agent", "backend": "workflow", "model": code_pkg_u}).encode("utf-8"),
+    )
+    cat3.commit(ag_uri, "seed agent pointing at code+pkg")
+    sweep_yaml = yaml.safe_dump(
+        {
+            "run": {"org": "acme", "domain": "finance", "env": "dev", "actor": "analyst@acme.example"},
+            "setups": [{"name": "s1", "agent": ag_uri, "runtime": "docker"}],
+            "questions": [{"id": "q1", "prompt": "hi"}],
+        }
+    )
+    r_lint = env3["client"].post(
+        "/api/v1/evals/lint",
+        headers=env3["headers"],
+        json={"sweep_yaml": sweep_yaml},
+    )
+    assert r_lint.status_code == 403
+    # Also exercise non-dict setup skipping and setup.models list expansion in _authorize_and_lint_sweep
+    sweep_models_yaml = yaml.safe_dump(
+        {
+            "run": {"org": "acme", "domain": "finance", "env": "dev", "actor": "analyst@acme.example"},
+            "setups": [
+                "not-a-dict",
+                {"name": "s1", "backend": "workflow", "models": [code_pkg_u], "runtime": "docker"},
+            ],
+            "questions": [{"id": "q1", "prompt": "hi"}],
+        }
+    )
+    r_lint2 = env["client"].post(
+        "/api/v1/evals/lint",
+        headers=env["headers"],
+        json={"sweep_yaml": sweep_models_yaml},
+    )
+    assert r_lint2.status_code in (200, 400)
+    # R1 MUST-FIX #3: invalid runtime on code+pkg:// setup returns lint response (not HTTP 500)
+    sweep_bad_rt = yaml.safe_dump(
+        {
+            "run": {"org": "acme", "domain": "finance", "env": "dev", "actor": "analyst@acme.example"},
+            "setups": [{"name": "s1", "backend": "workflow", "model": code_pkg_u, "runtime": "bogus"}],
+            "questions": [{"id": "q1", "prompt": "hi"}],
+        }
+    )
+    r_bad_rt = env["client"].post(
+        "/api/v1/evals/lint",
+        headers=env["headers"],
+        json={"sweep_yaml": sweep_bad_rt, "check_catalog": True},
+    )
+    assert r_bad_rt.status_code in (200, 400)

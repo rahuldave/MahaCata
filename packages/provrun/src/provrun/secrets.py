@@ -124,6 +124,9 @@ class SecretLease:
         }
 
 
+_STATE_INIT_LOCK = threading.Lock()
+
+
 class SecretsManager(ABC):
     """Abstract host-side manager that resolves credential references into SecretLease objects."""
 
@@ -133,10 +136,13 @@ class SecretsManager(ABC):
         """Lazily initialize per-manager lease revocation and temp-path cleanup state."""
         lock = getattr(self, "_revocation_lock", None)
         if lock is None:
-            lock = threading.Lock()
-            self._revocation_lock = lock
-            self._revoked_lease_ids: set[str] = set()
-            self._lease_temp_paths: dict[str, list[Path]] = {}
+            with _STATE_INIT_LOCK:
+                lock = getattr(self, "_revocation_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._revocation_lock = lock
+                    self._revoked_lease_ids: set[str] = set()
+                    self._lease_temp_paths: dict[str, list[Path]] = {}
         return lock, self._revoked_lease_ids, self._lease_temp_paths
 
     def register_temp_path(
@@ -701,6 +707,17 @@ class ChainedSecretsManager(SecretsManager):
         super().revoke(lease)
         for mgr in self.managers:
             mgr.revoke(lease)
+
+    def register_temp_path(
+        self,
+        lease_id: str,  # Lease identifier owning the temporary host auth path
+        path: str | Path,  # Host temporary file or directory removed on revoke()
+    ) -> None:  # Nothing
+        """Register a temp auth path, deleting immediately if revoked on this chain or any child manager."""
+        if any(mgr.is_revoked(lease_id) for mgr in self.managers):
+            _purge_temp_auth_path(Path(path))
+            return
+        super().register_temp_path(lease_id, path)
 
     def is_revoked(
         self,

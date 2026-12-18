@@ -331,7 +331,6 @@ class DagRunExecutor(RunExecutor):
             if self.runtime_config is not None and self.runtime_config.topology == "single_container"
             else None
         )
-        eff_runtime = self.runtime or rc_rt
         raw_rc_image = self.runtime_config.image if self.runtime_config is not None else None
         eff_image_digest = self.image_digest
         if eff_image_digest is None and raw_rc_image is not None and not raw_rc_image.startswith("image://"):
@@ -515,7 +514,17 @@ class DagRunExecutor(RunExecutor):
                     if setup.provcat_ro_prefixes
                     else (list(resolved_agent.provcat_ro_prefixes) if resolved_agent is not None else [])
                 )
-                eff_setup_runtime = setup.runtime or eff_runtime
+                from .runner import _normalize_runtime_name, _parse_settings_runtime
+
+                norm_settings_rt = _parse_settings_runtime(setup.settings) if isinstance(setup.settings, dict) else None
+                raw_explicit_rt = setup.runtime or self.runtime
+                explicit_rt = _normalize_runtime_name(raw_explicit_rt) if raw_explicit_rt is not None else None
+                if explicit_rt is not None and norm_settings_rt is not None and explicit_rt != norm_settings_rt:
+                    raise RunSettingError(
+                        f"setup {setup.name!r}: explicit runtime {explicit_rt!r} conflicts with "
+                        f"settings['runtime'] {norm_settings_rt!r}"
+                    )
+                eff_setup_runtime = explicit_rt or norm_settings_rt or rc_rt
                 eff_limits = {**(resolved_agent.limits if resolved_agent is not None else {}), **setup.limits}
                 eff_output_schema = (
                     setup.output_schema
@@ -749,6 +758,32 @@ class DagRunExecutor(RunExecutor):
                     output_schema=(question.output_schema if question.output_schema is not None else eff_output_schema),
                 )
 
+                cell_resolved_image = self.resolved_images.get(setup.name)
+                if cell_resolved_image is None and cell_runtime == "single_container":
+                    cell_resolved_image = self.resolved_image
+                if cell_resolved_image is not None:
+                    cell_image_digest = getattr(cell_resolved_image, "image_digest", "") or None
+                elif cell_runtime == "single_container":
+                    cell_image_digest = eff_image_digest
+                elif not self.resolved_images and self.resolved_image is None:
+                    cell_image_digest = self.image_digest
+                else:
+                    cell_image_digest = None
+                cell_image_uri = (
+                    (cell_resolved_image.image_pinned_uri or cell_resolved_image.image_uri or None)
+                    if cell_resolved_image is not None
+                    else None
+                )
+                cell_image_yaml_sha = (
+                    (cell_resolved_image.image_yaml_sha256 or None) if cell_resolved_image is not None else None
+                )
+                cell_image_id = (
+                    (cell_resolved_image.image_id or None)
+                    if cell_resolved_image is not None
+                    and getattr(cell_resolved_image, "image_source_kind", "") == "local_daemon"
+                    else None
+                )
+
                 # Provenance-native cross-sweep gap-fill keyed on current pinned asset/input/skill revisions.
                 reused: dict[str, Any] | None = None
                 if eff_skip and isinstance(eff_store, QueryableEvidenceStore):
@@ -801,7 +836,10 @@ class DagRunExecutor(RunExecutor):
                             expected_agent_sha=resolved_agent.sha256 if resolved_agent is not None else None,
                             expected_runtime=cell_runtime,
                             expected_code_pin=self.code_pin,
-                            expected_image_digest=eff_image_digest,
+                            expected_image_digest=cell_image_digest,
+                            expected_image_uri=cell_image_uri,
+                            expected_image_yaml_sha256=cell_image_yaml_sha,
+                            expected_image_id=cell_image_id,
                             expected_code_dirty=exp_code_dirty,
                             expected_code_tree_sha256=exp_code_tree_sha,
                         )
@@ -844,14 +882,6 @@ class DagRunExecutor(RunExecutor):
                     from .backends.pydantic_ai import PydanticAIBackend
 
                     cell_backend = PydanticAIBackend(registry=self.tool_registry)
-                cell_resolved_image = self.resolved_images.get(setup.name)
-                if cell_resolved_image is None and cell_runtime == "single_container":
-                    cell_resolved_image = self.resolved_image
-                cell_image_digest = (
-                    cell_resolved_image.image_digest
-                    if cell_resolved_image is not None and getattr(cell_resolved_image, "image_digest", "")
-                    else eff_image_digest
-                )
                 single_exec = SingleRunExecutor(
                     agent_spec,
                     catalog=eff_catalog,

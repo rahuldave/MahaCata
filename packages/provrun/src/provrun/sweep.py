@@ -809,6 +809,9 @@ def _find_existing_cell_run(
     expected_runtime: str | None = None,
     expected_code_pin: str | None = None,
     expected_image_digest: str | None = None,
+    expected_image_uri: str | None = None,
+    expected_image_yaml_sha256: str | None = None,
+    expected_image_id: str | None = None,
     expected_code_dirty: bool = False,
     expected_code_tree_sha256: str | None = None,
 ) -> dict[str, Any] | None:
@@ -902,17 +905,21 @@ def _find_existing_cell_run(
                 if expected_code_pin is None:
                     expected_code_pin = cm.pinned_uri
                 expected_runtime = eff_rt
-                if (
-                    expected_runtime == "single_container"
-                    and expected_image_digest is None
-                    and cm.container is not None
-                ):
+                if expected_runtime == "single_container" and cm.container is not None:
                     try:
                         eff_ct = resolve_container_runtime(cm, catalog=catalog, mode=mode)
                     except Exception:
                         return None
-                    if eff_ct.digest:
+                    if expected_image_digest is None and eff_ct.digest:
                         expected_image_digest = eff_ct.digest
+                    img_m = eff_ct.image_manifest
+                    if img_m is not None:
+                        if expected_image_uri is None:
+                            expected_image_uri = img_m.pinned_uri or img_m.uri or None
+                        if expected_image_yaml_sha256 is None and img_m.sha256:
+                            expected_image_yaml_sha256 = img_m.sha256
+                        if expected_image_id is None and img_m.source.kind == "local_daemon" and img_m.image_id:
+                            expected_image_id = img_m.image_id
             elif expected_runtime is None:
                 try:
                     expected_runtime = _parse_settings_runtime(agent_spec.settings)
@@ -1016,6 +1023,17 @@ def _find_existing_cell_run(
                 if ev_data.get("code_pin") != expected_code_pin:
                     break
                 if ev_data.get("image_digest") != expected_image_digest:
+                    break
+                if expected_image_uri is not None and ev_data.get("image_uri") != expected_image_uri:
+                    break
+                if (
+                    expected_image_yaml_sha256 is not None
+                    and ev_data.get("image_yaml_sha256") != expected_image_yaml_sha256
+                ):
+                    break
+                if expected_image_id is not None and (
+                    ev_data.get("image_id") != expected_image_id and ev_data.get("container_image") != expected_image_id
+                ):
                     break
                 if bool(ev_data.get("code_dirty")) != expected_code_dirty:
                     break

@@ -654,3 +654,84 @@ def test_profile_and_sqlite_edge_coverage(tmp_path: Path) -> None:
         "exact_uri": ["run-20260101T000010Z-00000010"],
         "image_digest": [],
     }
+
+
+def test_pr2_minor_followups_provevi_profiles_and_runs_of_image(tmp_path: Path) -> None:
+    """Verify Hub prefix canonicalization, segment-aware globbing, origin conflict, and runs_of_image org/env."""
+    from provevi.profiles import _canonical_registry_prefix, _image_uri_matches_pattern, _registry_prefix_matches
+
+    # 1. Hub alias canonicalization on prefix
+    assert _canonical_registry_prefix("") == ""
+    assert _canonical_registry_prefix("index.docker.io") == "docker.io"
+    assert _canonical_registry_prefix("registry-1.docker.io/library") == "docker.io/library"
+    assert _canonical_registry_prefix("ghcr.io/acme") == "ghcr.io/acme"
+    assert _registry_prefix_matches("docker.io/library/python:3.13", "index.docker.io")
+    assert _registry_prefix_matches("python:3.13", "registry-1.docker.io/library")
+
+    # 2. Segment-aware * vs ** globbing on image:// allowlists
+    assert _image_uri_matches_pattern("image://acme/fin/prod/worker", "image://acme/fin/prod/*")
+    assert not _image_uri_matches_pattern("image://acme/fin/prod/sub/worker", "image://acme/fin/prod/*")
+    assert _image_uri_matches_pattern(
+        "image://acme/fin/prod/ext/docker.io/library/python/3.13",
+        "image://acme/fin/prod/ext/docker.io/**",
+    )
+    assert not _image_uri_matches_pattern(
+        "image://acme/fin/prod/ext/ghcr.io/a/b/v1",
+        "image://acme/fin/prod/ext/docker.io/**",
+    )
+    assert not _image_uri_matches_pattern(
+        "image://acme/fin/prod/ext/docker.io/a/b",
+        "image://acme/fin/prod/ext/docker.io/**/v1",
+    )
+
+    # 3. Contradictory explicit origin='own' on ext/ URI rejected
+    pol = compile_profile_policy({"execution": {"allow_external_images": True}})
+    with pytest.raises(ProveviError, match="conflicts with URI origin"):
+        pol.check_image(
+            "image://acme/fin/dev/ext/docker.io/library/python/3.13",
+            origin="own",
+            mode="lenient",
+        )
+
+    # 4. SqliteStore.runs_of_image applies org/env filters to exact_uri matches
+    from provevi import EvidenceEvent, sha256_bytes
+
+    store = SqliteStore(tmp_path / "ev.db")
+    rdir = tmp_path / "r20"
+    rdir.mkdir()
+    rid = "run-20260101T000020Z-00000020"
+    rw = store.open_run(rid, rdir)
+    l0 = EvidenceEvent(
+        run_id=rid,
+        seq=0,
+        time="2026-01-01T00:00:00Z",
+        type="run_created",
+        component="RunContext",
+        actor="alice",
+        data={
+            "org": "acme",
+            "domain": "fin",
+            "env": "prod",
+            "mode": "strict",
+            "agent": "w",
+            "agent_spec": {"name": "w", "backend": "workflow", "model": "m", "prompt": "p"},
+            "image_uri": "image://acme/fin/prod/worker",
+        },
+    ).line()
+    rw.append(l0)
+    rw.append(
+        EvidenceEvent(
+            run_id=rid,
+            seq=1,
+            time="2026-01-01T00:00:01Z",
+            type="run_completed",
+            component="RunContext",
+            actor="alice",
+            data={"status": "completed"},
+            prev=sha256_bytes(l0.encode()),
+        ).line()
+    )
+    rw.seal({"run_id": rid, "status": "completed", "complete": True})
+    assert store.runs_of_image("image://acme/fin/prod/worker", org="acme", env="prod")["exact_uri"] == [rid]
+    assert store.runs_of_image("image://acme/fin/prod/worker", org="globex", env="prod")["exact_uri"] == []
+    assert store.runs_of_image("image://acme/fin/prod/worker", org="acme", env="dev")["exact_uri"] == []

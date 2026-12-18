@@ -291,9 +291,20 @@ def resolve_container_runtime(
     if manifest.container is None:
         raise RunSettingError(f"code package {manifest.name!r} has no runtime.container section")
     ct = manifest.container
-    target_image = _validate_oci_image_ref(image_override, field_name="container_image") if image_override else ct.image
+    target_image = (
+        _validate_oci_image_ref(image_override, field_name="container_image")
+        if image_override is not None
+        else ct.image
+    )
 
     if not target_image.startswith("image://"):
+        eff_user = ct.user or "1000:1000"
+        if mode == "strict":
+            uid_s, gid_s = eff_user.split(":", 1)
+            if int(uid_s) == 0 or int(gid_s) == 0:
+                raise RunSettingError(
+                    f"strict mode forbids root container user {eff_user!r} on raw image {target_image!r}"
+                )
         dig_match = _IMAGE_DIGEST_RE.search(target_image)
         dig = dig_match.group(0)[1:] if dig_match else ""
         return ResolvedContainerRuntime(
@@ -302,7 +313,7 @@ def resolve_container_runtime(
             digest=dig,
             entrypoint=ct.entrypoint,
             attestation=ct.attestation or "mounted_source",
-            user=ct.user or "1000:1000",
+            user=eff_user,
             image_manifest=None,
         )
 

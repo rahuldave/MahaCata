@@ -31,6 +31,7 @@ from .demo import seed_demo
 from .errors import AccessForbiddenError, AuthError, ConfigError, ProvuiError, RouteGuardError
 from .eval_api import eval_api_router
 from .evidence_api import evidence_api_router
+from .images_api import images_api_router
 from .noun_api import noun_api_router
 from .guard import (
     GuardedAPIRoute,
@@ -97,6 +98,7 @@ __all__ = [
     "from_query",
     "get_tour",
     "hash_password",
+    "images_api_router",
     "is_valid_password_hash",
     "jobs_api_router",
     "list_tours",

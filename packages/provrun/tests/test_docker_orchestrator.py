@@ -2360,7 +2360,8 @@ def test_provui_jobs_api_container_preflight(tmp_path: Path) -> None:
 def test_live_docker_hardened_examples_and_isolation(tmp_path: Path) -> None:
     """Build and run BOTH Benefits Navigator and Financial Analysis inside real hardened Docker containers.
 
-    Skipped automatically when the local Docker daemon is unreachable; executes live on CI (ubuntu-latest).
+    Skipped automatically when the local Docker daemon is unreachable or ``python:3.13-slim`` is missing locally;
+    executes live on CI (ubuntu-latest).
     """
     probe = probe_docker()
     if not probe.ok or not probe.binary:

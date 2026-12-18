@@ -872,7 +872,7 @@ def test_provr_run_container_image_override_dry_run_direct_and_isolated(
     dirty_dir.mkdir()
     (dirty_dir / "worker.py").write_bytes((FIN_DIR / "worker.py").read_bytes())
     (dirty_dir / "code.yaml").write_bytes((FIN_DIR / "code.yaml").read_bytes())
-    rc, out, _ = _run_cli(
+    rc, out, err = _run_cli(
         [
             "run",
             str(plain_run),
@@ -888,6 +888,7 @@ def test_provr_run_container_image_override_dry_run_direct_and_isolated(
         ],
         capsys,
     )
+    assert rc == 1 and "workflow" in err.lower()
     # plain_run uses backend=litellm so make a workflow run file for --code-dir
     wf_dirty_run = tmp_path / "wf_dirty.yaml"
     wf_dirty_run.write_text(
@@ -1701,3 +1702,1539 @@ def test_r1_must_fix_security_and_strict_regressions(
         capsys,
     )
     assert rc == 1 and "single_container" in err
+
+
+def test_pr2_minor_followups_provrun(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    """Cover PR 2 provrun minor follow-ups across access, cli, code_pkg, docker, resolver, secrets, and sweep."""
+    from provcat import (
+        Catalog,
+        ImageAttestation,
+        ImageManifest,
+        ImageSource,
+        YamlConfig,
+        write_image,
+    )
+    from provevi import EvidenceEvent, SqliteStore, compile_profile_policy, sha256_bytes
+    from provrun.access import Grant, ResourceBroker, RunScope, StubBroker
+    from provrun.code_pkg import CodeManifest, CodeSource, ContainerRuntime, resolve_container_runtime
+    from provrun.docker_orchestrator import LocalDockerOrchestrator
+    from provrun.errors import ProvrunError, RunSettingError
+    from provrun.image_resolver import (
+        ImageResolver,
+        ResolvedImageContext,
+        _canonical_hub_source_ref,
+        _resolve_registry_username,
+        _verify_resolved_image_matches_runtime,
+    )
+    from provrun.models import ModelResolver
+    from provrun.orchestrator import ExecutionPlan, RuntimeConfig
+    from provrun.runner import _preflight_container_image
+    from provrun.secrets import ChainedSecretsManager, LocalEnvSecretsManager
+    from provrun.spec import RunSettings
+    from provrun.sweep import _find_existing_cell_run
+
+    # 1. code_pkg: strict raw OCI root user rejection & empty container_image override
+    cm_root = CodeManifest(
+        kind="workflow",
+        name="rootpkg",
+        source=CodeSource(repo="code://acme/fin/prod/r", commit="a" * 40),
+        container=ContainerRuntime(image=f"ghcr.io/acme/r@{DIGEST_A}", entrypoint=("python", "w.py"), user="0:0"),
+    )
+    with pytest.raises(RunSettingError, match="forbids root container user"):
+        resolve_container_runtime(cm_root, mode="strict")
+    with pytest.raises(RunSettingError, match="valid image ref"):
+        resolve_container_runtime(cm_root, mode="lenient", image_override="")
+
+    # 2. models.py: resolve_model allows code+pkg:// in strict mode
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_doc = {
+        "stores": {"local": {"driver": "file", "root": str(store_root), "versioned": True}},
+        "schemes": {
+            "model": {
+                "parts": ["org", "domain", "env", "provider", "name"],
+                "rest": "path",
+                "target": "local:///m/{org}/{domain}/{env}/{provider}/{name}/{path}",
+            },
+            "image": {
+                "parts": ["org", "domain", "env"],
+                "rest": "path",
+                "target": "local:///i/{org}/{domain}/{env}/{path}",
+                "pass_selector": True,
+            },
+            "code+pkg": {
+                "parts": ["org", "domain", "env", "name"],
+                "rest": "path",
+                "target": "local:///c/{org}/{domain}/{env}/{name}/{path}",
+            },
+        },
+        "registries": {
+            "insecure.local": {"insecure_http": True, "username_ref": "env:REG_USER"},
+            "ghcr.io": {
+                "username_ref": "env:REG_USER",
+                "credential_ref": "env:REG_PASS",
+                "mirrors": ["mirror.local/ghcr"],
+            },
+            "mirror.local": {"insecure_http": True},
+        },
+        "cache": {"root": str(tmp_path / "cache")},
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_doc, sort_keys=False), encoding="utf-8")
+    cat = Catalog.open(YamlConfig(cfg_path, writable=True))
+    assert ModelResolver().resolve_model(cat, "code+pkg://acme/fin/prod/w", env="prod", mode="strict") is None
+
+    # 3. runner._preflight_container_image: insecure_http rejected outside dev even when profile is None
+    ins_pin, _ = write_image(
+        cat,
+        "image://acme/fin/prod/ins",
+        ImageManifest(
+            kind="worker",
+            name="ins",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref="insecure.local/acme/ins:v1"),
+            attestation=ImageAttestation(kind="mounted_source"),
+        ),
+        mode="strict",
+    )
+    cm_ins = CodeManifest(
+        kind="workflow",
+        name="inspkg",
+        source=CodeSource(repo="code://acme/fin/prod/r", commit="a" * 40),
+        container=ContainerRuntime(image=ins_pin, entrypoint=("python", "w.py")),
+    )
+    with pytest.raises(RunSettingError, match="insecure_http=true"):
+        _preflight_container_image(cat, cm_ins, org="acme", env="prod", mode="strict", profile=None)
+
+    # 4. image_resolver helpers: empty ref, invalid URIs in from_dict, username_ref, canonical Hub ref, auto_register
+    with pytest.raises(RunSettingError, match="non-empty"):
+        _verify_resolved_image_matches_runtime(
+            ResolvedImageContext(image_resolved_ref="", image_id=IMG_ID_A, image_uri="image://acme/fin/dev/x"),
+            image_ref_or_uri="image://acme/fin/dev/x",
+            mode="lenient",
+        )
+    with pytest.raises(RunSettingError, match="non-empty"):
+        _verify_resolved_image_matches_runtime(
+            ResolvedImageContext(image_resolved_ref="", image_id=IMG_ID_A),
+            image_ref_or_uri="ghcr.io/acme/x:v1",
+            mode="lenient",
+        )
+    with pytest.raises(RunSettingError, match="invalid resolved image_uri"):
+        ResolvedImageContext.from_dict({"image_resolved_ref": "x", "image_id": IMG_ID_A, "image_uri": "data://a/b/c"})
+    with pytest.raises(RunSettingError, match="invalid resolved image_pinned_uri"):
+        ResolvedImageContext.from_dict({"image_resolved_ref": "x", "image_id": IMG_ID_A, "image_pinned_uri": "bad://x"})
+
+    sm_u = LocalEnvSecretsManager(environ={"REG_USER": "bot-user", "EMPTY_USER": "   ", "REG_PASS": "tok"})
+    assert _resolve_registry_username({"username_ref": "env:REG_USER"}, sm_u) == "bot-user"
+    with pytest.raises(RunSettingError, match="SecretsManager required"):
+        _resolve_registry_username({"username_ref": "env:REG_USER"}, None)
+    with pytest.raises(RunSettingError, match="empty value"):
+        _resolve_registry_username({"username_ref": "env:EMPTY_USER"}, sm_u)
+
+    assert _canonical_hub_source_ref("python:3.13") == "docker.io/library/python:3.13"
+    assert _canonical_hub_source_ref("index.docker.io/python:3.13") == "docker.io/library/python:3.13"
+    assert _canonical_hub_source_ref("index.docker.io/org/app:v1") == "docker.io/org/app:v1"
+    assert _canonical_hub_source_ref("org/app:v1") == "docker.io/org/app:v1"
+    assert _canonical_hub_source_ref("ghcr.io/acme/app:v1") == "ghcr.io/acme/app:v1"
+
+    # auto_register_external_image re-validates existing manifest against policy & filters RepoDigests by repo
+    ext_uri = "image://acme/fin/dev/ext/docker.io/library/python/3.13-slim"
+    write_image(
+        cat,
+        ext_uri,
+        ImageManifest(
+            kind="base",
+            name="3.13-slim",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref="docker.io/library/python:3.13-slim"),
+            uri=ext_uri,
+            origin="ext",
+        ),
+    )
+    pol_deny_hub = compile_profile_policy(
+        {
+            "execution": {
+                "allow_external_images": True,
+                "image_auto_register": True,
+                "allowed_image_registries": ["ghcr.io"],
+            }
+        }
+    )
+    with pytest.raises(Exception, match="allowed registries"):
+        ImageResolver().auto_register_external_image(
+            cat, "python:3.13-slim", org="acme", domain="fin", env="dev", policy=pol_deny_hub
+        )
+    pol_allow_hub = compile_profile_policy(
+        {
+            "execution": {
+                "allow_external_images": True,
+                "image_auto_register": True,
+                "allowed_image_registries": ["docker.io"],
+            }
+        }
+    )
+    got_ex = ImageResolver().auto_register_external_image(
+        cat, "python:3.13-slim", org="acme", domain="fin", env="dev", policy=pol_allow_hub
+    )
+    assert got_ex.digest == DIGEST_A
+
+    # 5. access.py: _ProfileBoundBroker delegation and outer profile enforcement
+    scope_dev = RunScope("r1", "acme", "fin", "dev", "alice")
+    unreg_ext_tag = "image://acme/fin/dev/ext/ghcr.io/acme/newapp/v2"
+    g_unreg, _, _ = ResourceBroker(
+        [unreg_ext_tag], profile=pol_allow_hub, secrets_manager=sm_u
+    ).authorize_container_image(scope_dev, unreg_ext_tag, catalog=cat, env="dev", auto_register=True)
+    assert not g_unreg.granted and "cannot read image manifest" in g_unreg.reason
+
+    minted = ImageManifest(
+        kind="base",
+        name="v2",
+        digest=DIGEST_A,
+        source=ImageSource(kind="registry", ref="ghcr.io/acme/newapp:v2"),
+        uri=unreg_ext_tag,
+        origin="ext",
+    )
+
+    # _ProfileBoundBroker delegates to custom inner broker and revokes lease on outer profile deny
+    called_inner: list[str] = []
+
+    class _CustomBroker(StubBroker):
+        def authorize_container_image(self, ctx, image_ref, **kw):
+            called_inner.append(image_ref)
+            lease = sm_u.resolve("env:REG_PASS")
+            m_ret = minted if image_ref.startswith("image://") else None
+            if image_ref == "image://acme/fin/dev/with-mirror":
+                from provcat import read_image
+
+                m_ret = read_image(cat, image_ref)
+            return (
+                Grant("g-c", image_ref, "pinned_read", "grant", "ok", None, "custom", lease_id=lease.lease_id),
+                m_ret,
+                lease,
+            )
+
+    pol_ghcr_only = compile_profile_policy(
+        {"execution": {"allow_external_images": True, "allowed_image_registries": ["ghcr.io", "mirror.local"]}}
+    )
+    pb_ok = _CustomBroker([unreg_ext_tag], physical_schemes=frozenset()).with_profile(pol_ghcr_only)
+    g_pb1, m_pb1, l_pb1 = pb_ok.authorize_container_image(
+        scope_dev, unreg_ext_tag, catalog=cat, env="dev", secrets_manager=sm_u
+    )
+    assert g_pb1.granted and m_pb1 is minted and called_inner == [unreg_ext_tag]
+    assert l_pb1 is not None
+    sm_u.revoke(l_pb1)
+
+    pol_deny_reg = compile_profile_policy(
+        {"execution": {"allow_external_images": True, "allowed_image_registries": ["docker.io"]}}
+    )
+    pb_deny = _CustomBroker([unreg_ext_tag], physical_schemes=frozenset()).with_profile(pol_deny_reg)
+    g_pb2, _, l_pb2 = pb_deny.authorize_container_image(
+        scope_dev, unreg_ext_tag, catalog=cat, env="dev", secrets_manager=sm_u
+    )
+    assert not g_pb2.granted and l_pb2 is None
+    g_pb3, _, _ = pb_deny.authorize_container_image(
+        scope_dev, "image://bad", catalog=cat, env="dev", secrets_manager=sm_u
+    )
+    assert not g_pb3.granted
+    # profile=None fast-path + source.mirrors propagation in _ProfileBoundBroker
+    from provrun.access import _ProfileBoundBroker
+
+    mir_uri = "image://acme/fin/dev/with-mirror"
+    write_image(
+        cat,
+        mir_uri,
+        ImageManifest(
+            kind="worker",
+            name="with-mirror",
+            digest=DIGEST_A,
+            source=ImageSource(
+                kind="registry",
+                ref=f"ghcr.io/acme/mir@{DIGEST_A}",
+                mirrors=("mirror.local/cache",),
+            ),
+            uri=mir_uri,
+        ),
+    )
+    g_none, m_none, _ = _ProfileBoundBroker(
+        inner=_CustomBroker([mir_uri], physical_schemes=frozenset()), profile=None
+    ).authorize_container_image(scope_dev, mir_uri, catalog=cat, env="dev", secrets_manager=sm_u)
+    assert g_none.granted and m_none is not None
+    pol_allow_mir = compile_profile_policy(
+        {"execution": {"allowed_image_registries": ["ghcr.io/acme", "mirror.local"]}}
+    )
+    g_mir, _, _ = (
+        _CustomBroker([mir_uri], physical_schemes=frozenset())
+        .with_profile(pol_allow_mir)
+        .authorize_container_image(scope_dev, mir_uri, catalog=cat, env="dev", secrets_manager=sm_u)
+    )
+    assert g_mir.granted
+
+    # ResolvedImageContext.from_dict pinned URI validation (valid + invalid)
+    valid_pin_uri = f"{mir_uri}?at=commit:{'a' * 40}"
+    ctx_pin = ResolvedImageContext.from_dict(
+        {"image_resolved_ref": f"ghcr.io/acme/mir@{DIGEST_A}", "image_id": IMG_ID_A, "image_pinned_uri": valid_pin_uri}
+    )
+    assert ctx_pin.image_pinned_uri == valid_pin_uri
+    with pytest.raises(RunSettingError, match="invalid resolved image_pinned_uri"):
+        ResolvedImageContext.from_dict(
+            {
+                "image_resolved_ref": f"ghcr.io/acme/mir@{DIGEST_A}",
+                "image_id": IMG_ID_A,
+                "image_pinned_uri": "image://bad",
+            }
+        )
+
+    # 6. docker_orchestrator._validate_plan when runtime_config.image is None and resolved_image is present
+    orch = LocalDockerOrchestrator(work_dir=tmp_path / "orch", catalog=cat)
+    rs_strict = RunSettings(org="acme", domain="fin", env="prod", actor="alice")
+    p_ok = ExecutionPlan(
+        kind="single_run",
+        run_settings=rs_strict,
+        runtime_config=RuntimeConfig(topology="single_container", image=None),
+        payload={
+            "mode": "strict",
+            "resolved_image": ResolvedImageContext(
+                image_resolved_ref=f"docker.io/acme/a@{DIGEST_A}",
+                image_id=IMG_ID_A,
+                image_digest=DIGEST_A,
+                image_source_kind="registry",
+                attestation_verified=True,
+            ).to_dict(),
+        },
+    )
+    orch._validate_plan(p_ok)
+    for bad_payload, msg in (
+        ({"mode": "strict", "resolved_image": {"image_resolved_ref": ""}}, "valid ResolvedImageContext"),
+        (
+            {
+                "mode": "strict",
+                "resolved_image": {"image_resolved_ref": "ghcr.io/a", "image_id": IMG_ID_A, "image_uri": "data://a/b"},
+            },
+            "invalid resolved image_uri",
+        ),
+        (
+            {
+                "mode": "strict",
+                "resolved_image": {
+                    "image_resolved_ref": "ghcr.io/a:v1",
+                    "image_id": IMG_ID_A,
+                    "image_source_kind": "local_daemon",
+                },
+            },
+            "local_daemon|registry",
+        ),
+    ):
+        with pytest.raises(RunSettingError, match=msg):
+            orch._validate_plan(
+                ExecutionPlan(
+                    kind="single_run",
+                    run_settings=rs_strict,
+                    runtime_config=RuntimeConfig(topology="single_container", image=None),
+                    payload=bad_payload,
+                )
+            )
+    with pytest.raises(RunSettingError, match="invalid resolved image_uri"):
+        orch._validate_plan(
+            ExecutionPlan(
+                kind="single_run",
+                run_settings=rs_strict,
+                runtime_config=RuntimeConfig(topology="single_container", image=f"ghcr.io/acme/a@{DIGEST_A}"),
+                payload={
+                    "mode": "strict",
+                    "resolved_image": {
+                        "image_resolved_ref": f"ghcr.io/acme/a@{DIGEST_A}",
+                        "image_id": IMG_ID_A,
+                        "image_uri": "data://a/b",
+                    },
+                },
+            )
+        )
+
+    # 7. ChainedSecretsManager.register_temp_path deletes immediately if revoked on child manager
+    child_sm = LocalEnvSecretsManager(environ={"K": "V"})
+    chain_sm = ChainedSecretsManager([child_sm])
+    l_ch = child_sm.resolve("env:K")
+    child_sm.revoke(l_ch)
+    tmp_auth = tmp_path / "already-revoked-dir"
+    tmp_auth.mkdir()
+    chain_sm.register_temp_path(l_ch.lease_id, tmp_auth)
+    assert not tmp_auth.exists()
+
+    # 8. cli.py --code-dir missing code.yaml & cli_images corrupt manifest + digest-only refresh + selector refresh
+    empty_dir = tmp_path / "empty_code_dir"
+    empty_dir.mkdir()
+    run_wf = tmp_path / "run_wf.yaml"
+    run_wf.write_text(
+        yaml.safe_dump(
+            {
+                "run": {"org": "acme", "domain": "fin", "env": "dev", "actor": "alice"},
+                "agent": {"name": "w", "backend": "workflow", "model": "workflow:x", "prompt": "hi"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_cd, _, err_cd = _run_cli(["run", str(run_wf), "--config", str(cfg_path), "--code-dir", str(empty_dir)], capsys)
+    assert rc_cd == 1 and "does not contain a code.yaml" in err_cd
+
+    # cli.py valid --code-dir selects single_container and constructs LocalDockerOrchestrator with secrets_manager
+    valid_code_dir = tmp_path / "valid_code_dir"
+    valid_code_dir.mkdir()
+    (valid_code_dir / "code.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "api_version": "provrun.code/v1",
+                "kind": "workflow",
+                "name": "cd-worker",
+                "source": {"repo": "code://acme/fin/dev/cd-worker", "commit": "a" * 40},
+                "runtime": {
+                    "container": {
+                        "image": f"ghcr.io/acme/mir@{DIGEST_A}",
+                        "entrypoint": ["python3", "-c", "print(1)"],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured_orch_sm: list[Any] = []
+    orig_orch_init = LocalDockerOrchestrator.__init__
+
+    def _spy_orch_init(self, *a, **kw):
+        captured_orch_sm.append(kw.get("secrets_manager"))
+        orig_orch_init(self, *a, **kw)
+
+    async def _stop_submit(self, plan, **kw):
+        raise ProvrunError("stop-after-init")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(LocalDockerOrchestrator, "__init__", _spy_orch_init)
+        mp.setattr(LocalDockerOrchestrator, "submit", _stop_submit)
+        rc_cd_ok, _, err_cd_ok = _run_cli(
+            [
+                "run",
+                str(run_wf),
+                "--config",
+                str(cfg_path),
+                "--code-dir",
+                str(valid_code_dir),
+                "--runtime",
+                "docker",
+            ],
+            capsys,
+        )
+    assert rc_cd_ok == 1 and "stop-after-init" in err_cd_ok
+    assert captured_orch_sm and captured_orch_sm[0] is not None
+
+    cat.put("image://acme/fin/dev/corrupt/image.yaml", b"api_version: bad\nname: corrupt\n")
+    cat.commit("image://acme/fin/dev/corrupt", "corrupt manifest")
+    rc_ls1, out_ls1, _ = _run_cli(["images", "list", "--config", str(cfg_path), "--json"], capsys)
+    assert rc_ls1 == 0 and any(i.get("valid") is False for i in json.loads(out_ls1)["images"])
+    rc_ls2, _, err_ls2 = _run_cli(["images", "list", "--config", str(cfg_path)], capsys)
+    assert rc_ls2 == 0 and "ERROR=" in err_ls2
+
+    rc_rsel, _, err_rsel = _run_cli(
+        ["images", "refresh", f"{ext_uri}?at=commit:{'a' * 40}", "--config", str(cfg_path)], capsys
+    )
+    assert rc_rsel == 1 and "selectorless" in err_rsel
+
+    dig_only_uri = "image://acme/fin/dev/ext/ghcr.io/acme/digonly/_digest"
+    write_image(
+        cat,
+        dig_only_uri,
+        ImageManifest(
+            kind="base",
+            name="_digest",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref="ghcr.io/acme/digonly"),
+            uri=dig_only_uri,
+            origin="ext",
+        ),
+    )
+    rc_rdig, _, err_rdig = _run_cli(["images", "refresh", dig_only_uri, "--config", str(cfg_path)], capsys)
+    assert rc_rdig == 1 and "cannot refresh digest-only" in err_rdig
+
+    # 9. sweep._find_existing_cell_run image_uri, image_yaml_sha256, and image_id staleness checks
+    ev_store = SqliteStore(tmp_path / "sweep_ev.db")
+    rdir = tmp_path / "r1"
+    rdir.mkdir()
+    rw = ev_store.open_run("run-20260101T000030Z-00000030", rdir)
+    rc_ev = EvidenceEvent(
+        run_id="run-20260101T000030Z-00000030",
+        seq=0,
+        time="2026-01-01T00:00:00Z",
+        type="run_created",
+        component="RunContext",
+        actor="alice",
+        data={
+            "org": "acme",
+            "domain": "fin",
+            "env": "dev",
+            "mode": "lenient",
+            "agent": "s1",
+            "spec": {"name": "s1", "backend": "workflow", "model": "m", "prompt": "p"},
+            "runtime": "single_container",
+            "code_pin": "cp1",
+            "image_digest": DIGEST_A,
+            "image_uri": "image://acme/fin/dev/w?at=commit:1111111111111111111111111111111111111111",
+            "image_yaml_sha256": "sha1",
+            "container_image": IMG_ID_A,
+        },
+    ).line()
+    rw.append(rc_ev)
+    rw.append(
+        EvidenceEvent(
+            run_id="run-20260101T000030Z-00000030",
+            seq=1,
+            time="2026-01-01T00:00:01Z",
+            type="run_completed",
+            component="RunContext",
+            actor="alice",
+            data={"status": "completed"},
+            prev=sha256_bytes(rc_ev.encode()),
+        ).line()
+    )
+    rw.seal({"run_id": "run-20260101T000030Z-00000030", "status": "completed", "complete": True})
+    from provevi.sqlite import spec_sha256
+
+    base_kw = dict(
+        agent_id="acme/fin/dev/s1",
+        spec_hash=spec_sha256({"name": "s1", "backend": "workflow", "model": "m", "prompt": "p"}),
+        experiment=None,
+        app=None,
+        mode="lenient",
+        bundle_scheme=None,
+        parent_run=None,
+        prompt="p",
+        expected_inputs=(),
+        expected_runtime="single_container",
+        expected_code_pin="cp1",
+        expected_image_digest=DIGEST_A,
+    )
+    assert _find_existing_cell_run(ev_store, **base_kw, expected_image_uri="image://acme/fin/dev/other") is None
+    assert _find_existing_cell_run(ev_store, **base_kw, expected_image_yaml_sha256="sha2") is None
+    assert _find_existing_cell_run(ev_store, **base_kw, expected_image_id="sha256:" + "f" * 64) is None
+    assert (
+        _find_existing_cell_run(
+            ev_store,
+            **base_kw,
+            expected_image_uri="image://acme/fin/dev/w?at=commit:1111111111111111111111111111111111111111",
+            expected_image_yaml_sha256="sha1",
+            expected_image_id=IMG_ID_A,
+        )
+        is not None
+    )
+
+
+def test_pr2_r1_adversarial_must_fix_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    """Regression tests for PR 2 Round 1 adversarial MUST-FIX findings (#1, #2, #4, #5, #6)."""
+    import asyncio
+
+    from provcat import (
+        Catalog,
+        ImageAttestation,
+        ImageManifest,
+        ImageSource,
+        YamlConfig,
+        read_image,
+        write_image,
+    )
+    from provevi import EvidenceEvent, SqliteStore, compile_profile_policy, sha256_bytes
+    from provevi.sqlite import spec_sha256
+    from provrun.access import Grant, RunScope, StubBroker
+    from provrun.docker_orchestrator import LocalDockerOrchestrator
+    from provrun.errors import RunSettingError
+    from provrun.executors import DagRunExecutor
+    from provrun.image_resolver import ImageResolver, ResolvedImageContext
+    from provrun.orchestrator import ExecutionPlan, RuntimeConfig
+    from provrun.spec import AgentSpec, RunSettings
+    from provrun.sweep import SweepQuestion, SweepSetup, SweepSpec, _find_existing_cell_run
+
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_doc = {
+        "stores": {"local": {"driver": "file", "root": str(store_root), "versioned": True}},
+        "schemes": {
+            "image": {
+                "parts": ["org", "domain", "env"],
+                "rest": "path",
+                "target": "local:///i/{org}/{domain}/{env}/{path}",
+                "pass_selector": True,
+            },
+            "code+pkg": {
+                "parts": ["org", "domain", "env", "name"],
+                "rest": "path",
+                "target": "local:///c/{org}/{domain}/{env}/{name}/{path}",
+                "pass_selector": True,
+            },
+        },
+        "registries": {
+            "ghcr.io": {"mirrors": ["mirror.local"]},
+            "mirror.local": {"insecure_http": True},
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_doc, sort_keys=False), encoding="utf-8")
+    cat = Catalog.open(YamlConfig(cfg_path, writable=True))
+
+    # MUST-FIX #1: _validate_plan enforces _verify_resolved_image_matches_runtime and ProfilePolicy when image is None
+    own_uri = "image://acme/fin/prod/ok-worker"
+    write_image(
+        cat,
+        own_uri,
+        ImageManifest(
+            kind="worker",
+            name="ok-worker",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref=f"ghcr.io/acme/ok@{DIGEST_A}"),
+            attestation=ImageAttestation(kind="mounted_source"),
+            uri=own_uri,
+        ),
+    )
+    own_m = read_image(cat, own_uri)
+    orch = LocalDockerOrchestrator(work_dir=tmp_path / "orch", catalog=cat)
+    rs_prod = RunSettings(org="acme", domain="fin", env="prod", actor="alice")
+    pol_no_ext = compile_profile_policy({"execution": {"allow_external_images": False}})
+    # Missing image:// in catalog -> RunSettingError
+    with pytest.raises(RunSettingError, match="cannot resolve image"):
+        orch._validate_plan(
+            ExecutionPlan(
+                kind="single_run",
+                run_settings=rs_prod,
+                runtime_config=RuntimeConfig(topology="single_container", image=None),
+                payload={
+                    "mode": "strict",
+                    "resolved_image": {
+                        "image_resolved_ref": f"ghcr.io/acme/missing@{DIGEST_A}",
+                        "image_id": IMG_ID_A,
+                        "image_digest": DIGEST_A,
+                        "image_uri": "image://acme/fin/prod/missing",
+                        "attestation_verified": True,
+                    },
+                },
+            )
+        )
+    # Root user / bad image_id / untrusted attestation rejected even when runtime_config.image is None and catalog=None
+    orch_nocat = LocalDockerOrchestrator(work_dir=tmp_path / "orch_nc", catalog=None)
+    with pytest.raises(RunSettingError, match="root|user|image_id|attestation"):
+        orch_nocat._validate_plan(
+            ExecutionPlan(
+                kind="single_run",
+                run_settings=rs_prod,
+                runtime_config=RuntimeConfig(topology="single_container", image=None),
+                profile=pol_no_ext,
+                payload={
+                    "mode": "strict",
+                    "resolved_image": {
+                        "image_resolved_ref": "evil.example/x:latest",
+                        "image_id": "bad",
+                        "image_digest": DIGEST_A,
+                        "image_uri": "image://acme/fin/prod/ext/evil.example/x/latest",
+                        "user": "0:0",
+                        "attestation_kind": "none",
+                    },
+                },
+            )
+        )
+    # External image rejected by ProfilePolicy when runtime_config.image is None
+    ext_prod_uri = "image://acme/fin/prod/ext/docker.io/library/python/3.13"
+    write_image(
+        cat,
+        ext_prod_uri,
+        ImageManifest(
+            kind="base",
+            name="3.13",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref=f"docker.io/library/python@{DIGEST_A}"),
+            attestation=ImageAttestation(kind="mounted_source"),
+            uri=ext_prod_uri,
+            origin="ext",
+        ),
+    )
+    ext_m = read_image(cat, ext_prod_uri)
+    with pytest.raises(RunSettingError, match="external"):
+        orch._validate_plan(
+            ExecutionPlan(
+                kind="single_run",
+                run_settings=rs_prod,
+                runtime_config=RuntimeConfig(topology="single_container", image=None),
+                profile=pol_no_ext,
+                payload={
+                    "mode": "strict",
+                    "resolved_image": ResolvedImageContext(
+                        image_resolved_ref=f"docker.io/library/python@{DIGEST_A}",
+                        image_id=IMG_ID_A,
+                        image_uri=ext_m.uri,
+                        image_pinned_uri=ext_m.pinned_uri,
+                        image_yaml_sha256=ext_m.sha256,
+                        image_digest=DIGEST_A,
+                        image_source_kind="registry",
+                        attestation_verified=True,
+                    ).to_dict(),
+                },
+            )
+        )
+    # Valid own image with runtime_config.image=None succeeds when catalog allows HTTP (dev/lenient)
+    rs_dev = RunSettings(org="acme", domain="fin", env="dev", actor="alice")
+    orch._validate_plan(
+        ExecutionPlan(
+            kind="single_run",
+            run_settings=rs_dev,
+            runtime_config=RuntimeConfig(topology="single_container", image=None),
+            profile=pol_no_ext,
+            payload={
+                "mode": "lenient",
+                "resolved_image": ResolvedImageContext(
+                    image_resolved_ref=f"ghcr.io/acme/ok@{DIGEST_A}",
+                    image_id=IMG_ID_A,
+                    image_uri=own_m.uri,
+                    image_pinned_uri=own_m.pinned_uri,
+                    image_yaml_sha256=own_m.sha256,
+                    image_digest=DIGEST_A,
+                    image_source_kind="registry",
+                    attestation_verified=True,
+                ).to_dict(),
+            },
+        )
+    )
+
+    # MUST-FIX #2: _ProfileBoundBroker blocks auto_register BEFORE inner/catalog mutation + passes ambient_ok + mirrors
+    scope_dev = RunScope(run_id="r-r1", org="acme", domain="fin", env="dev", actor="alice")
+    auto_calls: list[dict[str, Any]] = []
+
+    def _spy_auto(self, catalog_arg, raw_ref, **kw):
+        auto_calls.append({"raw_ref": raw_ref, **kw})
+        return ext_m
+
+    monkeypatch.setattr(ImageResolver, "auto_register_external_image", _spy_auto)
+    pol_no_auto = compile_profile_policy(
+        {
+            "execution": {
+                "allow_external_images": True,
+                "image_auto_register": False,
+            },
+            "access": {"ambient_credentials_allowed": False},
+        }
+    )
+    g_no_auto, _, _ = (
+        StubBroker(["image://acme/fin/dev/ext/"], physical_schemes=frozenset())
+        .with_profile(pol_no_auto)
+        .authorize_container_image(scope_dev, "python:3.13", catalog=cat, env="dev", mode="lenient", auto_register=True)
+    )
+    assert not g_no_auto.granted and auto_calls == []
+
+    # Broker.authorize_container_image forwards ambient_credentials_allowed=False on raw OCI auto_register
+    pol_allow_auto_no_amb = compile_profile_policy(
+        {
+            "execution": {
+                "allow_external_images": True,
+                "image_auto_register": True,
+            },
+            "access": {"ambient_credentials_allowed": False},
+        }
+    )
+    StubBroker(["image://acme/fin/dev/ext/"], physical_schemes=frozenset()).with_profile(
+        pol_allow_auto_no_amb
+    ).authorize_container_image(scope_dev, "python:3.12", catalog=cat, env="dev", mode="lenient", auto_register=True)
+    assert len(auto_calls) == 1 and auto_calls[0]["ambient_credentials_allowed"] is False
+
+    # Custom inner broker overriding authorize_container_image: outer profile pre-checks raw OCI & mirrors
+    inner_hits: list[str] = []
+
+    class _CustomInner(StubBroker):
+        def authorize_container_image(self, ctx, image_ref, **kw):
+            inner_hits.append(image_ref)
+            return Grant("g1", image_ref, "pinned_read", "grant", "ok", None, "custom"), None, None
+
+    # Raw OCI ref with forbidden mirror blocked BEFORE custom inner runs
+    pol_no_mirror = compile_profile_policy({"execution": {"allowed_image_registries": ["ghcr.io/acme"]}})
+    g_c2, _, _ = (
+        _CustomInner([], physical_schemes=frozenset())
+        .with_profile(pol_no_mirror)
+        .authorize_container_image(scope_dev, f"ghcr.io/acme/app@{DIGEST_A}", catalog=cat, env="dev", mode="lenient")
+    )
+    assert not g_c2.granted and inner_hits == []
+    # Raw OCI ref allowed when both registry and mirror are allowed (also exercises manifest is None post-check)
+    pol_with_mirror = compile_profile_policy(
+        {"execution": {"allowed_image_registries": ["ghcr.io/acme", "mirror.local"]}}
+    )
+    g_c3, _, _ = (
+        _CustomInner([], physical_schemes=frozenset())
+        .with_profile(pol_with_mirror)
+        .authorize_container_image(
+            scope_dev, f"ghcr.io/acme/app@{DIGEST_A}", catalog=cat, env="dev", mode="lenient", auto_register=True
+        )
+    )
+    assert g_c3.granted and inner_hits == [f"ghcr.io/acme/app@{DIGEST_A}"]
+    # Nested _ProfileBoundBroker wrapping custom inner covers loop in _inner_overrides_authorize_container_image
+    g_c4, _, _ = (
+        _CustomInner([], physical_schemes=frozenset())
+        .with_profile(pol_with_mirror)
+        .with_profile(pol_with_mirror)
+        .authorize_container_image(scope_dev, f"ghcr.io/acme/app@{DIGEST_A}", catalog=None, env="dev", mode="lenient")
+    )
+    assert g_c4.granted
+
+    # MUST-FIX #4 & #5: DagRunExecutor normalizes settings["runtime"]="docker" & sweep resolves local_daemon/image.yaml
+    loc_uri = "image://acme/fin/dev/local-w"
+    write_image(
+        cat,
+        loc_uri,
+        ImageManifest(
+            kind="worker",
+            name="local-w",
+            image_id=IMG_ID_A,
+            source=ImageSource(kind="local_daemon", ref="local/w:v1"),
+            uri=loc_uri,
+        ),
+    )
+    loc_m1 = read_image(cat, loc_uri)
+    cp_uri = "code+pkg://acme/fin/dev/local-pkg"
+    cat.put(
+        f"{cp_uri}/code.yaml",
+        yaml.safe_dump(
+            {
+                "api_version": "provrun.code/v1",
+                "kind": "workflow",
+                "name": "local-pkg",
+                "source": {"repo": "code://acme/fin/dev/local-pkg", "commit": "a" * 40},
+                "runtime": {"container": {"image": loc_uri, "entrypoint": ["python3", "w.py"]}},
+            }
+        ).encode("utf-8"),
+    )
+    cat.commit(cp_uri, "seed code+pkg pointing at local_daemon image")
+    ev_store = SqliteStore(tmp_path / "r1_ev.db")
+    rdir = tmp_path / "r_loc"
+    rdir.mkdir()
+    rw = ev_store.open_run("run-20260101T000040Z-00000040", rdir)
+    spec_d = {"name": "s1", "backend": "workflow", "model": cp_uri, "prompt": "hi", "settings": {"runtime": "docker"}}
+    from provrun.code_pkg import read_code_pkg
+
+    cp_pin = read_code_pkg(cat, cp_uri, mode="lenient").pinned_uri
+    ev0 = EvidenceEvent(
+        run_id="run-20260101T000040Z-00000040",
+        seq=0,
+        time="2026-01-01T00:00:00Z",
+        type="run_created",
+        component="RunContext",
+        actor="alice",
+        data={
+            "org": "acme",
+            "domain": "fin",
+            "env": "dev",
+            "mode": "lenient",
+            "agent": "s1",
+            "spec": spec_d,
+            "runtime": "single_container",
+            "code_pin": cp_pin,
+            "image_uri": loc_m1.pinned_uri,
+            "image_yaml_sha256": loc_m1.sha256,
+            "container_image": IMG_ID_A,
+        },
+    ).line()
+    rw.append(ev0)
+    rw.append(
+        EvidenceEvent(
+            run_id="run-20260101T000040Z-00000040",
+            seq=1,
+            time="2026-01-01T00:00:01Z",
+            type="run_completed",
+            component="RunContext",
+            actor="alice",
+            data={"status": "completed"},
+            prev=sha256_bytes(ev0.encode()),
+        ).line()
+    )
+    rw.seal({"run_id": "run-20260101T000040Z-00000040", "status": "completed", "complete": True})
+    ag_spec = AgentSpec(name="s1", backend="workflow", model=cp_uri, prompt="hi", settings={"runtime": "docker"})
+    # Matches current local_daemon image.yaml revision
+    hit = _find_existing_cell_run(
+        ev_store,
+        agent_id="acme/fin/dev/s1",
+        spec_hash=spec_sha256(spec_d),
+        experiment=None,
+        app=None,
+        mode="lenient",
+        bundle_scheme=None,
+        parent_run=None,
+        prompt="hi",
+        expected_inputs=(),
+        catalog=cat,
+        agent_spec=ag_spec,
+        env="dev",
+        expected_runtime="single_container",
+    )
+    assert hit is not None
+    # Updating local_daemon image_id in image.yaml invalidates gap-fill even without pre-resolved image context
+    write_image(
+        cat,
+        loc_uri,
+        ImageManifest(
+            kind="worker",
+            name="local-w",
+            image_id="sha256:" + "f" * 64,
+            source=ImageSource(kind="local_daemon", ref="local/w:v2"),
+            uri=loc_uri,
+        ),
+    )
+    miss = _find_existing_cell_run(
+        ev_store,
+        agent_id="acme/fin/dev/s1",
+        spec_hash=spec_sha256(spec_d),
+        experiment=None,
+        app=None,
+        mode="lenient",
+        bundle_scheme=None,
+        parent_run=None,
+        prompt="hi",
+        expected_inputs=(),
+        catalog=cat,
+        agent_spec=ag_spec,
+        env="dev",
+        expected_runtime="single_container",
+    )
+    assert miss is None
+
+    # DagRunExecutor normalizes settings["runtime"]="docker" and avoids leaking eff_image_digest on local_daemon/inproc
+    seen_find_calls: list[dict[str, Any]] = []
+
+    def _spy_find(*a, **kw):
+        seen_find_calls.append(dict(kw))
+        return {"run_id": "run-20260101T000040Z-00000040"}
+
+    monkeypatch.setattr("provrun.sweep._find_existing_cell_run", _spy_find)
+    sw_spec = SweepSpec(
+        settings=rs_dev,
+        setups=(
+            SweepSetup(name="s_docker", backend="workflow", model=cp_uri, settings={"runtime": "docker"}),
+            SweepSetup(name="s_inproc", backend="workflow", model="workflow:x"),
+        ),
+        questions=(SweepQuestion(id="q1", prompt="hi"),),
+    )
+    loc_ctx = ResolvedImageContext(
+        image_resolved_ref=IMG_ID_A,
+        image_id=IMG_ID_A,
+        image_uri=loc_uri,
+        image_pinned_uri=loc_m1.pinned_uri,
+        image_yaml_sha256=loc_m1.sha256,
+        image_source_kind="local_daemon",
+    )
+    dag_exec = DagRunExecutor(
+        sw_spec,
+        catalog=cat,
+        runs_root=tmp_path / "runs",
+        store=ev_store,
+        skip_existing=True,
+        image_digest=DIGEST_A,
+        resolved_image=loc_ctx,
+    )
+    asyncio.run(dag_exec.execute())
+    assert len(seen_find_calls) == 2
+    by_rt = {c["expected_runtime"]: c for c in seen_find_calls}
+    assert by_rt["single_container"]["expected_image_digest"] is None
+    assert by_rt["single_container"]["expected_image_id"] == IMG_ID_A
+    assert by_rt[None]["expected_image_digest"] is None
+
+    # runtime_config.image does NOT leak into non-single_container setups opting out to bwrap
+    seen_find_calls.clear()
+    sw_optout = SweepSpec(
+        settings=rs_dev,
+        setups=(
+            SweepSetup(name="s_cont", backend="workflow", model="workflow:x", runtime="single_container"),
+            SweepSetup(name="s_bwrap", backend="workflow", model="workflow:x", runtime="bwrap"),
+        ),
+        questions=(SweepQuestion(id="q1", prompt="hi"),),
+    )
+    dag_optout = DagRunExecutor(
+        sw_optout,
+        catalog=cat,
+        runs_root=tmp_path / "runs_optout",
+        store=ev_store,
+        skip_existing=True,
+        runtime_config=RuntimeConfig(topology="single_container", image=f"ghcr.io/acme/w@{DIGEST_A}"),
+    )
+    asyncio.run(dag_optout.execute())
+    by_rt_opt = {c["expected_runtime"]: c for c in seen_find_calls}
+    assert by_rt_opt["single_container"]["expected_image_digest"] == DIGEST_A
+    assert by_rt_opt["bwrap"]["expected_image_digest"] is None
+
+    # MUST-FIX #6: host-only mirror ("mirror.local") with insecure_http=true is rejected by images register
+    rc_mir, _, err_mir = _run_cli(
+        [
+            "images",
+            "register",
+            "image://acme/fin/prod/w-mir",
+            "--from-registry",
+            f"ghcr.io/acme/w:v1@{DIGEST_A}",
+            "--mode",
+            "strict",
+            "--config",
+            str(cfg_path),
+        ],
+        capsys,
+    )
+    assert rc_mir == 1 and "mirror.local" in err_mir and "insecure_http" in err_mir
+
+
+def test_pr2_r2_adversarial_must_fix_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression tests for PR 2 Round 2 adversarial MUST-FIX findings (#1-#4)."""
+    import asyncio
+
+    from provcat import (
+        Catalog,
+        ImageAttestation,
+        ImageManifest,
+        ImageSource,
+        YamlConfig,
+        read_image,
+        write_image,
+    )
+    from provevi import SqliteStore, compile_profile_policy
+    from provrun.access import Grant, RunScope, StubBroker
+    from provrun.code_pkg import CodeManifest, CodeSource, ContainerRuntime
+    from provrun.docker_orchestrator import LocalDockerOrchestrator
+    from provrun.errors import RunSettingError
+    from provrun.executors import DagRunExecutor
+    from provrun.image_resolver import ImageResolver, ResolvedImageContext
+    from provrun.orchestrator import ExecutionPlan, RuntimeConfig
+    from provrun.runner import _preflight_container_image
+    from provrun.secrets import LocalEnvSecretsManager
+    from provrun.spec import RunSettings
+    from provrun.sweep import SweepQuestion, SweepSetup, SweepSpec
+
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_doc = {
+        "stores": {"local": {"driver": "file", "root": str(store_root), "versioned": True}},
+        "schemes": {
+            "image": {
+                "parts": ["org", "domain", "env"],
+                "rest": "path",
+                "target": "local:///i/{org}/{domain}/{env}/{path}",
+                "pass_selector": True,
+            },
+        },
+        "registries": {
+            "ghcr.io": {"mirrors": ["mirror.local"]},
+            "mirror.local": {"insecure_http": True},
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_doc, sort_keys=False), encoding="utf-8")
+    cat = Catalog.open(YamlConfig(cfg_path, writable=True))
+    scope_dev = RunScope(run_id="r-r2-d", org="acme", domain="fin", env="dev", actor="alice")
+    scope_prod = RunScope(run_id="r-r2-p", org="acme", domain="fin", env="prod", actor="alice")
+
+    # Seed one registered prod image pointing at ghcr.io (whose mirror is insecure_http=true)
+    prod_uri = "image://acme/fin/prod/w-mir"
+    write_image(
+        cat,
+        prod_uri,
+        ImageManifest(
+            kind="worker",
+            name="w-mir",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref=f"ghcr.io/acme/w@{DIGEST_A}"),
+            attestation=ImageAttestation(kind="mounted_source"),
+            uri=prod_uri,
+        ),
+    )
+    prod_m = read_image(cat, prod_uri)
+
+    # MUST-FIX #1 & #2: _ProfileBoundBroker with custom inner broker
+    sm = LocalEnvSecretsManager(environ={"REG_TOK": "u:p"})
+    inner_calls: list[str] = []
+
+    class _CustomAuthBroker(StubBroker):
+        def __init__(self, *, return_manifest: Any = None, with_lease: bool = False) -> None:
+            super().__init__([], physical_schemes=frozenset())
+            self._ret_m = return_manifest
+            self._with_lease = with_lease
+
+        def authorize_container_image(self, ctx, image_ref, **kw):
+            inner_calls.append(image_ref)
+            lease = sm.resolve("env:REG_TOK") if self._with_lease else None
+            return (
+                Grant(
+                    "g-c",
+                    image_ref,
+                    "pinned_read",
+                    "grant",
+                    "ok",
+                    None,
+                    "custom",
+                    lease_id=lease.lease_id if lease else None,
+                ),
+                self._ret_m,
+                lease,
+            )
+
+    # #2a: raw OCI ref with auto_register=True respects allow_external_images=False BEFORE calling inner
+    pol_allow_auto = compile_profile_policy({"execution": {"allow_external_images": True, "image_auto_register": True}})
+    pol_no_ext_auto = compile_profile_policy(
+        {"execution": {"allow_external_images": False, "image_auto_register": True}}
+    )
+    g2a, _, _ = (
+        _CustomAuthBroker()
+        .with_profile(pol_no_ext_auto)
+        .authorize_container_image(scope_dev, "python:3.13", catalog=cat, env="dev", mode="lenient", auto_register=True)
+    )
+    assert not g2a.granted and inner_calls == []
+
+    # #2b: raw OCI ref with auto_register=True matches allowed_images pattern via canonical URI
+    pol_allow_img_auto = compile_profile_policy(
+        {
+            "execution": {
+                "allow_external_images": True,
+                "image_auto_register": True,
+                "allowed_images": ["image://acme/fin/dev/ext/docker.io/**"],
+            }
+        }
+    )
+    g2b, _, _ = (
+        _CustomAuthBroker(return_manifest=None)
+        .with_profile(pol_allow_img_auto)
+        .authorize_container_image(scope_dev, "python:3.13", catalog=cat, env="dev", mode="lenient", auto_register=True)
+    )
+    assert g2b.granted and inner_calls == ["python:3.13"]
+
+    # #2c: image:// returning manifest=None from custom inner fails closed and revokes lease
+    g2c, m2c, l2c = (
+        _CustomAuthBroker(return_manifest=None, with_lease=True)
+        .with_profile(pol_allow_auto)
+        .authorize_container_image(scope_dev, prod_uri, catalog=cat, env="dev", mode="lenient", secrets_manager=sm)
+    )
+    assert not g2c.granted and m2c is None and l2c is None
+    assert "no manifest" in g2c.reason
+
+    # MUST-FIX #3: DagRunExecutor raises RunSettingError when explicit self.runtime conflicts with settings["runtime"]
+    rs_dev = RunSettings(org="acme", domain="fin", env="dev", actor="alice")
+    sw_conflict = SweepSpec(
+        settings=rs_dev,
+        setups=(SweepSetup(name="s_bad", backend="workflow", model="workflow:x", settings={"runtime": "none"}),),
+        questions=(SweepQuestion(id="q1", prompt="hi"),),
+    )
+    dag_conflict = DagRunExecutor(
+        sw_conflict,
+        catalog=cat,
+        runs_root=tmp_path / "runs_c",
+        store=SqliteStore(tmp_path / "c_ev.db"),
+        runtime="single_container",
+    )
+    with pytest.raises(RunSettingError, match="conflicts with settings\\['runtime'\\]"):
+        asyncio.run(dag_conflict.execute())
+
+    # MUST-FIX #4: runtime insecure_http=true on mirror host ("mirror.local") rejected outside dev/lenient everywhere
+    cm_mir = CodeManifest(
+        kind="workflow",
+        name="mir-wf",
+        source=CodeSource(repo="code://acme/fin/prod/mir-wf", commit="a" * 40),
+        container=ContainerRuntime(image=prod_m.pinned_uri, entrypoint=("python3", "w.py")),
+    )
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        _preflight_container_image(cat, cm_mir, mode="strict", org="acme", env="prod", profile=None)
+
+    g4a, _, _ = StubBroker([prod_m.pinned_uri], physical_schemes=frozenset()).authorize_container_image(
+        scope_prod, prod_m.pinned_uri, catalog=cat, env="prod", mode="strict"
+    )
+    assert not g4a.granted and "mirror.local" in g4a.reason and "insecure_http" in g4a.reason
+
+    g4b, _, _ = StubBroker([], physical_schemes=frozenset()).authorize_container_image(
+        scope_prod, f"ghcr.io/acme/w@{DIGEST_A}", catalog=cat, env="prod", mode="strict"
+    )
+    assert not g4b.granted and "mirror.local" in g4b.reason and "insecure_http" in g4b.reason
+
+    # Post-auto-register mirror insecure_http check in Broker.authorize_container_image
+    with monkeypatch.context() as mp:
+        mp.setattr(ImageResolver, "auto_register_external_image", lambda *a, **kw: prod_m)
+        pol_strict_auto = compile_profile_policy(
+            {"execution": {"allow_external_images": True, "image_auto_register": True}}
+        )
+        g4c, _, _ = (
+            StubBroker(["image://acme/fin/prod/ext/"], physical_schemes=frozenset())
+            .with_profile(pol_strict_auto)
+            .authorize_container_image(
+                scope_prod,
+                f"docker.io/library/python@{DIGEST_A}",
+                catalog=cat,
+                env="prod",
+                mode="strict",
+                auto_register=True,
+            )
+        )
+        assert not g4c.granted and "mirror.local" in g4c.reason and "insecure_http" in g4c.reason
+
+    orch = LocalDockerOrchestrator(work_dir=tmp_path / "orch_m", catalog=cat)
+    rs_prod = RunSettings(org="acme", domain="fin", env="prod", actor="alice")
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        orch._validate_plan(
+            ExecutionPlan(
+                kind="single_run",
+                run_settings=rs_prod,
+                runtime_config=RuntimeConfig(topology="single_container", image=prod_m.pinned_uri),
+                payload={"mode": "strict"},
+            )
+        )
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        orch._validate_plan(
+            ExecutionPlan(
+                kind="single_run",
+                run_settings=rs_prod,
+                runtime_config=RuntimeConfig(topology="single_container", image=prod_m.pinned_uri),
+                payload={
+                    "mode": "strict",
+                    "resolved_image": ResolvedImageContext(
+                        image_resolved_ref=f"ghcr.io/acme/w@{DIGEST_A}",
+                        image_id=IMG_ID_A,
+                        image_uri=prod_m.uri,
+                        image_pinned_uri=prod_m.pinned_uri,
+                        image_yaml_sha256=prod_m.sha256,
+                        image_digest=DIGEST_A,
+                        image_source_kind="registry",
+                        attestation_verified=True,
+                    ).to_dict(),
+                },
+            )
+        )
+
+    resolver = ImageResolver()
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        resolver.ensure_image(
+            Grant("g-ok", prod_m.pinned_uri, "pinned_read", "grant", "ok", None, "test"),
+            prod_m,
+            None,
+            catalog=cat,
+            mode="strict",
+            env="prod",
+            tenant="acme",
+        )
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        resolver.auto_register_external_image(
+            cat, f"ghcr.io/acme/w@{DIGEST_A}", org="acme", domain="fin", env="prod", mode="strict"
+        )
+
+
+def test_pr2_r3_adversarial_must_fix_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression tests for PR 2 Round 3 adversarial MUST-FIX findings (#1-#3)."""
+    import asyncio
+
+    from provcat import (
+        Catalog,
+        ImageAttestation,
+        ImageManifest,
+        ImageSource,
+        YamlConfig,
+        read_image,
+        write_image,
+    )
+    from provrun.access import Grant, RunScope, StubBroker, _ProfileBoundBroker
+    from provrun.backends.workflow import WorkflowBackend
+    from provrun.code_pkg import CodeManifest, CodeSource, ContainerRuntime
+    from provrun.docker_orchestrator import LocalDockerOrchestrator, run_container_worker
+    from provrun.errors import RunSettingError
+    from provrun.image_resolver import ImageResolver, ResolvedImageContext
+    from provrun.orchestrator import ExecutionPlan, RuntimeConfig
+    from provrun.runner import _preflight_container_image, run_agent
+    from provrun.spec import AgentSpec, RunSettings
+
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_doc = {
+        "stores": {"local": {"driver": "file", "root": str(store_root), "versioned": True}},
+        "schemes": {
+            "image": {
+                "parts": ["org", "domain", "env"],
+                "rest": "path",
+                "target": "local:///i/{org}/{domain}/{env}/{path}",
+                "pass_selector": True,
+            },
+            "code+pkg": {
+                "parts": ["org", "domain", "env", "name"],
+                "rest": "path",
+                "target": "local:///c/{org}/{domain}/{env}/{name}/{path}",
+                "pass_selector": True,
+            },
+            "code": {
+                "parts": ["org", "domain", "env", "name"],
+                "rest": "path",
+                "target": "local:///src/{org}/{domain}/{env}/{name}/{path}",
+                "pass_selector": True,
+            },
+        },
+        "registries": {
+            "ghcr.io": {"mirrors": ["mirror.local"]},
+            "mirror.local": {"insecure_http": True},
+            "insecure.local": {"insecure_http": True},
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_doc, sort_keys=False), encoding="utf-8")
+    cat = Catalog.open(YamlConfig(cfg_path, writable=True))
+
+    # Seed dev image + code+pkg + source repo for R3 #1 (default StubBroker + selectorless image://)
+    dev_img_uri = "image://acme/fin/dev/ok-w"
+    write_image(
+        cat,
+        dev_img_uri,
+        ImageManifest(
+            kind="worker",
+            name="ok-w",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref=f"docker.io/acme/ok@{DIGEST_A}"),
+            attestation=ImageAttestation(kind="mounted_source"),
+            uri=dev_img_uri,
+        ),
+    )
+    cat.put("code://acme/fin/dev/ok-src/w.py", b"print('ok')\n")
+    src_commit = cat.commit("code://acme/fin/dev/ok-src", "seed source").selector.value
+    cp_dev_uri = "code+pkg://acme/fin/dev/ok-pkg"
+    cat.put(
+        f"{cp_dev_uri}/code.yaml",
+        yaml.safe_dump(
+            {
+                "api_version": "provrun.code/v1",
+                "kind": "workflow",
+                "name": "ok-pkg",
+                "source": {"repo": "code://acme/fin/dev/ok-src", "commit": src_commit},
+                "runtime": {"container": {"image": dev_img_uri, "entrypoint": ["python3", "w.py"]}},
+            }
+        ).encode("utf-8"),
+    )
+    cat.commit(cp_dev_uri, "seed ok-pkg")
+
+    # MUST-FIX #1: default StubBroker grants selectorless image:// without failing on ?at=commit:
+    auth_grants: list[tuple[str, bool]] = []
+    orig_auth = StubBroker.authorize_container_image
+
+    def _spy_stub_auth(self, ctx, image_ref, **kw):
+        res = orig_auth(self, ctx, image_ref, **kw)
+        auth_grants.append((image_ref, res[0].granted))
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(StubBroker, "authorize_container_image", _spy_stub_auth)
+        mp.setattr(
+            ImageResolver,
+            "ensure_image",
+            lambda self, grant, manifest, lease, **kw: (
+                (_ for _ in ()).throw(RuntimeError("stop-after-auth"))
+                if grant.granted
+                else (_ for _ in ()).throw(AssertionError(f"unexpected deny: {grant.reason}"))
+            ),
+        )
+        res1 = asyncio.run(
+            run_agent(
+                AgentSpec(name="w", backend="workflow", model=cp_dev_uri, prompt="hi"),
+                catalog=cat,
+                runs_root=tmp_path / "runs1",
+                org="acme",
+                domain="fin",
+                env="dev",
+                actor="alice",
+                mode="lenient",
+                runtime="single_container",
+                backend=WorkflowBackend(),
+            )
+        )
+    assert res1.status == "failed" and auth_grants == [(dev_img_uri, True)]
+
+    # MUST-FIX #2: raw OCI insecure_http (direct and via mirror) rejected in prod/strict everywhere
+    prod_img_uri = "image://acme/fin/prod/mir-w"
+    write_image(
+        cat,
+        prod_img_uri,
+        ImageManifest(
+            kind="worker",
+            name="mir-w",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref=f"ghcr.io/acme/w@{DIGEST_A}"),
+            attestation=ImageAttestation(kind="mounted_source"),
+            uri=prod_img_uri,
+        ),
+    )
+    prod_m = read_image(cat, prod_img_uri)
+
+    cm_raw_insec = CodeManifest(
+        kind="workflow",
+        name="raw-insec",
+        source=CodeSource(repo="code://acme/fin/dev/ok-src", commit=src_commit),
+        container=ContainerRuntime(image=f"insecure.local/acme/w@{DIGEST_A}", entrypoint=("python3", "w.py")),
+    )
+    cm_raw_mir = CodeManifest(
+        kind="workflow",
+        name="raw-mir",
+        source=CodeSource(repo="code://acme/fin/dev/ok-src", commit=src_commit),
+        container=ContainerRuntime(image=f"ghcr.io/acme/w@{DIGEST_A}", entrypoint=("python3", "w.py")),
+    )
+    with pytest.raises(RunSettingError, match="insecure\\.local.*insecure_http"):
+        _preflight_container_image(cat, cm_raw_insec, mode="strict", org="acme", env="prod", profile=None)
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        _preflight_container_image(cat, cm_raw_mir, mode="strict", org="acme", env="prod", profile=None)
+
+    # run_agent with profile=None rejects raw OCI and cataloged image with insecure mirror in prod/strict
+    cp_prod_raw = "code+pkg://acme/fin/prod/raw-insec-pkg"
+    cat.put(
+        f"{cp_prod_raw}/code.yaml",
+        yaml.safe_dump(
+            {
+                "api_version": "provrun.code/v1",
+                "kind": "workflow",
+                "name": "raw-insec-pkg",
+                "source": {"repo": "code://acme/fin/dev/ok-src", "commit": src_commit},
+                "runtime": {
+                    "container": {"image": f"insecure.local/acme/w@{DIGEST_A}", "entrypoint": ["python3", "w.py"]}
+                },
+            }
+        ).encode("utf-8"),
+    )
+    cp_prod_raw_pin = f"{cp_prod_raw}?at=commit:{cat.commit(cp_prod_raw, 'seed raw-insec-pkg').selector.value}"
+    with pytest.raises(RunSettingError, match="insecure\\.local.*insecure_http"):
+        asyncio.run(
+            run_agent(
+                AgentSpec(name="w", backend="workflow", model=cp_prod_raw_pin, prompt="hi"),
+                catalog=cat,
+                runs_root=tmp_path / "runs2",
+                org="acme",
+                domain="fin",
+                env="prod",
+                actor="alice",
+                mode="strict",
+                runtime="single_container",
+                backend=WorkflowBackend(),
+            )
+        )
+    cp_prod_mir = "code+pkg://acme/fin/prod/mir-img-pkg"
+    cat.put(
+        f"{cp_prod_mir}/code.yaml",
+        yaml.safe_dump(
+            {
+                "api_version": "provrun.code/v1",
+                "kind": "workflow",
+                "name": "mir-img-pkg",
+                "source": {"repo": "code://acme/fin/dev/ok-src", "commit": src_commit},
+                "runtime": {"container": {"image": prod_m.pinned_uri, "entrypoint": ["python3", "w.py"]}},
+            }
+        ).encode("utf-8"),
+    )
+    cp_prod_mir_pin = f"{cp_prod_mir}?at=commit:{cat.commit(cp_prod_mir, 'seed mir-img-pkg').selector.value}"
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        asyncio.run(
+            run_agent(
+                AgentSpec(name="w", backend="workflow", model=cp_prod_mir_pin, prompt="hi"),
+                catalog=cat,
+                runs_root=tmp_path / "runs3",
+                org="acme",
+                domain="fin",
+                env="prod",
+                actor="alice",
+                mode="strict",
+                runtime="single_container",
+                backend=WorkflowBackend(),
+            )
+        )
+
+    # LocalDockerOrchestrator._validate_plan rejects raw OCI insecure_http (direct & via resolved_image)
+    orch = LocalDockerOrchestrator(work_dir=tmp_path / "orch_r3", catalog=cat)
+    rs_prod = RunSettings(org="acme", domain="fin", env="prod", actor="alice")
+    with pytest.raises(RunSettingError, match="insecure\\.local.*insecure_http"):
+        orch._validate_plan(
+            ExecutionPlan(
+                kind="single_run",
+                run_settings=rs_prod,
+                runtime_config=RuntimeConfig(topology="single_container", image=f"insecure.local/acme/w@{DIGEST_A}"),
+                payload={"mode": "strict"},
+            )
+        )
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        orch._validate_plan(
+            ExecutionPlan(
+                kind="single_run",
+                run_settings=rs_prod,
+                runtime_config=RuntimeConfig(topology="single_container", image=f"ghcr.io/acme/w@{DIGEST_A}"),
+                payload={
+                    "mode": "strict",
+                    "resolved_image": ResolvedImageContext(
+                        image_resolved_ref=f"ghcr.io/acme/w@{DIGEST_A}",
+                        image_id=IMG_ID_A,
+                        image_digest=DIGEST_A,
+                        image_source_kind="registry",
+                        attestation_verified=True,
+                    ).to_dict(),
+                },
+            )
+        )
+
+    # ImageResolver.ensure_image legacy raw OCI path rejects insecure mirror
+    with pytest.raises(RunSettingError, match="mirror\\.local.*insecure_http"):
+        ImageResolver().ensure_image(
+            Grant("g-ok", f"ghcr.io/acme/w@{DIGEST_A}", "pinned_read", "grant", "ok", None, "test"),
+            None,
+            None,
+            catalog=cat,
+            env="prod",
+            mode="strict",
+            raw_image_ref=f"ghcr.io/acme/w@{DIGEST_A}",
+            tenant="acme",
+        )
+
+    # run_container_worker raw OCI ambient_ok=True branch rejects insecure_http in prod/strict
+    from types import SimpleNamespace
+
+    scope_prod = RunScope(run_id="r-r3-p", org="acme", domain="fin", env="prod", actor="alice")
+    dummy_run = SimpleNamespace(
+        input_dir=tmp_path / "in",
+        output_dir=tmp_path / "out",
+        scratch_dir=tmp_path / "sc",
+        skills_dir=None,
+    )
+    with pytest.raises(RunSettingError, match="insecure\\.local.*insecure_http"):
+        asyncio.run(
+            run_container_worker(
+                scope_prod,  # type: ignore[arg-type]
+                dummy_run,  # type: ignore[arg-type]
+                SimpleNamespace(),  # type: ignore[arg-type]
+                manifest=cm_raw_insec,
+                code_dir=tmp_path,
+                mode="strict",
+                catalog=cat,
+                env_name="prod",
+                profile=None,
+            )
+        )
+
+    # _ProfileBoundBroker(profile=None) with custom inner still enforces fail-closed image:// and insecure_http
+    class _CustomNoneBroker(StubBroker):
+        def __init__(self, ret_m: Any = None) -> None:
+            super().__init__([], physical_schemes=frozenset())
+            self._ret_m = ret_m
+
+        def authorize_container_image(self, ctx, image_ref, **kw):
+            return Grant("g-cn", image_ref, "pinned_read", "grant", "ok", None, "custom"), self._ret_m, None
+
+    g_nil_m, _, _ = _ProfileBoundBroker(inner=_CustomNoneBroker(None), profile=None).authorize_container_image(
+        scope_prod, prod_m.pinned_uri, catalog=cat, env="prod", mode="strict"
+    )
+    assert not g_nil_m.granted and "no manifest" in g_nil_m.reason
+    g_mir_m, _, _ = _ProfileBoundBroker(inner=_CustomNoneBroker(prod_m), profile=None).authorize_container_image(
+        scope_prod, prod_m.pinned_uri, catalog=cat, env="prod", mode="strict"
+    )
+    assert not g_mir_m.granted and "mirror.local" in g_mir_m.reason
+    g_raw_m, _, _ = _ProfileBoundBroker(inner=_CustomNoneBroker(None), profile=None).authorize_container_image(
+        scope_prod, f"insecure.local/acme/w@{DIGEST_A}", catalog=cat, env="prod", mode="strict"
+    )
+    assert not g_raw_m.granted and "insecure.local" in g_raw_m.reason
+
+    # Cover custom inner deny passthrough, duplicate mirror host skip, and empty registry username config
+    class _DenyInner(StubBroker):
+        def authorize_container_image(self, ctx, image_ref, **kw):
+            return Grant("g-d", image_ref, "pinned_read", "deny", "inner-denied", None, "custom"), None, None
+
+    g_in_d, _, _ = _ProfileBoundBroker(
+        inner=_DenyInner([], physical_schemes=frozenset()), profile=None
+    ).authorize_container_image(scope_prod, f"docker.io/acme/w@{DIGEST_A}", catalog=cat, env="prod", mode="strict")
+    assert not g_in_d.granted and g_in_d.reason == "inner-denied"
+    from provrun.image_resolver import _check_registry_and_mirrors_http_policy, _resolve_registry_username
+
+    _check_registry_and_mirrors_http_policy(
+        cat, "docker.io", ["docker.io/acme/a", "docker.io/acme/b"], tenant="acme", env="prod", mode="strict"
+    )
+    assert _resolve_registry_username({}, None) is None

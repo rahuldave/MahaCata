@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -25,6 +26,7 @@ from provcat import (
     IMAGE_ATTESTATION_KINDS,
     IMAGE_KINDS,
     Catalog,
+    ConfigError,
     ImageAttestation,
     ImageLineage,
     ImageManifest,
@@ -52,6 +54,7 @@ from .image_resolver import (
     ResolvedImageContext,
     _docker_inspect_json,
     _isolated_docker_inspect_env,
+    _resolve_registry_username,
     _resolve_remote_digest_via_docker,
     _safe_registry_config,
     _sanitized_host_env,
@@ -118,8 +121,11 @@ def _resolve_registry_digest(
             if sm is None:  # pragma: no cover - guarded by default_secrets_manager above
                 raise RunSettingError(f"SecretsManager required to resolve credential_ref {eff_cred_ref!r}")
             lease = sm.resolve(eff_cred_ref)
-            default_user = reg_cfg.get("username") if isinstance(reg_cfg.get("username"), str) else None
+            default_user = _resolve_registry_username(reg_cfg, sm)
             creds = extract_credentials_from_lease(lease, default_username=default_user, registry_host=reg_host)
+        if creds is None and ambient_ok:
+            env_map = _sanitized_host_env(None, ambient_credentials_allowed=True)
+            return _resolve_remote_digest_via_docker(binary, raw_ref, env=env_map)
         with ephemeral_docker_config(
             registry_host=reg_host if creds else None,
             credentials=creds,
@@ -213,6 +219,12 @@ def _preflight_profile_for_image(
             if isinstance(cfg_m, str) and cfg_m.strip() and cfg_m.strip() not in all_raw:
                 all_raw.append(cfg_m.strip())
         mapped_mirrors = tuple(dict.fromkeys(map_ref_to_mirror(ref, m, digest=digest) for m in all_raw))
+        checked_hosts = {reg_host}
+        for mapped_m in mapped_mirrors:
+            m_host = resolve_registry_host(mapped_m)
+            if m_host not in checked_hosts:
+                checked_hosts.add(m_host)
+                _check_registry_http_policy(catalog, m_host, org=org, env=env, mode=mode)
         base_no_tag = _strip_tag_and_digest(ref)
         resolved_ref = f"{base_no_tag}@{digest}" if digest else ref
     if policy is None:
@@ -286,7 +298,23 @@ def _cmd_images_list(args: argparse.Namespace) -> int:
     )
     items: list[dict[str, Any]] = []
     for uri in uris:
-        manifest = read_image(catalog, uri, mode="lenient")
+        try:
+            manifest = read_image(catalog, uri, mode="lenient")
+        except ConfigError as exc:
+            if not args.source_kind:
+                items.append(
+                    {
+                        "uri": uri,
+                        "valid": False,
+                        "error": str(exc),
+                        "origin": "",
+                        "kind": "",
+                        "digest": None,
+                        "image_id": None,
+                        "source": {"kind": "invalid"},
+                    }
+                )
+            continue
         if args.source_kind and manifest.source.kind != args.source_kind:
             continue
         items.append(_image_summary_dict(manifest))
@@ -294,6 +322,9 @@ def _cmd_images_list(args: argparse.Namespace) -> int:
         print(json.dumps({"images": items, "count": len(items)}, indent=2))
     else:
         for item in items:
+            if item.get("valid") is False:
+                print(f"{item['uri']}  ERROR={item['error']}", file=sys.stderr)
+                continue
             pin_ref = item["digest"] or item["image_id"] or "-"
             short_pin = pin_ref[:19] if pin_ref.startswith("sha256:") else pin_ref
             print(
@@ -390,7 +421,10 @@ def _cmd_images_register(args: argparse.Namespace) -> int:
             env=parsed_uri.env,
             mode=eff_mode,
         )
-        image_id, local_digest = _inspect_local_daemon_image(local_ref)
+        image_id, local_digest = _inspect_local_daemon_image(
+            local_ref,
+            ambient_credentials_allowed=(policy_obj.ambient_credentials_allowed if policy_obj is not None else True),
+        )
         manifest = ImageManifest(
             kind=eff_kind,
             name=parsed_uri.name,
@@ -409,6 +443,26 @@ def _cmd_images_register(args: argparse.Namespace) -> int:
         raw_ref = _validate_oci_image_ref(args.from_registry, field_name="--from-registry")
         clean_ref, pinned_digest = _extract_pinned_digest(raw_ref)
         reg_host = resolve_registry_host(clean_ref)
+        pre_source = ImageSource(
+            kind="registry",
+            ref=clean_ref,
+            registry=reg_host,
+            mirrors=tuple(args.mirror or ()),
+            credential_ref=args.credential_ref,
+        )
+        ImageManifest(
+            kind=eff_kind,
+            name=parsed_uri.name,
+            description=args.description or "",
+            digest=pinned_digest,
+            user=eff_user,
+            wire_protocol=args.wire_protocol,
+            source=pre_source,
+            lineage=lineage,
+            attestation=attestation,
+            uri=parsed_uri.folder_uri,
+            origin=parsed_uri.origin,
+        )
         _preflight_profile_for_image(
             catalog,
             policy_obj,
@@ -438,13 +492,7 @@ def _cmd_images_register(args: argparse.Namespace) -> int:
             digest=digest,
             user=eff_user,
             wire_protocol=args.wire_protocol,
-            source=ImageSource(
-                kind="registry",
-                ref=clean_ref,
-                registry=reg_host,
-                mirrors=tuple(args.mirror or ()),
-                credential_ref=args.credential_ref,
-            ),
+            source=pre_source,
             lineage=lineage,
             attestation=attestation,
             uri=parsed_uri.folder_uri,
@@ -458,6 +506,7 @@ def _cmd_images_register(args: argparse.Namespace) -> int:
         manifest,
         message=args.message,
         mode=eff_mode,
+        policy=policy_obj,
     )
     out = {
         "uri": parsed_uri.folder_uri,
@@ -495,6 +544,31 @@ def _cmd_images_import(args: argparse.Namespace) -> int:
         else None
     )
     clean_ref, pinned_digest = _extract_pinned_digest(raw_ref)
+    reg_host = parsed_uri.registry or resolve_registry_host(clean_ref)
+    pre_source = ImageSource(
+        kind="registry",
+        ref=clean_ref,
+        registry=reg_host,
+        mirrors=tuple(args.mirror or ()),
+        credential_ref=args.credential_ref,
+    )
+    pre_att = ImageAttestation(
+        kind=args.attestation,
+        issuer=args.issuer,
+        subject=args.subject,
+        sbom_uri=args.sbom_uri,
+    )
+    ImageManifest(
+        kind=args.kind,
+        name=parsed_uri.name,
+        description=args.description or "",
+        digest=pinned_digest,
+        user=eff_user,
+        source=pre_source,
+        attestation=pre_att,
+        uri=parsed_uri.folder_uri,
+        origin="ext",
+    )
     _preflight_profile_for_image(
         catalog,
         policy_obj,
@@ -517,26 +591,14 @@ def _cmd_images_import(args: argparse.Namespace) -> int:
         credential_ref=args.credential_ref,
         policy=policy_obj,
     )
-    reg_host = parsed_uri.registry or resolve_registry_host(clean_ref)
     manifest = ImageManifest(
         kind=args.kind,
         name=parsed_uri.name,
         description=args.description or "",
         digest=digest,
         user=eff_user,
-        source=ImageSource(
-            kind="registry",
-            ref=clean_ref,
-            registry=reg_host,
-            mirrors=tuple(args.mirror or ()),
-            credential_ref=args.credential_ref,
-        ),
-        attestation=ImageAttestation(
-            kind=args.attestation,
-            issuer=args.issuer,
-            subject=args.subject,
-            sbom_uri=args.sbom_uri,
-        ),
+        source=pre_source,
+        attestation=pre_att,
         uri=parsed_uri.folder_uri,
         origin="ext",
     )
@@ -547,6 +609,7 @@ def _cmd_images_import(args: argparse.Namespace) -> int:
         manifest,
         message=args.message or f"import external image {raw_ref}",
         mode=eff_mode,
+        policy=policy_obj,
     )
     out = {
         "raw_ref": raw_ref,
@@ -565,14 +628,17 @@ def _cmd_images_import(args: argparse.Namespace) -> int:
 def _cmd_images_refresh(args: argparse.Namespace) -> int:
     """Handle ``provr images refresh <image-uri>``."""
     parsed_uri = validate_image_uri(args.uri)
+    if parsed_uri.selector is not None:
+        raise RunSettingError(f"provr images refresh requires a selectorless image:// URI, got {args.uri!r}")
     eff_mode = evidence_mode(parsed_uri.env, args.mode)
     catalog = Catalog.open(args.config, tenant=args.tenant)
-    existing = read_image(catalog, parsed_uri.folder_uri, mode=eff_mode)
     policy_obj = (
         compile_profile_policy(read_profile_chain(catalog, args.profile_pin), profile_pin=args.profile_pin)
         if args.profile_pin
         else None
     )
+    existing = read_image(catalog, parsed_uri.folder_uri, mode=eff_mode)
+    _validate_non_root_user(existing.user)
     _check_optional_profile(catalog, policy_obj, existing, org=parsed_uri.org, env=parsed_uri.env, mode=eff_mode)
 
     if existing.source.kind == "local_daemon":
@@ -580,10 +646,19 @@ def _cmd_images_refresh(args: argparse.Namespace) -> int:
             raise RunSettingError(
                 f"non-dev/strict mode forbids refreshing local_daemon image {parsed_uri.folder_uri!r}"
             )
-        new_id, new_digest = _inspect_local_daemon_image(existing.source.ref)
+        new_id, new_digest = _inspect_local_daemon_image(
+            existing.source.ref,
+            ambient_credentials_allowed=(policy_obj.ambient_credentials_allowed if policy_obj is not None else True),
+        )
         changed = (new_id != existing.image_id) or (new_digest is not None and new_digest != existing.digest)
         updated = replace(existing, image_id=new_id, digest=new_digest or existing.digest)
     else:
+        last_seg = existing.source.ref.split("@", 1)[0].rsplit("/", 1)[-1]
+        if existing.name == "_digest" or ":" not in last_seg:
+            raise RunSettingError(
+                f"cannot refresh digest-only untagged image {parsed_uri.folder_uri!r} "
+                f"(source.ref={existing.source.ref!r}); register or import a tagged ref instead"
+            )
         _preflight_profile_for_image(
             catalog,
             policy_obj,
@@ -632,6 +707,7 @@ def _cmd_images_refresh(args: argparse.Namespace) -> int:
         updated,
         message=args.message or f"refresh image {parsed_uri.folder_uri}",
         mode=eff_mode,
+        policy=policy_obj,
     )
     out = {
         "uri": existing.uri,
@@ -791,9 +867,15 @@ def _resolve_code_manifest_for_host(
     if code_dir is not None:
         cdir_yaml = Path(code_dir).expanduser().resolve() / "code.yaml"
         if cdir_yaml.is_file():
+            import hashlib
+
             from provevi.telemetry import load_yaml
 
-            return parse_code_manifest(load_yaml(cdir_yaml.read_text(encoding="utf-8")))
+            raw_bytes = cdir_yaml.read_bytes()
+            return parse_code_manifest(
+                load_yaml(raw_bytes.decode("utf-8")),
+                sha256=hashlib.sha256(raw_bytes).hexdigest(),
+            )
     return None
 
 

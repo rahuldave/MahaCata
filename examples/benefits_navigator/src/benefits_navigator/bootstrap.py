@@ -332,6 +332,7 @@ def bootstrap_workspace(
     container_image: str | None = None,  # Optional image:// URI or raw OCI ref for single_container runs
     image_digest: str | None = None,  # Optional sha256:<64-hex> digest when registering a cataloged image:// URI
     image_source_ref: str = "ghcr.io/acme/benefits-navigator-worker:v1",  # Registry ref for cataloged image://
+    image_id: str | None = None,  # Optional local Docker daemon image ID (sha256:...) for lenient local_daemon mode
     allow_unpinned_container: bool = False,  # Permit mutable :tag / local_daemon images for lenient testing only
     clinic_mcp_url: str = DEFAULT_CLINIC_MCP_URL,  # Upstream HTTP JSON-RPC URL for mcp://.../provider-lookup
 ) -> WorkspacePaths:  # Paths and pinned catalog URIs for the bootstrapped staging workspace
@@ -474,7 +475,7 @@ def bootstrap_workspace(
                 kind="worker",
                 name=parsed_img.name,
                 description="Benefits Navigator local daemon worker image",
-                image_id="sha256:" + "0" * 64,
+                image_id=image_id or ("sha256:" + "0" * 64),
                 user="1000:1000",
                 wire_protocol="provrun-worker-v1",
                 source=ImageSource(
@@ -779,6 +780,21 @@ def main(argv: list[str] | None = None) -> int:  # Process exit code (0 on succe
         help="Optional OCI image reference for code.yaml (strict staging requires @sha256:... unless overridden).",
     )
     parser.add_argument(
+        "--image-digest",
+        default=None,
+        help="Optional sha256:<64-hex> digest when registering a cataloged image:// URI.",
+    )
+    parser.add_argument(
+        "--image-source-ref",
+        default="ghcr.io/acme/benefits-navigator-worker:v1",
+        help="Registry OCI reference when registering a cataloged image:// URI.",
+    )
+    parser.add_argument(
+        "--image-id",
+        default=None,
+        help="Optional local Docker daemon image ID (sha256:...) for lenient local_daemon mode.",
+    )
+    parser.add_argument(
         "--allow-unpinned-container",
         action="store_true",
         help="Allow a mutable :tag container image in code.yaml for lenient --runtime docker testing.",
@@ -792,6 +808,9 @@ def main(argv: list[str] | None = None) -> int:  # Process exit code (0 on succe
     paths = bootstrap_workspace(
         args.dir,
         container_image=args.container_image,
+        image_digest=args.image_digest,
+        image_source_ref=args.image_source_ref,
+        image_id=args.image_id,
         allow_unpinned_container=args.allow_unpinned_container,
         clinic_mcp_url=args.clinic_mcp_url,
     )

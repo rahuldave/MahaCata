@@ -94,6 +94,7 @@ def test_provcat_registers_its_hooks():
     names = {ep.name: ep.value for ep in entry_points(group=hooks.GROUP)}
     assert names["provcat.log"] == "provcat.hooks:log"
     assert names["provcat.logical_only"] == "provcat.hooks:logical_only"
+    assert names["provcat.image_basic_gate"] == "provcat.hooks:image_basic_gate"
 
 
 def test_no_file_and_no_app_means_no_hooks(tmp_path, data):
