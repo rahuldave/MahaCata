@@ -357,6 +357,7 @@ class Broker(ABC):
         credential_ref: str | None = None,  # Optional credential_ref resolved via secrets_manager
         resolved_model_id: str | None = None,  # Optional resolved backend model ID for model:// manifests
         pinned_model_uri: str | None = None,  # Optional pinned model:// URI returned by ModelResolver
+        extra_model_ids: Sequence[str] = (),  # Optional additional provider-prefixed IDs to check
     ) -> tuple[Grant, SecretLease | None]:  # (Grant, optional SecretLease when credential_ref was leased)
         """Authorize a model, optional backend, and optional credential_ref before invoking it."""
         uri = model_ref if "://" in model_ref else f"model-id://{model_ref}"
@@ -369,7 +370,10 @@ class Broker(ABC):
                 if backend is not None:
                     self.active_profile.check_backend(backend)
                 self.active_profile.check_model(
-                    model_ref, resolved_model_id=resolved_model_id, pinned_model_uri=pinned_model_uri
+                    model_ref,
+                    resolved_model_id=resolved_model_id,
+                    pinned_model_uri=pinned_model_uri,
+                    extra_model_ids=extra_model_ids,
                 )
             except ProveviError as exc:
                 return Grant(f"grant-{secrets.token_hex(6)}", uri, "pinned_read", "deny", str(exc), None, policy), None
@@ -1152,6 +1156,7 @@ class ResourceBroker(Broker):
         credential_ref: str | None = None,  # Optional credential_ref resolved via host SecretsManager
         resolved_model_id: str | None = None,  # Optional resolved backend model ID for model:// manifests
         pinned_model_uri: str | None = None,  # Optional pinned model:// URI returned by ModelResolver
+        extra_model_ids: Sequence[str] = (),  # Optional additional provider-prefixed IDs to check
     ) -> tuple[Grant, SecretLease | None]:  # (Grant, optional SecretLease when credential_ref was leased)
         """Authorize a model (and optional backend and credential_ref) before invoking it."""
         uri = model_ref if "://" in model_ref else f"model-id://{model_ref}"
@@ -1160,7 +1165,10 @@ class ResourceBroker(Broker):
                 if backend is not None:
                     self.profile.check_backend(backend)
                 self.profile.check_model(
-                    model_ref, resolved_model_id=resolved_model_id, pinned_model_uri=pinned_model_uri
+                    model_ref,
+                    resolved_model_id=resolved_model_id,
+                    pinned_model_uri=pinned_model_uri,
+                    extra_model_ids=extra_model_ids,
                 )
             except ProveviError as exc:
                 return self._make_grant(uri, "pinned_read", False, str(exc)), None
@@ -1302,6 +1310,7 @@ class _ProfileBoundBroker(Broker):
         credential_ref: str | None = None,
         resolved_model_id: str | None = None,
         pinned_model_uri: str | None = None,
+        extra_model_ids: Sequence[str] = (),
     ) -> tuple[Grant, SecretLease | None]:
         """Authorize model access and optional credential_ref lease through ProfilePolicy and SecretsManager."""
         uri = model_ref if "://" in model_ref else f"model-id://{model_ref}"
@@ -1313,7 +1322,10 @@ class _ProfileBoundBroker(Broker):
                 if backend is not None:
                     self.profile.check_backend(backend)
                 self.profile.check_model(
-                    model_ref, resolved_model_id=resolved_model_id, pinned_model_uri=pinned_model_uri
+                    model_ref,
+                    resolved_model_id=resolved_model_id,
+                    pinned_model_uri=pinned_model_uri,
+                    extra_model_ids=extra_model_ids,
                 )
             except ProveviError as exc:
                 return self._deny(uri, "pinned_read", str(exc)), None
@@ -1325,6 +1337,7 @@ class _ProfileBoundBroker(Broker):
                 credential_ref=credential_ref,
                 resolved_model_id=resolved_model_id,
                 pinned_model_uri=pinned_model_uri,
+                extra_model_ids=extra_model_ids,
             )
         inner_grant, _ = self.inner.authorize_model(
             ctx,
@@ -1333,6 +1346,7 @@ class _ProfileBoundBroker(Broker):
             credential_ref=None,
             resolved_model_id=resolved_model_id,
             pinned_model_uri=pinned_model_uri,
+            extra_model_ids=extra_model_ids,
         )
         if not inner_grant.granted:
             return inner_grant, None

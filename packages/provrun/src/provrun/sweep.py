@@ -97,6 +97,8 @@ class SweepSetup:
     skills: tuple[str, ...] = ()  # Optional skill:// folder URIs (overrides agent.yaml skills when non-empty)
     mcp_servers: tuple[str, ...] = ()  # Optional cataloged mcp:// server URIs (overrides agent.yaml when non-empty)
     provcat_ro_prefixes: tuple[str, ...] = ()  # Optional provcat-ro read-only URI prefixes
+    llm_models: tuple[str, ...] = ()  # Optional cataloged model:// URIs exposed via Host LLM Egress Proxy
+    otel_ingest: bool = False  # Opt-in flag to start BrokerGateway OTLP ingest even without MCP or LLM models
     workspace_uri: str | None = None  # Optional catalog folder URI projected writable at /workspace
     workspace_mode: str | None = None  # Optional workspace mode ("writable")
     workspace_export_patch: bool = False  # When True, host exports /output/workspace.patch before sealing
@@ -134,6 +136,8 @@ class SweepSetup:
                 tools=list(self.tools),
                 mcp_servers=list(self.mcp_servers),
                 provcat_ro_prefixes=list(self.provcat_ro_prefixes),
+                llm_models=list(self.llm_models),
+                otel_ingest=self.otel_ingest,
                 workspace_uri=self.workspace_uri,
                 workspace_mode=self.workspace_mode,
                 workspace_export_patch=self.workspace_export_patch,
@@ -323,6 +327,8 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
             "tools",
             "mcp_servers",
             "provcat_ro_prefixes",
+            "llm_models",
+            "otel_ingest",
             "workspace_uri",
             "workspace_mode",
             "workspace_export_patch",
@@ -386,6 +392,12 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
         ro_raw = raw.get("provcat_ro_prefixes", [])
         if not isinstance(ro_raw, list) or not all(isinstance(p, str) for p in ro_raw):
             raise RunFileError(f"{where}: setups[{idx}].provcat_ro_prefixes must be a list of strings")
+        llm_models_raw = raw.get("llm_models", [])
+        if not isinstance(llm_models_raw, list) or not all(isinstance(m, str) for m in llm_models_raw):
+            raise RunFileError(f"{where}: setups[{idx}].llm_models must be a list of model:// URI strings")
+        otel_ingest_raw = raw.get("otel_ingest", False)
+        if not isinstance(otel_ingest_raw, bool):
+            raise RunFileError(f"{where}: setups[{idx}].otel_ingest must be true or false")
         ws_uri_raw = raw.get("workspace_uri")
         if ws_uri_raw is not None and (not isinstance(ws_uri_raw, str) or not ws_uri_raw.strip()):
             raise RunFileError(f"{where}: setups[{idx}].workspace_uri must be a non-empty URI string when provided")
@@ -426,6 +438,8 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
                     skills=tuple(skills_raw),
                     mcp_servers=tuple(mcp_raw),
                     provcat_ro_prefixes=tuple(ro_raw),
+                    llm_models=tuple(llm_models_raw),
+                    otel_ingest=otel_ingest_raw,
                     workspace_uri=ws_uri_raw.strip() if isinstance(ws_uri_raw, str) else None,
                     workspace_mode=ws_mode_raw.strip() if isinstance(ws_mode_raw, str) else None,
                     workspace_export_patch=ws_patch_raw,
@@ -727,6 +741,15 @@ def lint_sweep_spec(
                         read_mcp(catalog, mcp_uri, strict=False)
                     except (ProvcatError, ValueError) as exc:
                         issues.append(LintIssue("error", f"{mcp_prefix}[{m_idx}]", str(exc)))
+            eff_llm_models = (
+                setup.llm_models if setup.llm_models else (ag_manifest.llm_models if ag_manifest is not None else ())
+            )
+            llm_prefix = f"setups[{idx}].llm_models" if setup.llm_models else f"setups[{idx}].agent.llm_models"
+            for lm_idx, lm_uri in enumerate(eff_llm_models):
+                try:
+                    mres.resolve_model(catalog, lm_uri, env=spec.settings.env, mode="lenient")
+                except Exception as exc:
+                    issues.append(LintIssue("error", f"{llm_prefix}[{lm_idx}]", str(exc)))
         for idx, q in enumerate(spec.questions):
             if q.prompt.startswith("prompt://"):
                 try:

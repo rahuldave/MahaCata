@@ -514,6 +514,12 @@ class DagRunExecutor(RunExecutor):
                     if setup.provcat_ro_prefixes
                     else (list(resolved_agent.provcat_ro_prefixes) if resolved_agent is not None else [])
                 )
+                eff_llm_models = (
+                    list(setup.llm_models)
+                    if setup.llm_models
+                    else (list(resolved_agent.llm_models) if resolved_agent is not None else [])
+                )
+                eff_otel_ingest = bool(setup.otel_ingest)
                 from .runner import _normalize_runtime_name, _parse_settings_runtime
 
                 norm_settings_rt = _parse_settings_runtime(setup.settings) if isinstance(setup.settings, dict) else None
@@ -543,6 +549,8 @@ class DagRunExecutor(RunExecutor):
                         "eff_skills": eff_skills,
                         "eff_mcp_servers": eff_mcp_servers,
                         "eff_provcat_ro_prefixes": eff_provcat_ro_prefixes,
+                        "eff_llm_models": eff_llm_models,
+                        "eff_otel_ingest": eff_otel_ingest,
                         "eff_setup_runtime": eff_setup_runtime,
                         "eff_limits": eff_limits,
                         "eff_output_schema": eff_output_schema,
@@ -727,6 +735,8 @@ class DagRunExecutor(RunExecutor):
 
                 eff_mcp_servers = sctx["eff_mcp_servers"]
                 eff_provcat_ro_prefixes = sctx["eff_provcat_ro_prefixes"]
+                eff_llm_models = sctx["eff_llm_models"]
+                eff_otel_ingest = sctx["eff_otel_ingest"]
                 cell_runtime = sctx["eff_setup_runtime"]
                 all_inputs = [*question.inputs, *dep_inputs]
                 eff_settings = dict(setup.settings)
@@ -736,6 +746,7 @@ class DagRunExecutor(RunExecutor):
                     and not eff_tools
                     and not eff_mcp_servers
                     and not eff_provcat_ro_prefixes
+                    and not eff_llm_models
                 ):
                     eff_settings["mock_response"] = question.mock_response
 
@@ -752,6 +763,8 @@ class DagRunExecutor(RunExecutor):
                     tools=eff_tools,
                     mcp_servers=eff_mcp_servers,
                     provcat_ro_prefixes=eff_provcat_ro_prefixes,
+                    llm_models=eff_llm_models,
+                    otel_ingest=eff_otel_ingest,
                     workspace_uri=setup.workspace_uri,
                     workspace_mode=setup.workspace_mode,
                     workspace_export_patch=setup.workspace_export_patch,

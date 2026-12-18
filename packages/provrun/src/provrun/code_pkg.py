@@ -393,6 +393,8 @@ class CodeManifest:
     workspace_uri: str | None = None  # Optional default catalog folder URI projected writable at /workspace
     workspace_mode: str | None = None  # Optional default workspace mode ("writable")
     workspace_export_patch: bool = False  # When True, host exports /output/workspace.patch before sealing
+    llm_models: tuple[str, ...] = ()  # Optional cataloged model:// URIs exposed via Host LLM Egress Proxy
+    otel_ingest: bool = False  # Opt-in flag to start BrokerGateway OTLP ingest even without MCP or LLM models
     api_version: str = CODE_API_VERSION  # Schema version string
     uri: str = ""  # Canonical selectorless code+pkg:// folder URI
     pinned_uri: str = ""  # Resolved pinned catalog URI for code.yaml or folder commit
@@ -426,6 +428,26 @@ class CodeManifest:
             object.__setattr__(self, "workspace_mode", "writable")
         if not isinstance(self.workspace_export_patch, bool):
             raise RunSettingError("code.yaml workspace_export_patch must be true or false")
+        if not isinstance(self.llm_models, tuple):
+            if isinstance(self.llm_models, list):
+                object.__setattr__(self, "llm_models", tuple(self.llm_models))
+            else:
+                raise RunSettingError("code.yaml llm_models must be a list of model:// URIs")
+        clean_llms: list[str] = []
+        for raw_m in self.llm_models:
+            if not isinstance(raw_m, str) or not raw_m.strip():
+                raise RunSettingError("code.yaml llm_models entries must be non-empty model:// URI strings")
+            cm = raw_m.strip()
+            try:
+                pm = parse(cm)
+            except UriError as exc:
+                raise RunSettingError(f"code.yaml llm_models entry {cm!r} is not a valid URI: {exc}") from None
+            if pm.scheme != "model":
+                raise RunSettingError(f"code.yaml llm_models entry {cm!r} must use the model:// scheme")
+            clean_llms.append(cm)
+        object.__setattr__(self, "llm_models", tuple(clean_llms))
+        if not isinstance(self.otel_ingest, bool):
+            raise RunSettingError("code.yaml otel_ingest must be true or false")
         object.__setattr__(self, "name", clean_name)
 
     def to_dict(self) -> dict[str, Any]:  # JSON/YAML-serializable code.yaml mapping
@@ -452,6 +474,10 @@ class CodeManifest:
             out["workspace_mode"] = self.workspace_mode
         if self.workspace_export_patch:
             out["workspace_export_patch"] = True
+        if self.llm_models:
+            out["llm_models"] = list(self.llm_models)
+        if self.otel_ingest:
+            out["otel_ingest"] = True
         return out
 
 
@@ -477,6 +503,8 @@ def parse_code_manifest(
         "workspace_uri",
         "workspace_mode",
         "workspace_export_patch",
+        "llm_models",
+        "otel_ingest",
     }
     unknown = sorted(set(doc) - allowed)
     if unknown:
@@ -559,6 +587,12 @@ def parse_code_manifest(
     raw_ws_patch = doc.get("workspace_export_patch", False)
     if not isinstance(raw_ws_patch, bool):
         raise RunSettingError("code.yaml workspace_export_patch must be true or false")
+    raw_llm_models = doc.get("llm_models") if doc.get("llm_models") is not None else []
+    if not isinstance(raw_llm_models, (list, tuple)):
+        raise RunSettingError("code.yaml llm_models must be a list of model:// URIs")
+    raw_otel = doc.get("otel_ingest", False)
+    if not isinstance(raw_otel, bool):
+        raise RunSettingError("code.yaml otel_ingest must be true or false")
     return CodeManifest(
         api_version=CODE_API_VERSION if raw_api_ver is None else str(raw_api_ver),
         kind=str(doc.get("kind") or ""),
@@ -572,6 +606,8 @@ def parse_code_manifest(
         workspace_uri=None if raw_ws_uri is None else str(raw_ws_uri),
         workspace_mode=None if raw_ws_mode is None else str(raw_ws_mode),
         workspace_export_patch=raw_ws_patch,
+        llm_models=tuple(raw_llm_models),
+        otel_ingest=raw_otel,
         uri=uri,
         pinned_uri=pinned_uri,
         sha256=sha256,

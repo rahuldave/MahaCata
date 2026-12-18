@@ -254,6 +254,7 @@ class AgentManifest:
     tools: tuple[str, ...] = ()  # Allowed tool names
     mcp_servers: tuple[str, ...] = ()  # Optional cataloged mcp:// server URIs
     provcat_ro_prefixes: tuple[str, ...] = ()  # Optional read-only provcat-ro URI prefixes
+    llm_models: tuple[str, ...] = ()  # Optional cataloged model:// URIs exposed via Host LLM Egress Proxy
     output_schema: dict[str, Any] | None = None  # Optional JSON Schema mapping
     limits: dict[str, Any] = field(default_factory=dict)  # Execution limits
     pinned_uri: str = ""  # Resolved pinned catalog URI
@@ -271,6 +272,7 @@ class AgentManifest:
             "tools": list(self.tools),
             "mcp_servers": list(self.mcp_servers),
             "provcat_ro_prefixes": list(self.provcat_ro_prefixes),
+            "llm_models": list(self.llm_models),
             "output_schema": dict(self.output_schema) if self.output_schema is not None else None,
             "limits": dict(self.limits),
             "pinned_uri": self.pinned_uri,
@@ -399,6 +401,19 @@ def parse_agent_manifest(
                 f"agent {uri!r}: provcat_ro_prefixes entry {clean_pref!r} must not carry a ?at= selector"
             )
         ro_prefixes.append(clean_pref)
+    llm_raw = doc.get("llm_models") if doc.get("llm_models") is not None else []
+    if not isinstance(llm_raw, list) or not all(isinstance(m, str) and m.strip() for m in llm_raw):
+        raise RunSettingError(f"agent {uri!r}: llm_models must be a list of model:// URIs")
+    llm_models: list[str] = []
+    for raw_llm in llm_raw:
+        clean_llm = raw_llm.strip()
+        try:
+            parsed_llm = parse(clean_llm)
+        except UriError as exc:
+            raise RunSettingError(f"agent {uri!r}: invalid llm_models URI {clean_llm!r}: {exc}") from exc
+        if parsed_llm.scheme != "model":
+            raise RunSettingError(f"agent {uri!r}: llm_models entry {clean_llm!r} must use the model:// scheme")
+        llm_models.append(clean_llm)
     output_schema = doc.get("output_schema")
     if output_schema is not None and not isinstance(output_schema, dict):
         raise RunSettingError(f"agent {uri!r}: output_schema must be a mapping")
@@ -416,6 +431,7 @@ def parse_agent_manifest(
         tools=tuple(t.strip() for t in tools_raw),
         mcp_servers=tuple(mcp_servers),
         provcat_ro_prefixes=tuple(ro_prefixes),
+        llm_models=tuple(llm_models),
         output_schema=output_schema,
         limits=dict(limits_raw),
         pinned_uri=pinned_uri,
@@ -677,6 +693,9 @@ def collect_model_credential_refs(
             a_rec = read_agent(catalog, raw_agent.strip())
             if a_rec.model.startswith("model://"):
                 models_to_check.append(a_rec.model)
+            for lm in a_rec.llm_models:
+                if lm.startswith("model://"):
+                    models_to_check.append(lm)
     for raw_model in model_uris:
         if isinstance(raw_model, str) and raw_model.strip().startswith("model://"):
             models_to_check.append(raw_model.strip())

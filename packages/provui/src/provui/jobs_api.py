@@ -1042,12 +1042,18 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         # Validate mock_response compatibility (both top-level and embedded in agent.settings) before preflight.
         has_embedded_mock = rf.agent.settings.get("mock_response") is not None
         if payload.mock_response is not None or has_embedded_mock:
-            if rf.agent.backend != "litellm" or rf.agent.tools or rf.agent.mcp_servers or rf.agent.provcat_ro_prefixes:
+            if (
+                rf.agent.backend != "litellm"
+                or rf.agent.tools
+                or rf.agent.mcp_servers
+                or rf.agent.provcat_ro_prefixes
+                or rf.agent.llm_models
+            ):
                 raise HTTPException(
                     status_code=400,
                     detail=(
                         "mock_response is only supported with the litellm backend and no tools, "
-                        "mcp_servers or provcat_ro_prefixes"
+                        "mcp_servers, provcat_ro_prefixes or llm_models"
                     ),
                 )
         if payload.mock_response is not None:
@@ -1178,6 +1184,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         raw_asset_uris.extend(rf.agent.skills)
         raw_asset_uris.extend(rf.agent.mcp_servers)
         raw_asset_uris.extend(rf.agent.provcat_ro_prefixes)
+        raw_asset_uris.extend(rf.agent.llm_models)
         if eff_profile_pin:
             raw_asset_uris.append(eff_profile_pin)
         asset_uris: list[str] = list(
@@ -1285,6 +1292,27 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     except ProvuiError as exc:
                         raise HTTPException(status_code=403, detail=str(exc)) from None
 
+            def _check_llm_model_uri(lm_u: str) -> None:
+                """Authorize and confine each code.yaml llm_models model:// URI before reading model.yaml."""
+                lm_folder, lm_file_sel, lm_file_base = _manifest_folder_and_file_uris(lm_u, "model.yaml")
+                for res_u in dict.fromkeys(
+                    (
+                        lm_folder.split("?", 1)[0].rstrip("/"),
+                        lm_file_base.split("?", 1)[0].rstrip("/"),
+                    )
+                ):
+                    for action_name in ("catalog.read", "run.create"):
+                        lm_grant = broker.decide_action(
+                            ActionRequest(principal=principal, action=action_name, resource=res_u)
+                        )
+                        if not lm_grant.granted:
+                            raise AccessForbiddenError(lm_grant)
+                for c_u in dict.fromkeys((lm_u, lm_folder, lm_file_sel, lm_file_base)):
+                    try:
+                        _assert_uri_confined(cat, c_u)
+                    except ProvuiError as exc:
+                        raise HTTPException(status_code=403, detail=str(exc)) from None
+
             pf = preflight_isolated_run(
                 cat,
                 rf,
@@ -1300,6 +1328,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 on_profile_visit=_check_profile_hop,
                 on_code_source_uri=_check_code_source_uri,
                 on_image_uri=_check_image_uri,
+                on_llm_model_uri=_check_llm_model_uri,
             )
             cred_refs = list(pf.credential_refs)
 

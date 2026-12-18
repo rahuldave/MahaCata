@@ -200,6 +200,7 @@ def _check_control_loosening(
         (("execution", "allow_external_images"), True),
         (("execution", "image_auto_register"), True),
         (("execution", "require_cataloged_images"), False),
+        (("execution", "llm_proxy_enabled"), True),
         (("delegation", "enabled"), True),
     )
     for path, looser_val in bool_rules:
@@ -296,13 +297,17 @@ def _check_control_loosening(
 
     # Default-deny opt-in lists: omitting or setting [] is most restrictive, so adding any
     # entry not present in the parent (even when parent omitted the key) is a loosening.
-    optin_list_paths = (("access", "allowed_cross_env_mcps"),)
+    optin_list_paths = (
+        ("access", "allowed_cross_env_mcps"),
+        ("execution", "llm_proxy_allowed_hosts"),
+    )
     for opt_path in optin_list_paths:
         _, p_items = _nested_get(parent, opt_path)
         _, r_items = _nested_get(resolved, opt_path)
         if isinstance(r_items, list) and r_items:
+            strip_chars = "." if opt_path == ("execution", "llm_proxy_allowed_hosts") else "/"
             p_norm = {
-                item.strip().split("?", 1)[0].rstrip("/").lower()
+                item.strip().split("?", 1)[0].rstrip(strip_chars).lower()
                 for item in (p_items if isinstance(p_items, list) else [])
                 if isinstance(item, str) and item.strip()
             }
@@ -311,7 +316,7 @@ def _check_control_loosening(
                 for item in r_items
                 if isinstance(item, str)
                 and item.strip()
-                and item.strip().split("?", 1)[0].rstrip("/").lower() not in p_norm
+                and item.strip().split("?", 1)[0].rstrip(strip_chars).lower() not in p_norm
             ]
             if added:
                 warnings.append(f"{'.'.join(opt_path)} widened with {added!r}")
@@ -441,6 +446,8 @@ def _deep_merge_section(
         if policy == "strict" and sec == "execution" and k not in p_val:
             if k in ("allow_external_images", "image_auto_register") and v is True:
                 raise ProveviError(f"strict parent profile forbids enabling {dotted}")
+            if k == "llm_proxy_allowed_hosts" and v:
+                raise ProveviError(f"strict parent profile forbids enabling {dotted}")
             if k == "allowed_image_sources" and isinstance(v, list):
                 extra = [s for s in v if not isinstance(s, str) or s.strip().lower() != "registry"]
                 if extra:
@@ -501,6 +508,8 @@ def resolve_profile(
                     raise ProveviError("strict parent profile forbids enabling execution.allow_external_images")
                 if c_val.get("image_auto_register") is True:
                     raise ProveviError("strict parent profile forbids enabling execution.image_auto_register")
+                if c_val.get("llm_proxy_allowed_hosts"):
+                    raise ProveviError("strict parent profile forbids enabling execution.llm_proxy_allowed_hosts")
                 c_srcs = c_val.get("allowed_image_sources")
                 if isinstance(c_srcs, list):
                     extra = [s for s in c_srcs if not isinstance(s, str) or s.strip().lower() != "registry"]
@@ -777,6 +786,8 @@ class ProfilePolicy:
     max_rows: int | None = None  # Maximum row limit on database queries
     allowed_models: tuple[str, ...] = ()  # Non-empty allowlist of model IDs or URIs
     denied_models: tuple[str, ...] = ()  # Denylist of forbidden model IDs or URIs
+    llm_proxy_enabled: bool = True  # Permit BrokerGateway Host LLM Egress Proxy calls
+    llm_proxy_allowed_hosts: tuple[str, ...] = ()  # Private/VPC HTTPS hostnames allowlisted for LLM egress proxy
     allowed_tools: tuple[str, ...] = ()  # Non-empty allowlist of permitted tool names
     denied_tools: tuple[str, ...] = ()  # Denylist of forbidden tool names
     allowed_backends: tuple[str, ...] = ()  # Non-empty allowlist of permitted backend names
@@ -1005,6 +1016,7 @@ class ProfilePolicy:
         *,
         resolved_model_id: str | None = None,  # Optional resolved backend model ID for model:// manifests
         pinned_model_uri: str | None = None,  # Optional pinned model:// URI returned by ModelResolver
+        extra_model_ids: Sequence[str] = (),  # Optional additional provider-prefixed IDs to check
     ) -> None:  # Nothing; raises ProveviError if model is denied or outside allowed_models
         """Verify that model (and optional resolved ID or pinned URI) is not denied and matches allowed_models."""
         candidates = [model]
@@ -1012,6 +1024,9 @@ class ProfilePolicy:
             candidates.append(pinned_model_uri)
         if resolved_model_id is not None:
             candidates.append(resolved_model_id)
+        for extra_id in extra_model_ids:
+            if isinstance(extra_id, str) and extra_id.strip():
+                candidates.append(extra_id.strip())
         for cand in candidates:
             if any(_model_matches_entry(cand, denied) for denied in self.denied_models):
                 raise ProveviError(f"profile policy denies model {cand!r}")
@@ -1139,6 +1154,19 @@ class ProfilePolicy:
                 return True
         return False
 
+    def allows_llm_proxy_host(
+        self,
+        host: str,  # Normalized upstream hostname or IP literal
+    ) -> bool:  # True when host is explicitly allowlisted for private/VPC LLM proxy egress
+        """Return True when ``host`` matches an entry in ``llm_proxy_allowed_hosts``."""
+        clean = host.strip().lower().rstrip(".")
+        if not clean:
+            return False
+        for entry in self.llm_proxy_allowed_hosts:
+            if entry.strip().lower().rstrip(".") == clean:
+                return True
+        return False
+
     def as_dict(self) -> dict[str, Any]:  # JSON-serializable summary of compiled policy controls
         """Return a JSON-serializable dictionary representing this compiled ProfilePolicy."""
         return {
@@ -1154,6 +1182,8 @@ class ProfilePolicy:
             "max_rows": self.max_rows,
             "allowed_models": list(self.allowed_models),
             "denied_models": list(self.denied_models),
+            "llm_proxy_enabled": self.llm_proxy_enabled,
+            "llm_proxy_allowed_hosts": list(self.llm_proxy_allowed_hosts),
             "allowed_tools": list(self.allowed_tools),
             "denied_tools": list(self.denied_tools),
             "allowed_backends": list(self.allowed_backends),
@@ -1248,6 +1278,12 @@ def compile_profile_policy(
         max_rows=max_rows,
         allowed_models=_as_str_tuple(doc, ("execution", "allowed_models")),
         denied_models=_as_str_tuple(doc, ("execution", "denied_models")),
+        llm_proxy_enabled=_as_bool_opt(doc, ("execution", "llm_proxy_enabled"), True),
+        llm_proxy_allowed_hosts=tuple(
+            h.strip().lower().rstrip(".")
+            for h in _as_str_tuple(doc, ("execution", "llm_proxy_allowed_hosts"))
+            if h.strip().rstrip(".")
+        ),
         allowed_tools=_as_str_tuple(doc, ("tools", "allowed_tools")),
         denied_tools=_as_str_tuple(doc, ("tools", "denied_tools")),
         allowed_backends=_as_str_tuple(doc, ("execution", "allowed_backends")),

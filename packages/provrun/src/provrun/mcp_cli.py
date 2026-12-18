@@ -666,19 +666,25 @@ def _start_relay(unix_socket, host, port, idle_timeout):
 def _prepare_child_env(base_env, broker_url, token):
     child_env = dict(base_env)
     child_env.pop("PROVRUN_RELAY_IDLE_TIMEOUT", None)
+    exec_id = child_env.get("PROVRUN_EXECUTION_ID", "").strip()
     if broker_url:
         clean_url = broker_url.rstrip("/")
         child_env["PROVRUN_BROKER_URL"] = clean_url
         child_env.pop("PROVRUN_BROKER_SOCKET", None)
-        exec_id = child_env.get("PROVRUN_EXECUTION_ID", "").strip()
         if exec_id:
             q_eid = urllib.parse.quote(exec_id, safe="")
             child_env["ANTHROPIC_BASE_URL"] = f"{clean_url}/api/v1/broker/{q_eid}/llm/anthropic"
             child_env["OPENAI_BASE_URL"] = f"{clean_url}/api/v1/broker/{q_eid}/llm/openai/v1"
+            child_env["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] = f"{clean_url}/api/v1/broker/{q_eid}/otel/v1/traces"
+            child_env["OTEL_EXPORTER_OTLP_TRACES_PROTOCOL"] = "http/json"
     if token:
         child_env["PROVRUN_BROKER_TOKEN"] = token
         child_env["ANTHROPIC_API_KEY"] = token
         child_env["OPENAI_API_KEY"] = token
+        if broker_url and exec_id:
+            child_env["OTEL_EXPORTER_OTLP_TRACES_HEADERS"] = (
+                f"Authorization=Bearer%20{urllib.parse.quote(token, safe='')}"
+            )
     return child_env
 
 
