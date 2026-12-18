@@ -184,6 +184,7 @@ lakefs-acme://acme-data-sales/66e31b0b4f4106b90daacf5a46a349884414697fc9ef3f190b
 | `version:N` | On a logical URI, version N of a model, through the template. On a bucket, the version ID of a file. |
 | `stage:NAME` | The version that the stage names in the configuration. |
 | `ts:TIME` | The commit that the branch had at TIME, on lakeFS, GitHub and Hugging Face. |
+| `sha256:HEX` | The committed `image.yaml` under an `image://` folder whose OCI manifest digest matches that 64-character lowercase hex digest (`read_image()`). |
 
 On a bucket scheme, such as `files`, a logical URI takes `branch:`, `commit:` and `version:`. A branch goes in the path. A commit or a version goes on to the physical URI as `?at=`, on the default branch of the scheme. provcat refuses `tag:`, because a bucket has no tags. It passes `ts:` on to the bucket, which refuses it. A commit made on another branch reads only through its physical URI, which `provc commit` prints.
 
@@ -386,7 +387,7 @@ provc: tour-files:///shared/prices.csv: app tour reads and writes only logical U
 {"app": "tour", "spot": "session", "logical": null, "physical": null, "event": "close"}
 ```
 
-A program can pass its own hooks to each `Catalog`. provrun records every read of a run with a hook. "Hooks" in [the reference](reference.md#hooks) gives the rules.
+A program can pass its own hooks to each `Catalog`. Built-in admission gates (`provcat.image_basic_gate`, `provrun.image_registry_gate` and `provrun.image_attestation_gate`) run at the `admit` spot when writing `image://` manifests. "Hooks" in [the reference](reference.md#hooks) gives the rules.
 
 ## Use it from Python and fsspec
 
@@ -443,13 +444,14 @@ $ uv run provc --config etcd://localhost:2379/provcat resolve 'model://acme/ml/p
 
 A value such as `${oc.env:HOME}` stays as written in etcd, and each reader fills it in from its own environment. So give write access to the etcd prefix only to people you trust.
 
-## Rooted file commits, NodeBlobCache and MCP manifests
+## Rooted file commits, NodeBlobCache, MCP and image manifests
 
-Beyond cloud buckets and lakeFS, provcat includes three workspace-level capabilities:
+Beyond cloud buckets and lakeFS, provcat includes four workspace-level capabilities:
 
 - **Rooted `file` store commits (`.provcat/`).** Configuring a `file` store with `root: /path` turns on content-addressed folder commits (`versioned: true` by default). `provc commit`, `provc pin`, `provc log`, and `?at=commit:<sha256>` work locally with no external server.
 - **Lock-free `NodeBlobCache` and copy-on-write projection.** `NodeBlobCache` stores blobs and folder manifests by content digest and projects read-only or writable copies into run folders without hardlinks (`project_readonly`, `project_writable`), so no worker can mutate the shared cache.
 - **Cataloged `mcp://` manifests and `CatalogFileSystem` transactions.** `provcat.mcp` commits, validates, reads and discovers `mcp://org/domain/env/name` (`mcp.yaml`) service manifests without raw secrets, while `CatalogFileSystem` (`cat.fs()`) adds `pin()`, `commit()`, `with fs.transaction(commit_folder=..., message=...):` and `sync_readonly()`.
+- **Cataloged `image://` manifests, tenant `registries:` and `admit` hooks.** `provcat.images` validates, commits, reads and discovers own (`image://org/domain/env/name`) and external (`image://org/domain/env/ext/...`) container manifests with digest pins, tenant-scoped `registries:` config (`Catalog.registry_config()`) and `admit` gates. See [Cataloged container images](images.md).
 
 See [the sandbox and MCP tour](sandbox-mcp-tour.md) for runnable end-to-end output covering `NodeBlobCache`, rooted `file` commits and `mcp://` manifests.
 

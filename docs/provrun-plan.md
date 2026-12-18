@@ -2,7 +2,7 @@
 
 provrun is a Python library that runs agents and model calls on data that provcat resolves. It is the caller of record for every run. It makes the run ID, asks the access broker for a grant and asks provcat for the files. Then it stages the files, runs the agent and records the evidence. The first version runs agents in the same process as the caller. Docker and Azure Foundry come later, so the classes must already have room for them.
 
-**Status:** phases 0 to 5 are built, along with `Orchestrator` / `ExecutionStore`, `SecretsManager`, `ResourceBroker` + `ProfilePolicy`, `code+pkg://` isolated sandboxes (`bwrap`, `sandbox-exec`, hardened single-container Docker), `NodeBlobCache`, `BrokerGateway` (`mcp://`) and `provcat-ro` demand paging. Commit `5d8246b` made the workspace, and commit `2524d03` added snapshots and provrun. [provrun.md](provrun.md) is the guide for users. This plan records the design, so some sections below describe history that is now finished.
+**Status:** phases 0 to 5 are built, along with `Orchestrator` / `ExecutionStore`, `SecretsManager`, `ResourceBroker` + `ProfilePolicy`, `code+pkg://` isolated sandboxes (`bwrap`, `sandbox-exec`, hardened single-container Docker), cataloged `image://` container manifests (`ImageResolver`, `provr images`, Docker `code+pkg://` eval sweeps), `NodeBlobCache`, `BrokerGateway` (`mcp://`) and `provcat-ro` demand paging. Commit `5d8246b` made the workspace, and commit `2524d03` added snapshots and provrun. [provrun.md](provrun.md) is the guide for users. This plan records the design, so some sections below describe history that is now finished.
 
 The design comes from three sources. The first source is the private planning documents of the larger system that provrun serves. Of those documents, the sections of the implementation spec on access, evidence and execution are the most important to the design. The second source is the agent execution spec of an earlier, private runtime. The third source is the current Microsoft documentation of the Foundry Agent Service.
 
@@ -55,7 +55,7 @@ MahaCata/
       tests/
 ```
 
-The move of provcat changes paths only. The provcat package, its `provc` command and its tests keep their names and their behavior.
+The move of provcat changes paths only. The provcat package, its `provc` command and its tests keep their names and their behavior. Later phases added `packages/provevi`, `packages/provclient` and `packages/provui` to the same uv workspace.
 
 ## Classes
 
@@ -65,7 +65,7 @@ The classes below are the whole design. The phases build some of them now and le
 |---|---|---|
 | `RunContext` | Holds the run ID, the environment, the recorder, the resolver and the broker. Every other part takes it. | Yes |
 | `EvidenceRecorder` | Appends evidence events, stores large payloads by hash and opens OpenTelemetry spans. | Yes |
-| `Sink` | Writes events. `JsonlSink` writes a local file. `EvidenceServerSink` comes later. | `JsonlSink` |
+| `Sink` | Writes events. `provevi`'s `FileStore` and `SqliteStore` replaced `JsonlSink`. `EvidenceServerSink` comes later. | `provevi` `FileStore` and `SqliteStore` |
 | `Importer` | Turns another system's trace into evidence events, with a confidence level. | PydanticAI messages and `TraceImporter` (`provrun-worker-v1`) |
 | `Resolver` | Pins a URI and makes a snapshot. `ProvcatResolver` calls provcat. | Yes |
 | `Broker` and `Grant` | Decide access for one URI and one mode. | `StubBroker` and profile-aware `ResourceBroker` |
@@ -93,10 +93,10 @@ A step that raises an error writes `step_failed`. The PydanticAI backend also wr
 
 The later backends need no change to the classes above. They need new subclasses only:
 
-- **Docker:** a `BindMountStager` and a `DockerBackend`. The container serves the Foundry hosted-agent protocol, `POST /responses` on port 8088, so the same image runs in Foundry.
-- **Foundry prompt agents:** a `SessionUploadStager` or a `BlobRefStager`, and a `FoundryPromptBackend`. Function tools run in provrun through the `function_call` and `function_call_output` round trip.
-- **Foundry hosted agents:** a `FoundryHostedBackend` and an importer for Application Insights spans.
-- **Remote tools:** a remote MCP mode on `Tool`, with an importer for the calls that provrun cannot see.
+- **Docker (built for local single-container workers).** `LocalBindStager`, `LocalDockerOrchestrator` and `ImageResolver` run cataloged `code+pkg://` and `image://` workers over `provrun-worker-v1` with `--network=none`, `--read-only` and `--cap-drop=ALL`. Foundry hosted-agent protocol (`POST /responses` on port 8088) remains planned for remote Foundry deploys.
+- **Foundry prompt agents (planned).** A `SessionUploadStager` or a `BlobRefStager`, and a `FoundryPromptBackend`. Function tools run in provrun through the `function_call` and `function_call_output` round trip.
+- **Foundry hosted agents (planned).** A `FoundryHostedBackend` and an importer for Application Insights spans.
+- **Remote and brokered tools (built for local MCP).** `BrokerGateway` serves policy-checked `mcp://` servers and `provcat-ro` over a per-run Unix socket with `observed` evidence events. Remote non-brokered tool importers remain planned.
 
 Foundry has no read-only mounts, and its session files are writable. So the stager records the hash of each staged input, and integrity checks use those hashes.
 
@@ -201,7 +201,7 @@ When this plan was written, the provcat cache kept one path for each store and k
    - **`DagRunExecutor`** opens one parent DAG coordinator run (`run-<ts>-<8hex>`, marked `run_kind="dag"` in `run_created` and `provevi_runs`), records the pinned question graph and executes each node through `SingleRunExecutor` as a leaf child run (`run_kind="agent"`). Child IDs use `<parent>.<setup_slug>.<node_slug>-<8hex>` where each slug strips dots to `[a-z0-9_-]` and `make_child_run_id()` always appends an 8-hex digest suffix while staying at or under 128 characters with no `..` so `runner.py:_RUN_ID` and `provui._validate_run_id` accept them safely. Each child sets `parent_run` to the DAG `run_id` and records all upstream edges in `depends_on_runs`. Cross-sweep gap-fill (`skip_existing=True`) matches on agent class, spec hash, experiment, prompt and staged upstream input pins (rather than `parent_run`) so new DAG sweeps reuse finished leaf cells. Coordinator runs (`run_kind="dag"`) appear as workflow roots in the UI and stay excluded from `SqliteStore.summary()`, leaderboards, automatic experiment-wide judge passes and pairwise target selection. `run_sweep()` wraps `DagRunExecutor`, and `_RUN_ID` relaxes to accept at most two dot-separated `[a-z0-9_-]+` child suffixes (forbidding `..`) so child runs can also parent judge runs.
    - **`JudgeExecutor`** defines the common evaluation runner interface. Phase 5C-1 ships the base class, deterministic `CodeJudge` (running Python evaluators directly without opening an agent run) and single-LLM `RubricJudge` (delegating to `SingleRunExecutor`), with `run_judge_pass()` wrapping them. Phase 5C-2 adds `ReferenceJudge`, `AgenticJudge` (delegating to `SingleRunExecutor` with tools and traces) and pairwise `EloJudge` (comparing pairs through `SingleRunExecutor` and writing `provevi_pairwise` votes).
 2. **Stagers, multimodal inputs, skills and config linting.** Extend `Stager` with binary and multimodal staging, UTF-8 text sniffing for extensionless files and `skill://` folder injection into `RunDeps`. Add `lint_sweep_spec()` (`LintResult`, `LintIssue`) so the CLI and web UI share one config validator.
-3. **Catalog-addressed models, agents and prompts.** Add `ModelResolver` to load `model://org/domain/env/<provider>/<name>` YAML manifests through `provcat`. Support local and direct API providers first, and leave adapter hooks for AWS Bedrock, Azure AI Foundry and GCP Vertex. Planned rule: `strict` compliance mode will require a registered pinned `model://` URI, while `lenient` dev mode will continue to accept bare model strings. Support pinned `agent://`, `prompt://`, `skill://` and `answer://` URIs across `AgentSpec`, `RunFile` and `SweepSpec`.
+3. **Catalog-addressed models, agents and prompts.** Add `ModelResolver` to load `model://org/domain/env/<provider>/<name>` YAML manifests through `provcat`. Support local and direct API providers first, and leave adapter hooks for AWS Bedrock, Azure AI Foundry and GCP Vertex. In `strict` compliance mode, `provrun` requires a registered pinned `model://` URI, while `lenient` dev mode accepts bare model strings. Support pinned `agent://`, `prompt://`, `skill://`, `image://` and `answer://` URIs across `AgentSpec`, `RunFile` and `SweepSpec`.
 4. **Strict compliance pinning and catalog-first `run://` bundles.** Before execution, resolve and pin every dependency (`app`, `experiment`, `agent`, `model`, `prompt`, `skill` and each input) to `?at=commit:<sha256>` or `?at=version:<id>`. Record every pin in `run_created` and `access` events. Seal `evidence/manifest.json` first, commit outputs, inputs manifests and evidence to `run://org/domain/env/project/experiment/<run_id>` through `cat.fs()` and record the pin in `bundle.json` and `provevi_runs.pinned_bundle`. Local `--runs-root` then holds only scratch files, not the system of record.
 
 **Done when:** single runs, DAG sweeps (with parent and child run IDs and diamond edges) and judge passes execute through `RunExecutor` subclasses against `model://`, `agent://`, `prompt://` and `run://` URIs on S3 and local lakeFS. Existing tests stay green and strict mode aborts on any unpinned or unversioned reference.

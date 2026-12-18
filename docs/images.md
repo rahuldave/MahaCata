@@ -98,7 +98,7 @@ tenants:
         credential_ref: env:DOCKERHUB_TOKEN
 ```
 
-MahaCata rejects raw passwords and tokens in `provcat.yaml` and `image.yaml`. On the host, `provrun.secrets.SecretsManager` leases each `credential_ref` (`env:VAR` or `auth-file:/path`) only for a single `docker manifest inspect` or `docker pull`. The host writes the credential into an ephemeral `0700` `DOCKER_CONFIG` directory and deletes it immediately afterward.
+MahaCata rejects raw passwords and tokens in `provcat.yaml` and `image.yaml`. On the host, `provrun.secrets.SecretsManager` leases each `credential_ref` (`env:VAR`, `local-vault:KEY`, `azure-kv:VAULT/SECRET`, or `auth-file:/path`) only for a single `docker manifest inspect` or `docker pull`. The host writes the credential into an ephemeral `0700` `DOCKER_CONFIG` directory and deletes it immediately afterward.
 
 Only `dev` (`lenient`) mode lets you set `insecure_http: true`, and `strict` or non-`dev` environments block it.
 
@@ -112,6 +112,7 @@ Admission hooks check images on commit, and `ProfilePolicy` controls which image
    - `provrun.image_resolver.image_attestation_gate` runs `cosign verify` or `cosign verify-attestation` for `cosign` or `slsa` attestations under an isolated `DOCKER_CONFIG` directory before commit.
 2. **`ProfilePolicy` execution rules (`profile.yaml`).** Pre-flight, registration, refresh, and runtime enforce these settings under `execution:`:
    - `allowed_images` lists glob patterns of permitted `image://` URIs (for example `image://acme/finance/prod/*`).
+   - `allowed_image_registries` lists permitted upstream registry hostnames (for example `ghcr.io` or `docker.io`).
    - `allow_external_images` controls whether `ext/` images may run (defaults to `false` in `strict`, `true` in `lenient`).
    - `allowed_image_sources` lists permitted `source.kind` values (defaults to `["registry"]` in `strict`).
    - `require_cataloged_images` rejects raw OCI refs even in `dev` when set to `true`.

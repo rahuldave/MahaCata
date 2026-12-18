@@ -26,7 +26,7 @@ provcat follows the Perl `URI` module, in which the scheme of a URI picks the cl
 | `Store` | `LocalStore`, `GithubStore`, `HfStore`, `LakefsStore`, and the object stores `S3Store`, `GcsStore`, `AzureStore` | `packages/provcat/src/provcat/stores/` |
 | `Cache` | `LocalCache`, `NodeBlobCache` | `packages/provcat/src/provcat/cache.py`, `node_cache.py` |
 | File system | `CatalogFileSystem`, an fsspec file system over a `Catalog` | `packages/provcat/src/provcat/fs.py` and `files.py` |
-| Hook | `provcat.log`, `provcat.logical_only`, and any function in the entry point group `provcat.hooks` | `packages/provcat/src/provcat/hooks.py` |
+| Hook | `provcat.log`, `provcat.logical_only`, `provcat.image_basic_gate`, `provrun.image_registry_gate`, `provrun.image_attestation_gate`, and any function in the entry point group `provcat.hooks` | `packages/provcat/src/provcat/hooks.py`, `images.py`; `packages/provrun/src/provrun/image_resolver.py` |
 
 `Catalog` in `packages/provcat/src/provcat/catalog.py` joins them. It loads a configuration, makes one store for each entry in `stores`, and makes the resolver from `schemes` and `stages`. A store name and a logical scheme cannot be the same.
 
@@ -112,7 +112,7 @@ Each method of `Catalog` runs through a lifecycle spot, and the hooks of the app
 - **Pins before a fetch.** The catalog pins before a fetch only for `github` and `hf`, whose drivers already pin inside `fetch`. A store says so with `fetch_pins = True`. lakeFS and the object stores still fetch a branch without a pin. A pin first would change the path in the cache, and a bucket without versioning cannot pin.
 - **The fetch answer.** The hooks at `fetch` get the local path. They get no SHA-256, because a digest of a folder reads every file. A hook can compute it.
 - **No cache layers yet.** Every hook runs before the base cache. A hook that returns an answer without calling `next` skips the cache and the store. A layer between the base cache and the store needs the drivers to call it, and that is not built.
-- **The principal.** It is the user of the process until profiles come. A caller can name it with `principal=`.
+- **The principal.** `Catalog` defaults to the OS user of the process; callers such as `provui` pass the authenticated actor through `principal=`, while `provrun` enforces `profile://` policies through `ResourceBroker` and `RunScope`.
 - **Hooks from a caller.** A program that no launcher started can pass hooks to each `Catalog`, so several apps can share one process. The hooks of the process run last, next to the store. So they see the request that runs. A caller can add hooks, but it cannot skip a hook of the process.
 - **Files.** `open`, `read_block` and `close` run in `Catalog.open_file`. A read fetches the whole pinned file at open, so `read_block` runs on the copy in the cache. The cache of blocks is not built.
 
@@ -245,8 +245,8 @@ One configuration holds every tenant. The schemes are shared, so every tenant ma
 
 | Section | What it holds | Who sees it |
 |---|---|---|
-| `tenants.<name>` | The tenant's stores, stages, entries, projects and cache root. | That tenant and the admin. |
-| `admin` | Stores, stages, entries, projects and a cache root for the admin, such as the store `lakefs`, whose keys read every repository. | The admin only. |
+| `tenants.<name>` | The tenant's stores, stages, entries, projects, apps, registries and cache root. | That tenant and the admin. |
+| `admin` | Stores, stages, entries, projects, apps, registries and a cache root for the admin, such as the store `lakefs`, whose keys read every repository. | The admin only. |
 
 `provc --tenant acme`, or `PROVCAT_TENANT=acme`, opens acme's view. It holds the shared sections and acme's part. provcat cuts the view before it fills in `${...}` values, so another tenant's part is never read. Without a tenant, `provc` opens the admin's view, which holds every part. `provc config show --tenant acme` prints a view.
 
@@ -265,7 +265,7 @@ In etcd, each part has its own keys:
 
 | Key | Holds |
 |---|---|
-| `<prefix>/schemes`, `/stores`, `/stages`, `/entries`, `/projects`, `/cache` | The shared sections. |
+| `<prefix>/schemes`, `/stores`, `/stages`, `/entries`, `/projects`, `/apps`, `/registries`, `/cache` | The shared sections. |
 | `<prefix>/tenants` | The list of tenant names, for the admin. |
 | `<prefix>/tenants/<name>/<section>` | One section of a tenant's part. |
 | `<prefix>/tenants/<name>/name` | The tenant's name, which marks that the tenant exists, even with an empty part. |
@@ -470,6 +470,6 @@ What a bucket commit does not give:
 - **Containers:** to run `provc --offline` in a container, mount the whole cache or project read-only files from `NodeBlobCache` through copy-on-write helpers (`project_readonly`, `project_writable`). provrun stages a copy of each snapshot for each run.
 - **Hooks:** [access-notes.md](access-notes.md) gives the design of hooks, catalog entries and a file API, and the plan of pull requests.
 - **Built milestones (recorded here for history):**
-  - Catalog logical schemes (`project://`, `app://`, `experiment://`, `model://`, `agent://`, `prompt://`, `skill://`, `answer://`, `profile://`, `code+pkg://`, `mcp://`, `run://`) and catalog-first `run://` bundle reading are built. See [Nouns and URIs](nouns-and-uris.md).
+  - Catalog logical schemes (`project://`, `app://`, `experiment://`, `model://`, `agent://`, `prompt://`, `skill://`, `answer://`, `profile://`, `code+pkg://`, `mcp://`, `image://`, `run://`), `registries:` configuration, `admit` hooks and catalog-first `run://` bundle reading are built. See [Nouns and URIs](nouns-and-uris.md) and [Cataloged container images](images.md).
   - `CatalogFileSystem` (`provcat.fs`) `fs.pin()`, `fs.commit()`, `with fs.transaction(commit_folder=..., message=...):`, `fs.sync_readonly()` and recursive `get`, `put`, `copy` and `rm` are built.
   - Rooted `file` stores (`versioned: true`, the default) support local `.provcat/` commits and `?at=commit:<sha256>` pins, while unrooted (or `versioned: false`) `file` stores stay unversioned and are refused in `strict` mode (`ModelResolver._check_strict_pin()` also requires an explicit `?at=commit:` or `?at=version:` pin in `strict` mode).
