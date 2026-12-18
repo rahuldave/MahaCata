@@ -58,6 +58,9 @@ class AgentSpec:
     skills: list[str] = field(default_factory=list)  # Optional skill:// folder URIs staged read-only for the agent
     mcp_servers: list[str] = field(default_factory=list)  # Optional mcp:// catalog URIs served via BrokerGateway
     provcat_ro_prefixes: list[str] = field(default_factory=list)  # Optional provcat-ro demand-paging URI prefixes
+    workspace_uri: str | None = None  # Optional catalog folder URI CoW-cloned writable at /workspace
+    workspace_mode: str | None = None  # Optional workspace mode ("writable" creates /workspace even without URI)
+    workspace_export_patch: bool = False  # When True, host writes /output/workspace.patch before sealing
 
     def __post_init__(self):
         refused = sorted(k for k in self.settings if _SECRET_SETTING.search(k))
@@ -93,6 +96,15 @@ class AgentSpec:
                 raise ValueError(f"agent spec: provcat_ro_prefix cannot use file://; got {p!r}")
             if parsed_p.selector is not None:
                 raise ValueError(f"agent spec: provcat_ro_prefix must not carry a ?at= selector; got {p!r}")
+        if self.workspace_uri is not None:
+            check_uri(self.workspace_uri, "agent spec: workspace_uri")
+            self.workspace_uri = self.workspace_uri.strip()
+        if self.workspace_mode is not None:
+            if not isinstance(self.workspace_mode, str) or self.workspace_mode.strip().lower() != "writable":
+                raise ValueError(f"agent spec: workspace_mode must be 'writable', got {self.workspace_mode!r}")
+            self.workspace_mode = "writable"
+        if not isinstance(self.workspace_export_patch, bool):
+            raise TypeError("agent spec: workspace_export_patch must be true or false")
 
     @classmethod
     def from_dict(
@@ -128,6 +140,12 @@ class AgentSpec:
             isinstance(p, str) for p in d.get("provcat_ro_prefixes", [])
         ):
             raise TypeError("agent spec: provcat_ro_prefixes must be a list of URI prefix strings")
+        if d.get("workspace_uri") is not None and not isinstance(d["workspace_uri"], str):
+            raise TypeError("agent spec: workspace_uri must be a URI string")
+        if d.get("workspace_mode") is not None and not isinstance(d["workspace_mode"], str):
+            raise TypeError("agent spec: workspace_mode must be a string")
+        if not isinstance(d.get("workspace_export_patch", False), bool):
+            raise TypeError("agent spec: workspace_export_patch must be true or false")
         if not isinstance(d.get("inputs", []), list):
             raise TypeError("agent spec: inputs must be a list")
         d["inputs"] = [_input(i) for i in d.get("inputs", [])]
@@ -146,6 +164,12 @@ class AgentSpec:
             out.pop("mcp_servers", None)
         if not out.get("provcat_ro_prefixes"):
             out.pop("provcat_ro_prefixes", None)
+        if out.get("workspace_uri") is None:
+            out.pop("workspace_uri", None)
+        if out.get("workspace_mode") is None:
+            out.pop("workspace_mode", None)
+        if not out.get("workspace_export_patch"):
+            out.pop("workspace_export_patch", None)
         return out
 
 
@@ -211,6 +235,7 @@ class RunSpec:
     context_packs_dir: Path | None = None  # Folder holding staged context packs, read-only when present
     agent_context_packs: str = "/context/packs"  # Where the agent sees context_packs_dir
     workspace_dir: Path | None = None  # Optional mutable workspace separate from /output (symlinks allowed here)
+    workspace_source_dir: Path | None = None  # Immutable host baseline snapshot dir used for workspace.patch diffing
     agent_workspace: str = "/workspace"  # Where the agent sees workspace_dir
     tools_bin_dir: Path | None = None  # Optional read-only helper bin directory mounted at /tools/bin
     agent_tools_bin: str = "/tools/bin"  # Where the agent sees tools_bin_dir
@@ -468,8 +493,8 @@ def build_rerun_spec(
             created_ev = ev
         elif ev.type == "input_staged":
             ap = str(ev.data.get("agent_path") or "")
-            if ev.data.get("role") in ("skill", "context_pack", "paged") or ap.startswith(
-                ("/skills/", "/context/packs/", "/paged/", "paged:")
+            if ev.data.get("role") in ("skill", "context_pack", "paged", "workspace") or ap.startswith(
+                ("/skills/", "/context/packs/", "/paged/", "paged:", "/workspace")
             ):
                 continue
             refs = list(ev.refs or [])
@@ -498,8 +523,8 @@ def build_rerun_spec(
     rerun_inputs: list[dict[str, Any]] = []
     for inp in raw_inputs:
         agent_path = str(inp.get("agent_path") or "")
-        if inp.get("role") in ("skill", "context_pack", "paged") or agent_path.startswith(
-            ("/skills/", "/context/packs/", "/paged/", "paged:")
+        if inp.get("role") in ("skill", "context_pack", "paged", "workspace") or agent_path.startswith(
+            ("/skills/", "/context/packs/", "/paged/", "paged:", "/workspace")
         ):
             continue
         logical_uri = inp.get("uri")
@@ -539,6 +564,12 @@ def build_rerun_spec(
         agent_section["mcp_servers"] = list(spec_dict["mcp_servers"])
     if spec_dict.get("provcat_ro_prefixes"):
         agent_section["provcat_ro_prefixes"] = list(spec_dict["provcat_ro_prefixes"])
+    if spec_dict.get("workspace_uri"):
+        agent_section["workspace_uri"] = str(spec_dict["workspace_uri"])
+    if spec_dict.get("workspace_mode"):
+        agent_section["workspace_mode"] = str(spec_dict["workspace_mode"])
+    if spec_dict.get("workspace_export_patch"):
+        agent_section["workspace_export_patch"] = bool(spec_dict["workspace_export_patch"])
     if spec_dict.get("output_schema") is not None:
         agent_section["output_schema"] = dict(spec_dict["output_schema"])
 

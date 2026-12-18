@@ -1611,6 +1611,13 @@ class TcpToUdsRelay:
         host, port = self._server.server_address[:2]
         return _format_http_url(str(host), int(port))
 
+    @property
+    def bound_port(self) -> int:  # Ephemeral or configured TCP port bound by this relay
+        """Return the bound TCP port exposed by the started relay."""
+        if self._server is None:
+            raise McpGatewayError("relay has not been started")
+        return int(self._server.server_address[1])
+
     def start(self) -> TcpToUdsRelay:  # Started relay instance
         """Start forwarding TCP connections from ``127.0.0.1:<port>`` to ``unix_socket``."""
         if self._server is not None:

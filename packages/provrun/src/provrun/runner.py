@@ -65,7 +65,7 @@ from . import otel
 from .context import Bundle, RunContext, bundle_scope_for, check_segment, evidence_mode, new_run_id
 from .errors import RunSettingError
 from .models import ModelResolver
-from .outputs import Artifact, Outputter
+from .outputs import Artifact, Outputter, generate_workspace_patch
 from .resolve import ProvcatResolver, Resolver
 from .secrets import SecretLease, SecretsManager
 from .spec import AgentSpec, RunFile
@@ -809,6 +809,8 @@ def preflight_isolated_run(
             iso_profile.check_uri_scheme(parse(inp.uri).scheme)
         for skill_uri in rf.agent.skills:
             iso_profile.check_uri_scheme(parse(skill_uri).scheme)
+        if rf.agent.workspace_uri is not None:
+            iso_profile.check_uri_scheme(parse(rf.agent.workspace_uri).scheme)
         for prompt_val in (rf.agent.instructions, rf.agent.prompt):
             if isinstance(prompt_val, str) and prompt_val.startswith("prompt://"):
                 iso_profile.check_uri_scheme("prompt")
@@ -887,6 +889,11 @@ def preflight_isolated_run(
                     f"local_uv runtime ({eff_rt!r}) is not allowed in strict mode without explicit "
                     "profile execution.allowed_runtimes; use a digest-pinned container runtime"
                 )
+        if resolved_cm.workspace_uri is not None and rf.agent.workspace_uri is None:
+            if iso_profile is not None:
+                iso_profile.check_uri_scheme(parse(resolved_cm.workspace_uri).scheme)
+            if on_code_source_uri is not None:
+                on_code_source_uri(resolved_cm.workspace_uri)
         if iso_profile is not None:
             is_local_daemon = (
                 eff_ct is not None
@@ -935,6 +942,11 @@ def preflight_isolated_run(
                 eff_image_uri = eff_ct.image
         elif container_image is not None:
             raise RunSettingError("container_image can only be passed for single_container runs")
+        if resolved_cm.workspace_uri is not None and rf.agent.workspace_uri is None:
+            if iso_profile is not None:
+                iso_profile.check_uri_scheme(parse(resolved_cm.workspace_uri).scheme)
+            if on_code_source_uri is not None:
+                on_code_source_uri(resolved_cm.workspace_uri)
         if iso_profile is not None:
             is_local_daemon = (
                 eff_ct is not None
@@ -1132,6 +1144,9 @@ def preflight_isolated_sweep(
             tools=eff_tools,
             mcp_servers=eff_mcps,
             provcat_ro_prefixes=eff_ro,
+            workspace_uri=setup.workspace_uri,
+            workspace_mode=setup.workspace_mode,
+            workspace_export_patch=setup.workspace_export_patch,
             settings=setup_settings,
             limits=eff_limits,
             stream=setup.stream,
@@ -1318,6 +1333,7 @@ async def _run_agent(
             or secrets_manager is not None
             or bool(agent.mcp_servers)
             or bool(agent.provcat_ro_prefixes)
+            or bool(agent.workspace_uri)
         )
         input_allow = (
             [u for i in agent.inputs for u in _own_resource_uri(i.uri)]
@@ -1337,6 +1353,7 @@ async def _run_agent(
             + _own_resource_uri(project)
             + _own_resource_uri(app)
             + _own_resource_uri(code_pkg_uri)
+            + _own_resource_uri(agent.workspace_uri)
             + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
             + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
             + (_own_resource_uri(agent.prompt) if agent.prompt.startswith("prompt://") else [])
@@ -1431,6 +1448,7 @@ async def _run_agent(
                     + _own_resource_uri(project)
                     + _own_resource_uri(app)
                     + _own_resource_uri(code_pkg_uri)
+                    + _own_resource_uri(agent.workspace_uri)
                     + (_own_resource_uri(project_record.uri) if project_record is not None else [])
                     + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
                     + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
@@ -1901,6 +1919,24 @@ async def _run_agent(
                 extra_meta["code_tree_sha256"] = await _off_loop(hash_code_tree, resolved_code_dir)
                 extra_meta["code_sha256"] = resolved_code_manifest.sha256
                 extra_meta["runtime"] = eff_code_runtime
+
+        if (
+            not early_denied
+            and resolved_code_manifest is not None
+            and resolved_code_manifest.workspace_uri is not None
+            and agent.workspace_uri is None
+            and broker_is_default
+            and isinstance(broker, StubBroker)
+            and not isinstance(broker, ResourceBroker)
+        ):
+            # Upgrade to ResourceBroker without auto-allowing code.yaml's workspace_uri;
+            # callers must authorize a package-declared workspace explicitly via allow or agent.workspace_uri.
+            broker = ResourceBroker(
+                list(broker.allow),
+                physical_schemes=catalog.stores.keys(),
+                profile=eff_profile,
+                secrets_manager=secrets_manager,
+            )
 
         raw_net_mode = agent.settings.get("network_mode", "none")
         if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
@@ -2518,6 +2554,36 @@ async def _steps(
         if skill_snapshots:
             _validate_stage_names(skill_snapshots, "skill")
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
+        eff_ws_uri = agent.workspace_uri or (code_manifest.workspace_uri if code_manifest is not None else None)
+        eff_ws_mode = agent.workspace_mode or (code_manifest.workspace_mode if code_manifest is not None else None)
+        eff_ws_patch = bool(
+            agent.workspace_export_patch
+            or (code_manifest.workspace_export_patch if code_manifest is not None else False)
+        )
+        if eff_ws_uri is not None:
+
+            def _stage_workspace_from_uri() -> None:
+                """Grant, snapshot, and stage ``eff_ws_uri`` into ``/workspace``."""
+                ws_grant = ctx.broker.request(ctx, eff_ws_uri, "mounted_snapshot", purpose=f"{agent.name}:workspace")
+                ws_snap = ctx.resolver.snapshot(ctx, ws_grant)
+                if ws_snap.kind != "folder":
+                    raise RunSettingError(f"workspace_uri {eff_ws_uri!r} must be a folder, got {ws_snap.kind!r}")
+                with ctx.recorder.step(
+                    "input_staged", stager.__class__.__name__, refs=[ws_snap.uri, ws_snap.pinned]
+                ) as step:
+                    stager.stage_workspace(ctx, run, source=ws_snap.path)
+                    step.data.update(
+                        name=input_name(eff_ws_uri, None),
+                        sha256=ws_snap.digest,
+                        kind=ws_snap.kind,
+                        agent_path=run.agent_workspace,
+                        role="workspace",
+                    )
+                run.workspace_source_dir = Path(ws_snap.path)
+
+            await _off_loop(_stage_workspace_from_uri)
+        elif eff_ws_mode == "writable":
+            await _off_loop(stager.stage_workspace, ctx, run, None)
         if needs_gateway:
             if catalog is None:
                 raise RunSettingError("mcp_servers or provcat_ro_prefixes requires a catalog")
@@ -2654,6 +2720,15 @@ async def _steps(
         if ctx.telemetry is not None:
             await _off_loop(ctx.telemetry.end)  # the full scan; a strict run with a problem fails here
         await _off_loop(stager.verify_inputs, ctx, run)
+        if eff_ws_patch and run.workspace_dir is not None:
+            await _off_loop(
+                functools.partial(
+                    generate_workspace_patch,
+                    run.workspace_dir,
+                    output_dir=run.output_dir,
+                    baseline_dir=run.workspace_source_dir,
+                )
+            )
         outcome.artifacts = await _off_loop(Outputter().collect, ctx, run)
     except BaseException as e:  # the run failed; its evidence says why
         error = e

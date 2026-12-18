@@ -236,33 +236,83 @@ def collect_worker_output(
     *,
     output_schema: Mapping[str, Any] | None = None,  # Optional JSON Schema validated against response.json
 ) -> tuple[str, Any]:  # (response_text, parsed_json_or_None)
-    """Read, symlink-check, and schema-validate worker artifacts in ``output_dir``."""
-    # Reject symlinks anywhere under output_dir before reading or sealing artifacts.
-    for dirpath, dirnames, filenames in os.walk(output_dir, followlinks=False):
+    """Read, ``O_NOFOLLOW``-check, and schema-validate worker artifacts in ``output_dir``."""
+    import stat
+
+    from .outputs import _read_fd_bytes, open_regular_file_nofollow, write_regular_file_nofollow
+
+    try:
+        root_st = os.lstat(output_dir)
+    except OSError as exc:
+        raise ProvrunError(f"/output directory is not accessible: {exc}") from exc
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise ProvrunError(f"/output must be a plain directory, not a symlink or special file: {output_dir}")
+    root_resolved = output_dir.resolve()
+
+    def _fail_walk_error(err: OSError) -> None:
+        """Raise ProvrunError when an ``/output`` subdirectory cannot be walked."""
+        raise ProvrunError(f"unreadable directory in /output: {err.filename or output_dir}: {err}") from err
+
+    # Reject symlinks, hardlinks, special files, unreadable dirs, and path escapes anywhere under output_dir.
+    for dirpath, dirnames, filenames in os.walk(output_dir, followlinks=False, onerror=_fail_walk_error):
         cur = Path(dirpath)
-        for name in (*dirnames, *filenames):
-            if (cur / name).is_symlink():
+        for name in dirnames:
+            entry = cur / name
+            st = os.lstat(entry)
+            if stat.S_ISLNK(st.st_mode):
                 raise ProvrunError(f"worker created disallowed symlink in /output: {name!r}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise ProvrunError(f"worker created disallowed special file in /output: {name!r}")
+            if not entry.resolve().is_relative_to(root_resolved):
+                raise ProvrunError(f"worker path escapes /output: {name!r}")
+        for name in filenames:
+            entry = cur / name
+            st = os.lstat(entry)
+            if stat.S_ISLNK(st.st_mode):
+                raise ProvrunError(f"worker created disallowed symlink in /output: {name!r}")
+            if not stat.S_ISREG(st.st_mode):
+                raise ProvrunError(f"worker created disallowed special file in /output: {name!r}")
+            if st.st_nlink != 1:
+                raise ProvrunError(f"worker created disallowed hardlink in /output: {name!r}")
+            if not entry.resolve().is_relative_to(root_resolved):
+                raise ProvrunError(f"worker path escapes /output: {name!r}")
 
     resp_json_path = _safe_rel_path(output_dir, "response.json", label="output")
     resp_txt_path = _safe_rel_path(output_dir, "response.txt", label="output")
 
-    parsed_json: Any = None
-    has_json = resp_json_path.is_file()
-    has_txt = resp_txt_path.is_file()
+    def _read_optional_output(path: Path) -> bytes | None:
+        """Read an optional regular file from ``/output`` without following symlinks."""
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return None
+        try:
+            fd, _ = open_regular_file_nofollow(path, root_resolved, label="output")
+        except ValueError as exc:
+            raise ProvrunError(str(exc)) from exc
+        try:
+            return _read_fd_bytes(fd)
+        finally:
+            os.close(fd)
+
+    raw_json_bytes = _read_optional_output(resp_json_path)
+    raw_txt_bytes = _read_optional_output(resp_txt_path)
+    has_json = raw_json_bytes is not None
+    has_txt = raw_txt_bytes is not None
     if not has_json and not has_txt:
         raise ProvrunError("worker exited without writing /output/response.json or /output/response.txt")
 
-    if has_json:
+    parsed_json: Any = None
+    if raw_json_bytes is not None:
         try:
-            raw_json = resp_json_path.read_text(encoding="utf-8")
+            raw_json = raw_json_bytes.decode("utf-8")
             parsed_json = _loads_strict_json(raw_json)
         except (UnicodeDecodeError, ValueError) as exc:
             raise ProvrunError(f"invalid strict JSON in /output/response.json: {exc}") from exc
         json.dumps(parsed_json, allow_nan=False)
 
     try:
-        text_val = resp_txt_path.read_text(encoding="utf-8") if has_txt else ""
+        text_val = raw_txt_bytes.decode("utf-8") if raw_txt_bytes is not None else ""
     except UnicodeDecodeError as exc:
         raise ProvrunError(f"invalid UTF-8 in /output/response.txt: {exc}") from exc
     if output_schema is not None:
@@ -273,10 +323,13 @@ def collect_worker_output(
         json.dumps(candidate, allow_nan=False)
         parsed_json = candidate
         if not has_json:
-            resp_json_path.write_text(
-                json.dumps(parsed_json, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n",
-                encoding="utf-8",
-            )
+            derived_json = (
+                json.dumps(parsed_json, indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+            ).encode("utf-8")
+            try:
+                write_regular_file_nofollow(resp_json_path, derived_json, root=root_resolved, label="output")
+            except (OSError, ValueError) as exc:
+                raise ProvrunError(f"cannot write /output/response.json safely: {exc}") from exc
             has_json = True
 
     if not has_txt and has_json:
@@ -284,6 +337,9 @@ def collect_worker_output(
             text_val = _normalize_workflow_output(parsed_json).text
         else:
             text_val = json.dumps(parsed_json, ensure_ascii=False, allow_nan=False)
-        resp_txt_path.write_text(text_val, encoding="utf-8")
+        try:
+            write_regular_file_nofollow(resp_txt_path, text_val.encode("utf-8"), root=root_resolved, label="output")
+        except (OSError, ValueError) as exc:
+            raise ProvrunError(f"cannot write /output/response.txt safely: {exc}") from exc
 
     return text_val, parsed_json

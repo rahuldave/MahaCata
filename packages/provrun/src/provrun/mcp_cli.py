@@ -34,14 +34,17 @@ from .errors import ProvrunError
 
 __all__ = [
     "MCP_CALL_BIN_NAME",
+    "RELAY_EXEC_BIN_NAME",
     "broker_http_request",
     "mcp_call_main",
     "parse_cli_arguments",
     "render_mcp_call_script",
+    "render_relay_exec_script",
     "stage_tools_bin",
 ]
 
 MCP_CALL_BIN_NAME: str = "mcp-call"
+RELAY_EXEC_BIN_NAME: str = "provrun-relay-exec"
 
 
 class _UnixHTTPConnection(http.client.HTTPConnection):
@@ -494,6 +497,286 @@ if __name__ == "__main__":
 '''
 
 
+_RELAY_EXEC_SCRIPT = '''#!/usr/bin/env python3
+"""Standalone sandbox relay and broker-token env wrapper (/tools/bin/provrun-relay-exec)."""
+import contextlib
+import math
+import os
+import selectors
+import signal
+import socket
+import socketserver
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+_MAX_TOKEN_BYTES = 65_536
+
+
+def _read_token_file(path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise RuntimeError(f"cannot open broker token file: {exc}") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError("broker token file must be a regular file")
+        if st.st_size > _MAX_TOKEN_BYTES:
+            raise RuntimeError("broker token file exceeds maximum allowed size")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_TOKEN_BYTES:
+                raise RuntimeError("broker token file exceeds maximum allowed size")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    tok = b"".join(chunks).decode("utf-8").strip()
+    if any(ch in tok for ch in ("\\r", "\\n", "\\x00")):
+        raise RuntimeError("broker token contains forbidden control characters")
+    return tok
+
+
+def _parse_idle_timeout(raw):
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 300.0
+    if not math.isfinite(val) or val <= 0:
+        return 300.0
+    return val
+
+
+def _parse_host_port(spec):
+    spec = spec.strip()
+    if spec.startswith("["):
+        end = spec.find("]")
+        if end < 0 or end + 2 > len(spec) or spec[end + 1] != ":":
+            raise RuntimeError(f"invalid --sidecar-listen address: {spec!r}")
+        host = spec[1:end]
+        port_str = spec[end + 2 :]
+    else:
+        if ":" not in spec:
+            raise RuntimeError(f"invalid --sidecar-listen address: {spec!r}")
+        host, port_str = spec.rsplit(":", 1)
+    port = int(port_str)
+    if port < 0 or port > 65535:
+        raise RuntimeError(f"invalid listen port: {port}")
+    return host, port
+
+
+class _RelayServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+def _start_relay(unix_socket, host, port, idle_timeout):
+    if os.path.islink(unix_socket):
+        raise RuntimeError(f"relay unix socket must not be a symlink: {unix_socket}")
+    stop_ev = threading.Event()
+
+    class _Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            if os.path.islink(unix_socket):
+                return
+            upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream.settimeout(min(5.0, idle_timeout))
+            try:
+                upstream.connect(unix_socket)
+            except OSError:
+                upstream.close()
+                return
+            client = self.request
+            client.setblocking(False)
+            upstream.setblocking(False)
+            sel = selectors.DefaultSelector()
+            sel.register(client, selectors.EVENT_READ, data="client")
+            sel.register(upstream, selectors.EVENT_READ, data="upstream")
+            last_activity = time.monotonic()
+            try:
+                while not stop_ev.is_set():
+                    remaining = idle_timeout - (time.monotonic() - last_activity)
+                    if remaining <= 0:
+                        break
+                    events = sel.select(timeout=min(0.2, remaining))
+                    if not events:
+                        continue
+                    done = False
+                    for key, _ in events:
+                        src = key.fileobj
+                        dst = upstream if key.data == "client" else client
+                        try:
+                            data = src.recv(65_536)
+                        except (BlockingIOError, InterruptedError):
+                            continue
+                        except OSError:
+                            done = True
+                            break
+                        if not data:
+                            with contextlib.suppress(OSError):
+                                dst.shutdown(socket.SHUT_WR)
+                            sel.unregister(src)
+                            if key.data == "upstream" or not sel.get_map():
+                                done = True
+                                break
+                            continue
+                        last_activity = time.monotonic()
+                        try:
+                            dst.setblocking(True)
+                            dst.settimeout(min(5.0, idle_timeout))
+                            dst.sendall(data)
+                            dst.setblocking(False)
+                        except OSError:
+                            done = True
+                            break
+                    if done:
+                        break
+            finally:
+                sel.close()
+                upstream.close()
+
+    server = _RelayServer((host, port), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def _stop():
+        stop_ev.set()
+        with contextlib.suppress(Exception):
+            server.shutdown()
+        with contextlib.suppress(Exception):
+            server.server_close()
+        thread.join(timeout=5.0)
+
+    bound_host, bound_port = server.server_address[:2]
+    return bound_host, int(bound_port), _stop
+
+
+def _prepare_child_env(base_env, broker_url, token):
+    child_env = dict(base_env)
+    child_env.pop("PROVRUN_RELAY_IDLE_TIMEOUT", None)
+    if broker_url:
+        clean_url = broker_url.rstrip("/")
+        child_env["PROVRUN_BROKER_URL"] = clean_url
+        child_env.pop("PROVRUN_BROKER_SOCKET", None)
+        exec_id = child_env.get("PROVRUN_EXECUTION_ID", "").strip()
+        if exec_id:
+            q_eid = urllib.parse.quote(exec_id, safe="")
+            child_env["ANTHROPIC_BASE_URL"] = f"{clean_url}/api/v1/broker/{q_eid}/llm/anthropic"
+            child_env["OPENAI_BASE_URL"] = f"{clean_url}/api/v1/broker/{q_eid}/llm/openai/v1"
+    if token:
+        child_env["PROVRUN_BROKER_TOKEN"] = token
+        child_env["ANTHROPIC_API_KEY"] = token
+        child_env["OPENAI_API_KEY"] = token
+    return child_env
+
+
+def _run_sidecar(argv):
+    listen_spec = None
+    sock_path = os.environ.get("PROVRUN_BROKER_SOCKET", "/run/mahacata/broker.sock")
+    idle_timeout = _parse_idle_timeout(os.environ.get("PROVRUN_RELAY_IDLE_TIMEOUT", "300.0"))
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--sidecar-listen" and i + 1 < len(argv):
+            listen_spec = argv[i + 1]
+            i += 2
+        elif arg == "--socket" and i + 1 < len(argv):
+            sock_path = argv[i + 1]
+            i += 2
+        elif arg == "--idle-timeout" and i + 1 < len(argv):
+            idle_timeout = _parse_idle_timeout(argv[i + 1])
+            i += 2
+        else:
+            raise RuntimeError(f"unexpected sidecar argument: {arg!r}")
+    if not listen_spec:
+        raise RuntimeError("--sidecar-listen HOST:PORT is required")
+    host, port = _parse_host_port(listen_spec)
+    bound_host, bound_port, stop_fn = _start_relay(sock_path, host, port, idle_timeout)
+    stop_flag = [False]
+
+    def _handle_sig(_signum, _frame):
+        stop_flag[0] = True
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+    sys.stdout.write(f"READY {bound_host}:{bound_port}\\n")
+    sys.stdout.flush()
+    try:
+        while not stop_flag[0]:
+            time.sleep(0.2)
+    finally:
+        stop_fn()
+    return 0
+
+
+def main(argv):
+    if argv and argv[0] == "--sidecar-listen":
+        try:
+            return _run_sidecar(argv)
+        except Exception as exc:
+            sys.stderr.write(f"provrun-relay-exec error: {exc}\\n")
+            return 1
+
+    args = list(argv)
+    env_only = False
+    if args and args[0] == "--env-only":
+        env_only = True
+        args = args[1:]
+    cmd = args[1:] if args and args[0] == "--" else args
+    if not cmd:
+        sys.stderr.write("usage: provrun-relay-exec [--env-only] [--] <command> [args...]\\n")
+        return 2
+
+    try:
+        tok_file = os.environ.get("PROVRUN_BROKER_TOKEN_FILE", "").strip()
+        token = _read_token_file(tok_file) if tok_file else os.environ.get("PROVRUN_BROKER_TOKEN", "").strip()
+        existing_url = os.environ.get("PROVRUN_BROKER_URL", "").strip()
+        sock_path = os.environ.get("PROVRUN_BROKER_SOCKET", "").strip()
+
+        if env_only or existing_url or not sock_path:
+            child_env = _prepare_child_env(os.environ, existing_url, token)
+            os.execvpe(cmd[0], cmd, child_env)
+
+        idle_timeout = _parse_idle_timeout(os.environ.get("PROVRUN_RELAY_IDLE_TIMEOUT", "300.0"))
+        _, bound_port, stop_fn = _start_relay(sock_path, "127.0.0.1", 0, idle_timeout)
+        child_env = _prepare_child_env(os.environ, f"http://127.0.0.1:{bound_port}", token)
+        proc = None
+        try:
+            proc = subprocess.Popen(cmd, env=child_env)
+
+            def _forward_sig(signum, _frame):
+                if proc is not None and proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.send_signal(signum)
+
+            signal.signal(signal.SIGTERM, _forward_sig)
+            signal.signal(signal.SIGINT, _forward_sig)
+            rc = proc.wait()
+            return (128 + (-rc)) if rc < 0 else rc
+        finally:
+            stop_fn()
+    except Exception as exc:
+        sys.stderr.write(f"provrun-relay-exec error: {exc}\\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
+'''
+
+
 def render_mcp_call_script(
     python_shebang: str = "#!/usr/bin/env python3",  # Shebang line for the executable script
 ) -> str:  # Complete standalone Python script text for /tools/bin/mcp-call
@@ -501,12 +784,19 @@ def render_mcp_call_script(
     return _STANDALONE_SCRIPT.replace("#!/usr/bin/env python3", python_shebang, 1)
 
 
+def render_relay_exec_script(
+    python_shebang: str = "#!/usr/bin/env python3",  # Shebang line for the executable script
+) -> str:  # Complete standalone Python script text for /tools/bin/provrun-relay-exec
+    """Return the standalone stdlib-only ``provrun-relay-exec`` executable script source."""
+    return _RELAY_EXEC_SCRIPT.replace("#!/usr/bin/env python3", python_shebang, 1)
+
+
 def stage_tools_bin(
     dest_dir: Path,  # Host directory to populate read-only for /tools/bin mount
     *,
     python_executable: str | None = None,  # Optional explicit interpreter path for the shebang
-) -> Path:  # Path to the frozen host tools_bin directory containing executable mcp-call
-    """Write ``mcp-call`` into ``dest_dir`` (mode ``0o555``) and freeze ``dest_dir`` read-only."""
+) -> Path:  # Path to the frozen host tools_bin directory containing executable helpers
+    """Write ``mcp-call`` and ``provrun-relay-exec`` into ``dest_dir`` (mode ``0o555``) and freeze ``dest_dir``."""
     if python_executable is not None and any(ch in python_executable for ch in ("\r", "\n", "\x00")):
         raise ProvrunError("python_executable must not contain CR, LF, or NUL characters")
     target = Path(dest_dir)
@@ -516,18 +806,22 @@ def stage_tools_bin(
         target.chmod(0o755)
     else:
         target.mkdir(parents=True, exist_ok=True)
-    script_path = target / MCP_CALL_BIN_NAME
-    if script_path.is_symlink():
-        raise ProvrunError(f"mcp-call destination must not be a symlink: {script_path}")
-    if script_path.exists():
-        script_path.chmod(0o644)
     if python_executable:
         py_path = Path(python_executable)
         eff_py = str(py_path.resolve()) if py_path.exists() else python_executable
         shebang = f"#!{eff_py}"
     else:
         shebang = "#!/usr/bin/env python3"
-    script_path.write_text(render_mcp_call_script(shebang), encoding="utf-8")
-    script_path.chmod(0o555)
+    for bin_name, content in (
+        (MCP_CALL_BIN_NAME, render_mcp_call_script(shebang)),
+        (RELAY_EXEC_BIN_NAME, render_relay_exec_script(shebang)),
+    ):
+        script_path = target / bin_name
+        if script_path.is_symlink():
+            raise ProvrunError(f"{bin_name} destination must not be a symlink: {script_path}")
+        if script_path.exists():
+            script_path.chmod(0o644)
+        script_path.write_text(content, encoding="utf-8")
+        script_path.chmod(0o555)
     target.chmod(0o555)
     return target

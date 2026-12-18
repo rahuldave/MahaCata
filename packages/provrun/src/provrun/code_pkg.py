@@ -390,6 +390,9 @@ class CodeManifest:
     container: ContainerRuntime | None = None  # Optional OCI container runtime
     wire_protocol: str = "provrun-worker-v1"  # Worker wire contract version
     io_schema: Mapping[str, str] = field(default_factory=dict)  # Optional input/output catalog schema URIs
+    workspace_uri: str | None = None  # Optional default catalog folder URI projected writable at /workspace
+    workspace_mode: str | None = None  # Optional default workspace mode ("writable")
+    workspace_export_patch: bool = False  # When True, host exports /output/workspace.patch before sealing
     api_version: str = CODE_API_VERSION  # Schema version string
     uri: str = ""  # Canonical selectorless code+pkg:// folder URI
     pinned_uri: str = ""  # Resolved pinned catalog URI for code.yaml or folder commit
@@ -409,6 +412,20 @@ class CodeManifest:
             raise RunSettingError(
                 f"code.yaml wire_protocol must be one of {WIRE_PROTOCOLS}, not {self.wire_protocol!r}"
             )
+        if self.workspace_uri is not None:
+            if not isinstance(self.workspace_uri, str) or not self.workspace_uri.strip():
+                raise RunSettingError("code.yaml workspace_uri must be a non-empty URI string")
+            try:
+                parse(self.workspace_uri.strip())
+            except UriError as exc:
+                raise RunSettingError(f"code.yaml workspace_uri is not a valid URI: {exc}") from None
+            object.__setattr__(self, "workspace_uri", self.workspace_uri.strip())
+        if self.workspace_mode is not None:
+            if not isinstance(self.workspace_mode, str) or self.workspace_mode.strip().lower() != "writable":
+                raise RunSettingError(f"code.yaml workspace_mode must be 'writable', not {self.workspace_mode!r}")
+            object.__setattr__(self, "workspace_mode", "writable")
+        if not isinstance(self.workspace_export_patch, bool):
+            raise RunSettingError("code.yaml workspace_export_patch must be true or false")
         object.__setattr__(self, "name", clean_name)
 
     def to_dict(self) -> dict[str, Any]:  # JSON/YAML-serializable code.yaml mapping
@@ -429,6 +446,12 @@ class CodeManifest:
         }
         if self.io_schema:
             out["io_schema"] = dict(self.io_schema)
+        if self.workspace_uri is not None:
+            out["workspace_uri"] = self.workspace_uri
+        if self.workspace_mode is not None:
+            out["workspace_mode"] = self.workspace_mode
+        if self.workspace_export_patch:
+            out["workspace_export_patch"] = True
         return out
 
 
@@ -442,7 +465,19 @@ def parse_code_manifest(
     """Validate and construct a ``CodeManifest`` from a parsed ``code.yaml`` mapping."""
     if not isinstance(doc, Mapping):
         raise RunSettingError("code.yaml must be a YAML mapping")
-    allowed = {"api_version", "kind", "name", "description", "source", "runtime", "wire_protocol", "io_schema"}
+    allowed = {
+        "api_version",
+        "kind",
+        "name",
+        "description",
+        "source",
+        "runtime",
+        "wire_protocol",
+        "io_schema",
+        "workspace_uri",
+        "workspace_mode",
+        "workspace_export_patch",
+    }
     unknown = sorted(set(doc) - allowed)
     if unknown:
         raise RunSettingError(f"code.yaml has unknown keys: {', '.join(unknown)}")
@@ -519,6 +554,11 @@ def parse_code_manifest(
         io_schema[str(k)] = v.strip()
     raw_api_ver = doc.get("api_version")
     raw_wire = doc.get("wire_protocol")
+    raw_ws_uri = doc.get("workspace_uri")
+    raw_ws_mode = doc.get("workspace_mode")
+    raw_ws_patch = doc.get("workspace_export_patch", False)
+    if not isinstance(raw_ws_patch, bool):
+        raise RunSettingError("code.yaml workspace_export_patch must be true or false")
     return CodeManifest(
         api_version=CODE_API_VERSION if raw_api_ver is None else str(raw_api_ver),
         kind=str(doc.get("kind") or ""),
@@ -529,6 +569,9 @@ def parse_code_manifest(
         container=container,
         wire_protocol="provrun-worker-v1" if raw_wire is None else str(raw_wire),
         io_schema=io_schema,
+        workspace_uri=None if raw_ws_uri is None else str(raw_ws_uri),
+        workspace_mode=None if raw_ws_mode is None else str(raw_ws_mode),
+        workspace_export_patch=raw_ws_patch,
         uri=uri,
         pinned_uri=pinned_uri,
         sha256=sha256,

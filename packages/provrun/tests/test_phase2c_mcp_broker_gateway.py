@@ -897,7 +897,7 @@ def test_sandbox_and_docker_wire_tools_bin_and_broker_socket(tmp_path: Path, mon
             broker_token_file=sym_tok,
         )
 
-    # macOS sandbox-exec command allows only the literal Unix socket + tools_bin_dir read-only
+    # macOS sandbox-exec command uses 0o400 broker_token_file (never env token) + exact-port localhost TCP rule
     sb_cmd, sb_env = build_sandbox_exec_command(
         entrypoint=("python", "/code/main.py"),
         code_dir=code_dir,
@@ -908,13 +908,21 @@ def test_sandbox_and_docker_wire_tools_bin_and_broker_socket(tmp_path: Path, mon
         tools_bin_dir=tools_dir,
         broker_socket_path=sock_path,
         broker_url="http://127.0.0.1:9999",
-        broker_token="tok-123",
+        broker_token_file=tok_path,
+        broker_tcp_port=9999,
+        wrap_with_relay_exec=True,
         execution_id="exec-sb-1",
     )
     assert f'(remote unix-socket (path-literal "{sock_path.resolve()}"))' in sb_cmd[2]
+    assert '(allow network-outbound (remote tcp "localhost:9999"))' in sb_cmd[2]
+    assert f'(literal "{tok_path.resolve()}")' in sb_cmd[2]
     assert sb_env["PROVRUN_BROKER_SOCKET"] == str(sock_path.resolve())
+    assert sb_env["PROVRUN_BROKER_TOKEN_FILE"] == str(tok_path.resolve())
+    assert "PROVRUN_BROKER_TOKEN" not in sb_env
+    assert "tok-123-super-secret" not in sb_cmd[2]
     assert sb_env["PROVRUN_TOOLS_BIN_DIR"] == str(tools_dir.resolve())
     assert str(tools_dir.resolve()) in sb_env["PATH"]
+    assert str((tools_dir / "provrun-relay-exec").resolve()) in sb_cmd
     with pytest.raises(Exception, match="must not be a symlink"):
         build_sandbox_exec_command(
             entrypoint=("python", "/code/main.py"),
@@ -947,7 +955,7 @@ def test_sandbox_and_docker_wire_tools_bin_and_broker_socket(tmp_path: Path, mon
     assert uniso_env["PROVRUN_BROKER_TOKEN"] == "tok-123"
     assert uniso_env["PROVRUN_BROKER_SOCKET"] == str(sock_path.resolve())
 
-    # Docker command mounts /tools/bin:ro, /run/mahacata/broker.sock:rw, and NEVER embeds token value in argv!
+    # Docker command mounts /tools/bin:ro, /run/mahacata/broker.token:ro, and NEVER passes -e PROVRUN_BROKER_TOKEN!
     docker_cmd = build_docker_run_command(
         image="ghcr.io/example/worker@sha256:" + "c" * 64,
         entrypoint=("python", "/code/main.py"),
@@ -961,17 +969,21 @@ def test_sandbox_and_docker_wire_tools_bin_and_broker_socket(tmp_path: Path, mon
         tools_bin_dir=tools_dir,
         broker_socket_path=sock_path,
         broker_url="http://mahacata-broker:8090",
-        pass_broker_token_env=True,
+        broker_token_file=tok_path,
+        wrap_with_relay_exec=True,
     )
     assert f"{tools_dir.resolve()}:/tools/bin:ro" in docker_cmd
     assert f"{sock_path.resolve()}:/run/mahacata/broker.sock:rw" in docker_cmd
+    assert f"{tok_path.resolve()}:/run/mahacata/broker.token:ro" in docker_cmd
     assert "PROVRUN_BROKER_SOCKET=/run/mahacata/broker.sock" in docker_cmd
     assert "PROVRUN_BROKER_URL=http://mahacata-broker:8090" in docker_cmd
+    assert "PROVRUN_BROKER_TOKEN_FILE=/run/mahacata/broker.token" in docker_cmd
     assert any(arg.startswith("PATH=/tools/bin:") for arg in docker_cmd)
-    assert "PROVRUN_BROKER_TOKEN" in docker_cmd  # name-only -e PROVRUN_BROKER_TOKEN!
+    assert "PROVRUN_BROKER_TOKEN" not in docker_cmd
     assert not any(arg.startswith("PROVRUN_BROKER_TOKEN=") for arg in docker_cmd)
+    assert "/tools/bin/provrun-relay-exec" in docker_cmd
 
-    # run_container_worker passes PROVRUN_BROKER_TOKEN in subprocess env (never argv)
+    # run_container_worker mounts broker.token :ro (zero token in argv or subprocess env) and wraps with relay-exec
     from provrun.code_pkg import CodeManifest, CodeSource, ContainerRuntime
     from provrun.docker_orchestrator import DockerProbeResult, run_container_worker
 
@@ -1019,9 +1031,13 @@ def test_sandbox_and_docker_wire_tools_bin_and_broker_socket(tmp_path: Path, mon
         )
     )
     assert wres.exit_code == 0
-    assert captured_env[0] is not None and captured_env[0]["PROVRUN_BROKER_TOKEN"] == "tok-docker-secret"
+    assert captured_env[0] is None
     assert "tok-docker-secret" not in " ".join(captured_argv[0])
+    assert "PROVRUN_BROKER_TOKEN" not in captured_argv[0]
+    assert "PROVRUN_BROKER_TOKEN_FILE=/run/mahacata/broker.token" in captured_argv[0]
     assert "PROVRUN_EXECUTION_ID=exec-from-runspec" in captured_argv[0]
+    assert "/tools/bin/provrun-relay-exec" in captured_argv[0]
+    assert not (ctx.folder / "broker_tok").exists()
 
 
 def test_live_bwrap_calls_broker_gateway_over_uds_with_unshare_net(tmp_path: Path) -> None:
