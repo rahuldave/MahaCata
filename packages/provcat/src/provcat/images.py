@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from .discover import discover_manifest_folders_detailed
-from .errors import ConfigError, NotFound, ProvcatError, StoreError, UriError
+from .errors import ConfigError, ImageNotFoundError, NotFound, ProvcatError, StoreError, UriError
+from .hooks import AccessDenied
 from .uri import Selector, Uri, _check_segment, parse, parse_selector
 
 if TYPE_CHECKING:
@@ -865,7 +866,11 @@ def _snapshot_and_parse_image(
     """Snapshot one ``image.yaml`` URI, hash its raw bytes, and return the validated manifest."""
     try:
         snap = catalog.snapshot(file_uri)
-    except (NotFound, FileNotFoundError, ProvcatError) as exc:
+    except AccessDenied:
+        raise
+    except (NotFound, FileNotFoundError) as exc:
+        raise ImageNotFoundError(f"cannot read image manifest {file_uri}: {exc}") from exc
+    except ProvcatError as exc:
         raise ConfigError(f"cannot read image manifest {file_uri}: {exc}") from exc
     pinned = _preserve_pin_selector(parsed_uri.folder_uri, snap.pinned)
     snap_path = Path(snap.path)
@@ -892,33 +897,70 @@ def _read_image_by_sha256(
 ) -> ImageManifest:
     """Find the committed ``image.yaml`` revision whose ``digest`` matches ``target_digest``."""
     base_file = str(parse(parsed_uri.folder_uri).child(IMAGE_MANIFEST_FILENAME))
+    had_existing_manifest = False
+    saw_malformed = False
+    unpinned_latest = False
     try:
         latest = _snapshot_and_parse_image(catalog, parsed_uri, base_file)
+    except AccessDenied:
+        raise
+    except ImageNotFoundError:
+        latest = None
     except ConfigError:
         latest = None
-    if latest is not None and "?at=commit:" in latest.pinned_uri and latest.digest == target_digest:
-        return latest
+        had_existing_manifest = True
+        saw_malformed = True
+    if latest is not None:
+        had_existing_manifest = True
+        unpinned_latest = "?at=commit:" not in latest.pinned_uri
+        if not unpinned_latest and latest.digest == target_digest:
+            return latest
 
     try:
         commits = catalog.log(parsed_uri.folder_uri, limit=_SHA256_LOG_SCAN_LIMIT)
-    except (NotFound, StoreError, ProvcatError) as exc:
+    except AccessDenied:
+        raise
+    except NotFound as exc:
+        err_cls: type[ConfigError] = (
+            ImageNotFoundError if (not had_existing_manifest and not saw_malformed) else ConfigError
+        )
+        raise err_cls(f"image manifest {parsed_uri.folder_uri} has no commit matching {target_digest}: {exc}") from exc
+    except (StoreError, ProvcatError) as exc:
         raise ConfigError(
             f"image manifest {parsed_uri.folder_uri} has no commit matching {target_digest}: {exc}"
         ) from exc
 
-    for info in commits:
+    for idx, info in enumerate(commits):
         commit_sel = Selector("commit", info.id)
         commit_file = str(parse(parsed_uri.folder_uri).child(IMAGE_MANIFEST_FILENAME).with_selector(commit_sel))
         try:
             cand = _snapshot_and_parse_image(catalog, parsed_uri, commit_file)
-        except ConfigError:
+        except AccessDenied:
+            raise
+        except ImageNotFoundError:
             continue
+        except ConfigError:
+            had_existing_manifest = True
+            saw_malformed = True
+            continue
+        had_existing_manifest = True
+        if idx == 0 and unpinned_latest and latest is not None and "?at=version:" in latest.pinned_uri:
+            if cand.sha256 == latest.sha256:
+                unpinned_latest = False
         if cand.digest == target_digest:
             return cand
-    raise ConfigError(
+    miss_msg = (
         f"no committed image.yaml under {parsed_uri.folder_uri} matches digest {target_digest} "
         f"(checked latest + {len(commits)} prior commits)"
     )
+    if (not had_existing_manifest and not saw_malformed) or (
+        parsed_uri.name == "_digest"
+        and not saw_malformed
+        and not unpinned_latest
+        and len(commits) < _SHA256_LOG_SCAN_LIMIT
+    ):
+        raise ImageNotFoundError(miss_msg)
+    raise ConfigError(miss_msg)
 
 
 def _read_image_by_stage(
@@ -928,6 +970,8 @@ def _read_image_by_stage(
     """Resolve an ``image://...?at=stage:<name>`` folder stage pointer to its ``commit:`` and read ``image.yaml``."""
     try:
         res = catalog.resolve(parsed_uri.uri)
+    except AccessDenied:
+        raise
     except (NotFound, ProvcatError) as exc:
         raise ConfigError(f"cannot resolve image stage {parsed_uri.uri}: {exc}") from exc
     pinned_folder = _preserve_pin_selector(parsed_uri.folder_uri, res.physical)
@@ -944,7 +988,12 @@ def read_image(
     *,
     mode: str = "lenient",  # Evidence mode: "lenient" or "strict"
 ) -> ImageManifest:  # Validated ImageManifest with uri, pinned_uri, and sha256 populated
-    """Read, snapshot, hash, and validate ``image.yaml`` for an ``image://`` URI."""
+    """Read, snapshot, hash, and validate ``image.yaml`` for an ``image://`` URI.
+
+    Raises ``ImageNotFoundError`` (subclass of ``NotFound`` and ``ConfigError``) when no
+    manifest exists, propagates ``AccessDenied`` from read hooks, and raises ``ConfigError``
+    for malformed manifests or ``strict``-mode violations.
+    """
     clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
     if clean_mode not in ("lenient", "strict"):
         raise ConfigError(f"mode must be 'lenient' or 'strict', got {mode!r}")
@@ -980,6 +1029,7 @@ def write_image(
     mode: str = "lenient",  # Admission/evidence mode passed to admit hooks
     auto_registered: bool = False,  # True when minted automatically on cache/catalog miss
     policy: Any = None,  # Optional governance policy forwarded to admit hooks
+    policies: Sequence[Any] = (),  # Optional stacked governance policies forwarded to admit hooks
     registry_credentials: Any = None,  # Optional host registry credentials forwarded to admit hooks
 ) -> tuple[str, str]:  # (pinned_uri, sha256) of the committed image.yaml
     """Validate, run catalog ``admit`` hooks, write, and commit ``image.yaml`` under an ``image://`` folder."""
@@ -1002,6 +1052,10 @@ def write_image(
 
     folder_obj = parse(parsed_uri.folder_uri)
     physical_folder = catalog.resolve(folder_obj).physical
+    if clean_mode == "strict":
+        store = catalog._driver(physical_folder)
+        if getattr(store, "commit", None) is None or not getattr(store, "supports_commits", True):
+            raise ConfigError(f"strict mode requires a versioned store for image manifest {parsed_uri.folder_uri}")
     checks_accumulator: list[dict[str, str]] = []
 
     def _commit_work(req: Any) -> tuple[str, str]:
@@ -1036,7 +1090,9 @@ def write_image(
             msg = str(exc).lower()
             if "nothing to commit" in msg or "no changes" in msg:
                 pinned = _preserve_pin_selector(parsed_uri.folder_uri, catalog.pin(parsed_uri.folder_uri))
-            elif "has no commits" in msg or "does not support" in msg or "not versioned" in msg:
+            elif clean_mode != "strict" and (
+                "has no commits" in msg or "does not support" in msg or "not versioned" in msg
+            ):
                 pinned = parsed_uri.file_uri
             else:
                 raise
@@ -1052,6 +1108,8 @@ def write_image(
     }
     if policy is not None:
         admit_kwargs["policy"] = policy
+    if policies:
+        admit_kwargs["policies"] = tuple(policies)
     if registry_credentials is not None:
         admit_kwargs["registry_credentials"] = registry_credentials
     return catalog._run("admit", folder_obj, physical_folder, _commit_work, **admit_kwargs)

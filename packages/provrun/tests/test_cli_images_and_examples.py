@@ -1884,7 +1884,7 @@ def test_pr2_minor_followups_provrun(tmp_path: Path, monkeypatch: pytest.MonkeyP
     g_unreg, _, _ = ResourceBroker(
         [unreg_ext_tag], profile=pol_allow_hub, secrets_manager=sm_u
     ).authorize_container_image(scope_dev, unreg_ext_tag, catalog=cat, env="dev", auto_register=True)
-    assert not g_unreg.granted and "cannot read image manifest" in g_unreg.reason
+    assert not g_unreg.granted and "allowed registries" in g_unreg.reason
 
     minted = ImageManifest(
         kind="base",
@@ -3238,3 +3238,436 @@ def test_pr2_r3_adversarial_must_fix_regressions(tmp_path: Path, monkeypatch: py
         cat, "docker.io", ["docker.io/acme/a", "docker.io/acme/b"], tenant="acme", env="prod", mode="strict"
     )
     assert _resolve_registry_username({}, None) is None
+
+
+def test_pr3_image_read_errors_and_unified_autoregister(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PR 3 redesign: no overwrites on strict/hook errors, canonical ext/ URIs, and stacked policies."""
+    import re
+
+    from provcat import (
+        AccessDenied,
+        Catalog,
+        ConfigError,
+        Hooks,
+        ImageAttestation,
+        ImageManifest,
+        ImageSource,
+        YamlConfig,
+        read_image,
+        write_image,
+    )
+    from provevi import compile_profile_policy
+    from provrun.access import Grant, ResourceBroker, RunScope, StubBroker
+    from provrun.errors import ProvrunError
+    from provrun.image_resolver import ImageResolver, image_registry_gate
+    from provrun.secrets import LocalEnvSecretsManager
+
+    store_root = tmp_path / "store"
+    store_root.mkdir()
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_doc = {
+        "stores": {"local": {"driver": "file", "root": str(store_root), "versioned": True}},
+        "schemes": {
+            "image": {
+                "parts": ["org", "domain", "env"],
+                "rest": "path",
+                "target": "local:///i/{org}/{domain}/{env}/{path}",
+                "pass_selector": True,
+            },
+        },
+        "registries": {
+            "ghcr.io": {"mirrors": ["mirror.local"]},
+            "mirror.local": {"insecure_http": True},
+        },
+    }
+    cfg_path.write_text(yaml.safe_dump(cfg_doc, sort_keys=False), encoding="utf-8")
+    cat = Catalog.open(YamlConfig(cfg_path, writable=True))
+    scope_dev = RunScope(run_id="r-p3-d", org="acme", domain="fin", env="dev", actor="alice")
+    scope_prod = RunScope(run_id="r-p3-p", org="acme", domain="fin", env="prod", actor="alice")
+
+    # 1. Existing ext/ manifest failing strict mode (user 0:0) or hook AccessDenied is NEVER overwritten
+    root_ext_uri = "image://acme/fin/prod/ext/docker.io/library/python/3.13"
+    write_image(
+        cat,
+        root_ext_uri,
+        ImageManifest(
+            kind="base",
+            name="3.13",
+            digest=DIGEST_A,
+            user="0:0",
+            source=ImageSource(kind="registry", ref=f"docker.io/library/python:3.13@{DIGEST_A}"),
+            attestation=ImageAttestation(kind="cosign", issuer="https://iss", subject="sub"),
+            uri=root_ext_uri,
+            origin="ext",
+        ),
+    )
+    orig_root_bytes = (store_root / "i/acme/fin/prod/ext/docker.io/library/python/3.13/image.yaml").read_bytes()
+    pol_strict_auto = compile_profile_policy(
+        {"execution": {"allow_external_images": True, "image_auto_register": True}}
+    )
+    with pytest.raises(ConfigError, match="root container user"):
+        ImageResolver().auto_register_external_image(
+            cat,
+            f"docker.io/library/python:3.13@{DIGEST_A}",
+            org="acme",
+            domain="fin",
+            env="prod",
+            mode="strict",
+            policies=(pol_strict_auto,),
+        )
+    assert (store_root / "i/acme/fin/prod/ext/docker.io/library/python/3.13/image.yaml").read_bytes() == orig_root_bytes
+
+    g_strict_ex, _, _ = (
+        StubBroker([root_ext_uri], physical_schemes=frozenset())
+        .with_profile(pol_strict_auto)
+        .authorize_container_image(scope_prod, root_ext_uri, catalog=cat, env="prod", mode="strict", auto_register=True)
+    )
+    assert not g_strict_ex.granted and "root container user" in g_strict_ex.reason
+    assert (store_root / "i/acme/fin/prod/ext/docker.io/library/python/3.13/image.yaml").read_bytes() == orig_root_bytes
+
+    # Read-hook AccessDenied also refuses auto-registration without overwriting
+    cat_deny_read = Catalog(
+        cat.config,
+        hooks=Hooks({"snapshot": [lambda ctx, req, nxt: (_ for _ in ()).throw(AccessDenied("no snap"))]}),
+        cache_root=tmp_path / "cd_cache",
+    )
+    with pytest.raises(AccessDenied, match="no snap"):
+        ImageResolver().auto_register_external_image(
+            cat_deny_read,
+            f"docker.io/library/python:3.13@{DIGEST_A}",
+            org="acme",
+            domain="fin",
+            env="dev",
+            mode="lenient",
+        )
+    g_hook_d, _, _ = (
+        StubBroker([root_ext_uri], physical_schemes=frozenset())
+        .with_profile(pol_strict_auto)
+        .authorize_container_image(
+            scope_prod, root_ext_uri, catalog=cat_deny_read, env="prod", mode="lenient", auto_register=True
+        )
+    )
+    assert not g_hook_d.granted and "no snap" in g_hook_d.reason
+
+    # 2. Named tag HEAD protection vs append-only _digest bucket
+    tag_dev_uri = "image://acme/fin/dev/ext/docker.io/library/python/3.13"
+    write_image(
+        cat,
+        tag_dev_uri,
+        ImageManifest(
+            kind="base",
+            name="3.13",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref=f"docker.io/library/python:3.13@{DIGEST_A}"),
+            uri=tag_dev_uri,
+            origin="ext",
+        ),
+    )
+    g_tag_mm, _, _ = (
+        StubBroker([f"{tag_dev_uri}?at={DIGEST_B}"], physical_schemes=frozenset())
+        .with_profile(pol_strict_auto)
+        .authorize_container_image(
+            scope_dev, f"{tag_dev_uri}?at={DIGEST_B}", catalog=cat, env="dev", mode="lenient", auto_register=True
+        )
+    )
+    assert not g_tag_mm.granted and "cannot read image manifest" in g_tag_mm.reason
+    assert read_image(cat, tag_dev_uri).digest == DIGEST_A
+
+    # Append-only _digest bucket appends DIGEST_B while keeping DIGEST_A queryable
+    dig_bucket = "image://acme/fin/dev/ext/docker.io/library/python/_digest"
+    g_dig_a, m_dig_a, _ = (
+        StubBroker([f"{dig_bucket}?at={DIGEST_A}"], physical_schemes=frozenset())
+        .with_profile(pol_strict_auto)
+        .authorize_container_image(
+            scope_dev, f"{dig_bucket}?at={DIGEST_A}", catalog=cat, env="dev", mode="lenient", auto_register=True
+        )
+    )
+    assert g_dig_a.granted and m_dig_a is not None and m_dig_a.digest == DIGEST_A
+    g_dig_b, m_dig_b, _ = (
+        StubBroker([f"{dig_bucket}?at={DIGEST_B}"], physical_schemes=frozenset())
+        .with_profile(pol_strict_auto)
+        .authorize_container_image(
+            scope_dev, f"{dig_bucket}?at={DIGEST_B}", catalog=cat, env="dev", mode="lenient", auto_register=True
+        )
+    )
+    assert g_dig_b.granted and m_dig_b is not None and m_dig_b.digest == DIGEST_B
+    assert read_image(cat, f"{dig_bucket}?at={DIGEST_A}").digest == DIGEST_A
+    assert read_image(cat, f"{dig_bucket}?at={DIGEST_B}").digest == DIGEST_B
+
+    # 3. Non-canonical ext/ URIs, non-sha256 selectors, digest-only without ?at=sha256:, and tagged ?at=sha256:
+    for bad_uri, msg in (
+        ("image://acme/fin/dev/ext/index.docker.io/library/python/3.12", "non-canonical external image URI"),
+        ("image://acme/fin/dev/ext/docker.io/python/3.12", "non-canonical external image URI"),
+        ("image://acme/fin/dev/ext/docker.io/library/python/3.12?at=stage:prod", "no stage"),
+        (f"image://acme/fin/dev/ext/docker.io/library/python/3.12?at=commit:{'a' * 64}", "only '\\?at=sha256:<hex>'"),
+        ("image://acme/fin/dev/ext/docker.io/library/busybox/_digest", "without \\?at=sha256"),
+    ):
+        g_bad, _, _ = (
+            StubBroker([bad_uri], physical_schemes=frozenset())
+            .with_profile(pol_strict_auto)
+            .authorize_container_image(scope_dev, bad_uri, catalog=cat, env="dev", mode="lenient", auto_register=True)
+        )
+        assert not g_bad.granted and re.search(msg, g_bad.reason), (bad_uri, g_bad.reason)
+
+    # Canonical tagged ext/ URI with ?at=sha256: preserves digest pin and commits cleanly
+    tagged_new = f"image://acme/fin/dev/ext/docker.io/library/python/3.12?at={DIGEST_A}"
+    g_tag_ok, m_tag_ok, _ = (
+        StubBroker([tagged_new], physical_schemes=frozenset())
+        .with_profile(pol_strict_auto)
+        .authorize_container_image(scope_dev, tagged_new, catalog=cat, env="dev", mode="lenient", auto_register=True)
+    )
+    assert g_tag_ok.granted and m_tag_ok is not None and m_tag_ok.digest == DIGEST_A
+
+    # Canonical tagged ext/ URI without selector + auto_register error handling
+    unreg_no_sel = "image://acme/fin/dev/ext/docker.io/library/python/3.11"
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ImageResolver,
+            "auto_register_external_image",
+            lambda *a, **kw: (_ for _ in ()).throw(ProvrunError("boom-ar")),
+        )
+        g_ar_err, _, _ = (
+            StubBroker([unreg_no_sel], physical_schemes=frozenset())
+            .with_profile(pol_strict_auto)
+            .authorize_container_image(
+                scope_dev, unreg_no_sel, catalog=cat, env="dev", mode="lenient", auto_register=True
+            )
+        )
+        assert not g_ar_err.granted and "auto-registration failed" in g_ar_err.reason
+
+    # 4. Unprofiled strict auto_register denied & stacked policies enforced everywhere (including image_registry_gate)
+    unreg_prod_py = f"image://acme/fin/prod/ext/docker.io/library/python/3.12?at={DIGEST_A}"
+    g_unprof, _, _ = StubBroker([unreg_prod_py], physical_schemes=frozenset()).authorize_container_image(
+        scope_prod, unreg_prod_py, catalog=cat, env="prod", mode="strict", auto_register=True
+    )
+    assert not g_unprof.granted and "forbidden in strict mode" in g_unprof.reason
+
+    pol_outer_open = compile_profile_policy({"execution": {"allow_external_images": True, "image_auto_register": True}})
+    pol_inner_ghcr = compile_profile_policy(
+        {
+            "execution": {
+                "allow_external_images": True,
+                "image_auto_register": True,
+                "allowed_image_registries": ["ghcr.io"],
+            }
+        }
+    )
+    pol_inner_cat = compile_profile_policy(
+        {"execution": {"allow_external_images": True, "require_cataloged_images": True, "image_auto_register": True}}
+    )
+    unreg_dev_new = f"image://acme/fin/dev/ext/docker.io/library/alpine/3.20?at={DIGEST_A}"
+    g_stack_ext, _, _ = (
+        ResourceBroker([unreg_dev_new], physical_schemes=frozenset(), profile=pol_inner_ghcr)
+        .with_profile(pol_outer_open)
+        .authorize_container_image(scope_dev, unreg_dev_new, catalog=cat, env="dev", mode="lenient", auto_register=True)
+    )
+    assert not g_stack_ext.granted
+    assert not (store_root / "i/acme/fin/dev/ext/docker.io/library/alpine/3.20/image.yaml").exists()
+
+    g_stack_raw, _, _ = (
+        ResourceBroker(["image://acme/fin/dev/ext/"], physical_schemes=frozenset(), profile=pol_inner_cat)
+        .with_profile(pol_outer_open)
+        .authorize_container_image(
+            scope_dev,
+            f"docker.io/library/alpine:3.20@{DIGEST_A}",
+            catalog=cat,
+            env="dev",
+            mode="lenient",
+            auto_register=True,
+        )
+    )
+    assert not g_stack_raw.granted and "requires cataloged image://" in g_stack_raw.reason
+    assert not (store_root / "i/acme/fin/dev/ext/docker.io/library/alpine/3.20/image.yaml").exists()
+
+    # image_registry_gate enforces ALL stacked policies passed via write_image(policies=...)
+    cat_gated = Catalog(cat.config, hooks=Hooks({"admit": [image_registry_gate]}), cache_root=tmp_path / "cg")
+    with pytest.raises(AccessDenied):
+        write_image(
+            cat_gated,
+            "image://acme/fin/dev/ext/docker.io/library/alpine/3.20",
+            ImageManifest(
+                kind="base",
+                name="3.20",
+                digest=DIGEST_A,
+                source=ImageSource(kind="registry", ref=f"docker.io/library/alpine:3.20@{DIGEST_A}"),
+                uri="image://acme/fin/dev/ext/docker.io/library/alpine/3.20",
+                origin="ext",
+            ),
+            policy=pol_outer_open,
+            policies=(pol_outer_open, pol_inner_ghcr),
+        )
+    # Re-validating existing manifest in auto_register_external_image checks HTTP policy on mirrors too
+    ghcr_ext_prod = "image://acme/fin/prod/ext/ghcr.io/acme/ex/v1"
+    write_image(
+        cat,
+        ghcr_ext_prod,
+        ImageManifest(
+            kind="base",
+            name="v1",
+            digest=DIGEST_A,
+            source=ImageSource(kind="registry", ref=f"ghcr.io/acme/ex:v1@{DIGEST_A}"),
+            uri=ghcr_ext_prod,
+            origin="ext",
+        ),
+    )
+    with pytest.raises(ProvrunError, match="mirror\\.local.*insecure_http"):
+        ImageResolver().auto_register_external_image(
+            cat, f"ghcr.io/acme/ex:v1@{DIGEST_A}", org="acme", domain="fin", env="prod", mode="strict"
+        )
+    # Existing valid manifest with stacked policies in auto_register_external_image succeeds
+    ex_ok = ImageResolver().auto_register_external_image(
+        cat,
+        f"docker.io/library/python:3.13@{DIGEST_A}",
+        org="acme",
+        domain="fin",
+        env="dev",
+        mode="lenient",
+        policies=(pol_outer_open,),
+    )
+    assert ex_ok.digest == DIGEST_A
+
+    # 5. _ProfileBoundBroker custom inner pre-checks: ext/ miss, insecure mirror, source_kind, org fallback
+    inner_hits: list[str] = []
+    sm = LocalEnvSecretsManager(environ={"K": "u:p"})
+
+    class _CustomInnerP3(StubBroker):
+        def __init__(self, ret_m: Any = None) -> None:
+            super().__init__([], physical_schemes=frozenset())
+            self._ret_m = ret_m
+
+        def authorize_container_image(self, ctx, image_ref, **kw):
+            inner_hits.append(image_ref)
+            return Grant("g-p3", image_ref, "pinned_read", "grant", "ok", None, "custom"), self._ret_m, None
+
+    pol_local_only = compile_profile_policy(
+        {
+            "execution": {
+                "allow_external_images": True,
+                "image_auto_register": True,
+                "allowed_image_sources": ["local_daemon"],
+            }
+        }
+    )
+    g_c_src, _, _ = (
+        _CustomInnerP3()
+        .with_profile(pol_local_only)
+        .authorize_container_image(
+            scope_dev, unreg_dev_new, catalog=cat, env="dev", mode="lenient", auto_register=True, secrets_manager=sm
+        )
+    )
+    assert not g_c_src.granted and inner_hits == []
+
+    # Existing ext/ manifest with insecure mirror denied BEFORE custom inner runs
+    g_c_ex_mir, _, _ = (
+        _CustomInnerP3()
+        .with_profile(pol_strict_auto)
+        .authorize_container_image(
+            scope_prod, ghcr_ext_prod, catalog=cat, env="prod", mode="strict", auto_register=True
+        )
+    )
+    assert not g_c_ex_mir.granted and "mirror.local" in g_c_ex_mir.reason and inner_hits == []
+
+    # Existing valid ext/ manifest passes pre-inner check and delegates (also tests empty ctx.org fallback)
+    empty_org_scope = RunScope(run_id="r-no-org", org="", domain="fin", env="dev", actor="alice")
+    tag_dev_m = read_image(cat, tag_dev_uri)
+    g_c_ex_ok, m_c_ex_ok, _ = (
+        _CustomInnerP3(tag_dev_m)
+        .with_profile(pol_outer_open)
+        .authorize_container_image(
+            empty_org_scope, tag_dev_uri, catalog=cat, env="dev", mode="lenient", auto_register=True
+        )
+    )
+    assert g_c_ex_ok.granted and m_c_ex_ok is tag_dev_m and inner_hits == [tag_dev_uri]
+
+    # R1 MUST-FIX #3: direct auto_register_external_image enforces strict-mode ban when no policies are supplied
+    with pytest.raises(ProvrunError, match="forbidden in strict mode"):
+        ImageResolver().auto_register_external_image(
+            cat, f"docker.io/library/debian:12@{DIGEST_A}", org="acme", domain="fin", env="prod", mode="strict"
+        )
+
+    # R1 MUST-FIX #4a: prod image:// URI with insecure mirror rejected even when caller passes env="dev", mode="lenient"
+    g_env_mm, _, _ = (
+        StubBroker([ghcr_ext_prod], physical_schemes=frozenset())
+        .with_profile(pol_outer_open)
+        .authorize_container_image(scope_prod, ghcr_ext_prod, catalog=cat, env="dev", mode="lenient")
+    )
+    assert not g_env_mm.granted and "mirror.local" in g_env_mm.reason and "insecure_http" in g_env_mm.reason
+
+    # _ProfileBoundBroker post-check enforces prod image env when custom inner returns prod manifest under env="dev"
+    ghcr_prod_m = read_image(cat, ghcr_ext_prod)
+    g_pb_env, _, _ = (
+        _CustomInnerP3(ghcr_prod_m)
+        .with_profile(pol_outer_open)
+        .authorize_container_image(scope_dev, ghcr_ext_prod, catalog=cat, env="dev", mode="lenient")
+    )
+    assert not g_pb_env.granted and "mirror.local" in g_pb_env.reason and "insecure_http" in g_pb_env.reason
+    g_pb_raw_env, _, _ = (
+        _CustomInnerP3(ghcr_prod_m)
+        .with_profile(pol_outer_open)
+        .authorize_container_image(scope_dev, f"ghcr.io/acme/ex:v1@{DIGEST_A}", catalog=cat, env="dev", mode="lenient")
+    )
+    assert not g_pb_raw_env.granted and "mirror.local" in g_pb_raw_env.reason and "insecure_http" in g_pb_raw_env.reason
+
+    # R1 MUST-FIX #4b: cross-tenant auto_register rejected for both standard Broker and custom-inner _ProfileBoundBroker
+    class _AllowAllDecide(StubBroker):
+        def decide(self, ctx, uri, mode, resource_kind="input"):
+            return Grant("g-all", uri, mode, "grant", "ok", None, "allow_all")
+
+    other_ext = f"image://other/fin/dev/ext/docker.io/library/debian/12?at={DIGEST_A}"
+    g_xtenant1, _, _ = (
+        _AllowAllDecide([], physical_schemes=frozenset())
+        .with_profile(pol_outer_open)
+        .authorize_container_image(scope_dev, other_ext, catalog=cat, env="dev", mode="lenient", auto_register=True)
+    )
+    assert not g_xtenant1.granted and "cross-tenant" in g_xtenant1.reason
+    assert not (store_root / "i/other/fin/dev/ext/docker.io/library/debian/12/image.yaml").exists()
+
+    inner_hits.clear()
+    g_xtenant2, _, _ = (
+        _CustomInnerP3()
+        .with_profile(pol_outer_open)
+        .authorize_container_image(scope_dev, other_ext, catalog=cat, env="dev", mode="lenient", auto_register=True)
+    )
+    assert not g_xtenant2.granted and "cross-tenant" in g_xtenant2.reason and inner_hits == []
+
+    # R2 MUST-FIX #1: uppercase/whitespace mode="STRICT" cannot bypass strict guards or mirror insecure_http
+    with pytest.raises(ProvrunError, match="mirror\\.local.*insecure_http"):
+        ImageResolver().auto_register_external_image(
+            cat,
+            f"ghcr.io/acme/ex:v1@{DIGEST_A}",
+            org="acme",
+            domain="fin",
+            env="dev",
+            mode="STRICT",
+            policies=(pol_strict_auto,),
+        )
+    g_uc_raw, _, _ = StubBroker([], physical_schemes=frozenset()).authorize_container_image(
+        scope_dev, "docker.io/library/alpine:3.20", catalog=cat, env="dev", mode=" STRICT ", auto_register=False
+    )
+    assert not g_uc_raw.granted and "digest-pinned" in g_uc_raw.reason
+    inner_hits.clear()
+    g_uc_pb, _, _ = (
+        _CustomInnerP3()
+        .with_profile(None, secrets_manager=sm)
+        .authorize_container_image(scope_dev, unreg_dev_new, catalog=cat, env="dev", mode="STRICT", auto_register=True)
+    )
+    assert not g_uc_pb.granted and "forbidden in strict mode" in g_uc_pb.reason and inner_hits == []
+
+    # R2 MUST-FIX #2: empty ctx.org cannot auto-register ext/ URIs on Broker or _ProfileBoundBroker
+    g_empty_b, _, _ = (
+        _AllowAllDecide([], physical_schemes=frozenset())
+        .with_profile(pol_outer_open)
+        .authorize_container_image(
+            empty_org_scope, other_ext, catalog=cat, env="dev", mode="lenient", auto_register=True
+        )
+    )
+    assert not g_empty_b.granted and "cross-tenant" in g_empty_b.reason
+    inner_hits.clear()
+    g_empty_pb, _, _ = (
+        _CustomInnerP3()
+        .with_profile(pol_outer_open)
+        .authorize_container_image(
+            empty_org_scope, other_ext, catalog=cat, env="dev", mode="lenient", auto_register=True
+        )
+    )
+    assert not g_empty_pb.granted and "cross-tenant" in g_empty_pb.reason and inner_hits == []

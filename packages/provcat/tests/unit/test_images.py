@@ -1147,3 +1147,234 @@ def test_pr2_minor_followups_provcat_images_and_registries(tmp_path: Path) -> No
     assert seen_args == {"policy": {"dummy": True}, "registry_credentials": ("u", "p")}
     reloaded = read_image(cat_h, pin)
     assert reloaded.admission.admitted_at is None and reloaded.admission.checks == ()
+
+
+def test_pr3_read_image_error_taxonomy_and_strict_write_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ImageNotFoundError vs AccessDenied vs ConfigError in read_image and strict write_image."""
+    from provcat import AccessDenied, Hooks, ImageNotFoundError, NotFound
+
+    cat = _local_catalog(tmp_path / "cat")
+
+    # 1. Genuine miss raises ImageNotFoundError (subclass of both NotFound and ConfigError)
+    with pytest.raises(ImageNotFoundError) as ei_miss:
+        read_image(cat, "image://acme/finance/dev/never-existed")
+    assert isinstance(ei_miss.value, NotFound) and isinstance(ei_miss.value, ConfigError)
+
+    # 2. Missing folder on ?at=sha256: raises ImageNotFoundError
+    with pytest.raises(ImageNotFoundError):
+        read_image(cat, f"image://acme/finance/dev/never-existed?at=sha256:{DIGEST_A}")
+
+    # 3. Read-hook AccessDenied propagates directly (direct read, ?at=sha256: latest/log/commit, and ?at=stage:)
+    ok_uri = "image://acme/finance/dev/ok-img"
+    write_image(cat, ok_uri, _registry_manifest(name="ok-img", digest=f"sha256:{DIGEST_A}"))
+
+    def _deny_snap(ctx, req, nxt):
+        raise AccessDenied("blocked snapshot")
+
+    cat_deny_snap = Catalog(cat.config, hooks=Hooks({"snapshot": [_deny_snap]}), cache_root=tmp_path / "c1")
+    with pytest.raises(AccessDenied, match="blocked snapshot"):
+        read_image(cat_deny_snap, ok_uri)
+    with pytest.raises(AccessDenied, match="blocked snapshot"):
+        read_image(cat_deny_snap, f"{ok_uri}?at=sha256:{DIGEST_A}")
+
+    def _deny_log(ctx, req, nxt):
+        raise AccessDenied("blocked log")
+
+    cat_deny_log = Catalog(cat.config, hooks=Hooks({"log": [_deny_log]}), cache_root=tmp_path / "c2")
+    with pytest.raises(AccessDenied, match="blocked log"):
+        read_image(cat_deny_log, f"{ok_uri}?at=sha256:{DIGEST_B}")
+
+    # Commit-loop AccessDenied propagation in _read_image_by_sha256
+    snap_calls = [0]
+
+    def _deny_second_snap(ctx, req, nxt):
+        snap_calls[0] += 1
+        if snap_calls[0] >= 2:
+            raise AccessDenied("blocked commit snap")
+        return nxt(req)
+
+    cat_deny_c = Catalog(cat.config, hooks=Hooks({"snapshot": [_deny_second_snap]}), cache_root=tmp_path / "c3")
+    with pytest.raises(AccessDenied, match="blocked commit snap"):
+        read_image(cat_deny_c, f"{ok_uri}?at=sha256:{DIGEST_B}")
+
+    # Stage resolve AccessDenied propagation in _read_image_by_stage
+    def _deny_resolve(ctx, req, nxt):
+        raise AccessDenied("blocked stage resolve")
+
+    cat_deny_st = Catalog(cat.config, hooks=Hooks({"resolve": [_deny_resolve]}), cache_root=tmp_path / "c4")
+    with pytest.raises(AccessDenied, match="blocked stage resolve"):
+        read_image(cat_deny_st, f"{ok_uri}?at=stage:active")
+
+    # 4. Strict violation (root user / local_daemon) raises plain ConfigError, NOT ImageNotFoundError
+    root_uri = "image://acme/finance/dev/root-img"
+    write_image(cat, root_uri, _registry_manifest(name="root-img", digest=f"sha256:{DIGEST_A}", user="0:0"))
+    with pytest.raises(ConfigError) as ei_strict:
+        read_image(cat, root_uri, mode="strict")
+    assert not isinstance(ei_strict.value, ImageNotFoundError)
+
+    # 5. ?at=sha256: mismatch on named tag raises ConfigError (protects HEAD); on _digest raises ImageNotFoundError
+    with pytest.raises(ConfigError) as ei_tag_mm:
+        read_image(cat, f"{ok_uri}?at=sha256:{DIGEST_B}")
+    assert not isinstance(ei_tag_mm.value, ImageNotFoundError)
+
+    dig_uri = "image://acme/finance/dev/ext/docker.io/library/python/_digest"
+    write_image(
+        cat,
+        dig_uri,
+        _registry_manifest(
+            name="_digest",
+            digest=f"sha256:{DIGEST_A}",
+            source={"kind": "registry", "ref": "docker.io/library/python"},
+        ),
+    )
+    with pytest.raises(ImageNotFoundError):
+        read_image(cat, f"{dig_uri}?at=sha256:{DIGEST_B}")
+
+    # Commit-loop missing file (ImageNotFoundError) and catalog.log NotFound with existing manifest -> ConfigError
+    with monkeypatch.context() as mp:
+        mp.setattr(cat, "log", lambda *a, **kw: (_ for _ in ()).throw(NotFound("no log")))
+        with pytest.raises(ConfigError) as ei_log_ex:
+            read_image(cat, f"{ok_uri}?at=sha256:{DIGEST_B}")
+        assert not isinstance(ei_log_ex.value, ImageNotFoundError)
+        with pytest.raises(ImageNotFoundError):
+            read_image(cat, f"image://acme/finance/dev/empty-log?at=sha256:{DIGEST_B}")
+
+    # Commit-loop skipping an earlier commit where image.yaml did not exist yet
+    other_uri = "image://acme/finance/dev/has-gap"
+    cat.put(f"{other_uri}/README.txt", b"first commit without image.yaml\n")
+    cat.commit(other_uri, "no image.yaml yet")
+    write_image(cat, other_uri, _registry_manifest(name="has-gap", digest=f"sha256:{DIGEST_A}"))
+    with pytest.raises(ConfigError) as ei_gap:
+        read_image(cat, f"{other_uri}?at=sha256:{DIGEST_B}")
+    assert not isinstance(ei_gap.value, ImageNotFoundError)
+
+    # 6. write_image(mode="strict") refuses unversioned file store BEFORE writing bytes + forwards policies
+    unv_root = tmp_path / "unv_strict"
+    unv_root.mkdir()
+    cat_unv = Catalog(
+        {
+            "stores": {"local": {"driver": "file", "root": str(unv_root), "versioned": False}},
+            "schemes": cat.config["schemes"],
+        },
+        cache_root=tmp_path / "unv_cache",
+    )
+    with pytest.raises(ConfigError, match="requires a versioned store"):
+        write_image(cat_unv, ok_uri, _registry_manifest(name="ok-img", digest=f"sha256:{DIGEST_A}"), mode="strict")
+    assert not list(unv_root.rglob("image.yaml"))
+
+    seen_policies: list[Any] = []
+
+    def _capture_policies(ctx, req, nxt):
+        seen_policies.append(req.args.get("policies"))
+        return nxt(req)
+
+    cat_pol = Catalog(cat.config, hooks=Hooks({"admit": [_capture_policies]}), cache_root=tmp_path / "c5")
+    write_image(
+        cat_pol,
+        "image://acme/finance/dev/pol-img",
+        _registry_manifest(name="pol-img", digest=f"sha256:{DIGEST_A}"),
+        policies=("p1", "p2"),
+    )
+    assert seen_policies == [("p1", "p2")]
+
+    # R1 MUST-FIX #1: implicit file store (no driver key) & DEFAULT_STORES["file"] blocked in strict mode
+    unv_nodrv = tmp_path / "unv_nodrv"
+    unv_nodrv.mkdir()
+    cat_nodrv = Catalog(
+        {
+            "stores": {"file": {"root": str(unv_nodrv), "versioned": False}},
+            "schemes": {
+                "image": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": "file:///i/{org}/{domain}/{env}/{path}",
+                    "pass_selector": True,
+                }
+            },
+        },
+        cache_root=tmp_path / "c_nodrv",
+    )
+    with pytest.raises(ConfigError, match="requires a versioned store"):
+        write_image(cat_nodrv, ok_uri, _registry_manifest(name="ok-img", digest=f"sha256:{DIGEST_A}"), mode="strict")
+    assert not list(unv_nodrv.rglob("image.yaml"))
+
+    unv_default = tmp_path / "unv_default"
+    unv_default.mkdir()
+    cat_def = Catalog(
+        {
+            "schemes": {
+                "image": {
+                    "parts": ["org", "domain", "env"],
+                    "rest": "path",
+                    "target": f"file://{unv_default}/i/{{org}}/{{domain}}/{{env}}/{{path}}",
+                    "pass_selector": True,
+                }
+            }
+        },
+        cache_root=tmp_path / "c_def",
+    )
+    with pytest.raises(ConfigError, match="requires a versioned store"):
+        write_image(cat_def, ok_uri, _registry_manifest(name="ok-img", digest=f"sha256:{DIGEST_A}"), mode="strict")
+    assert not list(unv_default.rglob("image.yaml"))
+
+    # R1 MUST-FIX #2: _digest raises plain ConfigError on malformed HEAD, uncommitted HEAD, or truncated (>64) log
+    dig_bad = "image://acme/finance/dev/ext/docker.io/library/bad/_digest"
+    cat.put(f"{dig_bad}/image.yaml", b"api_version: bad\n")
+    cat.commit(dig_bad, "corrupt _digest")
+    with pytest.raises(ConfigError) as ei_dig_bad:
+        read_image(cat, f"{dig_bad}?at=sha256:{DIGEST_B}")
+    assert not isinstance(ei_dig_bad.value, ImageNotFoundError)
+
+    dig_uncomm = "image://acme/finance/dev/ext/docker.io/library/uncomm/_digest"
+    cat.put(
+        f"{dig_uncomm}/image.yaml",
+        yaml.safe_dump(
+            _registry_manifest(
+                name="_digest",
+                digest=f"sha256:{DIGEST_A}",
+                user="0:0",
+                source={"kind": "registry", "ref": "docker.io/library/uncomm"},
+            )
+        ).encode("utf-8"),
+    )
+    with pytest.raises(ConfigError) as ei_dig_uncomm:
+        read_image(cat, f"{dig_uncomm}?at=sha256:{DIGEST_B}")
+    assert not isinstance(ei_dig_uncomm.value, ImageNotFoundError)
+
+    from types import SimpleNamespace
+
+    fake_64 = [SimpleNamespace(id=f"{i:064x}") for i in range(64)]
+    with monkeypatch.context() as mp:
+        mp.setattr(cat, "log", lambda *a, **kw: fake_64)
+        with pytest.raises(ConfigError) as ei_trunc:
+            read_image(cat, f"{dig_uri}?at=sha256:{DIGEST_B}")
+        assert not isinstance(ei_trunc.value, ImageNotFoundError)
+
+    # R2 MUST-FIX #3: ObjectStore-style ?at=version: pin matching commits[0] sha256 -> ImageNotFoundError on miss
+    orig_snap = cat.snapshot
+
+    def _version_pinned_snap(u: Any):
+        s = orig_snap(u)
+        if "?at=commit:" not in str(u):
+            return SimpleNamespace(
+                pinned=parse(
+                    "local:///images/acme/finance/dev/ext/docker.io/library/python/_digest/image.yaml?at=version:etag1"
+                ),
+                path=s.path,
+            )
+        return s
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cat, "snapshot", _version_pinned_snap)
+        with pytest.raises(ImageNotFoundError):
+            read_image(cat, f"{dig_uri}?at=sha256:{DIGEST_B}")
+        assert read_image(cat, f"{dig_uri}?at=sha256:{DIGEST_A}").digest == f"sha256:{DIGEST_A}"
+
+    # Non-NotFound, non-AccessDenied ProvcatError from snapshot() wraps as plain ConfigError
+    from provcat import StoreError
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cat, "snapshot", lambda _u: (_ for _ in ()).throw(StoreError("transient io")))
+        with pytest.raises(ConfigError, match="transient io") as ei_io:
+            read_image(cat, ok_uri)
+        assert not isinstance(ei_io.value, ImageNotFoundError)

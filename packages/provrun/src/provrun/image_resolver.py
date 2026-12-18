@@ -26,6 +26,7 @@ from provcat import (
     Catalog,
     ConfigError,
     ImageManifest,
+    ImageNotFoundError,
     ImageSource,
     ProvcatError,
     canonicalize_external_image_uri,
@@ -126,7 +127,8 @@ def _check_registry_and_mirrors_http_policy(
     mode: str = "lenient",
 ) -> None:
     """Reject ``insecure_http: true`` on ``reg_host`` or any mapped mirror host outside ``dev``/``lenient``."""
-    if catalog is None or (mode != "strict" and env == "dev"):
+    clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if catalog is None or (clean_mode != "strict" and env == "dev"):
         return
     checked: set[str] = set()
     for host in (reg_host, *(resolve_registry_host(m) for m in mapped_mirrors)):
@@ -147,7 +149,8 @@ def _check_raw_oci_http_policy(
     mode: str = "lenient",
 ) -> None:
     """Reject ``insecure_http: true`` on a raw OCI ref's host or configured mirrors outside ``dev``/``lenient``."""
-    if catalog is None or (mode != "strict" and env == "dev"):
+    clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if catalog is None or (clean_mode != "strict" and env == "dev"):
         return
     reg_host = resolve_registry_host(raw_ref)
     reg_cfg = _safe_registry_config(catalog, reg_host, tenant=tenant)
@@ -156,7 +159,7 @@ def _check_raw_oci_http_policy(
         for m in (reg_cfg.get("mirrors") or ())
         if isinstance(m, str) and m.strip()
     ]
-    _check_registry_and_mirrors_http_policy(catalog, reg_host, mapped, tenant=tenant, env=env, mode=mode)
+    _check_registry_and_mirrors_http_policy(catalog, reg_host, mapped, tenant=tenant, env=env, mode=clean_mode)
 
 
 def _verify_resolved_image_matches_runtime(
@@ -942,13 +945,15 @@ class ImageResolver:
         env: str,  # Environment segment
         mode: str = "lenient",  # Evidence mode
         policy: ProfilePolicy | None = None,  # Optional ProfilePolicy gating auto-registration
+        policies: Sequence[ProfilePolicy] = (),  # Optional stacked ProfilePolicies gating auto-registration
         secrets_manager: SecretsManager | None = None,  # Optional host SecretsManager for remote digest lookup
         kind: str = "base",  # Image kind assigned to minted image.yaml
         user: str = "1000:1000",  # Default non-root user
         ambient_credentials_allowed: bool | None = None,  # Optional explicit ambient cred override when policy is None
     ) -> ImageManifest:  # Newly committed (or existing) ImageManifest
-        """Canonicalize ``raw_ref``, check policy, resolve digest, run ``admit`` hooks, and commit ``image.yaml``."""
-        canon_uri = canonicalize_external_image_uri(raw_ref, org=org, domain=domain, env=env, mode=mode)
+        """Canonicalize ``raw_ref``, check policies, resolve digest, run ``admit`` hooks, and commit ``image.yaml``."""
+        clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
+        canon_uri = canonicalize_external_image_uri(raw_ref, org=org, domain=domain, env=env, mode=clean_mode)
         parsed_u = validate_image_uri(canon_uri)
         reg_host = parsed_u.registry or "docker.io"
         reg_cfg = _safe_registry_config(catalog, reg_host, tenant=org)
@@ -957,31 +962,39 @@ class ImageResolver:
             for m in (reg_cfg.get("mirrors") or ())
             if isinstance(m, str) and m.strip()
         )
-        _check_registry_and_mirrors_http_policy(catalog, reg_host, mirrors, tenant=org, env=env, mode=mode)
+        _check_registry_and_mirrors_http_policy(catalog, reg_host, mirrors, tenant=org, env=env, mode=clean_mode)
 
-        if policy is not None:
-            policy.check_image(
+        eff_policies: tuple[ProfilePolicy, ...] = tuple(
+            dict.fromkeys(([policy] if policy is not None else []) + list(policies))
+        )
+        for pol in eff_policies:
+            pol.check_uri_scheme("image")
+            pol.check_image(
                 parsed_u.folder_uri,
                 raw_ref=raw_ref,
                 origin="ext",
                 source_kind="registry",
                 resolved_ref=raw_ref,
                 mirrors=mirrors,
-                mode=mode,
+                mode=clean_mode,
                 auto_register=True,
             )
 
         try:
-            existing = read_image(catalog, canon_uri, mode=mode)
-        except ConfigError:
+            existing = read_image(catalog, canon_uri, mode=clean_mode)
+        except ImageNotFoundError:
             existing = None
         if existing is not None:
-            if policy is not None:
+            ex_ref: str | None = None
+            ex_mirrors: tuple[str, ...] = ()
+            if existing.source.kind == "registry":
+                ex_host = _effective_registry_host(existing.source)
                 ex_ref = (
                     f"{_strip_tag_and_digest(existing.source.ref)}@{existing.digest}"
-                    if existing.source.kind == "registry" and existing.digest
-                    else (existing.source.ref if existing.source.kind == "registry" else None)
+                    if existing.digest
+                    else existing.source.ref
                 )
+                ex_cfg = _safe_registry_config(catalog, ex_host, tenant=org)
                 ex_mirrors = tuple(
                     dict.fromkeys(
                         [
@@ -989,19 +1002,32 @@ class ImageResolver:
                                 map_ref_to_mirror(existing.source.ref, m, digest=existing.digest)
                                 for m in existing.source.mirrors
                             ),
-                            *mirrors,
+                            *(
+                                map_ref_to_mirror(existing.source.ref, str(m).strip(), digest=existing.digest)
+                                for m in (ex_cfg.get("mirrors") or ())
+                                if isinstance(m, str) and m.strip()
+                            ),
                         ]
                     )
                 )
-                policy.check_image(
+                _check_registry_and_mirrors_http_policy(
+                    catalog, ex_host, ex_mirrors, tenant=org, env=env, mode=clean_mode
+                )
+            for pol in eff_policies:
+                pol.check_image(
                     existing.pinned_uri or existing.uri,
                     origin=existing.origin,
                     source_kind=existing.source.kind,
                     resolved_ref=ex_ref,
                     mirrors=ex_mirrors,
-                    mode=mode,
+                    mode=clean_mode,
                 )
             return existing
+
+        if clean_mode == "strict" and (
+            not eff_policies or not all(p.effective_image_auto_register(mode="strict") for p in eff_policies)
+        ):
+            raise RunSettingError("on-the-fly image auto-registration is forbidden in strict mode")
 
         digest: str | None = (
             f"sha256:{parsed_u.selector.value}"
@@ -1013,7 +1039,11 @@ class ImageResolver:
             ambient_ok = (
                 ambient_credentials_allowed
                 if ambient_credentials_allowed is not None
-                else ((mode != "strict") if policy is None else policy.ambient_credentials_allowed)
+                else (
+                    all(p.ambient_credentials_allowed for p in eff_policies)
+                    if eff_policies
+                    else (clean_mode != "strict")
+                )
             )
             with _isolated_docker_inspect_env(ambient_credentials_allowed=ambient_ok) as inspect_env:
                 local_info = _docker_inspect_json(docker_bin, raw_ref, env=inspect_env)
@@ -1069,11 +1099,12 @@ class ImageResolver:
             parsed_u.folder_uri,
             manifest,
             message=f"auto-register {raw_ref}",
-            mode=mode,
+            mode=clean_mode,
             auto_registered=True,
-            policy=policy,
+            policy=eff_policies[0] if eff_policies else None,
+            policies=eff_policies,
         )
-        return read_image(catalog, pinned, mode=mode)
+        return read_image(catalog, pinned, mode=clean_mode)
 
     def ensure_image(
         self,
@@ -1440,8 +1471,16 @@ def image_registry_gate(
     """Admission gate checking ``source.ref``, ``source.registry``, and ``source.mirrors`` against ``ProfilePolicy``."""
     if req.spot != "admit" or req.args.get("kind") != "image":
         return next(req)
-    policy = req.args.get("policy")
-    if not isinstance(policy, ProfilePolicy):
+    gate_policies: list[ProfilePolicy] = []
+    single_pol = req.args.get("policy")
+    if isinstance(single_pol, ProfilePolicy):
+        gate_policies.append(single_pol)
+    extra_pols = req.args.get("policies")
+    if isinstance(extra_pols, (list, tuple)):
+        for p in extra_pols:
+            if isinstance(p, ProfilePolicy) and p not in gate_policies:
+                gate_policies.append(p)
+    if not gate_policies:
         return next(req)
     raw_manifest = req.args.get("manifest")
     if not isinstance(raw_manifest, Mapping) or req.logical is None:
@@ -1461,15 +1500,16 @@ def image_registry_gate(
                     map_ref_to_mirror(manifest.source.ref, m, digest=manifest.digest) for m in manifest.source.mirrors
                 )
             )
-        policy.check_image(
-            parsed_u.folder_uri,
-            origin=parsed_u.origin,
-            source_kind=manifest.source.kind,
-            resolved_ref=manifest.source.ref if manifest.source.kind == "registry" else None,
-            mirrors=mapped_mirrors,
-            mode=mode,
-            auto_register=bool(req.args.get("auto_registered", False)),
-        )
+        for pol in gate_policies:
+            pol.check_image(
+                parsed_u.folder_uri,
+                origin=parsed_u.origin,
+                source_kind=manifest.source.kind,
+                resolved_ref=manifest.source.ref if manifest.source.kind == "registry" else None,
+                mirrors=mapped_mirrors,
+                mode=mode,
+                auto_register=bool(req.args.get("auto_registered", False)),
+            )
     except (ProveviError, ProvrunError) as exc:
         raise AccessDenied(str(exc)) from exc
     checks = req.args.get("checks")

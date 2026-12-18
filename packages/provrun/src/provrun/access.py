@@ -42,6 +42,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from provcat import UriError, parse
@@ -137,6 +138,81 @@ class RunScope:
     domain: str  # The run's domain
     env: str  # The run's environment, such as dev or prod
     actor: str  # Who runs it
+
+
+def _ext_uri_to_canonical_raw_ref(parsed_u: Any, clean_ref: str, *, mode: str) -> str:
+    """Convert a canonical ``image://.../ext/...`` ParsedImageUri to a raw OCI ref, preserving ``?at=sha256:``."""
+    from provcat import canonicalize_external_image_uri, validate_image_uri
+
+    sel = parsed_u.selector
+    if sel is not None and sel.kind != "sha256":
+        raise ProvrunError(
+            f"cannot auto-register {clean_ref!r} with selector '?at={sel}'; only '?at=sha256:<hex>' is supported"
+        )
+    repo_path = "/".join(parsed_u.repo)
+    if parsed_u.name == "_digest":
+        if sel is None:
+            raise ProvrunError(f"cannot auto-register digest-only {clean_ref!r} without ?at=sha256:<hex>")
+        raw_ref = f"{parsed_u.registry}/{repo_path}@sha256:{sel.value}"
+    elif sel is not None:
+        raw_ref = f"{parsed_u.registry}/{repo_path}:{parsed_u.name}@sha256:{sel.value}"
+    else:
+        raw_ref = f"{parsed_u.registry}/{repo_path}:{parsed_u.name}"
+    canon_folder = validate_image_uri(
+        canonicalize_external_image_uri(
+            raw_ref,
+            org=parsed_u.org,
+            domain=parsed_u.domain,
+            env=parsed_u.env,
+            mode=mode,
+        )
+    ).folder_uri
+    if canon_folder != parsed_u.folder_uri:
+        raise ProvrunError(f"non-canonical external image URI {clean_ref!r}; use {canon_folder!r}")
+    return raw_ref
+
+
+def _preflight_auto_register(
+    catalog: Any,
+    raw_ref: str,
+    *,
+    canon_uri: str | None,
+    reg_host: str,
+    tenant_org: str | None,
+    env: str,
+    mode: str,
+    profiles: Sequence[ProfilePolicy],
+) -> tuple[str, ...]:
+    """Enforce strict guard, mirror HTTP policy, and all stacked profiles before on-the-fly image auto-registration."""
+    from .image_resolver import _check_registry_and_mirrors_http_policy, map_ref_to_mirror
+
+    clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if clean_mode == "strict" and (
+        not profiles or not all(p.effective_image_auto_register(mode="strict") for p in profiles)
+    ):
+        raise ProvrunError("on-the-fly image auto-registration is forbidden in strict mode")
+    reg_cfg = (catalog.registry_config(reg_host, tenant=tenant_org) if catalog is not None else None) or {}
+    mirrors = tuple(
+        dict.fromkeys(
+            map_ref_to_mirror(raw_ref, str(m).strip())
+            for m in (reg_cfg.get("mirrors") or ())
+            if isinstance(m, str) and m.strip()
+        )
+    )
+    _check_registry_and_mirrors_http_policy(catalog, reg_host, mirrors, tenant=tenant_org, env=env, mode=clean_mode)
+    for prof in profiles:
+        prof.check_uri_scheme("image")
+        prof.check_image(
+            canon_uri,
+            raw_ref=raw_ref,
+            origin="ext",
+            source_kind="registry",
+            resolved_ref=raw_ref,
+            mirrors=mirrors,
+            mode=clean_mode,
+            auto_register=True,
+        )
+    return mirrors
 
 
 class Broker(ABC):
@@ -365,11 +441,12 @@ class Broker(ABC):
         auto_register: bool = False,  # Whether to allow on-the-fly auto-registration on catalog miss
     ) -> tuple[Grant, Any, SecretLease | None]:  # (Grant, ImageManifest | None, SecretLease | None)
         """Authorize a container image (``image://`` or raw OCI ref) and lease its host registry credential."""
-        from provcat import ConfigError, ProvcatError, read_image, validate_image_uri
+        from provcat import ConfigError, ImageNotFoundError, ProvcatError, read_image, validate_image_uri
 
         from .image_resolver import ImageResolver, resolve_registry_host
 
         clean_ref = image_ref.strip() if isinstance(image_ref, str) else ""
+        mode = mode.strip().lower() if isinstance(mode, str) else ""
         uri = clean_ref if "://" in clean_ref else f"oci://{clean_ref}"
         policy_name = self.__class__.__name__
         eff_env = env or getattr(ctx, "env", "dev")
@@ -397,7 +474,9 @@ class Broker(ABC):
                 parsed_u = validate_image_uri(clean_ref)
             except ConfigError as exc:
                 return _deny(str(exc))
-            tenant_org = tenant_org or parsed_u.org
+            ctx_org = tenant_org
+            img_tenant = ctx_org or parsed_u.org
+            img_http_env = eff_env if (eff_env != "dev" or parsed_u.env == "dev") else parsed_u.env
             for prof in profiles:
                 try:
                     prof.check_uri_scheme("image")
@@ -411,6 +490,46 @@ class Broker(ABC):
                 return _deny(f"catalog is required to resolve {clean_ref!r}")
             try:
                 manifest = read_image(catalog, clean_ref, mode=mode)
+            except ImageNotFoundError as exc:
+                if auto_register and parsed_u.origin == "ext" and parsed_u.registry and parsed_u.repo:
+                    if not ctx_org or parsed_u.org != ctx_org:
+                        return _deny(
+                            f"cannot auto-register cross-tenant external image {clean_ref!r} "
+                            f"for org {parsed_u.org!r} from run org {ctx_org!r}"
+                        )
+                    try:
+                        raw_ext_ref = _ext_uri_to_canonical_raw_ref(parsed_u, clean_ref, mode=mode)
+                        _preflight_auto_register(
+                            catalog,
+                            raw_ext_ref,
+                            canon_uri=parsed_u.uri,
+                            reg_host=parsed_u.registry,
+                            tenant_org=img_tenant,
+                            env=img_http_env,
+                            mode=mode,
+                            profiles=profiles,
+                        )
+                    except (ProvcatError, ProvrunError, ProveviError) as pre_exc:
+                        return _deny(str(pre_exc))
+                    ambient_ok = (
+                        all(p.ambient_credentials_allowed for p in profiles) if profiles else (mode != "strict")
+                    )
+                    try:
+                        manifest = ImageResolver().auto_register_external_image(
+                            catalog,
+                            raw_ext_ref,
+                            org=parsed_u.org,
+                            domain=parsed_u.domain,
+                            env=parsed_u.env,
+                            mode=mode,
+                            policies=profiles,
+                            secrets_manager=eff_sm,
+                            ambient_credentials_allowed=ambient_ok,
+                        )
+                    except (ProvcatError, ProvrunError, ProveviError) as reg_exc:
+                        return _deny(f"auto-registration failed for {clean_ref!r}: {reg_exc}")
+                else:
+                    return _deny(f"cannot read image manifest {clean_ref!r}: {exc}")
             except ProvcatError as exc:
                 return _deny(f"cannot read image manifest {clean_ref!r}: {exc}")
             from .image_resolver import _effective_registry_host, _strip_tag_and_digest, map_ref_to_mirror
@@ -427,7 +546,7 @@ class Broker(ABC):
                 resolved_ref = None
             try:
                 reg_cfg = (
-                    catalog.registry_config(reg_host, tenant=tenant_org)
+                    catalog.registry_config(reg_host, tenant=img_tenant)
                     if (reg_host is not None and catalog is not None)
                     else None
                 ) or {}
@@ -461,7 +580,7 @@ class Broker(ABC):
 
                 try:
                     _check_registry_and_mirrors_http_policy(
-                        catalog, reg_host or "", all_mirrors, tenant=tenant_org, env=eff_env, mode=mode
+                        catalog, reg_host or "", all_mirrors, tenant=img_tenant, env=img_http_env, mode=mode
                     )
                 except (ProvrunError, ProvcatError) as exc:
                     return _deny(str(exc))
@@ -500,10 +619,6 @@ class Broker(ABC):
             except (ProvrunError, ProvcatError) as exc:
                 return _deny(str(exc))
             if auto_register:
-                if mode == "strict" and (
-                    not profiles or not all(p.effective_image_auto_register(mode="strict") for p in profiles)
-                ):
-                    return _deny("on-the-fly image auto-registration is forbidden in strict mode")
                 if catalog is None or not tenant_org or not getattr(ctx, "domain", None):
                     return _deny("auto_register requires catalog, org, and domain")
                 try:
@@ -514,27 +629,22 @@ class Broker(ABC):
                         env=eff_env,
                         mode=mode,
                     )
-                except ConfigError as exc:
+                    _preflight_auto_register(
+                        catalog,
+                        clean_ref,
+                        canon_uri=canon_uri,
+                        reg_host=reg_host,
+                        tenant_org=tenant_org,
+                        env=eff_env,
+                        mode=mode,
+                        profiles=profiles,
+                    )
+                except (ProvcatError, ProvrunError, ProveviError) as exc:
                     return _deny(str(exc))
-                for prof in profiles:
-                    try:
-                        prof.check_uri_scheme("image")
-                        prof.check_image(
-                            canon_uri,
-                            raw_ref=clean_ref,
-                            origin="ext",
-                            source_kind="registry",
-                            resolved_ref=clean_ref,
-                            mirrors=mirrors,
-                            mode=mode,
-                            auto_register=True,
-                        )
-                    except ProveviError as exc:
-                        return _deny(str(exc))
                 auto_grant = self.decide(ctx, canon_uri, "pinned_read", "image")
                 if not auto_grant.granted:
                     return auto_grant, None, None
-                ambient_ok = all(p.ambient_credentials_allowed for p in profiles)
+                ambient_ok = all(p.ambient_credentials_allowed for p in profiles) if profiles else (mode != "strict")
                 try:
                     resolver = ImageResolver()
                     manifest = resolver.auto_register_external_image(
@@ -544,7 +654,7 @@ class Broker(ABC):
                         domain=ctx.domain,
                         env=eff_env,
                         mode=mode,
-                        policy=None,
+                        policies=profiles,
                         secrets_manager=eff_sm,
                         ambient_credentials_allowed=ambient_ok,
                     )
@@ -1299,6 +1409,7 @@ class _ProfileBoundBroker(Broker):
         auto_register: bool = False,
     ) -> tuple[Grant, Any, SecretLease | None]:
         """Enforce outer ProfilePolicy image rules, delegating when inner overrides container image auth."""
+        mode = mode.strip().lower() if isinstance(mode, str) else ""
         eff_sm = secrets_manager if secrets_manager is not None else self.secrets_manager
         if not self._inner_overrides_authorize_container_image():
             return super().authorize_container_image(
@@ -1312,8 +1423,10 @@ class _ProfileBoundBroker(Broker):
                 auto_register=auto_register,
             )
         from provcat import (
+            ImageNotFoundError,
             ProvcatError,
             canonicalize_external_image_uri,
+            read_image,
             validate_image_uri,
         )
 
@@ -1327,14 +1440,17 @@ class _ProfileBoundBroker(Broker):
             resolve_registry_host,
         )
 
-        tenant_org = getattr(ctx, "org", None)
+        ctx_org = getattr(ctx, "org", None)
+        tenant_org = ctx_org
         eff_env = env or getattr(ctx, "env", None) or "dev"
+        img_http_env = eff_env
+        eff_profiles = self.effective_profiles()
 
-        def _cfg_mirrors(ref_for_mirror: str, reg_host: str) -> tuple[str, ...]:
+        def _cfg_mirrors(ref_for_mirror: str, reg_host: str, org_name: str | None) -> tuple[str, ...]:
             """Map configured ``registries:`` mirrors for ``reg_host`` onto ``ref_for_mirror``."""
             if catalog is None:
                 return ()
-            reg_cfg = catalog.registry_config(reg_host, tenant=tenant_org) or {}
+            reg_cfg = catalog.registry_config(reg_host, tenant=org_name) or {}
             return tuple(
                 dict.fromkeys(
                     map_ref_to_mirror(ref_for_mirror, str(m).strip())
@@ -1345,50 +1461,99 @@ class _ProfileBoundBroker(Broker):
 
         clean_ref = image_ref.strip() if isinstance(image_ref, str) else ""
         pre_canon_uri: str | None = None
-        if self.profile is not None:
-            try:
-                if clean_ref.startswith("image://"):
-                    parsed_u = validate_image_uri(clean_ref)
+        try:
+            if clean_ref.startswith("image://"):
+                parsed_u = validate_image_uri(clean_ref)
+                tenant_org = ctx_org or parsed_u.org
+                img_http_env = eff_env if (eff_env != "dev" or parsed_u.env == "dev") else parsed_u.env
+                if self.profile is not None:
                     self.profile.check_uri_scheme("image")
-                    self.profile.check_image(parsed_u.uri, origin=parsed_u.origin, mode=mode)
-                else:
-                    clean_ref = _validate_oci_image_ref(clean_ref, field_name="container_image")
-                    raw_mirrors = _cfg_mirrors(clean_ref, resolve_registry_host(clean_ref))
-                    if auto_register:
-                        self.profile.check_uri_scheme("image")
-                        pre_canon_uri = (
-                            canonicalize_external_image_uri(
-                                clean_ref,
-                                org=tenant_org,
-                                domain=ctx.domain,
-                                env=eff_env,
-                                mode=mode,
+                if (
+                    auto_register
+                    and parsed_u.origin == "ext"
+                    and parsed_u.registry
+                    and parsed_u.repo
+                    and catalog is not None
+                ):
+                    try:
+                        existing_m = read_image(catalog, clean_ref, mode=mode)
+                    except ImageNotFoundError:
+                        if not ctx_org or parsed_u.org != ctx_org:
+                            raise ProvrunError(
+                                f"cannot auto-register cross-tenant external image {clean_ref!r} "
+                                f"for org {parsed_u.org!r} from run org {ctx_org!r}"
                             )
-                            if catalog is not None and tenant_org and getattr(ctx, "domain", None)
-                            else None
-                        )
-                        self.profile.check_image(
-                            pre_canon_uri,
-                            raw_ref=clean_ref,
-                            origin="ext",
-                            source_kind="registry",
-                            resolved_ref=clean_ref,
-                            mirrors=raw_mirrors,
+                        raw_ext_ref = _ext_uri_to_canonical_raw_ref(parsed_u, clean_ref, mode=mode)
+                        _preflight_auto_register(
+                            catalog,
+                            raw_ext_ref,
+                            canon_uri=parsed_u.uri,
+                            reg_host=parsed_u.registry,
+                            tenant_org=tenant_org,
+                            env=img_http_env,
                             mode=mode,
-                            auto_register=True,
+                            profiles=eff_profiles,
                         )
                     else:
-                        self.profile.check_image(
-                            None,
-                            raw_ref=clean_ref,
-                            source_kind="registry",
-                            resolved_ref=clean_ref,
-                            mirrors=raw_mirrors,
+                        if existing_m.source.kind == "registry":
+                            ex_host = _effective_registry_host(existing_m.source)
+                            ex_mirrors = tuple(
+                                dict.fromkeys(
+                                    [
+                                        *(
+                                            map_ref_to_mirror(existing_m.source.ref, m, digest=existing_m.digest)
+                                            for m in existing_m.source.mirrors
+                                        ),
+                                        *_cfg_mirrors(existing_m.source.ref, ex_host, tenant_org),
+                                    ]
+                                )
+                            )
+                            _check_registry_and_mirrors_http_policy(
+                                catalog, ex_host, ex_mirrors, tenant=tenant_org, env=img_http_env, mode=mode
+                            )
+                        if self.profile is not None:
+                            self.profile.check_image(parsed_u.uri, origin=parsed_u.origin, mode=mode)
+                elif self.profile is not None:
+                    self.profile.check_image(parsed_u.uri, origin=parsed_u.origin, mode=mode)
+            else:
+                clean_ref = _validate_oci_image_ref(clean_ref, field_name="container_image")
+                reg_host = resolve_registry_host(clean_ref)
+                _check_raw_oci_http_policy(catalog, clean_ref, tenant=tenant_org, env=eff_env, mode=mode)
+                if auto_register:
+                    pre_canon_uri = (
+                        canonicalize_external_image_uri(
+                            clean_ref,
+                            org=tenant_org,
+                            domain=ctx.domain,
+                            env=eff_env,
                             mode=mode,
-                            auto_register=False,
                         )
-            except (ProvcatError, ProvrunError, ProveviError) as exc:
-                return self._deny(clean_ref or str(image_ref), "pinned_read", str(exc)), None, None
+                        if catalog is not None and tenant_org and getattr(ctx, "domain", None)
+                        else None
+                    )
+                    _preflight_auto_register(
+                        catalog,
+                        clean_ref,
+                        canon_uri=pre_canon_uri,
+                        reg_host=reg_host,
+                        tenant_org=tenant_org,
+                        env=eff_env,
+                        mode=mode,
+                        profiles=eff_profiles,
+                    )
+                elif self.profile is not None:
+                    raw_mirrors = _cfg_mirrors(clean_ref, reg_host, tenant_org)
+                    self.profile.check_image(
+                        None,
+                        raw_ref=clean_ref,
+                        source_kind="registry",
+                        resolved_ref=clean_ref,
+                        mirrors=raw_mirrors,
+                        mode=mode,
+                        auto_register=False,
+                    )
+        except (ProvcatError, ProvrunError, ProveviError) as exc:
+            return self._deny(clean_ref or str(image_ref), "pinned_read", str(exc)), None, None
         grant, manifest, lease = self.inner.authorize_container_image(
             ctx,
             image_ref,
@@ -1404,6 +1569,14 @@ class _ProfileBoundBroker(Broker):
 
         try:
             if manifest is not None:
+                m_uri_for_meta = manifest.pinned_uri or manifest.uri
+                m_tenant = tenant_org
+                m_http_env = img_http_env
+                if m_uri_for_meta and m_uri_for_meta.startswith("image://"):
+                    m_parsed = validate_image_uri(m_uri_for_meta)
+                    m_tenant = m_tenant or m_parsed.org
+                    if m_http_env == "dev" and m_parsed.env != "dev":
+                        m_http_env = m_parsed.env
                 reg_ref: str | None = None
                 all_mirrors: list[str] = []
                 if manifest.source.kind == "registry":
@@ -1413,7 +1586,7 @@ class _ProfileBoundBroker(Broker):
                     for m in manifest.source.mirrors:
                         all_mirrors.append(map_ref_to_mirror(manifest.source.ref, m, digest=manifest.digest))
                     if catalog is not None:
-                        reg_cfg = catalog.registry_config(reg_host, tenant=tenant_org) or {}
+                        reg_cfg = catalog.registry_config(reg_host, tenant=m_tenant) or {}
                         for m in reg_cfg.get("mirrors") or ():
                             if isinstance(m, str) and m.strip():
                                 all_mirrors.append(
@@ -1423,8 +1596,8 @@ class _ProfileBoundBroker(Broker):
                         catalog,
                         reg_host,
                         tuple(dict.fromkeys(all_mirrors)),
-                        tenant=tenant_org,
-                        env=eff_env,
+                        tenant=m_tenant,
+                        env=m_http_env,
                         mode=mode,
                     )
                 if self.profile is not None:
@@ -1448,7 +1621,7 @@ class _ProfileBoundBroker(Broker):
                 clean_raw = _validate_oci_image_ref(clean_ref, field_name="container_image")
                 _check_raw_oci_http_policy(catalog, clean_raw, tenant=tenant_org, env=eff_env, mode=mode)
                 if self.profile is not None:
-                    raw_mirrors = _cfg_mirrors(clean_raw, resolve_registry_host(clean_raw))
+                    raw_mirrors = _cfg_mirrors(clean_raw, resolve_registry_host(clean_raw), tenant_org)
                     self.profile.check_image(
                         pre_canon_uri,
                         raw_ref=clean_raw,
@@ -1457,6 +1630,7 @@ class _ProfileBoundBroker(Broker):
                         resolved_ref=clean_raw,
                         mirrors=raw_mirrors,
                         mode=mode,
+                        auto_register=auto_register,
                     )
         except (ProveviError, ProvrunError, ProvcatError) as exc:
             if lease is not None and eff_sm is not None:
