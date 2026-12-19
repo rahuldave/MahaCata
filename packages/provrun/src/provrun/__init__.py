@@ -69,7 +69,7 @@ from .docker_orchestrator import (
     run_container_worker,
     verify_container_attestation,
 )
-from .errors import ProvrunError, RunFileError, RunNotFound, RunSettingError
+from .errors import ExecutionFencedError, ProvrunError, RunFileError, RunNotFound, RunSettingError
 from .evidence import EvidenceError, read_events
 from .executors import (
     AgenticJudge,
@@ -82,6 +82,16 @@ from .executors import (
     RunExecutor,
     SingleRunExecutor,
     make_child_run_id,
+)
+from .http_execution_client import (
+    CONTROL_TOKEN_FILE_ENV,
+    CONTROL_URL_ENV,
+    ExecutionReporter,
+    ExecutionStatusSnapshot,
+    HttpExecutionClient,
+    SqliteExecutionReporter,
+    build_execution_reporter,
+    read_control_token_file,
 )
 from .image_resolver import (
     DOCKER_HUB_AUTH_KEYS,
@@ -267,6 +277,8 @@ __all__ = [
     "DEFAULT_GREP_MAX_FILES",
     "DEFAULT_GREP_MAX_FILE_BYTES",
     "DEFAULT_GREP_MAX_FOLDERS",
+    "CONTROL_TOKEN_FILE_ENV",
+    "CONTROL_URL_ENV",
     "DEFAULT_GREP_MAX_MATCHES",
     "DEFAULT_GREP_TIMEOUT_SECONDS",
     "DEFAULT_LIST_MAX_ENTRIES",
@@ -286,12 +298,16 @@ __all__ = [
     "EXECUTION_TOPOLOGIES",
     "EloJudge",
     "EvidenceError",
+    "ExecutionFencedError",
     "ExecutionHandle",
     "ExecutionOutcome",
     "ExecutionPlan",
+    "ExecutionReporter",
+    "ExecutionStatusSnapshot",
     "ExecutionStore",
     "GRANTED_BY_RESOURCE_BROKER",
     "Grant",
+    "HttpExecutionClient",
     "ImageResolver",
     "InputCheckError",
     "InputSpec",
@@ -356,6 +372,7 @@ __all__ = [
     "SecretsManager",
     "SingleRunExecutor",
     "Snapshot",
+    "SqliteExecutionReporter",
     "SqliteExecutionStore",
     "Stager",
     "StagingEntry",
@@ -380,6 +397,7 @@ __all__ = [
     "WorkflowResult",
     "build_bwrap_command",
     "build_docker_run_command",
+    "build_execution_reporter",
     "build_rerun_spec",
     "build_sandbox_exec_command",
     "build_staging_manifest",
@@ -425,6 +443,7 @@ __all__ = [
     "probe_sandbox_exec",
     "read_agent",
     "read_code_pkg",
+    "read_control_token_file",
     "read_events",
     "read_model",
     "redact_presigned_url",

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -31,20 +32,21 @@ from provevi import ProveviError, QueryableEvidenceStore, SqliteStore, project_o
 from provevi.mlflow_copy import copy_run
 from provevi.telemetry import TelemetryPolicy, normal_endpoint
 from provrun import (
-    TERMINAL_EXECUTION_STATUSES,
     AgentSpec,
     AgenticJudge,
     EloJudge,
+    ExecutionFencedError,
+    ExecutionReporter,
+    HttpExecutionClient,
     ReferenceJudge,
     RunFile,
     RunSettings,
     SweepSpec,
+    build_execution_reporter,
     run_judge_pass,
     run_sweep,
     start_run,
 )
-
-from provrun.orchestrator import ExecutionStore, SqliteExecutionStore, _utc_now
 
 from .errors import ProvuiError
 from .jobs import _append_done_if_missing
@@ -713,48 +715,102 @@ def _artifact_rel_paths(outcome: Any) -> list[str]:
     return out
 
 
+def _open_worker_reporter(args: argparse.Namespace) -> ExecutionReporter:
+    """Create the ExecutionReporter for this worker (HttpExecutionClient when PROVRUN_CONTROL_* is set)."""
+    return build_execution_reporter(
+        executions_db=args.executions_db,
+        event_log_path=getattr(args, "stream_file", None),
+    )
+
+
+def _close_reporter(reporter: ExecutionReporter) -> None:
+    """Close any underlying HTTP connection pool held by reporter."""
+    close_fn = getattr(reporter, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
+def _emit_stream_event(reporter: ExecutionReporter, execution_id: str, event: Mapping[str, Any]) -> None:
+    """Append one progress event through ExecutionReporter, ignoring fenced-terminal rejections."""
+    with contextlib.suppress(ExecutionFencedError):
+        reporter.append_events(execution_id, [event])
+
+
 def _finish_execution(
-    exec_store: ExecutionStore,
+    exec_store: ExecutionReporter,
     execution_id: str,
     *,
-    stream_path: Path,
+    stream_path: Path | None = None,
     status: str,
     exit_code: int | None = None,
     run_ids: tuple[str, ...] | list[str] | None = None,
     result: Any = None,
     error_message: str | None = None,
     artifacts: Iterable[str] | None = None,
-) -> None:
-    """Seal the event stream with a done frame before atomically finalizing status in executions.db."""
+) -> bool:
+    """Atomically finalize terminal status first, then append a done frame only when the transition commits."""
+    art_list = [str(a) for a in artifacts if isinstance(a, str) and a] if artifacts is not None else None
     kwargs: dict[str, Any] = {
-        "finished_at": _utc_now(),
         "exit_code": exit_code,
-        "error": error_message,
+        "error_summary": error_message,
+        "artifacts": art_list,
     }
     if run_ids is not None:
         kwargs["run_ids"] = tuple(run_ids)
     if result is not None:
-        kwargs["result"] = result
-    cur = exec_store.get(execution_id)
-    if cur is None or cur.status not in TERMINAL_EXECUTION_STATUSES:
-        preview_rids = tuple(run_ids) if run_ids is not None else (cur.run_ids if cur is not None else ())
-        first_rid = preview_rids[0] if preview_rids else None
+        from provrun.http_execution_client import bound_result_payload
+
+        kwargs["result"] = bound_result_payload(result) if isinstance(exec_store, HttpExecutionClient) else result
+    try:
+        committed = exec_store.transition_status(execution_id, status, **kwargs)
+    except ExecutionFencedError:
+        return False
+    if not isinstance(exec_store, HttpExecutionClient) and stream_path is not None:
+        first_rid = committed.run_ids[0] if committed.run_ids else None
         _append_done_if_missing(
             stream_path,
-            status=status,
+            status=committed.status,
             run_id=first_rid,
             exit_code=exit_code,
-            artifacts=artifacts,
+            artifacts=art_list,
         )
-    exec_store.transition_status(execution_id, status, **kwargs)
+    return True
+
+
+def _fenced_exit_code(exec_store: ExecutionReporter, execution_id: str) -> int:
+    """Return 143 if execution was cancelled, else 1 when terminal status transition was fenced."""
+    with contextlib.suppress(Exception):
+        snap = exec_store.get(execution_id)
+        if snap is not None and (snap.cancel_requested or snap.status == "cancelled"):
+            return 143
+    return 1
 
 
 async def _execute_run_job(args: argparse.Namespace) -> int:
-    """Run one validated RunFile inside this isolated worker and stream LiveFeed items to JSONL."""
-    exec_store = SqliteExecutionStore(Path(args.executions_db))
+    """Run one validated RunFile inside this isolated worker and stream LiveFeed items via ExecutionReporter."""
+    exec_store = _open_worker_reporter(args)
     eid = args.execution_id
     stream_path = Path(args.stream_file)
-    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if not isinstance(exec_store, HttpExecutionClient):
+            stream_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            exec_store.heartbeat(eid, external_ref=f"pid:{os.getpid()}")
+        except ExecutionFencedError:
+            return 143
+        return await _execute_run_job_body(args, exec_store, eid, stream_path)
+    finally:
+        _close_reporter(exec_store)
+
+
+async def _execute_run_job_body(
+    args: argparse.Namespace,
+    exec_store: ExecutionReporter,
+    eid: str,
+    stream_path: Path,
+) -> int:
+    """Run the validated RunFile body using the active ExecutionReporter."""
     spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
     run_file_doc = dict(spec_doc["run_file"])
     mock_response: str | None = spec_doc.get("mock_response")
@@ -878,15 +934,14 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
     loop.add_signal_handler(signal.SIGTERM, _handle_term)
     recorded_run_id: str | None = None
 
-    with stream_path.open("a", encoding="utf-8") as stream_handle:
-        async for item in live.follow():
-            if recorded_run_id is None and live.feed.run_id:
-                recorded_run_id = live.feed.run_id
+    async for item in live.follow():
+        if recorded_run_id is None and live.feed.run_id:
+            recorded_run_id = live.feed.run_id
+            with contextlib.suppress(ExecutionFencedError):
                 exec_store.attach_run_id(eid, recorded_run_id)
-            if item.get("type") == "done":
-                continue
-            stream_handle.write(json.dumps(item) + "\n")
-            stream_handle.flush()
+        if item.get("type") == "done":
+            continue
+        _emit_stream_event(exec_store, eid, item)
 
     worker_paths = (args.executions_db, args.evidence_db, args.runs_root, args.catalog_config, args.catalog_cache)
     try:
@@ -926,7 +981,7 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         "pinned": outcome.bundle.pinned,
         "error": _scrub_paths(raw_outcome_err, *worker_paths) if raw_outcome_err else None,
     }
-    _finish_execution(
+    committed = _finish_execution(
         exec_store,
         eid,
         stream_path=stream_path,
@@ -937,6 +992,8 @@ async def _execute_run_job(args: argparse.Namespace) -> int:
         error_message=result_summary["error"],
         artifacts=_artifact_rel_paths(outcome),
     )
+    if not committed:
+        return _fenced_exit_code(exec_store, eid)
     return 0 if final_status == "completed" else 1
 
 
@@ -949,9 +1006,26 @@ def _free_loopback_port() -> int:
 
 def _execute_tour_job(args: argparse.Namespace) -> int:
     """Execute one allowlisted tutorial or tour shell script in an isolated scratch directory."""
-    exec_store = SqliteExecutionStore(Path(args.executions_db))
+    exec_store = _open_worker_reporter(args)
     eid = args.execution_id
     stream_path = Path(args.stream_file)
+    try:
+        try:
+            exec_store.heartbeat(eid, external_ref=f"pid:{os.getpid()}")
+        except ExecutionFencedError:
+            return 143
+        return _execute_tour_job_body(args, exec_store, eid, stream_path)
+    finally:
+        _close_reporter(exec_store)
+
+
+def _execute_tour_job_body(
+    args: argparse.Namespace,
+    exec_store: ExecutionReporter,
+    eid: str,
+    stream_path: Path,
+) -> int:
+    """Execute one allowlisted tour script body using the active ExecutionReporter."""
     log_path = Path(args.log_file)
     repo_root = Path(args.repo_root).resolve()
     scratch_dir = Path(args.scratch_dir).resolve()
@@ -996,9 +1070,14 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
             "PROVCAT_CONFIG",
             "PROVCAT_CACHE",
             "PROVRUN_RUNS",
+            "PROVRUN_CONTROL_URL",
+            "PROVRUN_CONTROL_TOKEN_FILE",
+            "PROVRUN_CONTROL_TOKEN",
         }
     )
-    child_env = {k: v for k, v in os.environ.items() if k not in tour_strip_env}
+    child_env = {
+        k: v for k, v in os.environ.items() if k not in tour_strip_env and not k.startswith("PROVRUN_CONTROL_")
+    }
     child_env["TOUR_DIR"] = str(scratch_dir / "run")
     child_env["TOUR_S3_PORT"] = str(_free_loopback_port())
     child_env["TOUR_OTLP_PORT"] = str(_free_loopback_port())
@@ -1036,17 +1115,13 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
                 pass
 
         seq = 0
-        with (
-            stream_path.open("a", encoding="utf-8") as stream_handle,
-            log_path.open("a", encoding="utf-8") as log_handle,
-        ):
+        with log_path.open("a", encoding="utf-8") as log_handle:
             assert child.stdout is not None
             for line in child.stdout:
                 log_handle.write(line)
                 log_handle.flush()
                 seq += 1
-                stream_handle.write(json.dumps({"n": seq, "type": "log", "text": line}) + "\n")
-                stream_handle.flush()
+                _emit_stream_event(exec_store, eid, {"n": seq, "type": "log", "text": line})
 
         rc = child.wait()
     finally:
@@ -1060,7 +1135,7 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
     else:
         status = "failed"
         err_msg = f"tour exited with code {rc}"
-    _finish_execution(
+    committed = _finish_execution(
         exec_store,
         eid,
         stream_path=stream_path,
@@ -1069,15 +1144,35 @@ def _execute_tour_job(args: argparse.Namespace) -> int:
         result={"tour_id": entry.id, "online": bool(args.online), "exit_code": rc},
         error_message=err_msg,
     )
+    if not committed:
+        return _fenced_exit_code(exec_store, eid)
     return 0 if status == "completed" else (143 if cancelled else 1)
 
 
 async def _execute_sweep_job(args: argparse.Namespace) -> int:
-    """Run one validated SweepSpec inside this isolated worker and stream per-cell JSONL progress."""
-    exec_store = SqliteExecutionStore(Path(args.executions_db))
+    """Run one validated SweepSpec inside this isolated worker and stream per-cell progress."""
+    exec_store = _open_worker_reporter(args)
     eid = args.execution_id
     stream_path = Path(args.stream_file)
-    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if not isinstance(exec_store, HttpExecutionClient):
+            stream_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            exec_store.heartbeat(eid, external_ref=f"pid:{os.getpid()}")
+        except ExecutionFencedError:
+            return 143
+        return await _execute_sweep_job_body(args, exec_store, eid, stream_path)
+    finally:
+        _close_reporter(exec_store)
+
+
+async def _execute_sweep_job_body(
+    args: argparse.Namespace,
+    exec_store: ExecutionReporter,
+    eid: str,
+    stream_path: Path,
+) -> int:
+    """Run one validated SweepSpec body using the active ExecutionReporter."""
     spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
     spec = SweepSpec.from_dict(dict(spec_doc["sweep"]), where=f"execution:{eid}")
     if spec.settings.store is not None:
@@ -1149,7 +1244,7 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         args.catalog_cache,
         getattr(args, "node_cache", None),
         args.executions_db,
-        Path(args.executions_db).parent,
+        Path(args.executions_db).parent if args.executions_db else None,
     )
     loop = asyncio.get_running_loop()
     seq = 0
@@ -1161,9 +1256,7 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         cell_doc = cell.to_dict()
         if isinstance(cell_doc.get("error"), str):
             cell_doc["error"] = _scrub_paths(cell_doc["error"], *worker_paths)
-        with stream_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"n": seq, "type": "cell", **cell_doc}) + "\n")
-            handle.flush()
+        _emit_stream_event(exec_store, eid, {"n": seq, "type": "cell", **cell_doc})
 
     sweep_kwargs: dict[str, Any] = {
         "catalog": catalog,
@@ -1254,7 +1347,7 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
     for cell_entry in res_doc.get("cells", []):
         if isinstance(cell_entry.get("error"), str):
             cell_entry["error"] = _scrub_paths(cell_entry["error"], *worker_paths)
-    _finish_execution(
+    committed = _finish_execution(
         exec_store,
         eid,
         stream_path=stream_path,
@@ -1264,15 +1357,35 @@ async def _execute_sweep_job(args: argparse.Namespace) -> int:
         result=res_doc,
         error_message=err_msg,
     )
+    if not committed:
+        return _fenced_exit_code(exec_store, eid)
     return 0 if ok else 1
 
 
 async def _execute_judge_job(args: argparse.Namespace) -> int:
     """Run one deterministic or LLM judge pass inside this isolated worker and stream progress."""
-    exec_store = SqliteExecutionStore(Path(args.executions_db))
+    exec_store = _open_worker_reporter(args)
     eid = args.execution_id
     stream_path = Path(args.stream_file)
-    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if not isinstance(exec_store, HttpExecutionClient):
+            stream_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            exec_store.heartbeat(eid, external_ref=f"pid:{os.getpid()}")
+        except ExecutionFencedError:
+            return 143
+        return await _execute_judge_job_body(args, exec_store, eid, stream_path)
+    finally:
+        _close_reporter(exec_store)
+
+
+async def _execute_judge_job_body(
+    args: argparse.Namespace,
+    exec_store: ExecutionReporter,
+    eid: str,
+    stream_path: Path,
+) -> int:
+    """Run one judge pass body using the active ExecutionReporter."""
     spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
     evidence_store = SqliteStore(Path(args.evidence_db), create=True)
     mode = str(spec_doc.get("mode", "contains"))
@@ -1471,9 +1584,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
         """Append one numbered assessment progress event to the worker SSE stream."""
         nonlocal seq
         seq += 1
-        with stream_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"n": seq, "type": "assessment", "assessment": asmt}) + "\n")
-            handle.flush()
+        _emit_stream_event(exec_store, eid, {"n": seq, "type": "assessment", "assessment": asmt})
 
     from provrun.runner import _agent_uses_offline_mock
     from provrun.secrets import worker_secrets_manager
@@ -1491,7 +1602,8 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
 
     def _attach_judge_run(jrid: str) -> None:
         """Register each generated judge child run_id on the owning judge_pass execution."""
-        exec_store.attach_run_id(eid, jrid)
+        with contextlib.suppress(ExecutionFencedError):
+            exec_store.attach_run_id(eid, jrid)
 
     judge_gov_kwargs: dict[str, Any] = {
         "secrets_manager": judge_sm,
@@ -1631,7 +1743,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
             args.catalog_cache,
             getattr(args, "node_cache", None),
             args.executions_db,
-            Path(args.executions_db).parent,
+            Path(args.executions_db).parent if args.executions_db else None,
         )
         _finish_execution(
             exec_store,
@@ -1653,7 +1765,7 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
         }
     else:
         result_doc = {"metric": metric_name, "count": len(recorded), "assessment_ids": [a["id"] for a in recorded]}
-    _finish_execution(
+    committed = _finish_execution(
         exec_store,
         eid,
         stream_path=stream_path,
@@ -1661,18 +1773,38 @@ async def _execute_judge_job(args: argparse.Namespace) -> int:
         exit_code=0 if not cancelled else 143,
         result=result_doc,
     )
+    if not committed:
+        return _fenced_exit_code(exec_store, eid)
     return 0 if not cancelled else 143
 
 
 def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
     """Copy a batch of sealed runs into the server-approved MLflow tracking store."""
-    from urllib.parse import urlsplit
-
     os.environ.setdefault("MLFLOW_LOGGING_LEVEL", "WARNING")
-    exec_store = SqliteExecutionStore(Path(args.executions_db))
+    exec_store = _open_worker_reporter(args)
     eid = args.execution_id
     stream_path = Path(args.stream_file)
-    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if not isinstance(exec_store, HttpExecutionClient):
+            stream_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            exec_store.heartbeat(eid, external_ref=f"pid:{os.getpid()}")
+        except ExecutionFencedError:
+            return 143
+        return _execute_mlflow_copy_job_body(args, exec_store, eid, stream_path)
+    finally:
+        _close_reporter(exec_store)
+
+
+def _execute_mlflow_copy_job_body(
+    args: argparse.Namespace,
+    exec_store: ExecutionReporter,
+    eid: str,
+    stream_path: Path,
+) -> int:
+    """Copy a batch of sealed runs into MLflow using the active ExecutionReporter."""
+    from urllib.parse import urlsplit
+
     spec_doc = json.loads(Path(args.spec_file).read_text(encoding="utf-8"))
     run_ids = [str(r) for r in spec_doc.get("run_ids", [])]
     tracking_uri = str(spec_doc.get("tracking_uri") or "")
@@ -1746,7 +1878,7 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
                 runs_root,
                 runs_root.parent,
                 args.executions_db,
-                Path(args.executions_db).parent,
+                Path(args.executions_db).parent if args.executions_db else None,
             ]
             if parts.scheme == "sqlite" and parts.path:
                 ml_path = Path("/" + parts.path.lstrip("/"))
@@ -1760,9 +1892,7 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
             failed_count += 1
         items.append(item)
         seq += 1
-        with stream_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"n": seq, "type": "mlflow_copy", **item}) + "\n")
-            handle.flush()
+        _emit_stream_event(exec_store, eid, {"n": seq, "type": "mlflow_copy", **item})
 
     if cancelled:
         status = "cancelled"
@@ -1776,7 +1906,7 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
         status = "failed"
         rc = 1
         err_msg = f"{failed_count} of {len(run_ids)} runs failed MLflow copy"
-    _finish_execution(
+    committed = _finish_execution(
         exec_store,
         eid,
         stream_path=stream_path,
@@ -1791,6 +1921,8 @@ def _execute_mlflow_copy_job(args: argparse.Namespace) -> int:
         },
         error_message=err_msg,
     )
+    if not committed:
+        return _fenced_exit_code(exec_store, eid)
     return rc
 
 
@@ -1802,7 +1934,7 @@ def main(
     sub = parser.add_subparsers(dest="mode", required=True)
 
     run_p = sub.add_parser("run")
-    run_p.add_argument("--executions-db", required=True)
+    run_p.add_argument("--executions-db", default=None)
     run_p.add_argument("--execution-id", required=True)
     run_p.add_argument("--spec-file", required=True)
     run_p.add_argument("--stream-file", required=True)
@@ -1814,7 +1946,7 @@ def main(
     run_p.add_argument("--allow-loopback-mcp", action="store_true")
 
     tour_p = sub.add_parser("tour")
-    tour_p.add_argument("--executions-db", required=True)
+    tour_p.add_argument("--executions-db", default=None)
     tour_p.add_argument("--execution-id", required=True)
     tour_p.add_argument("--tour-id", required=True)
     tour_p.add_argument("--repo-root", required=True)
@@ -1825,7 +1957,7 @@ def main(
 
     for sub_name in ("sweep", "judge", "mlflow_copy"):
         ep = sub.add_parser(sub_name)
-        ep.add_argument("--executions-db", required=True)
+        ep.add_argument("--executions-db", default=None)
         ep.add_argument("--execution-id", required=True)
         ep.add_argument("--spec-file", required=True)
         ep.add_argument("--stream-file", required=True)

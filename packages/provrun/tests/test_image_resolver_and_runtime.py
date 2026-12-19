@@ -1175,7 +1175,18 @@ async def _async_test_dag_executor_and_orchestrator_worker(tmp_path: Path, monke
     assert res2.completed == 1 and res2.executed == 0 and res2.skipped == 1
 
     # Test orchestrator_worker.py deserialization for both single_run and dag_sweep!
+    from provrun.orchestrator import ExecutionHandle, SqliteExecutionStore
+
     exec_db = tmp_path / "exec.db"
+    SqliteExecutionStore(exec_db).upsert(
+        ExecutionHandle(
+            execution_id="exec-sw-1",
+            orchestrator_name="local_process",
+            kind="dag_sweep",
+            status="queued",
+            topology="local_process",
+        )
+    )
     ev_log = tmp_path / "exec.events.jsonl"
     result_path = tmp_path / "result.json"
     worker_payload = {
@@ -2720,6 +2731,27 @@ def test_prb_provrun_module_branch_coverage(tmp_path: Path, monkeypatch: pytest.
         "setups": [{"name": "s1", "backend": "workflow", "model": code_pin}],
         "questions": [{"id": "q1", "prompt": "hi"}],
     }
+    from provrun.orchestrator import ExecutionHandle, SqliteExecutionStore
+
+    ow_store = SqliteExecutionStore(tmp_path / "ow_exec.db")
+    ow_store.upsert(
+        ExecutionHandle(
+            execution_id="exec-ow-1",
+            orchestrator_name="local_process",
+            kind="single_run",
+            status="queued",
+            topology="local_process",
+        )
+    )
+    ow_store.upsert(
+        ExecutionHandle(
+            execution_id="exec-ow-2",
+            orchestrator_name="local_process",
+            kind="dag_sweep",
+            status="queued",
+            topology="local_process",
+        )
+    )
     p1 = tmp_path / "ow_run.json"
     p1.write_text(
         json.dumps(

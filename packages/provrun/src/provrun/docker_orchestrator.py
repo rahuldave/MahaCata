@@ -1941,36 +1941,7 @@ class LocalDockerOrchestrator(Orchestrator):
 
     def _stop_containers_by_label(self, execution_id: str) -> None:
         """Stop and remove managed Docker containers carrying ``com.mahacata.execution_id=<execution_id>``."""
-        docker_bin = self._resolve_docker_bin()
-        ps = subprocess.run(
-            [
-                docker_bin,
-                "ps",
-                "-aq",
-                "--filter",
-                f"label={DOCKER_LABEL_MANAGED}=true",
-                "--filter",
-                f"label={DOCKER_LABEL_EXECUTION_ID}={execution_id}",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if ps.returncode != 0:
-            err = (ps.stderr or ps.stdout or f"docker ps exited {ps.returncode}").strip()
-            raise ProvrunError(f"docker cancel query failed for {execution_id}: {err}")
-        for cid in (line.strip() for line in ps.stdout.splitlines() if line.strip()):
-            subprocess.run(
-                [docker_bin, "stop", "-t", "5", cid], capture_output=True, text=True, timeout=15, check=False
-            )
-            rm = subprocess.run([docker_bin, "rm", "-f", cid], capture_output=True, text=True, timeout=10, check=False)
-            if rm.returncode != 0:
-                detail = (rm.stderr or rm.stdout or f"exit {rm.returncode}").strip()
-                lower = detail.lower()
-                # Containers started with --rm are auto-removed by Docker immediately after stop.
-                if "no such container" not in lower and "already in progress" not in lower:
-                    raise ProvrunError(f"docker rm failed for container {cid}: {detail}")
+        _stop_managed_containers_by_label(execution_id, docker_bin=self._resolve_docker_bin())
 
     def _remove_networks_by_label(self, execution_id: str) -> None:
         """Remove managed Docker ``--internal`` networks carrying ``com.mahacata.execution_id=<execution_id>``."""
@@ -2301,3 +2272,37 @@ class LocalDockerOrchestrator(Orchestrator):
             with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
                 await asyncio.to_thread(self._sweep_orphan_resources, skip_ids=caller_skip, grace_seconds=grace_seconds)
         return transitioned
+
+
+def _stop_managed_containers_by_label(execution_id: str, *, docker_bin: str | None = None) -> None:
+    """Stop and remove managed Docker containers for execution_id without opening ExecutionStore."""
+    resolved_bin = docker_bin or shutil.which("docker")
+    if not resolved_bin:
+        return
+    ps = subprocess.run(
+        [
+            resolved_bin,
+            "ps",
+            "-aq",
+            "--filter",
+            f"label={DOCKER_LABEL_MANAGED}=true",
+            "--filter",
+            f"label={DOCKER_LABEL_EXECUTION_ID}={execution_id}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if ps.returncode != 0:
+        err = (ps.stderr or ps.stdout or f"docker ps exited {ps.returncode}").strip()
+        raise ProvrunError(f"docker cancel query failed for {execution_id}: {err}")
+    for cid in (line.strip() for line in ps.stdout.splitlines() if line.strip()):
+        subprocess.run([resolved_bin, "stop", "-t", "5", cid], capture_output=True, text=True, timeout=15, check=False)
+        rm = subprocess.run([resolved_bin, "rm", "-f", cid], capture_output=True, text=True, timeout=10, check=False)
+        if rm.returncode != 0:
+            detail = (rm.stderr or rm.stdout or f"exit {rm.returncode}").strip()
+            lower = detail.lower()
+            # Containers started with --rm are auto-removed by Docker immediately after stop.
+            if "no such container" not in lower and "already in progress" not in lower:
+                raise ProvrunError(f"docker rm failed for container {cid}: {detail}")

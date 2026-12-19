@@ -38,6 +38,7 @@ from .guard import (
 )
 from .identity import ROLES, Principal
 from .images_api import images_api_router
+from .internal_executions_api import internal_executions_api_router
 from .jobs import JobSupervisor
 from .jobs_api import jobs_api_router
 from .noun_api import noun_api_router
@@ -102,6 +103,7 @@ class AppConfig:
     mlflow_tracking_uri: str | None = None  # Optional server-approved MLflow tracking URI
     mlflow_level: str = "usage"  # Maximum telemetry visibility level for MLflow copies
     orchestrator: str = "local_process"  # Orchestrator driver name ("local_process")
+    control_plane_url: str | None = None  # Optional Control Plane HTTP base URL for trusted worker shims
 
     @classmethod
     def from_env(
@@ -170,6 +172,16 @@ class AppConfig:
                 _build_mlflow_policy(mlflow_uri, mlflow_level)
             except ProveviError as exc:
                 raise ConfigError(f"invalid PROVUI_MLFLOW_TRACKING_URI: {exc}") from exc
+        raw_ctrl_url = env.get("PROVUI_CONTROL_PLANE_URL", "").strip()
+        ctrl_url: str | None = None
+        if raw_ctrl_url:
+            from provrun.errors import RunSettingError
+            from provrun.http_execution_client import _validate_control_base_url
+
+            try:
+                ctrl_url = _validate_control_base_url(raw_ctrl_url)
+            except RunSettingError as exc:
+                raise ConfigError(f"invalid PROVUI_CONTROL_PLANE_URL: {exc}") from exc
         return cls(
             users_file=Path(users_raw),
             session_secret=secret,
@@ -192,6 +204,7 @@ class AppConfig:
             mlflow_tracking_uri=mlflow_uri,
             mlflow_level=mlflow_level,
             orchestrator=orch_name,
+            control_plane_url=ctrl_url,
         )
 
 
@@ -403,7 +416,12 @@ def _build_job_supervisor(
     if orchestrator_factory is not None:
         orchestrator = orchestrator_factory(exec_store, work_dir, secrets_mgr)
     elif cfg.orchestrator == "local_process":
-        orchestrator = LocalProcessOrchestrator(exec_store, work_dir=work_dir / "cli", secrets_manager=secrets_mgr)
+        orchestrator = LocalProcessOrchestrator(
+            exec_store,
+            work_dir=work_dir / "cli",
+            secrets_manager=secrets_mgr,
+            control_plane_url=cfg.control_plane_url,
+        )
     else:
         raise ConfigError(f"unsupported orchestrator {cfg.orchestrator!r}")
     return JobSupervisor(
@@ -419,6 +437,7 @@ def _build_job_supervisor(
         repo_root=_detect_repo_root(cfg.repo_root),
         orchestrator=orchestrator,
         secrets_manager=secrets_mgr,
+        control_plane_url=cfg.control_plane_url,
     )
 
 
@@ -499,6 +518,7 @@ def create_app(
     app.include_router(jobs_api_router())
     app.include_router(evidence_api_router())
     app.include_router(eval_api_router())
+    app.include_router(internal_executions_api_router())
     for extra in extra_routers:
         app.include_router(extra)
 

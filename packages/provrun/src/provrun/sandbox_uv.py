@@ -121,6 +121,9 @@ _BLOCKED_EXTRA_ENV = frozenset(
         "PROVRUN_BROKER_TOKEN_FILE",
         "PROVRUN_BROKER_SOCKET",
         "PROVRUN_BROKER_URL",
+        "PROVRUN_CONTROL_TOKEN",
+        "PROVRUN_CONTROL_TOKEN_FILE",
+        "PROVRUN_CONTROL_URL",
         "PROVRUN_EXECUTION_ID",
         "PROVRUN_TOOLS_BIN_DIR",
         "PROVRUN_RELAY_IDLE_TIMEOUT",
@@ -159,8 +162,8 @@ _UV_SAFE_ENV_KEYS = frozenset(
 
 
 def _is_blocked_extra_env(key: str) -> bool:
-    """Return True if key is a forbidden loader, shell-startup, Python-hook, or broker env variable."""
-    return key in _BLOCKED_EXTRA_ENV or key.startswith(("DYLD_", "LD_"))
+    """Return True if key is a forbidden loader, shell-startup, Python-hook, broker, or control-plane env variable."""
+    return key in _BLOCKED_EXTRA_ENV or key.startswith(("DYLD_", "LD_", "PROVRUN_CONTROL_"))
 
 
 def _sanitized_uv_env(staging_dir: Path) -> dict[str, str]:

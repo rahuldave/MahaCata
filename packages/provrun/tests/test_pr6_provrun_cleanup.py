@@ -1695,11 +1695,13 @@ def test_group_f_pr6_edge_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         ),
         encoding="utf-8",
     )
+    import provrun.docker_orchestrator as docker_orch_mod
+
     stopped_labels: list[str] = []
     monkeypatch.setattr(
-        LocalDockerOrchestrator,
-        "_stop_containers_by_label",
-        lambda self, eid: (stopped_labels.append(eid), (_ for _ in ()).throw(RuntimeError("boom"))),
+        docker_orch_mod,
+        "_stop_managed_containers_by_label",
+        lambda eid, docker_bin="docker": (stopped_labels.append(eid), (_ for _ in ()).throw(RuntimeError("boom"))),
     )
 
     def _trigger_sigterm(*_a: Any, **_k: Any) -> Any:
