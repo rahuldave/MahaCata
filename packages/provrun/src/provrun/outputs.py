@@ -8,6 +8,8 @@ or special file fails the run before bytes are read.
 
 from __future__ import annotations
 
+import codecs
+import contextlib
 import difflib
 import hashlib
 import os
@@ -83,7 +85,7 @@ def open_regular_file_nofollow(
     try:
         if not path.resolve().is_relative_to(root_resolved):
             raise ValueError(f"{path} resolves outside {label} root {root}")
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise ValueError(f"{path} cannot be resolved under {label} root {root}: {exc}") from exc
 
     dir_fd = _open_dir_chain_nofollow(root, parts[:-1], label=label)
@@ -126,15 +128,22 @@ def write_regular_file_nofollow(
     dir_fd = _open_dir_chain_nofollow(root, parts[:-1], label=label)
     try:
         fd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW, mode, dir_fd=dir_fd)
+        try:
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(f"short write creating {path}")
+                written += n
+        except BaseException:
+            os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(parts[-1], dir_fd=dir_fd)
+            raise
+        os.close(fd)
     finally:
         os.close(dir_fd)
-    try:
-        view = memoryview(data)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-    finally:
-        os.close(fd)
 
 
 def _read_fd_bytes(fd: int, *, max_bytes: int | None = None) -> bytes:
@@ -165,14 +174,102 @@ def _hash_fd(fd: int) -> tuple[str, int]:
     return h.hexdigest(), size
 
 
+_PATCH_CONTROL_CHARS = ("\r", "\n", "\t", "\x00", "\u0085", "\u2028", "\u2029")
+
+
 def _escape_patch_text(raw: str) -> str:
-    """Escape CR, LF, NUL, and backslashes so untrusted names/targets cannot inject patch hunks."""
-    return raw.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n").replace("\x00", "\\x00")
+    """Escape CR, LF, TAB, NUL, Unicode line separators, and backslashes in patch notes."""
+    return (
+        raw.replace("\\", "\\\\")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+        .replace("\x00", "\\x00")
+        .replace("\u0085", "\\u0085")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 def _has_patch_control_chars(raw: str) -> bool:
-    """Return True when raw contains CR, LF, or NUL that could forge unified-diff headers."""
-    return "\r" in raw or "\n" in raw or "\x00" in raw
+    """Return True when raw contains control or line-separator chars that could forge unified-diff headers."""
+    return any(ch in raw for ch in _PATCH_CONTROL_CHARS)
+
+
+_MAX_OVERSIZED_HASH_BYTES = 16 * 1024 * 1024
+
+
+def _classify_and_hash_fd(fd: int, *, initial_size: int, max_file_bytes: int) -> tuple[str, str | None]:
+    """Stream-classify (text | binary | oversized) and bounded SHA-256 hash an open fd in O(chunk) RAM."""
+    hash_cap = max(max_file_bytes, _MAX_OVERSIZED_HASH_BYTES)
+    if initial_size > hash_cap:
+        return "oversized", None
+    h = hashlib.sha256()
+    oversized = initial_size > max_file_bytes
+    is_binary = False
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    total = 0
+    while True:
+        chunk = os.read(fd, _HASH_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > hash_cap:
+            return "oversized", None
+        h.update(chunk)
+        if total > max_file_bytes:
+            oversized = True
+        if not oversized and not is_binary:
+            if b"\x00" in chunk:
+                is_binary = True
+            else:
+                try:
+                    decoder.decode(chunk, final=False)
+                except UnicodeDecodeError:
+                    is_binary = True
+    if not oversized and not is_binary:
+        try:
+            decoder.decode(b"", final=True)
+        except UnicodeDecodeError:
+            is_binary = True
+    kind = "oversized" if oversized else ("binary" if is_binary else "text")
+    return kind, h.hexdigest()
+
+
+def _read_text_lines_for_diff(root: Path, rel: str, *, label: str, max_file_bytes: int) -> list[str] | None:
+    """Safely re-open one regular text file for diffing, returning None if it became unreadable or non-text."""
+    try:
+        fd, f_st = open_regular_file_nofollow(root / rel, root, label=label)
+    except (ValueError, OSError):
+        return None
+    try:
+        if f_st.st_size > max_file_bytes:
+            return None
+        raw = _read_fd_bytes(fd, max_bytes=max_file_bytes)
+    except (ValueError, OSError):
+        return None
+    finally:
+        os.close(fd)
+    if b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text.splitlines(keepends=True)
+
+
+def _format_unified_diff_lines(diff_lines: list[str]) -> list[str]:
+    """Preserve missing trailing newlines with standard unified-diff markers on hunk body lines."""
+    formatted: list[str] = []
+    for idx, line in enumerate(diff_lines):
+        if line.endswith("\n"):
+            formatted.append(line)
+        elif idx < 2 or line.startswith("@@ "):
+            formatted.append(f"{line}\n")
+        else:
+            formatted.append(f"{line}\n\\ No newline at end of file\n")
+    return formatted
 
 
 def _scan_dir_for_patch(
@@ -181,11 +278,11 @@ def _scan_dir_for_patch(
     label: str,
     max_file_bytes: int,
     allow_unsafe_notes: bool,
-) -> tuple[dict[str, tuple[str, bytes | None]], list[str]]:
-    """Walk ``root`` with ``followlinks=False`` + ``O_NOFOLLOW``, returning regular files and omitted notes."""
+) -> tuple[dict[str, tuple[str, str | None]], list[str]]:
+    """Walk ``root`` with ``followlinks=False`` + ``O_NOFOLLOW``, returning (kind, sha256) and omitted notes."""
     _validate_plain_dir_nofollow(root, label=label)
     root_resolved = root.resolve()
-    files: dict[str, tuple[str, bytes | None]] = {}
+    files: dict[str, tuple[str, str | None]] = {}
     notes: list[str] = []
 
     def _on_walk_error(err: OSError) -> None:
@@ -209,11 +306,23 @@ def _scan_dir_for_patch(
         for dname in dirnames:
             dpath = cur / dname
             rel_d = dpath.relative_to(root).as_posix()
-            st_d = os.lstat(dpath)
+            try:
+                st_d = os.lstat(dpath)
+            except OSError as exc:
+                if allow_unsafe_notes:
+                    notes.append(f"# omitted unreadable entry: {_escape_patch_text(rel_d)}\n")
+                    continue
+                raise ProvrunError(f"{label} entry is unreadable: {rel_d}: {exc}") from exc
             if stat.S_ISLNK(st_d.st_mode):
                 if allow_unsafe_notes:
-                    target = os.readlink(dpath)
-                    notes.append(f"# omitted symlink: {_escape_patch_text(rel_d)} -> {_escape_patch_text(target)}\n")
+                    try:
+                        target = os.readlink(dpath)
+                    except OSError:
+                        notes.append(f"# omitted unreadable symlink: {_escape_patch_text(rel_d)}\n")
+                    else:
+                        notes.append(
+                            f"# omitted symlink: {_escape_patch_text(rel_d)} -> {_escape_patch_text(target)}\n"
+                        )
                 else:
                     raise ProvrunError(f"{label} contains disallowed symlink directory: {rel_d!r}")
                 continue
@@ -223,7 +332,14 @@ def _scan_dir_for_patch(
                 else:
                     raise ProvrunError(f"{label} contains non-directory entry: {rel_d!r}")
                 continue
-            if not dpath.resolve().is_relative_to(root_resolved):
+            try:
+                resolved_d = dpath.resolve()
+            except (OSError, RuntimeError) as exc:
+                if allow_unsafe_notes:
+                    notes.append(f"# omitted unreadable entry: {_escape_patch_text(rel_d)}\n")
+                    continue
+                raise ProvrunError(f"{label} directory cannot be resolved: {rel_d!r}: {exc}") from exc
+            if not resolved_d.is_relative_to(root_resolved):
                 raise ProvrunError(f"{label} directory escapes root: {rel_d!r}")
             kept_dirs.append(dname)
         dirnames[:] = kept_dirs
@@ -231,11 +347,23 @@ def _scan_dir_for_patch(
         for fname in filenames:
             fpath = cur / fname
             rel_f = fpath.relative_to(root).as_posix()
-            st_f = os.lstat(fpath)
+            try:
+                st_f = os.lstat(fpath)
+            except OSError as exc:
+                if allow_unsafe_notes:
+                    notes.append(f"# omitted unreadable entry: {_escape_patch_text(rel_f)}\n")
+                    continue
+                raise ProvrunError(f"{label} entry is unreadable: {rel_f}: {exc}") from exc
             if stat.S_ISLNK(st_f.st_mode):
                 if allow_unsafe_notes:
-                    target = os.readlink(fpath)
-                    notes.append(f"# omitted symlink: {_escape_patch_text(rel_f)} -> {_escape_patch_text(target)}\n")
+                    try:
+                        target = os.readlink(fpath)
+                    except OSError:
+                        notes.append(f"# omitted unreadable symlink: {_escape_patch_text(rel_f)}\n")
+                    else:
+                        notes.append(
+                            f"# omitted symlink: {_escape_patch_text(rel_f)} -> {_escape_patch_text(target)}\n"
+                        )
                     continue
                 raise ProvrunError(f"{label} contains disallowed symlink: {rel_f!r}")
             if not stat.S_ISREG(st_f.st_mode) or st_f.st_nlink != 1:
@@ -248,25 +376,18 @@ def _scan_dir_for_patch(
                 continue
             try:
                 fd, f_st = open_regular_file_nofollow(fpath, root, label=label)
-            except ValueError:
+            except (ValueError, OSError):
                 if allow_unsafe_notes:
                     notes.append(f"# omitted unsafe entry: {_escape_patch_text(rel_f)}\n")
                     continue
                 raise
             try:
-                if f_st.st_size > max_file_bytes:
-                    files[rel_f] = ("oversized", None)
-                else:
-                    raw = _read_fd_bytes(fd, max_bytes=max_file_bytes)
-                    if b"\x00" in raw:
-                        files[rel_f] = ("binary", raw)
-                    else:
-                        try:
-                            raw.decode("utf-8")
-                        except UnicodeDecodeError:
-                            files[rel_f] = ("binary", raw)
-                        else:
-                            files[rel_f] = ("text", raw)
+                files[rel_f] = _classify_and_hash_fd(fd, initial_size=f_st.st_size, max_file_bytes=max_file_bytes)
+            except OSError:
+                if allow_unsafe_notes:
+                    notes.append(f"# omitted unreadable entry: {_escape_patch_text(rel_f)}\n")
+                    continue
+                raise
             finally:
                 os.close(fd)
     return files, notes
@@ -294,7 +415,7 @@ def generate_workspace_patch(
     else:
         raise ProvrunError("cannot export workspace.patch: /output/workspace.patch already exists")
 
-    base_files: dict[str, tuple[str, bytes | None]] = {}
+    base_files: dict[str, tuple[str, str | None]] = {}
     if baseline_dir is not None:
         base_files, _ = _scan_dir_for_patch(
             baseline_dir,
@@ -309,57 +430,105 @@ def generate_workspace_patch(
         allow_unsafe_notes=True,
     )
 
-    out_chunks: list[str] = list(ws_notes)
+    out_chunks: list[str] = []
+    total_patch_bytes = 0
+    truncated = False
+
+    def _append_chunk(text: str) -> bool:
+        """Append one patch chunk while stopping once cumulative bytes exceed max_patch_bytes."""
+        nonlocal total_patch_bytes, truncated
+        if truncated:  # pragma: no cover - callers break immediately when False is returned
+            return False
+        chunk_len = len(text.encode("utf-8"))
+        out_chunks.append(text)
+        total_patch_bytes += chunk_len
+        if total_patch_bytes > max_patch_bytes:
+            truncated = True
+            return False
+        return True
+
+    for note_line in ws_notes:
+        if not _append_chunk(note_line):
+            break
+
     all_paths = sorted(set(base_files) | set(ws_files))
     for rel in all_paths:
+        if truncated:
+            break
         if _has_patch_control_chars(rel):
-            out_chunks.append(f"# omitted unsafe filename: {_escape_patch_text(rel)}\n")
+            _append_chunk(f"# omitted unsafe filename: {_escape_patch_text(rel)}\n")
             continue
         in_base = rel in base_files
         in_ws = rel in ws_files
         if in_base and in_ws:
-            b_kind, b_raw = base_files[rel]
-            w_kind, w_raw = ws_files[rel]
-            if b_kind == w_kind and b_raw == w_raw and b_raw is not None:
+            b_kind, b_sha = base_files[rel]
+            w_kind, w_sha = ws_files[rel]
+            if b_sha is not None and b_sha == w_sha:
                 continue
-            if b_kind != "text" or w_kind != "text" or b_raw is None or w_raw is None:
-                out_chunks.append(f"# binary or oversized file modified: {_escape_patch_text(rel)}\n")
+            if b_kind != "text" or w_kind != "text":
+                _append_chunk(f"# binary or oversized file modified: {_escape_patch_text(rel)}\n")
                 continue
-            b_lines = b_raw.decode("utf-8").splitlines(keepends=True)
-            w_lines = w_raw.decode("utf-8").splitlines(keepends=True)
+            assert baseline_dir is not None
+            b_lines = _read_text_lines_for_diff(
+                baseline_dir, rel, label="workspace baseline", max_file_bytes=max_file_bytes
+            )
+            w_lines = _read_text_lines_for_diff(workspace_dir, rel, label="workspace", max_file_bytes=max_file_bytes)
+            if b_lines is None or w_lines is None:
+                _append_chunk(f"# binary or oversized file modified: {_escape_patch_text(rel)}\n")
+                continue
             diff_lines = list(
                 difflib.unified_diff(b_lines, w_lines, fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm="\n")
             )
-            if diff_lines:
-                out_chunks.extend(line if line.endswith("\n") else f"{line}\n" for line in diff_lines)
+            for line in _format_unified_diff_lines(diff_lines):
+                if not _append_chunk(line):
+                    break
         elif in_ws:
-            w_kind, w_raw = ws_files[rel]
-            if w_kind != "text" or w_raw is None:
-                out_chunks.append(f"# binary or oversized file added: {_escape_patch_text(rel)}\n")
+            w_kind, _ = ws_files[rel]
+            if w_kind != "text":
+                _append_chunk(f"# binary or oversized file added: {_escape_patch_text(rel)}\n")
                 continue
-            w_lines = w_raw.decode("utf-8").splitlines(keepends=True)
+            w_lines = _read_text_lines_for_diff(workspace_dir, rel, label="workspace", max_file_bytes=max_file_bytes)
+            if w_lines is None:
+                _append_chunk(f"# binary or oversized file added: {_escape_patch_text(rel)}\n")
+                continue
             diff_lines = list(difflib.unified_diff([], w_lines, fromfile="/dev/null", tofile=f"b/{rel}", lineterm="\n"))
             if diff_lines:
-                out_chunks.extend(line if line.endswith("\n") else f"{line}\n" for line in diff_lines)
+                for line in _format_unified_diff_lines(diff_lines):
+                    if not _append_chunk(line):
+                        break
             else:
-                out_chunks.append(f"--- /dev/null\n+++ b/{rel}\n")
+                _append_chunk(f"--- /dev/null\n+++ b/{rel}\n")
         else:
-            b_kind, b_raw = base_files[rel]
-            if b_kind != "text" or b_raw is None:
-                out_chunks.append(f"# binary or oversized file deleted: {_escape_patch_text(rel)}\n")
+            b_kind, _ = base_files[rel]
+            if b_kind != "text":
+                _append_chunk(f"# binary or oversized file deleted: {_escape_patch_text(rel)}\n")
                 continue
-            b_lines = b_raw.decode("utf-8").splitlines(keepends=True)
+            assert baseline_dir is not None
+            b_lines = _read_text_lines_for_diff(
+                baseline_dir, rel, label="workspace baseline", max_file_bytes=max_file_bytes
+            )
+            if b_lines is None:
+                _append_chunk(f"# binary or oversized file deleted: {_escape_patch_text(rel)}\n")
+                continue
             diff_lines = list(difflib.unified_diff(b_lines, [], fromfile=f"a/{rel}", tofile="/dev/null", lineterm="\n"))
             if diff_lines:
-                out_chunks.extend(line if line.endswith("\n") else f"{line}\n" for line in diff_lines)
+                for line in _format_unified_diff_lines(diff_lines):
+                    if not _append_chunk(line):
+                        break
             else:
-                out_chunks.append(f"--- a/{rel}\n+++ /dev/null\n")
+                _append_chunk(f"--- a/{rel}\n+++ /dev/null\n")
 
-    patch_bytes = "".join(out_chunks).encode("utf-8")
-    if len(patch_bytes) > max_patch_bytes:
-        note = f"\n# patch truncated at {max_patch_bytes} bytes\n".encode("utf-8")
-        keep = max(0, max_patch_bytes - len(note))
-        patch_bytes = patch_bytes[:keep].decode("utf-8", errors="ignore").encode("utf-8") + note
+    if max_patch_bytes <= 0:
+        patch_bytes = b""
+    else:
+        patch_bytes = "".join(out_chunks).encode("utf-8")
+        if len(patch_bytes) > max_patch_bytes:
+            note = f"\n# patch truncated at {max_patch_bytes} bytes\n".encode("utf-8")
+            if len(note) >= max_patch_bytes:
+                patch_bytes = note[:max_patch_bytes]
+            else:
+                keep = max_patch_bytes - len(note)
+                patch_bytes = patch_bytes[:keep].decode("utf-8", errors="ignore").encode("utf-8") + note
     try:
         write_regular_file_nofollow(patch_path, patch_bytes, root=output_dir, label="output")
     except (OSError, ValueError) as exc:
@@ -406,7 +575,11 @@ class Outputter:
                 st_d = os.lstat(dpath)
                 if stat.S_ISLNK(st_d.st_mode) or not stat.S_ISDIR(st_d.st_mode):
                     raise ValueError(f"{dpath} is not a plain file; the output folder holds plain files only")
-                if not dpath.resolve().is_relative_to(root_resolved):
+                try:
+                    resolved_d = dpath.resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise ValueError(f"{dpath} cannot be resolved under the output folder: {exc}") from exc
+                if not resolved_d.is_relative_to(root_resolved):
                     raise ValueError(f"{dpath} escapes the output folder")
             for fname in filenames:
                 fpath = cur / fname

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
@@ -43,7 +44,7 @@ _F = TypeVar("_F", bound=Callable[..., Any])
 _AUDIT_LOGGER = logging.getLogger("provui.audit")
 _API_PREFIX = "/api/v1"
 _INTERNAL_EXECUTIONS_PREFIX = "/api/v1/internal/executions"
-_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 
 @dataclass(frozen=True)
@@ -150,6 +151,10 @@ def _make_worker_token_dependency() -> Callable[[Request], Any]:
             raise HTTPException(status_code=403, detail="cross-origin requests are not allowed on internal routes")
         if request.headers.get("cookie") is not None:
             raise HTTPException(status_code=403, detail="session cookies are not accepted on internal worker routes")
+        if any(k.lower().startswith("sec-fetch-") for k in request.headers.keys()):
+            raise HTTPException(
+                status_code=403, detail="browser fetch metadata headers are forbidden on internal routes"
+            )
         auth_headers = request.headers.getlist("authorization")
         if len(auth_headers) != 1:
             raise HTTPException(status_code=401, detail="worker bearer token required")
@@ -167,10 +172,12 @@ def _make_worker_token_dependency() -> Callable[[Request], Any]:
             raise HTTPException(status_code=503, detail="execution store is not configured")
         auth_fn = getattr(store, "authenticate_worker_token", None)
         if callable(auth_fn):
-            verdict = auth_fn(exec_id, token)
+            verdict = await asyncio.to_thread(auth_fn, exec_id, token)
         else:
             verify_fn = getattr(store, "verify_worker_token", None)
-            verdict = "ok" if callable(verify_fn) and verify_fn(exec_id, token) else "unauthorized"
+            verdict = (
+                "ok" if callable(verify_fn) and await asyncio.to_thread(verify_fn, exec_id, token) else "unauthorized"
+            )
         if verdict == "forbidden":
             raise HTTPException(status_code=403, detail="worker token is not authorized for this execution")
         if verdict != "ok":

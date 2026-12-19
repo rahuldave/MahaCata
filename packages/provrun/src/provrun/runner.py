@@ -1425,12 +1425,12 @@ async def _run_agent(
         if use_resource_broker:
             broker = ResourceBroker(
                 default_allow,
-                physical_schemes=catalog.stores.keys(),
+                physical_schemes=catalog.stores.keys() if catalog is not None else (),
                 profile=profile,
                 secrets_manager=secrets_manager,
             )
         else:
-            broker = StubBroker(default_allow, physical_schemes=catalog.stores.keys())
+            broker = StubBroker(default_allow, physical_schemes=catalog.stores.keys() if catalog is not None else ())
 
     if (
         broker.secrets_manager is not None
@@ -2001,7 +2001,7 @@ async def _run_agent(
             # callers must authorize package-declared resources explicitly via allow or agent fields.
             broker = ResourceBroker(
                 list(broker.allow),
-                physical_schemes=catalog.stores.keys(),
+                physical_schemes=catalog.stores.keys() if catalog is not None else (),
                 profile=eff_profile,
                 secrets_manager=secrets_manager,
             )
@@ -2016,6 +2016,8 @@ async def _run_agent(
             )
         )
         if not early_denied and eff_llm_model_uris:
+            if catalog is None:
+                raise RunSettingError("llm_models requires a catalog")
             from provevi.profiles import _check_model_uri_preread
 
             for pol in active_policies:
@@ -2176,7 +2178,7 @@ async def _run_agent(
                     f"project {project_record.uri} has no default_experiment; "
                     "pass experiment or configure default_experiment on the project or app"
                 )
-            elif catalog.resolver.handles("experiment"):
+            elif catalog is not None and catalog.resolver.handles("experiment"):
                 default_proj_uri = f"project://{org}/{domain}/{env}/default"
                 default_exp_uri = f"experiment://{org}/{domain}/{env}/default/default"
                 if broker_is_default:
@@ -2690,11 +2692,14 @@ async def _steps(
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
         eff_ws_uri = agent.workspace_uri or (code_manifest.workspace_uri if code_manifest is not None else None)
         eff_ws_mode = agent.workspace_mode or (code_manifest.workspace_mode if code_manifest is not None else None)
-        eff_ws_patch = bool(
+        eff_ws_patch = (
             agent.workspace_export_patch
-            or (code_manifest.workspace_export_patch if code_manifest is not None else False)
+            if agent.workspace_export_patch is not None
+            else (code_manifest.workspace_export_patch if code_manifest is not None else False)
         )
         if eff_ws_uri is not None:
+            if catalog is None:
+                raise RunSettingError("workspace_uri requires a catalog")
 
             def _stage_workspace_from_uri() -> None:
                 """Grant, snapshot, and stage ``eff_ws_uri`` into ``/workspace``."""

@@ -526,6 +526,8 @@ def _read_token_file(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise RuntimeError("broker token file must be a regular file")
+        if st.st_nlink != 1:
+            raise RuntimeError("broker token file must not be hardlinked")
         if st.st_size > _MAX_TOKEN_BYTES:
             raise RuntimeError("broker token file exceeds maximum allowed size")
         chunks = []
@@ -541,18 +543,22 @@ def _read_token_file(path):
     finally:
         os.close(fd)
     tok = b"".join(chunks).decode("utf-8").strip()
-    if any(ch in tok for ch in ("\\r", "\\n", "\\x00")):
+    if not tok:
+        raise RuntimeError("broker token file is empty")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in tok):
         raise RuntimeError("broker token contains forbidden control characters")
     return tok
 
 
 def _parse_idle_timeout(raw):
+    if raw is None or not str(raw).strip():
+        return 300.0
     try:
         val = float(raw)
     except (TypeError, ValueError):
-        return 300.0
+        raise RuntimeError(f"invalid relay idle timeout: {raw!r}") from None
     if not math.isfinite(val) or val <= 0:
-        return 300.0
+        raise RuntimeError(f"invalid relay idle timeout: {raw!r}")
     return val
 
 
@@ -577,6 +583,26 @@ def _parse_host_port(spec):
 class _RelayServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass, max_connections=32):
+        self._conn_sem = threading.BoundedSemaphore(max_connections)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
     def handle_error(self, request, client_address):
         pass
@@ -634,7 +660,6 @@ def _start_relay(unix_socket, host, port, idle_timeout):
                             continue
                         last_activity = time.monotonic()
                         try:
-                            dst.setblocking(True)
                             dst.settimeout(min(5.0, idle_timeout))
                             dst.sendall(data)
                             dst.setblocking(False)
@@ -709,7 +734,6 @@ def _run_sidecar(argv):
     if not listen_spec:
         raise RuntimeError("--sidecar-listen HOST:PORT is required")
     host, port = _parse_host_port(listen_spec)
-    bound_host, bound_port, stop_fn = _start_relay(sock_path, host, port, idle_timeout)
     stop_flag = [False]
 
     def _handle_sig(_signum, _frame):
@@ -717,9 +741,12 @@ def _run_sidecar(argv):
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
-    sys.stdout.write(f"READY {bound_host}:{bound_port}\\n")
-    sys.stdout.flush()
+    bound_host, bound_port, stop_fn = _start_relay(sock_path, host, port, idle_timeout)
     try:
+        if stop_flag[0]:
+            return 0
+        sys.stdout.write(f"READY {bound_host}:{bound_port}\\n")
+        sys.stdout.flush()
         while not stop_flag[0]:
             time.sleep(0.2)
     finally:
@@ -747,7 +774,12 @@ def main(argv):
 
     try:
         tok_file = os.environ.get("PROVRUN_BROKER_TOKEN_FILE", "").strip()
-        token = _read_token_file(tok_file) if tok_file else os.environ.get("PROVRUN_BROKER_TOKEN", "").strip()
+        if tok_file:
+            token = _read_token_file(tok_file)
+        else:
+            token = os.environ.get("PROVRUN_BROKER_TOKEN", "").strip()
+            if token and any(ord(ch) <= 32 or ord(ch) == 127 for ch in token):
+                raise RuntimeError("broker token contains forbidden control characters")
         existing_url = os.environ.get("PROVRUN_BROKER_URL", "").strip()
         sock_path = os.environ.get("PROVRUN_BROKER_SOCKET", "").strip()
 
@@ -756,20 +788,43 @@ def main(argv):
             os.execvpe(cmd[0], cmd, child_env)
 
         idle_timeout = _parse_idle_timeout(os.environ.get("PROVRUN_RELAY_IDLE_TIMEOUT", "300.0"))
+        pending_sigs = []
+
+        def _record_sig(signum, _frame):
+            pending_sigs.append(signum)
+
+        signal.signal(signal.SIGTERM, _record_sig)
+        signal.signal(signal.SIGINT, _record_sig)
         _, bound_port, stop_fn = _start_relay(sock_path, "127.0.0.1", 0, idle_timeout)
         child_env = _prepare_child_env(os.environ, f"http://127.0.0.1:{bound_port}", token)
-        proc = None
         try:
+            if pending_sigs:
+                return 128 + pending_sigs[0]
             proc = subprocess.Popen(cmd, env=child_env)
-
-            def _forward_sig(signum, _frame):
-                if proc is not None and proc.poll() is None:
+            is_pid1 = os.getpid() == 1
+            rc = None
+            while rc is None:
+                while pending_sigs:
+                    sig = pending_sigs.pop(0)
                     with contextlib.suppress(OSError):
-                        proc.send_signal(signum)
-
-            signal.signal(signal.SIGTERM, _forward_sig)
-            signal.signal(signal.SIGINT, _forward_sig)
-            rc = proc.wait()
+                        os.kill(proc.pid, sig)
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                if is_pid1:
+                    while True:
+                        try:
+                            pid, status = os.waitpid(-1, os.WNOHANG)
+                        except ChildProcessError:
+                            break
+                        if pid <= 0:
+                            break
+                        if pid == proc.pid:
+                            rc = os.waitstatus_to_exitcode(status)
+                            proc.returncode = rc
+                            break
+                if rc is None:
+                    time.sleep(0.05)
             return (128 + (-rc)) if rc < 0 else rc
         finally:
             stop_fn()

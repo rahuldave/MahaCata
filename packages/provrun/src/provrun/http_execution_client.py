@@ -79,7 +79,10 @@ def bound_result_payload(
     try:
         encoded = json.dumps(result, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError):
-        return {"truncated": True, "reason": "non_json_serializable"}
+        non_ser = {"truncated": True, "reason": "non_json_serializable"}
+        if len(json.dumps(non_ser, allow_nan=False).encode("utf-8")) > max_bytes:
+            return {"truncated": True}
+        return non_ser
     if len(encoded) <= max_bytes:
         return result
     summary: dict[str, Any] = {
@@ -216,6 +219,8 @@ def read_control_token_file(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ProvrunError(f"control token file {p} must be a regular file")
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
+            raise ProvrunError(f"control token file {p} must not be group- or world-accessible (expected 0o600)")
         if st.st_size > _MAX_TOKEN_FILE_BYTES:
             raise ProvrunError(f"control token file {p} exceeds maximum size")
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
@@ -247,9 +252,21 @@ def _validate_control_base_url(base_url: str, *, allow_insecure_http: bool = Fal
         raise RunSettingError("control_plane base_url must not contain embedded credentials")
     if parsed.query or parsed.fragment:
         raise RunSettingError("control_plane base_url must not contain query or fragment")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise RunSettingError(f"control_plane base_url has invalid port in {base_url!r}") from None
+    if port is not None and port == 0:
+        raise RunSettingError(f"control_plane base_url must not use port 0 in {base_url!r}")
+    if parsed.path:
+        if "//" in parsed.path or any(seg in (".", "..") for seg in parsed.path.split("/")):
+            raise RunSettingError(f"control_plane base_url path contains disallowed segments: {base_url!r}")
     if scheme == "http" and not allow_insecure_http and host not in _LOOPBACK_HOSTS:
         raise RunSettingError(f"control_plane base_url requires https:// for non-loopback host {host!r}")
     return raw
+
+
+_MAX_STREAM_SEQ = (1 << 63) - 1
 
 
 class SqliteExecutionReporter(ExecutionReporter):
@@ -298,20 +315,30 @@ class SqliteExecutionReporter(ExecutionReporter):
             return 0
         normalized: list[dict[str, Any]] = []
         with self._seq_lock:
+            next_seq = self._next_seq
             for ev in events:
                 item = dict(ev)
                 if item.get("stream_seq") is not None:
                     s_val = item["stream_seq"]
-                    if isinstance(s_val, int) and not isinstance(s_val, bool) and s_val >= self._next_seq:
-                        self._next_seq = s_val + 1
+                    if isinstance(s_val, int) and not isinstance(s_val, bool):
+                        if s_val < 0 or s_val > _MAX_STREAM_SEQ:
+                            raise RunSettingError(f"stream_seq out of supported int64 range: {s_val!r}")
+                        if s_val >= next_seq:
+                            next_seq = s_val + 1
                 elif item.get("seq") is not None and item.get("type") != "event":
                     seq_val = item["seq"]
-                    if isinstance(seq_val, int) and not isinstance(seq_val, bool) and seq_val >= self._next_seq:
-                        self._next_seq = seq_val + 1
+                    if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                        if seq_val < 0 or seq_val > _MAX_STREAM_SEQ:
+                            raise RunSettingError(f"seq out of supported int64 range: {seq_val!r}")
+                        if seq_val >= next_seq:
+                            next_seq = seq_val + 1
                 else:
-                    item["stream_seq"] = self._next_seq
-                    self._next_seq += 1
+                    if next_seq > _MAX_STREAM_SEQ:
+                        raise RunSettingError("stream_seq exceeded supported int64 range")
+                    item["stream_seq"] = next_seq
+                    next_seq += 1
                 normalized.append(item)
+            self._next_seq = next_seq
         accepted, _, reason = self.store.append_events_batch(
             execution_id,
             normalized,
@@ -504,7 +531,13 @@ class HttpExecutionClient(ExecutionReporter):
     def _exec_path(self, execution_id: str, suffix: str = "") -> str:
         """Build a URL-quoted /api/v1/internal/executions/{execution_id}{suffix} path."""
         clean_eid = execution_id.strip()
-        if not clean_eid or "/" in clean_eid or ".." in clean_eid:
+        if (
+            not clean_eid
+            or clean_eid in (".", "..")
+            or "/" in clean_eid
+            or "\\" in clean_eid
+            or any(ord(ch) <= 32 or ord(ch) == 127 for ch in clean_eid)
+        ):
             raise RunSettingError(f"invalid execution_id {execution_id!r}")
         quoted = urllib.parse.quote(clean_eid, safe="")
         return f"/api/v1/internal/executions/{quoted}{suffix}"
@@ -541,20 +574,30 @@ class HttpExecutionClient(ExecutionReporter):
             return 0
         batch: list[dict[str, Any]] = []
         with self._seq_lock:
+            next_seq = self._next_seq
             for ev in events:
                 item = dict(ev)
                 if item.get("stream_seq") is not None:
                     s_val = item["stream_seq"]
-                    if isinstance(s_val, int) and not isinstance(s_val, bool) and s_val >= self._next_seq:
-                        self._next_seq = s_val + 1
+                    if isinstance(s_val, int) and not isinstance(s_val, bool):
+                        if s_val < 0 or s_val > _MAX_STREAM_SEQ:
+                            raise RunSettingError(f"stream_seq out of supported int64 range: {s_val!r}")
+                        if s_val >= next_seq:
+                            next_seq = s_val + 1
                 elif item.get("seq") is not None and item.get("type") != "event":
                     seq_val = item["seq"]
-                    if isinstance(seq_val, int) and not isinstance(seq_val, bool) and seq_val >= self._next_seq:
-                        self._next_seq = seq_val + 1
+                    if isinstance(seq_val, int) and not isinstance(seq_val, bool):
+                        if seq_val < 0 or seq_val > _MAX_STREAM_SEQ:
+                            raise RunSettingError(f"seq out of supported int64 range: {seq_val!r}")
+                        if seq_val >= next_seq:
+                            next_seq = seq_val + 1
                 else:
-                    item["stream_seq"] = self._next_seq
-                    self._next_seq += 1
+                    if next_seq > _MAX_STREAM_SEQ:
+                        raise RunSettingError("stream_seq exceeded supported int64 range")
+                    item["stream_seq"] = next_seq
+                    next_seq += 1
                 batch.append(item)
+            self._next_seq = next_seq
         doc = self._request_json("POST", self._exec_path(execution_id, "/events"), json_body={"events": batch})
         assert doc is not None
         return int(doc.get("accepted", 0))

@@ -748,6 +748,7 @@ def _finish_execution(
     result: Any = None,
     error_message: str | None = None,
     artifacts: Iterable[str] | None = None,
+    suppress_done_run_id: bool = False,
 ) -> bool:
     """Atomically finalize terminal status first, then append a done frame only when the transition commits."""
     art_list = [str(a) for a in artifacts if isinstance(a, str) and a] if artifacts is not None else None
@@ -767,7 +768,7 @@ def _finish_execution(
     except ExecutionFencedError:
         return False
     if not isinstance(exec_store, HttpExecutionClient) and stream_path is not None:
-        first_rid = committed.run_ids[0] if committed.run_ids else None
+        first_rid = None if suppress_done_run_id else (committed.run_ids[0] if committed.run_ids else None)
         _append_done_if_missing(
             stream_path,
             status=committed.status,
@@ -1731,6 +1732,7 @@ async def _execute_judge_job_body(
             status="cancelled",
             exit_code=143,
             error_message="cancelled by user",
+            suppress_done_run_id=True,
         )
         return 143
     except Exception as exc:
@@ -1752,6 +1754,7 @@ async def _execute_judge_job_body(
             status="failed",
             exit_code=1,
             error_message=safe_msg,
+            suppress_done_run_id=True,
         )
         return 1
 
@@ -1772,6 +1775,7 @@ async def _execute_judge_job_body(
         status=final_status,
         exit_code=0 if not cancelled else 143,
         result=result_doc,
+        suppress_done_run_id=True,
     )
     if not committed:
         return _fenced_exit_code(exec_store, eid)

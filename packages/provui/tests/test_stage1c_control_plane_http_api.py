@@ -217,7 +217,7 @@ def test_sqlite_execution_store_tokens_heartbeat_dedup_and_migration(tmp_path: P
         store.mint_worker_token("exec-missing")
 
     # Heartbeat updates heartbeat_at and external_ref; upsert preserves existing heartbeat_at and shim_token_sha256
-    hb_h, hb_ok, hb_reason = store.heartbeat("exec-a", external_ref="pid:4242")
+    hb_h, hb_ok, hb_reason = store.heartbeat("exec-a", external_ref="pid:4242", allow_host_pid_update=True)
     assert hb_ok and hb_reason == "ok" and hb_h is not None
     assert hb_h.heartbeat_at is not None and hb_h.external_ref == "pid:4242"
     store.upsert(
@@ -642,7 +642,14 @@ def test_http_execution_client_validation_token_file_and_sqlite_reporter(tmp_pat
     # read_control_token_file checks
     tok_path = tmp_path / "ctrl.token"
     tok_path.write_text("valid-shim-token-123\n", encoding="utf-8")
+    os.chmod(tok_path, 0o600)
     assert read_control_token_file(tok_path) == "valid-shim-token-123"
+
+    loose_tok = tmp_path / "loose.token"
+    loose_tok.write_text("loose-tok\n", encoding="utf-8")
+    os.chmod(loose_tok, 0o644)
+    with pytest.raises(ProvrunError, match="0o600"):
+        read_control_token_file(loose_tok)
 
     sym_tok = tmp_path / "sym.token"
     sym_tok.symlink_to(tok_path)
@@ -656,11 +663,13 @@ def test_http_execution_client_validation_token_file_and_sqlite_reporter(tmp_pat
 
     big_tok = tmp_path / "big.token"
     big_tok.write_text("x" * 5000, encoding="utf-8")
+    os.chmod(big_tok, 0o600)
     with pytest.raises(ProvrunError, match="maximum size"):
         read_control_token_file(big_tok)
 
     bad_tok = tmp_path / "bad.token"
     bad_tok.write_text("bad token with space", encoding="utf-8")
+    os.chmod(bad_tok, 0o600)
     with pytest.raises(ProvrunError, match="valid token"):
         read_control_token_file(bad_tok)
 
@@ -1598,6 +1607,7 @@ def test_stage1c_full_branch_coverage(tmp_path: Path, monkeypatch: pytest.Monkey
 
     tok_file = tmp_path / "f.tok"
     tok_file.write_text("my-tok-val", encoding="utf-8")
+    os.chmod(tok_file, 0o600)
     cli_env = HttpExecutionClient.from_env(
         environ={CONTROL_URL_ENV: "http://127.0.0.1:8000", CONTROL_TOKEN_FILE_ENV: str(tok_file)}
     )

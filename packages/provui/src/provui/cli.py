@@ -296,11 +296,12 @@ def _run_serve(args: argparse.Namespace) -> int:
     if args.mlflow_level:
         env["PROVUI_MLFLOW_LEVEL"] = args.mlflow_level
     cfg = AppConfig.from_env(env)
-    if cfg.control_plane_url is None and not env.get("PROVUI_CONTROL_PLANE_URL"):
-        if cfg.host in {"0.0.0.0", "127.0.0.1", "localhost"}:
+    if cfg.control_plane_url is None and not env.get("PROVUI_CONTROL_PLANE_URL") and cfg.port > 0:
+        norm_host = cfg.host.strip().lower().strip("[]")
+        if norm_host in {"0.0.0.0", "127.0.0.1", "localhost"}:
             env["PROVUI_CONTROL_PLANE_URL"] = f"http://127.0.0.1:{cfg.port}"
             cfg = AppConfig.from_env(env)
-        elif cfg.host in {"::", "::1"}:
+        elif norm_host in {"::", "::1"}:
             env["PROVUI_CONTROL_PLANE_URL"] = f"http://[::1]:{cfg.port}"
             cfg = AppConfig.from_env(env)
     app = _build_app_from_config(cfg)

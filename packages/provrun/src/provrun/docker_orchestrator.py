@@ -12,10 +12,12 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -143,7 +145,9 @@ _RESERVED_CONTAINER_ENV = (
 _NETWORK_ORDER: dict[str, int] = {"none": 0, "internal": 1, "host": 2}
 _DEFAULT_CONTAINER_TIMEOUT = 120.0
 _DEFAULT_PIDS_LIMIT = 256
-_UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS = 60.0
+_SIDECAR_STARTUP_TIMEOUT_SECONDS = 15.0
+_SIDECAR_RUN_TIMEOUT_SECONDS = 30.0
+_UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS = max(60.0, _SIDECAR_RUN_TIMEOUT_SECONDS + _SIDECAR_STARTUP_TIMEOUT_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -415,6 +419,7 @@ def verify_container_attestation(
 
 def _create_internal_network(docker_bin: str, execution_id: str) -> str:
     """Create a dedicated ephemeral ``--internal`` Docker bridge network for one execution."""
+    clean_exec_id = _validate_cli_token(execution_id, pattern=_LABEL_ID_VALID_RE, label="execution_id")
     net_name = f"mahacata-net-{uuid.uuid4().hex[:12]}"
     proc = subprocess.run(
         [
@@ -427,7 +432,7 @@ def _create_internal_network(docker_bin: str, execution_id: str) -> str:
             "--label",
             f"{DOCKER_LABEL_MANAGED}=true",
             "--label",
-            f"{DOCKER_LABEL_EXECUTION_ID}={execution_id}",
+            f"{DOCKER_LABEL_EXECUTION_ID}={clean_exec_id}",
             net_name,
         ],
         capture_output=True,
@@ -501,6 +506,9 @@ def build_docker_sidecar_command(
     )
     eff_idle = _validate_relay_idle_timeout(idle_timeout)
     host_tools_bin = _validate_mount_path(tools_bin_dir, label="tools_bin_dir", reject_symlink=True, must_be_dir=True)
+    relay_host = host_tools_bin / RELAY_EXEC_BIN_NAME
+    if relay_host.is_symlink() or not relay_host.is_file():
+        raise ProvrunError(f"tools_bin_dir must contain regular executable {RELAY_EXEC_BIN_NAME}: {tools_bin_dir}")
     host_broker_sock = _validate_mount_path(broker_socket_path, label="broker_socket_path", reject_symlink=True)
     clean_tools_bin = _validate_sandbox_mount_target(agent_tools_bin, label="agent_tools_bin")
     clean_broker_sock = _validate_sandbox_mount_target(agent_broker_socket, label="agent_broker_socket")
@@ -563,11 +571,11 @@ def _start_and_wait_sidecar(
     argv: list[str],
     sidecar_name: str,
     *,
-    timeout: float = 15.0,
+    timeout: float = _SIDECAR_STARTUP_TIMEOUT_SECONDS,
 ) -> None:
     """Start the proxy sidecar container and wait until it logs READY on stdout."""
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=_SIDECAR_RUN_TIMEOUT_SECONDS, check=False)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             raise ProvrunError(f"failed to start Docker broker proxy sidecar {sidecar_name}: {detail}")
@@ -581,9 +589,10 @@ def _start_and_wait_sidecar(
                 timeout=5,
                 check=False,
             )
-            combined = f"{logs.stdout or ''}\n{logs.stderr or ''}"
+            stdout_text = logs.stdout or ""
+            combined = f"{stdout_text}\n{logs.stderr or ''}"
             last_logs = combined.strip()
-            if "READY " in combined:
+            if any(line.startswith("READY ") for line in stdout_text.splitlines()):
                 return
             insp = subprocess.run(
                 [docker_bin, "inspect", "--format", "{{.State.Running}}", sidecar_name],
@@ -713,8 +722,12 @@ def build_docker_run_command(
         host_broker_tok = _validate_mount_path(broker_token_file, label="broker_token_file", reject_symlink=True)
         if not host_broker_tok.is_file():
             raise RunSettingError(f"container broker_token_file must be a regular file: {broker_token_file}")
-    if wrap_with_relay_exec and host_tools_bin is None:
-        raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir containing provrun-relay-exec")
+    if wrap_with_relay_exec:
+        if host_tools_bin is None:
+            raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir containing provrun-relay-exec")
+        relay_host = host_tools_bin / RELAY_EXEC_BIN_NAME
+        if relay_host.is_symlink() or not relay_host.is_file():
+            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {tools_bin_dir}")
     host_code = _validate_mount_path(code_dir, label="code_dir", must_be_dir=True) if code_dir is not None else None
 
     cmd: list[str] = [
@@ -870,23 +883,37 @@ def _chmod_tree_no_symlinks(
     exec_file_mode: int | None = None,
 ) -> None:
     """Recursively chmod directories and plain files under root without following symlinks."""
-    if root.is_symlink():
+    try:
+        root_st = os.lstat(root)
+    except OSError:
+        return
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         return
     with contextlib.suppress(OSError):
         root.chmod(dir_mode)
     for cur_dir, dirnames, filenames in os.walk(root, followlinks=False):
         cur_path = Path(cur_dir)
+        kept_dirs: list[str] = []
         for dname in dirnames:
             dpath = cur_path / dname
-            if not dpath.is_symlink():
+            try:
+                dst = os.lstat(dpath)
+            except OSError:
+                continue
+            if not stat.S_ISLNK(dst.st_mode) and stat.S_ISDIR(dst.st_mode):
+                kept_dirs.append(dname)
                 with contextlib.suppress(OSError):
                     dpath.chmod(dir_mode)
+        dirnames[:] = kept_dirs
         for fname in filenames:
             fpath = cur_path / fname
-            if not fpath.is_symlink():
+            try:
+                fst = os.lstat(fpath)
+            except OSError:
+                continue
+            if not stat.S_ISLNK(fst.st_mode) and stat.S_ISREG(fst.st_mode):
+                target_mode = exec_file_mode if (exec_file_mode is not None and (fst.st_mode & 0o111)) else file_mode
                 with contextlib.suppress(OSError):
-                    mode = fpath.lstat().st_mode
-                    target_mode = exec_file_mode if (exec_file_mode is not None and (mode & 0o111)) else file_mode
                     fpath.chmod(target_mode)
 
 
@@ -919,8 +946,9 @@ async def run_container_worker(
     """Run one ``provrun-worker-v1`` process inside a hardened single OCI container."""
     if manifest.container is None:
         raise RunSettingError(f"code package {manifest.name!r} has no runtime.container section")
+    clean_mode = mode.strip().lower()
     clean_net = _validate_network_mode(network_mode, profile=profile)
-    if mode == "strict" and clean_net != "none" and profile is None:
+    if clean_mode == "strict" and clean_net != "none" and profile is None:
         raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
     eff_relay_idle = _validate_relay_idle_timeout(relay_idle_timeout)
 
@@ -931,12 +959,12 @@ async def run_container_worker(
     eff_run_image: str
 
     if eff_resolved is not None:
-        eff_user = _validate_container_user(eff_resolved.user, mode=mode)
+        eff_user = _validate_container_user(eff_resolved.user, mode=clean_mode)
         eff_att = eff_resolved.attestation_kind
         eff_run_image = eff_resolved.image_resolved_ref or eff_resolved.image_id
         pull_policy = "never"
         eff_ct_check = (
-            resolve_container_runtime(manifest, catalog=catalog, mode=mode)
+            resolve_container_runtime(manifest, catalog=catalog, mode=clean_mode)
             if (catalog is not None or not manifest.container.image.startswith("image://"))
             else None
         )
@@ -947,7 +975,7 @@ async def run_container_worker(
             catalog=catalog,
             org=getattr(ctx, "org", None),
             env=env_name,
-            mode=mode,
+            mode=clean_mode,
             expected_user=manifest.container.user,
             expected_attestation=manifest.container.attestation,
         )
@@ -969,12 +997,12 @@ async def run_container_worker(
                     source_kind=img_src_kind,
                     resolved_ref=reg_ref,
                     mirrors=img_mirrors,
-                    mode=mode,
+                    mode=clean_mode,
                 )
             except ProveviError as exc:
                 raise RunSettingError(str(exc)) from exc
         mount_code_dir = code_dir if (eff_att == "mounted_source" or dirty) else None
-        if mode == "strict":
+        if clean_mode == "strict":
             if dirty:
                 raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
             if eff_att == "mounted_source" and (mount_code_dir is None or not Path(mount_code_dir).is_dir()):
@@ -982,7 +1010,7 @@ async def run_container_worker(
                     f"container attestation 'mounted_source' requires a verified source snapshot for {manifest.name!r}"
                 )
     else:
-        eff_rt = resolve_container_runtime(manifest, catalog=catalog, mode=mode)
+        eff_rt = resolve_container_runtime(manifest, catalog=catalog, mode=clean_mode)
         eff_user = eff_rt.user
         eff_att = eff_rt.attestation
         eff_run_image = eff_rt.resolved_ref
@@ -1031,7 +1059,7 @@ async def run_container_worker(
                     source_kind=src_kind,
                     resolved_ref=reg_ref,
                     mirrors=mapped_mirrors,
-                    mode=mode,
+                    mode=clean_mode,
                 )
             except ProveviError as exc:
                 raise RunSettingError(str(exc)) from exc
@@ -1046,7 +1074,7 @@ async def run_container_worker(
                 catalog=catalog,
                 env=env_name,
                 code_uri=manifest.pinned_uri or manifest.uri or None,
-                mode=mode,
+                mode=clean_mode,
                 secrets_manager=eff_sm,
             )
             try:
@@ -1067,7 +1095,7 @@ async def run_container_worker(
                     env=env_name,
                     secrets_manager=eff_sm,
                     policy=profile,
-                    mode=mode,
+                    mode=clean_mode,
                     expected_source_commit=manifest.source.commit,
                     effective_user=eff_user,
                     effective_attestation=eff_att,
@@ -1078,7 +1106,7 @@ async def run_container_worker(
                     eff_sm.revoke(img_lease)
             eff_run_image = eff_resolved.image_resolved_ref or eff_resolved.image_id
             pull_policy = "never"
-            if mode == "strict":
+            if clean_mode == "strict":
                 if dirty:
                     raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
                 if eff_att == "mounted_source" and (mount_code_dir is None or not Path(mount_code_dir).is_dir()):
@@ -1096,7 +1124,7 @@ async def run_container_worker(
                     catalog=catalog,
                     env=env_name,
                     code_uri=manifest.pinned_uri or manifest.uri or None,
-                    mode=mode,
+                    mode=clean_mode,
                     secrets_manager=eff_sm,
                 )
                 try:
@@ -1118,7 +1146,7 @@ async def run_container_worker(
                         iso_env = _sanitized_host_env(iso_cfg, ambient_credentials_allowed=False)
                         verify_container_attestation(
                             manifest,
-                            mode=mode,
+                            mode=clean_mode,
                             code_dir=mount_code_dir,
                             dirty=dirty,
                             attestation_verifier=attestation_verifier,
@@ -1138,7 +1166,7 @@ async def run_container_worker(
                         env=env_name,
                         secrets_manager=eff_sm,
                         policy=profile,
-                        mode=mode,
+                        mode=clean_mode,
                         raw_image_ref=eff_run_image,
                         effective_user=eff_user,
                         effective_attestation=eff_att,
@@ -1153,11 +1181,11 @@ async def run_container_worker(
                 from .image_resolver import _check_raw_oci_http_policy
 
                 _check_raw_oci_http_policy(
-                    catalog, eff_run_image, tenant=getattr(ctx, "org", None), env=env_name, mode=mode
+                    catalog, eff_run_image, tenant=getattr(ctx, "org", None), env=env_name, mode=clean_mode
                 )
                 verify_container_attestation(
                     manifest,
-                    mode=mode,
+                    mode=clean_mode,
                     code_dir=mount_code_dir,
                     dirty=dirty,
                     attestation_verifier=attestation_verifier,
@@ -1219,7 +1247,7 @@ async def run_container_worker(
             req_path.chmod(0o444)
         run.output_dir.chmod(0o1777)
         run.scratch_dir.chmod(0o1777)
-        if run.workspace_dir is not None:
+        if run.workspace_dir is not None and run.workspace_dir.exists() and not run.workspace_dir.is_symlink():
             _chmod_tree_no_symlinks(run.workspace_dir, dir_mode=0o777, file_mode=0o666, exec_file_mode=0o777)
 
     eff_exec_id = execution_id or request.execution_id or run.execution_id or f"run-{ctx.run_id}"
@@ -1229,7 +1257,7 @@ async def run_container_worker(
     eff_net = "internal" if needs_sidecar else clean_net
     internal_net: str | None = None
     sidecar_started = False
-    broker_tok_dir: Path | None = None
+    broker_tok_tmp: tempfile.TemporaryDirectory[str] | None = None
     tok_file: Path | None = None
     tools_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
@@ -1239,16 +1267,19 @@ async def run_container_worker(
             eff_tools_bin = stage_tools_bin(Path(tools_tmp_dir.name) / "tools_bin")
 
         if run.broker_token:
-            broker_tok_dir = ctx.folder / "broker_tok"
-            if broker_tok_dir.is_symlink():
-                raise ProvrunError(f"broker token directory must not be a symlink: {broker_tok_dir}")
-            broker_tok_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(broker_tok_dir, 0o700)
-            tok_file = broker_tok_dir / f"broker-{secrets.token_hex(16)}.token"
+            broker_tok_tmp = tempfile.TemporaryDirectory(prefix="mahacata-tok-")
+            os.chmod(broker_tok_tmp.name, 0o700)
+            tok_file = Path(broker_tok_tmp.name) / f"broker-{secrets.token_hex(16)}.token"
             tok_mode = 0o444 if uid_differs else 0o400
             fd = os.open(str(tok_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, tok_mode)
             try:
-                os.write(fd, run.broker_token.encode("utf-8"))
+                tok_view = memoryview(run.broker_token.encode("utf-8"))
+                written = 0
+                while written < len(tok_view):
+                    n = os.write(fd, tok_view[written:])
+                    if n <= 0:
+                        raise OSError("short write creating broker token file")
+                    written += n
             finally:
                 os.close(fd)
             os.chmod(tok_file, tok_mode)
@@ -1256,8 +1287,8 @@ async def run_container_worker(
         if eff_net == "internal":
             internal_net = await asyncio.to_thread(_create_internal_network, probe.binary, eff_exec_id)
 
-        eff_worker_sock = run.broker_socket_path
         eff_worker_url = run.broker_url
+        eff_worker_sock = None if eff_worker_url else run.broker_socket_path
         if needs_sidecar:
             assert internal_net is not None
             assert run.broker_socket_path is not None
@@ -1270,12 +1301,16 @@ async def run_container_worker(
                     raise RunSettingError(
                         f"sidecar image {sidecar_img!r} must be resolved before calling run_container_worker"
                     )
-                if mode == "strict" and extract_image_digest(sidecar_img) is None:
+                if clean_mode == "strict" and extract_image_digest(sidecar_img) is None:
                     raise RunSettingError(
                         f"strict mode requires digest-pinned sidecar image (image@sha256:...), got {sidecar_img!r}"
                     )
                 _check_raw_oci_http_policy(
-                    catalog, sidecar_img, tenant=getattr(ctx, "org", None), env=env_name, mode=mode
+                    catalog,
+                    sidecar_img,
+                    tenant=getattr(ctx, "org", None),
+                    env=getattr(ctx, "env", None) or env_name,
+                    mode=clean_mode,
                 )
                 if profile is not None:
                     try:
@@ -1285,11 +1320,11 @@ async def run_container_worker(
                             origin="ext",
                             source_kind="registry",
                             resolved_ref=sidecar_img,
-                            mode=mode,
+                            mode=clean_mode,
                         )
                     except ProveviError as exc:
                         raise RunSettingError(str(exc)) from exc
-                forbid_ambient_pull = mode == "strict" or (
+                forbid_ambient_pull = clean_mode == "strict" or (
                     profile is not None and not profile.ambient_credentials_allowed
                 )
                 sidecar_pull: str | None = "never" if forbid_ambient_pull else None
@@ -1342,7 +1377,7 @@ async def run_container_worker(
             network_mode=eff_net,
             internal_network_name=internal_net,
             user=eff_user,
-            mode=mode,
+            mode=clean_mode,
             pull_policy=pull_policy,
             docker_bin=probe.binary,
         )
@@ -1393,26 +1428,39 @@ async def run_container_worker(
                     pass
             raise
     finally:
-        if sidecar_started:
-            await asyncio.to_thread(_force_remove_container, probe.binary, sidecar_name)
-        if internal_net is not None:
-            await asyncio.to_thread(_remove_internal_network, probe.binary, internal_net)
-        if tok_file is not None:
-            with contextlib.suppress(OSError):
-                tok_file.unlink()
-        if broker_tok_dir is not None:
-            shutil.rmtree(broker_tok_dir, ignore_errors=True)
-        if tools_tmp_dir is not None:
-            tools_tmp_dir.cleanup()
-        if uid_differs:
-            with contextlib.suppress(OSError):
-                run.output_dir.chmod(0o755)
-            with contextlib.suppress(OSError):
-                run.scratch_dir.chmod(0o755)
-            if run.workspace_dir is not None:
-                _chmod_tree_no_symlinks(run.workspace_dir, dir_mode=0o755, file_mode=0o644, exec_file_mode=0o755)
-            with contextlib.suppress(OSError):
-                events_path.chmod(0o600)
+        try:
+            if sidecar_started:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(_force_remove_container, probe.binary, sidecar_name)
+            if internal_net is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(_remove_internal_network, probe.binary, internal_net)
+        finally:
+            try:
+                if broker_tok_tmp is not None:
+                    with contextlib.suppress(OSError):
+                        broker_tok_tmp.cleanup()
+            finally:
+                try:
+                    if tools_tmp_dir is not None:
+                        with contextlib.suppress(OSError):
+                            tools_tmp_dir.cleanup()
+                finally:
+                    if uid_differs:
+                        with contextlib.suppress(OSError):
+                            run.output_dir.chmod(0o755)
+                        with contextlib.suppress(OSError):
+                            run.scratch_dir.chmod(0o755)
+                        if (
+                            run.workspace_dir is not None
+                            and run.workspace_dir.exists()
+                            and not run.workspace_dir.is_symlink()
+                        ):
+                            _chmod_tree_no_symlinks(
+                                run.workspace_dir, dir_mode=0o755, file_mode=0o644, exec_file_mode=0o755
+                            )
+                        with contextlib.suppress(OSError):
+                            events_path.chmod(0o600)
 
     try:
         text_val, json_val = await asyncio.to_thread(
@@ -1946,22 +1994,25 @@ class LocalDockerOrchestrator(Orchestrator):
     def _remove_networks_by_label(self, execution_id: str) -> None:
         """Remove managed Docker ``--internal`` networks carrying ``com.mahacata.execution_id=<execution_id>``."""
         docker_bin = self._resolve_docker_bin()
-        ls = subprocess.run(
-            [
-                docker_bin,
-                "network",
-                "ls",
-                "-q",
-                "--filter",
-                f"label={DOCKER_LABEL_MANAGED}=true",
-                "--filter",
-                f"label={DOCKER_LABEL_EXECUTION_ID}={execution_id}",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        try:
+            ls = subprocess.run(
+                [
+                    docker_bin,
+                    "network",
+                    "ls",
+                    "-q",
+                    "--filter",
+                    f"label={DOCKER_LABEL_MANAGED}=true",
+                    "--filter",
+                    f"label={DOCKER_LABEL_EXECUTION_ID}={execution_id}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
         if ls.returncode != 0:
             return
         for nid in (line.strip() for line in ls.stdout.splitlines() if line.strip()):
@@ -2111,14 +2162,18 @@ class LocalDockerOrchestrator(Orchestrator):
         created_dt = self._parse_docker_created_at(created_raw)
         if created_dt is None:
             return False
-        return (now_utc - created_dt).total_seconds() >= max(0.0, float(min_orphan_age_seconds))
+        if isinstance(min_orphan_age_seconds, bool) or not math.isfinite(float(min_orphan_age_seconds)):
+            eff_age = _UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS
+        else:
+            eff_age = max(0.0, float(min_orphan_age_seconds))
+        return (now_utc - created_dt).total_seconds() >= eff_age
 
     def _cleanup_orphan_sidecars_and_networks(
         self,
         *,
         keep_eids: set[str],
         terminal_eids: set[str],
-        min_orphan_age_seconds: float = _QUEUED_RECONCILE_GRACE_SECONDS,
+        min_orphan_age_seconds: float = _UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS,
     ) -> None:
         """Stop/remove terminal or aged orphan sidecar containers and ``mahacata-net-*`` networks."""
         docker_bin = self._resolve_docker_bin()
@@ -2205,7 +2260,12 @@ class LocalDockerOrchestrator(Orchestrator):
             for h in self.store.list(limit=1000)
             if h.orchestrator_name == self.name and h.status in TERMINAL_EXECUTION_STATUSES
         }
-        orphan_age = max(float(grace_seconds), _UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS)
+        safe_grace = (
+            float(grace_seconds)
+            if not isinstance(grace_seconds, bool) and math.isfinite(float(grace_seconds))
+            else _QUEUED_RECONCILE_GRACE_SECONDS
+        )
+        orphan_age = max(safe_grace, _UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS)
         self._cleanup_orphan_sidecars_and_networks(
             keep_eids=fresh_live | fresh_skip | fresh_grace,
             terminal_eids=terminal_eids,

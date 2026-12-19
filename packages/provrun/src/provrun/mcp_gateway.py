@@ -25,6 +25,7 @@ import selectors
 import socket
 import socketserver
 import ssl
+import stat
 import threading
 import time
 import urllib.error
@@ -122,18 +123,41 @@ _SECRET_ATTR_SEGMENTS: frozenset[str] = frozenset(
         "credential",
         "credentials",
         "bearer",
+        "jwt",
+        "csrf",
+        "xsrf",
+        "privatekey",
+        "authtoken",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "sessiontoken",
+        "csrftoken",
     }
 )
 _SECRET_ATTR_PHRASES: tuple[str, ...] = (
     "api_key",
+    "apikey",
     "private_key",
+    "privatekey",
     "auth_token",
+    "authtoken",
     "access_token",
+    "accesstoken",
     "refresh_token",
+    "refreshtoken",
     "id_token",
+    "idtoken",
     "session_token",
+    "sessiontoken",
     "csrf_token",
+    "csrftoken",
+    "x_csrf",
+    "password",
+    "passwd",
+    "secret",
 )
+_CHUNK_HEX_RE = re.compile(rb"^[0-9A-Fa-f]+\Z")
 _UpstreamCaller = Callable[[str, Mapping[str, str], dict[str, Any], float, int], dict[str, Any]]
 _UMASK_LOCK = threading.Lock()
 _JTI_LOCK = threading.Lock()
@@ -706,6 +730,9 @@ def _extract_json_llm_usage(
     if isinstance(usage, dict):
         if provider == "anthropic":
             in_tok = _int_or_none(usage.get("input_tokens"))
+            c_create = _int_or_none(usage.get("cache_creation_input_tokens"))
+            if c_create is not None and c_create > 0:
+                in_tok = (in_tok or 0) + c_create
             out_tok = _int_or_none(usage.get("output_tokens"))
             c_read = _int_or_none(usage.get("cache_read_input_tokens"))
             if c_read is not None:
@@ -770,10 +797,12 @@ class _SseUsageAccumulator:
         self.input_tokens: int | None = None
         self.output_tokens: int | None = None
         self.cached_tokens: int | None = None
+        self.cache_creation_tokens: int | None = None
         self.finish_reason: str | None = None
         self.tool_call_ids: list[str] = []
         self._buf = bytearray()
         self._data_lines: list[str] = []
+        self._discarding_line = False
 
     def feed(self, chunk: bytes) -> None:
         """Feed raw upstream SSE bytes and parse any complete SSE events."""
@@ -784,7 +813,12 @@ class _SseUsageAccumulator:
                 # Cap runaway single-line buffer at 1 MiB to keep streaming memory bounded.
                 if len(self._buf) > 1024 * 1024:
                     self._buf.clear()
+                    self._discarding_line = True
                 break
+            if self._discarding_line:
+                del self._buf[: nl + 1]
+                self._discarding_line = False
+                continue
             raw_line = bytes(self._buf[:nl]).rstrip(b"\r")
             del self._buf[: nl + 1]
             line = raw_line.decode("utf-8", errors="replace")
@@ -795,7 +829,10 @@ class _SseUsageAccumulator:
 
     def finish(self) -> None:
         """Flush any trailing buffered SSE event on stream EOF or disconnect."""
-        if self._buf:
+        if self._discarding_line:
+            self._buf.clear()
+            self._discarding_line = False
+        elif self._buf:
             tail = bytes(self._buf).rstrip(b"\r").decode("utf-8", errors="replace")
             self._buf.clear()
             if tail.startswith("data:"):
@@ -835,6 +872,9 @@ class _SseUsageAccumulator:
                     ct = _int_or_none(usage.get("cache_read_input_tokens"))
                     if ct is not None:
                         self.cached_tokens = ct
+                    cc = _int_or_none(usage.get("cache_creation_input_tokens"))
+                    if cc is not None:
+                        self.cache_creation_tokens = cc
             elif ev_type == "message_delta":
                 delta = ev.get("delta")
                 if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str) and delta["stop_reason"]:
@@ -850,6 +890,9 @@ class _SseUsageAccumulator:
                     ct = _int_or_none(usage.get("cache_read_input_tokens"))
                     if ct is not None:
                         self.cached_tokens = ct
+                    cc = _int_or_none(usage.get("cache_creation_input_tokens"))
+                    if cc is not None:
+                        self.cache_creation_tokens = cc
             elif ev_type == "content_block_start" and isinstance(ev.get("content_block"), dict):
                 cb = ev["content_block"]
                 if cb.get("type") == "tool_use":
@@ -968,8 +1011,15 @@ def _parse_int_ns(raw: Any) -> int | None:
     return None
 
 
-def _read_http_body(headers: Any, rfile: Any, *, max_bytes: int) -> bytes:
+def _read_http_body(headers: Any, rfile: Any, *, max_bytes: int, timeout: float | None = None) -> bytes:
     """Read an HTTP request body supporting Content-Length or Transfer-Encoding: chunked with strict caps."""
+    deadline = (time.monotonic() + float(timeout)) if timeout is not None else None
+
+    def _check_deadline() -> None:
+        """Raise HTTP 408 when reading the request body exceeds the configured timeout."""
+        if deadline is not None and time.monotonic() > deadline:
+            raise McpGatewayError("request body read timed out", status_code=408)
+
     te_headers = headers.get_all("Transfer-Encoding") or []
     cl_headers = headers.get_all("Content-Length") or []
     if te_headers and cl_headers:
@@ -983,25 +1033,24 @@ def _read_http_body(headers: Any, rfile: Any, *, max_bytes: int) -> bytes:
         chunks: list[bytes] = []
         total = 0
         while True:
+            _check_deadline()
             size_line = rfile.readline(65)
-            if not size_line or not size_line.endswith(b"\n") or len(size_line) > 64:
+            if not size_line or not size_line.endswith(b"\r\n") or len(size_line) > 64:
                 raise McpGatewayError("invalid chunked transfer encoding", status_code=400)
-            size_hex = size_line.split(b";", 1)[0].strip()
+            size_hex = size_line[:-2].split(b";", 1)[0].strip()
             if not size_hex:
                 raise McpGatewayError("missing chunk size in chunked body", status_code=400)
-            try:
-                chunk_len = int(size_hex, 16)
-            except ValueError:
-                raise McpGatewayError("invalid chunk size in chunked body", status_code=400) from None
-            if chunk_len < 0:
-                raise McpGatewayError("negative chunk size in chunked body", status_code=400)
+            if not _CHUNK_HEX_RE.fullmatch(size_hex):
+                raise McpGatewayError("invalid chunk size in chunked body", status_code=400)
+            chunk_len = int(size_hex, 16)
             if chunk_len == 0:
                 trailer_count = 0
                 while True:
+                    _check_deadline()
                     tline = rfile.readline(4097)
-                    if not tline or len(tline) > 4096:
+                    if not tline or not tline.endswith(b"\r\n") or len(tline) > 4096:
                         raise McpGatewayError("invalid chunked trailer", status_code=400)
-                    if tline in (b"\r\n", b"\n"):
+                    if tline == b"\r\n":
                         break
                     trailer_count += 1
                     if trailer_count > 64:
@@ -1011,12 +1060,14 @@ def _read_http_body(headers: Any, rfile: Any, *, max_bytes: int) -> bytes:
                 raise McpGatewayError("request body exceeds gateway limit", status_code=413)
             remaining = chunk_len
             while remaining > 0:
+                _check_deadline()
                 piece = rfile.read(remaining)
                 if not piece:
                     raise McpGatewayError("incomplete chunked request body", status_code=400)
                 chunks.append(piece)
                 remaining -= len(piece)
             total += chunk_len
+            _check_deadline()
             crlf = rfile.read(2)
             if crlf != b"\r\n":
                 raise McpGatewayError("missing CRLF after chunk payload", status_code=400)
@@ -1036,6 +1087,7 @@ def _read_http_body(headers: Any, rfile: Any, *, max_bytes: int) -> bytes:
     buf: list[bytes] = []
     remaining = length
     while remaining > 0:
+        _check_deadline()
         piece = rfile.read(remaining)
         if not piece:
             break
@@ -1318,6 +1370,8 @@ class BrokerGateway:
                 keys = [m_man.pinned_model_id]
                 if m_man.uri:
                     keys.append(m_man.uri.split("?", 1)[0].rstrip("/"))
+                if m_man.pinned_uri:
+                    keys.append(m_man.pinned_uri.strip())
                 if key_opt:
                     keys.append(key_opt.strip())
                 for k in keys:
@@ -1598,9 +1652,9 @@ class BrokerGateway:
                         manifest.auth.credential_ref, target_env="MCP_AUTH_SECRET", ttl_seconds=ttl
                     )
                     leases.append(lease)
-                except SecretError as exc:
+                except SecretError:
                     raise McpGatewayError(
-                        f"failed to resolve credential for MCP server {manifest.name!r}: {exc}",
+                        f"failed to resolve credential for MCP server {manifest.name!r}",
                         status_code=502,
                         rpc_code=-32003,
                     ) from None
@@ -2169,8 +2223,8 @@ class BrokerGateway:
         req_model = raw_model.strip()
 
         manifest = session.allowed_model_manifests.get(req_model)
-        if manifest is None:
-            clean_req = req_model.split("?", 1)[0].rstrip("/")
+        if manifest is None and "?" not in req_model:
+            clean_req = req_model.rstrip("/")
             manifest = session.allowed_model_manifests.get(clean_req)
         if manifest is None:
             raise McpGatewayError(f"model {req_model!r} is not authorized in this session", status_code=403)
@@ -2250,16 +2304,47 @@ class BrokerGateway:
             try:
                 ttl = max(60, int(self.llm_request_timeout) + 30)
                 lease = session.secrets_manager.resolve(cred_ref, target_env="LLM_PROXY_API_KEY", ttl_seconds=ttl)
-            except SecretError as exc:
-                raise McpGatewayError(f"failed to resolve LLM credential: {exc}", status_code=502) from None
+            except SecretError:
+                raise McpGatewayError(
+                    f"failed to resolve LLM credential for {manifest.pinned_model_id!r}", status_code=502
+                ) from None
             try:
                 secret_val = lease.env_vars.get("LLM_PROXY_API_KEY")
                 if secret_val is None and lease.env_vars:
                     secret_val = next(iter(lease.env_vars.values()))
                 if secret_val is None and lease.mount_paths:
                     auth_host_path = Path(lease.mount_paths[0][0])
-                    if auth_host_path.is_file():
-                        secret_val = auth_host_path.read_text(encoding="utf-8").strip()
+                    auth_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                    try:
+                        auth_fd = os.open(str(auth_host_path), auth_flags)
+                    except OSError:
+                        raise McpGatewayError(
+                            f"credential lease file for {manifest.pinned_model_id!r} cannot be opened safely",
+                            status_code=502,
+                        ) from None
+                    try:
+                        auth_st = os.fstat(auth_fd)
+                        if not stat.S_ISREG(auth_st.st_mode) or auth_st.st_size > 65_536:
+                            raise McpGatewayError(
+                                f"credential lease file for {manifest.pinned_model_id!r} is not a bounded regular file",
+                                status_code=502,
+                            )
+                        auth_chunks: list[bytes] = []
+                        auth_total = 0
+                        while True:
+                            auth_piece = os.read(auth_fd, 4096)
+                            if not auth_piece:
+                                break
+                            auth_total += len(auth_piece)
+                            if auth_total > 65_536:
+                                raise McpGatewayError(
+                                    f"credential lease file for {manifest.pinned_model_id!r} exceeds size limit",
+                                    status_code=502,
+                                )
+                            auth_chunks.append(auth_piece)
+                        secret_val = b"".join(auth_chunks).decode("utf-8").strip()
+                    finally:
+                        os.close(auth_fd)
                 if not secret_val:
                     raise McpGatewayError(
                         f"credential lease for {manifest.pinned_model_id!r} yielded no secret value", status_code=502
@@ -2453,6 +2538,12 @@ class BrokerGateway:
             if sse_acc is not None:
                 sse_acc.finish()
                 in_tokens = sse_acc.input_tokens
+                if (
+                    expected_provider == "anthropic"
+                    and sse_acc.cache_creation_tokens is not None
+                    and sse_acc.cache_creation_tokens > 0
+                ):
+                    in_tokens = (in_tokens or 0) + sse_acc.cache_creation_tokens
                 out_tokens = sse_acc.output_tokens
                 cached_tokens = sse_acc.cached_tokens
                 finish_reason = sse_acc.finish_reason
@@ -2534,8 +2625,15 @@ class BrokerGateway:
         raw_body: bytes,  # Raw OTLP/HTTP JSON request body
         *,
         content_type: str | None = None,  # Incoming Content-Type header
+        content_encoding: str | None = None,  # Incoming Content-Encoding header
     ) -> tuple[int, dict[str, Any]]:  # (status_code, OTLP JSON response body)
         """Validate, scrub, and record OTLP/HTTP JSON trace spans into ``provevi`` with ``confidence='parsed'``."""
+        ce_val = (content_encoding or "").strip().lower()
+        if ce_val and ce_val != "identity":
+            raise McpGatewayError(
+                f"unsupported OTLP Content-Encoding {ce_val!r}; uncompressed application/json is required",
+                status_code=415,
+            )
         ct_base = (content_type or "").split(";", 1)[0].strip().lower()
         if ct_base and ct_base != "application/json":
             raise McpGatewayError(
@@ -2601,12 +2699,15 @@ class BrokerGateway:
                 if isinstance(status_code, (str, int)) and not isinstance(status_code, bool)
                 else "UNSET"
             )
+            raw_parent_span_id = sp.get("parentSpanId")
             span_data: dict[str, Any] = {
-                "name": str(sp.get("name") or ""),
+                "name": sp["name"] if isinstance(sp.get("name"), str) else "",
                 "library": lib_name,
-                "trace_id": str(sp.get("traceId") or ""),
-                "span_id": str(sp.get("spanId") or ""),
-                "parent_span_id": str(sp.get("parentSpanId") or "") or None,
+                "trace_id": sp["traceId"] if isinstance(sp.get("traceId"), str) else "",
+                "span_id": sp["spanId"] if isinstance(sp.get("spanId"), str) else "",
+                "parent_span_id": raw_parent_span_id
+                if isinstance(raw_parent_span_id, str) and raw_parent_span_id
+                else None,
                 "start_time": _parse_int_ns(sp.get("startTimeUnixNano")),
                 "end_time": _parse_int_ns(sp.get("endTimeUnixNano")),
                 "status": status_str,
@@ -2621,7 +2722,7 @@ class BrokerGateway:
                         if isinstance(ev, dict):
                             ev_list.append(
                                 {
-                                    "name": str(ev.get("name") or ""),
+                                    "name": ev["name"] if isinstance(ev.get("name"), str) else "",
                                     "time": _parse_int_ns(ev.get("timeUnixNano")),
                                     "attributes": _decode_otlp_kv_list(ev.get("attributes")),
                                 }
@@ -2632,8 +2733,8 @@ class BrokerGateway:
                         if isinstance(ln, dict):
                             link_list.append(
                                 {
-                                    "trace_id": str(ln.get("traceId") or ""),
-                                    "span_id": str(ln.get("spanId") or ""),
+                                    "trace_id": ln["traceId"] if isinstance(ln.get("traceId"), str) else "",
+                                    "span_id": ln["spanId"] if isinstance(ln.get("spanId"), str) else "",
                                     "attributes": _decode_otlp_kv_list(ln.get("attributes")),
                                 }
                             )
@@ -2690,9 +2791,17 @@ def _make_gateway_handler(
 
         def _parse_route(self) -> tuple[str, str, Any, dict[str, list[str]]] | None:
             """Parse /api/v1/broker/{exec_id}/{tools|mcp|llm/...|otel/...} with strict traversal checks."""
+            if "#" in self.path:
+                return None
             try:
                 parsed = urllib.parse.urlsplit(self.path)
             except ValueError:
+                return None
+            if (
+                not parsed.path.startswith("/")
+                or "//" in parsed.path
+                or (len(parsed.path) > 1 and parsed.path.endswith("/"))
+            ):
                 return None
             raw_segments = [p for p in parsed.path.split("/") if p]
             if (
@@ -2713,7 +2822,7 @@ def _make_gateway_handler(
                     return None
                 return endpoint, exec_id, "", qs
             if endpoint in ("llm", "otel"):
-                if parsed.query:
+                if parsed.query or "?" in self.path:
                     return "forbidden", exec_id, "query parameters are forbidden on LLM and OTLP proxy routes", qs
                 for seg in tail_raw:
                     low_seg = seg.lower()
@@ -2782,7 +2891,9 @@ def _make_gateway_handler(
                     self._send_json(501, {"error": "Transfer-Encoding is not supported"})
                     return
                 try:
-                    raw = _read_http_body(self.headers, self.rfile, max_bytes=MAX_GATEWAY_REQUEST_BYTES)
+                    raw = _read_http_body(
+                        self.headers, self.rfile, max_bytes=MAX_GATEWAY_REQUEST_BYTES, timeout=request_timeout
+                    )
                 except McpGatewayError as exc:
                     self._send_json(exc.status_code, {"error": str(exc)})
                     return
@@ -2810,22 +2921,28 @@ def _make_gateway_handler(
             if kind == "llm":
                 provider_seg, subpath = target
                 try:
-                    session = gateway.authenticate_headers(exec_id, self.headers, allow_api_key=True)
+                    session = gateway.authenticate_headers(
+                        exec_id,
+                        self.headers,
+                        allow_api_key=(provider_seg.strip().lower() == "anthropic"),
+                    )
                 except McpGatewayError as exc:
                     self._send_json(exc.status_code, {"error": str(exc)})
                     return
                 if (provider_seg.strip().lower(), subpath) not in _ALLOWED_LLM_ROUTES:
                     self._send_json(403, {"error": f"LLM proxy path {provider_seg}{subpath} is not allowed"})
                     return
-                self.request.settimeout(eff_llm_timeout)
                 try:
-                    raw = _read_http_body(self.headers, self.rfile, max_bytes=gateway.max_llm_request_bytes)
+                    raw = _read_http_body(
+                        self.headers, self.rfile, max_bytes=gateway.max_llm_request_bytes, timeout=request_timeout
+                    )
                 except McpGatewayError as exc:
                     self._send_json(exc.status_code, {"error": str(exc)})
                     return
                 except (TimeoutError, OSError):
                     self.close_connection = True
                     return
+                self.request.settimeout(eff_llm_timeout)
 
                 stream_started = False
 
@@ -2888,7 +3005,9 @@ def _make_gateway_handler(
                     self._send_json(403, {"error": f"OTLP path {target} is not allowed"})
                     return
                 try:
-                    raw = _read_http_body(self.headers, self.rfile, max_bytes=gateway.max_otlp_request_bytes)
+                    raw = _read_http_body(
+                        self.headers, self.rfile, max_bytes=gateway.max_otlp_request_bytes, timeout=request_timeout
+                    )
                 except McpGatewayError as exc:
                     self._send_json(exc.status_code, {"error": str(exc)})
                     return
@@ -2897,7 +3016,10 @@ def _make_gateway_handler(
                     return
                 try:
                     status, resp_obj = gateway.ingest_otlp_traces(
-                        session, raw, content_type=self.headers.get("Content-Type")
+                        session,
+                        raw,
+                        content_type=self.headers.get("Content-Type"),
+                        content_encoding=self.headers.get("Content-Encoding"),
                     )
                 except McpGatewayError as exc:
                     self._send_json(exc.status_code, {"error": str(exc)})

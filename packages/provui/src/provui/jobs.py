@@ -261,7 +261,7 @@ def _append_done_if_missing(
         return
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(stream_path), flags, 0o644)
+        fd = os.open(str(stream_path), flags, 0o600)
     except OSError:
         return
     try:
@@ -1259,6 +1259,7 @@ class JobSupervisor:
                 finished_at=_utc_now(),
                 exit_code=exit_code,
                 error=err,
+                respect_cancel_requested=True,
             )
             if updated is not None:
                 rid = None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
