@@ -21,6 +21,7 @@ contract:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import math
 import os
@@ -163,7 +164,7 @@ _UV_SAFE_ENV_KEYS = frozenset(
 
 def _is_blocked_extra_env(key: str) -> bool:
     """Return True if key is a forbidden loader, shell-startup, Python-hook, broker, or control-plane env variable."""
-    return key in _BLOCKED_EXTRA_ENV or key.startswith(("DYLD_", "LD_", "PROVRUN_CONTROL_"))
+    return key in _BLOCKED_EXTRA_ENV or key.startswith(("DYLD_", "LD_")) or key.upper().startswith("PROVRUN_CONTROL")
 
 
 def _sanitized_uv_env(staging_dir: Path) -> dict[str, str]:
@@ -568,7 +569,13 @@ def _write_broker_token_file(token: str) -> tuple[tempfile.TemporaryDirectory[st
         tok_file = Path(tmp_dir.name) / "broker.token"
         fd = os.open(str(tok_file), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
         try:
-            os.write(fd, token.encode("utf-8"))
+            view = memoryview(token.encode("utf-8"))
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write creating broker token file")
+                written += n
         finally:
             os.close(fd)
         return tmp_dir, tok_file
@@ -664,6 +671,8 @@ def build_bwrap_command(
     ):
         if mount_p is not None and mount_p.is_symlink():
             raise ProvrunError(f"{mount_lbl} must not be a symlink: {mount_p}")
+    if broker_token_file is not None and not broker_token_file.is_file():
+        raise ProvrunError(f"broker_token_file must be a regular file: {broker_token_file}")
     events_path = _validate_events_path(events_dir)
     if not events_path.exists():
         _touch_events_nofollow(events_path)
@@ -739,6 +748,9 @@ def build_bwrap_command(
         eff_idle = _validate_relay_idle_timeout(relay_idle_timeout)
         if tools_bin_dir is None:
             raise ProvrunError("enable_loopback_relay requires tools_bin_dir containing provrun-relay-exec")
+        relay_host = tools_bin_dir / RELAY_EXEC_BIN_NAME
+        if relay_host.is_symlink() or not relay_host.is_file():
+            raise ProvrunError(f"enable_loopback_relay requires regular {RELAY_EXEC_BIN_NAME} in {tools_bin_dir}")
         env_vars["PROVRUN_RELAY_IDLE_TIMEOUT"] = str(eff_idle)
     if extra_env:
         for k, v in extra_env.items():
@@ -872,8 +884,11 @@ def build_sandbox_exec_command(
     """Construct a hardened macOS ``sandbox-exec`` command and clean environment."""
     if venv_dir is not None and venv_dir.is_symlink():
         raise ProvrunError(f"venv_dir must not be a symlink: {venv_dir}")
-    if broker_token_file is not None and broker_token_file.is_symlink():
-        raise ProvrunError(f"broker_token_file must not be a symlink: {broker_token_file}")
+    if broker_token_file is not None:
+        if broker_token_file.is_symlink():
+            raise ProvrunError(f"broker_token_file must not be a symlink: {broker_token_file}")
+        if not broker_token_file.is_file():
+            raise ProvrunError(f"broker_token_file must be a regular file: {broker_token_file}")
     if broker_tcp_port is not None:
         if (
             isinstance(broker_tcp_port, bool)
@@ -881,8 +896,12 @@ def build_sandbox_exec_command(
             or not (1 <= broker_tcp_port <= 65535)
         ):
             raise ProvrunError(f"broker_tcp_port must be an integer between 1 and 65535, got {broker_tcp_port!r}")
-    if wrap_with_relay_exec and tools_bin_dir is None:
-        raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir containing provrun-relay-exec")
+    if wrap_with_relay_exec:
+        if tools_bin_dir is None:
+            raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir containing provrun-relay-exec")
+        relay_host = tools_bin_dir / RELAY_EXEC_BIN_NAME
+        if relay_host.is_symlink() or not relay_host.is_file():
+            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {tools_bin_dir}")
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
@@ -1087,7 +1106,10 @@ def _build_unisolated_command(
                 env_vars[k] = v
     resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
     if wrap_with_relay_exec and tools_bin_dir is not None:
-        relay_script = str((tools_bin_dir / RELAY_EXEC_BIN_NAME).resolve())
+        relay_host = tools_bin_dir / RELAY_EXEC_BIN_NAME
+        if relay_host.is_symlink() or not relay_host.is_file():
+            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {tools_bin_dir}")
+        relay_script = str(relay_host.resolve())
         return [str(py_bin), relay_script, "--", *resolved_ep], env_vars
     return resolved_ep, env_vars
 
@@ -1323,12 +1345,19 @@ async def run_sandboxed_worker(
                     pass
             raise
     finally:
-        if host_relay is not None:
-            host_relay.close()
-        if token_tmp_dir is not None:
-            token_tmp_dir.cleanup()
-        if tools_tmp_dir is not None:
-            tools_tmp_dir.cleanup()
+        try:
+            if host_relay is not None:
+                with contextlib.suppress(Exception):
+                    host_relay.close()
+        finally:
+            try:
+                if token_tmp_dir is not None:
+                    with contextlib.suppress(OSError):
+                        token_tmp_dir.cleanup()
+            finally:
+                if tools_tmp_dir is not None:
+                    with contextlib.suppress(OSError):
+                        tools_tmp_dir.cleanup()
 
     text_val, json_val = await asyncio.to_thread(
         collect_worker_output,

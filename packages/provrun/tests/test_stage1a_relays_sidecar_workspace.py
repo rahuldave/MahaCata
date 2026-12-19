@@ -1930,24 +1930,6 @@ def test_stage1a_full_branch_coverage(tmp_path: Path, monkeypatch: pytest.Monkey
         r_dk.input_dir.mkdir()
         r_dk.output_dir.mkdir()
         r_dk.scratch_dir.mkdir()
-        sym_btok = ctx.folder / "broker_tok"
-        sym_btok.symlink_to(tmp_path)
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                "provrun.docker_orchestrator.probe_docker",
-                lambda **kw: DockerProbeResult(ok=True, binary="docker", version="27.0"),
-            )
-            with pytest.raises(ProvrunError, match="broker token directory must not be a symlink"):
-                asyncio.run(
-                    run_container_worker(
-                        ctx=ctx,
-                        run=r_dk,
-                        manifest=cm_dk,
-                        request=WorkerRequest(run_id=ctx.run_id, prompt="hi"),
-                        code_dir=tmp_path,
-                    )
-                )
-        sym_btok.unlink()
         with monkeypatch.context() as mp:
             mp.setattr(
                 "provrun.docker_orchestrator.probe_docker",

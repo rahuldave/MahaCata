@@ -2470,7 +2470,7 @@ def test_stage1b_full_branch_coverage(tmp_path: Path, monkeypatch: pytest.Monkey
         _read_http_body(_hdrs([("Transfer-Encoding", "chunked")]), io.BytesIO(b"no-newline"), max_bytes=64)
     with pytest.raises(McpGatewayError, match="missing chunk size"):
         _read_http_body(_hdrs([("Transfer-Encoding", "chunked")]), io.BytesIO(b";ext=1\r\n"), max_bytes=64)
-    with pytest.raises(McpGatewayError, match="negative chunk size"):
+    with pytest.raises(McpGatewayError, match="invalid chunk size"):
         _read_http_body(_hdrs([("Transfer-Encoding", "chunked")]), io.BytesIO(b"-1\r\n"), max_bytes=64)
     with pytest.raises(McpGatewayError, match="invalid chunked trailer"):
         _read_http_body(_hdrs([("Transfer-Encoding", "chunked")]), io.BytesIO(b"0\r\n"), max_bytes=64)

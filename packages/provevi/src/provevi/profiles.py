@@ -1265,6 +1265,10 @@ def compile_profile_policy(
                 f"{bad_sources!r}; allowed: {valid_sources}"
             )
 
+    present_lpe, raw_lpe = _nested_get(doc, ("execution", "llm_proxy_enabled"))
+    if present_lpe and raw_lpe is None:
+        raise ProveviError("profile execution.llm_proxy_enabled must be true or false, not None")
+
     return ProfilePolicy(
         network_mode=net_mode,
         read_only_rootfs=_as_bool_opt(doc, ("sandbox", "read_only_rootfs"), False),

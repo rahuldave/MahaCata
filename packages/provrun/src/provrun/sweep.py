@@ -101,7 +101,7 @@ class SweepSetup:
     otel_ingest: bool = False  # Opt-in flag to start BrokerGateway OTLP ingest even without MCP or LLM models
     workspace_uri: str | None = None  # Optional catalog folder URI projected writable at /workspace
     workspace_mode: str | None = None  # Optional workspace mode ("writable")
-    workspace_export_patch: bool = False  # When True, host exports /output/workspace.patch before sealing
+    workspace_export_patch: bool | None = None  # Optional override for host /output/workspace.patch export
     runtime: str | None = None  # Optional per-setup runtime override (bwrap, sandbox_exec, single_container, none)
 
     def __post_init__(self) -> None:
@@ -404,8 +404,8 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
         ws_mode_raw = raw.get("workspace_mode")
         if ws_mode_raw is not None and (not isinstance(ws_mode_raw, str) or not ws_mode_raw.strip()):
             raise RunFileError(f"{where}: setups[{idx}].workspace_mode must be a non-empty string when provided")
-        ws_patch_raw = raw.get("workspace_export_patch", False)
-        if not isinstance(ws_patch_raw, bool):
+        ws_patch_raw = raw.get("workspace_export_patch")
+        if ws_patch_raw is not None and not isinstance(ws_patch_raw, bool):
             raise RunFileError(f"{where}: setups[{idx}].workspace_export_patch must be true or false")
         setup_rt = raw.get("runtime")
         if setup_rt is not None and (not isinstance(setup_rt, str) or not setup_rt.strip()):
@@ -1006,7 +1006,8 @@ def _find_existing_cell_run(
             inp
             for inp in store.inputs(rid)
             if inp.get("role") not in ("context_pack", "paged", "workspace")
-            and not str(inp.get("agent_path") or "").startswith(("/context/packs/", "/paged/", "paged:", "/workspace"))
+            and str(inp.get("agent_path") or "") != "/workspace"
+            and not str(inp.get("agent_path") or "").startswith(("/context/packs/", "/paged/", "paged:", "/workspace/"))
         ]
         if expected_input_digests is not None:
             staged_digests = tuple(

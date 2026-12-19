@@ -906,6 +906,7 @@ class SqliteExecutionStore(ExecutionStore):
         metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
         expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
         allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+        respect_cancel_requested: bool = False,  # When True, atomically force cancelled if cancel_requested is set
     ) -> tuple[ExecutionHandle | None, bool]:  # (ExecutionHandle or None, True if row was updated)
         """Atomically update status inside BEGIN IMMEDIATE and report whether a transition occurred."""
         if status not in EXECUTION_STATUSES:
@@ -930,6 +931,15 @@ class SqliteExecutionStore(ExecutionStore):
                 if not allow_from_terminal and cur.status in TERMINAL_EXECUTION_STATUSES:
                     conn.execute("COMMIT")
                     return cur, False
+                eff_status = status
+                eff_error = error
+                if (
+                    respect_cancel_requested
+                    and bool((cur.metadata or {}).get("cancel_requested"))
+                    and eff_status != "cancelled"
+                ):
+                    eff_status = "cancelled"
+                    eff_error = "cancelled by user"
                 merged_meta = dict(cur.metadata)
                 if metadata:
                     merged_meta.update(metadata)
@@ -939,7 +949,7 @@ class SqliteExecutionStore(ExecutionStore):
                     kind=cur.kind,
                     orchestrator_name=cur.orchestrator_name,
                     topology=cur.topology,
-                    status=status,
+                    status=eff_status,
                     run_ids=tuple(run_ids) if run_ids is not None else cur.run_ids,
                     external_ref=external_ref if external_ref is not None else cur.external_ref,
                     requested_by=cur.requested_by,
@@ -950,7 +960,7 @@ class SqliteExecutionStore(ExecutionStore):
                     heartbeat_at=cur.heartbeat_at,
                     exit_code=exit_code if exit_code is not None else cur.exit_code,
                     result=new_result,
-                    error=error if error is not None else cur.error,
+                    error=eff_error if eff_error is not None else cur.error,
                     metadata=merged_meta,
                 )
                 conn.execute(
@@ -1026,11 +1036,18 @@ class SqliteExecutionStore(ExecutionStore):
         if not self.path.is_file():
             return "unauthorized"
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        with contextlib.closing(self._connect(readonly=True)) as conn:
-            row = conn.execute(
-                "SELECT execution_id, shim_token_sha256 FROM provrun_executions WHERE shim_token_sha256 = ? LIMIT 1",
-                (token_hash,),
-            ).fetchone()
+        try:
+            with contextlib.closing(self._connect(readonly=True)) as conn:
+                row = conn.execute(
+                    "SELECT execution_id, shim_token_sha256 FROM provrun_executions "
+                    "WHERE shim_token_sha256 = ? LIMIT 1",
+                    (token_hash,),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "no such column" in msg or "no such table" in msg:
+                return "unauthorized"
+            raise
         if row is None:
             return "unauthorized"
         stored_hash = row["shim_token_sha256"]
@@ -1053,7 +1070,8 @@ class SqliteExecutionStore(ExecutionStore):
         self,
         execution_id: str,  # Execution ID whose liveness timestamp should be refreshed
         *,
-        external_ref: str | None = None,  # Optional updated PID or remote job reference
+        external_ref: str | None = None,  # Optional updated remote job reference (host pid: changes require opt-in)
+        allow_host_pid_update: bool = False,  # When True (host-trusted callers only), allow updating host pid: refs
     ) -> tuple[ExecutionHandle | None, bool, str]:  # (handle_or_None, accepted, reason)
         """Atomically refresh heartbeat_at unless execution is missing, terminal, or cancel_requested."""
         now = _utc_now()
@@ -1074,16 +1092,34 @@ class SqliteExecutionStore(ExecutionStore):
                 if bool((cur.metadata or {}).get("cancel_requested")):
                     conn.execute("COMMIT")
                     return cur, False, "cancel_requested"
-                new_ext = (
+                cand_ext = (
                     external_ref.strip() if isinstance(external_ref, str) and external_ref.strip() else cur.external_ref
                 )
+                if (
+                    cand_ext != cur.external_ref
+                    and not allow_host_pid_update
+                    and (_pid_from_ref(cand_ext) is not None or _pid_from_ref(cur.external_ref) is not None)
+                ):
+                    new_ext = cur.external_ref
+                else:
+                    new_ext = cand_ext
+                merged_meta = dict(cur.metadata)
+                if new_ext != cur.external_ref:
+                    new_pid = _pid_from_ref(new_ext)
+                    new_ticks = _pid_start_ticks(new_pid) if (new_pid is not None and allow_host_pid_update) else None
+                    if new_ticks is not None:
+                        merged_meta["pid_start_ticks"] = new_ticks
+                    else:
+                        merged_meta.pop("pid_start_ticks", None)
                 conn.execute(
-                    "UPDATE provrun_executions SET heartbeat_at = ?, external_ref = ?, updated_at = ? "
-                    "WHERE execution_id = ?",
-                    (now, new_ext, now, execution_id),
+                    "UPDATE provrun_executions SET heartbeat_at = ?, external_ref = ?, metadata_json = ?, "
+                    "updated_at = ? WHERE execution_id = ?",
+                    (now, new_ext, json.dumps(merged_meta, default=str), now, execution_id),
                 )
                 conn.execute("COMMIT")
-                updated = ExecutionHandle(**{**cur.__dict__, "heartbeat_at": now, "external_ref": new_ext})
+                updated = ExecutionHandle(
+                    **{**cur.__dict__, "heartbeat_at": now, "external_ref": new_ext, "metadata": merged_meta}
+                )
                 return updated, True, "ok"
             except BaseException:  # pragma: no cover - sqlite rollback guard
                 conn.execute("ROLLBACK")
@@ -1500,6 +1536,11 @@ _NEVER_FORWARD_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _is_never_forwarded_env_key(key: str) -> bool:
+    """Return True if key is a forbidden secret or control-plane env var."""
+    return key in _NEVER_FORWARD_ENV_KEYS or key.upper().startswith("PROVRUN_CONTROL")
+
+
 def build_worker_env(
     runtime_config: RuntimeConfig,  # Runtime config specifying explicit env_allowlist
     leases: list[SecretLease],  # Active host SecretLeases whose env vars are injected
@@ -1516,7 +1557,7 @@ def build_worker_env(
         if key in src:
             env[key] = src[key]
     for key in runtime_config.env_allowlist:
-        if key in _NEVER_FORWARD_ENV_KEYS:
+        if _is_never_forwarded_env_key(key):
             continue
         if key in src:
             env[key] = src[key]
@@ -1524,7 +1565,7 @@ def build_worker_env(
     for lease in leases:
         keys: list[str] = []
         for k, v in lease.env_vars.items():
-            if k in _NEVER_FORWARD_ENV_KEYS or not k or any(ch in k for ch in ("=", "\x00", "\r", "\n")):
+            if _is_never_forwarded_env_key(k) or not k or any(ch in k for ch in ("=", "\x00", "\r", "\n")):
                 continue
             env[k] = v
             keys.append(k)
@@ -2219,6 +2260,10 @@ class LocalProcessOrchestrator(Orchestrator):
         if proc is not None and proc.returncode is None:
             self._cancelling.add(eid)
             try:
+                mark_fn = getattr(self.store, "mark_cancel_requested", None)
+                if callable(mark_fn):
+                    with contextlib.suppress(Exception):
+                        mark_fn(eid)
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
                 except (ProcessLookupError, PermissionError):  # pragma: no cover - already exited or permission guard

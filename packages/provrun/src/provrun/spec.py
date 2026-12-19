@@ -62,7 +62,7 @@ class AgentSpec:
     otel_ingest: bool = False  # Opt-in flag to start BrokerGateway OTLP ingest even without MCP or LLM models
     workspace_uri: str | None = None  # Optional catalog folder URI CoW-cloned writable at /workspace
     workspace_mode: str | None = None  # Optional workspace mode ("writable" creates /workspace even without URI)
-    workspace_export_patch: bool = False  # When True, host writes /output/workspace.patch before sealing
+    workspace_export_patch: bool | None = None  # Optional override for host /output/workspace.patch export
 
     def __post_init__(self):
         refused = sorted(k for k in self.settings if _SECRET_SETTING.search(k))
@@ -100,10 +100,14 @@ class AgentSpec:
                 raise ValueError(f"agent spec: provcat_ro_prefix must not carry a ?at= selector; got {p!r}")
         if not isinstance(self.llm_models, list) or not all(isinstance(m, str) for m in self.llm_models):
             raise TypeError("agent spec: llm_models must be a list of model:// URI strings")
+        cleaned_llm_models: list[str] = []
         for m in self.llm_models:
-            check_uri(m, "agent spec: llm_model")
-            if not m.strip().startswith("model://"):
+            clean_m = m.strip()
+            check_uri(clean_m, "agent spec: llm_model")
+            if not clean_m.startswith("model://"):
                 raise ValueError(f"agent spec: llm_model must start with model://; got {m!r}")
+            cleaned_llm_models.append(clean_m)
+        self.llm_models = cleaned_llm_models
         if not isinstance(self.otel_ingest, bool):
             raise TypeError("agent spec: otel_ingest must be true or false")
         if self.workspace_uri is not None:
@@ -113,7 +117,7 @@ class AgentSpec:
             if not isinstance(self.workspace_mode, str) or self.workspace_mode.strip().lower() != "writable":
                 raise ValueError(f"agent spec: workspace_mode must be 'writable', got {self.workspace_mode!r}")
             self.workspace_mode = "writable"
-        if not isinstance(self.workspace_export_patch, bool):
+        if self.workspace_export_patch is not None and not isinstance(self.workspace_export_patch, bool):
             raise TypeError("agent spec: workspace_export_patch must be true or false")
 
     @classmethod
@@ -160,7 +164,7 @@ class AgentSpec:
             raise TypeError("agent spec: workspace_uri must be a URI string")
         if d.get("workspace_mode") is not None and not isinstance(d["workspace_mode"], str):
             raise TypeError("agent spec: workspace_mode must be a string")
-        if not isinstance(d.get("workspace_export_patch", False), bool):
+        if d.get("workspace_export_patch") is not None and not isinstance(d["workspace_export_patch"], bool):
             raise TypeError("agent spec: workspace_export_patch must be true or false")
         if not isinstance(d.get("inputs", []), list):
             raise TypeError("agent spec: inputs must be a list")
@@ -188,7 +192,7 @@ class AgentSpec:
             out.pop("workspace_uri", None)
         if out.get("workspace_mode") is None:
             out.pop("workspace_mode", None)
-        if not out.get("workspace_export_patch"):
+        if out.get("workspace_export_patch") is None:
             out.pop("workspace_export_patch", None)
         return out
 
@@ -503,6 +507,7 @@ def build_rerun_spec(
 
     created_ev: EvidenceEvent | None = None
     event_inputs: list[dict[str, Any]] = []
+    event_ws_pinned: str | None = None
     bundle_uri: str | None = row.get("bundle_uri") if row is not None else None
     for line in record.lines():
         try:
@@ -513,11 +518,15 @@ def build_rerun_spec(
             created_ev = ev
         elif ev.type == "input_staged":
             ap = str(ev.data.get("agent_path") or "")
-            if ev.data.get("role") in ("skill", "context_pack", "paged", "workspace") or ap.startswith(
-                ("/skills/", "/context/packs/", "/paged/", "paged:", "/workspace")
+            refs = list(ev.refs or [])
+            if ev.data.get("role") == "workspace" or ap == "/workspace" or ap.startswith("/workspace/"):
+                if event_ws_pinned is None and len(refs) >= 2 and isinstance(refs[1], str) and refs[1]:
+                    event_ws_pinned = refs[1]
+                continue
+            if ev.data.get("role") in ("skill", "context_pack", "paged") or ap.startswith(
+                ("/skills/", "/context/packs/", "/paged/", "paged:")
             ):
                 continue
-            refs = list(ev.refs or [])
             event_inputs.append(
                 {
                     "uri": refs[0] if len(refs) >= 1 else None,
@@ -541,10 +550,16 @@ def build_rerun_spec(
 
     raw_inputs = staged_inputs if staged_inputs else event_inputs
     rerun_inputs: list[dict[str, Any]] = []
+    staged_ws_pinned: str | None = event_ws_pinned
     for inp in raw_inputs:
         agent_path = str(inp.get("agent_path") or "")
-        if inp.get("role") in ("skill", "context_pack", "paged", "workspace") or agent_path.startswith(
-            ("/skills/", "/context/packs/", "/paged/", "paged:", "/workspace")
+        if inp.get("role") == "workspace" or agent_path == "/workspace" or agent_path.startswith("/workspace/"):
+            p_ws = inp.get("pinned")
+            if staged_ws_pinned is None and isinstance(p_ws, str) and p_ws:
+                staged_ws_pinned = p_ws
+            continue
+        if inp.get("role") in ("skill", "context_pack", "paged") or agent_path.startswith(
+            ("/skills/", "/context/packs/", "/paged/", "paged:")
         ):
             continue
         logical_uri = inp.get("uri")
@@ -589,10 +604,18 @@ def build_rerun_spec(
     if spec_dict.get("otel_ingest"):
         agent_section["otel_ingest"] = bool(spec_dict["otel_ingest"])
     if spec_dict.get("workspace_uri"):
-        agent_section["workspace_uri"] = str(spec_dict["workspace_uri"])
+        ws_logical = str(spec_dict["workspace_uri"])
+        ws_scheme = ws_logical.split("://", 1)[0] if "://" in ws_logical else ""
+        use_ws_pin = (
+            run_env == "dev"
+            and staged_ws_pinned is not None
+            and "://" in staged_ws_pinned
+            and staged_ws_pinned.split("://", 1)[0] == ws_scheme
+        )
+        agent_section["workspace_uri"] = staged_ws_pinned if use_ws_pin else ws_logical
     if spec_dict.get("workspace_mode"):
         agent_section["workspace_mode"] = str(spec_dict["workspace_mode"])
-    if spec_dict.get("workspace_export_patch"):
+    if spec_dict.get("workspace_export_patch") is not None:
         agent_section["workspace_export_patch"] = bool(spec_dict["workspace_export_patch"])
     if spec_dict.get("output_schema") is not None:
         agent_section["output_schema"] = dict(spec_dict["output_schema"])

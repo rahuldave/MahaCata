@@ -10,6 +10,7 @@ terminal, or hits a foreign ``run_id`` collision.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -48,7 +49,8 @@ _TERMINAL_EVENT_TYPES: frozenset[str] = frozenset(
     {"done", "execution_completed", "execution_failed", "execution_cancelled"}
 )
 _MAX_ARTIFACTS_LIST = 256
-_MAX_ARTIFACT_PATH_LEN = 512
+_MAX_STATUS_RUN_IDS = 1024
+_MAX_ERROR_SUMMARY_CHARS = 16_384
 ALLOWED_SHIM_METADATA_KEYS: frozenset[str] = frozenset({"exit_code", "error_type", "result_truncated", "shim_version"})
 
 
@@ -125,7 +127,7 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
     ) -> dict[str, Any]:
         """Return current execution status, cancel_requested flag, and fencing epoch."""
         store = _require_execution_store(request)
-        handle = store.get(execution_id)
+        handle = await asyncio.to_thread(store.get, execution_id)
         if handle is None:
             raise HTTPException(status_code=404, detail=f"execution {execution_id!r} not found")
         return _snapshot_dict(handle)
@@ -143,7 +145,7 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
             if not isinstance(ext_ref, str) or len(ext_ref) > 256:
                 raise HTTPException(status_code=400, detail="external_ref must be a string up to 256 characters")
         store = _require_execution_store(request)
-        handle, ok, reason = store.heartbeat(execution_id, external_ref=ext_ref)
+        handle, ok, reason = await asyncio.to_thread(store.heartbeat, execution_id, external_ref=ext_ref)
         if handle is None or reason == "not_found":
             raise HTTPException(status_code=404, detail=f"execution {execution_id!r} not found")
         if not ok:
@@ -181,7 +183,7 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
             events.append(item)
         store = _require_execution_store(request)
         try:
-            accepted, deduped, reason = store.append_events_batch(execution_id, events)
+            accepted, deduped, reason = await asyncio.to_thread(store.append_events_batch, execution_id, events)
         except RunSettingError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         if reason == "not_found":
@@ -203,7 +205,7 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
             raise HTTPException(status_code=400, detail="run_id must be a non-empty string")
         store = _require_execution_store(request)
         try:
-            handle, ok, reason = store.attach_run_id_checked(execution_id, run_id)
+            handle, ok, reason = await asyncio.to_thread(store.attach_run_id_checked, execution_id, run_id)
         except RunSettingError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         if handle is None or reason == "not_found":
@@ -230,11 +232,22 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
         if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
             raise HTTPException(status_code=400, detail="exit_code must be an integer")
         run_ids = doc.get("run_ids")
-        if run_ids is not None and (not isinstance(run_ids, list) or not all(isinstance(r, str) for r in run_ids)):
-            raise HTTPException(status_code=400, detail="run_ids must be a list of strings")
+        if run_ids is not None:
+            if (
+                not isinstance(run_ids, list)
+                or len(run_ids) > _MAX_STATUS_RUN_IDS
+                or not all(isinstance(r, str) for r in run_ids)
+            ):
+                raise HTTPException(
+                    status_code=400, detail=f"run_ids must be a list of up to {_MAX_STATUS_RUN_IDS} strings"
+                )
         error_summary = doc.get("error_summary")
-        if error_summary is not None and not isinstance(error_summary, str):
-            raise HTTPException(status_code=400, detail="error_summary must be a string")
+        if error_summary is not None:
+            if not isinstance(error_summary, str) or len(error_summary) > _MAX_ERROR_SUMMARY_CHARS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"error_summary must be a string up to {_MAX_ERROR_SUMMARY_CHARS} characters",
+                )
         raw_artifacts = doc.get("artifacts")
         clean_artifacts: list[str] | None = None
         if raw_artifacts is not None:
@@ -275,7 +288,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
 
         store = _require_execution_store(request)
         try:
-            handle, ok, reason = store.report_terminal_status(
+            handle, ok, reason = await asyncio.to_thread(
+                store.report_terminal_status,
                 execution_id,
                 status,
                 exit_code=exit_code,
@@ -292,7 +306,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
             raise HTTPException(status_code=409, detail=f"cannot transition status: {reason}")
         if handle.event_log_path:
             done_rid = None if handle.kind == "judge_pass" else (handle.run_ids[0] if handle.run_ids else None)
-            _append_done_if_missing(
+            await asyncio.to_thread(
+                _append_done_if_missing,
                 Path(handle.event_log_path),
                 status=handle.status,
                 run_id=done_rid,

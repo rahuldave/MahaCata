@@ -583,7 +583,11 @@ def parse_code_manifest(
     raw_api_ver = doc.get("api_version")
     raw_wire = doc.get("wire_protocol")
     raw_ws_uri = doc.get("workspace_uri")
+    if raw_ws_uri is not None and not isinstance(raw_ws_uri, str):
+        raise RunSettingError("code.yaml workspace_uri must be a string")
     raw_ws_mode = doc.get("workspace_mode")
+    if raw_ws_mode is not None and not isinstance(raw_ws_mode, str):
+        raise RunSettingError("code.yaml workspace_mode must be a string")
     raw_ws_patch = doc.get("workspace_export_patch", False)
     if not isinstance(raw_ws_patch, bool):
         raise RunSettingError("code.yaml workspace_export_patch must be true or false")
