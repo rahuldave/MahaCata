@@ -140,6 +140,7 @@ Pass `--profile workbench` to also seed multi-backend catalog stores (versioned 
 | `PROVUI_MLFLOW_TRACKING_URI` | unset | Server-approved MLflow tracking URI for verified evidence export. |
 | `PROVUI_MLFLOW_LEVEL` | `usage` | Maximum telemetry visibility level for MLflow copies (`names`, `usage` or `bodies`). |
 | `PROVUI_ORCHESTRATOR` | `local_process` | Execution orchestrator driver for `JobSupervisor` (`local_process`; per-run `runtime="single_container"` launches Docker workers while `JobSupervisor` reconciles and cancels `local_docker` handles). |
+| `PROVUI_CONTROL_PLANE_URL` | derived from host and port in `provu serve` | Base HTTP or HTTPS URL passed to trusted host execution shims as `PROVRUN_CONTROL_URL` so they report over `/api/v1/internal/executions/*` without opening `executions.db`. |
 
 ## HTTP routes
 
@@ -188,3 +189,28 @@ Pass `--profile workbench` to also seed multi-backend catalog stores (versioned 
 - `GET /api/v1/evals/assets` (`catalog.read`), `PUT /api/v1/evals/assets` (`catalog.write`) and `POST /api/v1/evals/answers/from-run` (`evidence.bodies` and `catalog.write`) read, commit and promote scoped `prompt://`, `skill://` and `answer://` files.
 - `GET /api/v1/evals/saved-filters`, `POST /api/v1/evals/saved-filters` and `DELETE /api/v1/evals/saved-filters/{name}` store catalog-backed YAML filter presets under `experiment://.../saved_filters/<name>.yaml`. `GET /api/v1/evals/saved-filters` also returns a `warnings` list reporting any skipped files (non-`.yaml` files, invalid names, unreadable YAML or non-mapping roots).
 - `GET /api/v1/evals/judges/progression` (`evidence.read`) summarizes judge scores, pass rates and normalized human agreement across experiment commit pins.
+
+### Internal control-plane routes for trusted execution shims
+
+Trusted host and remote execution shims (`provui.worker` and `provrun.orchestrator_worker`) report execution state through five internal routes mounted on `WorkerTokenAPIRoute` (`provui.internal_executions_api`) and verified at startup by `verify_route_guards()`:
+
+- `GET /api/v1/internal/executions/{execution_id}` (`@require_worker_token`) returns `status`, `cancel_requested`, `fencing_epoch`, `run_ids`, and `heartbeat_at`.
+- `POST /api/v1/internal/executions/{execution_id}/heartbeat` (`@require_worker_token`) updates `heartbeat_at` and optional `external_ref`, returning HTTP `409 Conflict` if `cancel_requested` is set or the execution is terminal.
+- `POST /api/v1/internal/executions/{execution_id}/events` (`@require_worker_token`) appends one or a bounded batch of NDJSON progress events to `stream.jsonl`, deduplicated by `(execution_id, seq)`.
+- `POST /api/v1/internal/executions/{execution_id}/runs` (`@require_worker_token`) attaches a validated child `run_id` and rejects cross-execution collisions with HTTP `409 Conflict`.
+- `POST /api/v1/internal/executions/{execution_id}/status` (`@require_worker_token`) records terminal outcome (`completed`, `failed`, or `cancelled`), `exit_code`, optional `result_payload`, and `done` frame strictly after host output checks and `provevi` sealing finish.
+
+Every route rejects browser `Origin` headers, user session `Cookie` headers, and cross-execution tokens with HTTP `403`, never emits CORS headers, and never mounts on `BrokerGatewayServer`'s sandbox-facing socket. Untrusted sandboxed and containerized workers never receive `PROVRUN_CONTROL_URL` or `PROVRUN_CONTROL_TOKEN_FILE`. Calling the routes through `HttpExecutionClient` prints:
+
+```json
+{
+  "heartbeat_ok": true,
+  "events_accepted_first": 1,
+  "events_accepted_retry": 0,
+  "run_ids": [
+    "run-demo-001"
+  ],
+  "final_status": "completed",
+  "fencing_epoch": 0
+}
+```

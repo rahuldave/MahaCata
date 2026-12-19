@@ -5,11 +5,15 @@ that calls provrun can catch them in one place."""
 
 import provevi
 
-__all__ = ["ProvrunError", "RunFileError", "RunNotFound", "RunSettingError"]
+__all__ = ["ExecutionFencedError", "ProvrunError", "RunFileError", "RunNotFound", "RunSettingError"]
 
 
 class ProvrunError(Exception):
     """Base class for every provrun error."""
+
+
+class ExecutionFencedError(ProvrunError):
+    """A control-plane mutation was rejected because the execution is cancelled, terminal, or fenced."""
 
 
 class RunFileError(ProvrunError, ValueError):

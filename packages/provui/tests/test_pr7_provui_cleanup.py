@@ -795,7 +795,9 @@ def test_worker_and_jobs_pr7_helpers(tmp_path: Path) -> None:
     )
     assert "PROVCAT_ETCD_USERNAME" in sup_etcd._storage_env_allowlist()
 
-    # 5. _finish_execution writes done frame before transition_status
+    # 5. _finish_execution commits terminal status via ExecutionReporter then writes done frame
+    from provrun import SqliteExecutionReporter
+
     stream_p = tmp_path / "finish.ndjson"
     rec = exec_store.upsert(
         ExecutionHandle(
@@ -809,7 +811,12 @@ def test_worker_and_jobs_pr7_helpers(tmp_path: Path) -> None:
         )
     )
     _finish_execution(
-        exec_store, rec.execution_id, stream_path=stream_p, status="completed", exit_code=0, run_ids=("r-1",)
+        SqliteExecutionReporter(exec_store, event_log_path=stream_p),
+        rec.execution_id,
+        stream_path=stream_p,
+        status="completed",
+        exit_code=0,
+        run_ids=("r-1",),
     )
     lines = [json.loads(ln) for ln in stream_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
     assert lines and lines[-1]["type"] == "done" and lines[-1]["run_id"] == "r-1"

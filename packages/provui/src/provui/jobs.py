@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -263,6 +264,13 @@ def _append_done_if_missing(
         fd = os.open(str(stream_path), flags, 0o644)
     except OSError:
         return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return
+    except OSError:
+        os.close(fd)
+        return
     with os.fdopen(fd, "r+", encoding="utf-8", errors="replace") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         try:
@@ -318,6 +326,7 @@ class JobSupervisor:
         orchestrator: Orchestrator | None = None,  # Optional provrun Orchestrator driver
         worker_env_allowlist: Iterable[str] = (),  # Extra host env var names explicitly allowlisted for workers
         secrets_manager: Any = None,  # Optional host SecretsManager shared with app.state
+        control_plane_url: str | None = None,  # Optional Control Plane HTTP base URL for trusted worker shims
     ) -> None:
         if max_concurrent_jobs < 1:
             raise ProvuiError("max_concurrent_jobs must be at least 1")
@@ -337,6 +346,7 @@ class JobSupervisor:
             k.strip() for k in worker_env_allowlist if isinstance(k, str) and k.strip()
         )
         self.secrets_manager = secrets_manager
+        self.control_plane_url = control_plane_url.strip().rstrip("/") if control_plane_url else None
         if execution_store is not None:
             self.execution_store = execution_store
         elif orchestrator is not None and isinstance(getattr(orchestrator, "store", None), ExecutionStore):
@@ -351,7 +361,11 @@ class JobSupervisor:
         self.orchestrator: Orchestrator = (
             orchestrator
             if orchestrator is not None
-            else LocalProcessOrchestrator(self.execution_store, work_dir=self.work_dir / "executions")
+            else LocalProcessOrchestrator(
+                self.execution_store,
+                work_dir=self.work_dir / "executions",
+                control_plane_url=self.control_plane_url,
+            )
         )
         self._lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
@@ -1049,12 +1063,13 @@ class JobSupervisor:
     ) -> list[str]:
         """Construct the isolated python -m provui.worker command line for handle."""
         eid = handle.execution_id
+        use_http = bool(self.control_plane_url)
         exec_db = self.execution_store.db_path()
-        if exec_db is None:
+        if exec_db is None and not use_http:
             raise ProvuiError(
                 f"execution store {type(self.execution_store).__name__} does not expose a local database path"
             )
-        exec_db_str = str(exec_db)
+        db_args = ["--executions-db", str(exec_db)] if (exec_db is not None and not use_http) else []
         params = (handle.metadata or {}).get("params") if isinstance(handle.metadata, Mapping) else {}
         params = params if isinstance(params, Mapping) else {}
         if handle.kind == "single_run":
@@ -1064,8 +1079,7 @@ class JobSupervisor:
                 "-m",
                 "provui.worker",
                 "run",
-                "--executions-db",
-                exec_db_str,
+                *db_args,
                 "--execution-id",
                 eid,
                 "--spec-file",
@@ -1097,8 +1111,7 @@ class JobSupervisor:
                 "-m",
                 "provui.worker",
                 "tour",
-                "--executions-db",
-                exec_db_str,
+                *db_args,
                 "--execution-id",
                 eid,
                 "--tour-id",
@@ -1125,8 +1138,7 @@ class JobSupervisor:
                 "-m",
                 "provui.worker",
                 sub_map[handle.kind],
-                "--executions-db",
-                exec_db_str,
+                *db_args,
                 "--execution-id",
                 eid,
                 "--spec-file",
@@ -1164,15 +1176,17 @@ class JobSupervisor:
             if not callable(launcher):
                 raise ProvuiError(f"orchestrator {type(self.orchestrator).__name__} cannot spawn local workers")
             rc = self._worker_runtime_config(handle)
+            launch_kw: dict[str, Any] = {
+                "cmd": cmd,
+                "runtime_config": rc,
+                "log_path": log_path,
+                "event_log_path": stream_path,
+                "extra_metadata": {"queued_for_dispatch": False},
+            }
+            if self.control_plane_url:
+                launch_kw["control_plane_url"] = self.control_plane_url
             try:
-                proc, updated, transitioned = launcher(
-                    handle,
-                    cmd=cmd,
-                    runtime_config=rc,
-                    log_path=log_path,
-                    event_log_path=stream_path,
-                    extra_metadata={"queued_for_dispatch": False},
-                )
+                proc, updated, transitioned = launcher(handle, **launch_kw)
             except NotImplementedError as exc:
                 raise ProvuiError(
                     f"orchestrator {type(self.orchestrator).__name__} cannot spawn local workers"
@@ -1230,7 +1244,7 @@ class JobSupervisor:
             cur_h = self.execution_store.get(execution_id)
             if cur_h is not None and (cur_h.metadata or {}).get("cancel_requested"):
                 was_cancelled = True
-            if was_cancelled and exit_code != 0:
+            if was_cancelled:
                 final_status = "cancelled"
                 err: str | None = "cancelled by user"
             elif exit_code == 0:
@@ -1239,21 +1253,14 @@ class JobSupervisor:
             else:
                 final_status = "failed"
                 err = f"worker exited with code {exit_code}"
-            cur_rid = (
-                None
-                if cur_h is not None and cur_h.kind == "judge_pass"
-                else (cur_h.run_ids[0] if cur_h is not None and cur_h.run_ids else None)
-            )
-            if cur_h is None or cur_h.status not in TERMINAL_EXECUTION_STATUSES:
-                _append_done_if_missing(stream_path, status=final_status, run_id=cur_rid, exit_code=exit_code)
-            updated, transitioned = self.execution_store.transition_status(
+            updated, _ = self.execution_store.transition_status(
                 execution_id,
                 final_status,
                 finished_at=_utc_now(),
                 exit_code=exit_code,
                 error=err,
             )
-            if updated is not None and not transitioned:
+            if updated is not None:
                 rid = None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
                 _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
         finally:

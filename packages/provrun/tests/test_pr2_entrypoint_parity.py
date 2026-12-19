@@ -1225,9 +1225,20 @@ def test_pr2_r1_regressions_and_edge_branches(tmp_path: Path, capsys: pytest.Cap
     )
     assert res_mock_with_pol.completed == 1 and res_mock_with_pol.failed == 0
 
+    from provrun.orchestrator import ExecutionHandle, SqliteExecutionStore
+
     w_dir = tmp_path / "r3_worker_mock"
     w_dir.mkdir()
     w_db = w_dir / "execs.db"
+    SqliteExecutionStore(w_db).upsert(
+        ExecutionHandle(
+            execution_id="exec-r3-mock-1",
+            orchestrator_name="local_process",
+            kind="single_run",
+            status="queued",
+            topology="local_process",
+        )
+    )
     w_ev = w_dir / "events.jsonl"
     w_payload = w_dir / "payload.json"
     w_result = w_dir / "result.json"

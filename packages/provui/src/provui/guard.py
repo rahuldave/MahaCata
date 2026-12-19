@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -23,13 +24,17 @@ from .identity import Principal
 __all__ = [
     "GuardedAPIRoute",
     "RequireSpec",
+    "WorkerTokenAPIRoute",
     "api_router",
     "current_grant",
     "current_principal",
+    "current_worker_execution_id",
     "from_literal",
     "from_path",
     "from_query",
+    "internal_worker_router",
     "require",
+    "require_worker_token",
     "scope_from_query",
     "verify_route_guards",
 ]
@@ -37,6 +42,8 @@ __all__ = [
 _F = TypeVar("_F", bound=Callable[..., Any])
 _AUDIT_LOGGER = logging.getLogger("provui.audit")
 _API_PREFIX = "/api/v1"
+_INTERNAL_EXECUTIONS_PREFIX = "/api/v1/internal/executions"
+_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
 @dataclass(frozen=True)
@@ -116,10 +123,100 @@ def require(
 
     def _decorate(func: _F) -> _F:
         """Attach the RequireSpec metadata to the endpoint function."""
+        if getattr(func, "_provui_worker_token_auth", False):
+            raise RouteGuardError("@require and @require_worker_token cannot be combined on one handler")
         setattr(func, "_provui_require", spec)
         return func
 
     return _decorate
+
+
+def require_worker_token(
+    func: _F,  # FastAPI route handler mounted under /api/v1/internal/executions/
+) -> _F:  # Original handler tagged with _provui_worker_token_auth=True
+    """Protect an internal control-plane route with per-execution shim bearer token auth."""
+    if getattr(func, "_provui_require", None) is not None:
+        raise RouteGuardError("@require_worker_token and @require cannot be combined on one handler")
+    setattr(func, "_provui_worker_token_auth", True)
+    return func
+
+
+def _make_worker_token_dependency() -> Callable[[Request], Any]:
+    """Create the FastAPI dependency enforcing per-execution shim bearer tokens without cookies or CORS."""
+
+    async def _enforce_worker_token(request: Request) -> None:
+        """Reject browser Origin/Cookie requests and verify the scoped per-execution Bearer token."""
+        if request.headers.get("origin") is not None:
+            raise HTTPException(status_code=403, detail="cross-origin requests are not allowed on internal routes")
+        if request.headers.get("cookie") is not None:
+            raise HTTPException(status_code=403, detail="session cookies are not accepted on internal worker routes")
+        auth_headers = request.headers.getlist("authorization")
+        if len(auth_headers) != 1:
+            raise HTTPException(status_code=401, detail="worker bearer token required")
+        raw_auth = auth_headers[0].strip()
+        scheme, sep, tok = raw_auth.partition(" ")
+        token = tok.strip()
+        if not sep or scheme.lower() != "bearer" or not token:
+            raise HTTPException(status_code=401, detail="invalid worker bearer token")
+        exec_id = str(request.path_params.get("execution_id") or "")
+        if not _EXEC_ID_RE.fullmatch(exec_id):
+            raise HTTPException(status_code=400, detail="invalid execution_id")
+        sup = getattr(request.app.state, "job_supervisor", None)
+        store = sup.execution_store if sup is not None else getattr(request.app.state, "execution_store", None)
+        if store is None:
+            raise HTTPException(status_code=503, detail="execution store is not configured")
+        auth_fn = getattr(store, "authenticate_worker_token", None)
+        if callable(auth_fn):
+            verdict = auth_fn(exec_id, token)
+        else:
+            verify_fn = getattr(store, "verify_worker_token", None)
+            verdict = "ok" if callable(verify_fn) and verify_fn(exec_id, token) else "unauthorized"
+        if verdict == "forbidden":
+            raise HTTPException(status_code=403, detail="worker token is not authorized for this execution")
+        if verdict != "ok":
+            raise HTTPException(status_code=401, detail="invalid worker token")
+        request.state.worker_execution_id = exec_id
+
+    return _enforce_worker_token
+
+
+class WorkerTokenAPIRoute(APIRoute):
+    """FastAPI APIRoute subclass that enforces @require_worker_token on internal execution routes."""
+
+    def __init__(
+        self,
+        path: str,  # URL path template for the internal worker route
+        endpoint: Callable[..., Any],  # Route handler function
+        *,
+        dependencies: list[Any] | None = None,  # Optional existing route dependencies
+        **kwargs: Any,  # Remaining APIRoute keyword arguments
+    ):
+        has_worker_auth = bool(getattr(endpoint, "_provui_worker_token_auth", False))
+        has_user_require = getattr(endpoint, "_provui_require", None) is not None
+        merged = list(dependencies or ())
+        self._provui_worker_token_active = has_worker_auth and not has_user_require
+        if self._provui_worker_token_active:
+            merged.insert(0, Depends(_make_worker_token_dependency()))
+        super().__init__(path, endpoint, dependencies=merged, **kwargs)
+
+
+def internal_worker_router(
+    *,
+    prefix: str = _INTERNAL_EXECUTIONS_PREFIX,  # URL prefix under /api/v1/internal/executions
+    tags: list[str] | None = None,  # OpenAPI tag list
+) -> APIRouter:  # APIRouter configured with WorkerTokenAPIRoute
+    """Create an APIRouter enforcing @require_worker_token on internal execution routes."""
+    return APIRouter(prefix=prefix, tags=tags, route_class=WorkerTokenAPIRoute)
+
+
+def current_worker_execution_id(
+    request: Request,  # Incoming HTTP request after the worker token guard ran
+) -> str:  # Authenticated execution_id stored on request.state
+    """FastAPI dependency returning the authenticated worker execution_id for internal routes."""
+    exec_id = getattr(request.state, "worker_execution_id", None)
+    if not isinstance(exec_id, str) or not exec_id:
+        raise HTTPException(status_code=401, detail="worker authentication required")
+    return exec_id
 
 
 def _make_guard_dependency(spec: RequireSpec) -> Callable[[Request], Any]:
@@ -245,10 +342,22 @@ def _check_low_priority_routes(app: FastAPI, unprotected: list[str]) -> None:
                 unprotected.append(f"FRONTEND {full_path or '/'}")
 
 
+def _is_internal_executions_path(path: str) -> bool:
+    """Return True only when a route template sits strictly under /api/v1/internal/executions/{execution_id}."""
+    segs = [seg for seg in path.strip("/").split("/") if seg]
+    if len(segs) < 5:
+        return False
+    if tuple(segs[:4]) != ("api", "v1", "internal", "executions"):
+        return False
+    if segs[4] != "{execution_id}":
+        return False
+    return all(":path}" not in seg for seg in segs)
+
+
 def verify_route_guards(
     app: FastAPI,  # FastAPI application to inspect
 ) -> None:  # Nothing; raises RouteGuardError on any unprotected /api/v1 route
-    """Fail startup if any registered route under /api/v1 lacks an active @require guard."""
+    """Fail startup if any registered route under /api/v1 lacks an active @require or @require_worker_token guard."""
     unprotected: list[str] = []
     spa_fallback = getattr(app.state, "spa_fallback_endpoint", None)
     for ctx in iter_route_contexts(app.routes):
@@ -270,6 +379,18 @@ def verify_route_guards(
         if spa_fallback is not None and route.endpoint is spa_fallback:
             continue
         has_spec = getattr(route.endpoint, "_provui_require", None) is not None
+        has_worker_auth = getattr(route.endpoint, "_provui_worker_token_auth", False) is True
+        if has_worker_auth:
+            worker_ok = (
+                not has_spec
+                and _is_internal_executions_path(path)
+                and isinstance(route, WorkerTokenAPIRoute)
+                and getattr(route, "_provui_worker_token_active", False)
+            )
+            if not worker_ok:
+                methods = ",".join(sorted(route.methods or ()))
+                unprotected.append(f"{methods} {path}")
+            continue
         guard_active = isinstance(route, GuardedAPIRoute) and getattr(route, "_provui_guard_active", False)
         if not has_spec or not guard_active:
             methods = ",".join(sorted(route.methods or ()))

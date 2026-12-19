@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -13,8 +14,15 @@ from typing import Any
 from provcat import Catalog
 from provevi import EvidenceError, open_store
 
+from .errors import ExecutionFencedError
 from .executors import DagRunExecutor, SingleRunExecutor
-from .orchestrator import SqliteExecutionStore, _atomic_write_json, _extract_run_ids, _utc_now
+from .http_execution_client import (
+    HttpExecutionClient,
+    SqliteExecutionReporter,
+    bound_result_payload,
+    build_execution_reporter,
+)
+from .orchestrator import _append_ndjson_nofollow, _atomic_write_json, _extract_run_ids, _utc_now
 from .secrets import worker_secrets_manager
 from .spec import RunFile
 from .sweep import SweepSpec
@@ -42,9 +50,14 @@ def run_worker_payload(
     doc = json.loads(Path(payload_path).read_text(encoding="utf-8"))
     execution_id = str(doc["execution_id"])
     kind = str(doc["kind"])
-    store = SqliteExecutionStore(Path(doc["executions_db"]))
-    event_log = Path(doc["event_log_path"])
-    result_path = Path(doc["result_path"])
+    raw_db = doc.get("executions_db")
+    raw_event_log = doc.get("event_log_path")
+    raw_result_path = doc.get("result_path")
+    result_path = Path(raw_result_path) if raw_result_path else None
+    reporter = build_execution_reporter(
+        executions_db=Path(raw_db) if raw_db else None,
+        event_log_path=Path(raw_event_log) if raw_event_log else None,
+    )
     payload: dict[str, Any] = dict(doc.get("payload") or {})
 
     prev_sigterm = None
@@ -52,11 +65,11 @@ def run_worker_payload(
     if threading.current_thread() is threading.main_thread():
 
         def _on_sigterm(_signum: int, _frame: Any) -> None:
-            """Stop any managed Docker containers tagged with this execution_id before exiting."""
+            """Stop any managed Docker containers tagged with this execution_id without opening SQLite."""
             try:
-                from .docker_orchestrator import LocalDockerOrchestrator
+                from .docker_orchestrator import _stop_managed_containers_by_label
 
-                LocalDockerOrchestrator(store)._stop_containers_by_label(execution_id)
+                _stop_managed_containers_by_label(execution_id)
             except Exception:
                 pass
             raise SystemExit(143)
@@ -66,6 +79,10 @@ def run_worker_payload(
         installed_sigterm = True
 
     try:
+        try:
+            reporter.heartbeat(execution_id, external_ref=f"pid:{os.getpid()}")
+        except ExecutionFencedError:
+            return 143
         cat = _open_worker_catalog(payload.get("catalog_config"), payload.get("tenant"), payload.get("node_cache"))
         ev_store = open_store(payload["evidence_store"]) if payload.get("evidence_store") else None
         runs_root = Path(payload["runs_root"]) if payload.get("runs_root") else None
@@ -197,39 +214,79 @@ def run_worker_payload(
         else:
             raise ValueError(f"unsupported worker execution kind {kind!r}")
 
-        _atomic_write_json(result_path, result_doc, mode=0o600)
+        if result_path is not None and not isinstance(reporter, HttpExecutionClient):
+            _atomic_write_json(result_path, result_doc, mode=0o600)
         final_status = "completed" if ok else "failed"
         exit_code = 0 if ok else 1
-        store.append_event(
-            event_log,
-            {"type": f"execution_{final_status}", "execution_id": execution_id, "run_ids": list(run_ids)},
-        )
-        store.update_status(
-            execution_id,
-            final_status,
-            run_ids=run_ids,
-            finished_at=_utc_now(),
-            error=err,
-            metadata={"exit_code": exit_code},
-        )
-        return exit_code
     except Exception as exc:
         exit_code = 2 if isinstance(exc, EvidenceError) else 1
         err_msg = f"{exc.__class__.__name__}: {exc}"
-        store.append_event(
-            event_log,
-            {"type": "execution_failed", "execution_id": execution_id, "error": err_msg, "exit_code": exit_code},
-        )
-        store.update_status(
-            execution_id,
-            "failed",
-            finished_at=_utc_now(),
-            error=err_msg,
-            metadata={"exit_code": exit_code, "error_type": exc.__class__.__name__},
-        )
+        committed_err = False
+        with contextlib.suppress(ExecutionFencedError, Exception):
+            reporter.transition_status(
+                execution_id,
+                "failed",
+                exit_code=exit_code,
+                error_summary=err_msg,
+                metadata={"exit_code": exit_code, "error_type": exc.__class__.__name__},
+            )
+            committed_err = True
+        if committed_err and isinstance(reporter, SqliteExecutionReporter) and raw_event_log:
+            ev_line = json.dumps(
+                {
+                    "time": _utc_now(),
+                    "type": "execution_failed",
+                    "execution_id": execution_id,
+                    "error": err_msg,
+                    "exit_code": exit_code,
+                },
+                sort_keys=True,
+                allow_nan=False,
+            )
+            with contextlib.suppress(OSError):
+                _append_ndjson_nofollow(Path(raw_event_log), [ev_line + "\n"])
         print(f"provr: {exc}", file=sys.stderr)
         return exit_code
+    else:
+        ts_kwargs: dict[str, Any] = {
+            "exit_code": exit_code,
+            "run_ids": run_ids,
+            "error_summary": err,
+            "metadata": {"exit_code": exit_code},
+        }
+        if isinstance(reporter, HttpExecutionClient):
+            ts_kwargs["result"] = bound_result_payload(result_doc)
+        try:
+            reporter.transition_status(execution_id, final_status, **ts_kwargs)
+        except ExecutionFencedError:
+            cur_snap = None
+            with contextlib.suppress(Exception):
+                cur_snap = reporter.get(execution_id)
+            if cur_snap is not None and (cur_snap.cancel_requested or cur_snap.status == "cancelled"):
+                return 143
+            return 1
+        except Exception as exc:
+            print(f"provr: failed to report execution status: {exc}", file=sys.stderr)
+            return 1
+        if isinstance(reporter, SqliteExecutionReporter) and raw_event_log:
+            ev_line = json.dumps(
+                {
+                    "time": _utc_now(),
+                    "type": f"execution_{final_status}",
+                    "execution_id": execution_id,
+                    "run_ids": list(run_ids),
+                },
+                sort_keys=True,
+                allow_nan=False,
+            )
+            with contextlib.suppress(OSError):
+                _append_ndjson_nofollow(Path(raw_event_log), [ev_line + "\n"])
+        return exit_code
     finally:
+        close_fn = getattr(reporter, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                close_fn()
         if installed_sigterm and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
 

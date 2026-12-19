@@ -10,16 +10,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,6 +101,59 @@ _SAFE_CONFIG_ENV_KEYS: tuple[str, ...] = (
     "PROVRUN_RUNS",
     "PROVRUN_TELEMETRY_POLICY",
 )
+
+
+def _atomic_write_text_secret(path: Path, text: str, *, mode: int = 0o600) -> None:
+    """Atomically write a host-only secret file inside a 0o700 directory with restricted permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(path.parent, 0o700)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _append_ndjson_nofollow(path: Path, lines: Sequence[str]) -> None:
+    """Append NDJSON lines under flock while refusing symlinks and looping partial os.write() calls."""
+    if not lines:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ProvrunError(f"event_log_path {path} is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            payload = "".join(lines).encode("utf-8")
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(f"short write appending to {path}")
+                written += n
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_MAX_SQLITE_INT = (1 << 63) - 1
+_MIN_EXIT_CODE = -(1 << 31)
+_MAX_EXIT_CODE = (1 << 31) - 1
 _QUEUED_RECONCILE_GRACE_SECONDS = 5.0
 _UNSET: Any = object()
 
@@ -112,6 +171,8 @@ CREATE TABLE IF NOT EXISTS provrun_executions (
     log_path TEXT,
     started_at TEXT,
     finished_at TEXT,
+    heartbeat_at TEXT,
+    shim_token_sha256 TEXT,
     exit_code INTEGER,
     result_json TEXT,
     error TEXT,
@@ -119,6 +180,12 @@ CREATE TABLE IF NOT EXISTS provrun_executions (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_provrun_executions_status ON provrun_executions(status, updated_at DESC);
+CREATE TABLE IF NOT EXISTS provrun_execution_event_seqs (
+    execution_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (execution_id, seq)
+);
 """
 
 
@@ -212,6 +279,8 @@ class ExecutionPlan:
     def __post_init__(self) -> None:
         if self.kind not in EXECUTION_KINDS:
             raise RunSettingError(f"execution kind must be one of {EXECUTION_KINDS}; got {self.kind!r}")
+        if not isinstance(self.execution_id, str) or not _EXEC_ID_RE.fullmatch(self.execution_id):
+            raise RunSettingError(f"invalid execution_id {self.execution_id!r}")
         if isinstance(self.max_parallel, bool) or not isinstance(self.max_parallel, int) or self.max_parallel < 1:
             raise RunSettingError(f"max_parallel must be >= 1; got {self.max_parallel!r}")
         if self.profile is not None and not isinstance(self.profile, ProfilePolicy):
@@ -234,6 +303,7 @@ class ExecutionHandle:
     log_path: str | None = None  # Optional path to worker stdout/stderr log file (server-internal)
     started_at: str | None = None  # ISO-8601 UTC start timestamp
     finished_at: str | None = None  # ISO-8601 UTC completion timestamp
+    heartbeat_at: str | None = None  # ISO-8601 UTC timestamp of latest trusted-shim heartbeat
     exit_code: int | None = None  # Optional subprocess exit status code
     result: Any = None  # Optional JSON-serializable summary result
     error: str | None = None  # Optional failure or cancellation reason
@@ -254,6 +324,7 @@ class ExecutionHandle:
             "log_path": self.log_path,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "heartbeat_at": self.heartbeat_at,
             "exit_code": self.exit_code,
             "result": self.result,
             "error": self.error,
@@ -460,11 +531,17 @@ class SqliteExecutionStore(ExecutionStore):
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(provrun_executions)").fetchall()}
                 for col, ddl in (
                     ("log_path", "TEXT"),
+                    ("heartbeat_at", "TEXT"),
+                    ("shim_token_sha256", "TEXT"),
                     ("exit_code", "INTEGER"),
                     ("result_json", "TEXT"),
                 ):
                     if col not in cols:
                         conn.execute(f"ALTER TABLE provrun_executions ADD COLUMN {col} {ddl}")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_provrun_executions_shim_token "
+                    "ON provrun_executions(shim_token_sha256)"
+                )
 
     def storage_dir(self) -> Path | None:  # Parent directory of executions.db
         """Return the local directory containing executions.db."""
@@ -509,6 +586,7 @@ class SqliteExecutionStore(ExecutionStore):
             log_path=row["log_path"] if "log_path" in keys else None,
             started_at=row["started_at"],
             finished_at=row["finished_at"],
+            heartbeat_at=row["heartbeat_at"] if "heartbeat_at" in keys else None,
             exit_code=row["exit_code"] if "exit_code" in keys else None,
             result=parsed_res,
             error=row["error"],
@@ -519,8 +597,8 @@ class SqliteExecutionStore(ExecutionStore):
         INSERT INTO provrun_executions (
             execution_id, kind, orchestrator_name, topology, status,
             run_ids_json, external_ref, requested_by, event_log_path, log_path,
-            started_at, finished_at, exit_code, result_json, error, metadata_json, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            started_at, finished_at, heartbeat_at, exit_code, result_json, error, metadata_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(execution_id) DO UPDATE SET
             kind=excluded.kind,
             orchestrator_name=excluded.orchestrator_name,
@@ -533,6 +611,7 @@ class SqliteExecutionStore(ExecutionStore):
             log_path=excluded.log_path,
             started_at=excluded.started_at,
             finished_at=excluded.finished_at,
+            heartbeat_at=COALESCE(excluded.heartbeat_at, provrun_executions.heartbeat_at),
             exit_code=excluded.exit_code,
             result_json=excluded.result_json,
             error=excluded.error,
@@ -561,6 +640,7 @@ class SqliteExecutionStore(ExecutionStore):
             handle.log_path,
             handle.started_at,
             handle.finished_at,
+            handle.heartbeat_at,
             handle.exit_code,
             json.dumps(handle.result) if handle.result is not None else None,
             handle.error,
@@ -867,6 +947,7 @@ class SqliteExecutionStore(ExecutionStore):
                     log_path=log_path if log_path is not None else cur.log_path,
                     started_at=started_at if started_at is not None else cur.started_at,
                     finished_at=finished_at if finished_at is not None else cur.finished_at,
+                    heartbeat_at=cur.heartbeat_at,
                     exit_code=exit_code if exit_code is not None else cur.exit_code,
                     result=new_result,
                     error=error if error is not None else cur.error,
@@ -898,6 +979,347 @@ class SqliteExecutionStore(ExecutionStore):
                 )
                 conn.execute("COMMIT")
                 return updated, True
+            except BaseException:  # pragma: no cover - sqlite rollback guard
+                conn.execute("ROLLBACK")
+                raise
+
+    def mint_worker_token(
+        self,
+        execution_id: str,  # Execution ID to bind a freshly minted per-execution shim token to
+    ) -> str:  # Raw 256-bit URL-safe token; only its SHA-256 digest is persisted in SQLite
+        """Mint and store a SHA-256 hashed per-execution shim token for control-plane reporting."""
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status FROM provrun_executions WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    raise ProvrunError(f"execution {execution_id!r} not found")
+                if row["status"] in TERMINAL_EXECUTION_STATUSES:
+                    conn.execute("ROLLBACK")
+                    raise ProvrunError(f"cannot mint worker token for terminal execution {execution_id!r}")
+                conn.execute(
+                    "UPDATE provrun_executions SET shim_token_sha256 = ?, updated_at = ? WHERE execution_id = ?",
+                    (token_hash, now, execution_id),
+                )
+                conn.execute("COMMIT")
+                return token
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+
+    def authenticate_worker_token(
+        self,
+        execution_id: str,  # Execution ID from the internal control-plane request path
+        token: str,  # Raw bearer token presented by a host or VM execution shim
+    ) -> str:  # "ok" when valid for execution_id, "forbidden" when valid for another execution, else "unauthorized"
+        """Authenticate a per-execution shim token in constant time and distinguish cross-execution attempts."""
+        if not isinstance(token, str) or not token or not isinstance(execution_id, str) or not execution_id:
+            return "unauthorized"
+        if not self.path.is_file():
+            return "unauthorized"
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with contextlib.closing(self._connect(readonly=True)) as conn:
+            row = conn.execute(
+                "SELECT execution_id, shim_token_sha256 FROM provrun_executions WHERE shim_token_sha256 = ? LIMIT 1",
+                (token_hash,),
+            ).fetchone()
+        if row is None:
+            return "unauthorized"
+        stored_hash = row["shim_token_sha256"]
+        if not isinstance(stored_hash, str) or not hmac.compare_digest(stored_hash, token_hash):
+            return "unauthorized"
+        owner_eid = str(row["execution_id"])
+        if hmac.compare_digest(owner_eid, execution_id):
+            return "ok"
+        return "forbidden"
+
+    def verify_worker_token(
+        self,
+        execution_id: str,  # Execution ID to verify against
+        token: str,  # Raw per-execution shim bearer token
+    ) -> bool:  # True only when token matches the SHA-256 digest stored on execution_id
+        """Return True when token is valid for execution_id."""
+        return self.authenticate_worker_token(execution_id, token) == "ok"
+
+    def heartbeat(
+        self,
+        execution_id: str,  # Execution ID whose liveness timestamp should be refreshed
+        *,
+        external_ref: str | None = None,  # Optional updated PID or remote job reference
+    ) -> tuple[ExecutionHandle | None, bool, str]:  # (handle_or_None, accepted, reason)
+        """Atomically refresh heartbeat_at unless execution is missing, terminal, or cancel_requested."""
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None, False, "not_found"
+                cur = self._row_to_handle(row)
+                if cur.status in TERMINAL_EXECUTION_STATUSES:
+                    conn.execute("COMMIT")
+                    return cur, False, "terminal"
+                if bool((cur.metadata or {}).get("cancel_requested")):
+                    conn.execute("COMMIT")
+                    return cur, False, "cancel_requested"
+                new_ext = (
+                    external_ref.strip() if isinstance(external_ref, str) and external_ref.strip() else cur.external_ref
+                )
+                conn.execute(
+                    "UPDATE provrun_executions SET heartbeat_at = ?, external_ref = ?, updated_at = ? "
+                    "WHERE execution_id = ?",
+                    (now, new_ext, now, execution_id),
+                )
+                conn.execute("COMMIT")
+                updated = ExecutionHandle(**{**cur.__dict__, "heartbeat_at": now, "external_ref": new_ext})
+                return updated, True, "ok"
+            except BaseException:  # pragma: no cover - sqlite rollback guard
+                conn.execute("ROLLBACK")
+                raise
+
+    def attach_run_id_checked(
+        self,
+        execution_id: str,  # Execution ID claiming ownership of run_id
+        run_id: str,  # Validated provevi run_id minted by this execution shim
+    ) -> tuple[ExecutionHandle | None, bool, str]:  # (handle_or_None, attached_or_already_owned, reason)
+        """Validate run_id format, reject terminal rows and cross-execution collisions, and attach atomically."""
+        if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
+            raise RunSettingError(f"invalid run_id {run_id!r}")
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None, False, "not_found"
+                cur = self._row_to_handle(row)
+                if cur.status in TERMINAL_EXECUTION_STATUSES:
+                    conn.execute("COMMIT")
+                    return cur, False, "terminal"
+                owner = conn.execute(
+                    """
+                    SELECT execution_id FROM provrun_executions
+                    WHERE execution_id != ?
+                      AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
+                    LIMIT 1
+                    """,
+                    (execution_id, run_id),
+                ).fetchone()
+                if owner is not None:
+                    conn.execute("COMMIT")
+                    return cur, False, "run_id_owned_by_other_execution"
+                rids = list(cur.run_ids)
+                if run_id not in rids:
+                    rids.append(run_id)
+                    conn.execute(
+                        "UPDATE provrun_executions SET run_ids_json = ?, updated_at = ? WHERE execution_id = ?",
+                        (json.dumps(rids), now, execution_id),
+                    )
+                conn.execute("COMMIT")
+                return ExecutionHandle(**{**cur.__dict__, "run_ids": tuple(rids)}), True, "ok"
+            except BaseException:  # pragma: no cover - sqlite rollback guard
+                conn.execute("ROLLBACK")
+                raise
+
+    def append_events_batch(
+        self,
+        execution_id: str,  # Execution ID whose event log receives the events
+        events: Sequence[Mapping[str, Any]],  # Bounded sequence of event dicts (optional integer seq)
+        *,
+        event_log_path: str | Path | None = None,  # Optional override path; defaults to handle.event_log_path
+    ) -> tuple[int, int, str]:  # (accepted_count, deduped_count, reason)
+        """Atomically deduplicate events by (execution_id, seq) and append new lines to stream.jsonl."""
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT status, event_log_path FROM provrun_executions WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return 0, 0, "not_found"
+                if row["status"] in TERMINAL_EXECUTION_STATUSES:
+                    conn.execute("COMMIT")
+                    return 0, 0, "terminal"
+                raw_path = event_log_path if event_log_path is not None else row["event_log_path"]
+                target_path = Path(raw_path) if raw_path else None
+                lines_to_write: list[str] = []
+                accepted = 0
+                deduped = 0
+                for item in events:
+                    if not isinstance(item, Mapping):
+                        raise RunSettingError("each execution event must be a mapping")
+                    stream_seq_val = item.get("stream_seq")
+                    dedup_seq = stream_seq_val if stream_seq_val is not None else item.get("seq")
+                    if dedup_seq is not None:
+                        if (
+                            isinstance(dedup_seq, bool)
+                            or not isinstance(dedup_seq, int)
+                            or dedup_seq < 0
+                            or dedup_seq > _MAX_SQLITE_INT
+                        ):
+                            raise RunSettingError(
+                                f"event seq must be an integer in [0, {_MAX_SQLITE_INT}], got {dedup_seq!r}"
+                            )
+                        cur_ins = conn.execute(
+                            "INSERT OR IGNORE INTO provrun_execution_event_seqs(execution_id, seq, created_at) "
+                            "VALUES (?, ?, ?)",
+                            (execution_id, dedup_seq, now),
+                        )
+                        if cur_ins.rowcount == 0:
+                            deduped += 1
+                            continue
+                    record = {"time": now, **dict(item)}
+                    try:
+                        serialized = json.dumps(record, sort_keys=True, allow_nan=False)
+                    except (TypeError, ValueError) as exc:
+                        raise RunSettingError(f"event payload must be finite JSON: {exc}") from None
+                    lines_to_write.append(serialized + "\n")
+                    accepted += 1
+                if target_path is not None and lines_to_write:
+                    _append_ndjson_nofollow(target_path, lines_to_write)
+                conn.execute("COMMIT")
+                return accepted, deduped, "ok"
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+
+    def report_terminal_status(
+        self,
+        execution_id: str,  # Execution ID to transition to a terminal state
+        status: str,  # Terminal status ("completed", "failed", or "cancelled")
+        *,
+        exit_code: int | None = None,  # Optional process exit code
+        run_ids: Sequence[str] | None = None,  # Optional child run_ids validated for format and ownership
+        result: Any = _UNSET,  # Optional structured summary result payload
+        error: str | None = None,  # Optional error summary string
+        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys merged into handle.metadata
+        finished_at: str | None = None,  # Optional terminal UTC timestamp (defaults to now)
+    ) -> tuple[ExecutionHandle | None, bool, str]:  # (handle_or_None, transitioned, reason)
+        """Atomically validate terminal status and run_ids ownership, then transition once."""
+        if status not in TERMINAL_EXECUTION_STATUSES:
+            raise RunSettingError(
+                f"terminal status must be one of {sorted(TERMINAL_EXECUTION_STATUSES)}, got {status!r}"
+            )
+        if exit_code is not None and (
+            isinstance(exit_code, bool)
+            or not isinstance(exit_code, int)
+            or exit_code < _MIN_EXIT_CODE
+            or exit_code > _MAX_EXIT_CODE
+        ):
+            raise RunSettingError(f"exit_code must be a 32-bit integer, got {exit_code!r}")
+        validated_rids: list[str] | None = None
+        if run_ids is not None:
+            validated_rids = []
+            for rid in run_ids:
+                if not isinstance(rid, str) or not _RUN_ID_RE.fullmatch(rid):
+                    raise RunSettingError(f"invalid run_id {rid!r}")
+                if rid not in validated_rids:
+                    validated_rids.append(rid)
+        now = _utc_now()
+        fin = finished_at or now
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if row is None:
+                    conn.execute("ROLLBACK")
+                    return None, False, "not_found"
+                cur = self._row_to_handle(row)
+                if cur.status in TERMINAL_EXECUTION_STATUSES:
+                    conn.execute("COMMIT")
+                    return cur, False, "terminal"
+                if bool((cur.metadata or {}).get("cancel_requested")) and status == "completed":
+                    conn.execute("COMMIT")
+                    return cur, False, "cancel_requested"
+                merged_rids = list(cur.run_ids)
+                if validated_rids is not None:
+                    for rid in validated_rids:
+                        owner = conn.execute(
+                            """
+                            SELECT execution_id FROM provrun_executions
+                            WHERE execution_id != ?
+                              AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
+                            LIMIT 1
+                            """,
+                            (execution_id, rid),
+                        ).fetchone()
+                        if owner is not None:
+                            conn.execute("COMMIT")
+                            return cur, False, "run_id_owned_by_other_execution"
+                        if rid not in merged_rids:
+                            merged_rids.append(rid)
+                merged_meta = dict(cur.metadata)
+                if metadata:
+                    merged_meta.update(metadata)
+                new_result = cur.result if result is _UNSET else result
+                updated = ExecutionHandle(
+                    execution_id=cur.execution_id,
+                    kind=cur.kind,
+                    orchestrator_name=cur.orchestrator_name,
+                    topology=cur.topology,
+                    status=status,
+                    run_ids=tuple(merged_rids),
+                    external_ref=cur.external_ref,
+                    requested_by=cur.requested_by,
+                    event_log_path=cur.event_log_path,
+                    log_path=cur.log_path,
+                    started_at=cur.started_at,
+                    finished_at=fin,
+                    heartbeat_at=cur.heartbeat_at,
+                    exit_code=exit_code if exit_code is not None else cur.exit_code,
+                    result=new_result,
+                    error=error if error is not None else cur.error,
+                    metadata=merged_meta,
+                )
+                try:
+                    encoded_result = json.dumps(updated.result, allow_nan=False) if updated.result is not None else None
+                    encoded_meta = json.dumps(dict(updated.metadata), allow_nan=False)
+                except (TypeError, ValueError) as exc:
+                    raise RunSettingError(f"terminal status payload must be finite JSON: {exc}") from None
+                conn.execute(
+                    """
+                    UPDATE provrun_executions
+                    SET status = ?, run_ids_json = ?, finished_at = ?, exit_code = ?,
+                        result_json = ?, error = ?, metadata_json = ?, updated_at = ?
+                    WHERE execution_id = ?
+                    """,
+                    (
+                        updated.status,
+                        json.dumps(list(updated.run_ids)),
+                        updated.finished_at,
+                        updated.exit_code,
+                        encoded_result,
+                        updated.error,
+                        encoded_meta,
+                        now,
+                        execution_id,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return updated, True, "ok"
             except BaseException:  # pragma: no cover - sqlite rollback guard
                 conn.execute("ROLLBACK")
                 raise
@@ -1070,6 +1492,9 @@ _NEVER_FORWARD_ENV_KEYS: frozenset[str] = frozenset(
         "PROVRUN_LEASED_REFS",
         "PROVRUN_VAULT_PASSPHRASE",
         "PROVRUN_VAULT_PATH",
+        "PROVRUN_CONTROL_TOKEN",
+        "PROVRUN_CONTROL_TOKEN_FILE",
+        "PROVRUN_CONTROL_URL",
         "AZURE_CLIENT_SECRET",
     }
 )
@@ -1194,6 +1619,7 @@ class Orchestrator(ABC):
         log_path: Path,  # Confined stdout/stderr worker log file path
         event_log_path: Path,  # Confined JSONL stream file path
         extra_metadata: Mapping[str, Any] | None = None,  # Optional metadata merged on transition to running
+        control_plane_url: str | None = None,  # Optional Control Plane HTTP base URL for trusted host shims
     ) -> tuple[Any, ExecutionHandle | None, bool]:  # (worker_handle, updated_handle, transitioned)
         """Launch a pre-claimed worker handle when supported by this orchestrator."""
         raise NotImplementedError(f"orchestrator {type(self).__name__} cannot spawn local workers")
@@ -1211,6 +1637,7 @@ class LocalProcessOrchestrator(Orchestrator):
         work_dir: str | Path | None = None,  # Folder storing NDJSON event logs and subprocess payloads
         secrets_manager: SecretsManager | None = None,  # Host-side SecretsManager for credential_refs
         environ: Mapping[str, str] | None = None,  # Optional host environment mapping
+        control_plane_url: str | None = None,  # Optional Control Plane HTTP base URL for trusted host shims
     ) -> None:
         self.store = store if store is not None else SqliteExecutionStore(default_executions_db(environ=environ))
         base_dir = self.store.storage_dir()
@@ -1221,12 +1648,14 @@ class LocalProcessOrchestrator(Orchestrator):
             secrets_manager if secrets_manager is not None else default_secrets_manager(environ=environ)
         )
         self._environ = environ
+        self.control_plane_url = control_plane_url.rstrip("/") if control_plane_url else None
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._proc_waiters: dict[str, asyncio.Task[ExecutionHandle]] = {}
         self._cancelling: set[str] = set()
         self._results: dict[str, Any] = {}
         self._leases: dict[str, list[SecretLease]] = {}
+        self._control_token_files: dict[str, Path] = {}
         self._max_cached_entries: int = 256
 
     def _evict_finished(self) -> None:
@@ -1277,12 +1706,41 @@ class LocalProcessOrchestrator(Orchestrator):
         return self._resolve_ref_list(plan.runtime_config.credential_refs)
 
     def _revoke_leases(self, execution_id: str) -> None:
-        """Revoke and discard any leases held for execution_id without aborting on individual errors."""
+        """Revoke leases and unlink any host-only control-plane shim token file for execution_id."""
         for lease in self._leases.pop(execution_id, ()):
             try:
                 self.secrets_manager.revoke(lease)
             except Exception:
                 pass
+        tok_file = self._control_token_files.pop(execution_id, None)
+        if tok_file is not None:
+            with contextlib.suppress(OSError):
+                tok_file.unlink(missing_ok=True)
+
+    def _prepare_control_plane_env(
+        self,
+        execution_id: str,
+        *,
+        control_plane_url: str | None = None,
+    ) -> dict[str, str]:
+        """Mint a per-execution shim token, write a host-only 0o600 token file, and return trusted-shim env vars."""
+        if not isinstance(execution_id, str) or not _EXEC_ID_RE.fullmatch(execution_id):
+            raise RunSettingError(f"invalid execution_id {execution_id!r}")
+        mint_fn = getattr(self.store, "mint_worker_token", None)
+        if not callable(mint_fn):
+            return {}
+        raw_token = str(mint_fn(execution_id))
+        token_dir = (self.work_dir / ".control_tokens").resolve()
+        token_path = (token_dir / f"{execution_id}.control.token").resolve()
+        if token_path.parent != token_dir:
+            raise RunSettingError(f"control token path escaped .control_tokens for {execution_id!r}")
+        _atomic_write_text_secret(token_path, raw_token, mode=0o600)
+        self._control_token_files[execution_id] = token_path
+        ctrl_env: dict[str, str] = {"PROVRUN_CONTROL_TOKEN_FILE": str(token_path)}
+        eff_url = (control_plane_url or self.control_plane_url or "").strip().rstrip("/")
+        if eff_url:
+            ctrl_env["PROVRUN_CONTROL_URL"] = eff_url
+        return ctrl_env
 
     @staticmethod
     def _is_recent_queued(handle: ExecutionHandle) -> bool:
@@ -1315,9 +1773,9 @@ class LocalProcessOrchestrator(Orchestrator):
         store_db: Path | None = None
         if topology == "subprocess":
             store_db = self.store.db_path()
-            if store_db is None:
+            if store_db is None and not self.control_plane_url:
                 raise RunSettingError(
-                    "subprocess topology requires a local ExecutionStore with db_path(); "
+                    "subprocess topology requires a local ExecutionStore with db_path() or control_plane_url; "
                     f"got {type(self.store).__name__}"
                 )
         if plan.profile is not None:
@@ -1453,13 +1911,12 @@ class LocalProcessOrchestrator(Orchestrator):
             return handle
 
         # Subprocess topology: serialize plan payload and spawn isolated worker in its own process group.
-        assert store_db is not None
         payload_path = self.work_dir / f"{plan.execution_id}.payload.json"
         result_path = self.work_dir / f"{plan.execution_id}.result.json"
         worker_doc = {
             "execution_id": plan.execution_id,
             "kind": plan.kind,
-            "executions_db": str(store_db),
+            "executions_db": str(store_db) if store_db is not None else None,
             "event_log_path": str(event_log),
             "result_path": str(result_path),
             "max_parallel": plan.max_parallel,
@@ -1468,6 +1925,7 @@ class LocalProcessOrchestrator(Orchestrator):
         try:
             _atomic_write_json(payload_path, worker_doc, mode=0o600)
             worker_env = _build_worker_env(plan.runtime_config, leases, base_environ=self._environ)
+            worker_env.update(self._prepare_control_plane_env(plan.execution_id))
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
@@ -1557,14 +2015,16 @@ class LocalProcessOrchestrator(Orchestrator):
         log_path: Path,  # Confined stdout/stderr worker log file path
         event_log_path: Path,  # Confined JSONL stream file path
         extra_metadata: Mapping[str, Any] | None = None,  # Optional metadata merged on transition to running
+        control_plane_url: str | None = None,  # Optional Control Plane HTTP base URL for trusted host shims
     ) -> tuple[subprocess.Popen[bytes], ExecutionHandle | None, bool]:  # (proc, updated_handle, transitioned)
-        """Resolve leases, build a clean allowlisted env, spawn cmd and transition handle to running."""
+        """Resolve leases, mint shim token, build a clean allowlisted env, spawn cmd and transition to running."""
         eid = handle.execution_id
         rc = runtime_config or RuntimeConfig(topology="subprocess")
         leases = self._resolve_ref_list(rc.credential_refs)
         worker_env = build_worker_env(rc, leases, base_environ=self._environ)
         log_handle = None
         try:
+            worker_env.update(self._prepare_control_plane_env(eid, control_plane_url=control_plane_url))
             log_handle = log_path.open("ab")
             proc = subprocess.Popen(
                 cmd,
@@ -1582,6 +2042,10 @@ class LocalProcessOrchestrator(Orchestrator):
                     self.secrets_manager.revoke(lease)
                 except Exception:  # pragma: no cover - defensive cleanup guard
                     pass
+            tok_file = self._control_token_files.pop(eid, None)
+            if tok_file is not None:
+                with contextlib.suppress(OSError):
+                    tok_file.unlink(missing_ok=True)
             raise
         log_handle.close()
         if leases:
@@ -1629,12 +2093,15 @@ class LocalProcessOrchestrator(Orchestrator):
                 except ValueError:  # pragma: no cover - corrupt worker result guard
                     pass
             cur = self.store.get(execution_id)
+            if execution_id not in self._results and cur is not None and cur.result is not None:
+                self._results[execution_id] = cur.result
+                self._evict_finished()
             if cur is not None and cur.status not in TERMINAL_EXECUTION_STATUSES:
                 err_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
                 cancel_requested = execution_id in self._cancelling or bool(
                     (cur.metadata or {}).get("cancel_requested")
                 )
-                if cancel_requested and proc.returncode != 0:
+                if cancel_requested:
                     final_status = "cancelled"
                     err_val: str | None = "cancelled"
                 elif proc.returncode == 0:
@@ -1892,6 +2359,8 @@ class LocalProcessOrchestrator(Orchestrator):
                     result = json.loads(result_path.read_text(encoding="utf-8"))
                 except ValueError:  # pragma: no cover - corrupt result file guard
                     result = None
+        if result is None and final.result is not None:
+            result = final.result
         return ExecutionOutcome(handle=final, result=result, error=final.error)
 
     async def reconcile(
