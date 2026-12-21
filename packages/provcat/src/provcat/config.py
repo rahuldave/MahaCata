@@ -55,6 +55,8 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from .errors import ConfigError
+from .shared import CREDENTIAL_REF_RE as _CRED_REF_RE
+from .shared import DOCKER_HUB_ALIASES
 
 __all__ = [
     "View",
@@ -74,7 +76,6 @@ TENANT_NAME = re.compile(r"[a-z0-9]{1,20}")  # as the org in the example schemes
 RESERVED_APP_NAMES = frozenset({"overview", "apps", "runs", "profile", "prompts", "skills", "answers", "permissions"})
 _REGISTRY_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,252}(?::[0-9]{1,5})?\Z")
 _REGISTRY_KEYS = frozenset({"credential_ref", "username", "username_ref", "mirrors", "insecure_http"})
-_CRED_REF_RE = re.compile(r"^(?:env|local-vault|azure-kv|vault|role|auth-file):[^\s\x00-\x1f\x7f]+\Z")
 _FORBIDDEN_REG_KEY_PARTS: tuple[str, ...] = (
     "token",
     "secret",
@@ -189,7 +190,7 @@ def _check_registries(registries: dict, where: str, *, allow_interpolation: bool
     for host, raw in registries.items():
         if not isinstance(host, str) or not _REGISTRY_HOST_RE.fullmatch(host) or ".." in host:
             raise ConfigError(f"{where}: invalid registry host {host!r}; use a lowercase hostname with optional :port")
-        if host in ("index.docker.io", "registry-1.docker.io"):
+        if host in DOCKER_HUB_ALIASES:
             raise ConfigError(
                 f"{where}: use canonical 'docker.io' instead of legacy Docker Hub alias {host!r} in registries"
             )

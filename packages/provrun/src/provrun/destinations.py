@@ -55,6 +55,7 @@ from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from opentelemetry.sdk.trace import SpanProcessor
+from provcat import FORBIDDEN_AUTH_HEADERS as _PROVCAT_FORBIDDEN_AUTH_HEADERS
 from provevi import (
     ProveviError,
     attributes_for,
@@ -106,21 +107,10 @@ _MLFLOW_HTTP = {"MLFLOW_HTTP_REQUEST_MAX_RETRIES": "2", "MLFLOW_HTTP_REQUEST_TIM
 _QUEUE = 2048
 _BATCH = 512
 _DELAY_MILLIS = 1000
+
 # Headers that a variable may not set: they would send the request to another
 # host behind the same address, or break the request itself.
-_REFUSED_HEADERS = {
-    "host",
-    "connection",
-    "content-length",
-    "content-type",
-    "transfer-encoding",
-    "te",
-    "upgrade",
-    "keep-alive",
-    "proxy-authorization",
-    "proxy-connection",
-    "trailer",
-}
+_REFUSED_HEADERS = (_PROVCAT_FORBIDDEN_AUTH_HEADERS | {"proxy-authorization"}) - {"accept"}
 
 
 def _warn(message: str) -> None:

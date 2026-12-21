@@ -214,6 +214,8 @@ class LiteLLMBackend(InProcessBackend):
     It needs provrun[litellm]."""
 
     name = "litellm"
+    supports_offline_mock = True
+    allows_judge = True
 
     def __init__(
         self,

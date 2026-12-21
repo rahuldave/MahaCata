@@ -6,6 +6,8 @@ __all__ = [
     "ConfigError",
     "ResolveError",
     "StoreError",
+    "NothingToCommit",
+    "CommitsNotSupported",
     "NotFound",
     "ImageNotFoundError",
     "OfflineMiss",
@@ -30,6 +32,14 @@ class ResolveError(ProvcatError):
 
 class StoreError(ProvcatError):
     """A store failed to read, list or download an object."""
+
+
+class NothingToCommit(StoreError):
+    """A commit found no file changes since the previous commit."""
+
+
+class CommitsNotSupported(StoreError):
+    """The store does not support folder commits or commit logs."""
 
 
 class NotFound(StoreError):

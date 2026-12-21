@@ -20,6 +20,7 @@ from urllib.parse import unquote
 
 import yaml
 
+from provcat import IMAGE_SOURCE_KINDS, normalize_registry_host
 from .errors import ProveviError
 from .events import sha256_bytes
 
@@ -30,6 +31,8 @@ __all__ = [
     "AUTHORITY_LEVELS",
     "NETWORK_MODES",
     "OVERRIDE_POLICIES",
+    "POLICY_FIELDS",
+    "PolicyField",
     "ProfileChainNode",
     "ProfileChainResult",
     "ProfilePolicy",
@@ -57,6 +60,102 @@ NETWORK_MODES: tuple[str, ...] = ("none", "internal", "host")
 
 #: Supported inheritance override modes on a base or child profile.
 OVERRIDE_POLICIES: tuple[str, ...] = ("strict", "additive", "replace_allowed")
+
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class PolicyField:
+    """Declarative inheritance and strict-default metadata for one profile policy field."""
+
+    path: tuple[str, ...]  # Nested YAML path such as ("execution", "allow_external_images")
+    kind: str  # "bool", "cap", "allowlist", "optin_list", or "denylist"
+    looser_bool: bool | None = None  # For kind=="bool": value that loosens privilege (True or False)
+    strict_default: Any = _UNSET  # Omitted-parent strict default (False, (), ("registry",), or numeric ceiling)
+    strip_chars: str = "/"  # Trailing characters stripped when normalizing list items
+
+
+#: Single declarative policy field table driving loosening checks and strict omitted-key guards.
+POLICY_FIELDS: tuple[PolicyField, ...] = (
+    PolicyField(("surfaces", "external_facing_allowed"), "bool", looser_bool=True),
+    PolicyField(("access", "ambient_credentials_allowed"), "bool", looser_bool=True),
+    PolicyField(("access", "access_broker_required"), "bool", looser_bool=False),
+    PolicyField(("sandbox", "required_by_default"), "bool", looser_bool=False),
+    PolicyField(("sandbox", "read_only_rootfs"), "bool", looser_bool=False),
+    PolicyField(("sandbox", "allow_privileged"), "bool", looser_bool=True),
+    PolicyField(("sandbox", "per_node_isolation"), "bool", looser_bool=False),
+    PolicyField(("evidence", "bundle_required"), "bool", looser_bool=False),
+    PolicyField(("data", "db", "read_only"), "bool", looser_bool=False),
+    PolicyField(("execution", "allow_dirty_code"), "bool", looser_bool=True),
+    PolicyField(("execution", "allow_external_images"), "bool", looser_bool=True, strict_default=False),
+    PolicyField(("execution", "image_auto_register"), "bool", looser_bool=True, strict_default=False),
+    PolicyField(("execution", "require_cataloged_images"), "bool", looser_bool=False),
+    PolicyField(("execution", "llm_proxy_enabled"), "bool", looser_bool=True),
+    PolicyField(("delegation", "enabled"), "bool", looser_bool=True),
+    PolicyField(("data", "db", "max_rows"), "cap"),
+    PolicyField(("execution", "max_timeout"), "cap"),
+    PolicyField(("execution", "max_request_limit"), "cap"),
+    PolicyField(("delegation", "max_depth"), "cap"),
+    PolicyField(("delegation", "max_fanout"), "cap"),
+    PolicyField(("delegation", "max_budget_usd"), "cap"),
+    PolicyField(("surfaces", "allowed_surface_types"), "allowlist"),
+    PolicyField(("tools", "allowed_tools"), "allowlist"),
+    PolicyField(("execution", "allowed_models"), "allowlist"),
+    PolicyField(("execution", "allowed_backends"), "allowlist"),
+    PolicyField(("execution", "allowed_code_uris"), "allowlist"),
+    PolicyField(("execution", "allowed_runtimes"), "allowlist"),
+    PolicyField(("execution", "allowed_images"), "allowlist"),
+    PolicyField(("execution", "allowed_image_sources"), "allowlist", strict_default=("registry",)),
+    PolicyField(("execution", "allowed_image_registries"), "allowlist"),
+    PolicyField(("access", "allowed_schemes"), "allowlist"),
+    PolicyField(("access", "allowed_mcp_servers"), "allowlist"),
+    PolicyField(("access", "allowed_cross_env_mcps"), "optin_list", strict_default=(), strip_chars="/"),
+    PolicyField(("execution", "llm_proxy_allowed_hosts"), "optin_list", strict_default=(), strip_chars="."),
+    PolicyField(("tools", "denied_tools"), "denylist"),
+    PolicyField(("execution", "denied_models"), "denylist"),
+    PolicyField(("access", "denied_schemes"), "denylist"),
+)
+
+_STRICT_OMITTED_FIELDS: dict[tuple[str, ...], PolicyField] = {
+    pf.path: pf for pf in POLICY_FIELDS if pf.strict_default is not _UNSET
+}
+
+
+def _check_strict_omitted_field(path: tuple[str, ...], val: Any) -> None:
+    """Enforce a field's strict omitted-parent default when a child introduces a key missing from parent."""
+    pf = _STRICT_OMITTED_FIELDS.get(path)
+    if pf is None:
+        return
+    dotted = ".".join(path)
+    if pf.kind == "bool" and pf.strict_default is False and val is True:
+        raise ProveviError(f"strict parent profile forbids enabling {dotted}")
+    if pf.kind == "optin_list" and pf.strict_default == () and val:
+        raise ProveviError(f"strict parent profile forbids enabling {dotted}")
+    if pf.kind == "allowlist" and isinstance(pf.strict_default, tuple) and isinstance(val, list):
+        allowed = {str(x).strip().lower() for x in pf.strict_default}
+        extra = [s for s in val if not isinstance(s, str) or s.strip().lower() not in allowed]
+        if extra:
+            raise ProveviError(f"strict parent profile forbids widening {dotted} with {extra!r}")
+    if (
+        pf.kind == "cap"
+        and isinstance(pf.strict_default, (int, float))
+        and not isinstance(pf.strict_default, bool)
+        and isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and val > pf.strict_default
+    ):
+        raise ProveviError(
+            f"strict parent profile forbids raising {dotted} above default {pf.strict_default!r} to {val!r}"
+        )
+
+
+def _check_strict_added_subtree(path: tuple[str, ...], val: Any) -> None:
+    """Recursively enforce strict omitted-parent defaults across any subtree added by a child profile."""
+    _check_strict_omitted_field(path, val)
+    if isinstance(val, Mapping):
+        for k, sub in val.items():
+            _check_strict_added_subtree((*path, str(k)), sub)
+
 
 _ALLOWED_TOP_KEYS = frozenset(
     {
@@ -186,47 +285,24 @@ def _check_control_loosening(
     elif p_lvl in AUTHORITY_LEVELS and r_lvl is None and isinstance(resolved.get("authority"), Mapping):
         warnings.append(f"authority.default_level cleared from {p_lvl}")
 
-    bool_rules: tuple[tuple[tuple[str, ...], bool], ...] = (
-        (("surfaces", "external_facing_allowed"), True),
-        (("access", "ambient_credentials_allowed"), True),
-        (("access", "access_broker_required"), False),
-        (("sandbox", "required_by_default"), False),
-        (("sandbox", "read_only_rootfs"), False),
-        (("sandbox", "allow_privileged"), True),
-        (("sandbox", "per_node_isolation"), False),
-        (("evidence", "bundle_required"), False),
-        (("data", "db", "read_only"), False),
-        (("execution", "allow_dirty_code"), True),
-        (("execution", "allow_external_images"), True),
-        (("execution", "image_auto_register"), True),
-        (("execution", "require_cataloged_images"), False),
-        (("execution", "llm_proxy_enabled"), True),
-        (("delegation", "enabled"), True),
-    )
-    for path, looser_val in bool_rules:
-        dotted = ".".join(path)
-        p_ok, p_val = _nested_get(parent, path)
-        if not p_ok or p_val == looser_val or p_val is None:
+    for pf in POLICY_FIELDS:
+        if pf.kind != "bool" or pf.looser_bool is None:
             continue
-        r_ok, r_val = _nested_get(resolved, path)
-        if not r_ok or r_val is None:
-            if isinstance(resolved.get(path[0]), Mapping):
-                warnings.append(f"{dotted} cleared from {p_val!r}")
-        elif r_val == looser_val:
-            warnings.append(f"{dotted} loosened from {p_val!r} to {r_val!r}")
-
-    # Default-deny image booleans under strict profiles: even when the parent omitted
-    # allow_external_images or image_auto_register, setting them to True in a child is a loosening.
-    for optin_bool_path in (
-        ("execution", "allow_external_images"),
-        ("execution", "image_auto_register"),
-    ):
-        p_ok, p_val = _nested_get(parent, optin_bool_path)
+        dotted = ".".join(pf.path)
+        p_ok, p_val = _nested_get(parent, pf.path)
         if p_ok and p_val is not None:
-            continue  # Handled by bool_rules above
-        _, r_val = _nested_get(resolved, optin_bool_path)
-        if r_val is True:
-            warnings.append(f"{'.'.join(optin_bool_path)} enabled from omitted strict default (False) to True")
+            if p_val == pf.looser_bool:
+                continue
+            r_ok, r_val = _nested_get(resolved, pf.path)
+            if not r_ok or r_val is None:
+                if isinstance(resolved.get(pf.path[0]), Mapping):
+                    warnings.append(f"{dotted} cleared from {p_val!r}")
+            elif r_val == pf.looser_bool:
+                warnings.append(f"{dotted} loosened from {p_val!r} to {r_val!r}")
+        elif pf.strict_default is False:
+            _, r_val = _nested_get(resolved, pf.path)
+            if r_val is True:
+                warnings.append(f"{dotted} enabled from omitted strict default (False) to True")
 
     net_path = ("sandbox", "network_mode")
     p_ok, p_net = _nested_get(parent, net_path)
@@ -238,48 +314,35 @@ def _check_control_loosening(
         elif r_net in NETWORK_MODES and NETWORK_MODES.index(r_net) > NETWORK_MODES.index(p_net):
             warnings.append(f"sandbox.network_mode loosened from {p_net!r} to {r_net!r}")
 
-    cap_paths = (
-        ("data", "db", "max_rows"),
-        ("execution", "max_timeout"),
-        ("execution", "max_request_limit"),
-        ("delegation", "max_depth"),
-        ("delegation", "max_fanout"),
-        ("delegation", "max_budget_usd"),
-    )
-    for cap_path in cap_paths:
-        p_ok, p_cap = _nested_get(parent, cap_path)
+    for pf in POLICY_FIELDS:
+        if pf.kind != "cap":
+            continue
+        p_ok, p_cap = _nested_get(parent, pf.path)
+        dotted = ".".join(pf.path)
         if p_ok and isinstance(p_cap, (int, float)) and not isinstance(p_cap, bool):
-            r_ok, r_cap = _nested_get(resolved, cap_path)
-            dotted = ".".join(cap_path)
+            r_ok, r_cap = _nested_get(resolved, pf.path)
             if not r_ok or r_cap is None:
-                if isinstance(resolved.get(cap_path[0]), Mapping):
+                if isinstance(resolved.get(pf.path[0]), Mapping):
                     warnings.append(f"{dotted} cleared from {p_cap!r}")
             elif isinstance(r_cap, (int, float)) and not isinstance(r_cap, bool) and r_cap > p_cap:
                 warnings.append(f"{dotted} raised from {p_cap!r} to {r_cap!r}")
+        elif isinstance(pf.strict_default, (int, float)) and not isinstance(pf.strict_default, bool):
+            _, r_cap = _nested_get(resolved, pf.path)
+            if isinstance(r_cap, (int, float)) and not isinstance(r_cap, bool) and r_cap > pf.strict_default:
+                warnings.append(f"{dotted} raised above omitted strict default ({pf.strict_default!r}) to {r_cap!r}")
 
-    allowlist_paths = (
-        ("surfaces", "allowed_surface_types"),
-        ("tools", "allowed_tools"),
-        ("execution", "allowed_models"),
-        ("execution", "allowed_backends"),
-        ("execution", "allowed_code_uris"),
-        ("execution", "allowed_runtimes"),
-        ("execution", "allowed_images"),
-        ("execution", "allowed_image_sources"),
-        ("execution", "allowed_image_registries"),
-        ("access", "allowed_schemes"),
-        ("access", "allowed_mcp_servers"),
-    )
-    for list_path in allowlist_paths:
-        p_ok, p_items = _nested_get(parent, list_path)
+    for pf in POLICY_FIELDS:
+        if pf.kind != "allowlist":
+            continue
+        p_ok, p_items = _nested_get(parent, pf.path)
+        dotted = ".".join(pf.path)
         if p_ok and isinstance(p_items, list) and p_items:
-            r_ok, r_items = _nested_get(resolved, list_path)
-            dotted = ".".join(list_path)
+            r_ok, r_items = _nested_get(resolved, pf.path)
             if not r_ok or not isinstance(r_items, list) or not r_items:
-                if isinstance(resolved.get(list_path[0]), Mapping):
+                if isinstance(resolved.get(pf.path[0]), Mapping):
                     warnings.append(f"{dotted} allowlist cleared from {p_items!r}")
             else:
-                if list_path == ("access", "allowed_mcp_servers"):
+                if pf.path == ("access", "allowed_mcp_servers"):
                     p_norm = {
                         item.strip().split("?", 1)[0].rstrip("/").lower()
                         for item in p_items
@@ -294,20 +357,24 @@ def _check_control_loosening(
                     added = [item for item in r_items if item not in p_items]
                 if added:
                     warnings.append(f"{dotted} allowlist widened with {added!r}")
+        elif (not p_ok or p_items is None) and isinstance(pf.strict_default, tuple) and pf.strict_default:
+            _, r_items = _nested_get(resolved, pf.path)
+            if isinstance(r_items, list):
+                allowed = {str(x).strip().lower() for x in pf.strict_default}
+                extra = [s for s in r_items if isinstance(s, str) and s.strip().lower() not in allowed]
+                if extra:
+                    warnings.append(
+                        f"{dotted} widened beyond omitted strict default {list(pf.strict_default)!r} with {extra!r}"
+                    )
 
-    # Default-deny opt-in lists: omitting or setting [] is most restrictive, so adding any
-    # entry not present in the parent (even when parent omitted the key) is a loosening.
-    optin_list_paths = (
-        ("access", "allowed_cross_env_mcps"),
-        ("execution", "llm_proxy_allowed_hosts"),
-    )
-    for opt_path in optin_list_paths:
-        _, p_items = _nested_get(parent, opt_path)
-        _, r_items = _nested_get(resolved, opt_path)
+    for pf in POLICY_FIELDS:
+        if pf.kind != "optin_list":
+            continue
+        _, p_items = _nested_get(parent, pf.path)
+        _, r_items = _nested_get(resolved, pf.path)
         if isinstance(r_items, list) and r_items:
-            strip_chars = "." if opt_path == ("execution", "llm_proxy_allowed_hosts") else "/"
             p_norm = {
-                item.strip().split("?", 1)[0].rstrip(strip_chars).lower()
+                item.strip().split("?", 1)[0].rstrip(pf.strip_chars).lower()
                 for item in (p_items if isinstance(p_items, list) else [])
                 if isinstance(item, str) and item.strip()
             }
@@ -316,36 +383,20 @@ def _check_control_loosening(
                 for item in r_items
                 if isinstance(item, str)
                 and item.strip()
-                and item.strip().split("?", 1)[0].rstrip(strip_chars).lower() not in p_norm
+                and item.strip().split("?", 1)[0].rstrip(pf.strip_chars).lower() not in p_norm
             ]
             if added:
-                warnings.append(f"{'.'.join(opt_path)} widened with {added!r}")
+                warnings.append(f"{'.'.join(pf.path)} widened with {added!r}")
 
-    # Default strict allowed_image_sources is ["registry"]: enabling any non-registry source
-    # (such as local_daemon) when parent omitted allowed_image_sources is a loosening.
-    p_src_ok, p_srcs = _nested_get(parent, ("execution", "allowed_image_sources"))
-    if not p_src_ok or p_srcs is None:
-        _, r_srcs = _nested_get(resolved, ("execution", "allowed_image_sources"))
-        if isinstance(r_srcs, list):
-            extra_srcs = [s for s in r_srcs if isinstance(s, str) and s.strip().lower() != "registry"]
-            if extra_srcs:
-                warnings.append(
-                    "execution.allowed_image_sources widened beyond omitted strict default "
-                    f"['registry'] with {extra_srcs!r}"
-                )
-
-    denylist_paths = (
-        ("tools", "denied_tools"),
-        ("execution", "denied_models"),
-        ("access", "denied_schemes"),
-    )
-    for deny_path in denylist_paths:
-        p_ok, p_items = _nested_get(parent, deny_path)
+    for pf in POLICY_FIELDS:
+        if pf.kind != "denylist":
+            continue
+        p_ok, p_items = _nested_get(parent, pf.path)
         if p_ok and isinstance(p_items, list) and p_items:
-            r_ok, r_items = _nested_get(resolved, deny_path)
-            dotted = ".".join(deny_path)
+            r_ok, r_items = _nested_get(resolved, pf.path)
+            dotted = ".".join(pf.path)
             if not r_ok or not isinstance(r_items, list):
-                if isinstance(resolved.get(deny_path[0]), Mapping):
+                if isinstance(resolved.get(pf.path[0]), Mapping):
                     warnings.append(f"{dotted} denylist cleared from {p_items!r}")
             else:
                 removed = [item for item in p_items if item not in r_items]
@@ -441,17 +492,8 @@ def _deep_merge_section(
         if k in p_val and isinstance(p_val[k], dict) and isinstance(v, Mapping):
             _deep_merge_section(sec, dotted, p_val[k], v, policy=policy, origins=origins)
             continue
-        if policy == "strict" and sec == "access" and k == "allowed_cross_env_mcps" and k not in p_val and v:
-            raise ProveviError(f"strict parent profile forbids enabling {dotted}")
-        if policy == "strict" and sec == "execution" and k not in p_val:
-            if k in ("allow_external_images", "image_auto_register") and v is True:
-                raise ProveviError(f"strict parent profile forbids enabling {dotted}")
-            if k == "llm_proxy_allowed_hosts" and v:
-                raise ProveviError(f"strict parent profile forbids enabling {dotted}")
-            if k == "allowed_image_sources" and isinstance(v, list):
-                extra = [s for s in v if not isinstance(s, str) or s.strip().lower() != "registry"]
-                if extra:
-                    raise ProveviError(f"strict parent profile forbids widening {dotted} with {extra!r}")
+        if policy == "strict" and k not in p_val:
+            _check_strict_added_subtree(tuple(dotted.split(".")), v)
         if policy == "strict" and k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
             raise ProveviError(f"strict parent profile forbids overriding {dotted}")
         status = "overridden" if k in p_val else "added"
@@ -496,27 +538,8 @@ def resolve_profile(
 
     for sec, c_val in child.items():
         if sec not in merged:
-            if (
-                policy == "strict"
-                and sec == "access"
-                and isinstance(c_val, Mapping)
-                and c_val.get("allowed_cross_env_mcps")
-            ):
-                raise ProveviError("strict parent profile forbids enabling access.allowed_cross_env_mcps")
-            if policy == "strict" and sec == "execution" and isinstance(c_val, Mapping):
-                if c_val.get("allow_external_images") is True:
-                    raise ProveviError("strict parent profile forbids enabling execution.allow_external_images")
-                if c_val.get("image_auto_register") is True:
-                    raise ProveviError("strict parent profile forbids enabling execution.image_auto_register")
-                if c_val.get("llm_proxy_allowed_hosts"):
-                    raise ProveviError("strict parent profile forbids enabling execution.llm_proxy_allowed_hosts")
-                c_srcs = c_val.get("allowed_image_sources")
-                if isinstance(c_srcs, list):
-                    extra = [s for s in c_srcs if not isinstance(s, str) or s.strip().lower() != "registry"]
-                    if extra:
-                        raise ProveviError(
-                            f"strict parent profile forbids widening execution.allowed_image_sources with {extra!r}"
-                        )
+            if policy == "strict":
+                _check_strict_added_subtree((str(sec),), c_val)
             merged[sec] = copy.deepcopy(c_val)
             _record_leaf_origins(sec, c_val, "added", origins)
             continue
@@ -593,7 +616,7 @@ def _canonical_docker_hub_ref(ref: str) -> str:
     first, rest = head.split("/", 1)
     first_low = first.lower()
     if "." in first or ":" in first or first_low == "localhost":
-        if first_low in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+        if normalize_registry_host(first) == "docker.io":
             if "/" not in rest:
                 return f"docker.io/library/{rest}{sep}{tail}"
             return f"docker.io/{rest}{sep}{tail}"
@@ -607,10 +630,9 @@ def _canonical_registry_prefix(prefix: str) -> str:
     if not clean:
         return ""
     if "/" not in clean:
-        low = clean.lower()
-        return "docker.io" if low in ("docker.io", "index.docker.io", "registry-1.docker.io") else clean
+        return "docker.io" if normalize_registry_host(clean) == "docker.io" else clean
     first, rest = clean.split("/", 1)
-    if first.lower() in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+    if normalize_registry_host(first) == "docker.io":
         return f"docker.io/{rest}"
     return clean
 
@@ -914,7 +936,7 @@ class ProfilePolicy:
         """Return the effective permitted ``source.kind`` tuple for ``mode``."""
         if self.allowed_image_sources is not None:
             return self.allowed_image_sources
-        return ("registry",) if mode.strip().lower() == "strict" else ("registry", "local_daemon")
+        return ("registry",) if mode.strip().lower() == "strict" else IMAGE_SOURCE_KINDS
 
     def effective_image_auto_register(
         self,
@@ -1257,7 +1279,7 @@ def compile_profile_policy(
     denied_schemes = tuple(s.lower() for s in _as_str_tuple(doc, ("access", "denied_schemes")))
     allowed_image_sources = _as_str_tuple_nullable(doc, ("execution", "allowed_image_sources"))
     if allowed_image_sources is not None:
-        valid_sources = ("registry", "local_daemon")
+        valid_sources = IMAGE_SOURCE_KINDS
         bad_sources = [s for s in allowed_image_sources if s not in valid_sources]
         if bad_sources:
             raise ProveviError(

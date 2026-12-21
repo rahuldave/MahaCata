@@ -160,6 +160,7 @@ class GithubStore(Store):
     driver = "github"
     fetch_pins = True  # fetch pins a branch first, so the catalog pins it before the hooks at fetch
     ts_names_branch = True  # ts:BRANCH@TIME; see Catalog.resolve
+    worker_env_keys = ("GITHUB_TOKEN", "GH_TOKEN")
 
     def option_types(self):
         """Return the configuration options accepted by GithubStore."""

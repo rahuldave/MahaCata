@@ -41,6 +41,14 @@ class S3Store(ObjectStore):
     """Store driver for S3 and S3-compatible object storage."""
 
     driver = "s3"
+    worker_env_keys = (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_DEFAULT_REGION",
+        "AWS_REGION",
+        "AWS_ENDPOINT_URL",
+    )
 
     def option_types(self):
         """Return the configuration options accepted by S3Store."""

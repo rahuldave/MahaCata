@@ -623,9 +623,11 @@ class IsolatedPreflightResult:
 
 
 def _agent_uses_offline_mock(agent: AgentSpec) -> bool:
-    """Return True when agent executes offline via litellm mock_response without model credentials."""
+    """Return True when agent executes offline via an offline-mock backend without model credentials."""
+    from .backends import backend_supports
+
     return (
-        agent.backend == "litellm"
+        backend_supports(agent.backend, "supports_offline_mock")
         and not agent.tools
         and not agent.mcp_servers
         and not agent.provcat_ro_prefixes
@@ -1181,9 +1183,11 @@ def preflight_isolated_sweep(
         eff_limits = {**(resolved_agent.limits if resolved_agent is not None else {}), **setup.limits}
         all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
         setup_settings = dict(setup.settings)
+        from .backends import backend_supports
+
         if (
             all_q_mock
-            and eff_backend == "litellm"
+            and backend_supports(eff_backend, "supports_offline_mock")
             and not eff_tools
             and not eff_mcps
             and not eff_ro
@@ -2638,7 +2642,7 @@ async def _steps(
             and runtime == "single_container"
             and resolved_container_rt is not None
             and resolved_container_rt.image_manifest is not None
-            and getattr(backend, "name", None) == "workflow"
+            and bool(getattr(backend, "supports_code_pkg", getattr(backend, "name", None) == "workflow"))
             and catalog is not None
         ):
             from .image_resolver import ImageResolver

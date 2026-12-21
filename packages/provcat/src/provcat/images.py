@@ -24,8 +24,19 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from .discover import discover_manifest_folders_detailed
-from .errors import ConfigError, ImageNotFoundError, NotFound, ProvcatError, StoreError, UriError
+from .errors import (
+    CommitsNotSupported,
+    ConfigError,
+    ImageNotFoundError,
+    NotFound,
+    NothingToCommit,
+    ProvcatError,
+    StoreError,
+    UriError,
+)
 from .hooks import AccessDenied
+from .shared import CREDENTIAL_REF_RE as _CRED_REF_RE
+from .shared import DOCKER_HUB_ALIASES as _DOCKER_HUB_ALIASES
 from .uri import Selector, Uri, _check_segment, parse, parse_selector
 
 if TYPE_CHECKING:
@@ -66,13 +77,11 @@ _EXT_TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 _REGISTRY_HOST_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,252}(?::[0-9]{1,5})?\Z")
 _SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 _USER_RE = re.compile(r"^[0-9]+:[0-9]+\Z")
-_CRED_REF_RE = re.compile(r"^(?:env|local-vault|azure-kv|vault|role|auth-file):[^\s\x00-\x1f\x7f]+\Z")
 _MIRROR_REF_RE = re.compile(
     r"^[a-z0-9][a-z0-9.-]{0,252}(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]{0,127})*"
     r"(?::[A-Za-z0-9_][A-Za-z0-9._-]{0,127})?(?:@sha256:[0-9a-f]{64})?\Z"
 )
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
-_DOCKER_HUB_ALIASES: frozenset[str] = frozenset({"index.docker.io", "registry-1.docker.io"})
 _FORBIDDEN_SECRET_KEY_PARTS: tuple[str, ...] = (
     "token",
     "secret",
@@ -1054,7 +1063,7 @@ def write_image(
     physical_folder = catalog.resolve(folder_obj).physical
     if clean_mode == "strict":
         store = catalog._driver(physical_folder)
-        if getattr(store, "commit", None) is None or not getattr(store, "supports_commits", True):
+        if not store.supports_commits:
             raise ConfigError(f"strict mode requires a versioned store for image manifest {parsed_uri.folder_uri}")
     checks_accumulator: list[dict[str, str]] = []
 
@@ -1086,6 +1095,12 @@ def write_image(
         try:
             commit_uri = catalog.commit(parsed_uri.folder_uri, message)
             pinned = _preserve_pin_selector(parsed_uri.folder_uri, commit_uri)
+        except NothingToCommit:
+            pinned = _preserve_pin_selector(parsed_uri.folder_uri, catalog.pin(parsed_uri.folder_uri))
+        except CommitsNotSupported:
+            if clean_mode == "strict":
+                raise
+            pinned = parsed_uri.file_uri
         except StoreError as exc:
             msg = str(exc).lower()
             if "nothing to commit" in msg or "no changes" in msg:

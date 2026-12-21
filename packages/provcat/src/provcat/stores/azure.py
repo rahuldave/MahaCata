@@ -57,6 +57,7 @@ class AzureStore(ObjectStore):
     """Store driver for Azure Blob Storage and ADLS Gen2."""
 
     driver = "azure"
+    worker_env_keys = ("AZURE_STORAGE_CONNECTION_STRING", "AZURE_STORAGE_KEY", "AZURE_STORAGE_SAS_TOKEN")
 
     def option_types(self):
         """Return the configuration options accepted by AzureStore."""

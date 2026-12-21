@@ -407,22 +407,28 @@ def list_saved_filters(
 
 def _commit_if_supported(catalog: Catalog, folder_uri: str, message: str, *, fallback_uri: str) -> str:
     """Commit folder_uri when the backing store supports commits, returning the resulting URI or pin."""
-    from provcat import StoreError
+    from provcat import CommitsNotSupported, NothingToCommit, StoreError
+
+    def _reuse_existing_pin() -> str:
+        """Return existing folder pin when a commit reports no file changes."""
+        try:
+            existing_pin = str(catalog.pin(folder_uri))
+        except Exception:
+            return fallback_uri
+        if "?at=" in existing_pin:
+            return f"{folder_uri}?at={existing_pin.split('?at=', 1)[1]}"
+        return existing_pin
 
     try:
         pinned = str(catalog.commit(folder_uri, message))
-    except NotImplementedError:
+    except (NotImplementedError, CommitsNotSupported):
         return fallback_uri
+    except NothingToCommit:
+        return _reuse_existing_pin()
     except StoreError as exc:
         msg = str(exc).lower()
         if "nothing to commit" in msg or "no changes" in msg:
-            try:
-                existing_pin = str(catalog.pin(folder_uri))
-            except Exception:
-                return fallback_uri
-            if "?at=" in existing_pin:
-                return f"{folder_uri}?at={existing_pin.split('?at=', 1)[1]}"
-            return existing_pin
+            return _reuse_existing_pin()
         if (
             "no files to commit" in msg
             or "has no commits" in msg

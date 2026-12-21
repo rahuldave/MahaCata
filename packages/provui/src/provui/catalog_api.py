@@ -315,12 +315,13 @@ def _is_read_only_store(store: Store) -> bool:
 
 def _is_unrooted_file_store(store: Store) -> bool:
     """Return True for a file driver store without a confined root directory."""
-    return store.driver == "file" and not store.options.get("root")
+    is_local = bool(getattr(store, "is_local_file", store.driver == "file"))
+    return is_local and not store.options.get("root")
 
 
 def _store_capabilities(store: Store) -> dict[str, bool]:
     """Summarize read-only and history capabilities of a catalog store."""
-    commits_enabled = bool(getattr(store, "supports_commits", True))
+    commits_enabled = bool(getattr(store, "supports_commits", False))
     return {
         "read_only": _is_read_only_store(store),
         "supports_commits": callable(getattr(store, "commit", None)) and commits_enabled,
@@ -393,7 +394,8 @@ def _local_store_roots(cat: Catalog | None = None, source: ConfigSource | None =
     roots: set[str] = set()
     if cat is not None:
         for st in cat.stores.values():
-            raw_root = getattr(st, "options", {}).get("root") if getattr(st, "driver", None) == "file" else None
+            is_local = bool(getattr(st, "is_local_file", getattr(st, "driver", None) == "file"))
+            raw_root = getattr(st, "options", {}).get("root") if is_local else None
             if isinstance(raw_root, str) and raw_root.strip():
                 roots.add(raw_root)
                 try:
@@ -405,9 +407,14 @@ def _local_store_roots(cat: Catalog | None = None, source: ConfigSource | None =
             raw_cfg = source.raw()
         except Exception:
             raw_cfg = {}
+        from provcat.stores import DRIVERS
+
         for container in _all_containers(raw_cfg if isinstance(raw_cfg, Mapping) else {}):
             for st_spec in (container.get("stores") or {}).values():
-                if isinstance(st_spec, Mapping) and st_spec.get("driver") == "file":
+                if not isinstance(st_spec, Mapping):
+                    continue
+                drv_cls = DRIVERS.get(str(st_spec.get("driver", "")).strip().lower())
+                if drv_cls is not None and drv_cls.is_local_file:
                     raw_root = st_spec.get("root")
                     if isinstance(raw_root, str) and raw_root.strip():
                         roots.add(raw_root)
@@ -482,7 +489,7 @@ def _domain_errors(
 
 def _store_boundary(store: Store) -> str:
     """Build a non-secret summary of a store's storage boundary."""
-    if store.driver == "file":
+    if bool(getattr(store, "is_local_file", store.driver == "file")):
         return "rooted local folder" if store.options.get("root") else "unrooted local filesystem (blocked in web API)"
     endpoint = store.options.get("endpoint_url")
     if isinstance(endpoint, str) and endpoint:

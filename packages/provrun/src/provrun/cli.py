@@ -660,11 +660,13 @@ def cmd_run(args) -> int:
         extra["session_id"] = args.session_id
     if allow_loopback_mcp:
         extra["allow_http_loopback"] = True
-    if resolved_tools_dir is not None and rf.agent.backend == "pydantic-ai":
-        from .backends.pydantic_ai import PydanticAIBackend
-        from .tools import ToolRegistry
+    if resolved_tools_dir is not None:
+        from .backends import backend_supports, load_backend
 
-        extra["backend"] = PydanticAIBackend(registry=ToolRegistry([Path(resolved_tools_dir)]))
+        if backend_supports(rf.agent.backend, "accepts_tool_registry"):
+            from .tools import ToolRegistry
+
+            extra["backend"] = load_backend(rf.agent.backend, registry=ToolRegistry([Path(resolved_tools_dir)]))
     need_run_sm = (
         has_run_governance
         or use_docker_orch
@@ -874,6 +876,8 @@ def cmd_sweep(args) -> int:
             return 0 if res_doc["failed"] == 0 and res_doc.get("skipped_dependency", 0) == 0 else 1
         return 0 if exec_out.handle.status == "completed" else 1
 
+    from .backends import backend_supports
+
     all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
     need_sweep_sm = (
         has_sweep_governance
@@ -888,7 +892,7 @@ def cmd_sweep(args) -> int:
             or (
                 s.model.startswith("model://")
                 and not (
-                    s.backend == "litellm"
+                    backend_supports(s.backend, "supports_offline_mock")
                     and not s.tools
                     and (all_q_mock or s.settings.get("mock_response") is not None)
                 )
@@ -1543,11 +1547,15 @@ async def _execute_judge_pass(
             return Catalog.open(args.config, tenant=args.tenant, cache=NodeBlobCache(Path(nc)))
         return Catalog.open(args.config, tenant=args.tenant)
 
+    from .backends import backend_supports
+
     j_has_gov = bool(getattr(args, "profile_pin", None) or getattr(args, "app", None))
     j_uses_model_uri = isinstance(getattr(args, "model", None), str) and str(args.model).startswith("model://")
     j_tools = _parse_tools_arg(getattr(args, "tools", None)) if kind == "agentic" else []
     j_eff_backend = getattr(args, "backend", None) or ("pydantic-ai" if (kind == "agentic" and j_tools) else "litellm")
-    j_is_offline_mock = args.mock_response is not None and j_eff_backend == "litellm" and not j_tools
+    j_is_offline_mock = (
+        args.mock_response is not None and backend_supports(j_eff_backend, "supports_offline_mock") and not j_tools
+    )
     j_need_sm = j_has_gov or (not j_is_offline_mock and j_uses_model_uri)
     judge_gov_kwargs: dict[str, Any] = {
         "secrets_manager": default_secrets_manager() if j_need_sm else None,

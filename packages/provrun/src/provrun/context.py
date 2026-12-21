@@ -347,7 +347,7 @@ class RunContext:
         if self.catalog is None or self.bundle_scheme is None:
             bundle.note = "no store for runs is set; the bundle stays in the run folder"
             return bundle
-        from provcat import StoreError
+        from provcat import CommitsNotSupported, StoreError
 
         try:
             self.catalog.put(f"{self.run_uri}/evidence", self.folder / "evidence")
@@ -360,6 +360,9 @@ class RunContext:
             bundle.pinned = str(
                 self.catalog.commit(self.run_uri, f"provrun {self.run_id}", {"provrun.run_id": self.run_id})
             )
+        except CommitsNotSupported:
+            bundle.note = "the store for runs has no commits; the bundle is written but not pinned"
+            return bundle
         except StoreError as e:
             if "has no commits" in str(e):
                 bundle.note = "the store for runs has no commits; the bundle is written but not pinned"

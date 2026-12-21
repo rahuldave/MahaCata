@@ -39,6 +39,7 @@ from provevi.evals import (
 )
 from provrun import ProvrunError, SweepSpec, build_sweep_dag, format_sweep_dag_mermaid, lint_sweep_spec
 from provrun.access import Grant
+from provrun.backends import backend_supports
 from provrun.executors import _child_slug
 from provrun.spec import load_yaml
 
@@ -2130,9 +2131,13 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                     status_code=400,
                     detail=f"backend must be one of {', '.join(sorted(_ALLOWED_JUDGE_BACKENDS))}",
                 )
-            if payload.tools and payload.backend == "litellm":
-                raise HTTPException(status_code=400, detail="tools are not supported with the litellm backend")
-            if payload.mock_response is not None and (payload.backend != "litellm" or payload.tools):
+            if payload.tools and not backend_supports(payload.backend, "supports_tools"):
+                raise HTTPException(
+                    status_code=400, detail=f"tools are not supported with the {payload.backend} backend"
+                )
+            if payload.mock_response is not None and (
+                not backend_supports(payload.backend, "supports_offline_mock") or payload.tools
+            ):
                 raise HTTPException(
                     status_code=400,
                     detail="mock_response is only supported for the litellm backend without tools",

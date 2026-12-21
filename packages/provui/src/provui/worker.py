@@ -48,6 +48,8 @@ from provrun import (
     start_run,
 )
 
+from provrun.backends import backend_supports, judge_backends, load_backend
+
 from .errors import ProvuiError
 from .jobs import _append_done_if_missing
 from .tours import get_tour
@@ -57,7 +59,7 @@ __all__ = ["main"]
 _UNROOTED_MSG = "unrooted file:// stores are not accessible via the web API; configure a rooted store"
 _TEMPLATE_FIELD_RE = re.compile(r"\{([^}]+)\}")
 _METRIC_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}\Z")
-_ALLOWED_JUDGE_BACKENDS = frozenset({"litellm", "pydantic-ai"})
+_ALLOWED_JUDGE_BACKENDS = judge_backends()
 _MAX_REGEX_LEN = 256
 _MAX_JUDGE_TEXT_CHARS = 64 * 1024
 _MAX_REGEX_REPEAT_BOUND = 64
@@ -171,6 +173,7 @@ class _BlockedFileStore(Store):
 
     driver = "file"
     refs_in_path = True
+    is_local_file = True
 
     def _deny(self, *_args: Any, **_kwargs: Any) -> Any:
         """Raise AccessDenied for any catalog I/O targeting an unrooted host file:// store."""
@@ -181,7 +184,8 @@ class _BlockedFileStore(Store):
 
 def _is_unrooted_file(store: Any) -> bool:
     """Return True when a provcat store uses the file driver without a confined root."""
-    return getattr(store, "driver", None) == "file" and not (getattr(store, "options", None) or {}).get("root")
+    is_local = bool(getattr(store, "is_local_file", getattr(store, "driver", None) == "file"))
+    return is_local and not (getattr(store, "options", None) or {}).get("root")
 
 
 def _target_is_unrooted_file(
@@ -908,11 +912,10 @@ async def _execute_run_job_body(
     if getattr(args, "allow_loopback_mcp", False):
         run_kwargs["allow_http_loopback"] = True
     tools_dir = spec_doc.get("tools_dir")
-    if isinstance(tools_dir, str) and tools_dir.strip() and rf.agent.backend == "pydantic-ai":
-        from provrun.backends.pydantic_ai import PydanticAIBackend
+    if isinstance(tools_dir, str) and tools_dir.strip() and backend_supports(rf.agent.backend, "accepts_tool_registry"):
         from provrun.tools import ToolRegistry
 
-        run_kwargs["backend"] = PydanticAIBackend(registry=ToolRegistry([Path(tools_dir.strip())]))
+        run_kwargs["backend"] = load_backend(rf.agent.backend, registry=ToolRegistry([Path(tools_dir.strip())]))
     from provrun.runner import _agent_uses_offline_mock
 
     if (os.environ.get("PROVRUN_LEASED_REFS") or profile_pin or rf.app) and not (

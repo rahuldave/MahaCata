@@ -740,9 +740,11 @@ class DagRunExecutor(RunExecutor):
                 cell_runtime = sctx["eff_setup_runtime"]
                 all_inputs = [*question.inputs, *dep_inputs]
                 eff_settings = dict(setup.settings)
+                from .backends import backend_supports, load_backend
+
                 if (
                     question.mock_response is not None
-                    and eff_backend == "litellm"
+                    and backend_supports(eff_backend, "supports_offline_mock")
                     and not eff_tools
                     and not eff_mcp_servers
                     and not eff_provcat_ro_prefixes
@@ -894,10 +896,8 @@ class DagRunExecutor(RunExecutor):
                 allow_list = list(spec.settings.allow) + dep_allow
                 child_run_id = make_child_run_id(dag_run_id, setup.name, question.id)
                 cell_backend = None
-                if self.tool_registry is not None and eff_backend == "pydantic-ai":
-                    from .backends.pydantic_ai import PydanticAIBackend
-
-                    cell_backend = PydanticAIBackend(registry=self.tool_registry)
+                if self.tool_registry is not None and backend_supports(eff_backend, "accepts_tool_registry"):
+                    cell_backend = load_backend(eff_backend, registry=self.tool_registry)
                 single_exec = SingleRunExecutor(
                     agent_spec,
                     catalog=eff_catalog,

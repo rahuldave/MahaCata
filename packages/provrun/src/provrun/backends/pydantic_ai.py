@@ -646,6 +646,20 @@ class PydanticAIBackend(InProcessBackend):
     provrun[pydantic-ai]."""
 
     name = "pydantic-ai"
+    supports_tools = True
+    accepts_tool_registry = True
+    allows_judge = True
+
+    @classmethod
+    def format_model_id(
+        cls,
+        provider: str,  # Provider name from a ModelManifest
+        pinned_model_id: str,  # Pinned model identifier from a ModelManifest
+    ) -> str:  # Model identifier formatted as provider:model for PydanticAI
+        """Format a cataloged provider and pinned model ID in PydanticAI ``provider:model`` form."""
+        if ":" in pinned_model_id:
+            return pinned_model_id
+        return f"{provider}:{pinned_model_id}"
 
     def __init__(
         self,

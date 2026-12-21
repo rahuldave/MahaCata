@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ..cache import Cache, find_twins
-from ..errors import NotFound, StoreError, UriError
+from ..errors import CommitsNotSupported, NotFound, NothingToCommit, StoreError, UriError
 from ..uri import Selector, Uri, _check_segment
 from . import CommitInfo, Entry, Store, register_driver
 
@@ -70,6 +70,7 @@ class LocalStore(Store):
     """Store driver for files and folders on the local file system."""
 
     driver = "file"
+    is_local_file = True
 
     def option_types(self):
         """Return the configuration options accepted by LocalStore."""
@@ -512,7 +513,7 @@ class LocalStore(Store):
     ) -> Uri:  # Physical URI pinned to ?at=commit:<sha256>
         """Record an immutable content-addressed folder commit under ``<root>/.provcat/``."""
         if not self._is_versioned():
-            raise StoreError(f"{uri}: store {self.name} ({self.driver}) has no commits")
+            raise CommitsNotSupported(f"{uri}: store {self.name} ({self.driver}) has no commits")
         if not message:
             raise UriError(f"{uri}: a commit needs a message")
         if uri.selector is not None:
@@ -535,7 +536,7 @@ class LocalStore(Store):
             if not files:
                 raise StoreError(f"{uri}: no files to commit")
             if last and not allow_empty and self._load_manifest(uri, last[1])["files"] == files:
-                raise StoreError(f"{uri}: nothing to commit; no file changed since commit {last[1]}")
+                raise NothingToCommit(f"{uri}: nothing to commit; no file changed since commit {last[1]}")
             number = last[0] + 1 if last else 1
             made = datetime.now(UTC)
             manifest = {

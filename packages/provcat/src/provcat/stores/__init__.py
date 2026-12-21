@@ -91,6 +91,14 @@ class Store(ABC):
     # its path, and a fixed version goes in ?at=. The resolver reads it to fill
     # {ref} (see provcat.resolver).
     refs_in_path: bool = True
+    # True when this store supports folder commit() and log() calls.
+    supports_commits: bool = False
+    # True when ts:BRANCH@TIME names a branch on the left of @ (GitHub, HF).
+    ts_names_branch: bool = False
+    # True when this store reads and writes files on the local filesystem.
+    is_local_file: bool = False
+    # Host environment variables a trusted worker needs to reach this driver.
+    worker_env_keys: tuple[str, ...] = ()
 
     def __init__(
         self,

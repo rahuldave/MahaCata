@@ -48,10 +48,11 @@ from typing import TYPE_CHECKING, Any
 from . import hooks as _hooks
 from .cache import Cache, LocalCache
 from .config import ConfigSource, View, check, open_config, view
-from .errors import ConfigError, ResolveError, StoreError, UriError
+from .errors import CommitsNotSupported, ConfigError, ResolveError, StoreError, UriError
 from .files import CatalogReader, CatalogWriter
 from .hooks import Hooks, Proxy, Request
 from .resolver import Resolution, Resolver, TemplateResolver
+from .shared import DOCKER_HUB_ALIASES, normalize_registry_host
 from .stores import DEFAULT_STORES, CommitInfo, Entry, Store, make_store
 from .uri import Selector, Uri, parse
 
@@ -164,15 +165,13 @@ class Catalog:
         tenant: str | None = None,  # Optional tenant org when querying from an admin catalog view
     ) -> dict[str, Any] | None:  # Registry config copy, or None when unconfigured
         """Return the configured registry entry for ``host``, respecting tenant isolation."""
-        norm = host.strip().lower()
-        if norm in ("index.docker.io", "registry-1.docker.io"):
-            norm = "docker.io"
+        norm = normalize_registry_host(host)
 
         def _lookup_registry(table: dict[str, Any] | None) -> dict[str, Any] | None:
             """Return a deep copy of the matching registry entry, checking legacy Docker Hub aliases."""
             if not isinstance(table, dict):
                 return None
-            keys = (norm, "index.docker.io", "registry-1.docker.io") if norm == "docker.io" else (norm,)
+            keys = (norm, *sorted(DOCKER_HUB_ALIASES)) if norm == "docker.io" else (norm,)
             for key in keys:
                 val = table.get(key)
                 if isinstance(val, dict):
@@ -256,7 +255,7 @@ class Catalog:
                 f"{u} resolves to {res.physical}, but there is no store named "
                 f"{res.physical.scheme!r}; add one to the configuration"
             )
-        if res.ts_branch is not None and getattr(self.stores[res.physical.scheme], "ts_names_branch", False):
+        if res.ts_branch is not None and self.stores[res.physical.scheme].ts_names_branch:
             # A GitHub URI has no branch in its path, so the time carries it.
             sel = Selector("ts", f"{res.ts_branch}@{res.physical.selector.value}")
             physical = res.physical.with_selector(sel)
@@ -280,7 +279,7 @@ class Catalog:
 
     def _fetch(self, logical: Uri | None, u: Uri, pinned: bool = False) -> Path:
         """Fetch a physical URI into the cache, pinning first when required."""
-        if not pinned and getattr(self._driver(u), "fetch_pins", False):
+        if not pinned and self._driver(u).fetch_pins:
             # This store pins inside fetch, so pin here first and let the
             # hooks at pin see the version.
             u = self._pin(logical, u)
@@ -588,10 +587,9 @@ class Catalog:
     def _history(self, spot: str, u: Uri, what: str) -> Store:
         """Return the store for a history operation or raise StoreError if unsupported."""
         store = self._driver(u)
-        if getattr(store, spot, None) is None or (
-            spot in ("commit", "log") and not getattr(store, "supports_commits", True)
-        ):
-            raise StoreError(f"{u}: store {store.name} ({store.driver}) has no {what}")
+        if getattr(store, spot, None) is None or (spot in ("commit", "log") and not store.supports_commits):
+            exc_cls = CommitsNotSupported if spot in ("commit", "log") else StoreError
+            raise exc_cls(f"{u}: store {store.name} ({store.driver}) has no {what}")
         return store
 
     def commit(

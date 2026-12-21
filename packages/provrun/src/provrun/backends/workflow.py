@@ -362,6 +362,16 @@ class WorkflowBackend(InProcessBackend):
     """Deterministic backend executing allowlisted Python workflows with full hash-chained evidence."""
 
     name = "workflow"
+    supports_code_pkg = True
+
+    @classmethod
+    def format_model_id(
+        cls,
+        provider: str,  # Provider name from a ModelManifest (unused by WorkflowBackend)
+        pinned_model_id: str,  # Pinned workflow model identifier
+    ) -> str:  # Verbatim pinned workflow identifier
+        """Return ``pinned_model_id`` verbatim for workflow backends."""
+        return pinned_model_id
 
     def __init__(
         self,
