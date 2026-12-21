@@ -6,28 +6,37 @@ MahaCata builds every core execution, durability, human-in-the-loop (HITL), and 
 
 All five packages (`provcat`, `provclient`, `provevi`, `provrun`, `provui`) have the baseline below in place, tested and documented:
 
-- **Catalog and storage (`provcat`).** Logical URI resolution, tenant isolation, rooted `file` commits, `s3`, `gcs`, `azure`, `lakefs`, `github`, and `hf` drivers. Also lock-free `NodeBlobCache` with module-level `project_readonly()`, `project_writable()`, and `assert_distinct_inodes()` helpers, `mcp://` (`mcp.yaml`), `image://` (`image.yaml`, own default vs `ext/`, `registries:`, `admit` hooks, `image_basic_gate`), and `issue_presigned_read()` on S3 and lakeFS.
-- **Execution and isolation (`provrun`).** `Orchestrator` and `ExecutionStore` ABCs, `LocalProcessOrchestrator`, `LocalDockerOrchestrator`, and `code+pkg://` (`code.yaml`) with `bwrap`, macOS `sandbox-exec`, and hardened Docker (`--pull=never`). Also host-side `ImageResolver` with ephemeral `DOCKER_CONFIG`, `provr images`, `SecretsManager`, `ResourceBroker`, `ProfilePolicy`, `BrokerGateway` (`mcp://`), `provcat-ro` paging, `/tools/bin/mcp-call`, `PydanticAIBackend` `broker_gateway_toolset()`, and `provr` sweeps and judges.
+- **Catalog and storage (`provcat`).** Logical URI resolution, tenant isolation, rooted `file` commits, `s3`, `gcs`, `azure`, `lakefs`, `github`, and `hf` drivers. Also lock-free `NodeBlobCache` with module-level `project_readonly()`, `project_writable()`, and `assert_distinct_inodes()` helpers, plus `issue_presigned_read()` on S3 and lakeFS. Catalog types include `mcp://` (`mcp.yaml`) and `image://` (`image.yaml`, own default vs `ext/`, `registries:`, `admit` hooks, `image_basic_gate`).
+- **Execution and isolation (`provrun`).** `Orchestrator` and `ExecutionStore` ABCs, `LocalProcessOrchestrator`, `LocalDockerOrchestrator`, and `code+pkg://` (`code.yaml`) with `bwrap`, macOS `sandbox-exec`, and hardened Docker (`--pull=never`). Host-side `ImageResolver` with ephemeral `DOCKER_CONFIG`, `provr images`, `SecretsManager`, `ResourceBroker`, `ProfilePolicy`, `BrokerGateway` (`mcp://`, Host LLM Egress Proxy, and OTLP ingest), and `HttpExecutionClient`. Also automatic sandbox relays, Docker `--internal` proxy sidecar, `provcat-ro` paging, `/tools/bin/mcp-call`, and `PydanticAIBackend` `broker_gateway_toolset()`. Writable `/workspace` CoW projection with `O_NOFOLLOW` `/output` collection, plus `provr` sweeps and judges, are also in place.
 - **Evidence (`provevi`).** Hash-chained `FileStore` and `SqliteStore` (Schema v9), `runs_of_project`, `runs_of_app`, `runs_of_session`, `runs_of_surface`, `runs_of_profile`, `runs_of_model`, `runs_of_agent_uri`, `runs_of_image`, `runs_of_span`, `verify_run()`, catalog-first bundle reading, `ProfilePolicy`, and opt-in MLflow export.
-- **Web platform and SDK (`provui`, `provclient`).** FastAPI control plane and React/TypeScript operator console (Projects, Apps, Experiments, Eval Workbench, Evidence 7-tab view, Data, Models, Agents, Profiles, Images `/images`). Also `@require` and web URL guards, `provclient` `httpx`-only SDK, Docker `code+pkg://` and `image://` web sweeps, and Benefits Navigator `v1`/`v2` plus Financial Analysis examples.
+- **Web platform and SDK (`provui`, `provclient`).** FastAPI control plane with `/api/v1/internal/executions/*` scoped shim endpoints, plus the React/TypeScript operator console (Projects, Apps, Experiments, Eval Workbench, Evidence 7-tab view, Data, Models, Agents, Profiles, Images `/images`). Also `@require` and web URL guards, `provclient` `httpx`-only SDK, Docker `code+pkg://` and `image://` web sweeps, and Benefits Navigator `v1`/`v2` plus Financial Analysis examples.
 
 ## Core security and evidentiary invariant
 
 Keeping credentials out of workers protects audit integrity, because the host handles all evidence sealing and catalog commits:
 
-- **Untrusted worker (sandbox or container).** Runs with zero cloud, catalog-write, or SQLite credentials and never receives a Control Plane status token. Reads pinned files from read-only `/input`, `/paged`, `/skills`, `/context/packs`, `/tools/bin`, and `/code`. Writes only to `:rw /workspace`, `/scratch`, `/output`, and its trace stream (`PROVRUN_EVENTS_OUT`), calling approved tools or models only through `BrokerGateway`.
-- **Trusted host or VM shim (control plane).** Holds `SecretsManager`, catalog write credentials, and either `evidence.db` or a scoped Control Plane HTTP token. Captures live LLM, MCP, and OTLP traffic (`confidence="observed"`) and ingests fixed harness hooks (`confidence="parsed"`). Validates `/output` with `O_NOFOLLOW` to reject symlinks, hardlinks, and special files, hashes every file and event into `provevi`, seals the immutable `run://` bundle, commits outputs to `provcat`, and only then posts terminal execution status.
+- **Untrusted worker (sandbox or container).** Runs with zero cloud, catalog-write, or SQLite credentials and never receives a Control Plane status token. Reads pinned files from read-only `/input`, `/paged`, `/skills`, `/context/packs`, `/tools/bin`, and `/code`. Writes only to `:rw /workspace`, `/scratch`, `/output`, and its trace stream (`PROVRUN_EVENTS_OUT`). Calls approved tools or models only through `BrokerGateway`.
+- **Trusted host or VM shim (control plane).** Holds `SecretsManager`, catalog write credentials, and either `evidence.db` or a scoped Control Plane HTTP token. Captures live LLM, MCP, and OTLP traffic (`confidence="observed"`) and ingests fixed harness hooks (`confidence="parsed"`). Validates `/output` with `O_NOFOLLOW` to reject symlinks, hardlinks, and special files. Hashes every file and event into `provevi`, seals the immutable `run://` bundle, commits outputs to `provcat`, and only then posts terminal execution status.
 
 ## Priority order (Stages 1 to 5)
 
-### Stage 1: Local relays, Host LLM Egress Proxy, and Control Plane HTTP API
+### Stage 1 (done on `main`): Local relays, Host LLM Egress Proxy, and Control Plane HTTP API
 
-Detailed build spec: [Stage 1 Spec](stage1-relays-llm-proxy-control-plane-spec.md).
+Detailed build spec: [Stage 1 Spec](stage1-relays-llm-proxy-control-plane-spec.md). Merged on `main` (PRs #127 to #130).
 
-1. **Sandbox relays.** Start `TcpToUdsRelay` automatically inside `bwrap --unshare-net` and `sandbox-exec`, and start an isolated proxy sidecar container on `LocalDockerOrchestrator`'s `--internal` bridge network.
-2. **Host LLM Egress Proxy.** Add `/api/v1/broker/{execution_id}/llm/{anthropic,openai,codex}` and `/api/v1/broker/{execution_id}/otel/v1/traces` routes on `BrokerGateway`. The host injects model credentials from `SecretsManager`, streams SSE responses live, records `observed` `model_called` events in `provevi`, and scrubs secret headers.
-3. **Local Control Plane HTTP API.** Add `/api/v1/internal/executions/*` and a narrow `HttpExecutionClient` (`ExecutionReporter`) backed by `SqliteExecutionStore` locally, using per-execution scoped tokens restricted to trusted host or VM execution shims (never untrusted agent containers).
-4. **Writable `/workspace` and host `/output` collection.** Wire `workspace_uri`, `workspace_mode`, and `workspace_export_patch` through `provcat.project_writable()` into `LocalBindStager.stage_workspace()` across `bwrap`, `sandbox-exec`, and Docker. Harden `collect_worker_output()` and `Outputter.collect()` with `O_NOFOLLOW`, `S_ISREG`, and `st_nlink == 1` checks outside the sandbox.
+1. **Sandbox relays.** Automatic `TcpToUdsRelay` inside `bwrap --unshare-net` and `sandbox-exec`, plus an isolated proxy sidecar container on `LocalDockerOrchestrator`'s `--internal` bridge network.
+2. **Host LLM Egress Proxy.** `/api/v1/broker/{execution_id}/llm/{anthropic,openai,codex}` and `/api/v1/broker/{execution_id}/otel/v1/traces` routes on `BrokerGateway`. The proxy injects model credentials from `SecretsManager`, streams SSE responses live, and records `observed` `model_called` events in `provevi`.
+3. **Local Control Plane HTTP API.** `/api/v1/internal/executions/*` and `HttpExecutionClient` (`ExecutionReporter`) backed locally by `SqliteExecutionStore` with per-execution scoped tokens restricted to trusted host or VM execution shims.
+4. **Writable `/workspace` and host `/output` collection.** `workspace_uri`, `workspace_mode`, and `workspace_export_patch` wired through `provcat.project_writable()` and `LocalBindStager.stage_workspace()`, with `O_NOFOLLOW`, `S_ISREG`, and `st_nlink == 1` validation on `/output`.
+
+### Stage 1.5 (next): Code Mode, RLM, and extensible LLM proxy
+
+Detailed build spec: [Stage 1.5 Spec](stage1_5-code-mode-spec.md). Stage 1.5 lands before Stage 2 so durability, effect replay, and HITL cover Code Mode turns, `/scratch` state, and recursive model calls from the start.
+
+1. **Extensible LLM proxy and `/llm/complete` (PR 1.5A).** Replace the fixed provider table in `BrokerGateway` with a per-instance `LlmProviderDialect` registry. Built-in dialects cover `anthropic`, `openai`, `codex`, `gemini`, and `openrouter`, and operators can register custom OpenAI-compatible or local servers such as DeepSeek or vLLM. Add a normalized `POST /api/v1/broker/{execution_id}/llm/complete` route over `BrokerGateway`'s pinned-IP HTTP transport with `ProfilePolicy` RLM call, concurrency, token, and USD spend caps.
+2. **Polyglot `/tools` bus and visible runtime inventory (PR 1.5A).** Project `/tools/index.json`, `/tools/py/provrun_tools.py` (`mcp.*` with `/scratch` auto-spill plus `llm.query()`), `/tools/bin/llm-query`, and ANSI-style `/tools/bin/<server>/<tool>` wrappers into sandboxes. Record a digest-cached, human-readable `runtime_inventory.json` (Dockerfile or lockfile lineage, interpreter versions, installed packages, and `/tools` manifest) in `provevi`.
+3. **Persistent `CodeSandboxSession`, `CodeModeToolset`, examples, and docs (PR 1.5B).** Add opt-in `tool_mode: code` and `hybrid` (`direct` stays default) behind `ProfilePolicy.allow_code_mode`. Expose `search_tools` and `run_code` on `PydanticAIBackend` over a persistent `bwrap`, `sandbox-exec`, or Docker sandbox. Each turn runs in a fresh subprocess, writes output files under `/scratch/turns/`, and correlates `code_executed` evidence by `code_turn_id`. Ship runnable SQL composition and RLM examples with updated docs.
+4. **`provui` Evidence tab viewer (PR 1.5C).** Render `runtime_inventory.json` and `code_executed` turns linked to their `observed` MCP and LLM calls in `provui` as a focused follow-up PR.
 
 ### Stage 2: Durable SQLite journal, checkpointing, and typed HITL
 
@@ -42,7 +51,7 @@ Primary references: [Execution Runtime Architecture](execution-runtime-architect
 4. **Simple replaceable HITL GUI and multi-surface support.**
    - Compile `ProfilePolicy.human_in_loop`, intercept gated tool calls in `BrokerGateway` (`202 waiting_human`), wire PydanticAI `ApprovalRequired` and `CallDeferred`, expose `human.*` tools, and implement `Orchestrator.park()` and `resume()`.
    - Add a replaceable schema-driven form renderer at `/waits` (and inline in Run Detail) in `provui` that generates HTML controls from `response_schema`.
-   - Expose `list_waits()`, `stream_waits()`, `resolve_wait()`, and `steer_execution()` in `provclient` so CLI (`provr waits answer`), Slack, Teams, or custom web apps can replace the default GUI with the same validation and audit guarantees.
+   - Expose `list_waits()`, `stream_waits()`, `resolve_wait()`, and `steer_execution()` in `provclient`. CLI (`provr waits answer`), Slack, Teams, or custom web apps can then replace the default GUI with the same validation and audit guarantees.
 
 ### Stage 3: `claude -p`, `codex`, and `agy` harnesses, fixed hooks, and child agents
 
@@ -59,7 +68,7 @@ Primary references: [Context and Brokered MCP Spec](context-and-brokered-mcp-pro
 1. **Local `PermissionBroker`.** Replace `AllowAllBroker` with an ACL- and `ProfilePolicy`-backed `PermissionBroker` on top of `PasswordFileAuthProvider` across web URLs, APIs, `provrun`, and `provcat`.
 2. **Stratified context trace storage.** Split `provevi` trace bodies into content-addressed segments (`system_frame`, `turn_message`, `tool_output`, `compaction_derivation`) referenced by per-call `context_view` hash lists, with replay backfill tests.
 3. **Local admission and scanner gates (Spec 2 PR 2D).** Add Trivy, Grype, and SBOM admission hooks, `Catalog.set_stage()` and `delete_stage()` promotion gates, and `data://` commit admission hooks (schema, license, PII).
-4. **Operator polish.** Finish Phase 6 stakeholder role panes, remaining CLI-to-GUI parity gaps, and example ports (`csv_retriever`, `summary_executor`).
+4. **Operator polish.** Finish Phase 6 stakeholder role panes, open CLI-to-GUI parity gaps, and example ports (`csv_retriever`, `summary_executor`).
 
 ### Stage 5 (deferred): multi-machine orchestration and cloud enterprise integrations
 
@@ -73,7 +82,8 @@ Primary references: [Image Distribution Spec](image-distribution-spec.md) (PRs 2
 
 | Document | Role in roadmap |
 |---|---|
-| [stage1-relays-llm-proxy-control-plane-spec.md](stage1-relays-llm-proxy-control-plane-spec.md) | Detailed build spec for Stage 1 |
+| [stage1-relays-llm-proxy-control-plane-spec.md](stage1-relays-llm-proxy-control-plane-spec.md) | Detailed build spec for Stage 1 (done on `main`) |
+| [stage1_5-code-mode-spec.md](stage1_5-code-mode-spec.md) | Detailed build spec for Stage 1.5 (Code Mode, RLM, extensible LLM proxy) |
 | [image-catalog-spec.md](image-catalog-spec.md) | Spec 1 (`image://` Part 1, built on `main`) |
 | [image-distribution-spec.md](image-distribution-spec.md) | Spec 2 (PR 2D in Stage 4; PRs 2A to 2C in Stage 5) |
 | [code-and-meta-harness-execution-spec.md](code-and-meta-harness-execution-spec.md) | Steps 1 to 2 done; Steps 3 to 5 split across Stages 1, 3, and 5 |
