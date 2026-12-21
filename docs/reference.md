@@ -312,3 +312,18 @@ The record of a file holds its size, modification time, inode and SHA-256. provc
 A fetch can rewrite a cached file in place when a branch moves. So do not mount a cached path into a container. Mount a snapshot instead. `Catalog.snapshot(uri)` pins the URI, fetches that version, and copies it into `<cache>/.provcat/snapshots/<kind>/<sha256>/<name>`. The kind is `file` or `folder`, the folder name is the SHA-256 of the content, and the copy is read-only. Before provcat uses a snapshot again, it checks the digest, and it replaces a snapshot that someone changed.
 
 For worker nodes that run concurrent containers without host `flock` locks, pass `Catalog(..., cache=NodeBlobCache(root))`. `NodeBlobCache` stores immutable `0444` blobs under `<root>/blobs/sha256/<ab>/<cd>/<sha256>`, read-only snapshots under `<root>/trees/<kind>/<digest>/<name>`, and metadata under `<root>/.provcat-node/`. Every write uses a unique temporary path and atomic `os.replace`. `project_readonly`, `project_writable`, and `assert_distinct_inodes` clone snapshots into run folders with copy-on-write when available and reject hardlinks. For demand-paged catalog reads from isolated sandboxes, `provrun`'s built-in `provcat-ro` WebMCP handler serves `provcat.list`, `provcat.stat`, `provcat.read_range`, `provcat.grep`, and `provcat.stage`, projecting pinned artifacts read-only into `/paged/<digest>` and logging `role="paged"` lineage events.
+
+`provrun.runtime_inventory` caches immutable Docker container inspection facts separately under `<cache>/inventory/docker/<image_id_hex>.json` (or `$PROVRUN_INVENTORY_CACHE/docker/<image_id_hex>.json`), keyed strictly by the resolved immutable `image_id` (`sha256:<64 hex>`). Each cache write uses an `O_EXCL | O_NOFOLLOW` `0600` temporary file and atomic rename, and each read validates a regular file with `O_NOFOLLOW`.
+
+## Broker Gateway routes, `/tools` environment and RLM profile knobs
+
+Isolated sandboxes connect to the host `BrokerGatewayServer` over `/run/mahacata/broker.sock` (`PROVRUN_BROKER_SOCKET`) or a loopback/sidecar HTTP relay (`PROVRUN_BROKER_URL`, preferred when both are set). Key broker routes and knobs:
+
+| Surface | Path or setting | Purpose |
+|---|---|---|
+| Broker MCP | `GET /api/v1/broker/{execution_id}/tools`, `POST /api/v1/broker/{execution_id}/mcp` | List policy-filtered tools and invoke authorized MCP servers with host-only credentials. |
+| Broker LLM proxy | `POST /api/v1/broker/{execution_id}/llm/{provider}/{path}` | Forward direct LLM requests for built-in dialects (`openai`, `anthropic`, `codex`, `gemini`, `openrouter`) and host-registered custom dialects. |
+| Broker normalized LLM | `POST /api/v1/broker/{execution_id}/llm/complete` | Dialect-agnostic completion endpoint for sandboxed code, `/tools/bin/llm-query`, and `provrun_tools.llm.query()`, enforcing RLM caps on the host. |
+| Broker OTLP ingest | `POST /api/v1/broker/{execution_id}/otel/v1/traces` | Ingest scrubbed OTLP/HTTP JSON traces from sandboxed workers. |
+| `/tools` env vars | `PROVRUN_TOOLS_DIR`, `PROVRUN_TOOLS_BIN_DIR`, `PROVRUN_BROKER_MAX_RESPONSE_BYTES` | Locate the read-only `/tools` root and `/tools/bin` helpers and bound broker response reads (default `4194304` bytes). |
+| RLM profile caps | `execution.rlm_allowed_models`, `rlm_max_calls`, `rlm_max_concurrency`, `rlm_max_total_tokens`, `rlm_max_cost_usd` | Monotonic `ProfilePolicy` limits for nested `/llm/complete` calls (strict defaults: 64 calls, 4 concurrent). |

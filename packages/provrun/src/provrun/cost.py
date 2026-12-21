@@ -151,7 +151,7 @@ def lookup_model_prices(
                 p_out = _valid_price(entry.get("output"))
                 if p_in is not None and p_out is not None:
                     parsed: dict[str, float] = {"input": p_in, "output": p_out}
-                    for opt in ("cached_input", "reasoning"):
+                    for opt in ("cached_input", "reasoning", "cache_write"):
                         opt_v = _valid_price(entry.get(opt))
                         if opt_v is not None:
                             parsed[opt] = opt_v
@@ -177,10 +177,11 @@ def lookup_model_prices(
 def estimate_call_cost(
     model: str,  # Model name
     *,
-    input_tokens: int,  # Total input/prompt tokens (including cached tokens)
+    input_tokens: int,  # Total input/prompt tokens (including cached and cache-write tokens)
     output_tokens: int,  # Total output/completion tokens
     cached_tokens: int = 0,  # Subset of input tokens served from prompt cache
     reasoning_tokens: int = 0,  # Reasoning tokens billed on reasoning models
+    cache_write_tokens: int = 0,  # Subset of input tokens written to prompt cache (e.g. Anthropic cache creation)
     custom_prices: Mapping[str, Mapping[str, float]] | None = None,  # Optional override price table
 ) -> dict[str, float]:  # Dict with cost_usd and optional saved_cache_cost_usd, or empty when unknown
     """Estimate offline USD cost and prompt-cache savings for one model call."""
@@ -190,16 +191,24 @@ def estimate_call_cost(
     p_in = prices["input"] / 1_000_000.0
     p_out = prices["output"] / 1_000_000.0
     p_cached = prices.get("cached_input", prices["input"]) / 1_000_000.0
+    p_cache_write = prices.get("cache_write", prices["input"]) / 1_000_000.0
     p_reason = prices.get("reasoning", prices["output"]) / 1_000_000.0
 
     in_tok = _nonneg_int(input_tokens)
     out_tok = _nonneg_int(output_tokens)
     cache_tok = min(in_tok, _nonneg_int(cached_tokens))
+    write_tok = min(max(0, in_tok - cache_tok), _nonneg_int(cache_write_tokens))
     reas_tok = min(out_tok, _nonneg_int(reasoning_tokens))
 
-    uncached_in = max(0, in_tok - cache_tok)
+    uncached_in = max(0, in_tok - cache_tok - write_tok)
     non_reas_out = max(0, out_tok - reas_tok)
-    cost = (uncached_in * p_in) + (cache_tok * p_cached) + (non_reas_out * p_out) + (reas_tok * p_reason)
+    cost = (
+        (uncached_in * p_in)
+        + (cache_tok * p_cached)
+        + (write_tok * p_cache_write)
+        + (non_reas_out * p_out)
+        + (reas_tok * p_reason)
+    )
     result: dict[str, float] = {"cost_usd": round(cost, 8)}
     if cache_tok > 0 and p_in > p_cached:
         result["saved_cache_cost_usd"] = round(cache_tok * (p_in - p_cached), 8)

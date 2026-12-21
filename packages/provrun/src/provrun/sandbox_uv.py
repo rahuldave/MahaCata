@@ -136,6 +136,7 @@ _BLOCKED_EXTRA_ENV = frozenset(
         "PROVRUN_CONTROL_TOKEN_FILE",
         "PROVRUN_CONTROL_URL",
         "PROVRUN_EXECUTION_ID",
+        "PROVRUN_TOOLS_DIR",
         "PROVRUN_TOOLS_BIN_DIR",
         "PROVRUN_RELAY_IDLE_TIMEOUT",
     }
@@ -232,6 +233,7 @@ def build_worker_base_env(
     paged_dir: str | None = None,  # Optional PROVRUN_PAGED_DIR
     context_packs_dir: str | None = None,  # Optional PROVRUN_CONTEXT_PACKS_DIR
     workspace_dir: str | None = None,  # Optional PROVRUN_WORKSPACE_DIR
+    tools_dir: str | None = None,  # Optional PROVRUN_TOOLS_DIR
     tools_bin_dir: str | None = None,  # Optional PROVRUN_TOOLS_BIN_DIR
     broker_socket: str | None = None,  # Optional PROVRUN_BROKER_SOCKET
     broker_url: str | None = None,  # Optional PROVRUN_BROKER_URL
@@ -267,6 +269,8 @@ def build_worker_base_env(
         env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = context_packs_dir
     if workspace_dir is not None:
         env_vars["PROVRUN_WORKSPACE_DIR"] = workspace_dir
+    if tools_dir is not None:
+        env_vars["PROVRUN_TOOLS_DIR"] = tools_dir
     if tools_bin_dir is not None:
         env_vars["PROVRUN_TOOLS_BIN_DIR"] = tools_bin_dir
     if broker_socket is not None:
@@ -592,6 +596,7 @@ _RESERVED_MOUNT_PREFIXES: tuple[str, ...] = (
     "/skills",
     "/context",
     "/workspace",
+    "/tools",
     "/proc",
     "/dev",
     "/tmp",
@@ -602,6 +607,7 @@ _RESERVED_MOUNT_PREFIXES: tuple[str, ...] = (
     "/lib",
     "/lib64",
     "/run/provrun-events",
+    "/run/mahacata",
 )
 
 
@@ -610,7 +616,12 @@ def _paths_overlap(a: str, b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
-def _validate_sandbox_mount_target(raw: str, *, label: str) -> str:
+def _validate_sandbox_mount_target(
+    raw: str,
+    *,
+    label: str,
+    allow_internal: frozenset[str] = frozenset(),
+) -> str:
     """Validate an absolute POSIX mount destination path inside a sandbox or container."""
     if not isinstance(raw, str):
         raise ProvrunError(f"{label} must be a safe absolute POSIX path without '..' or ':', got {raw!r}")
@@ -625,7 +636,7 @@ def _validate_sandbox_mount_target(raw: str, *, label: str) -> str:
     if not raw_parts or any(p in (".", "..") for p in raw_parts):
         raise ProvrunError(f"{label} must be a safe absolute POSIX path without '..' or ':', got {raw!r}")
     norm = "/" + "/".join(raw_parts)
-    if any(_paths_overlap(norm, reserved) for reserved in _RESERVED_MOUNT_PREFIXES):
+    if norm not in allow_internal and any(_paths_overlap(norm, reserved) for reserved in _RESERVED_MOUNT_PREFIXES):
         raise ProvrunError(f"{label} collides with reserved sandbox mount path: {norm!r}")
     return norm
 
@@ -672,6 +683,8 @@ def build_bwrap_command(
     paged_dir: Path | None = None,  # Optional host sibling /paged directory mounted read-only at /paged
     context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
     workspace_dir: Path | None = None,  # Optional host mutable /workspace directory mounted read-write
+    tools_dir: Path | None = None,  # Optional host read-only /tools root (supersedes tools_bin_dir)
+    agent_tools_dir: str = "/tools",  # Sandbox mount target for tools_dir
     tools_bin_dir: Path | None = None,  # Optional host read-only /tools/bin helper directory
     agent_tools_bin: str = "/tools/bin",  # Sandbox mount target for tools_bin_dir
     broker_socket_path: Path | None = None,  # Host Broker Gateway UDS bound at /run/mahacata/broker.sock
@@ -715,15 +728,32 @@ def build_bwrap_command(
         cmd.extend(["--ro-bind", str(skills_dir.resolve()), "/skills"])
     if context_packs_dir is not None:
         cmd.extend(["--ro-bind", str(context_packs_dir.resolve()), "/context/packs"])
-    clean_tools_bin = _validate_sandbox_mount_target(agent_tools_bin, label="agent_tools_bin")
-    clean_broker_sock = _validate_sandbox_mount_target(agent_broker_socket, label="agent_broker_socket")
+    clean_tools_dir = _validate_sandbox_mount_target(
+        agent_tools_dir, label="agent_tools_dir", allow_internal=frozenset({"/tools"})
+    )
+    clean_tools_bin = _validate_sandbox_mount_target(
+        agent_tools_bin, label="agent_tools_bin", allow_internal=frozenset({"/tools/bin"})
+    )
+    clean_broker_sock = _validate_sandbox_mount_target(
+        agent_broker_socket, label="agent_broker_socket", allow_internal=frozenset({"/run/mahacata/broker.sock"})
+    )
+    eff_tools_mount = (
+        clean_tools_dir if tools_dir is not None else (clean_tools_bin if tools_bin_dir is not None else None)
+    )
+    eff_agent_tools_bin = (
+        f"{clean_tools_dir.rstrip('/')}/bin"
+        if tools_dir is not None
+        else (clean_tools_bin if tools_bin_dir is not None else None)
+    )
+    eff_agent_tools_py = f"{clean_tools_dir.rstrip('/')}/py" if tools_dir is not None else None
+    eff_tools_label = "agent_tools_dir" if tools_dir is not None else "agent_tools_bin"
     if (
-        tools_bin_dir is not None
+        eff_tools_mount is not None
         and broker_socket_path is not None
-        and _paths_overlap(clean_tools_bin, clean_broker_sock)
+        and _paths_overlap(eff_tools_mount, clean_broker_sock)
     ):
         raise ProvrunError(
-            f"agent_tools_bin ({clean_tools_bin!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
+            f"{eff_tools_label} ({eff_tools_mount!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
         )
     if (
         broker_socket_path is not None
@@ -740,6 +770,7 @@ def build_bwrap_command(
         ("paged_dir", paged_dir),
         ("context_packs_dir", context_packs_dir),
         ("workspace_dir", workspace_dir),
+        ("tools_dir", tools_dir),
         ("tools_bin_dir", tools_bin_dir),
         ("broker_socket_path", broker_socket_path),
         ("broker_token_file", broker_token_file),
@@ -763,19 +794,22 @@ def build_bwrap_command(
         sock_parent = str(PurePosixPath(clean_broker_sock).parent)
         if sock_parent != "/" and sock_parent not in tmpfs_dirs:
             if any(_paths_overlap(sock_parent, reserved) for reserved in _RESERVED_MOUNT_PREFIXES):
-                raise ProvrunError(f"agent_broker_socket parent ({sock_parent!r}) overlaps reserved sandbox mount path")
-            if tools_bin_dir is not None and _paths_overlap(sock_parent, clean_tools_bin):
+                if not (sock_parent == "/run/mahacata" and clean_broker_sock == "/run/mahacata/broker.sock"):
+                    raise ProvrunError(
+                        f"agent_broker_socket parent ({sock_parent!r}) overlaps reserved sandbox mount path"
+                    )
+            if eff_tools_mount is not None and _paths_overlap(sock_parent, eff_tools_mount):
                 raise ProvrunError(
-                    f"agent_broker_socket parent ({sock_parent!r}) overlaps agent_tools_bin ({clean_tools_bin!r})"
+                    f"agent_broker_socket parent ({sock_parent!r}) overlaps {eff_tools_label} ({eff_tools_mount!r})"
                 )
             tmpfs_dirs.append(sock_parent)
     if broker_token_file is not None and "/run/mahacata" not in tmpfs_dirs:
-        if tools_bin_dir is not None and _paths_overlap("/run/mahacata", clean_tools_bin):
-            raise ProvrunError(f"agent_tools_bin ({clean_tools_bin!r}) overlaps /run/mahacata")
         tmpfs_dirs.append("/run/mahacata")
     for td in sorted(tmpfs_dirs, key=lambda p: (len(PurePosixPath(p).parts), p)):
         cmd.extend(["--tmpfs", td])
-    if tools_bin_dir is not None:
+    if tools_dir is not None:
+        cmd.extend(["--ro-bind", str(tools_dir.resolve()), clean_tools_dir])
+    elif tools_bin_dir is not None:
         cmd.extend(["--ro-bind", str(tools_bin_dir.resolve()), clean_tools_bin])
     if broker_socket_path is not None:
         cmd.extend(["--bind", str(broker_socket_path.resolve()), clean_broker_sock])
@@ -784,19 +818,25 @@ def build_bwrap_command(
     cmd.extend(["--chdir", "/code"])
 
     path_parts = [str(py_bin.parent)]
-    if tools_bin_dir is not None:
-        path_parts.append(clean_tools_bin)
+    if eff_agent_tools_bin is not None:
+        path_parts.append(eff_agent_tools_bin)
     path_parts.extend(["/usr/bin", "/bin"])
     use_in_ns_relay = bool(enable_loopback_relay and broker_socket_path is not None and not broker_url)
     relay_env_extra: dict[str, str] = {}
     if use_in_ns_relay:
         eff_idle = _validate_relay_idle_timeout(relay_idle_timeout)
-        if tools_bin_dir is None:
-            raise ProvrunError("enable_loopback_relay requires tools_bin_dir containing provrun-relay-exec")
-        relay_host = tools_bin_dir / RELAY_EXEC_BIN_NAME
+        host_bin_dir = (tools_dir / "bin") if tools_dir is not None else tools_bin_dir
+        if host_bin_dir is None:
+            raise ProvrunError(
+                "enable_loopback_relay requires tools_bin_dir or tools_dir containing provrun-relay-exec"
+            )
+        relay_host = host_bin_dir / RELAY_EXEC_BIN_NAME
         if relay_host.is_symlink() or not relay_host.is_file():
-            raise ProvrunError(f"enable_loopback_relay requires regular {RELAY_EXEC_BIN_NAME} in {tools_bin_dir}")
+            raise ProvrunError(f"enable_loopback_relay requires regular {RELAY_EXEC_BIN_NAME} in {host_bin_dir}")
         relay_env_extra["PROVRUN_RELAY_IDLE_TIMEOUT"] = str(eff_idle)
+    py_entries = [_pythonpath_entries("/code", code_dir)]
+    if eff_agent_tools_py is not None:
+        py_entries.append(eff_agent_tools_py)
     env_vars = build_worker_base_env(
         home="/scratch",
         tmpdir="/tmp",
@@ -806,12 +846,13 @@ def build_bwrap_command(
         request_path="/input/_request.json",
         events_out="/run/provrun-events/events.ndjson",
         path_env=":".join(path_parts),
-        pythonpath=_pythonpath_entries("/code", code_dir),
+        pythonpath=":".join(p for p in py_entries if p),
         skills_dir="/skills" if skills_dir is not None else None,
         paged_dir="/paged" if paged_dir is not None else None,
         context_packs_dir="/context/packs" if context_packs_dir is not None else None,
         workspace_dir="/workspace" if workspace_dir is not None else None,
-        tools_bin_dir=clean_tools_bin if tools_bin_dir is not None else None,
+        tools_dir=clean_tools_dir if tools_dir is not None else None,
+        tools_bin_dir=eff_agent_tools_bin,
         broker_socket=clean_broker_sock if broker_socket_path is not None else None,
         broker_url=broker_url,
         broker_token_file="/run/mahacata/broker.token" if broker_token_file is not None else None,
@@ -826,7 +867,8 @@ def build_bwrap_command(
     cmd.append("--")
     resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
     if use_in_ns_relay:
-        relay_script = f"{clean_tools_bin.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
+        assert eff_agent_tools_bin is not None
+        relay_script = f"{eff_agent_tools_bin.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
         cmd.extend([str(py_bin), relay_script, "--", *resolved_ep])
     else:
         cmd.extend(resolved_ep)
@@ -930,6 +972,7 @@ def build_sandbox_exec_command(
     paged_dir: Path | None = None,  # Optional sibling paged directory allowed read-only
     context_packs_dir: Path | None = None,  # Optional staged context packs directory allowed read-only
     workspace_dir: Path | None = None,  # Optional mutable workspace directory allowed read-write
+    tools_dir: Path | None = None,  # Optional read-only /tools root (supersedes tools_bin_dir)
     tools_bin_dir: Path | None = None,  # Optional read-only /tools/bin helper directory
     broker_socket_path: Path | None = None,  # Optional host Broker Gateway Unix socket path
     broker_url: str | None = None,  # Optional Broker Gateway HTTP URL exposed via PROVRUN_BROKER_URL
@@ -958,12 +1001,16 @@ def build_sandbox_exec_command(
             or not (1 <= broker_tcp_port <= 65535)
         ):
             raise ProvrunError(f"broker_tcp_port must be an integer between 1 and 65535, got {broker_tcp_port!r}")
+    if tools_dir is not None and tools_dir.is_symlink():
+        raise ProvrunError(f"tools_dir must not be a symlink: {tools_dir}")
+    eff_host_tools_bin = (tools_dir / "bin") if tools_dir is not None else tools_bin_dir
+    eff_host_tools_py = (tools_dir / "py") if tools_dir is not None else None
     if wrap_with_relay_exec:
-        if tools_bin_dir is None:
-            raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir containing provrun-relay-exec")
-        relay_host = tools_bin_dir / RELAY_EXEC_BIN_NAME
+        if eff_host_tools_bin is None:
+            raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir or tools_dir containing provrun-relay-exec")
+        relay_host = eff_host_tools_bin / RELAY_EXEC_BIN_NAME
         if relay_host.is_symlink() or not relay_host.is_file():
-            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {tools_bin_dir}")
+            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {eff_host_tools_bin}")
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
@@ -976,7 +1023,8 @@ def build_sandbox_exec_command(
     if tools_bin_dir is not None and tools_bin_dir.is_symlink():
         raise ProvrunError(f"tools_bin_dir must not be a symlink: {tools_bin_dir}")
     worker_roots = [code_dir.resolve(), input_dir.resolve(), output_dir.resolve(), scratch_dir.resolve()]
-    for opt_root in (skills_dir, paged_dir, context_packs_dir, workspace_dir, tools_bin_dir):
+    tools_read_root = tools_dir if tools_dir is not None else tools_bin_dir
+    for opt_root in (skills_dir, paged_dir, context_packs_dir, workspace_dir, tools_read_root):
         if opt_root is not None:
             worker_roots.append(opt_root.resolve())
     for worker_root in worker_roots:
@@ -1043,9 +1091,12 @@ def build_sandbox_exec_command(
         f'(allow file-write-data (literal "{_sbpl_quote(events_path)}"))\n'
     )
     sb_path_parts = [str(py_bin.parent)]
-    if tools_bin_dir is not None:
-        sb_path_parts.append(str(tools_bin_dir.resolve()))
+    if eff_host_tools_bin is not None:
+        sb_path_parts.append(str(eff_host_tools_bin.resolve()))
     sb_path_parts.extend(["/usr/bin", "/bin"])
+    sb_py_entries = [_pythonpath_entries(str(code_dir.resolve()), code_dir)]
+    if eff_host_tools_py is not None:
+        sb_py_entries.append(str(eff_host_tools_py.resolve()))
     env_vars = build_worker_base_env(
         home=str(scratch_dir.resolve()),
         tmpdir=str(scratch_dir.resolve()),
@@ -1055,12 +1106,13 @@ def build_sandbox_exec_command(
         request_path=str((input_dir / "_request.json").resolve()),
         events_out=str(events_path),
         path_env=":".join(sb_path_parts),
-        pythonpath=_pythonpath_entries(str(code_dir.resolve()), code_dir),
+        pythonpath=":".join(p for p in sb_py_entries if p),
         skills_dir=str(skills_dir.resolve()) if skills_dir is not None else None,
         paged_dir=str(paged_dir.resolve()) if paged_dir is not None else None,
         context_packs_dir=str(context_packs_dir.resolve()) if context_packs_dir is not None else None,
         workspace_dir=str(workspace_dir.resolve()) if workspace_dir is not None else None,
-        tools_bin_dir=str(tools_bin_dir.resolve()) if tools_bin_dir is not None else None,
+        tools_dir=str(tools_dir.resolve()) if tools_dir is not None else None,
+        tools_bin_dir=str(eff_host_tools_bin.resolve()) if eff_host_tools_bin is not None else None,
         broker_socket=str(broker_socket_path.resolve()) if broker_socket_path is not None else None,
         broker_url=broker_url,
         broker_token_file=str(broker_token_file.resolve()) if broker_token_file is not None else None,
@@ -1069,8 +1121,8 @@ def build_sandbox_exec_command(
     )
     resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
     if wrap_with_relay_exec:
-        assert tools_bin_dir is not None
-        relay_script = str((tools_bin_dir / RELAY_EXEC_BIN_NAME).resolve())
+        assert eff_host_tools_bin is not None
+        relay_script = str((eff_host_tools_bin / RELAY_EXEC_BIN_NAME).resolve())
         relay_flags = ["--env-only"] if relay_env_only else []
         wrapped_ep = [str(py_bin), relay_script, *relay_flags, "--", *resolved_ep]
     else:
@@ -1091,6 +1143,7 @@ def _build_unisolated_command(
     paged_dir: Path | None = None,
     context_packs_dir: Path | None = None,
     workspace_dir: Path | None = None,
+    tools_dir: Path | None = None,
     tools_bin_dir: Path | None = None,
     broker_socket_path: Path | None = None,
     broker_url: str | None = None,
@@ -1107,10 +1160,15 @@ def _build_unisolated_command(
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
     events_path = _validate_events_path(events_dir)
+    eff_host_tools_bin = (tools_dir / "bin") if tools_dir is not None else tools_bin_dir
+    eff_host_tools_py = (tools_dir / "py") if tools_dir is not None else None
     path_parts = [str(py_bin.parent)]
-    if tools_bin_dir is not None:
-        path_parts.append(str(tools_bin_dir.resolve()))
+    if eff_host_tools_bin is not None:
+        path_parts.append(str(eff_host_tools_bin.resolve()))
     path_parts.extend(["/usr/bin", "/bin"])
+    un_py_entries = [_pythonpath_entries(str(code_dir.resolve()), code_dir)]
+    if eff_host_tools_py is not None:
+        un_py_entries.append(str(eff_host_tools_py.resolve()))
     env_vars = build_worker_base_env(
         home=str(scratch_dir.resolve()),
         tmpdir=str(scratch_dir.resolve()),
@@ -1120,12 +1178,13 @@ def _build_unisolated_command(
         request_path=str((input_dir / "_request.json").resolve()),
         events_out=str(events_path.resolve()),
         path_env=":".join(path_parts),
-        pythonpath=_pythonpath_entries(str(code_dir.resolve()), code_dir),
+        pythonpath=":".join(p for p in un_py_entries if p),
         skills_dir=str(skills_dir.resolve()) if skills_dir is not None else None,
         paged_dir=str(paged_dir.resolve()) if paged_dir is not None else None,
         context_packs_dir=str(context_packs_dir.resolve()) if context_packs_dir is not None else None,
         workspace_dir=str(workspace_dir.resolve()) if workspace_dir is not None else None,
-        tools_bin_dir=str(tools_bin_dir.resolve()) if tools_bin_dir is not None else None,
+        tools_dir=str(tools_dir.resolve()) if tools_dir is not None else None,
+        tools_bin_dir=str(eff_host_tools_bin.resolve()) if eff_host_tools_bin is not None else None,
         broker_socket=str(broker_socket_path.resolve()) if broker_socket_path is not None else None,
         broker_url=broker_url,
         broker_token_file=str(broker_token_file.resolve()) if broker_token_file is not None else None,
@@ -1134,10 +1193,10 @@ def _build_unisolated_command(
         extra_env=extra_env,
     )
     resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
-    if wrap_with_relay_exec and tools_bin_dir is not None:
-        relay_host = tools_bin_dir / RELAY_EXEC_BIN_NAME
+    if wrap_with_relay_exec and eff_host_tools_bin is not None:
+        relay_host = eff_host_tools_bin / RELAY_EXEC_BIN_NAME
         if relay_host.is_symlink() or not relay_host.is_file():
-            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {tools_bin_dir}")
+            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {eff_host_tools_bin}")
         relay_script = str(relay_host.resolve())
         return [str(py_bin), relay_script, "--", *resolved_ep], env_vars
     return resolved_ep, env_vars
@@ -1243,6 +1302,8 @@ class BwrapSandboxDriver(SandboxDriver):
             paged_dir=run.paged_dir,
             context_packs_dir=run.context_packs_dir,
             workspace_dir=run.workspace_dir,
+            tools_dir=run.tools_dir,
+            agent_tools_dir=run.agent_tools_dir,
             tools_bin_dir=eff_tools_bin,
             agent_tools_bin=run.agent_tools_bin,
             broker_socket_path=run.broker_socket_path,
@@ -1320,6 +1381,7 @@ class SandboxExecDriver(SandboxDriver):
                 paged_dir=run.paged_dir,
                 context_packs_dir=run.context_packs_dir,
                 workspace_dir=run.workspace_dir,
+                tools_dir=run.tools_dir,
                 tools_bin_dir=eff_tools_bin,
                 broker_socket_path=eff_broker_sock,
                 broker_url=eff_broker_url,
@@ -1391,6 +1453,7 @@ class UnisolatedSandboxDriver(SandboxDriver):
                 paged_dir=run.paged_dir,
                 context_packs_dir=run.context_packs_dir,
                 workspace_dir=run.workspace_dir,
+                tools_dir=run.tools_dir,
                 tools_bin_dir=eff_tools_bin,
                 broker_socket_path=eff_broker_sock,
                 broker_url=eff_broker_url,
@@ -1477,8 +1540,12 @@ async def run_sandboxed_worker(
     host_relay: TcpToUdsRelay | None = None
     try:
         needs_relay = bool(enable_loopback_relay and run.broker_socket_path is not None and not run.broker_url)
-        eff_tools_bin = run.tools_bin_dir
-        if (needs_relay or (driver.requires_tools_bin_for_token and run.broker_token)) and eff_tools_bin is None:
+        eff_tools_bin = None if run.tools_dir is not None else run.tools_bin_dir
+        if (
+            (needs_relay or (driver.requires_tools_bin_for_token and run.broker_token))
+            and run.tools_dir is None
+            and eff_tools_bin is None
+        ):
             tools_tmp_dir = tempfile.TemporaryDirectory(prefix="mahacata-tools-")
             eff_tools_bin = stage_tools_bin(Path(tools_tmp_dir.name) / "tools_bin")
         tok_file: Path | None = None

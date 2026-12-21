@@ -261,6 +261,8 @@ class RunSpec:
     workspace_dir: Path | None = None  # Optional mutable workspace separate from /output (symlinks allowed here)
     workspace_source_dir: Path | None = None  # Immutable host baseline snapshot dir used for workspace.patch diffing
     agent_workspace: str = "/workspace"  # Where the agent sees workspace_dir
+    tools_dir: Path | None = None  # Optional read-only /tools root directory (supersedes tools_bin_dir when set)
+    agent_tools_dir: str = "/tools"  # Where the agent sees tools_dir
     tools_bin_dir: Path | None = None  # Optional read-only helper bin directory mounted at /tools/bin
     agent_tools_bin: str = "/tools/bin"  # Where the agent sees tools_bin_dir
     broker_socket_path: Path | None = None  # Optional per-run Broker Gateway Unix socket mounted into the sandbox
@@ -277,6 +279,9 @@ class RunSpec:
     parent_run: str | None = None  # Optional parent run ID forwarded to worker request
     execution_id: str | None = None  # Optional orchestration execution ID propagated to container labels
     resolved_image: Any = None  # Optional host-verified ResolvedImageContext for single_container runs
+    runtime_inventory: dict[str, Any] | None = None  # Optional runtime_inventory.json payload for sandbox_started
+    runtime_inventory_sha256: str | None = None  # Canonical SHA-256 hex digest of runtime_inventory
+    _sandbox_started_emitted: bool = field(default=False, init=False, repr=False, compare=False)  # Internal emit guard
 
 
 def _check_named_uri(value: Any, label: str, scheme: str, where: str) -> str:

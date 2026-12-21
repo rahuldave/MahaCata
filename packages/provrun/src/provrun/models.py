@@ -44,7 +44,9 @@ _PLACEHOLDER_RE = re.compile(r"^\{[a-z_][a-z0-9_]*\}$")
 _MAX_MANIFEST_SCAN = 500
 _MAX_SCHEME_VISITS = 2000
 
-_VALID_PROVIDERS = frozenset({"anthropic", "openai", "azure-foundry", "aws-bedrock", "gcp-vertex", "local"})
+_VALID_PROVIDERS = frozenset(
+    {"anthropic", "openai", "google", "openrouter", "azure-foundry", "aws-bedrock", "gcp-vertex", "local"}
+)
 _VALID_ENDPOINT_KINDS = frozenset({"direct", "azure_foundry", "bedrock", "vertex", "openai_compatible"})
 
 
@@ -175,7 +177,7 @@ class ModelManifest:
     """Validated ``model://`` manifest resolved through ``provcat``."""
 
     uri: str  # Canonical logical model:// URI
-    provider: str  # anthropic | openai | azure-foundry | aws-bedrock | gcp-vertex | local
+    provider: str  # anthropic | openai | google | openrouter | azure-foundry | aws-bedrock | gcp-vertex | local
     pinned_model_id: str  # Exact serving snapshot identifier, e.g. claude-haiku-4-5-20251001
     backend: str = "litellm"  # Preferred provrun backend name
     endpoint: ModelEndpoint = field(default_factory=ModelEndpoint)  # Serving endpoint metadata

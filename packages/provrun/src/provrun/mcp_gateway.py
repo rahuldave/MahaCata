@@ -44,8 +44,20 @@ from provcat.mcp import McpManifest
 from provevi import ProveviError
 from provevi.telemetry import LEVELS as _TELEMETRY_LEVELS, attributes_for as _telemetry_attributes_for
 
-from .cost import estimate_call_cost
+from .cost import estimate_call_cost, lookup_model_prices
 from .errors import ProvrunError
+from .llm_dialects import (
+    BUILTIN_LLM_ROUTE_SLUGS,
+    VALID_AUTH_SCHEMES,
+    AnthropicDialect,
+    GeminiDialect,
+    LlmProviderDialect,
+    LlmUsage,
+    OpenAICompatibleDialect,
+    OpenAIDialect,
+    SseUsageAccumulator,
+    default_llm_provider_dialects,
+)
 from .models import ModelManifest
 from .secrets import SecretError, SecretsManager
 
@@ -54,6 +66,7 @@ if TYPE_CHECKING:
     from .context import RunContext
 
 __all__ = [
+    "BUILTIN_LLM_ROUTE_SLUGS",
     "DEFAULT_LLM_RATE_LIMIT_RPM",
     "DEFAULT_LLM_REQUEST_TIMEOUT",
     "DEFAULT_OTLP_RATE_LIMIT_RPM",
@@ -71,14 +84,23 @@ __all__ = [
     "PROVENANCE_HEADER_PARENT_RUN",
     "PROVENANCE_HEADER_PROFILE_PIN",
     "PROVENANCE_HEADER_SIG",
+    "VALID_AUTH_SCHEMES",
+    "AnthropicDialect",
     "BrokerGateway",
     "BrokerGatewayServer",
     "BrokerGatewaySession",
     "BuiltinMcpHandler",
+    "GeminiDialect",
+    "LlmProviderDialect",
+    "LlmUsage",
     "McpGatewayError",
+    "OpenAICompatibleDialect",
+    "OpenAIDialect",
     "ProvenanceContext",
+    "SseUsageAccumulator",
     "TcpToUdsRelay",
     "collect_mcp_credential_refs",
+    "default_llm_provider_dialects",
     "sign_provenance_headers",
     "validate_mcp_and_paged_preflight",
     "verify_provenance_headers",
@@ -92,24 +114,11 @@ MAX_OTLP_SPANS_PER_BATCH: int = 512
 DEFAULT_LLM_REQUEST_TIMEOUT: float = 300.0
 DEFAULT_LLM_RATE_LIMIT_RPM: int = 60
 DEFAULT_OTLP_RATE_LIMIT_RPM: int = 120
+_DEFAULT_RLM_OUTPUT_CAP: int = 4096
 _MAX_UNIX_SOCKET_BYTES = 103
 _CHUNK_BYTES = 65_536
 _SSE_READ_BYTES = 16_384
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
-_DIRECT_LLM_PROVIDER_BASE_URLS: Mapping[str, str] = MappingProxyType(
-    {
-        "anthropic": "https://api.anthropic.com",
-        "openai": "https://api.openai.com",
-    }
-)
-_ALLOWED_LLM_ROUTES: Mapping[tuple[str, str], tuple[str, str]] = MappingProxyType(
-    {
-        ("anthropic", "/v1/messages"): ("anthropic", "/v1/messages"),
-        ("openai", "/v1/chat/completions"): ("openai", "/v1/chat/completions"),
-        ("openai", "/v1/responses"): ("openai", "/v1/responses"),
-        ("codex", "/v1/responses"): ("openai", "/v1/responses"),
-    }
-)
 _SECRET_ATTR_SEGMENTS: frozenset[str] = frozenset(
     {
         "authorization",
@@ -682,247 +691,18 @@ def _effective_telemetry_level(ctx: RunContext) -> str:
 
 
 def _normalize_llm_upstream_url(base_url: str, upstream_path: str) -> str:
-    """Join an upstream provider base URL and allowlisted ``/v1/...`` path without duplicating ``/v1``."""
+    """Join an upstream provider base URL and allowlisted path (preserving query) without doubling versions."""
     parsed = urllib.parse.urlsplit(base_url.strip())
-    if parsed.query or parsed.fragment:
+    if parsed.query or parsed.fragment or "?" in base_url or "#" in base_url:
         raise McpGatewayError("upstream LLM base_url must not contain query or fragment", status_code=502)
+    up_path_part, _, up_query_part = upstream_path.partition("?")
     path = parsed.path.rstrip("/")
-    if path.endswith("/v1") and upstream_path.startswith("/v1/"):
-        path = path[:-3]
-    joined_path = f"{path}{upstream_path}"
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, joined_path, "", ""))
-
-
-def _int_or_none(val: Any) -> int | None:
-    """Return a non-negative integer when ``val`` is an int (excluding bool), else None."""
-    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-        return val
-    return None
-
-
-def _extract_json_llm_usage(
-    provider: str, payload: Any
-) -> tuple[int | None, int | None, int | None, str | None, list[str]]:
-    """Extract (input_tokens, output_tokens, cached_tokens, finish_reason, tool_call_ids) from JSON LLM responses."""
-    if not isinstance(payload, dict):
-        return None, None, None, None, []
-    in_tok: int | None = None
-    out_tok: int | None = None
-    cached_tok: int | None = None
-    finish: str | None = None
-    tool_ids: list[str] = []
-    usage = payload.get("usage")
-    if isinstance(usage, dict):
-        if provider == "anthropic":
-            in_tok = _int_or_none(usage.get("input_tokens"))
-            c_create = _int_or_none(usage.get("cache_creation_input_tokens"))
-            if c_create is not None and c_create > 0:
-                in_tok = (in_tok or 0) + c_create
-            out_tok = _int_or_none(usage.get("output_tokens"))
-            c_read = _int_or_none(usage.get("cache_read_input_tokens"))
-            if c_read is not None:
-                cached_tok = c_read
-        else:
-            in_tok = _int_or_none(usage.get("prompt_tokens"))
-            if in_tok is None:
-                in_tok = _int_or_none(usage.get("input_tokens"))
-            out_tok = _int_or_none(usage.get("completion_tokens"))
-            if out_tok is None:
-                out_tok = _int_or_none(usage.get("output_tokens"))
-            for det_key in ("prompt_tokens_details", "input_tokens_details"):
-                det = usage.get(det_key)
-                if isinstance(det, dict):
-                    ct = _int_or_none(det.get("cached_tokens"))
-                    if ct is not None:
-                        cached_tok = ct
-                        break
-    if provider == "anthropic":
-        sr = payload.get("stop_reason")
-        if isinstance(sr, str) and sr:
-            finish = sr
-        content = payload.get("content")
-        if isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict) and block.get("type") == "tool_use":
-                    tid = block.get("id")
-                    if isinstance(tid, str) and tid:
-                        tool_ids.append(tid)
-    else:
-        choices = payload.get("choices")
-        if isinstance(choices, list) and choices:
-            first = choices[0]
-            if isinstance(first, dict):
-                fr = first.get("finish_reason")
-                if isinstance(fr, str) and fr:
-                    finish = fr
-                msg = first.get("message")
-                if isinstance(msg, dict) and isinstance(msg.get("tool_calls"), list):
-                    for tc in msg["tool_calls"]:
-                        if isinstance(tc, dict) and isinstance(tc.get("id"), str) and tc["id"]:
-                            tool_ids.append(tc["id"])
-        else:
-            status = payload.get("status")
-            if isinstance(status, str) and status:
-                finish = status
-            out_items = payload.get("output")
-            if isinstance(out_items, list):
-                for item in out_items:
-                    if isinstance(item, dict) and item.get("type") == "function_call":
-                        cid = item.get("call_id") or item.get("id")
-                        if isinstance(cid, str) and cid:
-                            tool_ids.append(cid)
-    return in_tok, out_tok, cached_tok, finish, tool_ids
-
-
-class _SseUsageAccumulator:
-    """Incremental SSE parser capturing token usage, finish reason, and tool call IDs without full buffering."""
-
-    def __init__(self, provider: str) -> None:
-        self.provider = provider
-        self.input_tokens: int | None = None
-        self.output_tokens: int | None = None
-        self.cached_tokens: int | None = None
-        self.cache_creation_tokens: int | None = None
-        self.finish_reason: str | None = None
-        self.tool_call_ids: list[str] = []
-        self._buf = bytearray()
-        self._data_lines: list[str] = []
-        self._discarding_line = False
-
-    def feed(self, chunk: bytes) -> None:
-        """Feed raw upstream SSE bytes and parse any complete SSE events."""
-        self._buf.extend(chunk)
-        while True:
-            nl = self._buf.find(b"\n")
-            if nl < 0:
-                # Cap runaway single-line buffer at 1 MiB to keep streaming memory bounded.
-                if len(self._buf) > 1024 * 1024:
-                    self._buf.clear()
-                    self._discarding_line = True
-                break
-            if self._discarding_line:
-                del self._buf[: nl + 1]
-                self._discarding_line = False
-                continue
-            raw_line = bytes(self._buf[:nl]).rstrip(b"\r")
-            del self._buf[: nl + 1]
-            line = raw_line.decode("utf-8", errors="replace")
-            if not line:
-                self._flush_event()
-            elif line.startswith("data:"):
-                self._data_lines.append(line[5:].lstrip(" "))
-
-    def finish(self) -> None:
-        """Flush any trailing buffered SSE event on stream EOF or disconnect."""
-        if self._discarding_line:
-            self._buf.clear()
-            self._discarding_line = False
-        elif self._buf:
-            tail = bytes(self._buf).rstrip(b"\r").decode("utf-8", errors="replace")
-            self._buf.clear()
-            if tail.startswith("data:"):
-                self._data_lines.append(tail[5:].lstrip(" "))
-        self._flush_event()
-
-    def _add_tool_id(self, tid: Any) -> None:
-        """Append a unique non-empty tool-call identifier."""
-        if isinstance(tid, str) and tid and tid not in self.tool_call_ids:
-            self.tool_call_ids.append(tid)
-
-    def _flush_event(self) -> None:
-        """Parse one completed SSE ``data:`` payload and update usage counters."""
-        if not self._data_lines:
-            return
-        data_text = "\n".join(self._data_lines).strip()
-        self._data_lines.clear()
-        if not data_text or data_text == "[DONE]":
-            return
-        try:
-            ev = json.loads(data_text)
-        except ValueError:
-            return
-        if not isinstance(ev, dict):
-            return
-        if self.provider == "anthropic":
-            ev_type = ev.get("type")
-            if ev_type == "message_start" and isinstance(ev.get("message"), dict):
-                usage = ev["message"].get("usage")
-                if isinstance(usage, dict):
-                    it = _int_or_none(usage.get("input_tokens"))
-                    if it is not None:
-                        self.input_tokens = it
-                    ot = _int_or_none(usage.get("output_tokens"))
-                    if ot is not None:
-                        self.output_tokens = ot
-                    ct = _int_or_none(usage.get("cache_read_input_tokens"))
-                    if ct is not None:
-                        self.cached_tokens = ct
-                    cc = _int_or_none(usage.get("cache_creation_input_tokens"))
-                    if cc is not None:
-                        self.cache_creation_tokens = cc
-            elif ev_type == "message_delta":
-                delta = ev.get("delta")
-                if isinstance(delta, dict) and isinstance(delta.get("stop_reason"), str) and delta["stop_reason"]:
-                    self.finish_reason = delta["stop_reason"]
-                usage = ev.get("usage")
-                if isinstance(usage, dict):
-                    ot = _int_or_none(usage.get("output_tokens"))
-                    if ot is not None:
-                        self.output_tokens = ot
-                    it = _int_or_none(usage.get("input_tokens"))
-                    if it is not None:
-                        self.input_tokens = it
-                    ct = _int_or_none(usage.get("cache_read_input_tokens"))
-                    if ct is not None:
-                        self.cached_tokens = ct
-                    cc = _int_or_none(usage.get("cache_creation_input_tokens"))
-                    if cc is not None:
-                        self.cache_creation_tokens = cc
-            elif ev_type == "content_block_start" and isinstance(ev.get("content_block"), dict):
-                cb = ev["content_block"]
-                if cb.get("type") == "tool_use":
-                    self._add_tool_id(cb.get("id"))
-        else:
-            ev_type = ev.get("type")
-            if ev_type in ("response.completed", "response.incomplete") and isinstance(ev.get("response"), dict):
-                in_t, out_t, c_t, fin, tids = _extract_json_llm_usage("openai", ev["response"])
-                if in_t is not None:
-                    self.input_tokens = in_t
-                if out_t is not None:
-                    self.output_tokens = out_t
-                if c_t is not None:
-                    self.cached_tokens = c_t
-                if fin is not None:
-                    self.finish_reason = fin
-                for tid in tids:
-                    self._add_tool_id(tid)
-                return
-            if ev_type == "response.output_item.added" and isinstance(ev.get("item"), dict):
-                item = ev["item"]
-                if item.get("type") == "function_call":
-                    self._add_tool_id(item.get("call_id") or item.get("id"))
-                return
-            usage = ev.get("usage")
-            if isinstance(usage, dict):
-                in_t, out_t, c_t, _, _ = _extract_json_llm_usage("openai", {"usage": usage})
-                if in_t is not None:
-                    self.input_tokens = in_t
-                if out_t is not None:
-                    self.output_tokens = out_t
-                if c_t is not None:
-                    self.cached_tokens = c_t
-            choices = ev.get("choices")
-            if isinstance(choices, list) and choices:
-                c0 = choices[0]
-                if isinstance(c0, dict):
-                    fr = c0.get("finish_reason")
-                    if isinstance(fr, str) and fr:
-                        self.finish_reason = fr
-                    delta = c0.get("delta")
-                    if isinstance(delta, dict) and isinstance(delta.get("tool_calls"), list):
-                        for tc in delta["tool_calls"]:
-                            if isinstance(tc, dict):
-                                self._add_tool_id(tc.get("id"))
+    for ver in ("/v1beta", "/v1"):
+        if path.endswith(ver) and up_path_part.startswith(f"{ver}/"):
+            path = path[: -len(ver)]
+            break
+    joined_path = f"{path}{up_path_part}"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, joined_path, up_query_part, ""))
 
 
 def _is_secret_attr_key(key: str) -> bool:
@@ -1100,10 +880,22 @@ class BrokerGatewaySession:
     allowed_model_manifests: Mapping[str, ModelManifest] = field(default_factory=dict)  # Pre-authorized LLM manifests
     llm_rate_limit_rpm: int = DEFAULT_LLM_RATE_LIMIT_RPM  # Rolling 60s LLM proxy request limit per session
     otlp_rate_limit_rpm: int = DEFAULT_OTLP_RATE_LIMIT_RPM  # Rolling 60s OTLP batch ingest limit per session
+    rlm_default_model: str | None = None  # Optional default model:// URI or pinned model ID for /llm/complete
+    enforce_rlm_caps_on_passthrough: bool = False  # Enforce RLM call/concurrency/token/cost caps on raw /llm/* routes
     _closed: bool = field(default=False, init=False, repr=False)
     _emit_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _rate_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _call_times: dict[str, deque[float]] = field(default_factory=dict, init=False, repr=False)
+    _active_code_turn_id: str | None = field(default=None, init=False, repr=False)
+    _rlm_max_calls: int = field(default=64, init=False, repr=False)
+    _rlm_max_concurrency: int = field(default=4, init=False, repr=False)
+    _rlm_max_total_tokens: int | None = field(default=None, init=False, repr=False)
+    _rlm_max_cost_usd: float | None = field(default=None, init=False, repr=False)
+    _rlm_sem: threading.BoundedSemaphore = field(init=False, repr=False)
+    _rlm_calls_used: int = field(default=0, init=False, repr=False)
+    _rlm_tokens_used: int = field(default=0, init=False, repr=False)
+    _rlm_cost_used: float = field(default=0.0, init=False, repr=False)
 
     @property
     def closed(self) -> bool:  # True once unregister_session has closed this session
@@ -1120,6 +912,27 @@ class BrokerGatewaySession:
                 "broker bearer_token must be at least 16 printable non-whitespace characters", status_code=500
             )
         self.allowed_model_manifests = MappingProxyType(dict(self.allowed_model_manifests))
+        profiles = tuple(self.broker.effective_profiles())
+        self._rlm_max_calls = min((p.rlm_max_calls for p in profiles), default=64)
+        self._rlm_max_concurrency = max(1, min((p.rlm_max_concurrency for p in profiles), default=4))
+        tok_caps = [p.rlm_max_total_tokens for p in profiles if p.rlm_max_total_tokens is not None]
+        self._rlm_max_total_tokens = min(tok_caps) if tok_caps else None
+        cost_caps = [p.rlm_max_cost_usd for p in profiles if p.rlm_max_cost_usd is not None]
+        self._rlm_max_cost_usd = min(cost_caps) if cost_caps else None
+        self._rlm_sem = threading.BoundedSemaphore(self._rlm_max_concurrency)
+
+    def set_active_code_turn(
+        self,
+        turn_id: str | None,  # Active host-assigned Code Mode turn ID (e.g. "turn_1"), or None
+    ) -> None:  # Updates the session's active code_turn_id under the budget lock
+        """Set or clear the host-authoritative ``code_turn_id`` stamped onto observed tool and LLM events."""
+        with self._budget_lock:
+            self._active_code_turn_id = turn_id
+
+    def get_active_code_turn(self) -> str | None:  # Currently active host code_turn_id, or None
+        """Return the active host-authoritative ``code_turn_id`` under the session lock."""
+        with self._budget_lock:
+            return self._active_code_turn_id
 
     def __repr__(self) -> str:
         """Return a safe representation that never exposes bearer_token or provenance_secret."""
@@ -1246,6 +1059,7 @@ class BrokerGateway:
         self._sessions: dict[str, BrokerGatewaySession] = {}
         self._lock = threading.Lock()
         self._builtins: dict[str, BuiltinMcpHandler] = dict(builtin_handlers or {})
+        self._llm_dialects: dict[str, LlmProviderDialect] = default_llm_provider_dialects()
         self.allow_http_loopback = allow_http_loopback
         self._upstream_caller = upstream_caller
         self.max_llm_request_bytes = max_llm_request_bytes
@@ -1253,6 +1067,70 @@ class BrokerGateway:
         self.max_otlp_request_bytes = max_otlp_request_bytes
         self.max_otlp_spans_per_batch = max_otlp_spans_per_batch
         self.llm_request_timeout = llm_request_timeout
+
+    def register_llm_provider_dialect(
+        self,
+        dialect: LlmProviderDialect,  # Validated LlmProviderDialect subclass instance to register
+    ) -> None:  # Registers dialect on this gateway instance only
+        """Register a custom host-side ``LlmProviderDialect`` on this ``BrokerGateway`` instance."""
+        if not isinstance(dialect, LlmProviderDialect):
+            raise ValueError("dialect must be an instance of LlmProviderDialect")
+        slug = dialect.route_slug
+        if slug == "complete":  # pragma: no cover - guarded in LlmProviderDialect.__init__
+            raise ValueError("route_slug 'complete' is reserved for /llm/complete")
+        if slug in BUILTIN_LLM_ROUTE_SLUGS:
+            raise ValueError(f"cannot override built-in LLM provider dialect {slug!r}")
+        with self._lock:
+            if slug in self._llm_dialects:
+                raise ValueError(f"LLM provider dialect {slug!r} is already registered")
+            self._llm_dialects[slug] = dialect
+
+    def get_llm_provider_dialect(
+        self,
+        route_slug: str,  # Case-insensitive provider route slug (for example "openai", "gemini", "deepseek")
+    ) -> LlmProviderDialect | None:  # Registered LlmProviderDialect, or None when unknown
+        """Look up a registered ``LlmProviderDialect`` by ``route_slug`` on this gateway instance."""
+        clean = route_slug.strip().lower() if isinstance(route_slug, str) else ""
+        if not clean:
+            return None
+        with self._lock:
+            return self._llm_dialects.get(clean)
+
+    def list_llm_provider_dialects(self) -> dict[str, LlmProviderDialect]:  # Copy of registered slug -> dialect map
+        """Return a snapshot of all ``LlmProviderDialect`` instances registered on this gateway."""
+        with self._lock:
+            return dict(self._llm_dialects)
+
+    def _resolve_dialect_for_manifest(self, manifest: ModelManifest) -> LlmProviderDialect:
+        """Select the registered ``LlmProviderDialect`` matching ``manifest.provider`` and ``endpoint.kind``."""
+        prov = manifest.provider.strip().lower()
+        ep_kind = manifest.endpoint.kind.strip().lower()
+        with self._lock:
+            dialects = list(self._llm_dialects.values())
+        # Prefer exact route_slug match when provider/kind match.
+        for d in dialects:
+            if d.route_slug == prov and prov in d.provider_names and ep_kind in d.endpoint_kinds:
+                return d
+        # Next prefer operator-registered (non-builtin) dialects matching provider & kind.
+        for d in dialects:
+            if d.route_slug not in BUILTIN_LLM_ROUTE_SLUGS and prov in d.provider_names and ep_kind in d.endpoint_kinds:
+                return d
+        # Next match any built-in dialect accepting this provider & endpoint_kind (e.g. google -> gemini).
+        for d in dialects:
+            if prov in d.provider_names and ep_kind in d.endpoint_kinds:
+                return d
+        # Finally, allow openai_compatible endpoints without a bespoke dialect to use OpenAICompatibleDialect.
+        if ep_kind == "openai_compatible":
+            return OpenAICompatibleDialect(
+                route_slug="openai-compat",
+                provider_names=(prov,),
+                endpoint_kinds=("openai_compatible",),
+            )
+        raise McpGatewayError(
+            f"no registered LLM provider dialect matches provider {manifest.provider!r} "
+            f"and endpoint.kind {manifest.endpoint.kind!r}",
+            status_code=403,
+        )
 
     def register_builtin(
         self,
@@ -1283,6 +1161,8 @@ class BrokerGateway:
         allowed_model_manifests: Mapping[str, ModelManifest] | Sequence[ModelManifest] | None = None,
         llm_rate_limit_rpm: int = DEFAULT_LLM_RATE_LIMIT_RPM,  # Per-session LLM proxy RPM limit
         otlp_rate_limit_rpm: int = DEFAULT_OTLP_RATE_LIMIT_RPM,  # Per-session OTLP ingest RPM limit
+        rlm_default_model: str | None = None,  # Optional default model:// URI or pinned ID for /llm/complete
+        enforce_rlm_caps_on_passthrough: bool = False,  # Enforce RLM caps on raw /llm/<provider>/* routes too
     ) -> BrokerGatewaySession:  # Registered session containing only policy-permitted servers and LLM manifests
         """Register a run session whose namespace exposes only authorized MCP servers."""
         eff_prov = provenance or ProvenanceContext(parent_run=ctx.run_id)
@@ -1380,6 +1260,8 @@ class BrokerGateway:
             allowed_model_manifests=model_map,
             llm_rate_limit_rpm=llm_rate_limit_rpm,
             otlp_rate_limit_rpm=otlp_rate_limit_rpm,
+            rlm_default_model=rlm_default_model,
+            enforce_rlm_caps_on_passthrough=enforce_rlm_caps_on_passthrough,
         )
         with self._lock:
             self._sessions[execution_id] = session
@@ -1427,17 +1309,23 @@ class BrokerGateway:
         headers: Any,  # Request headers mapping, HTTPMessage (with get_all), or (name, value) pairs
         *,
         allow_api_key: bool = False,  # Also accept x-api-key header for Anthropic SDK requests
+        allowed_auth_schemes: Sequence[str] | None = None,  # Optional dialect auth schemes (x-api-key, x-goog-api-key)
     ) -> BrokerGatewaySession:  # Authenticated session; raises McpGatewayError(401) on failure
-        """Validate the per-run session token from Authorization Bearer (or x-api-key) in constant time."""
+        """Validate the per-run session token from Authorization Bearer (or dialect API key header) in constant time."""
         with self._lock:
             session = self._sessions.get(execution_id)
         if session is None or session.closed:
             raise McpGatewayError("unauthorized broker session", status_code=401, rpc_code=-32001)
+        schemes = {s.strip().lower() for s in (allowed_auth_schemes or ()) if isinstance(s, str)}
+        accept_x_api_key = allow_api_key or ("x-api-key" in schemes)
+        accept_x_goog_key = "x-goog-api-key" in schemes
         auth_vals: list[str] = []
         api_key_vals: list[str] = []
+        goog_key_vals: list[str] = []
         if hasattr(headers, "get_all"):
             auth_vals = [v for v in (headers.get_all("Authorization") or []) if isinstance(v, str)]
             api_key_vals = [v for v in (headers.get_all("x-api-key") or []) if isinstance(v, str)]
+            goog_key_vals = [v for v in (headers.get_all("x-goog-api-key") or []) if isinstance(v, str)]
         elif isinstance(headers, Mapping):
             for k, v in headers.items():
                 if not isinstance(k, str) or not isinstance(v, str):
@@ -1447,6 +1335,8 @@ class BrokerGateway:
                     auth_vals.append(v)
                 elif kl == "x-api-key":
                     api_key_vals.append(v)
+                elif kl == "x-goog-api-key":
+                    goog_key_vals.append(v)
         else:
             for k, v in headers:
                 if not isinstance(k, str) or not isinstance(v, str):
@@ -1456,7 +1346,13 @@ class BrokerGateway:
                     auth_vals.append(v)
                 elif kl == "x-api-key":
                     api_key_vals.append(v)
-        if len(auth_vals) > 1 or (allow_api_key and len(api_key_vals) > 1):
+                elif kl == "x-goog-api-key":
+                    goog_key_vals.append(v)
+        if (
+            len(auth_vals) > 1
+            or (accept_x_api_key and len(api_key_vals) > 1)
+            or (accept_x_goog_key and len(goog_key_vals) > 1)
+        ):
             raise McpGatewayError("duplicate authentication headers are not allowed", status_code=401, rpc_code=-32001)
         candidates: list[str] = []
         if auth_vals:
@@ -1465,11 +1361,16 @@ class BrokerGateway:
             if not raw_auth or not sep or scheme.lower() != "bearer" or not tok.strip():
                 raise McpGatewayError("invalid broker bearer token", status_code=401, rpc_code=-32001)
             candidates.append(tok.strip())
-        if allow_api_key and api_key_vals:
+        if accept_x_api_key and api_key_vals:
             raw_key = api_key_vals[0].strip()
             if not raw_key:
                 raise McpGatewayError("invalid broker bearer token", status_code=401, rpc_code=-32001)
             candidates.append(raw_key)
+        if accept_x_goog_key and goog_key_vals:
+            raw_gkey = goog_key_vals[0].strip()
+            if not raw_gkey:
+                raise McpGatewayError("invalid broker bearer token", status_code=401, rpc_code=-32001)
+            candidates.append(raw_gkey)
         if not candidates:
             raise McpGatewayError("unauthorized broker session", status_code=401, rpc_code=-32001)
         expected = session.bearer_token.encode("utf-8")
@@ -1935,6 +1836,82 @@ class BrokerGateway:
             visible.extend(srv_visible)
         return visible
 
+    def snapshot_tools_index(
+        self,
+        session: BrokerGatewaySession,  # Registered run session
+        *,
+        query_remote: bool = False,  # When True, also query remote HTTP MCP servers via tools/list
+    ) -> dict[str, Any]:  # Safe host-side tool catalog snapshot for /tools/index.json (no URLs or secrets)
+        """Build a policy-filtered tool index snapshot for ``/tools/index.json`` without charging ``rate_limit_rpm``."""
+        if session.closed:
+            raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
+        servers_out: list[dict[str, Any]] = []
+        tools_out: list[dict[str, Any]] = []
+        for server_uri, manifest in session.servers.items():
+            servers_out.append(
+                {
+                    "server": manifest.name,
+                    "server_uri": server_uri,
+                    "description": manifest.description,
+                    "read_only": manifest.policy.read_only,
+                }
+            )
+            raw_tools: list[dict[str, Any]] = []
+            if manifest.kind == "builtin_mcp":
+                handler = self._get_builtin(manifest.builtin or "")
+                if handler is not None:
+                    with contextlib.suppress(McpGatewayError):
+                        raw_tools = handler.list_tools(session, manifest)
+            elif manifest.effective_url is not None:
+                if query_remote:
+                    auth_uri = session.server_auth_uris.get(server_uri, server_uri)
+                    mode = "retrieval" if manifest.policy.read_only else "api"
+                    grant = session.broker.authorize_mcp(
+                        session.ctx, auth_uri, mode=mode, tool_name=None, purpose="tools_index_snapshot"
+                    )
+                    if grant.granted:
+                        try:
+                            headers, cleanup = self._build_upstream_headers(session, manifest, grant_id=grant.id)
+                            try:
+                                rpc_res = self._call_upstream_http(
+                                    manifest.effective_url,
+                                    headers,
+                                    {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+                                    min(5.0, float(manifest.policy.timeout_seconds)),
+                                    manifest.policy.max_response_bytes,
+                                )
+                                if isinstance(rpc_res.get("tools"), list):
+                                    raw_tools = rpc_res["tools"]
+                            finally:
+                                cleanup()
+                        except McpGatewayError:
+                            raw_tools = [{"name": t, "description": ""} for t in manifest.policy.allowed_tools]
+                else:
+                    raw_tools = [{"name": t, "description": ""} for t in manifest.policy.allowed_tools]
+            elif manifest.signature is not None:
+                raw_tools = [{"name": manifest.signature.tool_name, "description": manifest.description}]
+            for tool in raw_tools:
+                if not isinstance(tool, dict):
+                    continue
+                tname = str(tool.get("name") or "")
+                if not tname or tname != tname.strip() or any(ord(ch) <= 32 or ord(ch) == 127 for ch in tname):
+                    continue
+                if self._tool_visible(session, manifest, tname):
+                    entry: dict[str, Any] = {
+                        "server": manifest.name,
+                        "server_uri": server_uri,
+                        "name": tname,
+                        "description": str(tool.get("description") or ""),
+                    }
+                    if isinstance(tool.get("inputSchema"), dict):
+                        entry["inputSchema"] = tool["inputSchema"]
+                    tools_out.append(entry)
+        return {
+            "schema_version": 1,
+            "servers": servers_out,
+            "tools": tools_out,
+        }
+
     def call_tool(
         self,
         session: BrokerGatewaySession,  # Authenticated run session
@@ -1942,10 +1919,12 @@ class BrokerGateway:
         tool_name: str,  # Tool name or "<server>/<tool>" qualified identifier
         arguments: Mapping[str, Any] | None = None,  # Tool argument mapping
         server: str | None = None,  # Optional explicit server name or mcp:// URI
+        stamp_code_turn: bool = True,  # Stamp active host code_turn_id onto observed tool_called events
     ) -> dict[str, Any]:  # Tool result dictionary after caps and observed evidence logging
         """Authorize, rate-limit, execute, cap, and record one observed MCP tool call."""
         if session.closed:
             raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
+        code_turn_id = session.get_active_code_turn() if stamp_code_turn else None
         server_uri, manifest, clean_tool = self._resolve_server(session, server, tool_name)
         if (
             not clean_tool
@@ -1980,20 +1959,23 @@ class BrokerGateway:
         )
 
         if not session.check_rate_limit(server_uri, manifest.policy.rate_limit_rpm):
+            rl_data: dict[str, Any] = {
+                "server_uri": server_uri,
+                "server_name": manifest.name,
+                "tool": clean_tool,
+                "grant_id": grant.id,
+                "args_sha256": args_sha,
+                "ok": False,
+                "error": "rate_limit_exceeded",
+            }
+            if code_turn_id is not None:
+                rl_data["code_turn_id"] = code_turn_id
             self._emit_observed(
                 session,
                 "tool_called",
                 f"mcp:{manifest.name}",
                 refs=refs,
-                data={
-                    "server_uri": server_uri,
-                    "server_name": manifest.name,
-                    "tool": clean_tool,
-                    "grant_id": grant.id,
-                    "args_sha256": args_sha,
-                    "ok": False,
-                    "error": "rate_limit_exceeded",
-                },
+                data=rl_data,
             )
             raise McpGatewayError(
                 f"rate limit ({manifest.policy.rate_limit_rpm} rpm) exceeded for {manifest.name!r}",
@@ -2053,43 +2035,49 @@ class BrokerGateway:
                 )
         except McpGatewayError as exc:
             latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+            err_data: dict[str, Any] = {
+                "server_uri": server_uri,
+                "server_name": manifest.name,
+                "tool": clean_tool,
+                "grant_id": grant.id,
+                "args_sha256": args_sha,
+                "latency_ms": latency_ms,
+                "ok": False,
+                "error": str(exc),
+            }
+            if code_turn_id is not None:
+                err_data["code_turn_id"] = code_turn_id
             with contextlib.suppress(McpGatewayError):
                 self._emit_observed(
                     session,
                     "tool_called",
                     f"mcp:{manifest.name}",
                     refs=refs,
-                    data={
-                        "server_uri": server_uri,
-                        "server_name": manifest.name,
-                        "tool": clean_tool,
-                        "grant_id": grant.id,
-                        "args_sha256": args_sha,
-                        "latency_ms": latency_ms,
-                        "ok": False,
-                        "error": str(exc),
-                    },
+                    data=err_data,
                     payload={"arguments": args_dict, "error": str(exc)},
                 )
             raise
 
         latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+        ok_data: dict[str, Any] = {
+            "server_uri": server_uri,
+            "server_name": manifest.name,
+            "tool": clean_tool,
+            "grant_id": grant.id,
+            "args_sha256": args_sha,
+            "response_sha256": hashlib.sha256(encoded).hexdigest(),
+            "response_bytes": len(encoded),
+            "latency_ms": latency_ms,
+            "ok": True,
+        }
+        if code_turn_id is not None:
+            ok_data["code_turn_id"] = code_turn_id
         self._emit_observed(
             session,
             "tool_called",
             f"mcp:{manifest.name}",
             refs=refs,
-            data={
-                "server_uri": server_uri,
-                "server_name": manifest.name,
-                "tool": clean_tool,
-                "grant_id": grant.id,
-                "args_sha256": args_sha,
-                "response_sha256": hashlib.sha256(encoded).hexdigest(),
-                "response_bytes": len(encoded),
-                "latency_ms": latency_ms,
-                "ok": True,
-            },
+            data=ok_data,
             payload={"arguments": args_dict, "result": capped},
         )
         return capped
@@ -2157,24 +2145,327 @@ class BrokerGateway:
             return None
         return val
 
+    def _lease_llm_secret(self, session: BrokerGatewaySession, manifest: ModelManifest) -> tuple[Any, str | None]:
+        """Lease an upstream LLM API key from ``session.secrets_manager`` when ``credential_ref`` is configured."""
+        cred_ref = manifest.endpoint.credential_ref
+        if not cred_ref:
+            return None, None
+        if session.secrets_manager is None:
+            raise McpGatewayError(
+                f"model {manifest.pinned_model_id!r} requires credential_ref but no SecretsManager is configured",
+                status_code=500,
+            )
+        try:
+            ttl = max(60, int(self.llm_request_timeout) + 30)
+            lease = session.secrets_manager.resolve(cred_ref, target_env="LLM_PROXY_API_KEY", ttl_seconds=ttl)
+        except SecretError:
+            raise McpGatewayError(
+                f"failed to resolve LLM credential for {manifest.pinned_model_id!r}", status_code=502
+            ) from None
+        try:
+            secret_val = lease.env_vars.get("LLM_PROXY_API_KEY")
+            if secret_val is None and lease.env_vars:
+                secret_val = next(iter(lease.env_vars.values()))
+            if secret_val is None and lease.mount_paths:
+                auth_host_path = Path(lease.mount_paths[0][0])
+                auth_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                try:
+                    auth_fd = os.open(str(auth_host_path), auth_flags)
+                except OSError:
+                    raise McpGatewayError(
+                        f"credential lease file for {manifest.pinned_model_id!r} cannot be opened safely",
+                        status_code=502,
+                    ) from None
+                try:
+                    auth_st = os.fstat(auth_fd)
+                    if not stat.S_ISREG(auth_st.st_mode) or auth_st.st_size > 65_536:
+                        raise McpGatewayError(
+                            f"credential lease file for {manifest.pinned_model_id!r} is not a bounded regular file",
+                            status_code=502,
+                        )
+                    auth_chunks: list[bytes] = []
+                    auth_total = 0
+                    while True:
+                        auth_piece = os.read(auth_fd, 4096)
+                        if not auth_piece:
+                            break
+                        auth_total += len(auth_piece)
+                        if auth_total > 65_536:
+                            raise McpGatewayError(
+                                f"credential lease file for {manifest.pinned_model_id!r} exceeds size limit",
+                                status_code=502,
+                            )
+                        auth_chunks.append(auth_piece)
+                    secret_val = b"".join(auth_chunks).decode("utf-8").strip()
+                finally:
+                    os.close(auth_fd)
+            if not secret_val:
+                raise McpGatewayError(
+                    f"credential lease for {manifest.pinned_model_id!r} yielded no secret value", status_code=502
+                )
+            if any(ch in secret_val for ch in ("\r", "\n", "\x00")):
+                raise McpGatewayError(
+                    f"credential lease for {manifest.pinned_model_id!r} contains forbidden header characters",
+                    status_code=502,
+                )
+        except Exception:
+            with contextlib.suppress(Exception):
+                session.secrets_manager.revoke(lease)
+            raise
+        return lease, secret_val
+
+    def _resolve_authorized_manifest(
+        self,
+        session: BrokerGatewaySession,
+        req_model: str,
+        *,
+        check_rlm: bool,
+    ) -> tuple[ModelManifest, tuple[str, ...]]:
+        """Look up ``req_model`` in ``session.allowed_model_manifests`` and enforce layered ``ProfilePolicy``."""
+        manifest = session.allowed_model_manifests.get(req_model)
+        if manifest is None and "?" not in req_model:
+            manifest = session.allowed_model_manifests.get(req_model.rstrip("/"))
+        if manifest is None:
+            raise McpGatewayError(f"model {req_model!r} is not authorized in this session", status_code=403)
+        if manifest.allowed_envs and session.ctx.env not in manifest.allowed_envs:
+            raise McpGatewayError(
+                f"model {manifest.pinned_model_id!r} is not permitted in env {session.ctx.env!r}",
+                status_code=403,
+            )
+        profiles = tuple(session.broker.effective_profiles())
+        for pol in profiles:
+            if not pol.llm_proxy_enabled:
+                raise McpGatewayError("profile policy disables Host LLM Egress Proxy", status_code=403)
+            checker = pol.check_rlm_model if check_rlm else pol.check_model
+            try:
+                checker(
+                    manifest.uri or manifest.pinned_model_id,
+                    resolved_model_id=manifest.pinned_model_id,
+                    pinned_model_uri=manifest.pinned_uri or None,
+                    extra_model_ids=(
+                        f"{manifest.provider}/{manifest.pinned_model_id}",
+                        f"{manifest.provider}:{manifest.pinned_model_id}",
+                        manifest.backend_model_id(manifest.backend),
+                    ),
+                )
+            except ProveviError as exc:
+                raise McpGatewayError(str(exc), status_code=403) from None
+        allowed_priv_hosts: tuple[str, ...] = ()
+        if profiles:
+            common_hosts: set[str] | None = None
+            for pol in profiles:
+                pol_hosts = {h.strip().lower().rstrip(".") for h in pol.llm_proxy_allowed_hosts if h.strip()}
+                common_hosts = pol_hosts if common_hosts is None else (common_hosts & pol_hosts)
+            allowed_priv_hosts = tuple(sorted(common_hosts or ()))
+        return manifest, allowed_priv_hosts
+
+    @staticmethod
+    def _lookup_manifest_prices(manifest: ModelManifest) -> dict[str, float] | None:
+        """Resolve offline per-1M-token USD prices for ``manifest`` without network calls."""
+        custom_prices = manifest.custom_price_table(manifest.backend)
+        for cand in (manifest.pinned_model_id, manifest.backend_model_id(manifest.backend), manifest.uri):
+            if not cand:
+                continue
+            found = lookup_model_prices(cand, custom_prices=custom_prices or None)
+            if found is not None:
+                return found
+        return None
+
+    @staticmethod
+    def _estimate_usage_cost(
+        manifest: ModelManifest,
+        usage: LlmUsage,
+    ) -> tuple[float | None, float | None]:
+        """Compute ``(cost_usd, saved_cache_cost_usd)`` from normalized ``usage``."""
+        eff_out = (
+            max(usage.output_tokens or 0, usage.reasoning_tokens or 0)
+            if (usage.output_tokens is not None or usage.reasoning_tokens is not None)
+            else None
+        )
+        if usage.input_tokens is None and eff_out is None:
+            return None, None
+        custom_prices = manifest.custom_price_table(manifest.backend)
+        est = estimate_call_cost(
+            manifest.pinned_model_id,
+            input_tokens=usage.input_tokens or 0,
+            output_tokens=eff_out or 0,
+            cached_tokens=usage.cached_tokens or 0,
+            reasoning_tokens=usage.reasoning_tokens or 0,
+            cache_write_tokens=usage.cache_creation_tokens or 0,
+            custom_prices=custom_prices or None,
+        )
+        cost_usd: float | None = None
+        saved_cache_cost_usd: float | None = None
+        if isinstance(est, Mapping):
+            raw_cost = est.get("cost_usd")
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and math.isfinite(raw_cost):
+                cost_usd = float(raw_cost)
+            raw_saved = est.get("saved_cache_cost_usd")
+            if isinstance(raw_saved, (int, float)) and not isinstance(raw_saved, bool) and math.isfinite(raw_saved):
+                saved_cache_cost_usd = float(raw_saved)
+        return cost_usd, saved_cache_cost_usd
+
+    def _reserve_rlm_budget(
+        self,
+        session: BrokerGatewaySession,
+        manifest: ModelManifest,
+        dialect: LlmProviderDialect,
+        matched_path: str,
+        outbound_obj: dict[str, Any],
+    ) -> tuple[str | None, int, int, float, dict[str, float] | None]:
+        """Atomically acquire concurrency slot, reserve call/token/USD budget, and clamp outbound limits."""
+        if not session._rlm_sem.acquire(blocking=False):
+            raise McpGatewayError(f"RLM max concurrency ({session._rlm_max_concurrency}) exceeded", status_code=429)
+        try:
+            budget_active = session._rlm_max_total_tokens is not None or session._rlm_max_cost_usd is not None
+            reserved_in = 0
+            reserved_out = 0
+            reserved_cost = 0.0
+            prices: dict[str, float] | None = None
+            raw_max_out = manifest.limits.get("max_output_tokens")
+            man_max_out = (
+                raw_max_out
+                if (isinstance(raw_max_out, int) and not isinstance(raw_max_out, bool) and raw_max_out > 0)
+                else None
+            )
+            if budget_active:
+                try:
+                    reserved_out = dialect.inspect_and_clamp_limits(
+                        matched_path,
+                        outbound_obj,
+                        default_cap=_DEFAULT_RLM_OUTPUT_CAP,
+                        manifest_max_output=man_max_out,
+                    )
+                except ProvrunError as exc:
+                    raise McpGatewayError(str(exc), status_code=400) from None
+                probe_bytes = json.dumps(outbound_obj, allow_nan=False, ensure_ascii=False).encode("utf-8")
+                reserved_in = max(1, len(probe_bytes))
+                if session._rlm_max_cost_usd is not None:
+                    prices = self._lookup_manifest_prices(manifest)
+                    if prices is None:
+                        raise McpGatewayError(
+                            f"model {manifest.pinned_model_id!r} has no offline pricing and cannot run "
+                            "under execution.rlm_max_cost_usd",
+                            status_code=403,
+                        )
+                    max_in_rate = max(prices["input"], prices.get("cache_write", prices["input"]))
+                    max_out_rate = max(prices["output"], prices.get("reasoning", prices["output"]))
+                    reserved_cost = ((reserved_in * max_in_rate) + (reserved_out * max_out_rate)) / 1_000_000.0
+            with session._budget_lock:
+                code_turn_id = session._active_code_turn_id
+                if session._rlm_calls_used + 1 > session._rlm_max_calls:
+                    raise McpGatewayError(f"RLM max calls ({session._rlm_max_calls}) exceeded", status_code=429)
+                if (
+                    session._rlm_max_total_tokens is not None
+                    and session._rlm_tokens_used + reserved_in + reserved_out > session._rlm_max_total_tokens
+                ):
+                    raise McpGatewayError(
+                        f"RLM max total tokens ({session._rlm_max_total_tokens}) exceeded", status_code=429
+                    )
+                if (
+                    session._rlm_max_cost_usd is not None
+                    and session._rlm_cost_used + reserved_cost > session._rlm_max_cost_usd
+                ):
+                    raise McpGatewayError(f"RLM max cost USD ({session._rlm_max_cost_usd}) exceeded", status_code=429)
+                session._rlm_calls_used += 1
+                session._rlm_tokens_used += reserved_in + reserved_out
+                session._rlm_cost_used += reserved_cost
+            return code_turn_id, reserved_in, reserved_out, reserved_cost, prices
+        except BaseException:
+            session._rlm_sem.release()
+            raise
+
+    @staticmethod
+    def _reconcile_rlm_budget(
+        session: BrokerGatewaySession,
+        manifest: ModelManifest,
+        usage: LlmUsage,
+        *,
+        reserved_in: int,
+        reserved_out: int,
+        reserved_cost: float,
+        prices: dict[str, float] | None,
+    ) -> None:
+        """Reconcile actual usage against worst-case reservation and release the concurrency slot."""
+        try:
+            eff_out = (
+                max(usage.output_tokens or 0, usage.reasoning_tokens or 0)
+                if (usage.output_tokens is not None or usage.reasoning_tokens is not None)
+                else None
+            )
+            final_in = usage.input_tokens if usage.input_tokens is not None else reserved_in
+            final_out = eff_out if eff_out is not None else reserved_out
+            final_cost = reserved_cost
+            if prices is not None:
+                max_in_rate = max(prices["input"], prices.get("cache_write", prices["input"]))
+                max_out_rate = max(prices["output"], prices.get("reasoning", prices["output"]))
+                custom_prices = manifest.custom_price_table(manifest.backend)
+                if usage.input_tokens is not None and eff_out is not None:
+                    est = estimate_call_cost(
+                        manifest.pinned_model_id,
+                        input_tokens=usage.input_tokens,
+                        output_tokens=eff_out,
+                        cached_tokens=usage.cached_tokens or 0,
+                        reasoning_tokens=usage.reasoning_tokens or 0,
+                        cache_write_tokens=usage.cache_creation_tokens or 0,
+                        custom_prices=custom_prices or None,
+                    )
+                    final_cost = float(est.get("cost_usd", reserved_cost))
+                else:
+                    if usage.input_tokens is not None:
+                        in_est = estimate_call_cost(
+                            manifest.pinned_model_id,
+                            input_tokens=usage.input_tokens,
+                            output_tokens=0,
+                            cached_tokens=usage.cached_tokens or 0,
+                            cache_write_tokens=usage.cache_creation_tokens or 0,
+                            custom_prices=custom_prices or None,
+                        )
+                        in_cost = float(in_est.get("cost_usd", (reserved_in * max_in_rate) / 1_000_000.0))
+                    else:
+                        in_cost = (reserved_in * max_in_rate) / 1_000_000.0
+                    if eff_out is not None:
+                        out_est = estimate_call_cost(
+                            manifest.pinned_model_id,
+                            input_tokens=0,
+                            output_tokens=eff_out,
+                            reasoning_tokens=usage.reasoning_tokens or 0,
+                            custom_prices=custom_prices or None,
+                        )
+                        out_cost = float(out_est.get("cost_usd", (reserved_out * max_out_rate) / 1_000_000.0))
+                    else:
+                        out_cost = (reserved_out * max_out_rate) / 1_000_000.0
+                    final_cost = in_cost + out_cost
+            with session._budget_lock:
+                session._rlm_tokens_used = max(
+                    0, session._rlm_tokens_used + (final_in + final_out) - (reserved_in + reserved_out)
+                )
+                session._rlm_cost_used = max(0.0, session._rlm_cost_used + final_cost - reserved_cost)
+        finally:
+            session._rlm_sem.release()
+
     def proxy_llm_request(
         self,
         session: BrokerGatewaySession,  # Authenticated per-run gateway session
-        provider_segment: str,  # URL provider segment (anthropic, openai, codex)
-        subpath: str,  # Allowlisted path suffix (/v1/messages, /v1/chat/completions, /v1/responses)
+        provider_segment: str,  # Registered provider route slug (anthropic, openai, codex, gemini, openrouter, ...)
+        subpath: str,  # Allowlisted path suffix (/v1/messages, /v1/chat/completions, /v1beta/models/..., ...)
         raw_body: bytes,  # Raw UTF-8 JSON request body bytes
         request_headers: Mapping[str, str],  # Incoming HTTP request headers from the sandbox
         *,
+        query: str = "",  # Validated raw query string (for example "alt=sse" on Gemini streaming routes)
         stream_start: Callable[[int, str], None] | None = None,  # Callback(status, content_type) for SSE start
         stream_chunk: Callable[[bytes], None] | None = None,  # Callback(chunk) for each SSE byte chunk
         stream_end: Callable[[], None] | None = None,  # Callback() invoked on clean non-truncated SSE EOF
     ) -> tuple[int, str, bytes] | None:  # (status, content_type, body) or None when streamed via callbacks
         """Authorize, substitute credentials, forward, and record one Host LLM Egress Proxy request."""
-        route_key = (provider_segment.strip().lower(), subpath)
-        mapped = _ALLOWED_LLM_ROUTES.get(route_key)
-        if mapped is None:
+        dialect = self.get_llm_provider_dialect(provider_segment)
+        if dialect is None:
             raise McpGatewayError(f"LLM proxy path {provider_segment}{subpath} is not allowed", status_code=403)
-        expected_provider, upstream_path = mapped
+        matched = dialect.match_path(subpath, query)
+        if matched is None:
+            q_disp = f"?{query}" if query else ""
+            raise McpGatewayError(f"LLM proxy path {provider_segment}{subpath}{q_disp} is not allowed", status_code=403)
+        matched_path, path_params = matched
 
         if not session.check_rate_limit("llm", session.llm_rate_limit_rpm):
             raise McpGatewayError("LLM proxy rate limit exceeded", status_code=429)
@@ -2195,69 +2486,50 @@ class BrokerGateway:
             ) from None
         if not isinstance(body_obj, dict):
             raise McpGatewayError("LLM request body must be a JSON object", status_code=400)
+        exact_keys = dialect.exact_case_keys()
         for top_key in body_obj:
-            if top_key.casefold() in ("model", "stream") and top_key != top_key.casefold():
+            req_exact = exact_keys.get(top_key.casefold())
+            if req_exact is not None and top_key != req_exact:
                 raise McpGatewayError(
-                    f"LLM request top-level key {top_key!r} must use exact lowercase {top_key.casefold()!r}",
+                    f"LLM request top-level key {top_key!r} must use exact {req_exact!r}",
                     status_code=400,
                 )
 
-        raw_model = body_obj.get("model")
-        if not isinstance(raw_model, str) or not raw_model.strip():
-            raise McpGatewayError("LLM request requires a non-empty string 'model' field", status_code=400)
-        req_model = raw_model.strip()
+        try:
+            req_model = dialect.extract_model(matched_path, body_obj, path_params)
+        except ProvrunError as exc:
+            raise McpGatewayError(str(exc), status_code=400) from None
 
-        manifest = session.allowed_model_manifests.get(req_model)
-        if manifest is None and "?" not in req_model:
-            clean_req = req_model.rstrip("/")
-            manifest = session.allowed_model_manifests.get(clean_req)
-        if manifest is None:
-            raise McpGatewayError(f"model {req_model!r} is not authorized in this session", status_code=403)
-        if manifest.provider != expected_provider:
+        manifest, allowed_priv_hosts = self._resolve_authorized_manifest(
+            session, req_model, check_rlm=session.enforce_rlm_caps_on_passthrough
+        )
+        if manifest.provider.strip().lower() not in dialect.provider_names:
             raise McpGatewayError(
                 f"model {manifest.pinned_model_id!r} provider {manifest.provider!r} "
                 f"does not match route {provider_segment!r}",
                 status_code=403,
             )
-        if manifest.allowed_envs and session.ctx.env not in manifest.allowed_envs:
+        if manifest.endpoint.kind.strip().lower() not in dialect.endpoint_kinds:
             raise McpGatewayError(
-                f"model {manifest.pinned_model_id!r} is not permitted in env {session.ctx.env!r}",
+                f"model {manifest.pinned_model_id!r} endpoint.kind {manifest.endpoint.kind!r} "
+                f"is not permitted on route {provider_segment!r}",
+                status_code=403,
+            )
+        if dialect.auth_scheme == "none" and manifest.endpoint.credential_ref is not None:
+            raise McpGatewayError(
+                f"provider dialect {dialect.route_slug!r} uses auth_scheme='none' and forbids credential_ref",
                 status_code=403,
             )
 
-        profiles = tuple(session.broker.effective_profiles())
-        for pol in profiles:
-            if not pol.llm_proxy_enabled:
-                raise McpGatewayError("profile policy disables Host LLM Egress Proxy", status_code=403)
-            try:
-                pol.check_model(
-                    manifest.uri or manifest.pinned_model_id,
-                    resolved_model_id=manifest.pinned_model_id,
-                    pinned_model_uri=manifest.pinned_uri or None,
-                    extra_model_ids=(
-                        f"{manifest.provider}/{manifest.pinned_model_id}",
-                        f"{manifest.provider}:{manifest.pinned_model_id}",
-                        manifest.backend_model_id(manifest.backend),
-                    ),
-                )
-            except ProveviError as exc:
-                raise McpGatewayError(str(exc), status_code=403) from None
-
-        allowed_priv_hosts: tuple[str, ...] = ()
-        if profiles:
-            common_hosts: set[str] | None = None
-            for pol in profiles:
-                pol_hosts = {h.strip().lower().rstrip(".") for h in pol.llm_proxy_allowed_hosts if h.strip()}
-                common_hosts = pol_hosts if common_hosts is None else (common_hosts & pol_hosts)
-            allowed_priv_hosts = tuple(sorted(common_hosts or ()))
-
+        concrete_path = dialect.prepare_outbound_path(matched_path, manifest.pinned_model_id)
         if manifest.endpoint.base_url:
-            upstream_url = _normalize_llm_upstream_url(manifest.endpoint.base_url, upstream_path)
-        elif manifest.endpoint.kind == "direct" and expected_provider in _DIRECT_LLM_PROVIDER_BASE_URLS:
-            upstream_url = _normalize_llm_upstream_url(_DIRECT_LLM_PROVIDER_BASE_URLS[expected_provider], upstream_path)
+            upstream_url = _normalize_llm_upstream_url(manifest.endpoint.base_url, concrete_path)
+        elif manifest.endpoint.kind == "direct" and dialect.default_base_url is not None:
+            upstream_url = _normalize_llm_upstream_url(dialect.default_base_url, concrete_path)
         else:
             raise McpGatewayError(
-                f"model {manifest.pinned_model_id!r} endpoint has no base_url and is not a supported direct provider",
+                f"model {manifest.pinned_model_id!r} endpoint has no base_url and dialect {dialect.route_slug!r} "
+                "has no default_base_url",
                 status_code=403,
             )
 
@@ -2271,124 +2543,70 @@ class BrokerGateway:
         up_host = (parsed_up.hostname or "").lower().rstrip(".")
         up_port = parsed_up.port if parsed_up.port is not None else (443 if up_scheme == "https" else 80)
         up_target_path = parsed_up.path or "/"
+        if parsed_up.query:
+            up_target_path = f"{up_target_path}?{parsed_up.query}"
 
-        outbound_obj = dict(body_obj)
-        outbound_obj["model"] = manifest.pinned_model_id
-        outbound_body = json.dumps(outbound_obj, allow_nan=False, ensure_ascii=False).encode("utf-8")
-        req_sha256 = hashlib.sha256(outbound_body).hexdigest()
+        outbound_obj = dialect.prepare_outbound_body(matched_path, body_obj, manifest.pinned_model_id)
 
-        cred_ref = manifest.endpoint.credential_ref
+        usage = LlmUsage()
         lease: Any = None
         secret_val: str | None = None
-        if cred_ref:
-            if session.secrets_manager is None:
-                raise McpGatewayError(
-                    f"model {manifest.pinned_model_id!r} requires credential_ref but no SecretsManager is configured",
-                    status_code=500,
-                )
-            try:
-                ttl = max(60, int(self.llm_request_timeout) + 30)
-                lease = session.secrets_manager.resolve(cred_ref, target_env="LLM_PROXY_API_KEY", ttl_seconds=ttl)
-            except SecretError:
-                raise McpGatewayError(
-                    f"failed to resolve LLM credential for {manifest.pinned_model_id!r}", status_code=502
-                ) from None
-            try:
-                secret_val = lease.env_vars.get("LLM_PROXY_API_KEY")
-                if secret_val is None and lease.env_vars:
-                    secret_val = next(iter(lease.env_vars.values()))
-                if secret_val is None and lease.mount_paths:
-                    auth_host_path = Path(lease.mount_paths[0][0])
-                    auth_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                    try:
-                        auth_fd = os.open(str(auth_host_path), auth_flags)
-                    except OSError:
-                        raise McpGatewayError(
-                            f"credential lease file for {manifest.pinned_model_id!r} cannot be opened safely",
-                            status_code=502,
-                        ) from None
-                    try:
-                        auth_st = os.fstat(auth_fd)
-                        if not stat.S_ISREG(auth_st.st_mode) or auth_st.st_size > 65_536:
-                            raise McpGatewayError(
-                                f"credential lease file for {manifest.pinned_model_id!r} is not a bounded regular file",
-                                status_code=502,
-                            )
-                        auth_chunks: list[bytes] = []
-                        auth_total = 0
-                        while True:
-                            auth_piece = os.read(auth_fd, 4096)
-                            if not auth_piece:
-                                break
-                            auth_total += len(auth_piece)
-                            if auth_total > 65_536:
-                                raise McpGatewayError(
-                                    f"credential lease file for {manifest.pinned_model_id!r} exceeds size limit",
-                                    status_code=502,
-                                )
-                            auth_chunks.append(auth_piece)
-                        secret_val = b"".join(auth_chunks).decode("utf-8").strip()
-                    finally:
-                        os.close(auth_fd)
-                if not secret_val:
-                    raise McpGatewayError(
-                        f"credential lease for {manifest.pinned_model_id!r} yielded no secret value", status_code=502
-                    )
-                if any(ch in secret_val for ch in ("\r", "\n", "\x00")):
-                    raise McpGatewayError(
-                        f"credential lease for {manifest.pinned_model_id!r} contains forbidden header characters",
-                        status_code=502,
-                    )
-            except Exception:
-                with contextlib.suppress(Exception):
-                    session.secrets_manager.revoke(lease)
-                raise
-
-        default_port = 443 if up_scheme == "https" else 80
-        host_header = f"[{up_host}]" if ":" in up_host else up_host
-        if up_port != default_port:
-            host_header = f"{host_header}:{up_port}"
-
-        lower_in_hdrs = {k.lower(): v for k, v in request_headers.items()}
-        out_headers: dict[str, str] = {
-            "Host": host_header,
-            "Content-Type": "application/json",
-            "Accept-Encoding": "identity",
-            "Connection": "close",
-        }
-        if expected_provider == "anthropic":
-            av = self._safe_header_val(lower_in_hdrs.get("anthropic-version")) or "2023-06-01"
-            out_headers["anthropic-version"] = av
-            ab = self._safe_header_val(lower_in_hdrs.get("anthropic-beta"))
-            if ab is not None:
-                out_headers["anthropic-beta"] = ab
-            if secret_val is not None:
-                out_headers["x-api-key"] = secret_val
-        else:
-            if secret_val is not None:
-                out_headers["Authorization"] = f"Bearer {secret_val}"
-
-        want_stream = bool(body_obj.get("stream") is True)
-        tier = _effective_telemetry_level(session.ctx)
-        t0 = time.monotonic()
         conn: http.client.HTTPConnection | None = None
+        sse_acc: SseUsageAccumulator | None = None
+        outbound_body = b""
+        req_sha256 = ""
+        want_stream = False
+        tier = "usage"
+        t0 = time.monotonic()
         status_code: int = 502
-        in_tokens: int | None = None
-        out_tokens: int | None = None
-        cached_tokens: int | None = None
-        finish_reason: str | None = None
-        tool_call_ids: list[str] = []
         resp_hasher = hashlib.sha256()
         truncated = False
         disconnected = False
-        is_stream = want_stream
+        is_stream = False
         captured_body_chunks: list[bytes] = []
         captured_body_bytes = 0
         _max_capture_body = 256 * 1024
         error_text: str | None = None
-        sse_acc: _SseUsageAccumulator | None = None
+
+        rlm_reserved = False
+        code_turn_id = session.get_active_code_turn()
+        reserved_in = 0
+        reserved_out = 0
+        reserved_cost = 0.0
+        rlm_prices: dict[str, float] | None = None
+        if session.enforce_rlm_caps_on_passthrough:
+            code_turn_id, reserved_in, reserved_out, reserved_cost, rlm_prices = self._reserve_rlm_budget(
+                session, manifest, dialect, matched_path, outbound_obj
+            )
+            rlm_reserved = True
 
         try:
+            outbound_body = json.dumps(outbound_obj, allow_nan=False, ensure_ascii=False).encode("utf-8")
+            req_sha256 = hashlib.sha256(outbound_body).hexdigest()
+            want_stream = dialect.is_stream_request(matched_path, body_obj)
+            is_stream = want_stream
+            tier = _effective_telemetry_level(session.ctx)
+            lease, secret_val = self._lease_llm_secret(session, manifest)
+            default_port = 443 if up_scheme == "https" else 80
+            host_header = f"[{up_host}]" if ":" in up_host else up_host
+            if up_port != default_port:
+                host_header = f"{host_header}:{up_port}"
+
+            lower_in_hdrs = {k.lower(): v for k, v in request_headers.items()}
+            out_headers: dict[str, str] = {
+                "Host": host_header,
+                "Content-Type": "application/json",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            }
+            out_headers.update(
+                dialect.build_outbound_headers(
+                    secret_val=secret_val,
+                    lower_in_headers=lower_in_hdrs,
+                    safe_header_fn=self._safe_header_val,
+                )
+            )
+
             if up_scheme == "https":
                 conn = _PinnedHTTPSConnection(up_host, up_port, pinned_ips=pinned_ips, timeout=self.llm_request_timeout)
             else:
@@ -2422,7 +2640,7 @@ class BrokerGateway:
 
             is_stream = want_stream or resp_ct_base == "text/event-stream"
             if is_stream:
-                sse_acc = _SseUsageAccumulator(expected_provider)
+                sse_acc = dialect.make_sse_accumulator()
                 out_ct = "text/event-stream; charset=utf-8" if resp_ct_base == "text/event-stream" else resp_ct_raw
                 if stream_start is not None:
                     try:
@@ -2475,7 +2693,6 @@ class BrokerGateway:
                     return None
                 return status_code, out_ct, b"".join(captured_body_chunks)
 
-            # Non-streaming JSON response
             json_chunks: list[bytes] = []
             total_read = 0
             while True:
@@ -2503,11 +2720,11 @@ class BrokerGateway:
                 parsed_resp = json.loads(raw_resp.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
                 parsed_resp = None
-            in_tokens, out_tokens, cached_tokens, finish_reason, tool_call_ids = _extract_json_llm_usage(
-                expected_provider, parsed_resp
-            )
+            usage = dialect.parse_json_usage(parsed_resp)
             return status_code, "application/json", raw_resp
-        except McpGatewayError:
+        except McpGatewayError as exc:
+            if error_text is None:
+                error_text = str(exc)
             raise
         except (http.client.HTTPException, OSError, ssl.SSLError, ValueError) as exc:
             status_code = 502
@@ -2522,48 +2739,31 @@ class BrokerGateway:
                     session.secrets_manager.revoke(lease)
             if sse_acc is not None:
                 sse_acc.finish()
-                in_tokens = sse_acc.input_tokens
-                if (
-                    expected_provider == "anthropic"
-                    and sse_acc.cache_creation_tokens is not None
-                    and sse_acc.cache_creation_tokens > 0
-                ):
-                    in_tokens = (in_tokens or 0) + sse_acc.cache_creation_tokens
-                out_tokens = sse_acc.output_tokens
-                cached_tokens = sse_acc.cached_tokens
-                finish_reason = sse_acc.finish_reason
-                tool_call_ids = sse_acc.tool_call_ids
-            # Anthropic usage.input_tokens excludes cache_read_input_tokens; normalize to total input_tokens
-            # so estimate_call_cost() and SqliteStore.model_usage() stay consistent with OpenAI/LiteLLM.
-            if expected_provider == "anthropic" and cached_tokens is not None and cached_tokens > 0:
-                in_tokens = (in_tokens or 0) + cached_tokens
-            latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
-            cost_usd: float | None = None
-            saved_cache_cost_usd: float | None = None
-            if in_tokens is not None or out_tokens is not None:
-                custom_prices = manifest.custom_price_table(manifest.backend)
-                est = estimate_call_cost(
-                    manifest.pinned_model_id,
-                    input_tokens=in_tokens or 0,
-                    output_tokens=out_tokens or 0,
-                    cached_tokens=cached_tokens or 0,
-                    custom_prices=custom_prices or None,
+                usage = sse_acc.to_usage()
+            usage = dialect.normalize_usage_totals(usage)
+            if rlm_reserved:
+                reconcile_usage = usage
+                if sse_acc is not None and usage.finish_reason is None:
+                    reconcile_usage = LlmUsage(
+                        input_tokens=usage.input_tokens,
+                        output_tokens=None,
+                        cached_tokens=usage.cached_tokens,
+                        cache_creation_tokens=usage.cache_creation_tokens,
+                        reasoning_tokens=None,
+                        finish_reason=None,
+                        tool_call_ids=usage.tool_call_ids,
+                    )
+                self._reconcile_rlm_budget(
+                    session,
+                    manifest,
+                    reconcile_usage,
+                    reserved_in=reserved_in,
+                    reserved_out=reserved_out,
+                    reserved_cost=reserved_cost,
+                    prices=rlm_prices,
                 )
-                if isinstance(est, Mapping):
-                    raw_cost = est.get("cost_usd")
-                    if (
-                        isinstance(raw_cost, (int, float))
-                        and not isinstance(raw_cost, bool)
-                        and math.isfinite(raw_cost)
-                    ):
-                        cost_usd = float(raw_cost)
-                    raw_saved = est.get("saved_cache_cost_usd")
-                    if (
-                        isinstance(raw_saved, (int, float))
-                        and not isinstance(raw_saved, bool)
-                        and math.isfinite(raw_saved)
-                    ):
-                        saved_cache_cost_usd = float(raw_saved)
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
+            cost_usd, saved_cache_cost_usd = self._estimate_usage_cost(manifest, usage)
             ev_data: dict[str, Any] = {
                 "provider": manifest.provider,
                 "model": manifest.pinned_model_id,
@@ -2576,22 +2776,26 @@ class BrokerGateway:
                 "truncated": truncated,
                 "disconnected": disconnected,
             }
+            if code_turn_id is not None:
+                ev_data["code_turn_id"] = code_turn_id
             if manifest.pinned_uri or manifest.uri:
                 ev_data["model_uri"] = manifest.pinned_uri or manifest.uri
-            if in_tokens is not None:
-                ev_data["input_tokens"] = in_tokens
-            if out_tokens is not None:
-                ev_data["output_tokens"] = out_tokens
-            if cached_tokens is not None:
-                ev_data["cached_tokens"] = cached_tokens
+            if usage.input_tokens is not None:
+                ev_data["input_tokens"] = usage.input_tokens
+            if usage.output_tokens is not None:
+                ev_data["output_tokens"] = usage.output_tokens
+            if usage.cached_tokens is not None:
+                ev_data["cached_tokens"] = usage.cached_tokens
+            if usage.reasoning_tokens is not None:
+                ev_data["reasoning_tokens"] = usage.reasoning_tokens
             if cost_usd is not None:
                 ev_data["cost_usd"] = cost_usd
             if saved_cache_cost_usd is not None:
                 ev_data["saved_cache_cost_usd"] = saved_cache_cost_usd
-            if finish_reason is not None:
-                ev_data["finish_reason"] = finish_reason
-            if tool_call_ids:
-                ev_data["tool_call_ids"] = tool_call_ids
+            if usage.finish_reason is not None:
+                ev_data["finish_reason"] = usage.finish_reason
+            if usage.tool_call_ids:
+                ev_data["tool_call_ids"] = usage.tool_call_ids
             if error_text is not None:
                 ev_data["error"] = error_text
             ev_payload: dict[str, Any] | None = None
@@ -2603,6 +2807,363 @@ class BrokerGateway:
             refs = [r for r in (manifest.uri, manifest.pinned_uri) if r]
             with contextlib.suppress(McpGatewayError):
                 session.emit_observed("model_called", "llm_proxy", refs=refs, data=ev_data, payload=ev_payload)
+
+    def complete_llm_request(
+        self,
+        session: BrokerGatewaySession,  # Authenticated per-run gateway session
+        raw_body: bytes,  # Raw UTF-8 JSON request body for /llm/complete
+    ) -> tuple[int, dict[str, Any]]:  # (HTTP status code, normalized completion response JSON)
+        """Serve ``POST /api/v1/broker/{execution_id}/llm/complete`` over pinned-IP transport with RLM caps."""
+        if not session.check_rate_limit("llm", session.llm_rate_limit_rpm):
+            raise McpGatewayError("LLM proxy rate limit exceeded", status_code=429)
+        if len(raw_body) > self.max_llm_request_bytes:
+            raise McpGatewayError("LLM request body exceeds max_llm_request_bytes", status_code=413)
+        try:
+            req_obj = json.loads(
+                raw_body.decode("utf-8"),
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_finite_float,
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+        except (UnicodeDecodeError, ValueError):
+            raise McpGatewayError(
+                "/llm/complete request body must be valid JSON without duplicate keys", status_code=400
+            ) from None
+        if not isinstance(req_obj, dict):
+            raise McpGatewayError("/llm/complete request body must be a JSON object", status_code=400)
+        unknown_keys = sorted(
+            set(req_obj) - {"prompt", "messages", "model", "system", "max_tokens", "temperature", "json_schema"}
+        )
+        if unknown_keys:
+            raise McpGatewayError(f"/llm/complete unknown request field(s): {unknown_keys}", status_code=400)
+
+        has_prompt = "prompt" in req_obj and req_obj["prompt"] is not None
+        has_messages = "messages" in req_obj and req_obj["messages"] is not None
+        if has_prompt == has_messages:
+            raise McpGatewayError("/llm/complete requires exactly one of 'prompt' or 'messages'", status_code=400)
+
+        norm_messages: list[dict[str, str]] = []
+        if has_prompt:
+            prompt_val = req_obj["prompt"]
+            if not isinstance(prompt_val, str) or not prompt_val.strip():
+                raise McpGatewayError("/llm/complete 'prompt' must be a non-empty string", status_code=400)
+            norm_messages.append({"role": "user", "content": prompt_val})
+        else:
+            raw_msgs = req_obj["messages"]
+            if not isinstance(raw_msgs, list) or not raw_msgs:
+                raise McpGatewayError("/llm/complete 'messages' must be a non-empty list", status_code=400)
+            for idx, item in enumerate(raw_msgs):
+                if not isinstance(item, dict) or set(item) != {"role", "content"}:
+                    raise McpGatewayError(
+                        f"/llm/complete messages[{idx}] must have exact keys 'role' and 'content'", status_code=400
+                    )
+                role = item["role"]
+                content = item["content"]
+                if role not in ("system", "user", "assistant"):
+                    raise McpGatewayError(
+                        f"/llm/complete messages[{idx}].role must be system, user, or assistant", status_code=400
+                    )
+                if not isinstance(content, str) or not content:
+                    raise McpGatewayError(
+                        f"/llm/complete messages[{idx}].content must be a non-empty string", status_code=400
+                    )
+                norm_messages.append({"role": role, "content": content})
+
+        raw_model = req_obj.get("model")
+        if raw_model is None:
+            if not session.rlm_default_model:
+                raise McpGatewayError(
+                    "/llm/complete requires 'model' when session has no rlm_default_model", status_code=400
+                )
+            req_model = session.rlm_default_model.strip()
+        elif not isinstance(raw_model, str) or not raw_model.strip():
+            raise McpGatewayError("/llm/complete 'model' must be a non-empty string", status_code=400)
+        else:
+            req_model = raw_model.strip()
+
+        raw_system = req_obj.get("system")
+        if raw_system is not None and not isinstance(raw_system, str):
+            raise McpGatewayError("/llm/complete 'system' must be a string", status_code=400)
+        system_str: str | None = raw_system
+
+        raw_max_tokens = req_obj.get("max_tokens")
+        max_tokens: int | None = None
+        if raw_max_tokens is not None:
+            if isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int) or raw_max_tokens <= 0:
+                raise McpGatewayError("/llm/complete 'max_tokens' must be a positive integer", status_code=400)
+            max_tokens = raw_max_tokens
+
+        raw_temp = req_obj.get("temperature")
+        temperature: float | None = None
+        if raw_temp is not None:
+            if (
+                isinstance(raw_temp, bool)
+                or not isinstance(raw_temp, (int, float))
+                or not math.isfinite(float(raw_temp))
+                or float(raw_temp) < 0.0
+                or float(raw_temp) > 2.0
+            ):
+                raise McpGatewayError(
+                    "/llm/complete 'temperature' must be a finite number in [0.0, 2.0]", status_code=400
+                )
+            temperature = float(raw_temp)
+
+        raw_schema = req_obj.get("json_schema")
+        if raw_schema is not None and not isinstance(raw_schema, dict):
+            raise McpGatewayError("/llm/complete 'json_schema' must be a JSON object", status_code=400)
+        json_schema: dict[str, Any] | None = raw_schema
+
+        manifest, allowed_priv_hosts = self._resolve_authorized_manifest(session, req_model, check_rlm=True)
+        dialect = self._resolve_dialect_for_manifest(manifest)
+        if dialect.auth_scheme == "none" and manifest.endpoint.credential_ref is not None:
+            raise McpGatewayError(
+                f"provider dialect {dialect.route_slug!r} uses auth_scheme='none' and forbids credential_ref",
+                status_code=403,
+            )
+
+        raw_man_max = manifest.limits.get("max_output_tokens")
+        man_max_out = (
+            raw_man_max
+            if (isinstance(raw_man_max, int) and not isinstance(raw_man_max, bool) and raw_man_max > 0)
+            else None
+        )
+        eff_max_tokens = max_tokens
+        if eff_max_tokens is not None and man_max_out is not None and eff_max_tokens > man_max_out:
+            eff_max_tokens = man_max_out
+        elif eff_max_tokens is None and (
+            session._rlm_max_total_tokens is not None or session._rlm_max_cost_usd is not None
+        ):
+            eff_max_tokens = (
+                min(_DEFAULT_RLM_OUTPUT_CAP, man_max_out) if man_max_out is not None else _DEFAULT_RLM_OUTPUT_CAP
+            )
+
+        try:
+            concrete_path, outbound_obj, dialect_extra_headers = dialect.build_complete_request(
+                pinned_model_id=manifest.pinned_model_id,
+                messages=norm_messages,
+                system=system_str,
+                max_tokens=eff_max_tokens,
+                temperature=temperature,
+                json_schema=json_schema,
+            )
+        except ProvrunError as exc:
+            raise McpGatewayError(str(exc), status_code=400) from None
+
+        if manifest.endpoint.base_url:
+            upstream_url = _normalize_llm_upstream_url(manifest.endpoint.base_url, concrete_path)
+        elif manifest.endpoint.kind == "direct" and dialect.default_base_url is not None:
+            upstream_url = _normalize_llm_upstream_url(dialect.default_base_url, concrete_path)
+        else:
+            raise McpGatewayError(
+                f"model {manifest.pinned_model_id!r} endpoint has no base_url and dialect {dialect.route_slug!r} "
+                "has no default_base_url",
+                status_code=403,
+            )
+
+        clean_url, pinned_ips = self._resolve_and_validate_upstream_url(
+            upstream_url,
+            allowed_private_hosts=allowed_priv_hosts,
+            require_dns=True,
+        )
+        parsed_up = urllib.parse.urlsplit(clean_url)
+        up_scheme = parsed_up.scheme.lower()
+        up_host = (parsed_up.hostname or "").lower().rstrip(".")
+        up_port = parsed_up.port if parsed_up.port is not None else (443 if up_scheme == "https" else 80)
+        up_target_path = parsed_up.path or "/"
+        if parsed_up.query:
+            up_target_path = f"{up_target_path}?{parsed_up.query}"
+
+        outbound_body = b""
+        req_sha256 = ""
+        tier = "usage"
+        t0 = time.monotonic()
+        status_code: int = 502
+        usage = LlmUsage()
+        usage_normalized = False
+        resp_hasher = hashlib.sha256()
+        raw_resp = b""
+        error_text: str | None = None
+        lease: Any = None
+        conn: http.client.HTTPConnection | None = None
+        _max_capture_body = 256 * 1024
+
+        code_turn_id, reserved_in, reserved_out, reserved_cost, rlm_prices = self._reserve_rlm_budget(
+            session, manifest, dialect, concrete_path, outbound_obj
+        )
+
+        try:
+            outbound_body = json.dumps(outbound_obj, allow_nan=False, ensure_ascii=False).encode("utf-8")
+            req_sha256 = hashlib.sha256(outbound_body).hexdigest()
+            tier = _effective_telemetry_level(session.ctx)
+            lease, secret_val = self._lease_llm_secret(session, manifest)
+            default_port = 443 if up_scheme == "https" else 80
+            host_header = f"[{up_host}]" if ":" in up_host else up_host
+            if up_port != default_port:
+                host_header = f"{host_header}:{up_port}"
+            out_headers: dict[str, str] = {
+                "Host": host_header,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            }
+            out_headers.update(dialect_extra_headers)
+            out_headers.update(
+                dialect.build_outbound_headers(
+                    secret_val=secret_val,
+                    lower_in_headers={},
+                    safe_header_fn=self._safe_header_val,
+                )
+            )
+            if up_scheme == "https":
+                conn = _PinnedHTTPSConnection(up_host, up_port, pinned_ips=pinned_ips, timeout=self.llm_request_timeout)
+            else:
+                conn = _PinnedHTTPConnection(up_host, up_port, pinned_ips=pinned_ips, timeout=self.llm_request_timeout)
+            conn.request("POST", up_target_path, body=outbound_body, headers=out_headers)
+            resp = conn.getresponse()
+            status_code = int(resp.status)
+
+            if 300 <= status_code < 400:
+                status_code = 502
+                error_text = "upstream LLM redirect rejected"
+                raise McpGatewayError(error_text, status_code=502)
+
+            if status_code >= 400:
+                err_chunks: list[bytes] = []
+                err_read = 0
+                while err_read < 65_536:
+                    piece = resp.read(min(_SSE_READ_BYTES, 65_536 - err_read))
+                    if not piece:
+                        break
+                    resp_hasher.update(piece)
+                    err_chunks.append(piece)
+                    err_read += len(piece)
+                raw_resp = b"".join(err_chunks)
+                error_text = f"upstream LLM provider returned HTTP {status_code}"
+                return status_code, {"error": error_text}
+
+            json_chunks: list[bytes] = []
+            total_read = 0
+            while True:
+                to_read = min(_CHUNK_BYTES, self.max_llm_response_bytes - total_read + 1)
+                chunk = resp.read(to_read)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > self.max_llm_response_bytes:
+                    status_code = 502
+                    error_text = "upstream LLM response exceeded max_llm_response_bytes"
+                    raise McpGatewayError(error_text, status_code=502)
+                resp_hasher.update(chunk)
+                json_chunks.append(chunk)
+            raw_resp = b"".join(json_chunks)
+            try:
+                parsed_resp = json.loads(raw_resp.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                status_code = 502
+                error_text = "upstream LLM returned non-JSON response"
+                raise McpGatewayError(error_text, status_code=502) from None
+            try:
+                text, parsed_val, usage = dialect.parse_complete_response(
+                    parsed_resp, expect_json_schema=(json_schema is not None)
+                )
+            except ProvrunError as exc:
+                status_code = 502
+                error_text = str(exc)
+                raise McpGatewayError(error_text, status_code=502) from None
+
+            usage = dialect.normalize_usage_totals(usage)
+            usage_normalized = True
+            cost_usd, _ = self._estimate_usage_cost(manifest, usage)
+            usage_dict: dict[str, int] = {}
+            if usage.input_tokens is not None:
+                usage_dict["input_tokens"] = usage.input_tokens
+            if usage.output_tokens is not None:
+                usage_dict["output_tokens"] = usage.output_tokens
+            if usage.cached_tokens is not None:
+                usage_dict["cached_tokens"] = usage.cached_tokens
+            if usage.cache_creation_tokens is not None:
+                usage_dict["cache_creation_tokens"] = usage.cache_creation_tokens
+            if usage.reasoning_tokens is not None:
+                usage_dict["reasoning_tokens"] = usage.reasoning_tokens
+            return 200, {
+                "text": text,
+                "parsed": parsed_val,
+                "model": manifest.pinned_model_id,
+                "provider": manifest.provider,
+                "usage": usage_dict,
+                "cost_usd": cost_usd,
+                "finish_reason": usage.finish_reason,
+            }
+        except McpGatewayError as exc:
+            if error_text is None:
+                error_text = str(exc)
+            raise
+        except (http.client.HTTPException, OSError, ssl.SSLError, ValueError) as exc:
+            status_code = 502
+            error_text = f"upstream LLM transport error: {type(exc).__name__}"
+            raise McpGatewayError(error_text, status_code=502) from None
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            if lease is not None and session.secrets_manager is not None:
+                with contextlib.suppress(Exception):
+                    session.secrets_manager.revoke(lease)
+            if not usage_normalized:
+                usage = dialect.normalize_usage_totals(usage)
+            self._reconcile_rlm_budget(
+                session,
+                manifest,
+                usage,
+                reserved_in=reserved_in,
+                reserved_out=reserved_out,
+                reserved_cost=reserved_cost,
+                prices=rlm_prices,
+            )
+            latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
+            cost_usd, saved_cache_cost_usd = self._estimate_usage_cost(manifest, usage)
+            ev_data: dict[str, Any] = {
+                "provider": manifest.provider,
+                "model": manifest.pinned_model_id,
+                "source": "llm_complete",
+                "status_code": status_code,
+                "latency_ms": latency_ms,
+                "request_sha256": req_sha256,
+                "response_sha256": resp_hasher.hexdigest(),
+                "stream": False,
+                "truncated": False,
+                "disconnected": False,
+            }
+            if code_turn_id is not None:
+                ev_data["code_turn_id"] = code_turn_id
+            if manifest.pinned_uri or manifest.uri:
+                ev_data["model_uri"] = manifest.pinned_uri or manifest.uri
+            if usage.input_tokens is not None:
+                ev_data["input_tokens"] = usage.input_tokens
+            if usage.output_tokens is not None:
+                ev_data["output_tokens"] = usage.output_tokens
+            if usage.cached_tokens is not None:
+                ev_data["cached_tokens"] = usage.cached_tokens
+            if usage.reasoning_tokens is not None:
+                ev_data["reasoning_tokens"] = usage.reasoning_tokens
+            if cost_usd is not None:
+                ev_data["cost_usd"] = cost_usd
+            if saved_cache_cost_usd is not None:
+                ev_data["saved_cache_cost_usd"] = saved_cache_cost_usd
+            if usage.finish_reason is not None:
+                ev_data["finish_reason"] = usage.finish_reason
+            if error_text is not None:
+                ev_data["error"] = error_text
+            ev_payload: dict[str, Any] | None = None
+            if tier == "bodies":
+                ev_payload = {
+                    "request": outbound_body[:_max_capture_body].decode("utf-8", errors="replace"),
+                    "response": raw_resp[:_max_capture_body].decode("utf-8", errors="replace"),
+                }
+            refs = [r for r in (manifest.uri, manifest.pinned_uri) if r]
+            with contextlib.suppress(McpGatewayError):
+                session.emit_observed("model_called", "llm_complete", refs=refs, data=ev_data, payload=ev_payload)
 
     def ingest_otlp_traces(
         self,
@@ -2807,8 +3368,6 @@ def _make_gateway_handler(
                     return None
                 return endpoint, exec_id, "", qs
             if endpoint in ("llm", "otel"):
-                if parsed.query or "?" in self.path:
-                    return "forbidden", exec_id, "query parameters are forbidden on LLM and OTLP proxy routes", qs
                 for seg in tail_raw:
                     low_seg = seg.lower()
                     if "%2f" in low_seg or "%5c" in low_seg or "\\" in seg:
@@ -2821,14 +3380,32 @@ def _make_gateway_handler(
                         or any(ord(ch) < 32 or ord(ch) == 127 for ch in dec)
                     ):
                         return "forbidden", exec_id, "path traversal segment is forbidden", qs
-                if endpoint == "llm":
-                    if len(tail_raw) < 3:
-                        return "forbidden", exec_id, "LLM proxy path is not allowed", qs
-                    provider_seg = tail_raw[1]
-                    subpath = "/" + "/".join(tail_raw[2:])
-                    return "llm", exec_id, (provider_seg, subpath), qs
-                subpath = "/" + "/".join(tail_raw[1:]) if len(tail_raw) > 1 else "/"
-                return "otel", exec_id, subpath, qs
+                if endpoint == "otel":
+                    if parsed.query or "?" in self.path:
+                        return "forbidden", exec_id, "query parameters are forbidden on OTLP proxy routes", qs
+                    subpath = "/" + "/".join(tail_raw[1:]) if len(tail_raw) > 1 else "/"
+                    return "otel", exec_id, subpath, qs
+                if len(tail_raw) >= 2 and tail_raw[1].lower() == "complete":
+                    if parsed.query or "?" in self.path:
+                        return "forbidden", exec_id, "query parameters are forbidden on /llm/complete", qs
+                    if len(tail_raw) != 2:
+                        return "forbidden", exec_id, "trailing path segments are forbidden on /llm/complete", qs
+                    return "llm_complete", exec_id, "", qs
+                if len(tail_raw) < 3:
+                    return "forbidden", exec_id, "LLM proxy path is not allowed", qs
+                if "?" in self.path and not parsed.query:
+                    return "forbidden", exec_id, "empty query string is forbidden on LLM proxy routes", qs
+                if parsed.query:
+                    q_pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+                    seen_q: set[str] = set()
+                    for qk, _ in q_pairs:
+                        qk_low = qk.casefold()
+                        if qk_low in seen_q:
+                            return "forbidden", exec_id, "duplicate query keys are forbidden on LLM proxy routes", qs
+                        seen_q.add(qk_low)
+                provider_seg = tail_raw[1]
+                subpath = "/" + "/".join(tail_raw[2:])
+                return "llm", exec_id, (provider_seg, subpath, parsed.query), qs
             return None
 
         def do_GET(self) -> None:  # noqa: N802
@@ -2903,19 +3480,49 @@ def _make_gateway_handler(
                 self._send_json(status, response)
                 return
 
-            if kind == "llm":
-                provider_seg, subpath = target
+            if kind == "llm_complete":
                 try:
-                    session = gateway.authenticate_headers(
-                        exec_id,
-                        self.headers,
-                        allow_api_key=(provider_seg.strip().lower() == "anthropic"),
+                    session = gateway.authenticate_headers(exec_id, self.headers, allow_api_key=False)
+                except McpGatewayError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc)})
+                    return
+                try:
+                    raw = _read_http_body(
+                        self.headers, self.rfile, max_bytes=gateway.max_llm_request_bytes, timeout=request_timeout
                     )
                 except McpGatewayError as exc:
                     self._send_json(exc.status_code, {"error": str(exc)})
                     return
-                if (provider_seg.strip().lower(), subpath) not in _ALLOWED_LLM_ROUTES:
-                    self._send_json(403, {"error": f"LLM proxy path {provider_seg}{subpath} is not allowed"})
+                except (TimeoutError, OSError):  # pragma: no cover - client disconnect mid-read
+                    self.close_connection = True
+                    return
+                self.request.settimeout(eff_llm_timeout)
+                try:
+                    r_status, r_obj = gateway.complete_llm_request(session, raw)
+                except McpGatewayError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc)})
+                    return
+                except Exception:  # pragma: no cover - defensive server catch-all
+                    self._send_json(500, {"error": "internal gateway error"})
+                    return
+                self._send_json(r_status, r_obj)
+                return
+
+            if kind == "llm":
+                provider_seg, subpath, req_query = target
+                dialect = gateway.get_llm_provider_dialect(provider_seg)
+                try:
+                    session = gateway.authenticate_headers(
+                        exec_id,
+                        self.headers,
+                        allowed_auth_schemes=(dialect.auth_scheme,) if dialect is not None else (),
+                    )
+                except McpGatewayError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc)})
+                    return
+                if dialect is None or dialect.match_path(subpath, req_query) is None:
+                    q_disp = f"?{req_query}" if req_query else ""
+                    self._send_json(403, {"error": f"LLM proxy path {provider_seg}{subpath}{q_disp} is not allowed"})
                     return
                 try:
                     raw = _read_http_body(
@@ -2963,6 +3570,7 @@ def _make_gateway_handler(
                         subpath,
                         raw,
                         dict(self.headers.items()),
+                        query=req_query,
                         stream_start=_stream_start,
                         stream_chunk=_stream_chunk,
                         stream_end=_stream_end,
