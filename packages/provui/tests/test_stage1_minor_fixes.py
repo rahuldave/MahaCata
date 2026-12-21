@@ -72,10 +72,9 @@ from provrun.http_execution_client import (
     _validate_control_base_url,
     bound_result_payload,
 )
+from provrun.llm_dialects import AnthropicDialect
 from provrun.mcp_cli import render_relay_exec_script
 from provrun.mcp_gateway import (
-    _SseUsageAccumulator,
-    _extract_json_llm_usage,
     _is_secret_attr_key,
     _read_http_body,
 )
@@ -813,8 +812,8 @@ def test_mcp_gateway_minor_fixes(tmp_path: Path) -> None:
     assert _is_secret_attr_key("gen_ai.usage.output_tokens") is False
 
     # 2. Anthropic cache_creation_input_tokens in JSON & SSE
-    in_t, out_t, c_t, _, _ = _extract_json_llm_usage(
-        "anthropic",
+    anth_d = AnthropicDialect()
+    u_anth = anth_d.parse_json_usage(
         {
             "usage": {
                 "input_tokens": 10,
@@ -822,11 +821,18 @@ def test_mcp_gateway_minor_fixes(tmp_path: Path) -> None:
                 "cache_read_input_tokens": 3,
                 "output_tokens": 4,
             }
-        },
+        }
     )
-    assert (in_t, out_t, c_t) == (15, 4, 3)
+    assert (u_anth.input_tokens, u_anth.cache_creation_tokens, u_anth.output_tokens, u_anth.cached_tokens) == (
+        10,
+        5,
+        4,
+        3,
+    )
+    u_norm = anth_d.normalize_usage_totals(u_anth)
+    assert u_norm.input_tokens == 18
 
-    acc = _SseUsageAccumulator("anthropic")
+    acc = anth_d.make_sse_accumulator()
     # Oversized line without newline discards until newline, and trailing discard on finish
     acc.feed(b"x" * (1024 * 1024 + 5))
     acc.feed(b"still-discarded\n")

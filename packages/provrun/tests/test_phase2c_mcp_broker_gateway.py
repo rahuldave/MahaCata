@@ -2290,7 +2290,7 @@ def test_phase2c_hardening_r1_regressions(tmp_path: Path, monkeypatch: pytest.Mo
             broker_socket_path=sock_f,
             agent_broker_socket="/run/custom/broker.sock",
         )
-    with pytest.raises(Exception, match="overlaps /run/mahacata"):
+    with pytest.raises(Exception, match="collides with reserved"):
         build_bwrap_command(
             entrypoint=("python", "/code/main.py"),
             code_dir=code_dir,
@@ -2318,7 +2318,7 @@ def test_phase2c_hardening_r1_regressions(tmp_path: Path, monkeypatch: pytest.Mo
             broker_socket_path=sock_f,
             agent_broker_socket="/opt/shared/broker.sock",
         )
-    # Nested /run/mahacata/sub/broker.sock + broker_token_file mounts /run/mahacata BEFORE /run/mahacata/sub
+    # Nested custom /run/custom/sub/broker.sock + broker_token_file mounts /run/mahacata BEFORE /run/custom/sub
     bw_nested = build_bwrap_command(
         entrypoint=("python", "/code/main.py"),
         code_dir=code_dir,
@@ -2327,12 +2327,12 @@ def test_phase2c_hardening_r1_regressions(tmp_path: Path, monkeypatch: pytest.Mo
         scratch_dir=run.scratch_dir,
         events_dir=events_dir,
         broker_socket_path=sock_f,
-        agent_broker_socket="/run/mahacata/sub/broker.sock",
+        agent_broker_socket="/run/custom/sub/broker.sock",
         broker_token_file=tok_f,
     )
     i_parent = bw_nested.index("/run/mahacata")
-    i_sub = bw_nested.index("/run/mahacata/sub")
-    i_sock = bw_nested.index("/run/mahacata/sub/broker.sock")
+    i_sub = bw_nested.index("/run/custom/sub")
+    i_sock = bw_nested.index("/run/custom/sub/broker.sock")
     assert i_parent < i_sub < i_sock
 
     # R2 MF2 + MF3: sock_parent overlapping /run/provrun-events or OS mounts, and parent/subpath token collisions
@@ -2349,7 +2349,7 @@ def test_phase2c_hardening_r1_regressions(tmp_path: Path, monkeypatch: pytest.Mo
                 agent_broker_socket=bad_sock,
             )
     for bad_tok_overlap in ("/run/mahacata", "/run/mahacata/broker.token/sock"):
-        with pytest.raises(Exception, match="broker.token"):
+        with pytest.raises(Exception, match="collides with reserved"):
             build_bwrap_command(
                 entrypoint=("python", "/code/main.py"),
                 code_dir=code_dir,

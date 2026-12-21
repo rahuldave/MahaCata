@@ -12,9 +12,9 @@ from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from provcat.cache import find_twins, tree_digest
 from provcat.node_cache import project_readonly, project_writable
@@ -111,6 +111,17 @@ class Stager(ABC):
         """Materialize read-only CLI helpers (``mcp-call``) for mounting at ``/tools/bin``."""
         return LocalBindStager().stage_tools_bin(ctx, run, python_executable=python_executable)
 
+    def stage_tools_root(
+        self,
+        ctx: RunContext,  # The run; its folder holds the read-only tools/ directory
+        run: RunSpec,  # The RunSpec to populate with tools_dir
+        *,
+        tool_index: Mapping[str, Any] | None = None,  # Optional policy-filtered /tools/index.json mapping
+        python_executable: str | None = None,  # Optional Python interpreter path for helper script shebangs
+    ) -> tuple[Path, dict[str, Any]]:  # (Host path mounted at /tools, tools_manifest summary dict)
+        """Materialize the full read-only ``/tools`` tree (index, bin helpers, wrappers, and Python SDK)."""
+        return LocalBindStager().stage_tools_root(ctx, run, tool_index=tool_index, python_executable=python_executable)
+
     def mount_specs(
         self,
         run: RunSpec,  # The RunSpec produced by stage
@@ -123,7 +134,9 @@ class Stager(ABC):
             mounts.append((run.skills_dir, run.agent_skills, True))
         if run.context_packs_dir is not None:
             mounts.append((run.context_packs_dir, run.agent_context_packs, True))
-        if run.tools_bin_dir is not None:
+        if run.tools_dir is not None:
+            mounts.append((run.tools_dir, run.agent_tools_dir, True))
+        elif run.tools_bin_dir is not None:
             mounts.append((run.tools_bin_dir, run.agent_tools_bin, True))
         if run.workspace_dir is not None:
             mounts.append((run.workspace_dir, run.agent_workspace, False))
@@ -312,3 +325,23 @@ class LocalBindStager(Stager):
         tools_dir = _stage_tools_bin(ctx.folder / "tools_bin", python_executable=python_executable)
         run.tools_bin_dir = tools_dir
         return tools_dir
+
+    def stage_tools_root(
+        self,
+        ctx: RunContext,  # The run; its folder holds the read-only tools directory
+        run: RunSpec,  # The RunSpec to populate with tools_dir
+        *,
+        tool_index: Mapping[str, Any] | None = None,  # Optional policy-filtered /tools/index.json mapping
+        python_executable: str | None = None,  # Optional Python interpreter path for helper shebangs
+    ) -> tuple[Path, dict[str, Any]]:  # (Host path mounted at /tools, tools_manifest summary dict)
+        """Stage the full read-only ``/tools`` tree into ``<run folder>/tools`` and freeze it."""
+        from .mcp_cli import stage_tools_root as _stage_tools_root
+
+        tools_root, manifest_summary = _stage_tools_root(
+            ctx.folder / "tools",
+            tool_index=tool_index,
+            python_executable=python_executable,
+        )
+        run.tools_dir = tools_root
+        run.tools_bin_dir = tools_root / "bin"
+        return tools_root, manifest_summary

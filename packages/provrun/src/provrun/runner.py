@@ -2641,56 +2641,94 @@ async def _steps(
             run.resolved_image is None
             and runtime == "single_container"
             and resolved_container_rt is not None
-            and resolved_container_rt.image_manifest is not None
             and bool(getattr(backend, "supports_code_pkg", getattr(backend, "name", None) == "workflow"))
-            and catalog is not None
         ):
             from .image_resolver import ImageResolver
 
-            eff_sm = ctx.broker.secrets_manager
-            img_grant, img_manifest, img_lease = await _off_loop(
-                functools.partial(
-                    ctx.broker.authorize_container_image,
-                    ctx,
-                    resolved_container_rt.image,
-                    catalog=catalog,
-                    env=env,
-                    code_uri=(code_manifest.pinned_uri or code_manifest.uri) if code_manifest is not None else None,
-                    mode=eff_mode,
-                    secrets_manager=eff_sm,
-                )
-            )
-            try:
-                await _off_loop(functools.partial(ctx.broker.record, ctx, img_grant, purpose="container_image"))
-                backend_verifier = getattr(backend, "_attestation_verifier", None)
-                custom_v = (
-                    (lambda _ref: bool(backend_verifier(code_manifest)))
-                    if backend_verifier is not None and code_manifest is not None
-                    else None
-                )
-                run.resolved_image = await _off_loop(
+            ambient_ok = True if profile is None else profile.ambient_credentials_allowed
+            if resolved_container_rt.image_manifest is not None and catalog is not None:
+                eff_sm = ctx.broker.secrets_manager
+                img_grant, img_manifest, img_lease = await _off_loop(
                     functools.partial(
-                        ImageResolver(
-                            docker_bin=getattr(backend, "_docker_bin", None),
-                            attestation_verifier=custom_v,
-                        ).ensure_image,
-                        img_grant,
-                        img_manifest,
-                        img_lease,
+                        ctx.broker.authorize_container_image,
+                        ctx,
+                        resolved_container_rt.image,
                         catalog=catalog,
                         env=env,
-                        secrets_manager=eff_sm,
-                        policy=profile,
+                        code_uri=(code_manifest.pinned_uri or code_manifest.uri) if code_manifest is not None else None,
                         mode=eff_mode,
-                        expected_source_commit=(code_manifest.source.commit if code_manifest is not None else None),
-                        effective_user=resolved_container_rt.user,
-                        effective_attestation=resolved_container_rt.attestation,
-                        tenant=org,
+                        secrets_manager=eff_sm,
                     )
                 )
-            finally:
-                if img_lease is not None and eff_sm is not None:
-                    eff_sm.revoke(img_lease)
+                try:
+                    await _off_loop(functools.partial(ctx.broker.record, ctx, img_grant, purpose="container_image"))
+                    backend_verifier = getattr(backend, "_attestation_verifier", None)
+                    custom_v = (
+                        (lambda _ref: bool(backend_verifier(code_manifest)))
+                        if backend_verifier is not None and code_manifest is not None
+                        else None
+                    )
+                    run.resolved_image = await _off_loop(
+                        functools.partial(
+                            ImageResolver(
+                                docker_bin=getattr(backend, "_docker_bin", None),
+                                attestation_verifier=custom_v,
+                            ).ensure_image,
+                            img_grant,
+                            img_manifest,
+                            img_lease,
+                            catalog=catalog,
+                            env=env,
+                            secrets_manager=eff_sm,
+                            policy=profile,
+                            mode=eff_mode,
+                            expected_source_commit=(code_manifest.source.commit if code_manifest is not None else None),
+                            effective_user=resolved_container_rt.user,
+                            effective_attestation=resolved_container_rt.attestation,
+                            tenant=org,
+                        )
+                    )
+                finally:
+                    if img_lease is not None and eff_sm is not None:
+                        eff_sm.revoke(img_lease)
+            elif resolved_container_rt.image_manifest is None and not ambient_ok:
+                eff_sm = ctx.broker.secrets_manager
+                img_grant, _, img_lease = await _off_loop(
+                    functools.partial(
+                        ctx.broker.authorize_container_image,
+                        ctx,
+                        resolved_container_rt.resolved_ref,
+                        catalog=catalog,
+                        env=env,
+                        code_uri=(code_manifest.pinned_uri or code_manifest.uri) if code_manifest is not None else None,
+                        mode=eff_mode,
+                        secrets_manager=eff_sm,
+                    )
+                )
+                try:
+                    await _off_loop(functools.partial(ctx.broker.record, ctx, img_grant, purpose="container_image"))
+                    run.resolved_image = await _off_loop(
+                        functools.partial(
+                            ImageResolver(
+                                docker_bin=getattr(backend, "_docker_bin", None),
+                            ).ensure_image,
+                            img_grant,
+                            None,
+                            img_lease,
+                            catalog=catalog,
+                            env=env,
+                            secrets_manager=eff_sm,
+                            policy=profile,
+                            mode=eff_mode,
+                            raw_image_ref=resolved_container_rt.resolved_ref,
+                            effective_user=resolved_container_rt.user,
+                            effective_attestation=resolved_container_rt.attestation,
+                            tenant=org,
+                        )
+                    )
+                finally:
+                    if img_lease is not None and eff_sm is not None:
+                        eff_sm.revoke(img_lease)
         if skill_snapshots:
             _validate_stage_names(skill_snapshots, "skill")
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
@@ -2727,6 +2765,90 @@ async def _steps(
             await _off_loop(_stage_workspace_from_uri)
         elif eff_ws_mode == "writable":
             await _off_loop(stager.stage_workspace, ctx, run, None)
+
+        async def _attach_runtime_inventory(tools_manifest_summary: dict[str, Any] | None) -> None:
+            """Collect and attach runtime_inventory.json on RunSpec before backend.run() emits sandbox_started."""
+            from .runtime_inventory import (
+                build_runtime_inventory,
+                code_pkg_inventory_section,
+                collect_docker_inventory_facts,
+                image_inventory_section,
+                inspect_local_runtime_facts,
+            )
+
+            supports_cp = bool(getattr(backend, "supports_code_pkg", getattr(backend, "name", None) == "workflow"))
+            if runtime == "single_container" and supports_cp:
+                docker_bin = getattr(backend, "_docker_bin", None)
+                eff_img_id: str | None = None
+                eff_user: str | None = None
+                eff_uri: str | None = None
+                eff_digest: str | None = None
+                img_manifest = resolved_container_rt.image_manifest if resolved_container_rt is not None else None
+                if run.resolved_image is not None:
+                    eff_img_id = getattr(run.resolved_image, "image_id", None) or None
+                    eff_user = getattr(run.resolved_image, "user", None) or None
+                    eff_uri = (
+                        getattr(run.resolved_image, "image_pinned_uri", None)
+                        or getattr(run.resolved_image, "image_uri", None)
+                        or getattr(run.resolved_image, "image_resolved_ref", None)
+                        or None
+                    )
+                    eff_digest = getattr(run.resolved_image, "image_digest", None) or None
+                elif resolved_container_rt is not None:
+                    from .image_resolver import _docker_inspect_json
+
+                    eff_user = resolved_container_rt.user
+                    eff_uri = resolved_container_rt.resolved_ref
+                    eff_digest = resolved_container_rt.digest or None
+                    insp = await _off_loop(
+                        functools.partial(
+                            _docker_inspect_json, docker_bin or "docker", resolved_container_rt.resolved_ref
+                        )
+                    )
+                    if isinstance(insp, dict):
+                        cand_id = str(insp.get("Id") or "").strip()
+                        if cand_id.startswith("sha256:") and len(cand_id) == 71:
+                            eff_img_id = cand_id
+                if eff_img_id and eff_img_id.startswith("sha256:") and len(eff_img_id) == 71:
+                    facts = await _off_loop(
+                        functools.partial(
+                            collect_docker_inventory_facts,
+                            eff_img_id,
+                            user=eff_user,
+                            mode=eff_mode,
+                            docker_bin=docker_bin,
+                        )
+                    )
+                    inv, inv_sha = build_runtime_inventory(
+                        runtime_kind="docker",
+                        facts=facts,
+                        image=image_inventory_section(
+                            uri=eff_uri,
+                            digest=eff_digest,
+                            image_id=eff_img_id,
+                            image_manifest=img_manifest,
+                        ),
+                        code_pkg=code_pkg_inventory_section(code_manifest),
+                        tools_manifest=tools_manifest_summary,
+                    )
+                    run.runtime_inventory = inv
+                    run.runtime_inventory_sha256 = inv_sha
+            elif code_manifest is not None and supports_cp:
+                from .code_pkg import resolve_local_sandbox
+
+                sb_kind = resolve_local_sandbox(code_manifest, agent.settings, mode=eff_mode) or "none"
+                facts = await _off_loop(inspect_local_runtime_facts)
+                inv, inv_sha = build_runtime_inventory(
+                    runtime_kind=sb_kind,
+                    facts=facts,
+                    image=None,
+                    code_pkg=code_pkg_inventory_section(code_manifest),
+                    tools_manifest=tools_manifest_summary,
+                )
+                run.runtime_inventory = inv
+                run.runtime_inventory_sha256 = inv_sha
+
+        tools_manifest_summary: dict[str, Any] | None = None
         if needs_gateway:
             if (agent.mcp_servers or needs_paged) and catalog is None:
                 raise RunSettingError("mcp_servers or provcat_ro_prefixes requires a catalog")
@@ -2805,7 +2927,6 @@ async def _steps(
                 )
                 builtin_handlers[PROVCAT_RO_BUILTIN_NAME] = ro_handler
                 servers_map[ro_uri] = default_provcat_ro_manifest()
-            await _off_loop(stager.stage_tools_bin, ctx, run)
             gw = BrokerGateway(
                 allow_http_loopback=allow_http_loopback,
                 builtin_handlers=builtin_handlers,
@@ -2844,6 +2965,11 @@ async def _steps(
                         policy="broker_gateway",
                     )
                 )
+            tool_index = gw.snapshot_tools_index(session)
+            _, tools_manifest_summary = await _off_loop(
+                functools.partial(stager.stage_tools_root, ctx, run, tool_index=tool_index)
+            )
+            await _attach_runtime_inventory(tools_manifest_summary)
             from .mcp_gateway import _MAX_UNIX_SOCKET_BYTES
 
             try:
@@ -2865,6 +2991,7 @@ async def _steps(
             finally:
                 await _in_thread(gw_server.close)
         else:
+            await _attach_runtime_inventory(None)
             outcome.result = await backend.run(ctx, agent, run)
         if ctx.telemetry is not None:
             await _off_loop(ctx.telemetry.end)  # the full scan; a strict run with a problem fails here

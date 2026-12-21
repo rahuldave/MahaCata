@@ -629,7 +629,7 @@ def test_docker_sidecar_command_lifecycle_cancel_and_reconcile(tmp_path: Path, m
             tools_bin_dir=tools_dir,
             pull_policy="bad",
         )
-    with pytest.raises(ProvrunError, match="must not overlap"):
+    with pytest.raises(ProvrunError, match="collides with reserved"):
         build_docker_sidecar_command(
             image=img,
             container_name="sc",
@@ -639,6 +639,18 @@ def test_docker_sidecar_command_lifecycle_cancel_and_reconcile(tmp_path: Path, m
             broker_socket_path=sock_path,
             tools_bin_dir=tools_dir,
             agent_tools_bin="/run/mahacata",
+        )
+    with pytest.raises(ProvrunError, match="must not overlap"):
+        build_docker_sidecar_command(
+            image=img,
+            container_name="sc",
+            execution_id="e1",
+            run_id="r1",
+            internal_network_name="mahacata-net-1",
+            broker_socket_path=sock_path,
+            tools_bin_dir=tools_dir,
+            agent_tools_bin="/opt/shared",
+            agent_broker_socket="/opt/shared/broker.sock",
         )
 
     # Worker command validations for broker_token_file & wrap_with_relay_exec
@@ -668,7 +680,7 @@ def test_docker_sidecar_command_lifecycle_cancel_and_reconcile(tmp_path: Path, m
             events_file=ev_file,
             wrap_with_relay_exec=True,
         )
-    with pytest.raises(ProvrunError, match="must not overlap /run/mahacata/broker.token"):
+    with pytest.raises(ProvrunError, match="collides with reserved"):
         build_docker_run_command(
             image=img,
             entrypoint=("python", "w.py"),
@@ -683,7 +695,7 @@ def test_docker_sidecar_command_lifecycle_cancel_and_reconcile(tmp_path: Path, m
             agent_tools_bin="/run/mahacata",
             broker_token_file=tok_path,
         )
-    with pytest.raises(ProvrunError, match="must not collide with /run/mahacata/broker.token"):
+    with pytest.raises(ProvrunError, match="collides with reserved"):
         build_docker_run_command(
             image=img,
             entrypoint=("python", "w.py"),

@@ -2328,13 +2328,13 @@ def test_stage1b_full_branch_coverage(tmp_path: Path, monkeypatch: pytest.Monkey
 
     from provrun.access import Grant
     from provrun.mcp_gateway import (
+        AnthropicDialect,
+        OpenAIDialect,
         _decode_otlp_any_value,
         _decode_otlp_kv_list,
         _effective_telemetry_level,
-        _extract_json_llm_usage,
         _parse_int_ns,
         _PinnedHTTPSConnection,
-        _SseUsageAccumulator,
     )
     from provrun.secrets import SecretError, SecretLease
     from provrun.sweep import RunFileError, SweepQuestion, SweepSetup, _parse_setup_entries
@@ -2420,11 +2420,24 @@ def test_stage1b_full_branch_coverage(tmp_path: Path, monkeypatch: pytest.Monkey
     )
     assert _effective_telemetry_level(fake_ctx_empty) == "names"  # type: ignore[arg-type]
 
-    # 4. _extract_json_llm_usage: non-dict payload
-    assert _extract_json_llm_usage("openai", ["not-a-dict"]) == (None, None, None, None, [])
+    # 4. parse_json_usage: non-dict payload
+    empty_u = OpenAIDialect().parse_json_usage(["not-a-dict"])
+    assert (
+        empty_u.input_tokens,
+        empty_u.output_tokens,
+        empty_u.cached_tokens,
+        empty_u.finish_reason,
+        empty_u.tool_call_ids,
+    ) == (
+        None,
+        None,
+        None,
+        None,
+        [],
+    )
 
-    # 5. _SseUsageAccumulator edge cases (1MiB cap, non-dict, message_delta, response.completed)
-    acc_a = _SseUsageAccumulator("anthropic")
+    # 5. SseUsageAccumulator edge cases (1MiB cap, non-dict, message_delta, response.completed)
+    acc_a = AnthropicDialect().make_sse_accumulator()
     acc_a.feed(b"a" * (1024 * 1024 + 8))
     acc_a.feed(b"data: [1, 2, 3]\n\n")
     acc_a.feed(
@@ -2434,7 +2447,7 @@ def test_stage1b_full_branch_coverage(tmp_path: Path, monkeypatch: pytest.Monkey
     acc_a.finish()
     assert (acc_a.input_tokens, acc_a.output_tokens, acc_a.cached_tokens) == (7, 9, 4)
 
-    acc_o = _SseUsageAccumulator("openai")
+    acc_o = OpenAIDialect().make_sse_accumulator()
     acc_o.feed(
         b'data: {"type":"response.completed","response":{"status":"completed",'
         b'"usage":{"input_tokens":11,"output_tokens":5},'
@@ -2632,7 +2645,7 @@ def test_stage1b_full_branch_coverage(tmp_path: Path, monkeypatch: pytest.Monkey
         provider="openai",
         pinned_model_id="gpt-nobase",
         backend="litellm",
-        endpoint=ModelEndpoint(kind="custom_proxy", base_url=None, credential_ref=None),
+        endpoint=ModelEndpoint(kind="openai_compatible", base_url=None, credential_ref=None),
         allowed_envs=("dev",),
     )
     sess_no_sm = gw.register_session(

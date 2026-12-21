@@ -124,6 +124,8 @@ class Backend(ABC):
         pinned_model_id: str,  # Pinned model identifier from ModelManifest.pinned_model_id
     ) -> str:  # Model identifier formatted for this backend
         """Format a cataloged provider and pinned model ID for this backend."""
+        if provider == "openrouter":
+            return pinned_model_id if pinned_model_id.startswith("openrouter/") else f"openrouter/{pinned_model_id}"
         if "/" in pinned_model_id or provider == "local":
             return pinned_model_id
         return f"{provider}/{pinned_model_id}"
@@ -204,12 +206,22 @@ class InProcessBackend(Backend):
         }
         if run.resolved_image is not None and hasattr(run.resolved_image, "sandbox_started_fields"):
             start_data.update(run.resolved_image.sandbox_started_fields())
+        inv_payload: dict[str, Any] | None = None
+        if run.runtime_inventory is not None:
+            from provevi import sha256_bytes
+            from provevi.events import canonical as _canonical
+
+            inv_payload = run.runtime_inventory
+            inv_sha = run.runtime_inventory_sha256 or sha256_bytes(_canonical(inv_payload).encode("utf-8"))
+            start_data["runtime_inventory_sha256"] = inv_sha
         ctx.recorder.emit(
             "sandbox_started",
             name,
             refs=[ctx.run_uri],
             data=start_data,
+            payload=inv_payload,
         )
+        run._sandbox_started_emitted = True
         start = time.monotonic()
         with ctx.active():
             raw_timeout = agent.limits.get("timeout")

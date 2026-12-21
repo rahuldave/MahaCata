@@ -138,6 +138,7 @@ _RESERVED_CONTAINER_ENV = (
             "PROVRUN_PAGED_DIR",
             "PROVRUN_CONTEXT_PACKS_DIR",
             "PROVRUN_WORKSPACE_DIR",
+            "PROVRUN_TOOLS_DIR",
             "PROVRUN_TOOLS_BIN_DIR",
         }
     )
@@ -403,7 +404,9 @@ def build_docker_sidecar_command(
     run_id: str,  # Provevi run ID attached as com.mahacata.run_id label
     internal_network_name: str,  # Per-execution --internal Docker bridge network name
     broker_socket_path: Path,  # Host Broker Gateway Unix socket mounted into the sidecar only
-    tools_bin_dir: Path,  # Host read-only /tools/bin directory containing provrun-relay-exec
+    tools_bin_dir: Path | None = None,  # Host read-only /tools/bin directory containing provrun-relay-exec
+    tools_dir: Path | None = None,  # Optional host read-only /tools root (supersedes tools_bin_dir)
+    agent_tools_dir: str = "/tools",  # Sidecar mount target for tools_dir
     agent_tools_bin: str = "/tools/bin",  # Sidecar mount target for tools_bin_dir
     agent_broker_socket: str = "/run/mahacata/broker.sock",  # Sidecar mount target for broker_socket_path
     user: str | None = None,  # Sidecar uid:gid matching host socket owner (defaults to host uid:gid)
@@ -433,18 +436,36 @@ def build_docker_sidecar_command(
         mode="lenient",
     )
     eff_idle = _validate_relay_idle_timeout(idle_timeout)
-    host_tools_bin = _validate_mount_path(tools_bin_dir, label="tools_bin_dir", reject_symlink=True, must_be_dir=True)
-    relay_host = host_tools_bin / RELAY_EXEC_BIN_NAME
-    if relay_host.is_symlink() or not relay_host.is_file():
-        raise ProvrunError(f"tools_bin_dir must contain regular executable {RELAY_EXEC_BIN_NAME}: {tools_bin_dir}")
-    host_broker_sock = _validate_mount_path(broker_socket_path, label="broker_socket_path", reject_symlink=True)
-    clean_tools_bin = _validate_sandbox_mount_target(agent_tools_bin, label="agent_tools_bin")
-    clean_broker_sock = _validate_sandbox_mount_target(agent_broker_socket, label="agent_broker_socket")
-    if _paths_overlap(clean_tools_bin, clean_broker_sock):
-        raise ProvrunError(
-            f"agent_tools_bin ({clean_tools_bin!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
+    if tools_dir is not None:
+        host_tools_mount = _validate_mount_path(tools_dir, label="tools_dir", reject_symlink=True, must_be_dir=True)
+        relay_host = host_tools_mount / "bin" / RELAY_EXEC_BIN_NAME
+        if relay_host.is_symlink() or not relay_host.is_file():
+            raise ProvrunError(f"tools_dir must contain regular executable bin/{RELAY_EXEC_BIN_NAME}: {tools_dir}")
+        clean_tools_mount = _validate_sandbox_mount_target(
+            agent_tools_dir, label="agent_tools_dir", allow_internal=frozenset({"/tools"})
         )
-    relay_bin = f"{clean_tools_bin.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
+        relay_bin = f"{clean_tools_mount.rstrip('/')}/bin/{RELAY_EXEC_BIN_NAME}"
+    elif tools_bin_dir is not None:
+        host_tools_mount = _validate_mount_path(
+            tools_bin_dir, label="tools_bin_dir", reject_symlink=True, must_be_dir=True
+        )
+        relay_host = host_tools_mount / RELAY_EXEC_BIN_NAME
+        if relay_host.is_symlink() or not relay_host.is_file():
+            raise ProvrunError(f"tools_bin_dir must contain regular executable {RELAY_EXEC_BIN_NAME}: {tools_bin_dir}")
+        clean_tools_mount = _validate_sandbox_mount_target(
+            agent_tools_bin, label="agent_tools_bin", allow_internal=frozenset({"/tools/bin"})
+        )
+        relay_bin = f"{clean_tools_mount.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
+    else:
+        raise ProvrunError("build_docker_sidecar_command requires tools_dir or tools_bin_dir")
+    host_broker_sock = _validate_mount_path(broker_socket_path, label="broker_socket_path", reject_symlink=True)
+    clean_broker_sock = _validate_sandbox_mount_target(
+        agent_broker_socket, label="agent_broker_socket", allow_internal=frozenset({"/run/mahacata/broker.sock"})
+    )
+    if _paths_overlap(clean_tools_mount, clean_broker_sock):
+        raise ProvrunError(
+            f"tools mount ({clean_tools_mount!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
+        )
     return [
         docker_bin,
         "run",
@@ -475,7 +496,7 @@ def build_docker_sidecar_command(
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=32m",
         "-v",
-        f"{host_tools_bin}:{clean_tools_bin}:ro",
+        f"{host_tools_mount}:{clean_tools_mount}:ro",
         "-v",
         f"{host_broker_sock}:{clean_broker_sock}:rw",
         "-e",
@@ -559,6 +580,8 @@ def build_docker_run_command(
     paged_dir: Path | None = None,  # Optional host sibling /paged directory mounted read-only at /paged
     context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
     workspace_dir: Path | None = None,  # Optional host mutable /workspace directory mounted read-write
+    tools_dir: Path | None = None,  # Optional host read-only /tools root (supersedes tools_bin_dir)
+    agent_tools_dir: str = "/tools",  # Container mount target for tools_dir
     tools_bin_dir: Path | None = None,  # Optional host read-only /tools/bin helper directory
     agent_tools_bin: str = "/tools/bin",  # Container mount target for tools_bin_dir
     broker_socket_path: Path | None = None,  # Host Broker Gateway UDS bound at /run/mahacata/broker.sock
@@ -635,9 +658,14 @@ def build_docker_run_command(
         if workspace_dir is not None
         else None
     )
+    host_tools_dir = (
+        _validate_mount_path(tools_dir, label="tools_dir", reject_symlink=True, must_be_dir=True)
+        if tools_dir is not None
+        else None
+    )
     host_tools_bin = (
         _validate_mount_path(tools_bin_dir, label="tools_bin_dir", reject_symlink=True, must_be_dir=True)
-        if tools_bin_dir is not None
+        if (host_tools_dir is None and tools_bin_dir is not None)
         else None
     )
     host_broker_sock = (
@@ -651,11 +679,12 @@ def build_docker_run_command(
         if not host_broker_tok.is_file():
             raise RunSettingError(f"container broker_token_file must be a regular file: {broker_token_file}")
     if wrap_with_relay_exec:
-        if host_tools_bin is None:
-            raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir containing provrun-relay-exec")
-        relay_host = host_tools_bin / RELAY_EXEC_BIN_NAME
+        relay_parent = (host_tools_dir / "bin") if host_tools_dir is not None else host_tools_bin
+        if relay_parent is None:
+            raise ProvrunError("wrap_with_relay_exec requires tools_bin_dir or tools_dir containing provrun-relay-exec")
+        relay_host = relay_parent / RELAY_EXEC_BIN_NAME
         if relay_host.is_symlink() or not relay_host.is_file():
-            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {tools_bin_dir}")
+            raise ProvrunError(f"wrap_with_relay_exec requires regular {RELAY_EXEC_BIN_NAME} in {relay_parent}")
     host_code = _validate_mount_path(code_dir, label="code_dir", must_be_dir=True) if code_dir is not None else None
 
     cmd: list[str] = [
@@ -704,22 +733,38 @@ def build_docker_run_command(
         cmd.extend(["-v", f"{host_skills}:/skills:ro"])
     if host_packs is not None:
         cmd.extend(["-v", f"{host_packs}:/context/packs:ro"])
-    clean_tools_bin = _validate_sandbox_mount_target(agent_tools_bin, label="agent_tools_bin")
-    clean_broker_sock = _validate_sandbox_mount_target(agent_broker_socket, label="agent_broker_socket")
+    clean_tools_dir = _validate_sandbox_mount_target(
+        agent_tools_dir, label="agent_tools_dir", allow_internal=frozenset({"/tools"})
+    )
+    clean_tools_bin = _validate_sandbox_mount_target(
+        agent_tools_bin, label="agent_tools_bin", allow_internal=frozenset({"/tools/bin"})
+    )
+    clean_broker_sock = _validate_sandbox_mount_target(
+        agent_broker_socket, label="agent_broker_socket", allow_internal=frozenset({"/run/mahacata/broker.sock"})
+    )
+    eff_tools_mount = (
+        clean_tools_dir if host_tools_dir is not None else (clean_tools_bin if host_tools_bin is not None else None)
+    )
+    eff_agent_tools_bin = (
+        f"{clean_tools_dir.rstrip('/')}/bin"
+        if host_tools_dir is not None
+        else (clean_tools_bin if host_tools_bin is not None else None)
+    )
+    eff_agent_tools_py = f"{clean_tools_dir.rstrip('/')}/py" if host_tools_dir is not None else None
     if (
-        host_tools_bin is not None
+        eff_tools_mount is not None
         and host_broker_sock is not None
-        and _paths_overlap(clean_tools_bin, clean_broker_sock)
+        and _paths_overlap(eff_tools_mount, clean_broker_sock)
     ):
         raise ProvrunError(
-            f"agent_tools_bin ({clean_tools_bin!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
+            f"tools mount ({eff_tools_mount!r}) and agent_broker_socket ({clean_broker_sock!r}) must not overlap"
         )
-    if host_broker_tok is not None:
-        if host_tools_bin is not None and _paths_overlap(clean_tools_bin, "/run/mahacata/broker.token"):
-            raise ProvrunError(f"agent_tools_bin ({clean_tools_bin!r}) must not overlap /run/mahacata/broker.token")
-        if host_broker_sock is not None and _paths_overlap(clean_broker_sock, "/run/mahacata/broker.token"):
+    if host_broker_tok is not None and host_broker_sock is not None:
+        if _paths_overlap(clean_broker_sock, "/run/mahacata/broker.token"):
             raise ProvrunError("agent_broker_socket must not collide with /run/mahacata/broker.token")
-    if host_tools_bin is not None:
+    if host_tools_dir is not None:
+        cmd.extend(["-v", f"{host_tools_dir}:{clean_tools_dir}:ro"])
+    elif host_tools_bin is not None:
         cmd.extend(["-v", f"{host_tools_bin}:{clean_tools_bin}:ro"])
     if host_code is not None:
         cmd.extend(["-v", f"{host_code}:/code:ro"])
@@ -735,14 +780,20 @@ def build_docker_run_command(
     cmd.extend(["--workdir", "/code" if host_code is not None else "/scratch"])
 
     path_env: str | None = None
-    if host_tools_bin is not None:
+    if eff_agent_tools_bin is not None:
         if container_path is not None and any(ch in container_path for ch in ("\r", "\n", "\x00")):
             raise RunSettingError("container_path must not contain control characters (CR, LF, or NUL)")
         base_path = container_path or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         parts = [p for p in base_path.split(":") if p]
-        if clean_tools_bin not in parts:
-            parts.insert(0, clean_tools_bin)
+        if eff_agent_tools_bin not in parts:
+            parts.insert(0, eff_agent_tools_bin)
         path_env = ":".join(parts)
+    py_entries: list[str] = []
+    if host_code is not None:
+        py_entries.append(_pythonpath_entries("/code", host_code))
+    if eff_agent_tools_py is not None:
+        py_entries.append(eff_agent_tools_py)
+    eff_pythonpath = ":".join(p for p in py_entries if p) or None
     env_vars = build_worker_base_env(
         home="/scratch",
         tmpdir="/tmp",
@@ -752,12 +803,13 @@ def build_docker_run_command(
         request_path="/input/_request.json",
         events_out="/run/provrun-events/events.ndjson",
         path_env=path_env,
-        pythonpath=_pythonpath_entries("/code", host_code) if host_code is not None else None,
+        pythonpath=eff_pythonpath,
         skills_dir="/skills" if host_skills is not None else None,
         paged_dir="/paged" if host_paged is not None else None,
         context_packs_dir="/context/packs" if host_packs is not None else None,
         workspace_dir="/workspace" if host_workspace is not None else None,
-        tools_bin_dir=clean_tools_bin if host_tools_bin is not None else None,
+        tools_dir=clean_tools_dir if host_tools_dir is not None else None,
+        tools_bin_dir=eff_agent_tools_bin,
         broker_socket=clean_broker_sock if host_broker_sock is not None else None,
         broker_url=broker_url,
         broker_token_file="/run/mahacata/broker.token" if host_broker_tok is not None else None,
@@ -771,7 +823,8 @@ def build_docker_run_command(
         cmd.extend(["-e", f"{k}={v}"])
 
     if wrap_with_relay_exec:
-        relay_bin = f"{clean_tools_bin.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
+        assert eff_agent_tools_bin is not None
+        relay_bin = f"{eff_agent_tools_bin.rstrip('/')}/{RELAY_EXEC_BIN_NAME}"
         relay_flags = ["--env-only"] if relay_env_only else []
         cmd.extend(["--entrypoint", relay_bin, clean_img, *relay_flags, "--", ep0, *entrypoint[1:]])
     else:
@@ -1139,6 +1192,102 @@ async def run_container_worker(
                 f"got {actual_id!r}"
             )
 
+    if getattr(run, "runtime_inventory", None) is None:
+        from .runtime_inventory import (
+            build_runtime_inventory,
+            code_pkg_inventory_section,
+            collect_docker_inventory_facts,
+            image_inventory_section,
+        )
+
+        direct_img_id: str | None = None
+        if eff_resolved is not None and _SHA256_IMAGE_ID_RE.fullmatch(eff_resolved.image_id or ""):
+            direct_img_id = eff_resolved.image_id
+        else:
+            direct_info = await asyncio.to_thread(_docker_inspect_json, probe.binary, eff_run_image)
+            if isinstance(direct_info, dict):
+                cand_id = str(direct_info.get("Id") or "").strip()
+                if _SHA256_IMAGE_ID_RE.fullmatch(cand_id):
+                    direct_img_id = cand_id
+        if direct_img_id is not None:
+            inv_facts = await asyncio.to_thread(
+                collect_docker_inventory_facts,
+                direct_img_id,
+                user=eff_user,
+                mode=clean_mode,
+                docker_bin=probe.binary,
+            )
+            direct_tools_manifest: dict[str, Any] | None = None
+            run_tools_dir = getattr(run, "tools_dir", None)
+            if run_tools_dir is not None:
+                m_path = run_tools_dir / "manifest.sha256.json"
+                if m_path.is_file() and not m_path.is_symlink():
+                    import hashlib as _hashlib
+                    import json as _json
+
+                    m_bytes = m_path.read_bytes()
+                    m_sha = _hashlib.sha256(m_bytes).hexdigest()
+                    idx_p = run_tools_dir / "index.json"
+                    srvs: list[str] = []
+                    if idx_p.is_file() and not idx_p.is_symlink():
+                        with contextlib.suppress(ValueError, OSError):
+                            idx_doc = _json.loads(idx_p.read_text(encoding="utf-8"))
+                            srvs = sorted(
+                                {
+                                    str(s.get("server") or "").strip()
+                                    for s in (idx_doc.get("servers") or [])
+                                    if isinstance(s, dict) and str(s.get("server") or "").strip()
+                                }
+                            )
+                    wrappers_list: list[str] = []
+                    with contextlib.suppress(ValueError, OSError):
+                        m_doc = _json.loads(m_bytes.decode("utf-8"))
+                        if isinstance(m_doc, dict):
+                            wrappers_list = sorted(
+                                k[4:]
+                                for k in m_doc
+                                if isinstance(k, str) and k.startswith("bin/") and k.count("/") == 2
+                            )
+                    direct_tools_manifest = {"sha256": m_sha, "servers": srvs, "wrappers": wrappers_list}
+            eff_uri = (
+                (eff_resolved.image_pinned_uri or eff_resolved.image_uri or eff_resolved.image_resolved_ref)
+                if eff_resolved is not None
+                else eff_run_image
+            )
+            eff_dig = (
+                (eff_resolved.image_digest or None) if eff_resolved is not None else extract_image_digest(eff_run_image)
+            )
+            inv_dict, inv_sha = build_runtime_inventory(
+                runtime_kind="docker",
+                facts=inv_facts,
+                image=image_inventory_section(
+                    uri=eff_uri,
+                    digest=eff_dig,
+                    image_id=direct_img_id,
+                ),
+                code_pkg=code_pkg_inventory_section(manifest),
+                tools_manifest=direct_tools_manifest,
+            )
+            run.runtime_inventory = inv_dict
+            run.runtime_inventory_sha256 = inv_sha
+            if not getattr(run, "_sandbox_started_emitted", False) and hasattr(ctx, "recorder"):
+                sb_data: dict[str, Any] = {
+                    "runtime": "docker",
+                    "container_image": eff_run_image,
+                    "image_id": direct_img_id,
+                    "runtime_inventory_sha256": inv_sha,
+                }
+                if eff_resolved is not None and hasattr(eff_resolved, "sandbox_started_fields"):
+                    sb_data.update(eff_resolved.sandbox_started_fields())
+                ctx.recorder.emit(
+                    "sandbox_started",
+                    "run_container_worker",
+                    refs=[ctx.run_uri],
+                    data=sb_data,
+                    payload=inv_dict,
+                )
+                run._sandbox_started_emitted = True
+
     events_dir = ctx.folder / "worker_events"
     if events_dir.is_symlink():
         raise ProvrunError(f"worker events directory must not be a symlink: {events_dir}")
@@ -1179,8 +1328,9 @@ async def run_container_worker(
     tok_file: Path | None = None
     tools_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
-        eff_tools_bin = run.tools_bin_dir
-        if (needs_sidecar or run.broker_token) and eff_tools_bin is None:
+        eff_tools_dir = run.tools_dir
+        eff_tools_bin = None if eff_tools_dir is not None else run.tools_bin_dir
+        if (needs_sidecar or run.broker_token) and eff_tools_dir is None and eff_tools_bin is None:
             tools_tmp_dir = tempfile.TemporaryDirectory(prefix="mahacata-tools-")
             eff_tools_bin = stage_tools_bin(Path(tools_tmp_dir.name) / "tools_bin")
 
@@ -1210,7 +1360,7 @@ async def run_container_worker(
         if needs_sidecar:
             assert internal_net is not None
             assert run.broker_socket_path is not None
-            assert eff_tools_bin is not None
+            assert eff_tools_dir is not None or eff_tools_bin is not None
             if sidecar_image is not None:
                 from .image_resolver import _check_raw_oci_http_policy
 
@@ -1256,6 +1406,8 @@ async def run_container_worker(
                 run_id=ctx.run_id,
                 internal_network_name=internal_net,
                 broker_socket_path=run.broker_socket_path,
+                tools_dir=eff_tools_dir,
+                agent_tools_dir=run.agent_tools_dir,
                 tools_bin_dir=eff_tools_bin,
                 agent_tools_bin=run.agent_tools_bin,
                 agent_broker_socket=run.agent_broker_socket,
@@ -1284,6 +1436,8 @@ async def run_container_worker(
             paged_dir=run.paged_dir,
             context_packs_dir=run.context_packs_dir,
             workspace_dir=run.workspace_dir,
+            tools_dir=eff_tools_dir,
+            agent_tools_dir=run.agent_tools_dir,
             tools_bin_dir=eff_tools_bin,
             agent_tools_bin=run.agent_tools_bin,
             broker_socket_path=eff_worker_sock,

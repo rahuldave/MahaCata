@@ -95,12 +95,17 @@ POLICY_FIELDS: tuple[PolicyField, ...] = (
     PolicyField(("data", "db", "max_rows"), "cap"),
     PolicyField(("execution", "max_timeout"), "cap"),
     PolicyField(("execution", "max_request_limit"), "cap"),
+    PolicyField(("execution", "rlm_max_calls"), "cap", strict_default=64),
+    PolicyField(("execution", "rlm_max_concurrency"), "cap", strict_default=4),
+    PolicyField(("execution", "rlm_max_total_tokens"), "cap"),
+    PolicyField(("execution", "rlm_max_cost_usd"), "cap"),
     PolicyField(("delegation", "max_depth"), "cap"),
     PolicyField(("delegation", "max_fanout"), "cap"),
     PolicyField(("delegation", "max_budget_usd"), "cap"),
     PolicyField(("surfaces", "allowed_surface_types"), "allowlist"),
     PolicyField(("tools", "allowed_tools"), "allowlist"),
     PolicyField(("execution", "allowed_models"), "allowlist"),
+    PolicyField(("execution", "rlm_allowed_models"), "allowlist"),
     PolicyField(("execution", "allowed_backends"), "allowlist"),
     PolicyField(("execution", "allowed_code_uris"), "allowlist"),
     PolicyField(("execution", "allowed_runtimes"), "allowlist"),
@@ -136,17 +141,14 @@ def _check_strict_omitted_field(path: tuple[str, ...], val: Any) -> None:
         extra = [s for s in val if not isinstance(s, str) or s.strip().lower() not in allowed]
         if extra:
             raise ProveviError(f"strict parent profile forbids widening {dotted} with {extra!r}")
-    if (
-        pf.kind == "cap"
-        and isinstance(pf.strict_default, (int, float))
-        and not isinstance(pf.strict_default, bool)
-        and isinstance(val, (int, float))
-        and not isinstance(val, bool)
-        and val > pf.strict_default
-    ):
-        raise ProveviError(
-            f"strict parent profile forbids raising {dotted} above default {pf.strict_default!r} to {val!r}"
-        )
+    if pf.kind == "cap" and isinstance(pf.strict_default, (int, float)) and not isinstance(pf.strict_default, bool):
+        if val is None:
+            raise ProveviError(f"strict parent profile forbids clearing {dotted} default {pf.strict_default!r}")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if not math.isfinite(float(val)) or val > pf.strict_default:
+                raise ProveviError(
+                    f"strict parent profile forbids raising {dotted} above default {pf.strict_default!r} to {val!r}"
+                )
 
 
 def _check_strict_added_subtree(path: tuple[str, ...], val: Any) -> None:
@@ -726,6 +728,16 @@ def _image_uri_matches_pattern(candidate_uri: str, pattern: str) -> bool:
     return True
 
 
+def _as_pos_int_default(doc: Mapping[str, Any], path: tuple[str, ...], default: int) -> int:
+    """Validate a non-nullable positive integer field at path, returning default only when omitted."""
+    present, val = _nested_get(doc, path)
+    if not present:
+        return default
+    if val is None or isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise ProveviError(f"profile {'.'.join(path)} must be a positive integer, not {val!r}")
+    return val
+
+
 def _as_pos_int_opt(doc: Mapping[str, Any], path: tuple[str, ...]) -> int | None:
     """Validate an optional positive integer field at path."""
     present, val = _nested_get(doc, path)
@@ -766,6 +778,15 @@ def _canonical_model_folder(raw: str) -> tuple[str, str | None]:
     return base, sel
 
 
+def _normalize_model_id_sep(raw: str) -> str:
+    """Normalize only a leading ``provider:model`` separator to ``provider/model``, preserving inner ``:tag``."""
+    colon_idx = raw.find(":")
+    slash_idx = raw.find("/")
+    if colon_idx > 0 and (slash_idx < 0 or colon_idx < slash_idx):
+        return f"{raw[:colon_idx]}/{raw[colon_idx + 1 :]}"
+    return raw
+
+
 def _model_matches_entry(candidate: str, entry: str) -> bool:
     """Return True if candidate model ID or model:// URI matches a policy allow/deny entry."""
     cand = candidate.strip()
@@ -773,7 +794,7 @@ def _model_matches_entry(candidate: str, entry: str) -> bool:
     if cand == ent:
         return True
     if not (cand.startswith("model://") or ent.startswith("model://")):
-        return cand.replace(":", "/", 1) == ent.replace(":", "/", 1)
+        return _normalize_model_id_sep(cand) == _normalize_model_id_sep(ent)
     if not (cand.startswith("model://") and ent.startswith("model://")):
         return False
     cand_base, cand_sel = _canonical_model_folder(cand)
@@ -810,6 +831,11 @@ class ProfilePolicy:
     denied_models: tuple[str, ...] = ()  # Denylist of forbidden model IDs or URIs
     llm_proxy_enabled: bool = True  # Permit BrokerGateway Host LLM Egress Proxy calls
     llm_proxy_allowed_hosts: tuple[str, ...] = ()  # Private/VPC HTTPS hostnames allowlisted for LLM egress proxy
+    rlm_allowed_models: tuple[str, ...] = ()  # Optional narrower allowlist for /llm/complete sub-calls
+    rlm_max_calls: int = 64  # Maximum /llm/complete (and capped passthrough) calls per run session
+    rlm_max_concurrency: int = 4  # Maximum concurrent RLM LLM calls per run session
+    rlm_max_total_tokens: int | None = None  # Optional cumulative token cap across RLM calls per run session
+    rlm_max_cost_usd: float | None = None  # Optional cumulative USD spend cap across RLM calls per run session
     allowed_tools: tuple[str, ...] = ()  # Non-empty allowlist of permitted tool names
     denied_tools: tuple[str, ...] = ()  # Denylist of forbidden tool names
     allowed_backends: tuple[str, ...] = ()  # Non-empty allowlist of permitted backend names
@@ -1056,6 +1082,36 @@ class ProfilePolicy:
             if not any(_model_matches_entry(cand, allowed) for cand in candidates for allowed in self.allowed_models):
                 raise ProveviError(f"profile policy forbids model {model!r}; allowed: {list(self.allowed_models)}")
 
+    def check_rlm_model(
+        self,
+        model: str,  # Model string or model:// URI
+        *,
+        resolved_model_id: str | None = None,  # Optional resolved backend model ID for model:// manifests
+        pinned_model_uri: str | None = None,  # Optional pinned model:// URI returned by ModelResolver
+        extra_model_ids: Sequence[str] = (),  # Optional additional provider-prefixed IDs to check
+    ) -> None:  # Nothing; raises ProveviError if model violates allowed_models, denied_models, or rlm_allowed_models
+        """Verify that an RLM model call satisfies base model policy and optional ``rlm_allowed_models``."""
+        self.check_model(
+            model,
+            resolved_model_id=resolved_model_id,
+            pinned_model_uri=pinned_model_uri,
+            extra_model_ids=extra_model_ids,
+        )
+        if not self.rlm_allowed_models:
+            return
+        candidates = [model]
+        if pinned_model_uri is not None:
+            candidates.append(pinned_model_uri)
+        if resolved_model_id is not None:
+            candidates.append(resolved_model_id)
+        for extra_id in extra_model_ids:
+            if isinstance(extra_id, str) and extra_id.strip():
+                candidates.append(extra_id.strip())
+        if not any(_model_matches_entry(cand, allowed) for cand in candidates for allowed in self.rlm_allowed_models):
+            raise ProveviError(
+                f"profile policy forbids RLM model {model!r}; rlm_allowed_models: {list(self.rlm_allowed_models)}"
+            )
+
     def check_tool(
         self,
         tool_name: str,  # Tool name declared on an AgentSpec
@@ -1206,6 +1262,11 @@ class ProfilePolicy:
             "denied_models": list(self.denied_models),
             "llm_proxy_enabled": self.llm_proxy_enabled,
             "llm_proxy_allowed_hosts": list(self.llm_proxy_allowed_hosts),
+            "rlm_allowed_models": list(self.rlm_allowed_models),
+            "rlm_max_calls": self.rlm_max_calls,
+            "rlm_max_concurrency": self.rlm_max_concurrency,
+            "rlm_max_total_tokens": self.rlm_max_total_tokens,
+            "rlm_max_cost_usd": self.rlm_max_cost_usd,
             "allowed_tools": list(self.allowed_tools),
             "denied_tools": list(self.denied_tools),
             "allowed_backends": list(self.allowed_backends),
@@ -1310,6 +1371,11 @@ def compile_profile_policy(
             for h in _as_str_tuple(doc, ("execution", "llm_proxy_allowed_hosts"))
             if h.strip().rstrip(".")
         ),
+        rlm_allowed_models=_as_str_tuple(doc, ("execution", "rlm_allowed_models")),
+        rlm_max_calls=_as_pos_int_default(doc, ("execution", "rlm_max_calls"), 64),
+        rlm_max_concurrency=_as_pos_int_default(doc, ("execution", "rlm_max_concurrency"), 4),
+        rlm_max_total_tokens=_as_pos_int_opt(doc, ("execution", "rlm_max_total_tokens")),
+        rlm_max_cost_usd=_as_pos_float_opt(doc, ("execution", "rlm_max_cost_usd")),
         allowed_tools=_as_str_tuple(doc, ("tools", "allowed_tools")),
         denied_tools=_as_str_tuple(doc, ("tools", "denied_tools")),
         allowed_backends=_as_str_tuple(doc, ("execution", "allowed_backends")),

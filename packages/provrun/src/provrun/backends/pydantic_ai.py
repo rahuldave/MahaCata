@@ -657,6 +657,8 @@ class PydanticAIBackend(InProcessBackend):
         pinned_model_id: str,  # Pinned model identifier from a ModelManifest
     ) -> str:  # Model identifier formatted as provider:model for PydanticAI
         """Format a cataloged provider and pinned model ID in PydanticAI ``provider:model`` form."""
+        if provider == "openrouter":
+            return pinned_model_id if pinned_model_id.startswith("openrouter:") else f"openrouter:{pinned_model_id}"
         if ":" in pinned_model_id:
             return pinned_model_id
         return f"{provider}:{pinned_model_id}"
