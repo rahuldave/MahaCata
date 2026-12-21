@@ -19,9 +19,10 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from provcat import NotFound, ProvcatError, StoreError, UriError, parse
+from provcat import CommitsNotSupported, NotFound, NothingToCommit, ProvcatError, StoreError, UriError, parse
 from provcat.discover import discover_manifest_folders
 
+from .backends import backend_supports
 from .errors import ProvrunError, RunSettingError
 
 if TYPE_CHECKING:
@@ -692,6 +693,12 @@ def write_code_pkg(
     catalog.put(file_uri, raw_bytes)
     try:
         commit_uri = fs.commit(folder, message)
+    except NothingToCommit:
+        pin_uri = fs.pin(folder)
+        commit_sel = pin_uri.split("?at=", 1)[1] if "?at=" in pin_uri else ""
+        pinned = f"{folder}?at={commit_sel}" if commit_sel else folder
+    except CommitsNotSupported:
+        pinned = file_uri
     except StoreError as exc:
         msg = str(exc).lower()
         if "nothing to commit" in msg or "no changes" in msg:
@@ -743,7 +750,7 @@ def resolve_code_pkg_uri(
             raise RunSettingError(f"settings['code_pkg'] must start with code+pkg://, got {code_pkg_uri!r}")
 
     if code_pkg_uri is not None or has_code_dir:
-        if backend != "workflow":
+        if not backend_supports(backend, "supports_code_pkg"):
             raise RunSettingError(f"code+pkg:// and --code-dir require backend='workflow', not {backend!r}")
         if clean_model.startswith("model://"):
             raise RunSettingError("code+pkg:// and --code-dir cannot be combined with a cataloged model:// URI")

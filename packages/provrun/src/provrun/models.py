@@ -17,9 +17,11 @@ from urllib.parse import urlparse
 
 import yaml
 from provcat import Catalog, NotFound, ProvcatError, UriError, parse
+from provcat import is_valid_credential_ref
 from provevi.events import sha256_bytes
 from provevi.telemetry import load_yaml
 
+from .backends import Backend, get_backend_class, list_backends
 from .errors import RunSettingError
 
 __all__ = [
@@ -43,9 +45,7 @@ _MAX_MANIFEST_SCAN = 500
 _MAX_SCHEME_VISITS = 2000
 
 _VALID_PROVIDERS = frozenset({"anthropic", "openai", "azure-foundry", "aws-bedrock", "gcp-vertex", "local"})
-_VALID_BACKENDS = frozenset({"litellm", "pydantic-ai", "workflow"})
 _VALID_ENDPOINT_KINDS = frozenset({"direct", "azure_foundry", "bedrock", "vertex", "openai_compatible"})
-_VALID_CRED_PREFIXES = ("env:", "local-vault:", "azure-kv:", "vault:", "role:", "auth-file:")
 
 
 def _check_base_url(raw: Any, where: str) -> str | None:
@@ -80,7 +80,7 @@ def _check_credential_ref(ref: Any, where: str) -> str | None:
     if not isinstance(ref, str) or not ref.strip():
         raise RunSettingError(f"{where}: credential_ref must be null or a reference string")
     text = ref.strip()
-    if not text.startswith(_VALID_CRED_PREFIXES) or len(text.split(":", 1)[1].strip()) == 0:
+    if not is_valid_credential_ref(text):
         raise RunSettingError(
             f"{where}: credential_ref must use env:, local-vault:, azure-kv:, vault:, role: "
             "or auth-file: (never a raw secret)"
@@ -94,7 +94,7 @@ def _check_strict_pin(catalog: Catalog, uri: str, pinned: str, mode: str, where:
         return
     resolved = catalog.resolve(uri).physical
     store = catalog.stores.get(resolved.scheme)
-    if store is not None and getattr(store, "driver", None) == "file":
+    if store is not None and bool(getattr(store, "is_local_file", getattr(store, "driver", None) == "file")):
         raise RunSettingError(f"{where}: strict mode refuses unversioned file store for {uri!r}")
     if parse(pinned).selector is None:
         raise RunSettingError(f"{where}: strict mode requires a pinned commit or version for {uri!r}")
@@ -191,15 +191,10 @@ class ModelManifest:
         backend_name: str,  # Target backend ("litellm", "pydantic-ai" or "workflow")
     ) -> str:  # Model identifier formatted for backend_name
         """Format this manifest's provider and pinned_model_id for a provrun backend."""
-        if backend_name == "workflow":
-            return self.pinned_model_id
-        if backend_name == "pydantic-ai":
-            if ":" in self.pinned_model_id:
-                return self.pinned_model_id
-            return f"{self.provider}:{self.pinned_model_id}"
-        if "/" in self.pinned_model_id or self.provider == "local":
-            return self.pinned_model_id
-        return f"{self.provider}/{self.pinned_model_id}"
+        backend_cls = get_backend_class(backend_name)
+        if backend_cls is not None:
+            return backend_cls.format_model_id(self.provider, self.pinned_model_id)
+        return Backend.format_model_id(self.provider, self.pinned_model_id)
 
     def custom_price_table(
         self,
@@ -302,8 +297,9 @@ def parse_model_manifest(
         raise RunSettingError(f"model {uri!r}: pinned_model_id must be a non-empty string")
     pinned_model_id = raw_pinned_model.strip()
     backend = str(doc.get("backend") or "litellm").strip()
-    if backend not in _VALID_BACKENDS:
-        raise RunSettingError(f"model {uri!r}: backend must be one of {sorted(_VALID_BACKENDS)}")
+    valid_backends = sorted(list_backends())
+    if backend not in valid_backends:
+        raise RunSettingError(f"model {uri!r}: backend must be one of {valid_backends}")
     endpoint = ModelEndpoint.from_dict(doc.get("endpoint"), f"model {uri!r}")
     limits_raw = doc.get("limits") if doc.get("limits") is not None else {}
     if not isinstance(limits_raw, dict):
@@ -470,7 +466,7 @@ def _write_manifest_bytes(catalog: Catalog, folder_uri: str, file_uri: str, raw_
     resolved = catalog.resolve(file_uri).physical
     store = catalog.stores.get(resolved.scheme)
     fs = catalog.fs(register=False)
-    if store is not None and callable(getattr(store, "commit", None)) and getattr(store, "supports_commits", True):
+    if store is not None and bool(getattr(store, "supports_commits", False)):
         with fs.transaction(commit_folder=folder_uri, message=message) as txn:
             with fs.open(file_uri, "wb") as fh:
                 fh.write(raw_bytes)

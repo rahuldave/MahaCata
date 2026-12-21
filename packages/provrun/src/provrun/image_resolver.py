@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from provcat import (
+    DOCKER_HUB_ALIASES,
     AccessDenied,
     Catalog,
     ConfigError,
@@ -30,6 +31,7 @@ from provcat import (
     ImageSource,
     ProvcatError,
     canonicalize_external_image_uri,
+    normalize_registry_host,
     parse_image_manifest,
     read_image,
     validate_image_uri,
@@ -44,19 +46,25 @@ if TYPE_CHECKING:
     from .access import Grant
 
 __all__ = [
+    "ATTESTATION_VERIFIERS",
+    "AttestationRequest",
     "DOCKER_HUB_AUTH_KEYS",
     "ImageResolver",
     "ResolvedImageContext",
     "ephemeral_docker_config",
     "extract_credentials_from_lease",
+    "extract_slsa_commit_matches",
+    "get_attestation_verifier",
     "image_attestation_gate",
     "image_registry_gate",
     "map_ref_to_mirror",
+    "register_attestation_verifier",
     "resolve_registry_host",
+    "verify_attestation",
 ]
 
 DOCKER_HUB_AUTH_KEYS: tuple[str, ...] = ("https://index.docker.io/v1/", "index.docker.io")
-_DOCKER_HUB_ALIASES: frozenset[str] = frozenset({"docker.io", "index.docker.io", "registry-1.docker.io"})
+_DOCKER_HUB_ALIASES: frozenset[str] = DOCKER_HUB_ALIASES | {"docker.io"}
 _SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _ALLOWED_PASSTHROUGH_ENV: tuple[str, ...] = (
     "PATH",
@@ -85,7 +93,7 @@ def resolve_registry_host(
         return "docker.io"
     first = clean.split("/", 1)[0].lower()
     if "." in first or ":" in first or first == "localhost":
-        return "docker.io" if first in _DOCKER_HUB_ALIASES else first
+        return normalize_registry_host(first)
     return "docker.io"
 
 
@@ -93,8 +101,7 @@ def _effective_registry_host(source: ImageSource) -> str:
     """Return the verified registry host of ``source``, refusing mismatches between ``source.registry`` and ``ref``."""
     ref_host = resolve_registry_host(source.ref)
     if source.registry:
-        raw_reg = source.registry.strip().lower()
-        norm_reg = "docker.io" if raw_reg in _DOCKER_HUB_ALIASES else raw_reg
+        norm_reg = normalize_registry_host(source.registry)
         if norm_reg != ref_host:
             raise RunSettingError(
                 f"image source.registry ({source.registry!r}) does not match source.ref host ({ref_host!r})"
@@ -838,7 +845,7 @@ def _canonical_hub_source_ref(raw_ref: str) -> str:
     first, rest = head.split("/", 1)
     first_low = first.lower()
     if "." in first or ":" in first or first_low == "localhost":
-        if first_low in ("docker.io", "index.docker.io", "registry-1.docker.io"):
+        if normalize_registry_host(first) == "docker.io":
             return f"docker.io/library/{rest}" if "/" not in rest else f"docker.io/{rest}"
         return head
     return f"docker.io/{head}"
@@ -850,6 +857,173 @@ def _validate_safe_cosign_arg(value: str, *, label: str) -> str:
     if not clean or clean.startswith("-") or any(ch in clean for ch in ("\x00", "\r", "\n")):
         raise RunSettingError(f"invalid {label} {value!r}")
     return clean
+
+
+def extract_slsa_commit_matches(
+    stdout: str,  # JSON-lines output from `cosign verify-attestation --type slsaprovenance`
+    expected_commit: str,  # Expected source commit hash declared by the manifest
+) -> bool:  # True when at least one decoded DSSE payload mentions expected_commit
+    """Return True when cosign SLSA attestation output references ``expected_commit``."""
+    needle = expected_commit.strip().lower()
+    if not needle:
+        return False
+    for line in stdout.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        payload_b64 = doc.get("payload") if isinstance(doc, dict) else None
+        if isinstance(payload_b64, str):
+            try:
+                decoded = base64.b64decode(payload_b64).decode("utf-8", errors="replace").lower()
+            except ValueError:
+                continue
+            if needle in decoded:
+                return True
+        elif needle in json.dumps(doc).lower():
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class AttestationRequest:
+    """Unified inputs for verifying a container image attestation through ``ATTESTATION_VERIFIERS``."""
+
+    kind: str  # Attestation kind ("mounted_source", "cosign", or "slsa")
+    image_ref: str  # Validated digest-pinned OCI image reference
+    code_dir: Path | None = None  # Verified local code snapshot directory for mounted_source
+    package_name: str = ""  # Optional code package name for error messages
+    cosign_bin: str | None = None  # Optional explicit cosign binary path
+    cosign_key: str | None = None  # Optional cosign --key path or URI
+    certificate_identity: str | None = None  # Optional exact OIDC certificate identity
+    certificate_identity_regexp: str | None = None  # Optional OIDC certificate identity regex
+    certificate_oidc_issuer: str | None = None  # Optional OIDC certificate issuer URL
+    expected_source_commit: str | None = None  # Expected git/catalog commit for SLSA provenance
+    env: Mapping[str, str] | None = None  # Optional explicit subprocess environment
+    custom_verifier: Callable[[str], bool] | None = None  # Optional custom verification hook
+    issuer_label: str = "certificate_oidc_issuer"  # Error label for invalid issuer option values
+    subject_label: str = "certificate_identity_regexp"  # Error label for invalid subject regexp values
+    failure_noun: str = "verification"  # Noun used in failed cosign subprocess error messages
+
+
+AttestationVerifier = Callable[[AttestationRequest], None]
+ATTESTATION_VERIFIERS: dict[str, AttestationVerifier] = {}
+
+
+def register_attestation_verifier(
+    kind: str,  # Attestation kind name such as "mounted_source", "cosign", or "slsa"
+    verifier: AttestationVerifier,  # Callable raising RunSettingError on failed verification
+) -> None:  # Nothing
+    """Register a container attestation verifier under ``kind`` in ``ATTESTATION_VERIFIERS``."""
+    ATTESTATION_VERIFIERS[kind.strip().lower()] = verifier
+
+
+def get_attestation_verifier(
+    kind: str,  # Attestation kind name
+) -> AttestationVerifier | None:  # Registered verifier callable, or None if unsupported
+    """Look up a registered container attestation verifier by ``kind``."""
+    return ATTESTATION_VERIFIERS.get(kind.strip().lower())
+
+
+def verify_attestation(
+    request: AttestationRequest,  # Attestation verification request
+) -> None:  # Nothing; raises RunSettingError when verification fails or kind is unknown
+    """Dispatch container attestation verification through the registered verifier for ``request.kind``."""
+    verifier = get_attestation_verifier(request.kind)
+    if verifier is None:
+        raise RunSettingError(
+            f"strict mode forbids container attestation kind {request.kind!r} for {request.image_ref!r}; "
+            f"allowed: {tuple(sorted(ATTESTATION_VERIFIERS))}"
+        )
+    verifier(request)
+
+
+def _verify_mounted_source_attestation(req: AttestationRequest) -> None:
+    """Verify that a verified local source snapshot directory is mounted for the container."""
+    if req.code_dir is None or not Path(req.code_dir).is_dir():
+        label = req.package_name or req.image_ref
+        raise RunSettingError(
+            f"container attestation 'mounted_source' requires a verified source snapshot for {label!r}"
+        )
+
+
+def _verify_cosign_or_slsa_request(req: AttestationRequest) -> None:
+    """Verify a ``cosign`` signature or ``slsa`` provenance attestation using host ``cosign``."""
+    from .code_pkg import _validate_oci_image_ref
+
+    clean_kind = req.kind.strip().lower()
+    if clean_kind not in ("cosign", "slsa"):
+        raise RunSettingError(
+            f"strict mode forbids container attestation kind {req.kind!r} for {req.image_ref!r}; "
+            "expected 'cosign' or 'slsa'"
+        )
+    safe_ref = _validate_oci_image_ref(req.image_ref, field_name="canonical_digest_ref")
+    if req.custom_verifier is not None:
+        if not req.custom_verifier(safe_ref):
+            raise RunSettingError(f"container {clean_kind} attestation verification failed for {safe_ref!r}")
+        return
+    cb = req.cosign_bin or shutil.which("cosign")
+    if not cb:
+        raise RunSettingError(
+            f"strict mode requires verified {clean_kind} attestation for {safe_ref!r}, "
+            "but cosign is not installed; install cosign or use attestation: mounted_source"
+        )
+    flags: list[str] = []
+    if req.cosign_key:
+        flags.extend(["--key", _validate_safe_cosign_arg(req.cosign_key, label="cosign_key")])
+    elif req.certificate_identity and req.certificate_oidc_issuer:
+        flags.extend(
+            [
+                "--certificate-identity",
+                _validate_safe_cosign_arg(req.certificate_identity, label="certificate_identity"),
+                "--certificate-oidc-issuer",
+                _validate_safe_cosign_arg(req.certificate_oidc_issuer, label=req.issuer_label),
+            ]
+        )
+    elif req.certificate_identity_regexp and req.certificate_oidc_issuer:
+        flags.extend(
+            [
+                "--certificate-identity-regexp",
+                _validate_safe_cosign_arg(req.certificate_identity_regexp, label=req.subject_label),
+                "--certificate-oidc-issuer",
+                _validate_safe_cosign_arg(req.certificate_oidc_issuer, label=req.issuer_label),
+            ]
+        )
+    else:
+        raise RunSettingError(
+            f"{clean_kind} verification for {safe_ref!r} requires cosign_key, "
+            "certificate_identity/certificate_identity_regexp + certificate_oidc_issuer, "
+            "or an explicit attestation_verifier"
+        )
+    if clean_kind == "cosign":
+        cmd = [cb, "verify", *flags, safe_ref]
+    else:
+        cmd = [cb, "verify-attestation", "--type", "slsaprovenance", *flags, safe_ref]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env=dict(req.env) if req.env is not None else None,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RunSettingError(f"container {clean_kind} {req.failure_noun} failed for {safe_ref!r}: {detail}")
+    if clean_kind == "slsa" and req.expected_source_commit is not None:
+        if not extract_slsa_commit_matches(proc.stdout or "", req.expected_source_commit):
+            raise RunSettingError(
+                f"container slsa provenance for {safe_ref!r} does not match "
+                f"source.commit {req.expected_source_commit!r}"
+            )
+
+
+register_attestation_verifier("mounted_source", _verify_mounted_source_attestation)
+register_attestation_verifier("cosign", _verify_cosign_or_slsa_request)
+register_attestation_verifier("slsa", _verify_cosign_or_slsa_request)
 
 
 def _verify_cosign_or_slsa(
@@ -865,51 +1039,22 @@ def _verify_cosign_or_slsa(
     custom_verifier: Callable[[str], bool] | None = None,
 ) -> None:
     """Run host-side ``cosign verify`` or ``cosign verify-attestation`` under an explicit isolated env."""
-    from .code_pkg import _validate_oci_image_ref
-
-    safe_ref = _validate_oci_image_ref(canonical_digest_ref, field_name="canonical_digest_ref")
-    if custom_verifier is not None:
-        if not custom_verifier(safe_ref):
-            raise RunSettingError(f"container {attestation_kind} verification failed for {safe_ref!r}")
-        return
-    cb = cosign_bin or shutil.which("cosign")
-    if not cb:
-        raise RunSettingError(
-            f"strict mode requires verified {attestation_kind} attestation for {safe_ref!r}, "
-            "but cosign is not installed"
+    verify_attestation(
+        AttestationRequest(
+            kind=attestation_kind,
+            image_ref=canonical_digest_ref,
+            cosign_bin=cosign_bin,
+            cosign_key=cosign_key,
+            certificate_identity_regexp=subject,
+            certificate_oidc_issuer=issuer,
+            expected_source_commit=expected_source_commit,
+            env=env,
+            custom_verifier=custom_verifier,
+            issuer_label="attestation.issuer",
+            subject_label="attestation.subject",
+            failure_noun="verification",
         )
-    flags: list[str] = []
-    if cosign_key:
-        flags.extend(["--key", _validate_safe_cosign_arg(cosign_key, label="cosign_key")])
-    elif issuer and subject:
-        flags.extend(
-            [
-                "--certificate-oidc-issuer",
-                _validate_safe_cosign_arg(issuer, label="attestation.issuer"),
-                "--certificate-identity-regexp",
-                _validate_safe_cosign_arg(subject, label="attestation.subject"),
-            ]
-        )
-    else:
-        raise RunSettingError(
-            f"{attestation_kind} verification for {safe_ref!r} requires cosign_key or "
-            "attestation.issuer + attestation.subject"
-        )
-    if attestation_kind == "cosign":
-        cmd = [cb, "verify", *flags, safe_ref]
-    else:
-        cmd = [cb, "verify-attestation", "--type", "slsaprovenance", *flags, safe_ref]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False, env=dict(env))
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        raise RunSettingError(f"container {attestation_kind} verification failed for {safe_ref!r}: {detail}")
-    if attestation_kind == "slsa" and expected_source_commit:
-        from .docker_orchestrator import _extract_slsa_commit_matches
-
-        if not _extract_slsa_commit_matches(proc.stdout or "", expected_source_commit):
-            raise RunSettingError(
-                f"container slsa provenance for {safe_ref!r} does not match source.commit {expected_source_commit!r}"
-            )
+    )
 
 
 class ImageResolver:

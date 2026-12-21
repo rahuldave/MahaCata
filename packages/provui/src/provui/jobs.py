@@ -46,14 +46,6 @@ __all__ = [
 ]
 
 _EXEC_ID_RE = re.compile(r"^exec-\d{8}T\d{6}Z-[0-9a-f]{8}\Z")
-_S3_ENV_KEYS: tuple[str, ...] = (
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_DEFAULT_REGION",
-    "AWS_REGION",
-    "AWS_ENDPOINT_URL",
-)
 _HIDDEN_META_TOKENS = (
     "secret",
     "token",
@@ -487,16 +479,18 @@ class JobSupervisor:
                 for t_doc in raw["tenants"].values():
                     if isinstance(t_doc, Mapping) and isinstance(t_doc.get("stores"), Mapping):
                         store_blocks.append(t_doc["stores"])
+        from provcat.stores import DRIVERS
+
         drivers = {
             str(spec.get("driver", "")).strip().lower()
             for block in store_blocks
             for spec in block.values()
             if isinstance(spec, Mapping)
         }
-        if "s3" in drivers:
-            extra_keys.extend(_S3_ENV_KEYS)
-        if "lakefs" in drivers:
-            extra_keys.extend(("LAKEFS_ACCESS_KEY_ID", "LAKEFS_SECRET_ACCESS_KEY", "LAKEFS_ENDPOINT"))
+        for drv in sorted(drivers):
+            cls = DRIVERS.get(drv)
+            if cls is not None and cls.worker_env_keys:
+                extra_keys.extend(cls.worker_env_keys)
         return tuple(dict.fromkeys(extra_keys))
 
     def _worker_runtime_config(self, handle: ExecutionHandle) -> RuntimeConfig:

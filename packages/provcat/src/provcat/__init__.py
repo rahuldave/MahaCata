@@ -6,9 +6,11 @@ from .node_cache import NodeBlobCache, assert_distinct_inodes, project_readonly,
 from .config import ConfigSource, EmptyConfig, EtcdConfig, YamlConfig, open_config
 from .discover import ManifestDiscovery, discover_manifest_folders, discover_manifest_folders_detailed
 from .errors import (
+    CommitsNotSupported,
     ConfigError,
     ImageNotFoundError,
     NotFound,
+    NothingToCommit,
     OfflineMiss,
     ProvcatError,
     ResolveError,
@@ -56,6 +58,14 @@ from .mcp import (
     write_mcp,
 )
 from .resolver import Resolution, Resolver, TemplateResolver
+from .shared import (
+    CREDENTIAL_REF_RE,
+    DOCKER_HUB_ALIASES,
+    FORBIDDEN_AUTH_HEADERS,
+    VALID_CREDENTIAL_SCHEMES,
+    is_valid_credential_ref,
+    normalize_registry_host,
+)
 from .stores import DRIVERS, CommitInfo, Entry, Store, register_driver
 from .uri import Selector, Uri, parse
 
@@ -67,16 +77,20 @@ __all__ = [
     "AgentMcpHosting",
     "AgentMcpSignature",
     "AgentMcpTarget",
+    "CREDENTIAL_REF_RE",
     "Cache",
     "Catalog",
     "CommitInfo",
+    "CommitsNotSupported",
     "ConfigError",
     "ConfigSource",
     "Context",
+    "DOCKER_HUB_ALIASES",
     "DRIVERS",
     "EmptyConfig",
     "Entry",
     "EtcdConfig",
+    "FORBIDDEN_AUTH_HEADERS",
     "Hooks",
     "IMAGE_API_VERSION",
     "IMAGE_ATTESTATION_KINDS",
@@ -100,6 +114,7 @@ __all__ = [
     "McpPolicyConfig",
     "NodeBlobCache",
     "NotFound",
+    "NothingToCommit",
     "OfflineMiss",
     "ParsedImageUri",
     "ProvcatError",
@@ -114,14 +129,17 @@ __all__ = [
     "TemplateResolver",
     "Uri",
     "UriError",
+    "VALID_CREDENTIAL_SCHEMES",
     "YamlConfig",
     "assert_distinct_inodes",
     "canonicalize_external_image_uri",
     "discover_manifest_folders",
     "discover_manifest_folders_detailed",
     "image_basic_gate",
+    "is_valid_credential_ref",
     "list_images",
     "list_mcps",
+    "normalize_registry_host",
     "open_config",
     "parse",
     "parse_image_manifest",

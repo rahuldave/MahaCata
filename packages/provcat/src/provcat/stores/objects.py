@@ -85,7 +85,7 @@ from typing import BinaryIO
 from urllib.parse import quote
 
 from ..cache import Cache, find_twins
-from ..errors import NotFound, OfflineMiss, StoreError, UriError
+from ..errors import NotFound, NothingToCommit, OfflineMiss, StoreError, UriError
 from ..uri import Selector, Uri, _check_segment
 from . import CommitInfo, Entry, Store
 
@@ -128,6 +128,7 @@ class ObjectStore(Store):
 
     page_size: int | None = None  # None leaves it to the server; tests set it small to force paging
     refs_in_path = False  # The first folder is a branch; a commit or a version goes in ?at=
+    supports_commits = True
 
     @abstractmethod
     def locate(
@@ -833,7 +834,7 @@ class ObjectStore(Store):
             if not files:
                 raise StoreError(f"{uri}: no files to commit")
             if last and not allow_empty and self._manifest(uri, last[1], None)["files"] == files:
-                raise StoreError(f"{uri}: nothing to commit; no file changed since commit {last[1]}")
+                raise NothingToCommit(f"{uri}: nothing to commit; no file changed since commit {last[1]}")
             number = last[0] + 1 if last else 1
             made = datetime.now(UTC)
             manifest = {

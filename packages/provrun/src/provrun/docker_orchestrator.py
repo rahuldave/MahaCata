@@ -9,9 +9,7 @@ attestation (``mounted_source``, ``cosign``, or ``slsa``) in ``strict`` mode.
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextlib
-import json
 import math
 import os
 import re
@@ -39,6 +37,7 @@ from .code_pkg import (
 from .context import evidence_mode
 from .errors import ProvrunError, RunSettingError
 from .image_resolver import (
+    AttestationRequest,
     ImageResolver,
     ResolvedImageContext,
     _docker_inspect_json,
@@ -49,8 +48,10 @@ from .image_resolver import (
     _verify_resolved_image_matches_runtime,
     ephemeral_docker_config,
     extract_credentials_from_lease,
+    extract_slsa_commit_matches,
     map_ref_to_mirror,
     resolve_registry_host,
+    verify_attestation,
 )
 from .mcp_cli import RELAY_EXEC_BIN_NAME, stage_tools_bin
 from .orchestrator import (
@@ -71,11 +72,11 @@ from .sandbox_uv import (
     _BLOCKED_EXTRA_ENV,
     _DEFAULT_RELAY_IDLE_TIMEOUT,
     WorkerRunResult,
-    _is_blocked_extra_env,
     _paths_overlap,
     _pythonpath_entries,
     _validate_relay_idle_timeout,
     _validate_sandbox_mount_target,
+    build_worker_base_env,
 )
 from .secrets import SecretLease, SecretsManager, default_secrets_manager
 from .worker_protocol import (
@@ -125,7 +126,6 @@ _CONTAINER_NAME_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _LABEL_ID_VALID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _MEMORY_LIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[bBkKmMgG]?\Z")
 _CPU_LIMIT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?\Z")
-_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 _RESERVED_CONTAINER_ENV = (
     frozenset(_BLOCKED_EXTRA_ENV)
     | frozenset(_NEVER_FORWARD_ENV_KEYS)
@@ -159,6 +159,9 @@ class DockerProbeResult:
     version: str | None = None  # Docker daemon server version when reachable
     error: str | None = None  # Failure reason when ok is False
     remediation: str | None = None  # Actionable steps for the operator
+
+
+_extract_slsa_commit_matches = extract_slsa_commit_matches
 
 
 def extract_image_digest(
@@ -244,32 +247,6 @@ def _safe_container_name(execution_id: str | None, run_id: str) -> str:
     return f"mahacata-{cleaned[:40]}-{suffix}"
 
 
-def _extract_slsa_commit_matches(stdout: str, expected_commit: str) -> bool:
-    """Verify that verified cosign SLSA provenance JSON output binds expected_commit."""
-    needle = expected_commit.strip().lower()
-    if not needle:
-        return False
-    for line in stdout.splitlines():
-        text = line.strip()
-        if not text:
-            continue
-        try:
-            doc = json.loads(text)
-        except json.JSONDecodeError:
-            continue
-        payload_b64 = doc.get("payload") if isinstance(doc, dict) else None
-        if isinstance(payload_b64, str):
-            try:
-                decoded = base64.b64decode(payload_b64).decode("utf-8", errors="replace").lower()
-            except ValueError:
-                continue
-            if needle in decoded:
-                return True
-        elif needle in json.dumps(doc).lower():
-            return True
-    return False
-
-
 def probe_docker(
     *,
     docker_bin: str | None = None,  # Optional explicit path to the docker CLI binary
@@ -346,74 +323,25 @@ def verify_container_attestation(
                 f"strict mode requires a SHA-256 digest-pinned container image (@sha256:...); got {clean_img!r}"
             )
         att = attestation_override if attestation_override is not None else (manifest.container.attestation or "none")
-        if att == "mounted_source":
-            if code_dir is None or not Path(code_dir).is_dir():
-                raise RunSettingError(
-                    f"container attestation 'mounted_source' requires a verified source snapshot for {manifest.name!r}"
-                )
-        elif att in ("cosign", "slsa"):
-            if attestation_verifier is not None:
-                if not attestation_verifier(manifest):
-                    raise RunSettingError(f"container {att} attestation verification failed for {clean_img!r}")
-            else:
-                cb = cosign_bin or shutil.which("cosign")
-                if not cb:
-                    raise RunSettingError(
-                        f"strict mode requires verified {att} attestation for {clean_img!r}, "
-                        "but cosign is not installed; install cosign or use attestation: mounted_source"
-                    )
-                id_flags: list[str] = []
-                if cosign_key:
-                    id_flags.extend(["--key", _validate_safe_option(cosign_key, label="cosign_key")])
-                elif certificate_identity and certificate_oidc_issuer:
-                    id_flags.extend(
-                        [
-                            "--certificate-identity",
-                            _validate_safe_option(certificate_identity, label="certificate_identity"),
-                            "--certificate-oidc-issuer",
-                            _validate_safe_option(certificate_oidc_issuer, label="certificate_oidc_issuer"),
-                        ]
-                    )
-                elif certificate_identity_regexp and certificate_oidc_issuer:
-                    id_flags.extend(
-                        [
-                            "--certificate-identity-regexp",
-                            _validate_safe_option(certificate_identity_regexp, label="certificate_identity_regexp"),
-                            "--certificate-oidc-issuer",
-                            _validate_safe_option(certificate_oidc_issuer, label="certificate_oidc_issuer"),
-                        ]
-                    )
-                else:
-                    raise RunSettingError(
-                        f"strict mode {att} verification for {clean_img!r} requires cosign_key, "
-                        "certificate_identity/certificate_identity_regexp + certificate_oidc_issuer, "
-                        "or an explicit attestation_verifier"
-                    )
-                if att == "cosign":
-                    cmd = [cb, "verify", *id_flags, clean_img]
-                else:
-                    cmd = [cb, "verify-attestation", "--type", "slsaprovenance", *id_flags, clean_img]
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    check=False,
-                    env=dict(env) if env is not None else None,
-                )
-                if proc.returncode != 0:
-                    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                    raise RunSettingError(f"container {att} attestation failed for {clean_img!r}: {detail}")
-                if att == "slsa" and not _extract_slsa_commit_matches(proc.stdout or "", manifest.source.commit):
-                    raise RunSettingError(
-                        f"container slsa provenance for {clean_img!r} does not match "
-                        f"source.commit {manifest.source.commit!r}"
-                    )
-        else:
-            raise RunSettingError(
-                f"strict mode forbids container attestation kind {att!r} for {clean_img!r}; "
-                f"allowed: {ATTESTATION_MODES}"
+        verify_attestation(
+            AttestationRequest(
+                kind=att,
+                image_ref=clean_img,
+                code_dir=code_dir,
+                package_name=manifest.name,
+                cosign_bin=cosign_bin,
+                cosign_key=cosign_key,
+                certificate_identity=certificate_identity,
+                certificate_identity_regexp=certificate_identity_regexp,
+                certificate_oidc_issuer=certificate_oidc_issuer,
+                expected_source_commit=manifest.source.commit,
+                env=env,
+                custom_verifier=(
+                    (lambda _ref: bool(attestation_verifier(manifest))) if attestation_verifier is not None else None
+                ),
+                failure_noun="attestation",
             )
+        )
     return digest or ""
 
 
@@ -806,49 +734,39 @@ def build_docker_run_command(
         cmd.extend(["-v", f"{host_broker_tok}:/run/mahacata/broker.token:ro"])
     cmd.extend(["--workdir", "/code" if host_code is not None else "/scratch"])
 
-    env_vars: dict[str, str] = {
-        "HOME": "/scratch",
-        "TMPDIR": "/tmp",
-        "PYTHONUNBUFFERED": "1",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PROVRUN_INPUT_DIR": "/input",
-        "PROVRUN_OUTPUT_DIR": "/output",
-        "PROVRUN_SCRATCH_DIR": "/scratch",
-        "PROVRUN_REQUEST_PATH": "/input/_request.json",
-        "PROVRUN_EVENTS_OUT": "/run/provrun-events/events.ndjson",
-    }
-    if host_skills is not None:
-        env_vars["PROVRUN_SKILLS_DIR"] = "/skills"
-    if host_paged is not None:
-        env_vars["PROVRUN_PAGED_DIR"] = "/paged"
-    if host_packs is not None:
-        env_vars["PROVRUN_CONTEXT_PACKS_DIR"] = "/context/packs"
-    if host_workspace is not None:
-        env_vars["PROVRUN_WORKSPACE_DIR"] = "/workspace"
+    path_env: str | None = None
     if host_tools_bin is not None:
-        env_vars["PROVRUN_TOOLS_BIN_DIR"] = clean_tools_bin
         if container_path is not None and any(ch in container_path for ch in ("\r", "\n", "\x00")):
             raise RunSettingError("container_path must not contain control characters (CR, LF, or NUL)")
         base_path = container_path or "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
         parts = [p for p in base_path.split(":") if p]
         if clean_tools_bin not in parts:
             parts.insert(0, clean_tools_bin)
-        env_vars["PATH"] = ":".join(parts)
-    if host_broker_sock is not None:
-        env_vars["PROVRUN_BROKER_SOCKET"] = clean_broker_sock
-    if broker_url:
-        env_vars["PROVRUN_BROKER_URL"] = broker_url
-    if host_broker_tok is not None:
-        env_vars["PROVRUN_BROKER_TOKEN_FILE"] = "/run/mahacata/broker.token"
-    env_vars["PROVRUN_EXECUTION_ID"] = clean_exec_id
-    if host_code is not None:
-        env_vars["PYTHONPATH"] = _pythonpath_entries("/code", host_code)
-    if extra_env:
-        for k, v in extra_env.items():
-            if not isinstance(k, str) or not _ENV_KEY_RE.fullmatch(k):
-                raise RunSettingError(f"invalid container extra_env key {k!r}")
-            if k not in env_vars and k not in _RESERVED_CONTAINER_ENV and not _is_blocked_extra_env(k):
-                env_vars[k] = str(v)
+        path_env = ":".join(parts)
+    env_vars = build_worker_base_env(
+        home="/scratch",
+        tmpdir="/tmp",
+        input_dir="/input",
+        output_dir="/output",
+        scratch_dir="/scratch",
+        request_path="/input/_request.json",
+        events_out="/run/provrun-events/events.ndjson",
+        path_env=path_env,
+        pythonpath=_pythonpath_entries("/code", host_code) if host_code is not None else None,
+        skills_dir="/skills" if host_skills is not None else None,
+        paged_dir="/paged" if host_paged is not None else None,
+        context_packs_dir="/context/packs" if host_packs is not None else None,
+        workspace_dir="/workspace" if host_workspace is not None else None,
+        tools_bin_dir=clean_tools_bin if host_tools_bin is not None else None,
+        broker_socket=clean_broker_sock if host_broker_sock is not None else None,
+        broker_url=broker_url,
+        broker_token_file="/run/mahacata/broker.token" if host_broker_tok is not None else None,
+        execution_id=clean_exec_id,
+        extra_env=extra_env,
+        reserved_keys=_RESERVED_CONTAINER_ENV,
+        invalid_key_exc=RunSettingError,
+        invalid_key_label="invalid container extra_env key",
+    )
     for k, v in sorted(env_vars.items()):
         cmd.extend(["-e", f"{k}={v}"])
 

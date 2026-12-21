@@ -45,7 +45,9 @@ from typing import TYPE_CHECKING, Any
 import yaml
 
 from .discover import discover_manifest_folders
-from .errors import ConfigError, NotFound, ProvcatError, StoreError, UriError
+from .errors import CommitsNotSupported, ConfigError, NotFound, NothingToCommit, ProvcatError, StoreError, UriError
+from .shared import CREDENTIAL_REF_RE as _CRED_REF_RE
+from .shared import FORBIDDEN_AUTH_HEADERS as _FORBIDDEN_AUTH_HEADERS
 from .uri import Selector, Uri, parse
 
 if TYPE_CHECKING:
@@ -77,7 +79,6 @@ AGENT_MCP_HOSTING_MODES: tuple[str, ...] = ("broker_gateway", "internal_service"
 
 _NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,127}\Z")
 _HEADER_RE = re.compile(r"^[A-Za-z0-9-]{1,128}\Z")
-_CRED_REF_RE = re.compile(r"^(?:env|local-vault|azure-kv|vault|role|auth-file):[^\s\x00-\x1f\x7f]+\Z")
 _FORBIDDEN_AUTH_KEY_PARTS: tuple[str, ...] = (
     "token",
     "secret",
@@ -88,21 +89,6 @@ _FORBIDDEN_AUTH_KEY_PARTS: tuple[str, ...] = (
     "credential",
     "cookie",
     "value",
-)
-_FORBIDDEN_AUTH_HEADERS: frozenset[str] = frozenset(
-    {
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "upgrade",
-        "content-type",
-        "accept",
-    }
 )
 _TOP_KEYS = frozenset(
     {
@@ -722,6 +708,10 @@ def write_mcp(
     try:
         commit_uri = catalog.commit(folder, message)
         pinned = _preserve_pin_selector(folder, commit_uri)
+    except NothingToCommit:
+        pinned = _preserve_pin_selector(folder, catalog.pin(folder))
+    except CommitsNotSupported:
+        pinned = file_uri
     except StoreError as exc:
         msg = str(exc).lower()
         if "nothing to commit" in msg or "no changes" in msg:

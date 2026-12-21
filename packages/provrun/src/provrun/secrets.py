@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from provcat import VALID_CREDENTIAL_SCHEMES
 from .errors import ProvrunError
 
 __all__ = [
@@ -45,7 +46,6 @@ __all__ = [
     "worker_secrets_manager",
 ]
 
-VALID_CREDENTIAL_SCHEMES: frozenset[str] = frozenset({"env", "local-vault", "azure-kv", "vault", "role", "auth-file"})
 _VAULT_VERSION = 2
 _VAULT_SUPPORTED_VERSIONS = frozenset({1, 2})
 _VAULT_SALT_LEN = 16

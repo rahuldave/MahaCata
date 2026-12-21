@@ -44,6 +44,7 @@ class GcsStore(ObjectStore):
     """Store driver for Google Cloud Storage buckets."""
 
     driver = "gcs"
+    worker_env_keys = ("GOOGLE_APPLICATION_CREDENTIALS",)
 
     def option_types(self):
         """Return the configuration options accepted by GcsStore."""

@@ -39,6 +39,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from provcat import FORBIDDEN_AUTH_HEADERS as _FORBIDDEN_AUTH_HEADERS
 from provcat.mcp import McpManifest
 from provevi import ProveviError
 from provevi.telemetry import LEVELS as _TELEMETRY_LEVELS, attributes_for as _telemetry_attributes_for
@@ -273,22 +274,6 @@ def _format_http_url(host: str, port: int) -> str:
     bracketed = f"[{host}]" if ":" in host and not host.startswith("[") else host
     return f"http://{bracketed}:{port}"
 
-
-_FORBIDDEN_AUTH_HEADERS: frozenset[str] = frozenset(
-    {
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "te",
-        "trailer",
-        "upgrade",
-        "content-type",
-        "accept",
-    }
-)
 
 PROVENANCE_HEADER_PARENT_RUN = "X-Mahacata-Parent-Run"
 PROVENANCE_HEADER_EXPERIMENT_ID = "X-Mahacata-Experiment-Id"

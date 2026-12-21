@@ -47,7 +47,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from ..cache import Cache
-from ..errors import NotFound, OfflineMiss, StoreError, UriError
+from ..errors import NotFound, NothingToCommit, OfflineMiss, StoreError, UriError
 from ..timestamps import parse_ts
 from ..uri import Uri
 from . import CommitInfo, Entry, register_driver
@@ -66,6 +66,7 @@ class LakefsStore(S3Store):
 
     driver = "lakefs"
     refs_in_path = True  # lakefs://repo/REF/path takes a branch, a tag or a commit
+    worker_env_keys = ("LAKEFS_ACCESS_KEY_ID", "LAKEFS_SECRET_ACCESS_KEY", "LAKEFS_ENDPOINT")
 
     def option_types(self):
         """Return the configuration options accepted by LakefsStore."""
@@ -427,7 +428,7 @@ class LakefsStore(S3Store):
         except StoreError as e:
             # lakeFS answers an empty commit with 400 and "commit: no changes".
             if "API error 400:" in str(e) and "no changes" in str(e).split("API error 400:", 1)[1].lower():
-                raise StoreError(f"{uri}: nothing to commit on {branch}") from None
+                raise NothingToCommit(f"{uri}: nothing to commit on {branch}") from None
             raise
         commit = made.get("id")
         if not isinstance(commit, str) or not commit:

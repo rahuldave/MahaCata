@@ -123,11 +123,13 @@ def run_worker_payload(
 
                 optional_kw["resolved_image"] = ResolvedImageContext.from_dict(payload["resolved_image"])
             tools_dir = payload.get("tools_dir")
-            if tools_dir is not None and rf.agent.backend == "pydantic-ai":
-                from .backends.pydantic_ai import PydanticAIBackend
-                from .tools import ToolRegistry
+            if tools_dir is not None:
+                from .backends import backend_supports, load_backend
 
-                optional_kw["backend"] = PydanticAIBackend(registry=ToolRegistry([Path(tools_dir)]))
+                if backend_supports(rf.agent.backend, "accepts_tool_registry"):
+                    from .tools import ToolRegistry
+
+                    optional_kw["backend"] = load_backend(rf.agent.backend, registry=ToolRegistry([Path(tools_dir)]))
             eff_prof = payload.get("profile_pin") or rf.settings.profile_pin
             eff_app = payload.get("app") or rf.app
             if (os.environ.get("PROVRUN_LEASED_REFS") or eff_prof is not None or eff_app is not None) and not (
