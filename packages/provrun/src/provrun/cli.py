@@ -174,7 +174,7 @@ def _dry_run_preflight(
             raise RunSettingError("--container-image requires a code+pkg:// manifest or --code-dir")
         if eff_runtime == "single_container" or settings_rt == "single_container":
             raise RunSettingError("runtime='single_container' requires a code+pkg:// manifest or --code-dir")
-        model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode)
+        model_manifest = mres.resolve_model(catalog, rf.agent.model, env=s.env, mode=eff_mode, backend=rf.agent.backend)
     instructions_pinned: str | None = None
     if rf.agent.instructions.startswith("prompt://"):
         _, instructions_pinned = mres.resolve_prompt(catalog, rf.agent.instructions, mode=eff_mode)

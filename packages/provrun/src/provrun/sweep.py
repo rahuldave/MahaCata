@@ -1251,10 +1251,13 @@ def _find_existing_cell_run(
                     and ev_data.get("image_yaml_sha256") != expected_image_yaml_sha256
                 ):
                     break
-                if expected_image_id is not None and (
-                    ev_data.get("image_id") != expected_image_id and ev_data.get("container_image") != expected_image_id
-                ):
-                    break
+                if expected_image_id is not None:
+                    recorded_id = ev_data.get("image_id")
+                    if recorded_id is not None:
+                        if recorded_id != expected_image_id:
+                            break
+                    elif ev_data.get("container_image") != expected_image_id:
+                        break
                 if bool(ev_data.get("code_dirty")) != expected_code_dirty:
                     break
                 if expected_code_dirty and ev_data.get("code_tree_sha256") != expected_code_tree_sha256:

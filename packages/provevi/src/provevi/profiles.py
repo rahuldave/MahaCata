@@ -685,34 +685,47 @@ def _split_image_uri_and_selector(raw: str) -> tuple[str, str | None]:
     return clean_base, sel
 
 
-def _image_uri_origin(base_uri: str) -> str:
-    """Return 'ext' when percent-decoded image://org/domain/env/ext/... else 'own'."""
+def _image_uri_origin(base_uri: str, *, is_pattern: bool = False) -> str:
+    """Return 'ext' when percent-decoded image://org/domain/env/ext/... (or pattern **/ext/...) else 'own'."""
     rest = base_uri.split("://", 1)[1] if "://" in base_uri else base_uri
     parts = [unquote(p) for p in rest.split("/") if p]
-    return "ext" if len(parts) >= 4 and parts[3].lower() == "ext" else "own"
+    if len(parts) >= 4 and parts[3].lower() == "ext":
+        return "ext"
+    if is_pattern:
+        for idx, seg in enumerate(parts):
+            if idx < 3 and seg == "**":
+                if any(p.lower() == "ext" for p in parts[idx + 1 :]):
+                    return "ext"
+                break
+    return "own"
 
 
 def _segment_glob_matches(candidate: str, pattern: str) -> bool:
     """Match URI path segments where ``*`` matches within one segment and ``**`` spans zero or more segments."""
     cand_segs = candidate.split("/")
     pat_segs = pattern.split("/")
+    memo: dict[tuple[int, int], bool] = {}
 
     def _match(ci: int, pi: int) -> bool:
         """Recursively match candidate segments starting at ``ci`` against pattern segments starting at ``pi``."""
+        key = (ci, pi)
+        cached = memo.get(key)
+        if cached is not None:
+            return cached
         if pi == len(pat_segs):
-            return ci == len(cand_segs)
-        pseg = pat_segs[pi]
-        if pseg == "**":
-            if _match(ci, pi + 1):
-                return True
-            if ci < len(cand_segs):
-                return _match(ci + 1, pi)
-            return False
-        if ci == len(cand_segs):
-            return False
-        if fnmatch.fnmatchcase(cand_segs[ci], pseg):
-            return _match(ci + 1, pi + 1)
-        return False
+            res = ci == len(cand_segs)
+        else:
+            pseg = pat_segs[pi]
+            if pseg == "**":
+                res = _match(ci, pi + 1) or (ci < len(cand_segs) and _match(ci + 1, pi))
+            elif ci == len(cand_segs):
+                res = False
+            elif fnmatch.fnmatchcase(cand_segs[ci], pseg):
+                res = _match(ci + 1, pi + 1)
+            else:
+                res = False
+        memo[key] = res
+        return res
 
     return _match(0, 0)
 
@@ -724,7 +737,7 @@ def _image_uri_matches_pattern(candidate_uri: str, pattern: str) -> bool:
     if not cand_base.startswith("image://") or not pat_base.startswith("image://"):
         return False
     cand_origin = _image_uri_origin(cand_base)
-    pat_origin = _image_uri_origin(pat_base)
+    pat_origin = _image_uri_origin(pat_base, is_pattern=True)
     if cand_origin != pat_origin:
         return False
     if not _segment_glob_matches(cand_base[len("image://") :], pat_base[len("image://") :]):

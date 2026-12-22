@@ -140,9 +140,9 @@ class SecretsManager(ABC):
                 lock = getattr(self, "_revocation_lock", None)
                 if lock is None:
                     lock = threading.Lock()
-                    self._revocation_lock = lock
                     self._revoked_lease_ids: set[str] = set()
                     self._lease_temp_paths: dict[str, list[Path]] = {}
+                    self._revocation_lock = lock
         return lock, self._revoked_lease_ids, self._lease_temp_paths
 
     def register_temp_path(

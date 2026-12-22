@@ -39,10 +39,9 @@ from __future__ import annotations
 import re
 import secrets
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from provcat import UriError, parse
@@ -187,6 +186,8 @@ def _preflight_auto_register(
     from .image_resolver import _check_registry_and_mirrors_http_policy, map_ref_to_mirror
 
     clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if clean_mode not in ("lenient", "strict"):
+        raise ProvrunError(f"invalid evidence mode {mode!r}; expected 'lenient' or 'strict'")
     if clean_mode == "strict" and (
         not profiles or not all(p.effective_image_auto_register(mode="strict") for p in profiles)
     ):
@@ -467,6 +468,8 @@ class Broker(ABC):
 
         if not clean_ref:
             return _deny("container image reference must be non-empty")
+        if mode not in ("lenient", "strict"):
+            return _deny(f"invalid evidence mode {mode!r}; expected 'lenient' or 'strict'")
 
         manifest = None
         reg_host: str | None = None
@@ -501,6 +504,9 @@ class Broker(ABC):
                             f"cannot auto-register cross-tenant external image {clean_ref!r} "
                             f"for org {parsed_u.org!r} from run org {ctx_org!r}"
                         )
+                    ctx_domain = getattr(ctx, "domain", None)
+                    if not isinstance(ctx_domain, str) or not ctx_domain.strip():
+                        return _deny(f"cannot auto-register external image {clean_ref!r} without a run domain")
                     try:
                         raw_ext_ref = _ext_uri_to_canonical_raw_ref(parsed_u, clean_ref, mode=mode)
                         _preflight_auto_register(
@@ -662,7 +668,7 @@ class Broker(ABC):
                         secrets_manager=eff_sm,
                         ambient_credentials_allowed=ambient_ok,
                     )
-                except (ProvrunError, ProveviError, ConfigError, Exception) as exc:
+                except (ProvrunError, ProveviError, ProvcatError) as exc:
                     return _deny(f"auto-registration failed for {clean_ref!r}: {exc}")
                 # Re-validate the returned (possibly pre-existing) manifest against all active profiles and registries:.
                 if manifest.source.kind == "registry":
@@ -1476,30 +1482,30 @@ class _ProfileBoundBroker(Broker):
         clean_ref = image_ref.strip() if isinstance(image_ref, str) else ""
         pre_canon_uri: str | None = None
         try:
+            if mode not in ("lenient", "strict"):
+                raise ProvrunError(f"invalid evidence mode {mode!r}; expected 'lenient' or 'strict'")
             if clean_ref.startswith("image://"):
                 parsed_u = validate_image_uri(clean_ref)
                 tenant_org = ctx_org or parsed_u.org
                 img_http_env = eff_env if (eff_env != "dev" or parsed_u.env == "dev") else parsed_u.env
                 if self.profile is not None:
                     self.profile.check_uri_scheme("image")
-                if (
-                    auto_register
-                    and parsed_u.origin == "ext"
-                    and parsed_u.registry
-                    and parsed_u.repo
-                    and catalog is not None
-                ):
-                    try:
-                        existing_m = read_image(catalog, clean_ref, mode=mode)
-                    except ImageNotFoundError:
+                    self.profile.check_image(parsed_u.uri, origin=parsed_u.origin, mode=mode)
+                if auto_register and parsed_u.origin == "ext" and parsed_u.registry and parsed_u.repo:
+                    if catalog is None:
                         if not ctx_org or parsed_u.org != ctx_org:
                             raise ProvrunError(
                                 f"cannot auto-register cross-tenant external image {clean_ref!r} "
                                 f"for org {parsed_u.org!r} from run org {ctx_org!r}"
                             )
+                        ctx_domain = getattr(ctx, "domain", None)
+                        if not isinstance(ctx_domain, str) or not ctx_domain.strip():
+                            raise ProvrunError(
+                                f"cannot auto-register external image {clean_ref!r} without a run domain"
+                            )
                         raw_ext_ref = _ext_uri_to_canonical_raw_ref(parsed_u, clean_ref, mode=mode)
                         _preflight_auto_register(
-                            catalog,
+                            None,
                             raw_ext_ref,
                             canon_uri=parsed_u.uri,
                             reg_host=parsed_u.registry,
@@ -1509,40 +1515,83 @@ class _ProfileBoundBroker(Broker):
                             profiles=eff_profiles,
                         )
                     else:
-                        if existing_m.source.kind == "registry":
-                            ex_host = _effective_registry_host(existing_m.source)
-                            ex_mirrors = tuple(
-                                dict.fromkeys(
-                                    [
-                                        *(
-                                            map_ref_to_mirror(existing_m.source.ref, m, digest=existing_m.digest)
-                                            for m in existing_m.source.mirrors
-                                        ),
-                                        *_cfg_mirrors(existing_m.source.ref, ex_host, tenant_org),
-                                    ]
+                        try:
+                            existing_m = read_image(catalog, clean_ref, mode=mode)
+                        except ImageNotFoundError:
+                            if not ctx_org or parsed_u.org != ctx_org:
+                                raise ProvrunError(
+                                    f"cannot auto-register cross-tenant external image {clean_ref!r} "
+                                    f"for org {parsed_u.org!r} from run org {ctx_org!r}"
                                 )
+                            ctx_domain = getattr(ctx, "domain", None)
+                            if not isinstance(ctx_domain, str) or not ctx_domain.strip():
+                                raise ProvrunError(
+                                    f"cannot auto-register external image {clean_ref!r} without a run domain"
+                                )
+                            raw_ext_ref = _ext_uri_to_canonical_raw_ref(parsed_u, clean_ref, mode=mode)
+                            _preflight_auto_register(
+                                catalog,
+                                raw_ext_ref,
+                                canon_uri=parsed_u.uri,
+                                reg_host=parsed_u.registry,
+                                tenant_org=tenant_org,
+                                env=img_http_env,
+                                mode=mode,
+                                profiles=eff_profiles,
                             )
-                            _check_registry_and_mirrors_http_policy(
-                                catalog, ex_host, ex_mirrors, tenant=tenant_org, env=img_http_env, mode=mode
-                            )
-                        if self.profile is not None:
-                            self.profile.check_image(parsed_u.uri, origin=parsed_u.origin, mode=mode)
-                elif self.profile is not None:
-                    self.profile.check_image(parsed_u.uri, origin=parsed_u.origin, mode=mode)
+                        else:
+                            ex_mirrors: tuple[str, ...] = ()
+                            ex_reg_ref: str | None = None
+                            if existing_m.source.kind == "registry":
+                                ex_host = _effective_registry_host(existing_m.source)
+                                ex_mirrors = tuple(
+                                    dict.fromkeys(
+                                        [
+                                            *(
+                                                map_ref_to_mirror(existing_m.source.ref, m, digest=existing_m.digest)
+                                                for m in existing_m.source.mirrors
+                                            ),
+                                            *_cfg_mirrors(existing_m.source.ref, ex_host, tenant_org),
+                                        ]
+                                    )
+                                )
+                                _check_registry_and_mirrors_http_policy(
+                                    catalog, ex_host, ex_mirrors, tenant=tenant_org, env=img_http_env, mode=mode
+                                )
+                                ex_base = _strip_tag_and_digest(existing_m.source.ref)
+                                ex_reg_ref = (
+                                    f"{ex_base}@{existing_m.digest}" if existing_m.digest else existing_m.source.ref
+                                )
+                            for prof in eff_profiles:
+                                prof.check_image(
+                                    existing_m.pinned_uri or parsed_u.uri,
+                                    origin=existing_m.origin,
+                                    source_kind=existing_m.source.kind,
+                                    resolved_ref=ex_reg_ref,
+                                    mirrors=ex_mirrors,
+                                    mode=mode,
+                                )
             else:
                 clean_ref = _validate_oci_image_ref(clean_ref, field_name="container_image")
                 reg_host = resolve_registry_host(clean_ref)
                 _check_raw_oci_http_policy(catalog, clean_ref, tenant=tenant_org, env=eff_env, mode=mode)
                 if auto_register:
+                    if not ctx_org:
+                        raise ProvrunError(f"cannot auto-register raw external image {clean_ref!r} without a run org")
+                    ctx_domain = getattr(ctx, "domain", None)
+                    if not isinstance(ctx_domain, str) or not ctx_domain.strip():
+                        raise ProvrunError(
+                            f"cannot auto-register raw external image {clean_ref!r} without a run domain"
+                        )
                     pre_canon_uri = (
                         canonicalize_external_image_uri(
                             clean_ref,
                             org=tenant_org,
-                            domain=ctx.domain,
+                            domain=ctx_domain,
                             env=eff_env,
                             mode=mode,
                         )
-                        if catalog is not None and tenant_org and getattr(ctx, "domain", None)
+                        if catalog is not None
                         else None
                     )
                     _preflight_auto_register(
