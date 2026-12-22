@@ -1532,7 +1532,11 @@ def test_stage1_minor_fixes_full_branch_coverage(tmp_path: Path, monkeypatch: py
             "provrun.docker_orchestrator.probe_docker",
             lambda **_k: DockerProbeResult(ok=True, binary="docker", version="27.0"),
         )
-        mp.setattr("provrun.docker_orchestrator.os.write", lambda _fd, _buf: 0)
+        orig_write = os.write
+        mp.setattr(
+            "provrun.docker_orchestrator.os.write",
+            lambda fd, buf: 0 if bytes(buf) == b"tok-short" else orig_write(fd, buf),
+        )
         with pytest.raises(OSError, match="short write"):
             asyncio.run(
                 run_container_worker(

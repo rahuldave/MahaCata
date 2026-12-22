@@ -710,9 +710,13 @@ def code_mode_toolset(
                     raise ModelRetry(
                         f"Code Mode turn limit ({max_turns}) reached; summarize your findings and return your answer."
                     )
-                turn_id = f"turn_{next(self._turn_seq)}"
                 try:
-                    res = await sandbox_session.execute(turn_id, code, lang)
+                    from ..code_sandbox import CodeSandboxSession
+
+                    if isinstance(sandbox_session, CodeSandboxSession):
+                        res = await sandbox_session.execute(None, code, lang)
+                    else:
+                        res = await sandbox_session.execute(f"turn_{next(self._turn_seq)}", code, lang)
                 except ProvrunError as exc:
                     raise ModelRetry(f"Code execution blocked: {exc}") from None
 
@@ -818,7 +822,7 @@ def _direct_host_mcp_toolset(
         idx_item = indexed_by_pair.get((server_uri, tool_name))
         if allowed_tools and tool_name not in allowed_tools:
             raise RunSettingError(f"direct_mcp_tools entry {entry!r} is forbidden by mcp.yaml policy.allowed_tools")
-        if idx_item is None and not allowed_tools:
+        if idx_item is None:
             raise RunSettingError(
                 f"direct_mcp_tools entry {entry!r} was not found in the authorized tool catalog for {server_uri!r}"
             )
@@ -1192,6 +1196,8 @@ class PydanticAIBackend(InProcessBackend):
             gw_retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) else 2
 
         eff_instructions = agent.instructions or ""
+        if agent.tool_mode != "hybrid" and agent.direct_mcp_tools:
+            raise RunSettingError("direct_mcp_tools is only permitted when tool_mode='hybrid'")
         if agent.tool_mode == "direct":
             toolsets: list[Any] = [FileSystemToolset(sandbox)]
             tools = registry.get(agent.tools)

@@ -1063,7 +1063,7 @@ def write_image(
     physical_folder = catalog.resolve(folder_obj).physical
     if clean_mode == "strict":
         store = catalog._driver(physical_folder)
-        if not store.supports_commits:
+        if not (callable(getattr(store, "commit", None)) and bool(getattr(store, "supports_commits", False))):
             raise ConfigError(f"strict mode requires a versioned store for image manifest {parsed_uri.folder_uri}")
     checks_accumulator: list[dict[str, str]] = []
 

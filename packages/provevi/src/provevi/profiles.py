@@ -484,7 +484,7 @@ def _record_leaf_origins(prefix: str, value: Any, status: str, origins: dict[str
 
 def _deep_merge_section(
     sec: str,
-    prefix: str,
+    path: tuple[str, ...],
     p_val: dict[str, Any],
     c_val: Mapping[str, Any],
     *,
@@ -493,14 +493,15 @@ def _deep_merge_section(
 ) -> None:
     """Recursively merge child mapping c_val into parent mapping p_val while enforcing strict rules."""
     for k, v in c_val.items():
-        dotted = f"{prefix}.{k}"
+        sub_path = (*path, str(k))
+        dotted = ".".join(sub_path)
         if policy == "strict" and sec == "inheritance" and k == "override_policy" and v != "strict":
             raise ProveviError("strict parent profile forbids weakening inheritance.override_policy")
         if k in p_val and isinstance(p_val[k], dict) and isinstance(v, Mapping):
-            _deep_merge_section(sec, dotted, p_val[k], v, policy=policy, origins=origins)
+            _deep_merge_section(sec, sub_path, p_val[k], v, policy=policy, origins=origins)
             continue
         if policy == "strict" and k not in p_val:
-            _check_strict_added_subtree(tuple(dotted.split(".")), v)
+            _check_strict_added_subtree(sub_path, v)
         if policy == "strict" and k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
             raise ProveviError(f"strict parent profile forbids overriding {dotted}")
         status = "overridden" if k in p_val else "added"
@@ -552,7 +553,7 @@ def resolve_profile(
             continue
         p_val = merged[sec]
         if isinstance(p_val, dict) and isinstance(c_val, Mapping):
-            _deep_merge_section(sec, sec, p_val, c_val, policy=policy, origins=origins)
+            _deep_merge_section(sec, (str(sec),), p_val, c_val, policy=policy, origins=origins)
         else:
             if policy == "strict" and sec != "metadata" and c_val != p_val:
                 raise ProveviError(f"strict parent profile forbids overriding {sec}")

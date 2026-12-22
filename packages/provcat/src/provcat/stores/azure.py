@@ -27,6 +27,8 @@ from __future__ import annotations
 import os
 import threading
 
+from typing import Any
+
 from ..errors import ConfigError, NotFound, StoreError, UriError
 from ..uri import Uri
 from . import register_driver
@@ -58,6 +60,14 @@ class AzureStore(ObjectStore):
 
     driver = "azure"
     worker_env_keys = ("AZURE_STORAGE_CONNECTION_STRING", "AZURE_STORAGE_KEY", "AZURE_STORAGE_SAS_TOKEN")
+
+    @classmethod
+    def worker_env_keys_for_options(cls, options: Any = None) -> tuple[str, ...]:
+        """Include custom connection_string_env alongside default Azure storage env keys."""
+        keys: list[Any] = list(cls.worker_env_keys)
+        if isinstance(options, dict) or hasattr(options, "get"):
+            keys.append(options.get("connection_string_env"))
+        return cls._clean_env_keys(keys)
 
     def option_types(self):
         """Return the configuration options accepted by AzureStore."""

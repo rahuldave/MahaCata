@@ -151,7 +151,11 @@ def _commit_if_supported(cat: Any, folder_uri: str, message: str, *, fallback_ur
 
     res = cat.resolve(folder_uri)
     store = cat.stores.get(res.physical.scheme)
-    if store is not None and bool(getattr(store, "supports_commits", False)):
+    if (
+        store is not None
+        and callable(getattr(store, "commit", None))
+        and bool(getattr(store, "supports_commits", False))
+    ):
         return str(cat.fs(register=False).commit(folder_uri, message))
     try:
         return str(cat.fs(register=False).pin(fallback_uri))

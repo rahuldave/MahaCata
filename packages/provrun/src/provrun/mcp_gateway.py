@@ -2141,7 +2141,7 @@ class BrokerGateway:
         if not isinstance(raw, str):
             return None
         val = raw.strip()
-        if not val or any(ord(ch) < 32 or ord(ch) == 127 or ch in "\r\n" for ch in val):
+        if not val or any(ord(ch) < 32 or ord(ch) >= 127 or ch in "\r\n" for ch in val):
             return None
         return val
 
@@ -3563,13 +3563,20 @@ def _make_gateway_handler(
                     self.wfile.write(b"0\r\n\r\n")
                     self.wfile.flush()
 
+                inbound_hdrs: dict[str, str] = {}
+                for h_k, h_v in self.headers.items():
+                    h_low = h_k.lower()
+                    if h_low in inbound_hdrs:
+                        inbound_hdrs[h_low] = f"{inbound_hdrs[h_low]}, {h_v}"
+                    else:
+                        inbound_hdrs[h_low] = h_v
                 try:
                     result = gateway.proxy_llm_request(
                         session,
                         provider_seg,
                         subpath,
                         raw,
-                        dict(self.headers.items()),
+                        inbound_hdrs,
                         query=req_query,
                         stream_start=_stream_start,
                         stream_chunk=_stream_chunk,

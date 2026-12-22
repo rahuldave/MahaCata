@@ -81,6 +81,8 @@ import hashlib
 from datetime import UTC, datetime
 
 from ..cache import Cache, find_twins
+from typing import Any
+
 from ..errors import ConfigError, NotFound, OfflineMiss, StoreError, UriError
 from ..timestamps import parse_ts
 from ..uri import Selector, Uri
@@ -161,6 +163,15 @@ class GithubStore(Store):
     fetch_pins = True  # fetch pins a branch first, so the catalog pins it before the hooks at fetch
     ts_names_branch = True  # ts:BRANCH@TIME; see Catalog.resolve
     worker_env_keys = ("GITHUB_TOKEN", "GH_TOKEN")
+
+    @classmethod
+    def worker_env_keys_for_options(cls, options: Any = None) -> tuple[str, ...]:
+        """Include custom token_env entries alongside default GitHub env keys."""
+        keys: list[Any] = list(cls.worker_env_keys)
+        raw = options.get("token_env") if hasattr(options, "get") else None
+        if isinstance(raw, list):
+            keys.extend(raw)
+        return cls._clean_env_keys(keys)
 
     def option_types(self):
         """Return the configuration options accepted by GithubStore."""

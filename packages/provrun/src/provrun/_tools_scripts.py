@@ -60,6 +60,18 @@ import sys
 import time
 
 
+def _pg_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _kill_pg(pgid, sig):
     with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
         os.killpg(pgid, sig)
@@ -95,13 +107,19 @@ def main(argv):
         sys.stderr.write("usage: provrun-turn-exec [--timeout SECONDS] -- <command> [args...]\\n")
         return 2
 
+    class _TerminatedBySignal(BaseException):
+        def __init__(self, signum):
+            super().__init__(signum)
+            self.signum = signum
+
     proc = subprocess.Popen(cmd, start_new_session=True)
     pgid = proc.pid
-    term_requested = [False]
 
     def _on_sig(signum, _frame):
-        term_requested[0] = True
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         _kill_pg(pgid, signum)
+        raise _TerminatedBySignal(signum)
 
     signal.signal(signal.SIGTERM, _on_sig)
     signal.signal(signal.SIGINT, _on_sig)
@@ -109,7 +127,17 @@ def main(argv):
     timed_out = False
     try:
         rc = proc.wait(timeout=timeout)
+    except _TerminatedBySignal as sig_exc:
+        try:
+            rc = proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            _kill_pg(pgid, signal.SIGKILL)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=1.0)
+            rc = -sig_exc.signum
     except subprocess.TimeoutExpired:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         timed_out = True
         _kill_pg(pgid, signal.SIGTERM)
         try:
@@ -120,10 +148,16 @@ def main(argv):
                 proc.wait(timeout=2.0)
         rc = 124
     finally:
-        # Reap any remaining background members in the turn's process group.
-        _kill_pg(pgid, signal.SIGTERM)
-        time.sleep(0.05)
-        _kill_pg(pgid, signal.SIGKILL)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # Reap any remaining background members in the turn's process group without sleeping on clean exits.
+        if _pg_alive(pgid):
+            _kill_pg(pgid, signal.SIGTERM)
+            deadline = time.monotonic() + 0.05
+            while _pg_alive(pgid) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if _pg_alive(pgid):
+                _kill_pg(pgid, signal.SIGKILL)
         with contextlib.suppress(Exception):
             proc.wait(timeout=1.0)
 
@@ -204,9 +238,14 @@ def _req(path, body, timeout=_DEFAULT_TIMEOUT):
     req_path = path
     if url:
         u = urllib.parse.urlsplit(url)
-        u_port = u.port
+        try:
+            u_port = u.port
+        except ValueError:
+            raise RuntimeError("PROVRUN_BROKER_URL has an invalid port") from None
         if u.scheme not in ("http", "https") or not u.hostname:
             raise RuntimeError("PROVRUN_BROKER_URL must be an http:// or https:// URL")
+        if u_port is not None and u_port <= 0:
+            raise RuntimeError("PROVRUN_BROKER_URL port must be between 1 and 65535")
         port = u_port if u_port is not None else (443 if u.scheme == "https" else 80)
         cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         conn = cls(u.hostname, port, timeout=timeout)
@@ -432,9 +471,14 @@ def _broker_request(
     req_path = path
     if url:
         u = urllib.parse.urlsplit(url)
-        u_port = u.port
+        try:
+            u_port = u.port
+        except ValueError:
+            raise RuntimeError("PROVRUN_BROKER_URL has an invalid port") from None
         if u.scheme not in ("http", "https") or not u.hostname:
             raise RuntimeError("PROVRUN_BROKER_URL must be an http:// or https:// URL")
+        if u_port is not None and u_port <= 0:
+            raise RuntimeError("PROVRUN_BROKER_URL port must be between 1 and 65535")
         port = u_port if u_port is not None else (443 if u.scheme == "https" else 80)
         cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
         conn: http.client.HTTPConnection = cls(u.hostname, port, timeout=timeout)
@@ -462,7 +506,10 @@ def _broker_request(
         status = r.status
     finally:
         conn.close()
-    parsed = json.loads(data.decode("utf-8")) if data else {}
+    try:
+        parsed = json.loads(data.decode("utf-8")) if data else {}
+    except (UnicodeDecodeError, ValueError):
+        raise RuntimeError(f"broker returned non-JSON response (HTTP {status})") from None
     if not isinstance(parsed, dict):
         raise RuntimeError(f"broker returned unexpected JSON response (HTTP {status})")
     return status, parsed
@@ -477,7 +524,10 @@ def _open_dir_nofollow(base_fd: int, part: str, *, create: bool = False) -> int:
     except FileNotFoundError:
         if not create:
             raise
-        os.mkdir(part, 0o755, dir_fd=base_fd)
+        try:
+            os.mkdir(part, 0o755, dir_fd=base_fd)
+        except FileExistsError:
+            pass
         return os.open(part, flags, dir_fd=base_fd)
 
 

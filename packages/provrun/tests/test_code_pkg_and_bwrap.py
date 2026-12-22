@@ -1283,7 +1283,7 @@ def test_runner_cli_and_provui_confinement_for_code_pkg(tmp_path: Path) -> None:
                 settings={"code_pkg": "code+pkg://acme/demo/dev/echo-worker"},
             ),
             {},
-            "require backend='workflow'",
+            "code-package-capable backend",
         ),
         (
             AgentSpec(

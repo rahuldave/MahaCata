@@ -64,6 +64,7 @@ def test_store_capability_flags_and_worker_env_keys(tmp_path: Path) -> None:
     assert "AWS_ACCESS_KEY_ID" in DRIVERS["s3"].worker_env_keys
     assert DRIVERS["lakefs"].supports_commits is True
     assert DRIVERS["lakefs"].worker_env_keys == (
+        *DRIVERS["s3"].worker_env_keys,
         "LAKEFS_ACCESS_KEY_ID",
         "LAKEFS_SECRET_ACCESS_KEY",
         "LAKEFS_ENDPOINT",

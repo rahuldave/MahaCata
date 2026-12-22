@@ -29,10 +29,10 @@ BUNDLED_MODEL_PRICES: dict[str, dict[str, float]] = {
     "gpt-4.1-nano": {"input": 0.10, "output": 0.40, "cached_input": 0.025},
     "o3-mini": {"input": 1.10, "output": 4.40, "cached_input": 0.55, "reasoning": 4.40},
     "o4-mini": {"input": 1.10, "output": 4.40, "cached_input": 0.275, "reasoning": 4.40},
-    "claude-3-5-sonnet": {"input": 3.00, "output": 15.00, "cached_input": 0.30},
-    "claude-3-7-sonnet": {"input": 3.00, "output": 15.00, "cached_input": 0.30},
-    "claude-sonnet-4": {"input": 3.00, "output": 15.00, "cached_input": 0.30},
-    "claude-3-5-haiku": {"input": 0.80, "output": 4.00, "cached_input": 0.08},
+    "claude-3-5-sonnet": {"input": 3.00, "output": 15.00, "cached_input": 0.30, "cache_write": 3.75},
+    "claude-3-7-sonnet": {"input": 3.00, "output": 15.00, "cached_input": 0.30, "cache_write": 3.75},
+    "claude-sonnet-4": {"input": 3.00, "output": 15.00, "cached_input": 0.30, "cache_write": 3.75},
+    "claude-3-5-haiku": {"input": 0.80, "output": 4.00, "cached_input": 0.08, "cache_write": 1.00},
     "gemini-2.0-flash": {"input": 0.10, "output": 0.40, "cached_input": 0.025},
     "gemini-2.5-flash": {"input": 0.15, "output": 0.60, "cached_input": 0.0375, "reasoning": 3.50},
     "gemini-2.5-pro": {"input": 1.25, "output": 10.00, "cached_input": 0.3125, "reasoning": 10.00},
@@ -91,14 +91,17 @@ def extract_usage_details(
 
 
 def _model_candidates(model: str) -> list[str]:
-    """Generate normalized lookup keys from exact model string down to bare model name."""
+    """Generate normalized lookup keys from exact model string down to provider-stripped model name."""
     raw = model.strip()
     candidates = [raw, raw.lower()]
-    for sep in ("/", ":"):
-        if sep in raw:
-            tail = raw.split(sep, 1)[1].strip()
-            if tail:
-                candidates.extend([tail, tail.lower()])
+    if "/" in raw:
+        tail = raw.split("/", 1)[1].strip()
+        if tail:
+            candidates.extend([tail, tail.lower()])
+    elif ":" in raw:
+        tail = raw.split(":", 1)[1].strip()
+        if tail:
+            candidates.extend([tail, tail.lower()])
     seen: set[str] = set()
     ordered: list[str] = []
     for item in candidates:
@@ -123,6 +126,9 @@ def _price_entry_from_litellm(entry: Mapping[str, Any]) -> dict[str, float] | No
     p_cache = entry.get("cache_read_input_token_cost")
     if isinstance(p_cache, (int, float)) and not isinstance(p_cache, bool) and math.isfinite(p_cache):
         out["cached_input"] = float(p_cache) * 1_000_000.0
+    p_write = entry.get("cache_creation_input_token_cost")
+    if isinstance(p_write, (int, float)) and not isinstance(p_write, bool) and math.isfinite(p_write):
+        out["cache_write"] = float(p_write) * 1_000_000.0
     return out
 
 

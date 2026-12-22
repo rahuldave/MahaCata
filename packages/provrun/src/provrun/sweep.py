@@ -426,11 +426,13 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
         if not isinstance(tool_mode_raw, str) or not tool_mode_raw.strip():
             raise RunFileError(f"{where}: setups[{idx}].tool_mode must be 'direct', 'code', or 'hybrid'")
         cri_raw = raw.get("code_runtime_image")
-        if cri_raw is not None and (not isinstance(cri_raw, str) or not cri_raw.strip()):
-            raise RunFileError(f"{where}: setups[{idx}].code_runtime_image must be an image:// URI string")
+        if cri_raw is not None:
+            if not isinstance(cri_raw, str) or not cri_raw.strip().startswith("image://"):
+                raise RunFileError(f"{where}: setups[{idx}].code_runtime_image must be an image:// URI string")
         cpu_raw = raw.get("code_pkg_uri")
-        if cpu_raw is not None and (not isinstance(cpu_raw, str) or not cpu_raw.strip()):
-            raise RunFileError(f"{where}: setups[{idx}].code_pkg_uri must be a code+pkg:// URI string")
+        if cpu_raw is not None:
+            if not isinstance(cpu_raw, str) or not cpu_raw.strip().startswith("code+pkg://"):
+                raise RunFileError(f"{where}: setups[{idx}].code_pkg_uri must be a code+pkg:// URI string")
         rdm_raw = raw.get("rlm_default_model")
         if rdm_raw is not None and (not isinstance(rdm_raw, str) or not rdm_raw.strip()):
             raise RunFileError(f"{where}: setups[{idx}].rlm_default_model must be a non-empty string")
@@ -685,49 +687,83 @@ def lint_sweep_spec(
     except (RunFileError, ValueError, TypeError) as exc:
         return LintResult(ok=False, issues=(LintIssue("error", "$", str(exc)),))
 
-    for idx, setup in enumerate(spec.setups):
-        if setup.agent:
-            continue
-        if setup.tool_mode == "direct":
-            if setup.code_runtime_image is not None:
+    has_any_q_mock = any(q.mock_response is not None for q in spec.questions)
+
+    def _lint_code_mode_fields(
+        idx_n: int,
+        *,
+        tm: str,
+        cri: str | None,
+        cpu: str | None,
+        rdm: str | None,
+        tools_list: list[str],
+        dmt_list: list[str],
+        settings_map: dict[str, Any],
+    ) -> None:
+        """Append Code Mode and mock_response conflict lint issues for one effective setup."""
+        has_s_mock = settings_map.get("mock_response") is not None
+        if (has_any_q_mock or has_s_mock) and (tm != "direct" or rdm is not None):
+            issues.append(
+                LintIssue(
+                    "error",
+                    f"setups[{idx_n}]",
+                    "mock_response is forbidden when tool_mode != 'direct' or rlm_default_model is set",
+                )
+            )
+        if tm == "direct":
+            if cri is not None:
                 issues.append(
                     LintIssue(
                         "error",
-                        f"setups[{idx}].code_runtime_image",
+                        f"setups[{idx_n}].code_runtime_image",
                         "code_runtime_image requires tool_mode='code' or 'hybrid'",
                     )
                 )
-            if setup.code_pkg_uri is not None:
+            if cpu is not None:
                 issues.append(
                     LintIssue(
-                        "error", f"setups[{idx}].code_pkg_uri", "code_pkg_uri requires tool_mode='code' or 'hybrid'"
+                        "error", f"setups[{idx_n}].code_pkg_uri", "code_pkg_uri requires tool_mode='code' or 'hybrid'"
                     )
                 )
-            if setup.direct_mcp_tools:
+            if dmt_list:
                 issues.append(
                     LintIssue(
                         "error",
-                        f"setups[{idx}].direct_mcp_tools",
+                        f"setups[{idx_n}].direct_mcp_tools",
                         "direct_mcp_tools is only permitted when tool_mode='hybrid'",
                     )
                 )
-        elif setup.tool_mode == "code":
-            if setup.tools:
+        elif tm == "code":
+            if tools_list:
                 issues.append(
                     LintIssue(
                         "error",
-                        f"setups[{idx}].tools",
+                        f"setups[{idx_n}].tools",
                         "tool_mode='code' forbids in-process tools; use tool_mode='hybrid'",
                     )
                 )
-            if setup.direct_mcp_tools:
+            if dmt_list:
                 issues.append(
                     LintIssue(
                         "error",
-                        f"setups[{idx}].direct_mcp_tools",
+                        f"setups[{idx_n}].direct_mcp_tools",
                         "direct_mcp_tools is only permitted when tool_mode='hybrid'",
                     )
                 )
+
+    for idx, setup in enumerate(spec.setups):
+        if setup.agent:
+            continue
+        _lint_code_mode_fields(
+            idx,
+            tm=setup.tool_mode,
+            cri=setup.code_runtime_image,
+            cpu=setup.code_pkg_uri,
+            rdm=setup.rlm_default_model,
+            tools_list=setup.tools,
+            dmt_list=setup.direct_mcp_tools,
+            settings_map=setup.settings,
+        )
 
     if catalog is not None:
         from provcat import ProvcatError
@@ -768,6 +804,29 @@ def lint_sweep_spec(
                     )
                 except Exception as exc:
                     issues.append(LintIssue("error", f"setups[{idx}].agent", str(exc)))
+                if ag_manifest is not None:
+                    eff_tm = (
+                        setup.tool_mode if setup.tool_mode != "direct" else getattr(ag_manifest, "tool_mode", "direct")
+                    )
+                    eff_cri = setup.code_runtime_image or getattr(ag_manifest, "code_runtime_image", None)
+                    eff_cpu = setup.code_pkg_uri or getattr(ag_manifest, "code_pkg_uri", None)
+                    eff_rdm = setup.rlm_default_model or getattr(ag_manifest, "rlm_default_model", None)
+                    eff_tools_lint = list(setup.tools) if setup.tools else list(getattr(ag_manifest, "tools", ()))
+                    eff_dmt_lint = (
+                        list(setup.direct_mcp_tools)
+                        if setup.direct_mcp_tools
+                        else list(getattr(ag_manifest, "direct_mcp_tools", ()))
+                    )
+                    _lint_code_mode_fields(
+                        idx,
+                        tm=eff_tm,
+                        cri=eff_cri,
+                        cpu=eff_cpu,
+                        rdm=eff_rdm,
+                        tools_list=eff_tools_lint,
+                        dmt_list=eff_dmt_lint,
+                        settings_map=setup.settings,
+                    )
             eff_model = setup.model or (ag_manifest.model if ag_manifest is not None else "")
             if eff_model:
                 if eff_model.startswith("model://"):

@@ -1069,3 +1069,425 @@ def test_runtime_inventory_surrogateescape_and_none_metadata_guard(
     parsed = json.loads(proc.stdout)
     assert parsed["path_executables"] == ["bad\ufffdbin"]
     json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+
+
+def test_stage1_5d2_tools_scripts_sandbox_docker_and_backends_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PR 1.5D-2 hardening across mcp_cli, _tools_scripts, sandbox_uv, docker_orchestrator, and backends."""
+    import importlib.util
+    import os
+    import subprocess
+    import time
+
+    import provrun.docker_orchestrator as dko_mod
+    import provrun.mcp_cli as mcli_mod
+    from provcat import ImageLineage, ImageManifest, ImageSource
+    from provrun.backends import backend_supports, get_backend_class, load_backend
+    from provrun.docker_orchestrator import _read_regular_file_nofollow
+    from provrun.mcp_cli import _safe_save_payload, stage_tools_root
+    from provrun.sandbox_uv import _build_unisolated_command, build_bwrap_command, build_sandbox_exec_command
+
+    # 1. stage_tools_root prunes stale wrappers, stale server dirs (including nested subdirs), and stray files
+    tools_d = tmp_path / "tools_prune"
+    stage_tools_root(
+        tools_d,
+        tool_index={
+            "servers": [
+                {"server": "srv1", "server_uri": "mcp://a/b/c/srv1"},
+                {"server": "srv2", "server_uri": "mcp://a/b/c/srv2"},
+            ],
+            "tools": [
+                {"server": "srv1", "server_uri": "mcp://a/b/c/srv1", "name": "keep"},
+                {"server": "srv1", "server_uri": "mcp://a/b/c/srv1", "name": "drop"},
+                {"server": "srv2", "server_uri": "mcp://a/b/c/srv2", "name": "old"},
+            ],
+        },
+    )
+    os.chmod(tools_d, 0o755)
+    os.chmod(tools_d / "bin" / "srv2", 0o755)
+    (tools_d / "stray.txt").write_text("x", encoding="utf-8")
+    (tools_d / "bin" / "srv2" / "nested").mkdir()
+    (tools_d / "bin" / "srv2" / "nested" / "leaf.txt").write_text("y", encoding="utf-8")
+    stage_tools_root(
+        tools_d,
+        tool_index={
+            "servers": [{"server": "srv1", "server_uri": "mcp://a/b/c/srv1"}],
+            "tools": [{"server": "srv1", "server_uri": "mcp://a/b/c/srv1", "name": "keep"}],
+        },
+    )
+    assert (tools_d / "bin" / "srv1" / "keep").is_file()
+    assert not (tools_d / "bin" / "srv1" / "drop").exists()
+    assert not (tools_d / "bin" / "srv2").exists()
+    assert not (tools_d / "stray.txt").exists()
+
+    # 2. _safe_save_payload tolerates concurrent os.mkdir FileExistsError race
+    scr = tmp_path / "scr_race"
+    scr.mkdir()
+    orig_mkdir = os.mkdir
+
+    def _racy_mkdir(path: Any, mode: int = 0o777, *, dir_fd: int | None = None) -> None:
+        orig_mkdir(path, mode, dir_fd=dir_fd)
+        raise FileExistsError("simulated concurrent mkdir")
+
+    monkeypatch.setattr(mcli_mod.os, "mkdir", _racy_mkdir)
+    meta = _safe_save_payload(
+        "sub/file.json",
+        b'{"ok":true}',
+        env={"PROVRUN_SCRATCH_DIR": str(scr), "PROVRUN_OUTPUT_DIR": str(tmp_path / "out")},
+    )
+    assert Path(meta["saved_to"]).read_bytes() == b'{"ok":true}'
+    monkeypatch.undo()
+
+    # 3. _tools_scripts: turn-exec skips 50ms sleep on clean exit & escalates SIGTERM->SIGKILL; port==0 & non-JSON
+    t0 = time.monotonic()
+    rc_fast = subprocess.run(
+        [
+            sys.executable,
+            str(tools_d / "bin" / "provrun-turn-exec"),
+            "--timeout",
+            "5",
+            "--",
+            sys.executable,
+            "-c",
+            "print(1)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rc_fast.returncode == 0
+    assert (time.monotonic() - t0) < 2.0
+
+    # Stubborn child ignoring SIGTERM is escalated to SIGKILL on SIGTERM to turn-exec
+    stubborn = subprocess.Popen(
+        [
+            sys.executable,
+            str(tools_d / "bin" / "provrun-turn-exec"),
+            "--timeout",
+            "10",
+            "--",
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('ready', flush=True); time.sleep(30)",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert stubborn.stdout is not None and stubborn.stdout.readline().strip() == "ready"
+    stubborn.terminate()
+    rc_stub = stubborn.wait(timeout=5.0)
+    assert rc_stub != 0
+
+    # Without --timeout, SIGTERM to provrun-turn-exec against a child exiting cleanly on SIGTERM
+    # must NOT deadlock on proc._waitpid_lock (0.5s spin + SIGKILL) and returns child's clean exit code fast.
+    graceful = subprocess.Popen(
+        [
+            sys.executable,
+            str(tools_d / "bin" / "provrun-turn-exec"),
+            "--",
+            sys.executable,
+            "-c",
+            "import signal, sys, time; "
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); "
+            "print('ready', flush=True); time.sleep(30)",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert graceful.stdout is not None and graceful.stdout.readline().strip() == "ready"
+    t_sig = time.monotonic()
+    graceful.terminate()
+    rc_grace = graceful.wait(timeout=3.0)
+    assert rc_grace == 0
+    assert (time.monotonic() - t_sig) < 0.4
+
+    # llm-query & provrun_tools.py reject port==0 / invalid port, catch non-JSON, and handle mkdir race
+    env_p0 = {
+        **os.environ,
+        "PROVRUN_EXECUTION_ID": "ex1",
+        "PROVRUN_BROKER_TOKEN": "tok",
+        "PROVRUN_BROKER_URL": "http://127.0.0.1:0",
+    }
+    res_lq0 = subprocess.run(
+        [sys.executable, str(tools_d / "bin" / "llm-query"), "--prompt", "hi"],
+        env=env_p0,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_lq0.returncode == 1 and "port must be between 1 and 65535" in res_lq0.stderr
+
+    spec_pt = importlib.util.spec_from_file_location("provrun_tools_d2", str(tools_d / "py" / "provrun_tools.py"))
+    assert spec_pt is not None and spec_pt.loader is not None
+    pt_mod = importlib.util.module_from_spec(spec_pt)
+    monkeypatch.setitem(sys.modules, spec_pt.name, pt_mod)
+    spec_pt.loader.exec_module(pt_mod)
+    monkeypatch.setenv("PROVRUN_BROKER_TOKEN", "tok")
+    monkeypatch.setenv("PROVRUN_BROKER_URL", "http://127.0.0.1:0")
+    with pytest.raises(RuntimeError, match="port must be between 1 and 65535"):
+        pt_mod._broker_request("GET", "/x")
+    monkeypatch.setenv("PROVRUN_BROKER_URL", "http://127.0.0.1:notaport")
+    with pytest.raises(RuntimeError, match="invalid port"):
+        pt_mod._broker_request("GET", "/x")
+
+    # provrun_tools._open_dir_nofollow tolerates FileExistsError race
+    scr2 = tmp_path / "scr_pt"
+    scr2.mkdir()
+    monkeypatch.setenv("PROVRUN_SCRATCH_DIR", str(scr2))
+    monkeypatch.setenv("PROVRUN_OUTPUT_DIR", str(tmp_path / "out_pt"))
+    monkeypatch.setattr(pt_mod.os, "mkdir", _racy_mkdir)
+    h_pt = pt_mod._safe_write_confined("nested/out.txt", b"hello")
+    assert Path(h_pt.path).read_bytes() == b"hello"
+    monkeypatch.undo()
+
+    # 4. sandbox_uv rejects symlinked tools_dir/bin and tools_dir/py and blocks reserved mount env overrides
+    sym_tools = tmp_path / "sym_tools"
+    sym_tools.mkdir()
+    real_sub = tmp_path / "real_sub"
+    real_sub.mkdir()
+    (sym_tools / "bin").symlink_to(real_sub)
+    (sym_tools / "py").mkdir()
+    for p_sub in ("code", "in", "out", "scr", "ev"):
+        (tmp_path / "sb_d2" / p_sub).mkdir(parents=True, exist_ok=True)
+    sb_root = tmp_path / "sb_d2"
+    with pytest.raises(ProvrunError, match="tools_dir/bin must not be a symlink"):
+        build_bwrap_command(
+            entrypoint=("python", "-c", "1"),
+            code_dir=sb_root / "code",
+            input_dir=sb_root / "in",
+            output_dir=sb_root / "out",
+            scratch_dir=sb_root / "scr",
+            events_dir=sb_root / "ev",
+            tools_dir=sym_tools,
+        )
+    with pytest.raises(ProvrunError, match="tools_dir/bin must not be a symlink"):
+        build_sandbox_exec_command(
+            entrypoint=("python", "-c", "1"),
+            code_dir=sb_root / "code",
+            input_dir=sb_root / "in",
+            output_dir=sb_root / "out",
+            scratch_dir=sb_root / "scr",
+            events_dir=sb_root / "ev",
+            tools_dir=sym_tools,
+        )
+    with pytest.raises(ProvrunError, match="tools_dir/bin must not be a symlink"):
+        _build_unisolated_command(
+            entrypoint=("python", "-c", "1"),
+            code_dir=sb_root / "code",
+            input_dir=sb_root / "in",
+            output_dir=sb_root / "out",
+            scratch_dir=sb_root / "scr",
+            events_dir=sb_root / "ev",
+            skills_dir=None,
+            tools_dir=sym_tools,
+            venv_dir=None,
+            extra_env=None,
+            python_executable=None,
+        )
+    # extra_env cannot spoof unmounted PROVRUN_SKILLS_DIR/PAGED_DIR/CONTEXT_PACKS_DIR/WORKSPACE_DIR
+    spoof_env = {
+        "PROVRUN_SKILLS_DIR": "/evil",
+        "PROVRUN_PAGED_DIR": "/evil",
+        "PROVRUN_CONTEXT_PACKS_DIR": "/evil",
+        "PROVRUN_WORKSPACE_DIR": "/evil",
+        "SAFE_VAR": "1",
+    }
+    bwrap_argv = build_bwrap_command(
+        entrypoint=("python", "-c", "1"),
+        code_dir=sb_root / "code",
+        input_dir=sb_root / "in",
+        output_dir=sb_root / "out",
+        scratch_dir=sb_root / "scr",
+        events_dir=sb_root / "ev",
+        extra_env=spoof_env,
+    )
+    assert "PROVRUN_SKILLS_DIR" not in bwrap_argv and "SAFE_VAR" in bwrap_argv
+    _, sb_env_out = build_sandbox_exec_command(
+        entrypoint=("python", "-c", "1"),
+        code_dir=sb_root / "code",
+        input_dir=sb_root / "in",
+        output_dir=sb_root / "out",
+        scratch_dir=sb_root / "scr",
+        events_dir=sb_root / "ev",
+        extra_env=spoof_env,
+    )
+    assert "PROVRUN_SKILLS_DIR" not in sb_env_out and sb_env_out["SAFE_VAR"] == "1"
+    _, un_env_out = _build_unisolated_command(
+        entrypoint=("python", "-c", "1"),
+        code_dir=sb_root / "code",
+        input_dir=sb_root / "in",
+        output_dir=sb_root / "out",
+        scratch_dir=sb_root / "scr",
+        events_dir=sb_root / "ev",
+        skills_dir=None,
+        venv_dir=None,
+        extra_env=spoof_env,
+        python_executable=None,
+    )
+    assert "PROVRUN_WORKSPACE_DIR" not in un_env_out and un_env_out["SAFE_VAR"] == "1"
+
+    # 5. docker_orchestrator: _read_regular_file_nofollow + lenient unpulled OCI ref + image_manifest lineage
+    reg_f = tmp_path / "reg.bin"
+    reg_f.write_bytes(b"hello")
+    assert _read_regular_file_nofollow(reg_f) == b"hello"
+    assert _read_regular_file_nofollow(reg_f, max_bytes=2) is None
+    sym_f = tmp_path / "sym.bin"
+    sym_f.symlink_to(reg_f)
+    assert _read_regular_file_nofollow(sym_f) is None
+    assert _read_regular_file_nofollow(tmp_path) is None
+    assert _read_regular_file_nofollow(tmp_path / "missing.bin") is None
+    # Growing file (st_size lied) and os.fdopen OSError both return None cleanly
+    orig_fstat_dk = dko_mod.os.fstat
+    monkeypatch.setattr(
+        dko_mod.os,
+        "fstat",
+        lambda fd: type("St", (), {"st_mode": orig_fstat_dk(fd).st_mode, "st_size": 1})(),
+    )
+    assert _read_regular_file_nofollow(reg_f, max_bytes=2) is None
+    monkeypatch.undo()
+    monkeypatch.setattr(dko_mod.os, "fdopen", lambda _fd, _m: (_ for _ in ()).throw(OSError("fdopen failed")))
+    assert _read_regular_file_nofollow(reg_f, max_bytes=64) is None
+    monkeypatch.undo()
+
+    # Lenient unpulled raw OCI ref in direct run_container_worker() emits minimal runtime_inventory
+    unpulled_dk = tmp_path / "unpulled-docker"
+    unpulled_dk.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args[:1] == ['info']:\n"
+        "    print('27.0.0'); sys.exit(0)\n"
+        "if args[:2] == ['image', 'inspect']:\n"
+        "    sys.exit(1)\n"
+        "if args[:1] == ['run']:\n"
+        "    for i, t in enumerate(args):\n"
+        "        if t == '-v' and i + 1 < len(args):\n"
+        "            h, c = args[i + 1].split(':', 2)[:2]\n"
+        "            if c == '/output':\n"
+        "                Path(h, 'response.txt').write_text('unpulled-ok', encoding='utf-8')\n"
+        "    sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    unpulled_dk.chmod(0o755)
+    store_u, _, ctx_u = _open_ctx(tmp_path / "unpulled_run")
+    run_u = LocalBindStager().stage(ctx_u, [])
+    run_u.tools_dir = tools_d
+    cm_u = CodeManifest(
+        name="unpulled-w",
+        kind="workflow",
+        source=CodeSource(repo="code://acme/w", commit="a" * 40),
+        container=ContainerRuntime(
+            image="python:3.13-slim",
+            entrypoint=("python3", "-c", "print(1)"),
+            user="1000:1000",
+            attestation="mounted_source",
+        ),
+    )
+    w_u = asyncio.run(
+        run_container_worker(
+            ctx_u,
+            run_u,
+            WorkerRequest(run_id=ctx_u.run_id, prompt="hi"),
+            manifest=cm_u,
+            mode="lenient",
+            docker_bin=str(unpulled_dk),
+        )
+    )
+    assert w_u.text == "unpulled-ok"
+    assert run_u.runtime_inventory is not None
+    assert run_u.runtime_inventory["image"]["image_id"] is None
+    assert run_u.runtime_inventory["tools_manifest"] is not None
+    assert "srv1" in run_u.runtime_inventory["tools_manifest"]["servers"]
+    Outputter().collect(ctx_u, run_u)
+    ctx_u.finish(None)
+    assert verify_run(ctx_u.folder, store=store_u).ok
+
+    # Image lineage carried when resolve_container_runtime returns an ImageManifest
+    from types import SimpleNamespace
+
+    img_man = ImageManifest(
+        name="py313",
+        kind="worker",
+        source=ImageSource(kind="registry", registry="docker.io", ref="docker.io/library/python:3.13-slim"),
+        digest="sha256:" + "1" * 64,
+        image_id="sha256:" + "2" * 64,
+        user="1000:1000",
+        lineage=ImageLineage(dockerfile="Dockerfile"),
+    )
+    monkeypatch.setattr(
+        dko_mod,
+        "resolve_container_runtime",
+        lambda *_a, **_k: SimpleNamespace(
+            image="image://acme/fin/dev/py313",
+            resolved_ref="docker.io/library/python@sha256:" + "1" * 64,
+            digest="sha256:" + "1" * 64,
+            user="1000:1000",
+            attestation="mounted_source",
+            image_manifest=img_man,
+        ),
+    )
+    monkeypatch.setattr(
+        dko_mod,
+        "_verify_resolved_image_matches_runtime",
+        lambda *_a, **_k: ("image://acme/fin/dev/py313", "own", "registry", ()),
+    )
+    lin_dk = tmp_path / "lin-docker"
+    lin_dk.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args[:1] == ['info']:\n"
+        "    print('27.0.0'); sys.exit(0)\n"
+        "if args[:2] == ['image', 'inspect']:\n"
+        f"    print(json.dumps([{{'Id': {'sha256:' + '2' * 64!r}}}])); sys.exit(0)\n"
+        "if args[:1] == ['run'] and '--entrypoint' in args and args[args.index('--entrypoint') + 1] == '/bin/sh':\n"
+        "    print(json.dumps({'os':'linux','arch':'x86_64','interpreters':{},"
+        "'packages':[],'path_executables':[]})); sys.exit(0)\n"
+        "if args[:1] == ['run']:\n"
+        "    for i, t in enumerate(args):\n"
+        "        if t == '-v' and i + 1 < len(args):\n"
+        "            h, c = args[i + 1].split(':', 2)[:2]\n"
+        "            if c == '/output':\n"
+        "                Path(h, 'response.txt').write_text('lin-ok', encoding='utf-8')\n"
+        "    sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    lin_dk.chmod(0o755)
+    _, _, ctx_lin = _open_ctx(tmp_path / "lin_run")
+    run_lin = LocalBindStager().stage(ctx_lin, [])
+    w_lin = asyncio.run(
+        run_container_worker(
+            ctx_lin,
+            run_lin,
+            WorkerRequest(run_id=ctx_lin.run_id, prompt="hi"),
+            manifest=cm_u,
+            mode="lenient",
+            docker_bin=str(lin_dk),
+            resolved_image=ResolvedImageContext(
+                image_uri="image://acme/fin/dev/py313",
+                image_resolved_ref="docker.io/library/python@sha256:" + "1" * 64,
+                image_digest="sha256:" + "1" * 64,
+                image_id="sha256:" + "2" * 64,
+                user="1000:1000",
+                attestation_kind="mounted_source",
+            ),
+        )
+    )
+    assert w_lin.text == "lin-ok"
+    assert run_lin.runtime_inventory is not None
+    assert run_lin.runtime_inventory["image"]["lineage"]["dockerfile"] == "Dockerfile"
+    ctx_lin.finish(None)
+    # 6. backends/__init__.py capability validation and whitespace normalization
+    with pytest.raises(ValueError, match="unknown backend capability"):
+        backend_supports("litellm", "nonexistent_cap")
+    assert get_backend_class(" litellm ") is get_backend_class("litellm")
+    assert load_backend(" litellm ").name == "litellm"
+    with pytest.raises(ValueError, match="no backend"):
+        load_backend("no-such-backend-xyz")
+    monkeypatch.undo()

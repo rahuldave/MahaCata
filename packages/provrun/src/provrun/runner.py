@@ -712,11 +712,25 @@ def _select_default_code_mode_sandbox() -> str:
     )
 
 
+def _check_docker_code_mode_runtime(policy: ProfilePolicy) -> None:
+    """Validate Docker Code Mode against ``allowed_runtimes`` accepting either 'docker' or 'single_container'."""
+    if (
+        policy.allowed_runtimes
+        and "single_container" in policy.allowed_runtimes
+        and "docker" not in policy.allowed_runtimes
+    ):
+        policy.check_code_pkg(runtime="single_container")
+    else:
+        policy.check_code_pkg(runtime="docker")
+
+
 def _validate_rlm_default_model_binding(
     rlm_default_model: str | None,
     llm_model_manifests: Sequence[Any],
+    *,
+    profile: ProfilePolicy | None = None,
 ) -> str | None:
-    """Resolve and validate ``rlm_default_model`` against pre-authorized ``llm_model_manifests``."""
+    """Resolve and validate ``rlm_default_model`` against pre-authorized ``llm_model_manifests`` and policy."""
     if rlm_default_model is None:
         return None
     clean = rlm_default_model.strip()
@@ -731,6 +745,20 @@ def _validate_rlm_default_model_binding(
             f"{m.provider}:{m.pinned_model_id}",
         }
         if clean in cands:
+            if profile is not None:
+                try:
+                    profile.check_rlm_model(
+                        m.uri,
+                        resolved_model_id=m.pinned_model_id,
+                        pinned_model_uri=m.pinned_uri,
+                        extra_model_ids=(
+                            f"{m.provider}/{m.pinned_model_id}",
+                            f"{m.provider}:{m.pinned_model_id}",
+                            m.backend_model_id(m.backend),
+                        ),
+                    )
+                except ProveviError as exc:
+                    raise RunSettingError(str(exc)) from exc
             return m.pinned_model_id
     raise RunSettingError(
         f"rlm_default_model {rlm_default_model!r} is not authorized in this run's llm_models manifests"
@@ -1107,7 +1135,7 @@ def preflight_isolated_run(
             iso_profile.check_code_pkg(runtime=eff_rt)
         if rf.agent.code_runtime_image is not None:
             if iso_profile is not None:
-                iso_profile.check_code_pkg(runtime="docker")
+                _check_docker_code_mode_runtime(iso_profile)
             from .code_pkg import CodeManifest, CodeSource, ContainerRuntime
 
             syn_cm = CodeManifest(
@@ -1153,6 +1181,10 @@ def preflight_isolated_run(
             if on_code_source_uri is not None:
                 for src_u in dict.fromkeys((src_repo_uri, src_pinned_uri)):
                     on_code_source_uri(src_u)
+        elif rf.agent.tool_mode in ("code", "hybrid"):
+            cm_rt = _select_default_code_mode_sandbox()
+            if iso_profile is not None:
+                iso_profile.check_code_pkg(runtime=cm_rt)
 
     model_cred_refs: list[str] = []
     if code_pkg_uri is None and code_dir is None and rf.agent.backend == "workflow":
@@ -1238,7 +1270,7 @@ def preflight_isolated_run(
                 if lm_manifest.endpoint.credential_ref:
                     model_cred_refs.append(lm_manifest.endpoint.credential_ref)
     if rf.agent.rlm_default_model is not None:
-        _validate_rlm_default_model_binding(rf.agent.rlm_default_model, preflight_llm_manifests)
+        _validate_rlm_default_model_binding(rf.agent.rlm_default_model, preflight_llm_manifests, profile=iso_profile)
 
     mcp_cred_refs = (
         validate_mcp_and_paged_preflight(
@@ -1371,8 +1403,13 @@ def preflight_isolated_sweep(
             else (list(resolved_agent.direct_mcp_tools) if resolved_agent is not None else [])
         )
         eff_limits = {**(resolved_agent.limits if resolved_agent is not None else {}), **setup.limits}
+        has_any_q_mock = any(q.mock_response is not None for q in spec.questions)
         all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
         setup_settings = dict(setup.settings)
+        if (has_any_q_mock or setup_settings.get("mock_response") is not None) and (
+            eff_tool_mode_sw != "direct" or eff_rdm_sw is not None
+        ):
+            raise RunSettingError("mock_response is forbidden when tool_mode != 'direct' or rlm_default_model is set")
         from .backends import backend_supports
 
         if (
@@ -2312,6 +2349,8 @@ async def _run_agent(
         eff_rlm_default_model: str | None = None
         if not early_denied and agent.rlm_default_model is not None:
             eff_rlm_default_model = _validate_rlm_default_model_binding(agent.rlm_default_model, llm_model_manifests)
+            for pol in active_policies:
+                _validate_rlm_default_model_binding(agent.rlm_default_model, llm_model_manifests, profile=pol)
 
         # Resolve Code Mode runtime (Docker image://, code+pkg:// local_uv, or default bwrap/sandbox-exec).
         code_mode_runtime_kind: str | None = None
@@ -2325,7 +2364,7 @@ async def _run_agent(
                 for pol in active_policies:
                     try:
                         pol.check_uri_scheme("image")
-                        pol.check_code_pkg(runtime="docker")
+                        _check_docker_code_mode_runtime(pol)
                     except ProveviError as exc:
                         raise RunSettingError(str(exc)) from exc
                 cm_img_grant = await _decide_early_uri(broker, scope, agent.code_runtime_image, "pinned_read", "image")
@@ -2355,7 +2394,9 @@ async def _run_agent(
                                     img_m.pinned_uri or img_m.uri,
                                     origin=img_m.origin,
                                     source_kind=img_m.source.kind,
-                                    resolved_ref=code_mode_container_rt.resolved_ref,
+                                    resolved_ref=None
+                                    if img_m.source.kind == "local_daemon"
+                                    else code_mode_container_rt.resolved_ref,
                                     mode=eff_mode,
                                 )
                             except ProveviError as exc:
@@ -2653,6 +2694,7 @@ async def _run_agent(
             if eff_policy_for_run is not None and len(active_policies) > 1:
                 eff_policy_for_run = replace(
                     eff_policy_for_run,
+                    ambient_credentials_allowed=all(p.ambient_credentials_allowed for p in active_policies),
                     allow_code_mode=all(p.allow_code_mode for p in active_policies),
                     code_mode_max_turns=min(p.code_mode_max_turns for p in active_policies),
                     code_mode_turn_timeout_s=min(p.code_mode_turn_timeout_s for p in active_policies),
@@ -3126,11 +3168,16 @@ async def _steps(
             from .image_resolver import ImageResolver
 
             eff_sm = ctx.broker.secrets_manager
+            cm_auth_target = (
+                (code_mode_container_rt.image_manifest.pinned_uri or code_mode_container_rt.image)
+                if code_mode_container_rt.image_manifest is not None
+                else code_mode_container_rt.image
+            )
             img_grant, img_manifest, img_lease = await _off_loop(
                 functools.partial(
                     ctx.broker.authorize_container_image,
                     ctx,
-                    code_mode_container_rt.image,
+                    cm_auth_target,
                     catalog=catalog,
                     env=env,
                     mode=eff_mode,
@@ -3178,8 +3225,11 @@ async def _steps(
                                     or code_mode_container_rt.image,
                                     origin=ens_origin,
                                     source_kind=ens_src,
-                                    resolved_ref=getattr(ri_ens, "image_resolved_ref", "")
-                                    or code_mode_container_rt.resolved_ref,
+                                    resolved_ref=None
+                                    if ens_src == "local_daemon"
+                                    else (
+                                        getattr(ri_ens, "image_resolved_ref", "") or code_mode_container_rt.resolved_ref
+                                    ),
                                     mode=eff_mode,
                                 )
                             except ProveviError as exc:
@@ -3207,7 +3257,9 @@ async def _steps(
                                 pol_uri,
                                 origin=pol_origin,
                                 source_kind=pol_src,
-                                resolved_ref=run.resolved_image.image_resolved_ref,
+                                resolved_ref=None
+                                if pol_src == "local_daemon"
+                                else run.resolved_image.image_resolved_ref,
                                 mirrors=pol_mirrors,
                                 mode=eff_mode,
                             )
@@ -3335,9 +3387,21 @@ async def _steps(
                     run.runtime_inventory_sha256 = inv_sha
             elif code_manifest is not None and supports_cp:
                 from .code_pkg import resolve_local_sandbox
+                from .sandbox_uv import ensure_uv_venv
 
                 sb_kind = resolve_local_sandbox(code_manifest, agent.settings, mode=eff_mode) or "none"
-                facts = await _off_loop(inspect_local_runtime_facts)
+                local_venv: Path | None = None
+                if code_dir is not None and code_manifest.local_uv is not None:
+                    with contextlib.suppress(Exception):
+                        local_venv = await _off_loop(
+                            functools.partial(
+                                ensure_uv_venv,
+                                code_dir,
+                                lockfile=code_manifest.source.lockfile,
+                                expected_lockfile_sha256=code_manifest.source.lockfile_sha256,
+                            )
+                        )
+                facts = await _off_loop(functools.partial(inspect_local_runtime_facts, venv_dir=local_venv))
                 inv, inv_sha = build_runtime_inventory(
                     runtime_kind=sb_kind,
                     facts=facts,

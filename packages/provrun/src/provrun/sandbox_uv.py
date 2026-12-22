@@ -294,6 +294,23 @@ def build_worker_base_env(
     return env_vars
 
 
+_SANDBOX_RESERVED_MOUNT_ENV: frozenset[str] = frozenset(
+    {"PROVRUN_SKILLS_DIR", "PROVRUN_PAGED_DIR", "PROVRUN_CONTEXT_PACKS_DIR", "PROVRUN_WORKSPACE_DIR"}
+)
+
+
+def _check_tools_subdirs_not_symlinks(tools_dir: Path | None) -> None:
+    """Reject symlinked bin/ or py/ subdirectories under tools_dir before resolving paths."""
+    if tools_dir is None:
+        return
+    if tools_dir.is_symlink():
+        raise ProvrunError(f"tools_dir must not be a symlink: {tools_dir}")
+    for sub in ("bin", "py"):
+        cand = tools_dir / sub
+        if cand.is_symlink():
+            raise ProvrunError(f"tools_dir/{sub} must not be a symlink: {cand}")
+
+
 @dataclass(frozen=True)
 class WorkerRunResult:
     """Structured result returned by ``run_sandboxed_worker()``."""
@@ -819,6 +836,7 @@ def build_bwrap_command(
     for td in sorted(tmpfs_dirs, key=lambda p: (len(PurePosixPath(p).parts), p)):
         cmd.extend(["--tmpfs", td])
     if tools_dir is not None:
+        _check_tools_subdirs_not_symlinks(tools_dir)
         cmd.extend(["--ro-bind", str(tools_dir.resolve()), clean_tools_dir])
     elif tools_bin_dir is not None:
         cmd.extend(["--ro-bind", str(tools_bin_dir.resolve()), clean_tools_bin])
@@ -873,7 +891,7 @@ def build_bwrap_command(
         broker_token_file="/run/mahacata/broker.token" if broker_token_file is not None else None,
         execution_id=execution_id,
         extra_env=extra_env,
-        reserved_keys=frozenset(relay_env_extra),
+        reserved_keys=frozenset(relay_env_extra) | _SANDBOX_RESERVED_MOUNT_ENV,
     )
     env_vars.update(relay_env_extra)
     for k, v in sorted(env_vars.items()):
@@ -1017,8 +1035,7 @@ def build_sandbox_exec_command(
             or not (1 <= broker_tcp_port <= 65535)
         ):
             raise ProvrunError(f"broker_tcp_port must be an integer between 1 and 65535, got {broker_tcp_port!r}")
-    if tools_dir is not None and tools_dir.is_symlink():
-        raise ProvrunError(f"tools_dir must not be a symlink: {tools_dir}")
+    _check_tools_subdirs_not_symlinks(tools_dir)
     eff_host_tools_bin = (tools_dir / "bin") if tools_dir is not None else tools_bin_dir
     eff_host_tools_py = (tools_dir / "py") if tools_dir is not None else None
     if wrap_with_relay_exec:
@@ -1147,6 +1164,7 @@ def build_sandbox_exec_command(
         broker_token_file=str(broker_token_file.resolve()) if broker_token_file is not None else None,
         execution_id=execution_id,
         extra_env=extra_env,
+        reserved_keys=_SANDBOX_RESERVED_MOUNT_ENV,
     )
     resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
     if wrap_with_relay_exec:
@@ -1189,6 +1207,7 @@ def _build_unisolated_command(
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
     events_path = _validate_events_path(events_dir)
+    _check_tools_subdirs_not_symlinks(tools_dir)
     eff_host_tools_bin = (tools_dir / "bin") if tools_dir is not None else tools_bin_dir
     eff_host_tools_py = (tools_dir / "py") if tools_dir is not None else None
     path_parts = [str(py_bin.parent)]
@@ -1220,6 +1239,7 @@ def _build_unisolated_command(
         broker_token=broker_token,
         execution_id=execution_id,
         extra_env=extra_env,
+        reserved_keys=_SANDBOX_RESERVED_MOUNT_ENV,
     )
     resolved_ep = _resolve_python_entrypoint(entrypoint, python_bin=py_bin)
     if wrap_with_relay_exec and eff_host_tools_bin is not None:
@@ -1528,7 +1548,7 @@ async def run_sandboxed_worker(
 ) -> WorkerRunResult:  # Validated output summary, parsed JSON, usage, and event count
     """Run one ``provrun-worker-v1`` process inside ``bwrap``, ``sandbox-exec``, or dev subprocess."""
     driver = get_sandbox_driver(sandbox)
-    clean_sandbox = driver.name
+    clean_sandbox = driver.name.strip().lower()
     if dirty and mode == "strict":
         raise RunSettingError("dirty local code (--code-dir) is forbidden in strict mode")
     if not driver.supports_strict and mode == "strict":

@@ -20,9 +20,8 @@ __all__ = [
 
 VALID_CREDENTIAL_SCHEMES: frozenset[str] = frozenset({"env", "local-vault", "azure-kv", "vault", "role", "auth-file"})
 
-CREDENTIAL_REF_RE: re.Pattern[str] = re.compile(
-    r"^(?:env|local-vault|azure-kv|vault|role|auth-file):[^\s\x00-\x1f\x7f]+\Z"
-)
+_CREDENTIAL_SCHEME_ALT = "|".join(re.escape(s) for s in sorted(VALID_CREDENTIAL_SCHEMES, key=len, reverse=True))
+CREDENTIAL_REF_RE: re.Pattern[str] = re.compile(rf"^(?:{_CREDENTIAL_SCHEME_ALT}):[^\s\x00-\x1f\x7f]+\Z")
 
 FORBIDDEN_AUTH_HEADERS: frozenset[str] = frozenset(
     {
