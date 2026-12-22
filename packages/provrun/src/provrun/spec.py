@@ -20,7 +20,18 @@ from provevi.telemetry import load_yaml
 from .context import check_scheme, check_segment
 from .errors import RunFileError, RunSettingError
 
-__all__ = ["AgentSpec", "InputSpec", "RunFile", "RunSettings", "RunSpec", "StagedInput", "build_rerun_spec"]
+__all__ = [
+    "VALID_TOOL_MODES",
+    "AgentSpec",
+    "InputSpec",
+    "RunFile",
+    "RunSettings",
+    "RunSpec",
+    "StagedInput",
+    "build_rerun_spec",
+]
+
+VALID_TOOL_MODES: tuple[str, ...] = ("direct", "code", "hybrid")
 
 # A setting with one of these words in its name can carry a credential, for
 # example extra_headers with an API key. The spec goes into the evidence, so
@@ -63,6 +74,11 @@ class AgentSpec:
     workspace_uri: str | None = None  # Optional catalog folder URI CoW-cloned writable at /workspace
     workspace_mode: str | None = None  # Optional workspace mode ("writable" creates /workspace even without URI)
     workspace_export_patch: bool | None = None  # Optional override for host /output/workspace.patch export
+    tool_mode: str = "direct"  # Tool execution mode: "direct", "code", or "hybrid"
+    code_runtime_image: str | None = None  # Optional image:// URI for Docker-backed Code Mode runs
+    code_pkg_uri: str | None = None  # Optional code+pkg:// URI for bwrap/sandbox-exec Code Mode runs
+    rlm_default_model: str | None = None  # Optional default model:// URI or pinned model ID for /llm/complete
+    direct_mcp_tools: list[str] = field(default_factory=list)  # Direct MCP tools exposed alongside CodeMode in hybrid
 
     def __post_init__(self):
         refused = sorted(k for k in self.settings if _SECRET_SETTING.search(k))
@@ -119,6 +135,50 @@ class AgentSpec:
             self.workspace_mode = "writable"
         if self.workspace_export_patch is not None and not isinstance(self.workspace_export_patch, bool):
             raise TypeError("agent spec: workspace_export_patch must be true or false")
+        if not isinstance(self.tool_mode, str) or self.tool_mode.strip().lower() not in VALID_TOOL_MODES:
+            raise ValueError(f"agent spec: tool_mode must be one of {VALID_TOOL_MODES}, got {self.tool_mode!r}")
+        self.tool_mode = self.tool_mode.strip().lower()
+        if self.code_runtime_image is not None:
+            if not isinstance(self.code_runtime_image, str):
+                raise TypeError("agent spec: code_runtime_image must be an image:// URI string")
+            clean_cri = self.code_runtime_image.strip()
+            check_uri(clean_cri, "agent spec: code_runtime_image")
+            if not clean_cri.startswith("image://"):
+                raise ValueError(
+                    f"agent spec: code_runtime_image must start with image://; got {self.code_runtime_image!r}"
+                )
+            self.code_runtime_image = clean_cri
+        if self.code_pkg_uri is not None:
+            if not isinstance(self.code_pkg_uri, str):
+                raise TypeError("agent spec: code_pkg_uri must be a code+pkg:// URI string")
+            clean_cpu = self.code_pkg_uri.strip()
+            check_uri(clean_cpu, "agent spec: code_pkg_uri")
+            if not clean_cpu.startswith("code+pkg://"):
+                raise ValueError(f"agent spec: code_pkg_uri must start with code+pkg://; got {self.code_pkg_uri!r}")
+            self.code_pkg_uri = clean_cpu
+        if self.code_runtime_image is not None and self.code_pkg_uri is not None:
+            raise ValueError("agent spec: cannot set both code_runtime_image and code_pkg_uri")
+        if self.rlm_default_model is not None:
+            if not isinstance(self.rlm_default_model, str) or not self.rlm_default_model.strip():
+                raise ValueError("agent spec: rlm_default_model must be a non-empty string")
+            clean_rdm = self.rlm_default_model.strip()
+            if clean_rdm.startswith("model://"):
+                check_uri(clean_rdm, "agent spec: rlm_default_model")
+            self.rlm_default_model = clean_rdm
+        if not isinstance(self.direct_mcp_tools, list) or not all(isinstance(t, str) for t in self.direct_mcp_tools):
+            raise TypeError("agent spec: direct_mcp_tools must be a list of '<server>/<tool>' strings")
+        cleaned_direct: list[str] = []
+        for entry in self.direct_mcp_tools:
+            clean_e = entry.strip()
+            srv_part, sep, tool_part = clean_e.rpartition("/")
+            if not sep or not srv_part.strip() or not tool_part.strip():
+                raise ValueError(
+                    f"agent spec: direct_mcp_tools entry must be '<server>/<tool>' or 'mcp://.../<tool>', got {entry!r}"
+                )
+            if srv_part.startswith("mcp://"):
+                check_uri(srv_part, "agent spec: direct_mcp_tools")
+            cleaned_direct.append(clean_e)
+        self.direct_mcp_tools = cleaned_direct
 
     @classmethod
     def from_dict(
@@ -166,6 +226,18 @@ class AgentSpec:
             raise TypeError("agent spec: workspace_mode must be a string")
         if d.get("workspace_export_patch") is not None and not isinstance(d["workspace_export_patch"], bool):
             raise TypeError("agent spec: workspace_export_patch must be true or false")
+        if "tool_mode" in d and not isinstance(d["tool_mode"], str):
+            raise TypeError("agent spec: tool_mode must be a string")
+        if d.get("code_runtime_image") is not None and not isinstance(d["code_runtime_image"], str):
+            raise TypeError("agent spec: code_runtime_image must be an image:// URI string")
+        if d.get("code_pkg_uri") is not None and not isinstance(d["code_pkg_uri"], str):
+            raise TypeError("agent spec: code_pkg_uri must be a code+pkg:// URI string")
+        if d.get("rlm_default_model") is not None and not isinstance(d["rlm_default_model"], str):
+            raise TypeError("agent spec: rlm_default_model must be a string")
+        if not isinstance(d.get("direct_mcp_tools", []), list) or not all(
+            isinstance(t, str) for t in d.get("direct_mcp_tools", [])
+        ):
+            raise TypeError("agent spec: direct_mcp_tools must be a list of '<server>/<tool>' strings")
         if not isinstance(d.get("inputs", []), list):
             raise TypeError("agent spec: inputs must be a list")
         d["inputs"] = [_input(i) for i in d.get("inputs", [])]
@@ -194,6 +266,16 @@ class AgentSpec:
             out.pop("workspace_mode", None)
         if out.get("workspace_export_patch") is None:
             out.pop("workspace_export_patch", None)
+        if out.get("tool_mode", "direct") == "direct":
+            out.pop("tool_mode", None)
+        if out.get("code_runtime_image") is None:
+            out.pop("code_runtime_image", None)
+        if out.get("code_pkg_uri") is None:
+            out.pop("code_pkg_uri", None)
+        if out.get("rlm_default_model") is None:
+            out.pop("rlm_default_model", None)
+        if not out.get("direct_mcp_tools"):
+            out.pop("direct_mcp_tools", None)
         return out
 
 
@@ -281,6 +363,11 @@ class RunSpec:
     resolved_image: Any = None  # Optional host-verified ResolvedImageContext for single_container runs
     runtime_inventory: dict[str, Any] | None = None  # Optional runtime_inventory.json payload for sandbox_started
     runtime_inventory_sha256: str | None = None  # Canonical SHA-256 hex digest of runtime_inventory
+    code_sandbox_session: Any = field(default=None, repr=False)  # Active CodeSandboxSession for Code Mode runs
+    tool_index: dict[str, Any] | None = field(default=None, repr=False)  # Host snapshot of allowed MCP tools
+    broker_gateway: Any = field(default=None, repr=False)  # Active host BrokerGateway for hybrid direct MCP calls
+    broker_session: Any = field(default=None, repr=False)  # Active host BrokerGatewaySession for turn attribution
+    code_venv_dir: Path | None = None  # Optional cached uv virtualenv used for code+pkg Code Mode runs
     _sandbox_started_emitted: bool = field(default=False, init=False, repr=False, compare=False)  # Internal emit guard
 
 
@@ -622,6 +709,16 @@ def build_rerun_spec(
         agent_section["workspace_mode"] = str(spec_dict["workspace_mode"])
     if spec_dict.get("workspace_export_patch") is not None:
         agent_section["workspace_export_patch"] = bool(spec_dict["workspace_export_patch"])
+    if spec_dict.get("tool_mode") and str(spec_dict["tool_mode"]).strip().lower() != "direct":
+        agent_section["tool_mode"] = str(spec_dict["tool_mode"]).strip().lower()
+    if spec_dict.get("code_runtime_image"):
+        agent_section["code_runtime_image"] = str(spec_dict["code_runtime_image"])
+    if spec_dict.get("code_pkg_uri"):
+        agent_section["code_pkg_uri"] = str(spec_dict["code_pkg_uri"])
+    if spec_dict.get("rlm_default_model"):
+        agent_section["rlm_default_model"] = str(spec_dict["rlm_default_model"])
+    if spec_dict.get("direct_mcp_tools"):
+        agent_section["direct_mcp_tools"] = list(spec_dict["direct_mcp_tools"])
     if spec_dict.get("output_schema") is not None:
         agent_section["output_schema"] = dict(spec_dict["output_schema"])
 

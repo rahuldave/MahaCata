@@ -54,6 +54,17 @@ from .code_pkg import (
     resolve_local_sandbox,
     write_code_pkg,
 )
+from .code_sandbox import (
+    DEFAULT_CODE_MODE_INLINE_BYTES,
+    DEFAULT_CODE_MODE_MAX_OUTPUT_BYTES,
+    DEFAULT_CODE_MODE_MAX_TURNS,
+    DEFAULT_CODE_MODE_TURN_TIMEOUT_S,
+    VALID_CODE_LANGS,
+    CodeRunner,
+    CodeSandboxSession,
+    CodeTurnResult,
+    format_inline_turn_output,
+)
 from .context import RunContext, current_run, default_runs_root, find_run
 from .cost import BUNDLED_MODEL_PRICES, estimate_call_cost, extract_usage_details, lookup_model_prices
 from .docker_orchestrator import (
@@ -250,7 +261,7 @@ from .secrets import (
     parse_credential_ref,
     worker_secrets_manager,
 )
-from .spec import AgentSpec, InputSpec, RunFile, RunSettings, build_rerun_spec
+from .spec import VALID_TOOL_MODES, AgentSpec, InputSpec, RunFile, RunSettings, build_rerun_spec
 from .stagers import InputCheckError, LocalBindStager, Stager
 from .staging_transport import (
     STAGING_MANIFEST_VERSION,
@@ -502,6 +513,16 @@ __all__ = [
     "make_child_run_id",
     "map_ref_to_mirror",
     "mcp_call_main",
+    "DEFAULT_CODE_MODE_INLINE_BYTES",
+    "DEFAULT_CODE_MODE_MAX_OUTPUT_BYTES",
+    "DEFAULT_CODE_MODE_MAX_TURNS",
+    "DEFAULT_CODE_MODE_TURN_TIMEOUT_S",
+    "VALID_CODE_LANGS",
+    "VALID_TOOL_MODES",
+    "CodeRunner",
+    "CodeSandboxSession",
+    "CodeTurnResult",
+    "format_inline_turn_output",
     "new_execution_id",
     "parse_agent_manifest",
     "parse_cli_arguments",

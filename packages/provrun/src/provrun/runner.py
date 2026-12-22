@@ -32,9 +32,10 @@ import functools
 import hashlib
 import re
 import shutil
+import sys
 import tempfile
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -628,11 +629,111 @@ def _agent_uses_offline_mock(agent: AgentSpec) -> bool:
 
     return (
         backend_supports(agent.backend, "supports_offline_mock")
+        and agent.tool_mode == "direct"
+        and agent.code_runtime_image is None
+        and agent.code_pkg_uri is None
+        and agent.rlm_default_model is None
+        and not agent.direct_mcp_tools
         and not agent.tools
         and not agent.mcp_servers
         and not agent.provcat_ro_prefixes
         and not agent.llm_models
         and agent.settings.get("mock_response") is not None
+    )
+
+
+def _validate_code_mode_settings(
+    agent: AgentSpec,
+    *,
+    active_policies: Sequence[ProfilePolicy],
+    code_pkg_uri: str | None,
+    code_dir: str | Path | None,
+) -> None:
+    """Enforce Code Mode backend, conflict, opt-in profile, and direct_mcp_tools invariants."""
+    if (agent.tool_mode != "direct" or agent.rlm_default_model is not None) and agent.settings.get(
+        "mock_response"
+    ) is not None:
+        raise RunSettingError("mock_response is forbidden when tool_mode != 'direct' or rlm_default_model is set")
+    if agent.tool_mode == "direct":
+        if agent.code_runtime_image is not None:
+            raise RunSettingError("code_runtime_image requires tool_mode='code' or 'hybrid'")
+        if agent.code_pkg_uri is not None:
+            raise RunSettingError("code_pkg_uri requires tool_mode='code' or 'hybrid'")
+        if agent.direct_mcp_tools:
+            raise RunSettingError("direct_mcp_tools is only permitted when tool_mode='hybrid'")
+        return
+
+    if agent.backend != "pydantic-ai":
+        raise RunSettingError(
+            f"tool_mode={agent.tool_mode!r} is only supported on backend='pydantic-ai', got {agent.backend!r}"
+        )
+    if agent.tool_mode == "code" and agent.tools:
+        raise RunSettingError("tool_mode='code' forbids in-process agent.tools; use tool_mode='hybrid' to combine them")
+    if agent.tool_mode != "hybrid" and agent.direct_mcp_tools:
+        raise RunSettingError("direct_mcp_tools is only permitted when tool_mode='hybrid'")
+    if agent.code_runtime_image is not None and agent.code_pkg_uri is not None:
+        raise RunSettingError("cannot set both code_runtime_image and code_pkg_uri")
+    if agent.code_pkg_uri is not None and (
+        agent.settings.get("code_pkg")
+        or agent.model.startswith("code+pkg://")
+        or code_pkg_uri is not None
+        or code_dir is not None
+    ):
+        raise RunSettingError(
+            "code_pkg_uri conflicts with settings['code_pkg'], --code-dir, or a code+pkg:// model URI"
+        )
+    if not active_policies:
+        raise RunSettingError(
+            f"tool_mode={agent.tool_mode!r} requires an attached ProfilePolicy with execution.allow_code_mode=true"
+        )
+    for pol in active_policies:
+        if not pol.allow_code_mode:
+            raise RunSettingError(
+                f"profile policy forbids tool_mode={agent.tool_mode!r} (execution.allow_code_mode is false)"
+            )
+
+
+def _select_default_code_mode_sandbox() -> str:
+    """Select the available local OS sandbox driver (bwrap on Linux, sandbox_exec on macOS) or fail closed."""
+    from .sandbox_uv import probe_bwrap, probe_sandbox_exec
+
+    if sys.platform == "darwin":
+        sb_probe = probe_sandbox_exec()
+        if sb_probe.ok:
+            return "sandbox_exec"
+        raise RunSettingError(
+            f"Code Mode requires sandbox-exec or code_runtime_image on macOS: {sb_probe.error}. {sb_probe.remediation}"
+        )
+    bw_probe = probe_bwrap()
+    if bw_probe.ok:
+        return "bwrap"
+    raise RunSettingError(
+        f"Code Mode requires bwrap or code_runtime_image on Linux: {bw_probe.error}. {bw_probe.remediation}"
+    )
+
+
+def _validate_rlm_default_model_binding(
+    rlm_default_model: str | None,
+    llm_model_manifests: Sequence[Any],
+) -> str | None:
+    """Resolve and validate ``rlm_default_model`` against pre-authorized ``llm_model_manifests``."""
+    if rlm_default_model is None:
+        return None
+    clean = rlm_default_model.strip()
+    if not clean:
+        return None
+    for m in llm_model_manifests:
+        cands = {
+            m.uri,
+            m.pinned_uri,
+            m.pinned_model_id,
+            f"{m.provider}/{m.pinned_model_id}",
+            f"{m.provider}:{m.pinned_model_id}",
+        }
+        if clean in cands:
+            return m.pinned_model_id
+    raise RunSettingError(
+        f"rlm_default_model {rlm_default_model!r} is not authorized in this run's llm_models manifests"
     )
 
 
@@ -799,6 +900,13 @@ def preflight_isolated_run(
         has_code_dir=(code_dir is not None),
     )
 
+    _validate_code_mode_settings(
+        rf.agent,
+        active_policies=([iso_profile] if iso_profile is not None else ()),
+        code_pkg_uri=code_pkg_uri,
+        code_dir=code_dir,
+    )
+
     if iso_profile is not None:
         iso_profile.check_backend(rf.agent.backend)
         iso_profile.check_limits(rf.agent.limits)
@@ -836,7 +944,15 @@ def preflight_isolated_run(
             iso_profile.check_uri_scheme("experiment")
         if code_pkg_uri is not None:
             iso_profile.check_uri_scheme(parse(code_pkg_uri).scheme)
-        if rf.agent.model.startswith("model://") or rf.agent.llm_models:
+        if rf.agent.code_pkg_uri is not None:
+            iso_profile.check_uri_scheme("code+pkg")
+        if rf.agent.code_runtime_image is not None:
+            iso_profile.check_uri_scheme("image")
+        if (
+            rf.agent.model.startswith("model://")
+            or rf.agent.llm_models
+            or (rf.agent.rlm_default_model is not None and rf.agent.rlm_default_model.startswith("model://"))
+        ):
             iso_profile.check_uri_scheme("model")
 
     if container_image is not None:
@@ -989,6 +1105,54 @@ def preflight_isolated_run(
             raise RunSettingError("container_image can only be passed for single_container runs")
         if iso_profile is not None and eff_rt is not None:
             iso_profile.check_code_pkg(runtime=eff_rt)
+        if rf.agent.code_runtime_image is not None:
+            if iso_profile is not None:
+                iso_profile.check_code_pkg(runtime="docker")
+            from .code_pkg import CodeManifest, CodeSource, ContainerRuntime
+
+            syn_cm = CodeManifest(
+                name="code-mode-runtime",
+                kind="workflow",
+                source=CodeSource(repo="code://internal/code-mode", commit="0" * 40),
+                container=ContainerRuntime(
+                    image=rf.agent.code_runtime_image,
+                    entrypoint=("/tools/bin/provrun-pid1-wait",),
+                ),
+            )
+            eff_ct = _preflight_container_image(
+                catalog,
+                syn_cm,
+                org=rf.settings.org,
+                env=rf.settings.env,
+                mode=eff_mode,
+                profile=iso_profile,
+                on_image_uri=on_image_uri,
+            )
+            eff_image = eff_ct.resolved_ref
+            eff_image_uri = rf.agent.code_runtime_image
+        elif rf.agent.code_pkg_uri is not None:
+            if iso_profile is not None:
+                iso_profile.check_code_pkg(rf.agent.code_pkg_uri, dirty=False)
+            cm_cm = read_code_pkg(catalog, rf.agent.code_pkg_uri, mode=eff_mode)
+            if cm_cm.local_uv is None:
+                raise RunSettingError(
+                    f"code_pkg_uri {rf.agent.code_pkg_uri!r} for Code Mode must declare runtime.local_uv in code.yaml"
+                )
+            cm_rt = _select_default_code_mode_sandbox()
+            if eff_mode == "strict" and (iso_profile is None or cm_rt not in iso_profile.allowed_runtimes):
+                raise RunSettingError(
+                    f"Code Mode local_uv runtime ({cm_rt!r}) is not allowed in strict mode without explicit "
+                    "profile execution.allowed_runtimes; use code_runtime_image"
+                )
+            if iso_profile is not None:
+                iso_profile.check_code_pkg(cm_cm.pinned_uri, dirty=False, runtime=cm_rt)
+            src_repo_uri = cm_cm.source.repo
+            src_pinned_uri = cm_cm.source.pinned_source_uri()
+            if iso_profile is not None:
+                iso_profile.check_uri_scheme(parse(src_repo_uri).scheme)
+            if on_code_source_uri is not None:
+                for src_u in dict.fromkeys((src_repo_uri, src_pinned_uri)):
+                    on_code_source_uri(src_u)
 
     model_cred_refs: list[str] = []
     if code_pkg_uri is None and code_dir is None and rf.agent.backend == "workflow":
@@ -1039,7 +1203,13 @@ def preflight_isolated_run(
         if iso_profile is not None:
             iso_profile.check_model(rf.agent.model)
 
-    eff_llm_models = list(dict.fromkeys([*rf.agent.llm_models, *code_llm_models]))
+    rdm_uri_list = (
+        [rf.agent.rlm_default_model]
+        if rf.agent.rlm_default_model and rf.agent.rlm_default_model.startswith("model://")
+        else []
+    )
+    eff_llm_models = list(dict.fromkeys([*rf.agent.llm_models, *code_llm_models, *rdm_uri_list]))
+    preflight_llm_manifests: list[Any] = []
     if eff_llm_models:
         if iso_profile is not None and not iso_profile.llm_proxy_enabled:
             raise RunSettingError("profile policy disables Host LLM Egress Proxy")
@@ -1053,6 +1223,7 @@ def preflight_isolated_run(
                 mode=eff_mode,
             )
             if lm_manifest is not None:
+                preflight_llm_manifests.append(lm_manifest)
                 if iso_profile is not None:
                     iso_profile.check_model(
                         lm_uri,
@@ -1066,6 +1237,8 @@ def preflight_isolated_run(
                     )
                 if lm_manifest.endpoint.credential_ref:
                     model_cred_refs.append(lm_manifest.endpoint.credential_ref)
+    if rf.agent.rlm_default_model is not None:
+        _validate_rlm_default_model_binding(rf.agent.rlm_default_model, preflight_llm_manifests)
 
     mcp_cred_refs = (
         validate_mcp_and_paged_preflight(
@@ -1180,6 +1353,23 @@ def preflight_isolated_sweep(
             if setup.llm_models
             else (list(resolved_agent.llm_models) if resolved_agent is not None else [])
         )
+        eff_tool_mode_sw = (
+            setup.tool_mode
+            if setup.tool_mode != "direct"
+            else (resolved_agent.tool_mode if resolved_agent is not None else "direct")
+        )
+        eff_cri_sw = setup.code_runtime_image or (
+            resolved_agent.code_runtime_image if resolved_agent is not None else None
+        )
+        eff_cpu_sw = setup.code_pkg_uri or (resolved_agent.code_pkg_uri if resolved_agent is not None else None)
+        eff_rdm_sw = setup.rlm_default_model or (
+            resolved_agent.rlm_default_model if resolved_agent is not None else None
+        )
+        eff_dmt_sw = (
+            list(setup.direct_mcp_tools)
+            if setup.direct_mcp_tools
+            else (list(resolved_agent.direct_mcp_tools) if resolved_agent is not None else [])
+        )
         eff_limits = {**(resolved_agent.limits if resolved_agent is not None else {}), **setup.limits}
         all_q_mock = bool(spec.questions) and all(q.mock_response is not None for q in spec.questions)
         setup_settings = dict(setup.settings)
@@ -1188,6 +1378,11 @@ def preflight_isolated_sweep(
         if (
             all_q_mock
             and backend_supports(eff_backend, "supports_offline_mock")
+            and eff_tool_mode_sw == "direct"
+            and eff_cri_sw is None
+            and eff_cpu_sw is None
+            and eff_rdm_sw is None
+            and not eff_dmt_sw
             and not eff_tools
             and not eff_mcps
             and not eff_ro
@@ -1211,6 +1406,11 @@ def preflight_isolated_sweep(
             workspace_uri=setup.workspace_uri,
             workspace_mode=setup.workspace_mode,
             workspace_export_patch=setup.workspace_export_patch,
+            tool_mode=eff_tool_mode_sw,
+            code_runtime_image=eff_cri_sw,
+            code_pkg_uri=eff_cpu_sw,
+            rlm_default_model=eff_rdm_sw,
+            direct_mcp_tools=eff_dmt_sw,
             settings=setup_settings,
             limits=eff_limits,
             stream=setup.stream,
@@ -1401,6 +1601,10 @@ async def _run_agent(
             or bool(agent.llm_models)
             or bool(agent.otel_ingest)
             or bool(agent.workspace_uri)
+            or agent.tool_mode != "direct"
+            or agent.code_runtime_image is not None
+            or agent.code_pkg_uri is not None
+            or agent.rlm_default_model is not None
         )
         input_allow = (
             [u for i in agent.inputs for u in _own_resource_uri(i.uri)]
@@ -1420,8 +1624,15 @@ async def _run_agent(
             + _own_resource_uri(project)
             + _own_resource_uri(app)
             + _own_resource_uri(code_pkg_uri)
+            + _own_resource_uri(agent.code_pkg_uri)
+            + _own_resource_uri(agent.code_runtime_image)
             + _own_resource_uri(agent.workspace_uri)
             + [u for m in agent.llm_models for u in _own_resource_uri(m)]
+            + (
+                _own_resource_uri(agent.rlm_default_model)
+                if agent.rlm_default_model and agent.rlm_default_model.startswith("model://")
+                else []
+            )
             + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
             + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
             + (_own_resource_uri(agent.prompt) if agent.prompt.startswith("prompt://") else [])
@@ -1443,7 +1654,8 @@ async def _run_agent(
     ):
         raise RunSettingError("conflicting secrets_manager passed alongside broker.secrets_manager")
 
-    broker_profile: ProfilePolicy | None = broker.active_profile if not broker_is_default else None
+    broker_profiles: tuple[ProfilePolicy, ...] = broker.effective_profiles() if not broker_is_default else ()
+    broker_profile: ProfilePolicy | None = broker_profiles[-1] if broker_profiles else None
     early_grants: list[tuple[Grant, str]] = []
     early_denied = False
     active_leases: list[SecretLease] = []
@@ -1516,8 +1728,15 @@ async def _run_agent(
                     + _own_resource_uri(project)
                     + _own_resource_uri(app)
                     + _own_resource_uri(code_pkg_uri)
+                    + _own_resource_uri(agent.code_pkg_uri)
+                    + _own_resource_uri(agent.code_runtime_image)
                     + _own_resource_uri(agent.workspace_uri)
                     + [u for m in agent.llm_models for u in _own_resource_uri(m)]
+                    + (
+                        _own_resource_uri(agent.rlm_default_model)
+                        if agent.rlm_default_model and agent.rlm_default_model.startswith("model://")
+                        else []
+                    )
                     + (_own_resource_uri(project_record.uri) if project_record is not None else [])
                     + (_own_resource_uri(agent.model) if agent.model.startswith("model://") else [])
                     + (_own_resource_uri(agent.instructions) if agent.instructions.startswith("prompt://") else [])
@@ -1575,12 +1794,13 @@ async def _run_agent(
                     ):
                         raise RunSettingError(f"passed ProfilePolicy does not match catalog profile {profile_pin}")
 
-        # 2. Bind compiled profile to the broker for this run and enforce all active policies (outer + broker.profile).
+        # 2. Bind compiled profile to the broker for this run and enforce all active policies (outer + broker stack).
         active_policies: list[ProfilePolicy] = []
         if eff_profile is not None:
             active_policies.append(eff_profile)
-        if broker_profile is not None and broker_profile not in active_policies:
-            active_policies.append(broker_profile)
+        for bp in broker_profiles:
+            if bp not in active_policies:
+                active_policies.append(bp)
 
         if not early_denied and eff_profile is not None:
             broker = broker.with_profile(eff_profile, secrets_manager=secrets_manager)
@@ -1588,6 +1808,14 @@ async def _run_agent(
                 extra_meta["profile_sha256"] = eff_profile.profile_sha256
         elif not early_denied and broker_profile is not None and broker_profile.profile_sha256 is not None:
             extra_meta["profile_sha256"] = broker_profile.profile_sha256
+
+        if not early_denied:
+            _validate_code_mode_settings(
+                agent,
+                active_policies=active_policies,
+                code_pkg_uri=code_pkg_uri,
+                code_dir=code_dir,
+            )
 
         if not early_denied and active_policies:
             for pol in active_policies:
@@ -2011,11 +2239,17 @@ async def _run_agent(
             )
 
         llm_model_manifests: list[Any] = []
+        rdm_uris = (
+            [agent.rlm_default_model]
+            if agent.rlm_default_model and agent.rlm_default_model.startswith("model://")
+            else []
+        )
         eff_llm_model_uris = list(
             dict.fromkeys(
                 [
                     *agent.llm_models,
                     *(resolved_code_manifest.llm_models if resolved_code_manifest is not None else ()),
+                    *rdm_uris,
                 ]
             )
         )
@@ -2075,6 +2309,132 @@ async def _run_agent(
                         break
                     llm_model_manifests.append(lm_manifest)
 
+        eff_rlm_default_model: str | None = None
+        if not early_denied and agent.rlm_default_model is not None:
+            eff_rlm_default_model = _validate_rlm_default_model_binding(agent.rlm_default_model, llm_model_manifests)
+
+        # Resolve Code Mode runtime (Docker image://, code+pkg:// local_uv, or default bwrap/sandbox-exec).
+        code_mode_runtime_kind: str | None = None
+        code_mode_manifest: Any = None
+        code_mode_source_dir: Path | None = None
+        code_mode_container_rt: Any = None
+        if not early_denied and agent.tool_mode in ("code", "hybrid"):
+            if agent.code_runtime_image is not None:
+                if catalog is None:
+                    raise RunSettingError("code_runtime_image requires a catalog")
+                for pol in active_policies:
+                    try:
+                        pol.check_uri_scheme("image")
+                        pol.check_code_pkg(runtime="docker")
+                    except ProveviError as exc:
+                        raise RunSettingError(str(exc)) from exc
+                cm_img_grant = await _decide_early_uri(broker, scope, agent.code_runtime_image, "pinned_read", "image")
+                early_grants.append((cm_img_grant, "image"))
+                if not cm_img_grant.granted:
+                    early_denied = True
+                else:
+                    from .code_pkg import CodeManifest, CodeSource, ContainerRuntime, resolve_container_runtime
+
+                    syn_cm = CodeManifest(
+                        name="code-mode-runtime",
+                        kind="workflow",
+                        source=CodeSource(repo="code://internal/code-mode", commit="0" * 40),
+                        container=ContainerRuntime(
+                            image=agent.code_runtime_image,
+                            entrypoint=("/tools/bin/provrun-pid1-wait",),
+                        ),
+                    )
+                    code_mode_container_rt = await _off_loop(
+                        functools.partial(resolve_container_runtime, syn_cm, catalog=catalog, mode=eff_mode)
+                    )
+                    if code_mode_container_rt.image_manifest is not None:
+                        img_m = code_mode_container_rt.image_manifest
+                        for pol in active_policies:
+                            try:
+                                pol.check_image(
+                                    img_m.pinned_uri or img_m.uri,
+                                    origin=img_m.origin,
+                                    source_kind=img_m.source.kind,
+                                    resolved_ref=code_mode_container_rt.resolved_ref,
+                                    mode=eff_mode,
+                                )
+                            except ProveviError as exc:
+                                raise RunSettingError(str(exc)) from exc
+                        extra_meta["image_uri"] = img_m.pinned_uri or img_m.uri
+                        if img_m.sha256:
+                            extra_meta["image_yaml_sha256"] = img_m.sha256
+                        if img_m.image_id:
+                            extra_meta["image_id"] = img_m.image_id
+                    if code_mode_container_rt.digest:
+                        extra_meta["image_digest"] = code_mode_container_rt.digest
+                    code_mode_runtime_kind = "docker"
+                    extra_meta["runtime"] = "docker"
+            elif agent.code_pkg_uri is not None:
+                if catalog is None:
+                    raise RunSettingError("code_pkg_uri requires a catalog")
+                for pol in active_policies:
+                    try:
+                        pol.check_uri_scheme("code+pkg")
+                        pol.check_code_pkg(agent.code_pkg_uri, dirty=False)
+                    except ProveviError as exc:
+                        raise RunSettingError(str(exc)) from exc
+                cm_pkg_grant = await _decide_early_uri(broker, scope, agent.code_pkg_uri, "pinned_read", "code_pkg")
+                early_grants.append((cm_pkg_grant, "code_pkg"))
+                if not cm_pkg_grant.granted:
+                    early_denied = True
+                else:
+                    from .code_pkg import read_code_pkg
+
+                    code_mode_manifest = await _off_loop(
+                        functools.partial(read_code_pkg, catalog, agent.code_pkg_uri, mode=eff_mode)
+                    )
+                    if code_mode_manifest.local_uv is None:
+                        raise RunSettingError(
+                            f"code_pkg_uri {agent.code_pkg_uri!r} for Code Mode must declare "
+                            "runtime.local_uv in code.yaml"
+                        )
+                    code_mode_runtime_kind = _select_default_code_mode_sandbox()
+                    if eff_mode == "strict" and any(
+                        code_mode_runtime_kind not in pol.allowed_runtimes for pol in active_policies
+                    ):
+                        raise RunSettingError(
+                            f"Code Mode local_uv runtime ({code_mode_runtime_kind!r}) is not allowed in strict mode "
+                            "without explicit profile execution.allowed_runtimes; use code_runtime_image"
+                        )
+                    for pol in active_policies:
+                        try:
+                            pol.check_code_pkg(
+                                code_mode_manifest.pinned_uri, dirty=False, runtime=code_mode_runtime_kind
+                            )
+                        except ProveviError as exc:
+                            raise RunSettingError(str(exc)) from exc
+                    cm_src_uri = code_mode_manifest.source.pinned_source_uri()
+                    if broker_is_default:
+                        broker.allow_uris(_own_resource_uri(cm_src_uri))
+                    cm_src_grant = await _decide_early_uri(broker, scope, cm_src_uri, "pinned_read", "code_source")
+                    early_grants.append((cm_src_grant, "code_source"))
+                    if not cm_src_grant.granted:
+                        early_denied = True
+                    else:
+                        cm_src_snap = await _off_loop(catalog.snapshot, cm_src_uri)
+                        if cm_src_snap.kind != "folder":
+                            raise RunSettingError(
+                                f"code_pkg_uri source {cm_src_uri} must be a folder, got {cm_src_snap.kind!r}"
+                            )
+                        code_mode_source_dir = Path(cm_src_snap.path)
+                        extra_meta["code_uri"] = code_mode_manifest.uri
+                        extra_meta["code_pin"] = code_mode_manifest.pinned_uri
+                        extra_meta["code_sha256"] = code_mode_manifest.sha256
+                        extra_meta["runtime"] = code_mode_runtime_kind
+            else:
+                code_mode_runtime_kind = _select_default_code_mode_sandbox()
+                for pol in active_policies:
+                    try:
+                        pol.check_code_pkg(runtime=code_mode_runtime_kind)
+                    except ProveviError as exc:
+                        raise RunSettingError(str(exc)) from exc
+                extra_meta["runtime"] = code_mode_runtime_kind
+
         raw_net_mode = agent.settings.get("network_mode", "none")
         if not isinstance(raw_net_mode, str) or not raw_net_mode.strip():
             raise RunSettingError(f"agent.settings['network_mode'] must be a non-empty string, got {raw_net_mode!r}")
@@ -2109,6 +2469,7 @@ async def _run_agent(
         if (
             not early_denied
             and resolved_image is not None
+            and agent.code_runtime_image is None
             and (
                 eff_code_runtime != "single_container"
                 or resolved_code_manifest is None
@@ -2289,6 +2650,15 @@ async def _run_agent(
             tel.attach(ctx.recorder, trace.get("trace_id"))
             lease_env = {k: v for lease in active_leases for k, v in lease.env_vars.items()}
             eff_policy_for_run = eff_profile or broker_profile
+            if eff_policy_for_run is not None and len(active_policies) > 1:
+                eff_policy_for_run = replace(
+                    eff_policy_for_run,
+                    allow_code_mode=all(p.allow_code_mode for p in active_policies),
+                    code_mode_max_turns=min(p.code_mode_max_turns for p in active_policies),
+                    code_mode_turn_timeout_s=min(p.code_mode_turn_timeout_s for p in active_policies),
+                    code_mode_inline_stdout_bytes=min(p.code_mode_inline_stdout_bytes for p in active_policies),
+                    code_mode_max_turn_output_bytes=min(p.code_mode_max_turn_output_bytes for p in active_policies),
+                )
             outcome, error = await _steps(
                 ctx,
                 exec_agent,
@@ -2319,6 +2689,11 @@ async def _run_agent(
                 resolved_image=resolved_image,
                 resolved_container_rt=resolved_container_rt,
                 llm_model_manifests=tuple(llm_model_manifests),
+                rlm_default_model=eff_rlm_default_model,
+                code_mode_runtime_kind=code_mode_runtime_kind,
+                code_mode_manifest=code_mode_manifest,
+                code_mode_source_dir=code_mode_source_dir,
+                code_mode_container_rt=code_mode_container_rt,
             )
             if error is not None:
                 root.set_status(otel.ERROR, f"{error.__class__.__name__}: {error}")
@@ -2598,6 +2973,11 @@ async def _steps(
     resolved_image: Any = None,
     resolved_container_rt: Any = None,
     llm_model_manifests: tuple[Any, ...] = (),
+    rlm_default_model: str | None = None,
+    code_mode_runtime_kind: str | None = None,
+    code_mode_manifest: Any = None,
+    code_mode_source_dir: Path | None = None,
+    code_mode_container_rt: Any = None,
 ) -> tuple[RunOutcome, BaseException | None]:
     """Run staging, optional BrokerGateway/provcat-ro setup, backend execution, verification and sealing."""
     stager = stager or LocalBindStager()
@@ -2619,7 +2999,15 @@ async def _steps(
         skill_snapshots = await _off_loop(_skill_snapshots, ctx, agent)
         needs_paged = bool(agent.provcat_ro_prefixes)
         eff_otel_ingest = bool(agent.otel_ingest or (code_manifest is not None and code_manifest.otel_ingest))
-        needs_gateway = bool(agent.mcp_servers or needs_paged or llm_model_manifests or eff_otel_ingest)
+        is_code_mode = agent.tool_mode in ("code", "hybrid")
+        needs_gateway = bool(
+            agent.mcp_servers
+            or needs_paged
+            or llm_model_manifests
+            or eff_otel_ingest
+            or is_code_mode
+            or rlm_default_model is not None
+        )
         _validate_stage_names(snapshots, "input")
         run = await _off_loop(stager.stage, ctx, snapshots)
         if needs_paged and run.paged_dir is None:
@@ -2729,6 +3117,118 @@ async def _steps(
                 finally:
                     if img_lease is not None and eff_sm is not None:
                         eff_sm.revoke(img_lease)
+        if (
+            is_code_mode
+            and code_mode_runtime_kind == "docker"
+            and code_mode_container_rt is not None
+            and catalog is not None
+        ):
+            from .image_resolver import ImageResolver
+
+            eff_sm = ctx.broker.secrets_manager
+            img_grant, img_manifest, img_lease = await _off_loop(
+                functools.partial(
+                    ctx.broker.authorize_container_image,
+                    ctx,
+                    code_mode_container_rt.image,
+                    catalog=catalog,
+                    env=env,
+                    mode=eff_mode,
+                    secrets_manager=eff_sm,
+                )
+            )
+            try:
+                await _off_loop(functools.partial(ctx.broker.record, ctx, img_grant, purpose="container_image"))
+                if not img_grant.granted:
+                    raise AccessDenied(img_grant)
+                if run.resolved_image is None:
+                    run.resolved_image = await _off_loop(
+                        functools.partial(
+                            ImageResolver().ensure_image,
+                            img_grant,
+                            img_manifest,
+                            img_lease,
+                            catalog=catalog,
+                            env=env,
+                            secrets_manager=eff_sm,
+                            policy=profile,
+                            mode=eff_mode,
+                            effective_user=code_mode_container_rt.user,
+                            effective_attestation=code_mode_container_rt.attestation,
+                            tenant=org,
+                        )
+                    )
+                    if run.resolved_image is not None:
+                        ri_ens = run.resolved_image
+                        ens_origin = (
+                            code_mode_container_rt.image_manifest.origin
+                            if code_mode_container_rt.image_manifest is not None
+                            else "own"
+                        )
+                        ens_src = (
+                            code_mode_container_rt.image_manifest.source.kind
+                            if code_mode_container_rt.image_manifest is not None
+                            else str(getattr(ri_ens, "image_source_kind", "registry") or "registry")
+                        )
+                        for pol in ctx.broker.effective_profiles():
+                            try:
+                                pol.check_image(
+                                    getattr(ri_ens, "image_pinned_uri", "")
+                                    or getattr(ri_ens, "image_uri", "")
+                                    or code_mode_container_rt.image,
+                                    origin=ens_origin,
+                                    source_kind=ens_src,
+                                    resolved_ref=getattr(ri_ens, "image_resolved_ref", "")
+                                    or code_mode_container_rt.resolved_ref,
+                                    mode=eff_mode,
+                                )
+                            except ProveviError as exc:
+                                raise RunSettingError(str(exc)) from exc
+                else:
+                    from .image_resolver import _verify_resolved_image_matches_runtime
+
+                    pol_uri, pol_origin, pol_src, pol_mirrors = _verify_resolved_image_matches_runtime(
+                        run.resolved_image,
+                        code_mode_container_rt,
+                        catalog=catalog,
+                        org=org,
+                        env=env,
+                        mode=eff_mode,
+                    )
+                    img_m = code_mode_container_rt.image_manifest
+                    if img_m is not None and img_m.image_id and run.resolved_image.image_id != img_m.image_id:
+                        raise RunSettingError(
+                            f"resolved_image image_id ({run.resolved_image.image_id!r}) conflicts with "
+                            f"catalog manifest ({img_m.image_id!r})"
+                        )
+                    for pol in ctx.broker.effective_profiles():
+                        try:
+                            pol.check_image(
+                                pol_uri,
+                                origin=pol_origin,
+                                source_kind=pol_src,
+                                resolved_ref=run.resolved_image.image_resolved_ref,
+                                mirrors=pol_mirrors,
+                                mode=eff_mode,
+                            )
+                        except ProveviError as exc:
+                            raise RunSettingError(str(exc)) from exc
+            finally:
+                if img_lease is not None and eff_sm is not None:
+                    eff_sm.revoke(img_lease)
+
+        if is_code_mode and code_mode_manifest is not None and code_mode_source_dir is not None:
+            from .sandbox_uv import ensure_uv_venv
+
+            run.code_venv_dir = await _off_loop(
+                functools.partial(
+                    ensure_uv_venv,
+                    code_mode_source_dir,
+                    lockfile=code_mode_manifest.source.lockfile,
+                    expected_lockfile_sha256=code_mode_manifest.source.lockfile_sha256,
+                )
+            )
+
         if skill_snapshots:
             _validate_stage_names(skill_snapshots, "skill")
             await _off_loop(stager.stage_skills, ctx, run, skill_snapshots)
@@ -2847,6 +3347,52 @@ async def _steps(
                 )
                 run.runtime_inventory = inv
                 run.runtime_inventory_sha256 = inv_sha
+            elif is_code_mode and code_mode_runtime_kind is not None:
+                if code_mode_runtime_kind == "docker" and run.resolved_image is not None:
+                    cm_img_id = getattr(run.resolved_image, "image_id", None) or None
+                    cm_user = getattr(run.resolved_image, "user", None) or None
+                    cm_uri = (
+                        getattr(run.resolved_image, "image_pinned_uri", None)
+                        or getattr(run.resolved_image, "image_uri", None)
+                        or getattr(run.resolved_image, "image_resolved_ref", None)
+                        or None
+                    )
+                    cm_digest = getattr(run.resolved_image, "image_digest", None) or None
+                    cm_img_man = code_mode_container_rt.image_manifest if code_mode_container_rt is not None else None
+                    if cm_img_id and cm_img_id.startswith("sha256:") and len(cm_img_id) == 71:
+                        facts = await _off_loop(
+                            functools.partial(
+                                collect_docker_inventory_facts,
+                                cm_img_id,
+                                user=cm_user,
+                                mode=eff_mode,
+                            )
+                        )
+                        inv, inv_sha = build_runtime_inventory(
+                            runtime_kind="docker",
+                            facts=facts,
+                            image=image_inventory_section(
+                                uri=cm_uri,
+                                digest=cm_digest,
+                                image_id=cm_img_id,
+                                image_manifest=cm_img_man,
+                            ),
+                            code_pkg=None,
+                            tools_manifest=tools_manifest_summary,
+                        )
+                        run.runtime_inventory = inv
+                        run.runtime_inventory_sha256 = inv_sha
+                else:
+                    facts = await _off_loop(functools.partial(inspect_local_runtime_facts, venv_dir=run.code_venv_dir))
+                    inv, inv_sha = build_runtime_inventory(
+                        runtime_kind=code_mode_runtime_kind,
+                        facts=facts,
+                        image=None,
+                        code_pkg=code_pkg_inventory_section(code_mode_manifest),
+                        tools_manifest=tools_manifest_summary,
+                    )
+                    run.runtime_inventory = inv
+                    run.runtime_inventory_sha256 = inv_sha
 
         tools_manifest_summary: dict[str, Any] | None = None
         if needs_gateway:
@@ -2948,6 +3494,8 @@ async def _steps(
                     secrets_manager=ctx.broker.secrets_manager,
                     provenance=prov_ctx,
                     allowed_model_manifests=llm_model_manifests,
+                    rlm_default_model=rlm_default_model,
+                    enforce_rlm_caps_on_passthrough=is_code_mode,
                 )
             )
             if len(session.servers) < len(servers_map):
@@ -2965,7 +3513,10 @@ async def _steps(
                         policy="broker_gateway",
                     )
                 )
-            tool_index = gw.snapshot_tools_index(session)
+            tool_index = await _off_loop(functools.partial(gw.snapshot_tools_index, session, query_remote=is_code_mode))
+            run.tool_index = tool_index
+            run.broker_gateway = gw
+            run.broker_session = session
             _, tools_manifest_summary = await _off_loop(
                 functools.partial(stager.stage_tools_root, ctx, run, tool_index=tool_index)
             )
@@ -2985,10 +3536,46 @@ async def _steps(
             run.broker_token = session.bearer_token
             run.execution_id = gw_exec_id
             gw_server = BrokerGatewayServer(gw, unix_socket=sock_path, llm_request_timeout=DEFAULT_LLM_REQUEST_TIMEOUT)
+            code_session: Any = None
             try:
                 await _off_loop(gw_server.start)
+                if is_code_mode and code_mode_runtime_kind is not None:
+                    from .code_sandbox import CodeSandboxSession
+
+                    cm_img_ref: str | None = None
+                    cm_user_str: str | None = None
+                    cm_pull: str | None = None
+                    if code_mode_runtime_kind == "docker":
+                        if run.resolved_image is not None:
+                            cm_img_ref = getattr(run.resolved_image, "image_resolved_ref", None) or getattr(
+                                run.resolved_image, "image_id", None
+                            )
+                            cm_user_str = getattr(run.resolved_image, "user", None) or (
+                                code_mode_container_rt.user if code_mode_container_rt is not None else None
+                            )
+                            cm_pull = "never"
+                        elif code_mode_container_rt is not None:
+                            cm_img_ref = code_mode_container_rt.resolved_ref
+                            cm_user_str = code_mode_container_rt.user
+                    code_session = CodeSandboxSession(
+                        run,
+                        runtime_kind=code_mode_runtime_kind,
+                        policy=profile,
+                        broker_session=session,
+                        venv_dir=run.code_venv_dir,
+                        image=cm_img_ref,
+                        user=cm_user_str,
+                        mode=eff_mode,
+                        pull_policy=cm_pull,
+                    )
+                    await code_session.start()
+                    run.code_sandbox_session = code_session
                 outcome.result = await backend.run(ctx, agent, run)
             finally:
+                if code_session is not None:
+                    with contextlib.suppress(Exception):
+                        await code_session.close()
+                    run.code_sandbox_session = None
                 await _in_thread(gw_server.close)
         else:
             await _attach_runtime_inventory(None)

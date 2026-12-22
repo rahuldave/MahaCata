@@ -252,6 +252,11 @@ class AgentManifest:
     mcp_servers: tuple[str, ...] = ()  # Optional cataloged mcp:// server URIs
     provcat_ro_prefixes: tuple[str, ...] = ()  # Optional read-only provcat-ro URI prefixes
     llm_models: tuple[str, ...] = ()  # Optional cataloged model:// URIs exposed via Host LLM Egress Proxy
+    tool_mode: str = "direct"  # Tool execution mode: "direct", "code", or "hybrid"
+    code_runtime_image: str | None = None  # Optional image:// URI for Docker-backed Code Mode runs
+    code_pkg_uri: str | None = None  # Optional code+pkg:// URI for bwrap/sandbox-exec Code Mode runs
+    rlm_default_model: str | None = None  # Optional default model:// URI or pinned model ID for /llm/complete
+    direct_mcp_tools: tuple[str, ...] = ()  # Direct MCP tools exposed alongside CodeMode in hybrid mode
     output_schema: dict[str, Any] | None = None  # Optional JSON Schema mapping
     limits: dict[str, Any] = field(default_factory=dict)  # Execution limits
     pinned_uri: str = ""  # Resolved pinned catalog URI
@@ -270,6 +275,11 @@ class AgentManifest:
             "mcp_servers": list(self.mcp_servers),
             "provcat_ro_prefixes": list(self.provcat_ro_prefixes),
             "llm_models": list(self.llm_models),
+            "tool_mode": self.tool_mode,
+            "code_runtime_image": self.code_runtime_image,
+            "code_pkg_uri": self.code_pkg_uri,
+            "rlm_default_model": self.rlm_default_model,
+            "direct_mcp_tools": list(self.direct_mcp_tools),
             "output_schema": dict(self.output_schema) if self.output_schema is not None else None,
             "limits": dict(self.limits),
             "pinned_uri": self.pinned_uri,
@@ -421,6 +431,67 @@ def parse_agent_manifest(
     sys_prompt = doc.get("system_prompt")
     if sys_prompt is not None and not isinstance(sys_prompt, str):
         raise RunSettingError(f"agent {uri!r}: system_prompt must be a string")
+    raw_tm = doc.get("tool_mode", "direct")
+    if not isinstance(raw_tm, str) or raw_tm.strip().lower() not in ("direct", "code", "hybrid"):
+        raise RunSettingError(f"agent {uri!r}: tool_mode must be 'direct', 'code', or 'hybrid', got {raw_tm!r}")
+    tool_mode = raw_tm.strip().lower()
+    raw_cri = doc.get("code_runtime_image")
+    code_runtime_image: str | None = None
+    if raw_cri is not None:
+        if not isinstance(raw_cri, str) or not raw_cri.strip():
+            raise RunSettingError(f"agent {uri!r}: code_runtime_image must be an image:// URI string")
+        clean_cri = raw_cri.strip()
+        try:
+            parsed_cri = parse(clean_cri)
+        except UriError as exc:
+            raise RunSettingError(f"agent {uri!r}: invalid code_runtime_image URI {clean_cri!r}: {exc}") from exc
+        if parsed_cri.scheme != "image":
+            raise RunSettingError(f"agent {uri!r}: code_runtime_image {clean_cri!r} must use the image:// scheme")
+        code_runtime_image = clean_cri
+    raw_cpu = doc.get("code_pkg_uri")
+    code_pkg_uri: str | None = None
+    if raw_cpu is not None:
+        if not isinstance(raw_cpu, str) or not raw_cpu.strip():
+            raise RunSettingError(f"agent {uri!r}: code_pkg_uri must be a code+pkg:// URI string")
+        clean_cpu = raw_cpu.strip()
+        try:
+            parsed_cpu = parse(clean_cpu)
+        except UriError as exc:
+            raise RunSettingError(f"agent {uri!r}: invalid code_pkg_uri URI {clean_cpu!r}: {exc}") from exc
+        if parsed_cpu.scheme != "code+pkg":
+            raise RunSettingError(f"agent {uri!r}: code_pkg_uri {clean_cpu!r} must use the code+pkg:// scheme")
+        code_pkg_uri = clean_cpu
+    if code_runtime_image is not None and code_pkg_uri is not None:
+        raise RunSettingError(f"agent {uri!r}: cannot set both code_runtime_image and code_pkg_uri")
+    raw_rdm = doc.get("rlm_default_model")
+    rlm_default_model: str | None = None
+    if raw_rdm is not None:
+        if not isinstance(raw_rdm, str) or not raw_rdm.strip():
+            raise RunSettingError(f"agent {uri!r}: rlm_default_model must be a non-empty string")
+        clean_rdm = raw_rdm.strip()
+        if clean_rdm.startswith("model://"):
+            try:
+                parse(clean_rdm)
+            except UriError as exc:
+                raise RunSettingError(f"agent {uri!r}: invalid rlm_default_model URI {clean_rdm!r}: {exc}") from exc
+        rlm_default_model = clean_rdm
+    raw_dmt = doc.get("direct_mcp_tools") if doc.get("direct_mcp_tools") is not None else []
+    if not isinstance(raw_dmt, list) or not all(isinstance(t, str) and t.strip() for t in raw_dmt):
+        raise RunSettingError(f"agent {uri!r}: direct_mcp_tools must be a list of '<server>/<tool>' strings")
+    direct_mcp_tools: list[str] = []
+    for raw_t in raw_dmt:
+        clean_t = raw_t.strip()
+        srv_p, sep, tool_p = clean_t.rpartition("/")
+        if not sep or not srv_p.strip() or not tool_p.strip():
+            raise RunSettingError(
+                f"agent {uri!r}: direct_mcp_tools entry {raw_t!r} must be '<server>/<tool>' or 'mcp://.../<tool>'"
+            )
+        if srv_p.startswith("mcp://"):
+            try:
+                parse(srv_p)
+            except UriError as exc:
+                raise RunSettingError(f"agent {uri!r}: invalid direct_mcp_tools URI {clean_t!r}: {exc}") from exc
+        direct_mcp_tools.append(clean_t)
     return AgentManifest(
         uri=str(doc.get("uri") or uri.split("?", 1)[0]),
         model=model.strip(),
@@ -430,6 +501,11 @@ def parse_agent_manifest(
         mcp_servers=tuple(mcp_servers),
         provcat_ro_prefixes=tuple(ro_prefixes),
         llm_models=tuple(llm_models),
+        tool_mode=tool_mode,
+        code_runtime_image=code_runtime_image,
+        code_pkg_uri=code_pkg_uri,
+        rlm_default_model=rlm_default_model,
+        direct_mcp_tools=tuple(direct_mcp_tools),
         output_schema=output_schema,
         limits=dict(limits_raw),
         pinned_uri=pinned_uri,
@@ -694,6 +770,8 @@ def collect_model_credential_refs(
             for lm in a_rec.llm_models:
                 if lm.startswith("model://"):
                     models_to_check.append(lm)
+            if a_rec.rlm_default_model and a_rec.rlm_default_model.startswith("model://"):
+                models_to_check.append(a_rec.rlm_default_model)
     for raw_model in model_uris:
         if isinstance(raw_model, str) and raw_model.strip().startswith("model://"):
             models_to_check.append(raw_model.strip())

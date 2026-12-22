@@ -87,6 +87,7 @@ EVENT_TYPES = frozenset(
         "prompt_rendered",
         "model_called",
         "tool_called",
+        "code_executed",
         "output_artifact_created",
         "note_added",
         "trace_imported",

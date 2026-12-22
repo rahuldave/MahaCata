@@ -1044,6 +1044,11 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         if payload.mock_response is not None or has_embedded_mock:
             if (
                 rf.agent.backend != "litellm"
+                or rf.agent.tool_mode != "direct"
+                or rf.agent.rlm_default_model is not None
+                or rf.agent.code_runtime_image is not None
+                or rf.agent.code_pkg_uri is not None
+                or rf.agent.direct_mcp_tools
                 or rf.agent.tools
                 or rf.agent.mcp_servers
                 or rf.agent.provcat_ro_prefixes
@@ -1052,8 +1057,8 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        "mock_response is only supported with the litellm backend and no tools, "
-                        "mcp_servers, provcat_ro_prefixes or llm_models"
+                        "mock_response is only supported with the litellm backend in tool_mode='direct' and no "
+                        "tools, mcp_servers, provcat_ro_prefixes, llm_models, or rlm_default_model"
                     ),
                 )
         if payload.mock_response is not None:
@@ -1177,6 +1182,9 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
             rf.agent.prompt,
             rf.agent.instructions,
             rf.agent.workspace_uri,
+            rf.agent.code_runtime_image,
+            rf.agent.code_pkg_uri,
+            rf.agent.rlm_default_model,
             rf.agent.settings.get("code_pkg"),
         ):
             if isinstance(field_val, str) and "://" in field_val:

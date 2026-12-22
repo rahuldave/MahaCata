@@ -478,11 +478,58 @@ Beyond single in-process runs, provrun supports isolated execution, brokered too
 
 Walk through live runnable examples and real JSON output in [the sandbox and MCP tour](sandbox-mcp-tour.md), [the Benefits Navigator migration tour](benefits-migration-tour.md) and [the financial analysis tutorial](financial-analysis-tutorial.md).
 
+## Compose tools and run recursive sub-calls in Code Mode
+
+When an agent uses `tool_mode="code"` (or `"hybrid"`) under a profile with `execution.allow_code_mode: true`, the model writes short Python or Bash scripts that execute inside a persistent zero-credential sandbox (`bwrap`, `sandbox-exec`, or Docker). Scripts call authorized MCP servers and recursive `/llm/complete` sub-calls through `provrun_tools`, keeping large intermediate rows out of model context while the host attributes every brokered call to its `code_turn_id`.
+
+Two runnable examples under `examples/code_mode/` show both patterns offline:
+
+1. **Multi-query SQL composition (`examples/code_mode/sql_composition.py`)** runs two SQL MCP queries inside one sandboxed Python turn, filters 600 rows to the top 5 `us-east` customers in Python, and returns only a 5-line summary:
+
+```text
+$ uv run python examples/code_mode/sql_composition.py
+{
+  "run_id": "run-20261222T050921Z-304b2919",
+  "status": "completed",
+  "verified": true,
+  "code_turns": 1,
+  "sql_calls_observed": 2,
+  "sql_call_turn_ids": [
+    "turn_1",
+    "turn_1"
+  ],
+  "runtime_inventory_sha256": "587d23f5d3c1d1cb923d52bec373aa8af96c144cd3a30bb4b5d638309ccba92c",
+  "response": "Completed two-query SQL composition:\nexit_code=0\n--- stdout ---\nFiltered 600 orders to top 5 us-east customers:\n  Customer-060 (enterprise): $7,400.00\n  Customer-024 (standard): $7,280.00\n  Customer-027 (standard): $7,190.00\n  Customer-030 (enterprise): $7,100.00\n  Customer-033 (standard): $7,010.00"
+}
+```
+
+2. **Recursive map-reduce (`examples/code_mode/rlm_map_reduce.py`)** reads `/input/documents.txt`, calls `llm.query_batch()` across four sections through `BrokerGateway`'s normalized `/llm/complete` route with host-only credentials, and links all four `observed` `model_called` events to `turn_1`:
+
+```text
+$ uv run python examples/code_mode/rlm_map_reduce.py
+{
+  "run_id": "run-20261222T050950Z-41b9378b",
+  "status": "completed",
+  "verified": true,
+  "code_turns": 1,
+  "rlm_calls_observed": 4,
+  "rlm_call_turn_ids": [
+    "turn_1",
+    "turn_1",
+    "turn_1",
+    "turn_1"
+  ],
+  "runtime_inventory_sha256": "37a855a0fda2499df654844f61c6bcea44476c4cf100033a3d20689d0e462baf",
+  "response": "RLM map-reduce complete:\nexit_code=0\n--- stdout ---\nMapped 4 sections via /llm/complete:\n  [1] SUMMARY(Region NA: Q1 revenue reached $135M with 96% uptime.)\n  [2] SUMMARY(Region EMEA: Q2 revenue reached $150M with 97% uptime.)\n  [3] SUMMARY(Region APAC: Q3 revenue reached $165M with 98% uptime.)\n  [4] SUMMARY(Region LATAM: Q4 revenue reached $180M with 99% uptime.)"
+}
+```
+
 ## Where the examples come from
 
 | Examples | Where they ran |
 |---|---|
-| Every example on this page but "Run a real model" | The tour's script, `bash tours/provrun/run.sh`, with moto and a small collector. |
+| Every example on this page except "Run a real model" and "Code Mode" | The tour's script, `bash tours/provrun/run.sh`, with moto and a small collector. |
+| "Code Mode" | `uv run python examples/code_mode/sql_composition.py` and `uv run python examples/code_mode/rlm_map_reduce.py` inside a local `bwrap` sandbox with local mock MCP and LLM servers. |
 | "Run a real model" | Step 16 of the tour's script, `bash tours/provrun/run.sh --online`, with Claude Haiku. It needs `ANTHROPIC_API_KEY`, and the tests do not run it. `packages/provrun/examples/claude-run.yaml` and `claude-agent.yaml` run the same on a local file. |
 
 The run IDs, times, version IDs and hashes differ on each run.

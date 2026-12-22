@@ -91,6 +91,7 @@ _NAME_KEYS = frozenset(
         "app_sha256",
         "project_sha256",
         "experiment_type",
+        "code_turn_id",
     }
 )
 # The keys that hold an experiment's URI or pin, which show if plain_experiment
@@ -140,6 +141,22 @@ def _plain_value(key: str, value: Any) -> bool:
     return not isinstance(value, (str, list, tuple)) or plain_attribute(key, value)
 
 
+_CODE_EXECUTED_INT_NAME_KEYS = frozenset({"turn_index", "exit_code"})
+_CODE_EXECUTED_STR_NAME_KEYS = frozenset({"code_turn_id", "lang"})
+_CODE_EXECUTED_BOOL_NAME_KEYS = frozenset({"timed_out"})
+_CODE_EXECUTED_USAGE_NUM_KEYS = frozenset({"duration_ms", "stdout_bytes", "stderr_bytes"})
+_CODE_EXECUTED_USAGE_BOOL_KEYS = frozenset({"truncated_inline"})
+_CODE_EXECUTED_USAGE_SHA_KEYS = frozenset({"script_sha256", "stdout_sha256", "stderr_sha256"})
+_CODE_EXECUTED_HANDLED_KEYS = (
+    _CODE_EXECUTED_INT_NAME_KEYS
+    | _CODE_EXECUTED_STR_NAME_KEYS
+    | _CODE_EXECUTED_BOOL_NAME_KEYS
+    | _CODE_EXECUTED_USAGE_NUM_KEYS
+    | _CODE_EXECUTED_USAGE_BOOL_KEYS
+    | _CODE_EXECUTED_USAGE_SHA_KEYS
+)
+
+
 def _shown_data(event: EvidenceEvent, level: str) -> dict:
     """Filter event data fields allowed at a live viewer level."""
     data = {}
@@ -149,6 +166,26 @@ def _shown_data(event: EvidenceEvent, level: str) -> dict:
         elif event.type == _SPAN and k == "name":
             if plain_span_name(v):
                 data[k] = v
+        elif event.type == "sandbox_started" and k == "runtime_inventory_sha256":
+            if level == "usage" and isinstance(v, str) and _SHA256.fullmatch(v):
+                data[k] = v
+        elif event.type == "code_executed" and k in _CODE_EXECUTED_HANDLED_KEYS:
+            if k in _CODE_EXECUTED_INT_NAME_KEYS:
+                if isinstance(v, int) and not isinstance(v, bool):
+                    data[k] = v
+            elif k in _CODE_EXECUTED_STR_NAME_KEYS:
+                if isinstance(v, str) and plain_attribute(k, v, model_keys=RUN_MODEL_KEYS):
+                    data[k] = v
+            elif k in _CODE_EXECUTED_BOOL_NAME_KEYS:
+                if isinstance(v, bool):
+                    data[k] = v
+            elif level == "usage":
+                if k in _CODE_EXECUTED_USAGE_NUM_KEYS and _number(v) and v >= 0:
+                    data[k] = v
+                elif k in _CODE_EXECUTED_USAGE_BOOL_KEYS and isinstance(v, bool):
+                    data[k] = v
+                elif k in _CODE_EXECUTED_USAGE_SHA_KEYS and isinstance(v, str) and _SHA256.fullmatch(v):
+                    data[k] = v
         elif k in _USAGE_KEYS:
             if level == "usage" and _number(v):
                 data[k] = v

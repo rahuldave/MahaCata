@@ -50,6 +50,7 @@ _TRACE_EVENTS = frozenset(
         "prompt_rendered",
         "model_called",
         "tool_called",
+        "code_executed",
         "span_recorded",
         "sandbox_started",
         "trace_imported",
