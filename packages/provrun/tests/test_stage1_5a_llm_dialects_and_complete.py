@@ -1533,3 +1533,128 @@ def test_rlm_budget_safety_on_post_reserve_error_and_aborted_anthropic_sse(tmp_p
     finally:
         inc_thread.join(timeout=3.0)
         inc_sock.close()
+
+
+def test_stage1_5d2_dialects_headers_and_cost_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PR 1.5D-2 hardening for llm_dialects, mcp_gateway headers, and cost.py."""
+    import http.client
+    import sys
+
+    from provrun.cost import BUNDLED_MODEL_PRICES, estimate_call_cost, lookup_model_prices
+
+    # 1. route_slug and default_base_url reject whitespace/CRLF before strip()
+    for bad_slug in (" openai", "openai ", "open\nai", "open\tai"):
+        with pytest.raises(ValueError, match="whitespace or control"):
+            OpenAICompatibleDialect(route_slug=bad_slug, provider_names=("openai",))
+    for bad_url in (" https://api.example.com", "https://api.example.com\n", "https://api.example.com "):
+        with pytest.raises(ValueError, match="whitespace or control"):
+            OpenAICompatibleDialect(route_slug="ws-test", provider_names=("custom",), default_base_url=bad_url)
+
+    # 2. extra_inbound_headers rejects reserved/auth/hop-by-hop/invalid header names
+    for bad_hdr in ("authorization", "Host", "x-api-key", "x-mahacata-actor", "bad header", "bad_header"):
+        with pytest.raises(ValueError, match="extra_inbound_headers"):
+            OpenAICompatibleDialect(
+                route_slug="hdr-test",
+                provider_names=("custom",),
+                extra_inbound_headers=(bad_hdr,),
+            )
+
+    # 3. OpenAI reasoning models use max_completion_tokens on /llm/complete
+    oa = OpenAIDialect()
+    _, body_o3, _ = oa.build_complete_request(
+        pinned_model_id="o3-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        system=None,
+        max_tokens=128,
+        temperature=None,
+        json_schema=None,
+    )
+    assert body_o3["max_completion_tokens"] == 128 and "max_tokens" not in body_o3
+    _, body_gpt, _ = oa.build_complete_request(
+        pinned_model_id="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        system=None,
+        max_tokens=128,
+        temperature=None,
+        json_schema=None,
+    )
+    assert body_gpt["max_tokens"] == 128 and "max_completion_tokens" not in body_gpt
+
+    # 4. _safe_header_val rejects non-ASCII (>127)
+    assert BrokerGateway._safe_header_val("ok-value") == "ok-value"
+    assert BrokerGateway._safe_header_val("café") is None
+
+    # 5. HTTP handler preserves duplicate extra_inbound_headers joined with ", "
+    seen_betas: list[str] = []
+
+    def _anth_handler(_path: str, headers: dict[str, str], _raw: bytes):
+        seen_betas.append(headers.get("anthropic-beta", ""))
+        return (
+            200,
+            {"Content-Type": "application/json"},
+            json.dumps(
+                {"content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 1, "output_tokens": 1}}
+            ).encode(),
+        )
+
+    srv, port = _start_mock_llm_server(_anth_handler)
+    try:
+        sm = LocalEnvSecretsManager(environ={"K": "sec"})
+        _, broker, ctx = _open_ctx(tmp_path / "dup_hdr", sm=sm)
+        m_anth = ModelManifest(
+            uri="model://acme/fin/dev/anth",
+            provider="anthropic",
+            pinned_model_id="claude-3-5-haiku",
+            endpoint=ModelEndpoint(kind="direct", base_url=f"http://127.0.0.1:{port}", credential_ref="env:K"),
+        )
+        gw = BrokerGateway(allow_http_loopback=True)
+        sess = gw.register_session("exec-dup", ctx, broker, {}, secrets_manager=sm, allowed_model_manifests=(m_anth,))
+        with BrokerGatewayServer(gw, tcp_port=0) as gw_srv:
+            assert gw_srv.url is not None
+            gw_u = urllib.parse.urlsplit(gw_srv.url)
+            conn = http.client.HTTPConnection(gw_u.hostname, gw_u.port, timeout=10)
+            try:
+                body = json.dumps(
+                    {"model": "claude-3-5-haiku", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 10}
+                ).encode()
+                conn.putrequest("POST", "/api/v1/broker/exec-dup/llm/anthropic/v1/messages")
+                conn.putheader("Host", f"{gw_u.hostname}:{gw_u.port}")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(len(body)))
+                conn.putheader("x-api-key", sess.bearer_token)
+                conn.putheader("anthropic-beta", "prompt-caching-2024-07-31")
+                conn.putheader("anthropic-beta", "pdfs-2024-09-25")
+                conn.endheaders(body)
+                resp = conn.getresponse()
+                assert resp.status == 200
+            finally:
+                conn.close()
+        assert seen_betas == ["prompt-caching-2024-07-31, pdfs-2024-09-25"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 6. cost.py Anthropic cache_write rates, LiteLLM cache_creation_input_token_cost, and _model_candidates tightening
+    assert BUNDLED_MODEL_PRICES["claude-3-5-sonnet"]["cache_write"] == 3.75
+    est = estimate_call_cost("claude-3-5-sonnet", input_tokens=1_000_000, output_tokens=0, cache_write_tokens=1_000_000)
+    assert est["cost_usd"] == 3.75
+    assert lookup_model_prices("vendor/expensive:gpt-4o-mini") is None
+    assert lookup_model_prices("openai:gpt-4o-mini") is not None
+    fake_ll = type(
+        "FakeLiteLLM",
+        (),
+        {
+            "model_cost": {
+                "custom-cached": {
+                    "input_cost_per_token": 1e-6,
+                    "output_cost_per_token": 2e-6,
+                    "cache_read_input_token_cost": 1e-7,
+                    "cache_creation_input_token_cost": 1.25e-6,
+                }
+            }
+        },
+    )()
+    monkeypatch.setitem(sys.modules, "litellm", fake_ll)
+    ll_p = lookup_model_prices("custom-cached")
+    assert ll_p is not None and ll_p["cache_write"] == pytest.approx(1.25)
+    monkeypatch.undo()

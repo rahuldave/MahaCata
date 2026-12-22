@@ -80,7 +80,10 @@ class JsonlSink(Sink):
         size = os.fstat(self._fd).st_size
         try:
             while data:
-                data = data[os.write(self._fd, data) :]
+                written = os.write(self._fd, data)
+                if written <= 0:
+                    raise OSError("short write appending evidence line")
+                data = data[written:]
         except BaseException:
             os.ftruncate(self._fd, size)
             raise

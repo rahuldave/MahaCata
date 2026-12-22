@@ -300,6 +300,17 @@ class InProcessBackend(Backend):
                 pass
 
 
+_BACKEND_CAPABILITY_NAMES: frozenset[str] = frozenset(
+    {
+        "supports_tools",
+        "supports_offline_mock",
+        "supports_code_pkg",
+        "accepts_tool_registry",
+        "allows_judge",
+    }
+)
+
+
 def list_backends() -> dict[str, type[Backend]]:  # Map of registered backend names to their Backend classes
     """Return every backend class registered under the ``provrun.backends`` entry-point group."""
     found: dict[str, type[Backend]] = {}
@@ -317,12 +328,13 @@ def get_backend_class(
     clean = name.strip() if isinstance(name, str) else ""
     if not clean:
         return None
+    matched: type[Backend] | None = None
     for ep in entry_points(group="provrun.backends"):
         if ep.name == clean:
             loaded = ep.load()
             if isinstance(loaded, type) and issubclass(loaded, Backend):
-                return loaded
-    return None
+                matched = loaded
+    return matched
 
 
 def backend_supports(
@@ -330,6 +342,10 @@ def backend_supports(
     capability: str,  # Boolean capability attribute name on Backend (e.g. "supports_tools")
 ) -> bool:  # True when the registered backend class declares capability=True
     """Return True when the backend registered under ``name`` declares ``capability`` as True."""
+    if capability not in _BACKEND_CAPABILITY_NAMES:
+        raise ValueError(
+            f"unknown backend capability {capability!r}; expected one of {sorted(_BACKEND_CAPABILITY_NAMES)}"
+        )
     backend_cls = get_backend_class(name)
     return bool(backend_cls is not None and getattr(backend_cls, capability, False))
 
@@ -344,7 +360,9 @@ def load_backend(
     **options: Any,  # Keyword arguments forwarded to the backend constructor
 ) -> Backend:  # Instantiated Backend registered under name
     """The backend registered under name in the entry point group provrun.backends."""
-    found = {ep.name: ep for ep in entry_points(group="provrun.backends")}
-    if name not in found:
-        raise ValueError(f"no backend {name!r}; known: {', '.join(sorted(found))}")
-    return found[name].load()(**options)
+    clean = name.strip() if isinstance(name, str) else ""
+    backend_cls = get_backend_class(clean)
+    if backend_cls is None:
+        known = sorted({ep.name for ep in entry_points(group="provrun.backends")})
+        raise ValueError(f"no backend {name!r}; known: {', '.join(known)}")
+    return backend_cls(**options)

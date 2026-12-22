@@ -463,34 +463,125 @@ class JobSupervisor:
                 raw = YamlConfig(cfg_path).raw()
             except Exception:  # pragma: no cover - defensive catalog inspection guard
                 return ()
-        store_blocks: list[Mapping[str, Any]] = []
+        from provcat.stores import DRIVERS
+        from provrun.orchestrator import _is_never_forwarded_env_key
+
+        _all_static_driver_keys: frozenset[str] = frozenset(
+            k.upper() for drv_cls in DRIVERS.values() for k in drv_cls.worker_env_keys
+        )
+        _forbidden_dyn_prefixes = (
+            "PROVUI_",
+            "PROVRUN_",
+            "PROVCAT_",
+            "PROVEVI_",
+            "ETCDCTL_",
+            "ETCD_",
+            "LITELLM_",
+            "MLFLOW_",
+            "HUGGINGFACE_",
+            "OPENAI_",
+            "ANTHROPIC_",
+            "GEMINI_",
+            "OPENROUTER_",
+            "AZURE_OPENAI_",
+            "DEEPSEEK_",
+            "GROQ_",
+            "MISTRAL_",
+            "COHERE_",
+            "XAI_",
+            "TOGETHER_",
+            "PERPLEXITY_",
+            "FIREWORKS_",
+            "BEDROCK_",
+            "VERTEX_",
+            "DATABASE_",
+        )
+        _forbidden_dyn_suffixes = (
+            "_API_KEY",
+            "_API_KEYS",
+            "_ACCESS_KEY",
+            "_MASTER_KEY",
+            "_CREDENTIALS",
+            "_SECRET",
+            "_SECRET_KEY",
+            "_PASSWORD",
+            "_PRIVATE_KEY",
+        )
+
+        def _dynamic_keys_of(block: Mapping[str, Any]) -> set[str]:
+            """Return option-derived env var names declared by store specs in block."""
+            found: set[str] = set()
+            for store_name, spec in block.items():
+                if not isinstance(spec, Mapping):
+                    continue
+                raw_drv = spec["driver"] if "driver" in spec else store_name
+                drv = str(raw_drv).strip().lower()
+                cls = DRIVERS.get(drv)
+                if cls is not None:
+                    static_set = set(cls.worker_env_keys)
+                    for key in cls.worker_env_keys_for_options(spec):
+                        if key not in static_set:
+                            found.add(key)
+            return found
+
+        def _allow_dynamic_key(key: str) -> bool:
+            """Return True when an option-derived storage env var name is safe to forward."""
+            up = key.upper()
+            if _is_never_forwarded_env_key(up) or up == "GOOGLE_API_KEY" or up in _all_static_driver_keys:
+                return False
+            if up.startswith(_forbidden_dyn_prefixes) or up.endswith(_forbidden_dyn_suffixes):
+                return False
+            return True
+
+        root_dynamic: set[str] = set()
         if isinstance(raw.get("stores"), Mapping):
-            store_blocks.append(raw["stores"])
+            root_dynamic = _dynamic_keys_of(raw["stores"])
+        other_tenant_dynamic: set[str] = set()
+        tenants_map = raw.get("tenants")
         if org:
-            tenants = raw.get("tenants")
-            if isinstance(tenants, Mapping):
-                t_doc = tenants.get(org)
+            if isinstance(raw.get("admin"), Mapping) and isinstance(raw["admin"].get("stores"), Mapping):
+                other_tenant_dynamic |= _dynamic_keys_of(raw["admin"]["stores"])
+            if isinstance(tenants_map, Mapping):
+                for other_org, other_doc in tenants_map.items():
+                    if (
+                        other_org != org
+                        and isinstance(other_doc, Mapping)
+                        and isinstance(other_doc.get("stores"), Mapping)
+                    ):
+                        other_tenant_dynamic |= _dynamic_keys_of(other_doc["stores"])
+            other_tenant_dynamic -= root_dynamic
+
+        # Collect (block, allow_dynamic_options) pairs so tenant-less runs never inherit tenant custom keys.
+        tagged_blocks: list[tuple[Mapping[str, Any], bool]] = []
+        if isinstance(raw.get("stores"), Mapping):
+            tagged_blocks.append((raw["stores"], True))
+        if org:
+            if isinstance(tenants_map, Mapping):
+                t_doc = tenants_map.get(org)
                 if isinstance(t_doc, Mapping) and isinstance(t_doc.get("stores"), Mapping):
-                    store_blocks.append(t_doc["stores"])
+                    tagged_blocks.append((t_doc["stores"], True))
         else:
             if isinstance(raw.get("admin"), Mapping) and isinstance(raw["admin"].get("stores"), Mapping):
-                store_blocks.append(raw["admin"]["stores"])
-            if isinstance(raw.get("tenants"), Mapping):
-                for t_doc in raw["tenants"].values():
+                tagged_blocks.append((raw["admin"]["stores"], True))
+            if isinstance(tenants_map, Mapping):
+                for t_doc in tenants_map.values():
                     if isinstance(t_doc, Mapping) and isinstance(t_doc.get("stores"), Mapping):
-                        store_blocks.append(t_doc["stores"])
-        from provcat.stores import DRIVERS
+                        tagged_blocks.append((t_doc["stores"], False))
 
-        drivers = {
-            str(spec.get("driver", "")).strip().lower()
-            for block in store_blocks
-            for spec in block.values()
-            if isinstance(spec, Mapping)
-        }
-        for drv in sorted(drivers):
-            cls = DRIVERS.get(drv)
-            if cls is not None and cls.worker_env_keys:
-                extra_keys.extend(cls.worker_env_keys)
+        for block, allow_dyn in tagged_blocks:
+            for store_name, spec in block.items():
+                if not isinstance(spec, Mapping):
+                    continue
+                raw_drv = spec["driver"] if "driver" in spec else store_name
+                drv = str(raw_drv).strip().lower()
+                cls = DRIVERS.get(drv)
+                if cls is not None:
+                    static_set = set(cls.worker_env_keys)
+                    extra_keys.extend(cls.worker_env_keys)
+                    if allow_dyn:
+                        for key in cls.worker_env_keys_for_options(spec):
+                            if key not in static_set and _allow_dynamic_key(key) and key not in other_tenant_dynamic:
+                                extra_keys.append(key)
         return tuple(dict.fromkeys(extra_keys))
 
     def _worker_runtime_config(self, handle: ExecutionHandle) -> RuntimeConfig:

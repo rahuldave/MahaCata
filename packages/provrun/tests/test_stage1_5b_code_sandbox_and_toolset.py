@@ -1894,10 +1894,11 @@ def test_stage1_5b_r1_must_fixes_and_branch_coverage(tmp_path: Path, monkeypatch
         stderr_bytes=400,
         stdout_path=None,
         stderr_path="/scratch/turns/t_stderr.txt",
-        inline_cap_bytes=120,
+        inline_cap_bytes=160,
         truncated_output=False,
     )
     assert trunc_bg is True and "--- stderr preview ---" in big_err
+    assert len(big_err.encode("utf-8")) <= 160
 
     # Unreadable/missing scratch_dir fails closed in _write_scratch_turn_file_nofollow
     ok_miss, warn_miss = _write_scratch_turn_file_nofollow(
@@ -2688,7 +2689,7 @@ def test_stage1_5b_r1_must_fixes_and_branch_coverage(tmp_path: Path, monkeypatch
                 profile=_code_mode_policy(),
             )
         )
-    with pytest.raises(RunSettingError, match="workflow"):
+    with pytest.raises(RunSettingError, match="code-package-capable backend"):
         asyncio.run(
             run_agent(
                 AgentSpec(
@@ -3848,3 +3849,474 @@ def test_stage1_5b_r2_must_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         await s_conc.close()
 
     asyncio.run(_run_conc())
+
+
+def test_stage1_5d2_code_mode_and_runner_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PR 1.5D-2 hardening across code_sandbox, pydantic_ai, sweep, and runner."""
+    from pydantic_ai.messages import ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+
+    import provrun.code_sandbox as cs_mod
+    import provrun.runner as runner_mod
+    from provcat import write_image
+    from provevi import ProveviError, write_profile
+    from provrun.backends.pydantic_ai import PydanticAIBackend, _direct_host_mcp_toolset
+    from provrun.image_resolver import ImageResolver, ResolvedImageContext
+    from provrun.models import write_agent, write_model
+
+    # 1. _configured_broker_max_response_bytes + strict UTF-8 byte cap in format_inline_turn_output
+    monkeypatch.delenv("PROVRUN_BROKER_MAX_RESPONSE_BYTES", raising=False)
+    assert cs_mod._configured_broker_max_response_bytes() is None
+    monkeypatch.setenv("PROVRUN_BROKER_MAX_RESPONSE_BYTES", "not-an-int")
+    assert cs_mod._configured_broker_max_response_bytes() is None
+    monkeypatch.setenv("PROVRUN_BROKER_MAX_RESPONSE_BYTES", "0")
+    assert cs_mod._configured_broker_max_response_bytes() is None
+    monkeypatch.setenv("PROVRUN_BROKER_MAX_RESPONSE_BYTES", "8388608")
+    assert cs_mod._configured_broker_max_response_bytes() == "8388608"
+
+    uni_out, uni_trunc = format_inline_turn_output(
+        exit_code=0,
+        timed_out=False,
+        stdout="€" * 300,
+        stderr="€" * 300,
+        stdout_bytes=900,
+        stderr_bytes=900,
+        stdout_path="/scratch/turns/t_o.txt",
+        stderr_path="/scratch/turns/t_e.txt",
+        inline_cap_bytes=260,
+        truncated_output=False,
+    )
+    assert uni_trunc is True and len(uni_out.encode("utf-8")) <= 260
+    so_out, so_trunc = format_inline_turn_output(
+        exit_code=0,
+        timed_out=False,
+        stdout="X" * 400,
+        stderr="",
+        stdout_bytes=400,
+        stderr_bytes=0,
+        stdout_path="/scratch/turns/t_so.txt",
+        stderr_path=None,
+        inline_cap_bytes=200,
+        truncated_output=False,
+    )
+    assert so_trunc is True and "--- stdout preview ---" in so_out and len(so_out.encode("utf-8")) <= 200
+    assert cs_mod._slice_utf8_prefix("€€", 0) == "" and cs_mod._slice_utf8_suffix("€€", 0) == ""
+    assert cs_mod._slice_utf8_prefix("ok", 10) == "ok" and cs_mod._slice_utf8_suffix("ok", 10) == "ok"
+    assert cs_mod._head_tail_preview("€€", 0) == ""
+    assert cs_mod._head_tail_preview("short", 100) == "short"
+
+    # 2. CodeSandboxSession: non-finite timeout, duplicate turn_id, auto-allocated turn_id, fast exit(124),
+    # abnormal exit>=128 recycle, close() race removing internal network, start() closed race, cancel during drain
+    run_s = _make_run_spec(tmp_path / "d2_sb")
+    removed_nets: list[str] = []
+    removed_ctrs: list[str] = []
+    monkeypatch.setattr(cs_mod, "_force_remove_container", lambda _b, n: removed_ctrs.append(n))
+    monkeypatch.setattr(cs_mod, "_remove_internal_network", lambda _b, n: removed_nets.append(n))
+    monkeypatch.setattr(
+        cs_mod, "probe_docker", lambda *, docker_bin="docker": DockerProbeResult(ok=True, binary="/usr/bin/docker")
+    )
+
+    # _start_docker_container close race on BaseException and nonzero exit removes internal_net
+    sess_race = CodeSandboxSession(
+        run_s, runtime_kind="docker", image="python@sha256:" + "a" * 64, policy=_code_mode_policy()
+    )
+    sess_race._resolved_docker_bin = "/usr/bin/docker"
+    sess_race._eff_tools_dir = run_s.scratch_dir  # placeholder for build_docker_run_command mock
+    sess_race._turns_dir = run_s.scratch_dir
+    sess_race._internal_net = "net-race-1"
+    monkeypatch.setattr(cs_mod, "build_docker_run_command", lambda **_kw: ["docker", "run"])
+
+    def _run_close_exc(*_a: Any, **_k: Any) -> Any:
+        sess_race._closed = True
+        raise RuntimeError("boom during run")
+
+    monkeypatch.setattr(subprocess, "run", _run_close_exc)
+    with pytest.raises(RuntimeError, match="boom during run"):
+        sess_race._start_docker_container()
+    assert "net-race-1" in removed_nets
+
+    sess_race._closed = False
+    sess_race._internal_net = "net-race-2"
+
+    def _run_close_rc(*_a: Any, **_k: Any) -> Any:
+        sess_race._closed = True
+        return subprocess.CompletedProcess(["docker"], 1, stdout="", stderr="err")
+
+    monkeypatch.setattr(subprocess, "run", _run_close_rc)
+    with pytest.raises(ProvrunError, match="failed to start"):
+        sess_race._start_docker_container()
+    assert "net-race-2" in removed_nets
+
+    # start() closed race under _state_lock
+    sess_st = CodeSandboxSession(run_s, runtime_kind="bwrap", policy=_code_mode_policy())
+    monkeypatch.setattr(
+        cs_mod, "probe_bwrap", lambda *, bwrap_bin="bwrap": SandboxProbeResult(ok=True, binary="/usr/bin/bwrap")
+    )
+
+    def _close_in_prep() -> None:
+        sess_st._closed = True
+
+    monkeypatch.setattr(sess_st, "_prepare_host_dirs_and_token", _close_in_prep)
+    with pytest.raises(ProvrunError, match="closed during start"):
+        asyncio.run(sess_st.start())
+
+    # Full Docker session tests: PROVRUN_BROKER_MAX_RESPONSE_BYTES forwarded, NaN/Inf timeout rejected,
+    # duplicate turn_id raises RunSettingError without incrementing turn_count, auto turn_id allocation,
+    # fast sys.exit(124) -> timed_out=False, abnormal exit 137 recycles even when pid_count==1,
+    # and CancelledError during pipe drain cancels stream tasks.
+    monkeypatch.undo()
+    monkeypatch.setenv("PROVRUN_BROKER_MAX_RESPONSE_BYTES", "8388608")
+    monkeypatch.setattr(cs_mod, "_force_remove_container", lambda _b, n: removed_ctrs.append(n))
+    monkeypatch.setattr(
+        cs_mod, "probe_docker", lambda *, docker_bin="docker": DockerProbeResult(ok=True, binary="/usr/bin/docker")
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_k: subprocess.CompletedProcess(
+            argv, 0, stdout=("PID\n1\n" if len(argv) >= 2 and argv[1] == "top" else "cid\n"), stderr=""
+        ),
+    )
+
+    rc_queue = [124, 137, 0]
+
+    class _QuickProc:
+        def __init__(self, rc: int) -> None:
+            self.pid = None
+            self.returncode = rc
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    monkeypatch.setattr(
+        asyncio, "create_subprocess_exec", lambda *_a, **_k: asyncio.sleep(0, result=_QuickProc(rc_queue.pop(0)))
+    )
+
+    async def _run_dk_d2() -> None:
+        sess = CodeSandboxSession(
+            _make_run_spec(tmp_path / "d2_dk"),
+            runtime_kind="docker",
+            image="python@sha256:" + "a" * 64,
+            policy=_code_mode_policy(code_mode_max_turns=5),
+        )
+        await sess.start()
+        dk_exec = sess._build_docker_exec_command(script_name="t.py", lang="python", timeout_s=5.0)
+        assert "PROVRUN_BROKER_MAX_RESPONSE_BYTES=8388608" in dk_exec
+        for bad_t in (float("nan"), float("inf"), -1.0):
+            with pytest.raises(RunSettingError, match="positive finite"):
+                await sess.execute("t_bad", "print(1)", timeout_s=bad_t)
+        # Fast exit 124 is NOT a timeout
+        r1 = await sess.execute(None, "import sys; sys.exit(124)", timeout_s=5.0)
+        assert r1.turn_id == "turn_1" and r1.turn_index == 1 and r1.timed_out is False and r1.exit_code == 124
+        # Duplicate turn_1 raises RunSettingError and does NOT increment turn_count
+        with pytest.raises(RunSettingError, match="duplicate code turn_id"):
+            await sess.execute("turn_1", "print(1)")
+        assert sess.turn_count == 1
+        # Abnormal exit 137 recycles Docker container even when pid_count==1
+        r2 = await sess.execute(None, "print(2)")
+        assert r2.turn_id == "turn_2" and r2.turn_index == 2 and r2.container_recycled is True
+
+        # Cancel during pipe drain cancels stream tasks cleanly
+        class _DrainHangProc:
+            pid = None
+            returncode = 0
+
+            def __init__(self) -> None:
+                self.stdout = asyncio.StreamReader()  # never EOF -> hangs in gather()
+                self.stderr = asyncio.StreamReader()
+
+            async def wait(self) -> int:
+                return 0
+
+        monkeypatch.setattr(
+            asyncio, "create_subprocess_exec", lambda *_a, **_k: asyncio.sleep(0, result=_DrainHangProc())
+        )
+        t_drain = asyncio.create_task(sess.execute(None, "print(3)"))
+        await asyncio.sleep(0.05)
+        t_drain.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_drain
+        await sess.close()
+
+    asyncio.run(_run_dk_d2())
+
+    # sandbox_exec killpg safety sweep
+    killpg_calls: list[int] = []
+    monkeypatch.setattr(cs_mod.os, "killpg", lambda pgid, _sig: killpg_calls.append(pgid))
+    monkeypatch.setattr(
+        cs_mod,
+        "probe_sandbox_exec",
+        lambda *, sandbox_exec_bin="sandbox-exec": SandboxProbeResult(ok=True, binary="/usr/bin/sandbox-exec"),
+    )
+
+    class _SbProc:
+        pid = 424242
+        returncode = 0
+
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+        async def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", lambda *_a, **_k: asyncio.sleep(0, result=_SbProc()))
+
+    async def _run_sb_killpg() -> None:
+        s_sb = CodeSandboxSession(
+            _make_run_spec(tmp_path / "d2_sb_kp"), runtime_kind="sandbox_exec", policy=_code_mode_policy()
+        )
+        await s_sb.start()
+        await s_sb.execute(None, "print(1)")
+        await s_sb.close()
+
+    asyncio.run(_run_sb_killpg())
+    assert 424242 in killpg_calls
+    monkeypatch.undo()
+
+    # 3. pydantic_ai: _direct_host_mcp_toolset requires idx_item even if allowed_tools lists tool;
+    # direct_mcp_tools rejected when tool_mode != hybrid on direct PydanticAIBackend.execute()
+    fake_sess = SimpleNamespace(
+        execution_id="ex-h",
+        servers={"mcp://acme/d/dev/s1": SimpleNamespace(name="s1", policy=SimpleNamespace(allowed_tools=("hidden",)))},
+    )
+    with pytest.raises(RunSettingError, match="not found in the authorized tool catalog"):
+        _direct_host_mcp_toolset(
+            gateway=SimpleNamespace(), session=fake_sess, direct_mcp_tools=["s1/hidden"], tool_index={"tools": []}
+        )
+    bad_agent = AgentSpec(name="a", backend="pydantic-ai", model="m", prompt="hi", tool_mode="direct")
+    bad_agent.direct_mcp_tools = ["s1/q"]
+    with pytest.raises(RunSettingError, match="only permitted when tool_mode='hybrid'"):
+        asyncio.run(PydanticAIBackend().execute(SimpleNamespace(), bad_agent, _make_run_spec(tmp_path / "d2_pai")))
+
+    # 4. sweep.py parse-time URI scheme validation + inherited agent.yaml Code Mode / mock_response linting
+    for bad_field, bad_val in (("code_runtime_image", "python:3.13"), ("code_pkg_uri", "code://a/b/c/d")):
+        res_bad = lint_sweep_spec(
+            {
+                "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
+                "setups": [
+                    {"name": "s1", "backend": "pydantic-ai", "model": "m", "tool_mode": "code", bad_field: bad_val}
+                ],
+                "questions": [{"id": "q1", "prompt": "hi"}],
+            }
+        )
+        assert not res_bad.ok
+
+    # Catalog for sweep lint, preflight_isolated_run, preflight_isolated_sweep, and runner hardening
+    cat_root = tmp_path / "cat_d2"
+    cfg = {
+        "stores": {"local": {"driver": "file", "root": str(cat_root)}},
+        "schemes": {
+            s: {
+                "parts": ["org", "domain", "env", "name"],
+                "rest": "path",
+                "target": f"local:///{s}/{{org}}/{{domain}}/{{env}}/{{name}}/{{path}}",
+            }
+            for s in ("profile", "image", "model", "agent", "code+pkg", "code")
+        },
+    }
+    cfg_p = tmp_path / "cat_d2.yaml"
+    cfg_p.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    cat = Catalog.open(str(cfg_p))
+
+    m_uri, _ = write_model(
+        cat,
+        "model://acme/risk/dev/fast",
+        {
+            "api_version": "provrun.model/v1",
+            "provider": "openai",
+            "backend": "pydantic-ai",
+            "pinned_model_id": "gpt-4o-mini",
+            "endpoint": {"kind": "direct"},
+        },
+    )
+    ag_cm_uri, _ = write_agent(
+        cat,
+        "agent://acme/risk/dev/cm-ag",
+        {
+            "api_version": "provrun.agent/v1",
+            "name": "cm-ag",
+            "backend": "pydantic-ai",
+            "model": m_uri,
+            "system_prompt": "hi",
+            "tool_mode": "code",
+            "llm_models": [m_uri],
+            "rlm_default_model": m_uri,
+        },
+    )
+    sw_doc_mock = {
+        "run": {"org": "acme", "domain": "risk", "env": "dev", "actor": "alice"},
+        "setups": [{"name": "s1", "agent": ag_cm_uri}],
+        "questions": [{"id": "q1", "prompt": "hi", "mock_response": "nope"}],
+    }
+    res_inh = lint_sweep_spec(sw_doc_mock, catalog=cat)
+    assert not res_inh.ok and any("mock_response" in i.message for i in res_inh.issues)
+
+    # preflight_isolated_sweep rejects inherited agent.yaml with mock_response
+    from provrun.runner import preflight_isolated_sweep
+    from provrun.sweep import SweepSpec
+
+    with pytest.raises(RunSettingError, match="mock_response is forbidden"):
+        preflight_isolated_sweep(cat, SweepSpec.from_dict(sw_doc_mock, where="test"))
+
+    # preflight_isolated_run: default OS-sandbox Code Mode checks allowed_runtimes; single_container allows Docker CM;
+    # rlm_default_model checked against rlm_allowed_models
+    prof_dk_only, _ = write_profile(
+        cat,
+        "profile://acme/risk/dev/dk-only",
+        {
+            "api_version": "provevi.profile/v1",
+            "execution": {
+                "allow_code_mode": True,
+                "allowed_runtimes": ["single_container"],
+                "allowed_images": ["image://acme/risk/dev/*"],
+                "allowed_image_sources": ["registry", "local_daemon"],
+                "allowed_image_registries": ["docker.io"],
+                "rlm_allowed_models": ["gpt-4o"],
+            },
+        },
+    )
+    monkeypatch.setattr(runner_mod, "_select_default_code_mode_sandbox", lambda: "bwrap")
+    with pytest.raises(ProveviError, match="forbids runtime"):
+        preflight_isolated_run(
+            cat,
+            RunFile(
+                settings=RunSettings(org="acme", domain="risk", env="dev", actor="alice", profile_pin=prof_dk_only),
+                agent=AgentSpec(name="a", backend="pydantic-ai", model=m_uri, prompt="hi", tool_mode="code"),
+            ),
+        )
+    # rlm_default_model blocked by rlm_allowed_models in preflight_isolated_run
+    img_ld_uri, img_ld_sha = write_image(
+        cat,
+        "image://acme/risk/dev/localimg",
+        {
+            "api_version": "provcat.image/v1",
+            "kind": "worker",
+            "name": "localimg",
+            "source": {"kind": "local_daemon", "ref": "my-local:dev"},
+            "digest": "sha256:" + "3" * 64,
+            "image_id": "sha256:" + "4" * 64,
+            "user": "1000:1000",
+            "attestation": {"kind": "mounted_source"},
+        },
+    )
+    with pytest.raises(RunSettingError, match="rlm_allowed_models"):
+        preflight_isolated_run(
+            cat,
+            RunFile(
+                settings=RunSettings(org="acme", domain="risk", env="dev", actor="alice", profile_pin=prof_dk_only),
+                agent=AgentSpec(
+                    name="a",
+                    backend="pydantic-ai",
+                    model=m_uri,
+                    prompt="hi",
+                    tool_mode="code",
+                    code_runtime_image=img_ld_uri,
+                    llm_models=[m_uri],
+                    rlm_default_model=m_uri,
+                ),
+            ),
+        )
+
+    # Docker Code Mode with allowed_runtimes=["single_container"] and local_daemon + allowed_image_registries succeeds!
+    prof_ld_ok, _ = write_profile(
+        cat,
+        "profile://acme/risk/dev/ld-ok",
+        {
+            "api_version": "provevi.profile/v1",
+            "execution": {
+                "allow_code_mode": True,
+                "allowed_runtimes": ["single_container"],
+                "allowed_images": ["image://acme/risk/dev/*"],
+                "allowed_image_sources": ["registry", "local_daemon"],
+                "allowed_image_registries": ["docker.io"],
+            },
+        },
+    )
+    pf_ld = preflight_isolated_run(
+        cat,
+        RunFile(
+            settings=RunSettings(org="acme", domain="risk", env="dev", actor="alice", profile_pin=prof_ld_ok),
+            agent=AgentSpec(
+                name="a",
+                backend="pydantic-ai",
+                model=m_uri,
+                prompt="hi",
+                tool_mode="code",
+                code_runtime_image=img_ld_uri,
+            ),
+        ),
+    )
+    assert pf_ld.image_uri == img_ld_uri
+
+    # run_agent with local_daemon image + allowed_runtimes=["single_container"] + allowed_image_registries succeeds
+    fake_ri = ResolvedImageContext(
+        image_uri=img_ld_uri.split("?", 1)[0],
+        image_pinned_uri=img_ld_uri,
+        image_yaml_sha256=img_ld_sha,
+        image_resolved_ref="my-local:dev",
+        image_digest="sha256:" + "3" * 64,
+        image_id="sha256:" + "4" * 64,
+        user="1000:1000",
+        attestation_kind="mounted_source",
+        image_source_kind="local_daemon",
+    )
+    monkeypatch.setattr(ImageResolver, "ensure_image", lambda *_a, **_k: fake_ri)
+    monkeypatch.setattr(
+        "provrun.runtime_inventory.collect_docker_inventory_facts",
+        lambda *_a, **_k: {"os": "linux", "arch": "x86_64", "interpreters": {}, "packages": [], "path_executables": []},
+    )
+    monkeypatch.setattr(cs_mod.CodeSandboxSession, "start", lambda self: asyncio.sleep(0))
+    monkeypatch.setattr(cs_mod.CodeSandboxSession, "close", lambda self: asyncio.sleep(0))
+    out_ld = asyncio.run(
+        run_agent(
+            AgentSpec(
+                name="ld-cm",
+                backend="pydantic-ai",
+                model="scripted",
+                prompt="hi",
+                tool_mode="code",
+                code_runtime_image=img_ld_uri,
+            ),
+            catalog=cat,
+            org="acme",
+            domain="risk",
+            env="dev",
+            actor="alice",
+            runs_root=tmp_path / "runs-ld-cm",
+            profile_pin=prof_ld_ok,
+            backend=PydanticAIBackend(model=FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")]))),
+        )
+    )
+    assert out_ld.status == "completed", out_ld.error
+
+    # Pre-supplied resolved_image with local_daemon + allowed_image_registries also succeeds
+    out_ld_pre = asyncio.run(
+        run_agent(
+            AgentSpec(
+                name="ld-cm-pre",
+                backend="pydantic-ai",
+                model="scripted",
+                prompt="hi",
+                tool_mode="code",
+                code_runtime_image=img_ld_uri,
+            ),
+            catalog=cat,
+            org="acme",
+            domain="risk",
+            env="dev",
+            actor="alice",
+            runs_root=tmp_path / "runs-ld-cm-pre",
+            profile_pin=prof_ld_ok,
+            resolved_image=fake_ri,
+            backend=PydanticAIBackend(model=FunctionModel(lambda _m, _i: ModelResponse(parts=[TextPart("ok")]))),
+        )
+    )
+    assert out_ld_pre.status == "completed", out_ld_pre.error
+    monkeypatch.undo()

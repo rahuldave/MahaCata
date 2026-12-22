@@ -751,7 +751,7 @@ def resolve_code_pkg_uri(
 
     if code_pkg_uri is not None or has_code_dir:
         if not backend_supports(backend, "supports_code_pkg"):
-            raise RunSettingError(f"code+pkg:// and --code-dir require backend='workflow', not {backend!r}")
+            raise RunSettingError(f"code+pkg:// and --code-dir require a code-package-capable backend, not {backend!r}")
         if clean_model.startswith("model://"):
             raise RunSettingError("code+pkg:// and --code-dir cannot be combined with a cataloged model:// URI")
         if "workflow" in settings:

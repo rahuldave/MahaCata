@@ -888,7 +888,7 @@ def test_provr_run_container_image_override_dry_run_direct_and_isolated(
         ],
         capsys,
     )
-    assert rc == 1 and "workflow" in err.lower()
+    assert rc == 1 and "code-package-capable backend" in err.lower()
     # plain_run uses backend=litellm so make a workflow run file for --code-dir
     wf_dirty_run = tmp_path / "wf_dirty.yaml"
     wf_dirty_run.write_text(

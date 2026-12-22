@@ -17,6 +17,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from provcat.shared import FORBIDDEN_AUTH_HEADERS
+
 from .errors import ProvrunError
 
 __all__ = [
@@ -41,6 +43,11 @@ VALID_AUTH_SCHEMES: frozenset[str] = frozenset({"bearer", "x-api-key", "x-goog-a
 _VALID_ENDPOINT_KINDS: frozenset[str] = frozenset({"direct", "azure_foundry", "bedrock", "vertex", "openai_compatible"})
 _ROUTE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}\Z")
 _TEMPLATE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,199}\Z")
+_EXTRA_HEADER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
+_FORBIDDEN_INBOUND_HEADERS: frozenset[str] = FORBIDDEN_AUTH_HEADERS | frozenset(
+    {"authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "cookie", "accept-encoding"}
+)
+_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?o[134](?:$|[-._])")
 
 
 def _int_or_none(val: Any) -> int | None:
@@ -93,11 +100,11 @@ def _validate_https_default_base_url(url: str | None) -> str | None:
     """Validate that a dialect's optional ``default_base_url`` is HTTPS without userinfo, query, or fragment."""
     if url is None:
         return None
-    if not isinstance(url, str) or not url.strip():
+    if not isinstance(url, str) or not url:
         raise ValueError("default_base_url must be None or a non-empty HTTPS URL")
-    clean = url.strip().rstrip("/")
-    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in clean):
-        raise ValueError("default_base_url contains forbidden control characters")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
+        raise ValueError("default_base_url must not contain whitespace or control characters")
+    clean = url.rstrip("/")
     parsed = urllib.parse.urlsplit(clean)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ValueError(f"default_base_url must use https:// with a hostname, got {url!r}")
@@ -229,9 +236,11 @@ class LlmProviderDialect:
         extra_inbound_headers: tuple[str, ...] = (),  # Safe lowercased inbound headers forwarded to upstream
         supports_json_schema: bool = False,  # Whether build_complete_request supports json_schema structured output
     ) -> None:
-        if not isinstance(route_slug, str) or not route_slug.strip():
+        if not isinstance(route_slug, str) or not route_slug:
             raise ValueError("route_slug must be a non-empty string")
-        clean_slug = route_slug.strip().lower()
+        if any(ord(ch) <= 32 or ord(ch) == 127 for ch in route_slug):
+            raise ValueError(f"route_slug {route_slug!r} must not contain whitespace or control characters")
+        clean_slug = route_slug.lower()
         if clean_slug == "complete":
             raise ValueError("route_slug 'complete' is reserved for /llm/complete")
         if not _ROUTE_SLUG_RE.fullmatch(clean_slug):
@@ -256,6 +265,17 @@ class LlmProviderDialect:
             raise ValueError(f"auth_scheme must be one of {sorted(VALID_AUTH_SCHEMES)}, got {auth_scheme!r}")
         clean_base = _validate_https_default_base_url(default_base_url)
 
+        clean_extra_hdrs: list[str] = []
+        for raw_hdr in extra_inbound_headers:
+            if not isinstance(raw_hdr, str) or any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw_hdr):
+                raise ValueError(f"extra_inbound_headers entry {raw_hdr!r} must be a valid header name")
+            hdr_low = raw_hdr.lower()
+            if not _EXTRA_HEADER_NAME_RE.fullmatch(hdr_low):
+                raise ValueError(f"extra_inbound_headers entry {raw_hdr!r} is not a valid HTTP header token")
+            if hdr_low in _FORBIDDEN_INBOUND_HEADERS or hdr_low.startswith("x-mahacata-"):
+                raise ValueError(f"extra_inbound_headers forbids reserved/auth/hop-by-hop header {raw_hdr!r}")
+            clean_extra_hdrs.append(hdr_low)
+
         self.route_slug: str = clean_slug
         self.provider_names: tuple[str, ...] = tuple(p.strip().lower() for p in provider_names)
         self.endpoint_kinds: tuple[str, ...] = endpoint_kinds
@@ -263,7 +283,7 @@ class LlmProviderDialect:
         self._compiled_paths: tuple[tuple[str, str, re.Pattern[str] | None], ...] = compiled_paths
         self.auth_scheme: str = clean_auth
         self.default_base_url: str | None = clean_base
-        self.extra_inbound_headers: tuple[str, ...] = tuple(h.strip().lower() for h in extra_inbound_headers)
+        self.extra_inbound_headers: tuple[str, ...] = tuple(dict.fromkeys(clean_extra_hdrs))
         self.supports_json_schema: bool = supports_json_schema
 
     def match_path(
@@ -644,7 +664,10 @@ class OpenAICompatibleDialect(LlmProviderDialect):
             "stream": False,
         }
         if max_tokens is not None:
-            body["max_tokens"] = max_tokens
+            if _OPENAI_REASONING_MODEL_RE.match(pinned_model_id.lower()):
+                body["max_completion_tokens"] = max_tokens
+            else:
+                body["max_tokens"] = max_tokens
         if temperature is not None:
             body["temperature"] = temperature
         if json_schema is not None:

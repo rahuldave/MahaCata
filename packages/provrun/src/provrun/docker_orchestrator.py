@@ -205,6 +205,33 @@ def _validate_network_mode(network_mode: str, *, profile: ProfilePolicy | None =
     return clean
 
 
+def _read_regular_file_nofollow(path: Path, *, max_bytes: int = 2 * 1024 * 1024) -> bytes | None:
+    """Read a regular non-symlink file safely via O_NOFOLLOW|O_NONBLOCK, returning None if absent/invalid."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    f_obj = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        f_obj = os.fdopen(fd, "rb")
+        chunk = f_obj.read(max_bytes + 1)
+        if len(chunk) > max_bytes:
+            return None
+        return chunk
+    except OSError:
+        return None
+    finally:
+        if f_obj is not None:
+            f_obj.close()
+        else:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def _validate_cli_token(value: str, *, pattern: re.Pattern[str], label: str) -> str:
     """Validate a Docker CLI identifier or limit token against flag injection."""
     clean = value.strip()
@@ -937,6 +964,7 @@ async def run_container_worker(
     eff_relay_idle = _validate_relay_idle_timeout(relay_idle_timeout)
 
     eff_resolved = resolved_image
+    eff_img_manifest: Any = None
     pull_policy: str | None = None
     eff_user: str
     eff_att: str
@@ -952,6 +980,8 @@ async def run_container_worker(
             if (catalog is not None or not manifest.container.image.startswith("image://"))
             else None
         )
+        if eff_ct_check is not None:
+            eff_img_manifest = eff_ct_check.image_manifest
         img_policy_uri, img_origin, img_src_kind, img_mirrors = _verify_resolved_image_matches_runtime(
             eff_resolved,
             eff_ct_check,
@@ -1061,6 +1091,7 @@ async def run_container_worker(
                 mode=clean_mode,
                 secrets_manager=eff_sm,
             )
+            eff_img_manifest = img_manifest
             try:
                 ctx.broker.record(ctx, img_grant, purpose="container_image")
                 custom_v = (
@@ -1222,29 +1253,37 @@ async def run_container_worker(
                 cand_id = str(direct_info.get("Id") or "").strip()
                 if _SHA256_IMAGE_ID_RE.fullmatch(cand_id):
                     direct_img_id = cand_id
-        if direct_img_id is not None:
-            inv_facts = await asyncio.to_thread(
-                collect_docker_inventory_facts,
-                direct_img_id,
-                user=eff_user,
-                mode=clean_mode,
-                docker_bin=probe.binary,
-            )
+        if direct_img_id is not None or clean_mode == "lenient":
+            if direct_img_id is not None:
+                inv_facts = await asyncio.to_thread(
+                    collect_docker_inventory_facts,
+                    direct_img_id,
+                    user=eff_user,
+                    mode=clean_mode,
+                    docker_bin=probe.binary,
+                )
+            else:
+                inv_facts = {
+                    "os": "linux",
+                    "arch": "",
+                    "interpreters": {},
+                    "packages": [],
+                    "path_executables": [],
+                }
             direct_tools_manifest: dict[str, Any] | None = None
             run_tools_dir = getattr(run, "tools_dir", None)
             if run_tools_dir is not None:
-                m_path = run_tools_dir / "manifest.sha256.json"
-                if m_path.is_file() and not m_path.is_symlink():
+                m_bytes = _read_regular_file_nofollow(run_tools_dir / "manifest.sha256.json")
+                if m_bytes is not None:
                     import hashlib as _hashlib
                     import json as _json
 
-                    m_bytes = m_path.read_bytes()
                     m_sha = _hashlib.sha256(m_bytes).hexdigest()
-                    idx_p = run_tools_dir / "index.json"
+                    idx_bytes = _read_regular_file_nofollow(run_tools_dir / "index.json")
                     srvs: list[str] = []
-                    if idx_p.is_file() and not idx_p.is_symlink():
-                        with contextlib.suppress(ValueError, OSError):
-                            idx_doc = _json.loads(idx_p.read_text(encoding="utf-8"))
+                    if idx_bytes is not None:
+                        with contextlib.suppress(ValueError, UnicodeDecodeError):
+                            idx_doc = _json.loads(idx_bytes.decode("utf-8"))
                             srvs = sorted(
                                 {
                                     str(s.get("server") or "").strip()
@@ -1253,7 +1292,7 @@ async def run_container_worker(
                                 }
                             )
                     wrappers_list: list[str] = []
-                    with contextlib.suppress(ValueError, OSError):
+                    with contextlib.suppress(ValueError, UnicodeDecodeError):
                         m_doc = _json.loads(m_bytes.decode("utf-8"))
                         if isinstance(m_doc, dict):
                             wrappers_list = sorted(
@@ -1277,6 +1316,7 @@ async def run_container_worker(
                     uri=eff_uri,
                     digest=eff_dig,
                     image_id=direct_img_id,
+                    image_manifest=eff_img_manifest,
                 ),
                 code_pkg=code_pkg_inventory_section(manifest),
                 tools_manifest=direct_tools_manifest,

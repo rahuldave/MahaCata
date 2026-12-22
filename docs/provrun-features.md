@@ -484,7 +484,7 @@ When an agent uses `tool_mode="code"` (or `"hybrid"`) under a profile with `exec
 
 Two runnable examples under `examples/code_mode/` show both patterns offline:
 
-1. **Multi-query SQL composition (`examples/code_mode/sql_composition.py`)** runs two SQL MCP queries inside one sandboxed Python turn, filters 600 rows to the top 5 `us-east` customers in Python, and returns only a 5-line summary:
+1. **Multi-query SQL composition (`examples/code_mode/sql_composition.py`)** runs two SQL MCP queries inside one sandboxed Python turn, filters 600 rows to the top 5 `us-east` customers in Python, and returns only a 6-line summary:
 
 ```text
 $ uv run python examples/code_mode/sql_composition.py

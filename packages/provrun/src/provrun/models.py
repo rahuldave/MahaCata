@@ -544,7 +544,11 @@ def _write_manifest_bytes(catalog: Catalog, folder_uri: str, file_uri: str, raw_
     resolved = catalog.resolve(file_uri).physical
     store = catalog.stores.get(resolved.scheme)
     fs = catalog.fs(register=False)
-    if store is not None and bool(getattr(store, "supports_commits", False)):
+    if (
+        store is not None
+        and callable(getattr(store, "commit", None))
+        and bool(getattr(store, "supports_commits", False))
+    ):
         with fs.transaction(commit_folder=folder_uri, message=message) as txn:
             with fs.open(file_uri, "wb") as fh:
                 fh.write(raw_bytes)

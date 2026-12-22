@@ -205,7 +205,10 @@ def _safe_save_payload(raw_path: str, payload_bytes: bytes, *, env: Mapping[str,
             try:
                 nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
-                os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
                 nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
             except OSError as exc:
                 raise ProvrunError(f"cannot traverse --save directory {seg!r} safely: {exc}") from None
@@ -689,7 +692,10 @@ def _safe_save(raw_path, payload_bytes):
             try:
                 nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
             except FileNotFoundError:
-                os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                try:
+                    os.mkdir(seg, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
                 nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
             os.close(cur_fd)
             cur_fd = nxt_fd
@@ -1350,6 +1356,35 @@ def stage_tools_bin(
     return target
 
 
+def _rmtree_nofollow(parent_fd: int, name: str) -> None:
+    """Recursively remove a subdirectory under ``parent_fd`` without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    sub_fd = os.open(name, flags, dir_fd=parent_fd)
+    try:
+        os.fchmod(sub_fd, 0o700)
+        for child in os.listdir(sub_fd):
+            st = os.lstat(child, dir_fd=sub_fd)
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                _rmtree_nofollow(sub_fd, child)
+            else:
+                os.unlink(child, dir_fd=sub_fd)
+    finally:
+        os.close(sub_fd)
+    os.rmdir(name, dir_fd=parent_fd)
+
+
+def _prune_dir_nofollow(dir_fd: int, keep_names: set[str]) -> None:
+    """Remove any entries under ``dir_fd`` not present in ``keep_names`` without following symlinks."""
+    for entry in os.listdir(dir_fd):
+        if entry in keep_names:
+            continue
+        st = os.lstat(entry, dir_fd=dir_fd)
+        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+            _rmtree_nofollow(dir_fd, entry)
+        else:
+            os.unlink(entry, dir_fd=dir_fd)
+
+
 def stage_tools_root(
     dest_dir: Path,  # Host directory to populate read-only for /tools mount
     *,
@@ -1435,6 +1470,7 @@ def stage_tools_root(
             tool_groups.setdefault((s_fold, t_fold), set()).add(entry)
             valid_entries.append(entry)
 
+        expected_srv_entries: dict[str, set[str]] = {}
         for s_name, s_uri, t_name in sorted(set(valid_entries)):
             s_fold = _fold_slug(s_name)
             t_fold = _fold_slug(t_name)
@@ -1444,6 +1480,7 @@ def stage_tools_root(
                 continue
             if s_name not in srv_fds:
                 srv_fds[s_name] = _mkdir_open_nofollow(bin_fd, s_name)
+                expected_srv_entries[s_name] = set()
             wrapper_src = (
                 f"{shebang}\n"
                 '"""ANSI-style MCP tool wrapper delegating to /tools/bin/mcp-call."""\n'
@@ -1456,10 +1493,28 @@ def stage_tools_root(
             ).encode("utf-8")
             rel = f"bin/{s_name}/{t_name}"
             manifest_map[rel] = _write_file_nofollow(srv_fds[s_name], t_name, wrapper_src, 0o555)
+            expected_srv_entries[s_name].add(t_name)
             wrappers_created.append(f"{s_name}/{t_name}")
 
         manifest_bytes = (json.dumps(dict(sorted(manifest_map.items())), indent=2) + "\n").encode("utf-8")
         manifest_sha256 = _write_file_nofollow(root_fd, "manifest.sha256.json", manifest_bytes, 0o444)
+
+        # Prune any stale wrappers, server dirs, or stray files when re-staging into an existing tools dir.
+        for s_name, s_fd in srv_fds.items():
+            _prune_dir_nofollow(s_fd, expected_srv_entries[s_name])
+        _prune_dir_nofollow(
+            bin_fd,
+            {
+                RELAY_EXEC_BIN_NAME,
+                PID1_WAIT_BIN_NAME,
+                TURN_EXEC_BIN_NAME,
+                MCP_CALL_BIN_NAME,
+                LLM_QUERY_BIN_NAME,
+                *srv_fds.keys(),
+            },
+        )
+        _prune_dir_nofollow(py_fd, {"provrun_tools.py"})
+        _prune_dir_nofollow(root_fd, {"index.json", "bin", "py", "manifest.sha256.json"})
 
         # Freeze directories read-only bottom-up.
         for s_fd in srv_fds.values():

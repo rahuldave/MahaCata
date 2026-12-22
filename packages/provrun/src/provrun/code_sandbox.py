@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import math
 import os
 import re
 import secrets
@@ -139,22 +140,58 @@ class CodeRunner(Protocol):
         ...
 
 
+def _configured_broker_max_response_bytes() -> str | None:
+    """Return host PROVRUN_BROKER_MAX_RESPONSE_BYTES when set to a positive integer above the 4 MiB default."""
+    raw = os.environ.get("PROVRUN_BROKER_MAX_RESPONSE_BYTES", "").strip()
+    if not raw:
+        return None
+    try:
+        val = int(raw)
+    except ValueError:
+        return None
+    return str(val) if val > 0 else None
+
+
 def _count_lines(text: str) -> int:
     """Return the line count of text (0 for empty string)."""
     return len(text.splitlines()) if text else 0
 
 
-def _head_tail_preview(text: str, budget_chars: int) -> str:
-    """Return a bounded head+tail slice of text fitting within budget_chars."""
-    if len(text) <= budget_chars:
+def _slice_utf8_prefix(text: str, max_bytes: int) -> str:
+    """Return the longest UTF-8 prefix of text whose encoded size is <= max_bytes."""
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
         return text
-    if budget_chars < 64:
-        return text[:budget_chars]
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _slice_utf8_suffix(text: str, max_bytes: int) -> str:
+    """Return the longest UTF-8 suffix of text whose encoded size is <= max_bytes."""
+    if max_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[-max_bytes:].decode("utf-8", errors="ignore")
+
+
+def _head_tail_preview(text: str, budget_bytes: int) -> str:
+    """Return a bounded head+tail slice of text strictly fitting within budget_bytes UTF-8 bytes."""
+    if budget_bytes <= 0 or not text:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= budget_bytes:
+        return text
     marker = "\n... [truncated; read full file in /scratch/turns] ...\n"
-    avail = max(16, budget_chars - len(marker))
-    head_len = avail // 2
-    tail_len = avail - head_len
-    return f"{text[:head_len]}{marker}{text[-tail_len:]}"
+    marker_bytes = len(marker.encode("utf-8"))
+    if budget_bytes < marker_bytes + 16:
+        return _slice_utf8_prefix(text, budget_bytes)
+    avail = budget_bytes - marker_bytes
+    head_bytes = avail // 2
+    tail_bytes = avail - head_bytes
+    return f"{_slice_utf8_prefix(text, head_bytes)}{marker}{_slice_utf8_suffix(text, tail_bytes)}"
 
 
 def format_inline_turn_output(
@@ -185,7 +222,9 @@ def format_inline_turn_output(
             sections.append(f"--- stdout ---\n{stdout}")
         if stderr:
             sections.append(f"--- stderr ---\n{stderr}")
-        return "\n".join(sections), False
+        full_text = "\n".join(sections)
+        if len(full_text.encode("utf-8")) <= inline_cap_bytes or not (stdout or stderr):
+            return full_text, False
 
     stdout_lines = _count_lines(stdout)
     stderr_lines = _count_lines(stderr)
@@ -195,17 +234,30 @@ def format_inline_turn_output(
         f"stderr: {stderr_bytes} bytes ({stderr_lines} lines)" + (f" -> {stderr_path}" if stderr_path else ""),
     ]
     meta_block = "\n".join(meta_lines)
-    rem_budget = max(256, inline_cap_bytes - len(meta_block.encode("utf-8")) - 48)
+    meta_bytes = len(meta_block.encode("utf-8"))
     sections = [meta_block]
     if stdout and stderr:
-        out_budget = (rem_budget * 2) // 3
-        err_budget = rem_budget - out_budget
-        sections.append(f"--- stdout preview ---\n{_head_tail_preview(stdout, out_budget)}")
-        sections.append(f"--- stderr preview ---\n{_head_tail_preview(stderr, err_budget)}")
+        labels_bytes = len("\n--- stdout preview ---\n".encode("utf-8")) + len(
+            "\n--- stderr preview ---\n".encode("utf-8")
+        )
+        rem_budget = max(0, inline_cap_bytes - meta_bytes - labels_bytes)
+        if rem_budget > 0:
+            out_budget = (rem_budget * 2) // 3
+            err_budget = rem_budget - out_budget
+            if out_budget > 0:
+                sections.append(f"--- stdout preview ---\n{_head_tail_preview(stdout, out_budget)}")
+            if err_budget > 0:
+                sections.append(f"--- stderr preview ---\n{_head_tail_preview(stderr, err_budget)}")
     elif stdout:
-        sections.append(f"--- stdout preview ---\n{_head_tail_preview(stdout, rem_budget)}")
+        label_bytes = len("\n--- stdout preview ---\n".encode("utf-8"))
+        rem_budget = max(0, inline_cap_bytes - meta_bytes - label_bytes)
+        if rem_budget > 0:
+            sections.append(f"--- stdout preview ---\n{_head_tail_preview(stdout, rem_budget)}")
     elif stderr:
-        sections.append(f"--- stderr preview ---\n{_head_tail_preview(stderr, rem_budget)}")
+        label_bytes = len("\n--- stderr preview ---\n".encode("utf-8"))
+        rem_budget = max(0, inline_cap_bytes - meta_bytes - label_bytes)
+        if rem_budget > 0:
+            sections.append(f"--- stderr preview ---\n{_head_tail_preview(stderr, rem_budget)}")
     return "\n".join(sections), True
 
 
@@ -477,6 +529,7 @@ class CodeSandboxSession:
         self._closed = False
         self._aborted = False
         self._turn_counter = 0
+        self._used_turn_ids: set[str] = set()
 
         self._turns_parent_tmp: tempfile.TemporaryDirectory[str] | None = None
         self._turns_dir: Path | None = None
@@ -624,12 +677,20 @@ class CodeSandboxSession:
                 _force_remove_container(docker_bin, c_name)
             with self._state_lock:
                 self._pending_containers.discard(c_name)
+                was_closed_exc = self._closed
+            if was_closed_exc and inet_name is not None:
+                with contextlib.suppress(Exception):
+                    _remove_internal_network(docker_bin, inet_name)
             raise
         if proc.returncode != 0:
             with contextlib.suppress(Exception):
                 _force_remove_container(docker_bin, c_name)
             with self._state_lock:
                 self._pending_containers.discard(c_name)
+                was_closed_rc = self._closed
+            if was_closed_rc and inet_name is not None:
+                with contextlib.suppress(Exception):
+                    _remove_internal_network(docker_bin, inet_name)
             err = (proc.stderr or proc.stdout or "").strip()
             raise ProvrunError(f"failed to start Code Mode Docker container {c_name!r}: {err}")
         with self._state_lock:
@@ -756,7 +817,10 @@ class CodeSandboxSession:
                     self._seatbelt_relay = TcpToUdsRelay(self.run.broker_socket_path)
                     self._seatbelt_tcp_port = self._seatbelt_relay.start()
 
-            self._started = True
+            with self._state_lock:
+                if self._closed:
+                    raise ProvrunError("CodeSandboxSession closed during start()")
+                self._started = True
         except BaseException:
             await self.close()
             raise
@@ -798,6 +862,9 @@ class CodeSandboxSession:
             env_map["PROVRUN_PAGED_DIR"] = "/paged"
         if self.run.context_packs_dir is not None:
             env_map["PROVRUN_CONTEXT_PACKS_DIR"] = "/context/packs"
+        fwd_max_resp = _configured_broker_max_response_bytes()
+        if fwd_max_resp is not None:
+            env_map["PROVRUN_BROKER_MAX_RESPONSE_BYTES"] = fwd_max_resp
 
         workdir = "/workspace" if self.run.workspace_dir is not None else "/scratch"
         cmd: list[str] = [self._resolved_docker_bin, "exec", "-w", workdir]
@@ -828,6 +895,8 @@ class CodeSandboxSession:
         assert self._eff_tools_dir is not None
         assert self._turns_dir is not None
         py_bin = (self._venv_dir / "bin" / "python") if self._venv_dir is not None else self._python_executable
+        fwd_max_resp = _configured_broker_max_response_bytes()
+        turn_extra_env = {"PROVRUN_BROKER_MAX_RESPONSE_BYTES": fwd_max_resp} if fwd_max_resp is not None else None
         if self.runtime_kind == "bwrap":
             assert self._resolved_bwrap_bin is not None
             tools_bin = f"{self.run.agent_tools_dir.rstrip('/')}/bin"
@@ -856,6 +925,7 @@ class CodeSandboxSession:
                 execution_id=self.run.execution_id,
                 enable_loopback_relay=bool(self.run.broker_socket_path is not None and not self.run.broker_url),
                 venv_dir=self._venv_dir,
+                extra_env=turn_extra_env,
                 bwrap_bin=self._resolved_bwrap_bin,
                 python_executable=self._python_executable,
             )
@@ -899,13 +969,14 @@ class CodeSandboxSession:
             wrap_with_relay_exec=False,
             execution_id=self.run.execution_id,
             venv_dir=self._venv_dir,
+            extra_env=turn_extra_env,
             sandbox_exec_bin=self._resolved_sandbox_exec_bin,
             python_executable=self._python_executable,
         )
 
     async def execute(
         self,
-        turn_id: str,  # Unique turn identifier (for example "turn_1")
+        turn_id: str | None,  # Unique turn identifier (for example "turn_1"), or None to auto-allocate under lock
         code: str,  # Source code to run inside the sandbox
         lang: str = "python",  # Script language ("python" or "bash")
         *,
@@ -914,9 +985,11 @@ class CodeSandboxSession:
         """Execute one turn sequentially under the session lock with host-authoritative turn attribution."""
         if not self._started or self._closed or self._aborted:
             raise ProvrunError("CodeSandboxSession must be started and open before execute()")
-        clean_turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
-        if not _TURN_ID_RE.fullmatch(clean_turn_id):
-            raise RunSettingError(f"invalid code turn_id {turn_id!r}")
+        explicit_turn_id: str | None = None
+        if turn_id is not None:
+            explicit_turn_id = turn_id.strip() if isinstance(turn_id, str) else ""
+            if not _TURN_ID_RE.fullmatch(explicit_turn_id):
+                raise RunSettingError(f"invalid code turn_id {turn_id!r}")
         clean_lang = lang.strip().lower() if isinstance(lang, str) else ""
         if clean_lang not in VALID_CODE_LANGS:
             raise RunSettingError(f"unsupported code language {lang!r}; allowed: {list(VALID_CODE_LANGS)}")
@@ -925,8 +998,13 @@ class CodeSandboxSession:
 
         eff_timeout = self.default_timeout_s
         if timeout_s is not None:
-            if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
-                raise RunSettingError(f"timeout_s must be a positive number, got {timeout_s!r}")
+            if (
+                isinstance(timeout_s, bool)
+                or not isinstance(timeout_s, (int, float))
+                or not math.isfinite(timeout_s)
+                or timeout_s <= 0
+            ):
+                raise RunSettingError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
             eff_timeout = min(float(timeout_s), self.default_timeout_s)
 
         async with self._lock:
@@ -934,6 +1012,10 @@ class CodeSandboxSession:
                 raise ProvrunError("CodeSandboxSession must be started and open before execute()")
             if self._turn_counter >= self.max_turns:
                 raise ProvrunError(f"Code Mode turn limit ({self.max_turns}) exceeded")
+            clean_turn_id = explicit_turn_id if explicit_turn_id is not None else f"turn_{self._turn_counter + 1}"
+            if clean_turn_id in self._used_turn_ids:
+                raise RunSettingError(f"duplicate code turn_id {clean_turn_id!r}")
+            self._used_turn_ids.add(clean_turn_id)
             self._turn_counter += 1
             turn_index = self._turn_counter
             ext = "py" if clean_lang == "python" else "sh"
@@ -990,7 +1072,8 @@ class CodeSandboxSession:
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=eff_timeout + _HOST_TIMEOUT_GRACE_S)
                     exit_code = int(proc.returncode if proc.returncode is not None else -1)
-                    if exit_code == 124:
+                    elapsed_s = time.monotonic() - started_t
+                    if exit_code == 124 and elapsed_s >= max(0.0, eff_timeout - 0.15):
                         timed_out = True
                 except asyncio.TimeoutError:
                     timed_out = True
@@ -1023,6 +1106,9 @@ class CodeSandboxSession:
                             await asyncio.to_thread(_force_remove_container, self._resolved_docker_bin, cname_abort)
                     raise
                 finally:
+                    if self.runtime_kind == "sandbox_exec" and getattr(proc, "pid", None) is not None:
+                        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                            os.killpg(proc.pid, signal.SIGKILL)
                     if not aborted:
                         try:
                             (
@@ -1033,8 +1119,14 @@ class CodeSandboxSession:
                         except asyncio.TimeoutError:  # pragma: no cover - stuck pipe guard
                             out_task.cancel()
                             err_task.cancel()
-                            with contextlib.suppress(Exception):
+                            with contextlib.suppress(BaseException):
                                 await asyncio.gather(out_task, err_task, return_exceptions=True)
+                        except BaseException:
+                            out_task.cancel()
+                            err_task.cancel()
+                            with contextlib.suppress(BaseException):
+                                await asyncio.gather(out_task, err_task, return_exceptions=True)
+                            raise
 
                 # Out-of-band Docker PID sweep: expect strictly 1 PID (provrun-pid1-wait).
                 # Recycle on timeout, abnormal kill, or any residual process (for example setsid escape).
@@ -1042,7 +1134,7 @@ class CodeSandboxSession:
                     pid_count = await asyncio.to_thread(
                         _docker_top_pid_count, self._resolved_docker_bin, self._container_name
                     )
-                    need_recycle = timed_out or pid_count is None or pid_count != 1
+                    need_recycle = timed_out or exit_code < 0 or exit_code >= 128 or pid_count is None or pid_count != 1
                     if need_recycle:
                         if pid_count is not None and pid_count > 1:
                             warnings_list.append(

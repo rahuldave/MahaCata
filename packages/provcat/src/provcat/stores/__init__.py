@@ -28,6 +28,7 @@ pointed at, and offline mode reads only the cache.
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -99,6 +100,26 @@ class Store(ABC):
     is_local_file: bool = False
     # Host environment variables a trusted worker needs to reach this driver.
     worker_env_keys: tuple[str, ...] = ()
+
+    @classmethod
+    def worker_env_keys_for_options(
+        cls,
+        options: Mapping[str, Any] | None = None,  # Optional store config mapping for dynamic env key options
+    ) -> tuple[str, ...]:  # Host env var names needed by a worker for this driver and options
+        """Return host env var names needed by a worker for this driver and its configured options."""
+        del options
+        return cls.worker_env_keys
+
+    @staticmethod
+    def _clean_env_keys(names: list[Any]) -> tuple[str, ...]:
+        """Filter candidate env var names to valid POSIX identifiers while preserving order."""
+        out: list[str] = []
+        for item in names:
+            if isinstance(item, str):
+                clean = item.strip()
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", clean):
+                    out.append(clean)
+        return tuple(dict.fromkeys(out))
 
     def __init__(
         self,

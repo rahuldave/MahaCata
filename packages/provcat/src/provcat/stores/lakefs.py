@@ -66,7 +66,12 @@ class LakefsStore(S3Store):
 
     driver = "lakefs"
     refs_in_path = True  # lakefs://repo/REF/path takes a branch, a tag or a commit
-    worker_env_keys = ("LAKEFS_ACCESS_KEY_ID", "LAKEFS_SECRET_ACCESS_KEY", "LAKEFS_ENDPOINT")
+    worker_env_keys = (
+        *S3Store.worker_env_keys,
+        "LAKEFS_ACCESS_KEY_ID",
+        "LAKEFS_SECRET_ACCESS_KEY",
+        "LAKEFS_ENDPOINT",
+    )
 
     def option_types(self):
         """Return the configuration options accepted by LakefsStore."""
