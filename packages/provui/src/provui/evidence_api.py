@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
+import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -30,7 +33,7 @@ from provevi import (
     shown_at,
     verify_run,
 )
-from provevi.events import sha256_bytes
+from provevi.events import canonical as _canonical, sha256_bytes
 from provevi.mlflow_copy import copy_run
 from provevi.telemetry import normal_endpoint
 from provrun.access import Grant
@@ -60,6 +63,8 @@ __all__ = ["evidence_api_router"]
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_ASCII_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 _LEVEL_ORDER = {lvl: idx for idx, lvl in enumerate(LEVELS)}
+_MAX_RUNTIME_INVENTORY_BYTES = 2 * 1024 * 1024
+_MAX_RUNTIME_INVENTORY_DEPTH = 32
 
 
 class VerifyEvidencePayload(BaseModel):
@@ -582,6 +587,482 @@ def _extract_telemetry_governance(
     }
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard JSON float constants such as NaN and Infinity."""
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_float(raw: str) -> float:
+    """Parse a JSON float strictly, rejecting overflowing literals such as 1e309."""
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"non-finite JSON float {raw!r}")
+    return val
+
+
+def _has_lone_surrogate(text: str) -> bool:
+    """Return True when text contains any lone UTF-16 surrogate code point."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def _check_json_tree(obj: Any, *, max_depth: int = _MAX_RUNTIME_INVENTORY_DEPTH) -> str | None:
+    """Iteratively verify nesting depth and reject lone UTF-16 surrogates in dict keys or strings."""
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            return "runtime inventory payload exceeds maximum nesting depth"
+        if isinstance(cur, dict):
+            for k, val in cur.items():
+                if isinstance(k, str) and _has_lone_surrogate(k):
+                    return "runtime inventory payload contains invalid UTF-8 surrogate characters"
+                if isinstance(val, str):
+                    if _has_lone_surrogate(val):
+                        return "runtime inventory payload contains invalid UTF-8 surrogate characters"
+                elif isinstance(val, (dict, list)):
+                    stack.append((val, depth + 1))
+        elif isinstance(cur, list):
+            for val in cur:
+                if isinstance(val, str):
+                    if _has_lone_surrogate(val):
+                        return "runtime inventory payload contains invalid UTF-8 surrogate characters"
+                elif isinstance(val, (dict, list)):
+                    stack.append((val, depth + 1))
+    return None
+
+
+def _read_bounded_local_payload(path: Path, max_bytes: int) -> tuple[bytes | None, bool]:
+    """Read a regular non-symlink local payload file up to max_bytes without over-buffering."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, False
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise HTTPException(
+            status_code=400, detail=f"local payload {path.name} failed integrity check: {reason}"
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise HTTPException(status_code=400, detail=f"local payload {path.name} is not a regular file")
+        if st.st_size > max_bytes:
+            os.close(fd)
+            return None, True
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as f:
+        chunk = f.read(max_bytes + 1)
+    if len(chunk) > max_bytes:
+        return None, True
+    return chunk, False
+
+
+def _read_bounded_bundle_file(
+    catalog: Any, pinned_bundle: str, rel_path: str, max_bytes: int
+) -> tuple[bytes | None, bool]:
+    """Read one file from a pinned catalog bundle up to max_bytes without over-buffering."""
+    from provcat import NotFound, ProvcatError, parse
+
+    clean = rel_path.strip().lstrip("/")
+    parts = clean.split("/")
+    try:
+        target = parse(pinned_bundle)
+        if target.selector is None:
+            return None, False
+        for seg in parts:
+            target = target.child(seg)
+        fs = catalog.fs(register=False)
+        with fs.open(str(target), "rb") as f:
+            chunk = f.read(max_bytes + 1)
+    except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError):
+        return None, False
+    if len(chunk) > max_bytes:
+        return None, True
+    return chunk, False
+
+
+def _safe_payload_bytes_bounded(
+    store: QueryableEvidenceStore,
+    run_id: str,
+    sha256: str,
+    *,
+    max_bytes: int,
+    catalog: Any = None,
+    runs_root: Path | None = None,
+) -> tuple[bytes | None, bool]:
+    """Read and SHA-256 verify one payload up to max_bytes before buffering, returning (bytes, too_large)."""
+    if _has_symlinked_local_payload(store, run_id, sha256, runs_root=runs_root):
+        raise HTTPException(status_code=400, detail=f"local payload {sha256} failed integrity check (symlink)")
+    run_folder = _safe_run_folder(store, run_id, runs_root=runs_root)
+    if run_folder is not None:
+        raw, too_large = _read_bounded_local_payload(run_folder / "evidence" / "payloads" / sha256, max_bytes)
+        if too_large:
+            return None, True
+        if raw is not None:
+            if sha256_bytes(raw) != sha256:
+                raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
+            return raw, False
+    row = store.run(run_id)
+    pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
+    if isinstance(pinned, str) and pinned and catalog is not None:
+        raw, too_large = _read_bounded_bundle_file(catalog, pinned, f"evidence/payloads/{sha256}", max_bytes)
+        if too_large:
+            return None, True
+        if raw is not None:
+            if sha256_bytes(raw) != sha256:
+                raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
+            return raw, False
+    return None, False
+
+
+def _validate_runtime_inventory_doc(doc: dict[str, Any]) -> str | None:
+    """Validate schema-v1 runtime_inventory.json structure so malformed payloads fail inline."""
+    if not isinstance(doc.get("runtime_kind"), str) or not doc["runtime_kind"].strip():
+        return "runtime inventory missing valid runtime_kind string"
+    for str_key in ("os", "arch"):
+        if not isinstance(doc.get(str_key), str):
+            return f"runtime inventory {str_key!r} must be a string"
+    interpreters = doc.get("interpreters")
+    if not isinstance(interpreters, dict) or any(
+        not isinstance(k, str) or (v is not None and not isinstance(v, str)) for k, v in interpreters.items()
+    ):
+        return "runtime inventory 'interpreters' must map strings to string or null"
+    packages = doc.get("packages")
+    if not isinstance(packages, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("ecosystem"), str)
+        or not isinstance(item.get("name"), str)
+        or not isinstance(item.get("version"), str)
+        for item in packages
+    ):
+        return "runtime inventory 'packages' must be a list of {ecosystem, name, version} objects"
+    exes = doc.get("path_executables")
+    if not isinstance(exes, list) or any(not isinstance(item, str) for item in exes):
+        return "runtime inventory 'path_executables' must be a list of strings"
+    img = doc.get("image")
+    if img is not None:
+        if not isinstance(img, dict):
+            return "runtime inventory 'image' must be an object or null"
+        for k in ("uri", "digest", "image_id"):
+            if img.get(k) is not None and not isinstance(img.get(k), str):
+                return f"runtime inventory image.{k} must be a string or null"
+        lineage = img.get("lineage")
+        if lineage is not None:
+            if not isinstance(lineage, dict) or any(
+                not isinstance(k, str) or (v is not None and not isinstance(v, str)) for k, v in lineage.items()
+            ):
+                return "runtime inventory image.lineage must map strings to string or null"
+    cp = doc.get("code_pkg")
+    if cp is not None:
+        if not isinstance(cp, dict):
+            return "runtime inventory 'code_pkg' must be an object or null"
+        for k in ("uri", "sha256", "lockfile"):
+            if cp.get(k) is not None and not isinstance(cp.get(k), str):
+                return f"runtime inventory code_pkg.{k} must be a string or null"
+    tm = doc.get("tools_manifest")
+    if tm is not None and not isinstance(tm, dict):
+        return "runtime inventory 'tools_manifest' must be an object or null"
+    return None
+
+
+def _extract_runtime_inventory(
+    events: list[EvidenceEvent],
+    *,
+    store: QueryableEvidenceStore,
+    run_id: str,
+    pinned_bundle: str | None,
+    has_bodies: bool,
+    request: Request,
+    principal: Principal,
+    runs_root: Path | None,
+) -> dict[str, Any] | None:
+    """Resolve the verified runtime_inventory.json attached to sandbox_started, gated on evidence.bodies."""
+    inv_event: EvidenceEvent | None = None
+    inv_sha = ""
+    for ev in events:
+        if ev.type != "sandbox_started":
+            continue
+        raw_sha = ev.data.get("runtime_inventory_sha256")
+        if isinstance(raw_sha, str) and _SHA256_RE.fullmatch(raw_sha):
+            inv_event = ev
+            inv_sha = raw_sha
+    if inv_event is None:
+        return None
+
+    raw_payload_sha = inv_event.payload if isinstance(inv_event.payload, str) else ""
+    payload_sha = raw_payload_sha if _SHA256_RE.fullmatch(raw_payload_sha) else inv_sha
+
+    if not has_bodies:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": True,
+            "inventory": None,
+            "error": None,
+        }
+
+    raw_bytes: bytes | None = None
+    too_large = False
+    try:
+        raw_bytes, too_large = _safe_payload_bytes_bounded(
+            store,
+            run_id,
+            payload_sha,
+            max_bytes=_MAX_RUNTIME_INVENTORY_BYTES,
+            catalog=None,
+            runs_root=runs_root,
+        )
+        if raw_bytes is None and not too_large and isinstance(pinned_bundle, str) and pinned_bundle.strip():
+            cat_opt = _open_bundle_catalog(
+                request,
+                principal,
+                pinned_bundle,
+                rel_paths=(f"evidence/payloads/{payload_sha}",),
+                raise_on_deny=False,
+            )
+            if cat_opt is not None:
+                raw_bytes, too_large = _safe_payload_bytes_bounded(
+                    store,
+                    run_id,
+                    payload_sha,
+                    max_bytes=_MAX_RUNTIME_INVENTORY_BYTES,
+                    catalog=cat_opt,
+                    runs_root=runs_root,
+                )
+    except HTTPException as exc:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": str(exc.detail),
+        }
+
+    if too_large:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": "runtime inventory payload exceeds size limit",
+        }
+    if raw_bytes is None:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": "runtime inventory payload is unavailable",
+        }
+    try:
+        parsed = json.loads(
+            raw_bytes.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": "runtime inventory payload is not valid JSON",
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": "runtime inventory payload must be a JSON object",
+        }
+    tree_err = _check_json_tree(parsed)
+    if tree_err is not None:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": tree_err,
+        }
+    if sha256_bytes(_canonical(parsed).encode("utf-8")) != inv_sha:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": "runtime inventory SHA-256 mismatch",
+        }
+    schema_err = _validate_runtime_inventory_doc(parsed)
+    if schema_err is not None:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": schema_err,
+        }
+    return {
+        "seq": inv_event.seq,
+        "time": inv_event.time,
+        "sha256": inv_sha,
+        "payload_sha256": payload_sha,
+        "available": True,
+        "redacted": False,
+        "inventory": parsed,
+        "error": None,
+    }
+
+
+def _extract_code_turns(
+    events: list[EvidenceEvent],
+    *,
+    has_bodies: bool,
+) -> list[dict[str, Any]]:
+    """Group code_executed turns with their host-observed MCP and LLM calls by exact code_turn_id."""
+    linked_by_turn: dict[str, list[dict[str, Any]]] = {}
+    for ev in events:
+        if ev.type not in ("tool_called", "model_called") or ev.confidence != "observed":
+            continue
+        safe = shown_at(ev, "usage")
+        safe_data = safe.get("data", {}) if safe else {}
+        raw_tid = ev.data.get("code_turn_id") if has_bodies else safe_data.get("code_turn_id")
+        if not isinstance(raw_tid, str) or not raw_tid or not raw_tid.strip():
+            continue
+        linked_by_turn.setdefault(raw_tid, []).append(
+            {
+                "seq": ev.seq,
+                "time": ev.time,
+                "type": ev.type,
+                "confidence": ev.confidence,
+                "component": ev.component if has_bodies else (safe.get("component") if safe else None),
+                "code_turn_id": raw_tid,
+                "payload": ev.payload,
+                "data": dict(ev.data) if has_bodies else dict(safe_data),
+            }
+        )
+
+    turns: list[dict[str, Any]] = []
+    consumed_seqs_by_turn: dict[str, set[int]] = {}
+    last_turn_seq_by_id: dict[str, int] = {}
+    for ev in events:
+        if ev.type != "code_executed":
+            continue
+        safe = shown_at(ev, "usage")
+        safe_data = safe.get("data", {}) if safe else {}
+        raw_tid = ev.data.get("code_turn_id") if has_bodies else safe_data.get("code_turn_id")
+        tid = raw_tid if isinstance(raw_tid, str) and raw_tid and raw_tid.strip() else None
+        matched_calls: list[dict[str, Any]] = []
+        if tid is not None:
+            prev_seq = last_turn_seq_by_id.get(tid, -1)
+            consumed = consumed_seqs_by_turn.setdefault(tid, set())
+            for call in linked_by_turn.get(tid, ()):
+                cseq = int(call["seq"])
+                if cseq not in consumed and prev_seq < cseq <= ev.seq:
+                    matched_calls.append(call)
+                    consumed.add(cseq)
+            last_turn_seq_by_id[tid] = ev.seq
+        raw_warnings = ev.data.get("warnings") if has_bodies else None
+        warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
+        turns.append(
+            {
+                "seq": ev.seq,
+                "time": ev.time,
+                "orphan": False,
+                "code_turn_id": tid,
+                "turn_index": safe_data.get("turn_index"),
+                "lang": safe_data.get("lang"),
+                "exit_code": safe_data.get("exit_code"),
+                "timed_out": bool(safe_data.get("timed_out", False)),
+                "duration_ms": safe_data.get("duration_ms"),
+                "stdout_bytes": safe_data.get("stdout_bytes"),
+                "stderr_bytes": safe_data.get("stderr_bytes"),
+                "truncated_inline": bool(safe_data.get("truncated_inline", False)),
+                "script_sha256": safe_data.get("script_sha256"),
+                "stdout_sha256": safe_data.get("stdout_sha256"),
+                "stderr_sha256": safe_data.get("stderr_sha256"),
+                "stdout_path": ev.data.get("stdout_path")
+                if has_bodies and isinstance(ev.data.get("stdout_path"), str)
+                else None,
+                "stderr_path": ev.data.get("stderr_path")
+                if has_bodies and isinstance(ev.data.get("stderr_path"), str)
+                else None,
+                "container_recycled": bool(ev.data.get("container_recycled", False)) if has_bodies else False,
+                "warnings": warnings,
+                "payload": ev.payload,
+                "linked_calls": matched_calls,
+            }
+        )
+
+    for tid, calls in linked_by_turn.items():
+        consumed = consumed_seqs_by_turn.get(tid, set())
+        remaining = [call for call in calls if int(call["seq"]) not in consumed]
+        if not remaining:
+            continue
+        turns.append(
+            {
+                "seq": remaining[0]["seq"],
+                "time": remaining[0]["time"],
+                "orphan": True,
+                "code_turn_id": tid,
+                "turn_index": None,
+                "lang": None,
+                "exit_code": None,
+                "timed_out": False,
+                "duration_ms": None,
+                "stdout_bytes": None,
+                "stderr_bytes": None,
+                "truncated_inline": False,
+                "script_sha256": None,
+                "stdout_sha256": None,
+                "stderr_sha256": None,
+                "stdout_path": None,
+                "stderr_path": None,
+                "container_recycled": False,
+                "warnings": [],
+                "payload": None,
+                "linked_calls": remaining,
+            }
+        )
+    turns.sort(key=lambda item: int(item["seq"]))
+    return turns
+
+
 def _collect_child_runs(
     store: QueryableEvidenceStore,
     parent_run_id: str,
@@ -768,6 +1249,17 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
 
             spans, total_duration_ms = build_span_waterfall(parsed_events, has_bodies=has_bodies)
             telemetry = _extract_telemetry_governance(parsed_events, has_bodies=has_bodies)
+            runtime_inventory = _extract_runtime_inventory(
+                parsed_events,
+                store=store,
+                run_id=safe_id,
+                pinned_bundle=row.get("pinned_bundle"),
+                has_bodies=has_bodies,
+                request=request,
+                principal=principal,
+                runs_root=runs_root,
+            )
+            code_turns = _extract_code_turns(parsed_events, has_bodies=has_bodies)
 
         mlflow_uri: str | None = getattr(request.app.state, "mlflow_tracking_uri", None)
         mlflow_level: str = getattr(request.app.state, "mlflow_level", "usage")
@@ -784,6 +1276,8 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             "inputs": enriched_inputs,
             "outputs": outputs_out,
             "telemetry": telemetry,
+            "runtime_inventory": runtime_inventory,
+            "code_turns": code_turns,
             "grant_id": grant.id,
         }
 

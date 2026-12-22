@@ -806,6 +806,90 @@ export interface EvidenceTelemetrySummary {
   problem_events: { seq: number; time: string; component: string; data: Record<string, unknown> }[];
 }
 
+export interface RuntimeInventoryPackage {
+  ecosystem: string;
+  name: string;
+  version: string;
+}
+
+export interface RuntimeInventoryImageSection {
+  uri: string | null;
+  digest: string | null;
+  image_id: string | null;
+  lineage?: {
+    source_code?: string | null;
+    dockerfile?: string | null;
+    lockfile_sha256?: string | null;
+    base_image?: string | null;
+  } | null;
+}
+
+export interface RuntimeInventoryCodePkgSection {
+  uri: string | null;
+  sha256: string | null;
+  lockfile: string | null;
+}
+
+export interface RuntimeInventoryDocument {
+  schema_version: number;
+  runtime_kind: string;
+  image?: RuntimeInventoryImageSection | null;
+  code_pkg?: RuntimeInventoryCodePkgSection | null;
+  os: string;
+  arch: string;
+  interpreters: Record<string, string | null>;
+  packages: RuntimeInventoryPackage[];
+  path_executables: string[];
+  tools_manifest?: Record<string, unknown> | null;
+  scanners?: unknown[];
+}
+
+export interface EvidenceRuntimeInventory {
+  seq: number;
+  time: string;
+  sha256: string;
+  payload_sha256: string;
+  available: boolean;
+  redacted: boolean;
+  inventory: RuntimeInventoryDocument | null;
+  error: string | null;
+}
+
+export interface EvidenceCodeTurnLinkedCall {
+  seq: number;
+  time: string;
+  type: "tool_called" | "model_called";
+  confidence: string;
+  component: string | null;
+  code_turn_id: string;
+  payload: string | null;
+  data: Record<string, unknown>;
+}
+
+export interface EvidenceCodeTurn {
+  seq: number;
+  time: string;
+  orphan: boolean;
+  code_turn_id: string | null;
+  turn_index: number | null;
+  lang: string | null;
+  exit_code: number | null;
+  timed_out: boolean;
+  duration_ms: number | null;
+  stdout_bytes: number | null;
+  stderr_bytes: number | null;
+  truncated_inline: boolean;
+  script_sha256: string | null;
+  stdout_sha256: string | null;
+  stderr_sha256: string | null;
+  stdout_path: string | null;
+  stderr_path: string | null;
+  container_recycled: boolean;
+  warnings: string[];
+  payload: string | null;
+  linked_calls: EvidenceCodeTurnLinkedCall[];
+}
+
 export interface EvidenceWorkspaceResponse {
   run: RunSummary;
   child_runs: RunSummary[];
@@ -819,6 +903,8 @@ export interface EvidenceWorkspaceResponse {
   inputs: EvidenceInputItem[];
   outputs: EvidenceOutputItem[];
   telemetry: EvidenceTelemetrySummary;
+  runtime_inventory?: EvidenceRuntimeInventory | null;
+  code_turns?: EvidenceCodeTurn[];
   grant_id: string;
 }
 
