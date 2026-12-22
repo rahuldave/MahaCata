@@ -318,7 +318,9 @@ class LocalCache(Cache):
 
     def _unchanged(self, p: Path, store: str, key: list[str], meta: dict) -> bool:
         """True if p still holds the bytes that meta describes."""
-        want = meta.get("file") or {}
+        want = meta.get("file")
+        if not isinstance(want, dict):
+            return False
         st = p.stat()
         if st.st_size != want.get("size"):
             return False

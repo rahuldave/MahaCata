@@ -379,6 +379,8 @@ class Catalog:
             lambda r: self._driver(r.physical).issue_presigned_read(
                 r.physical, self.cache, expires_seconds=expires_seconds
             ),
+            presigned=True,
+            expires_seconds=expires_seconds,
         )
 
     def stat(

@@ -320,7 +320,9 @@ class NodeBlobCache(Cache):
             return None
         if version is not None and meta.get("version") != version:
             return None
-        want = meta.get("file") or {}
+        want = meta.get("file")
+        if not isinstance(want, dict):
+            return None
         sha = want.get("sha256")
         size = want.get("size")
         if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
@@ -389,7 +391,7 @@ class NodeBlobCache(Cache):
         except OSError:
             return None
         allowed_roots = (self.root / NODE_META / "folders", self.root / "store")
-        if not any(resolved.is_relative_to(ar) for ar in allowed_roots) or not resolved.is_dir():
+        if not any(resolved != ar and resolved.is_relative_to(ar) for ar in allowed_roots) or not resolved.is_dir():
             return None
         return resolved
 
@@ -631,6 +633,8 @@ class NodeBlobCache(Cache):
         _check_segment(name)
         if kind not in ("file", "folder"):
             raise StoreError(f"unsupported snapshot kind {kind!r}")
+        if not isinstance(expected_digest, str):
+            raise StoreError(f"invalid expected digest {expected_digest!r}")
         clean_digest = expected_digest.strip().lower()
         if not _SHA256_RE.fullmatch(clean_digest):
             raise StoreError(f"invalid expected digest {expected_digest!r}")

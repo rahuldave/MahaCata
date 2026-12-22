@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import stat
 import subprocess
@@ -96,7 +97,7 @@ def test_node_cache_multiprocess_concurrency(tmp_path: Path) -> None:
     """Concurrent processes install shared blobs and versioned folders without errors or corruption."""
     cache_root = tmp_path / "mp-cache"
     tasks = [(str(cache_root), f"payload-{i % 2}", i) for i in range(6)]
-    with ProcessPoolExecutor(max_workers=3) as pool:
+    with ProcessPoolExecutor(max_workers=3, mp_context=multiprocessing.get_context("spawn")) as pool:
         results = list(pool.map(_mp_worker_install, tasks))
     assert len(results) == 6
     assert all(r[1].endswith(":True") for r in results)
@@ -415,3 +416,147 @@ def test_store_credential_provider_validation_s3_whitespace_and_lakefs_pinned_pr
     ex_cat = Catalog.open(str(ex_cfg), cache_root=tmp_path / "ex-cache")
     with pytest.raises(ResolveError, match="domain"):
         ex_cat.resolve("data+table://acme/sales-/dev/fam/tbl")
+
+
+def test_pr5_followups_cache_s3_presign_txn_and_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover PR 5 follow-up minors across node_cache, cache, s3, catalog presign, fs transactions, and provc CLI."""
+    from provcat.cache import LocalCache
+    from provcat.cli import main as provc_main
+    from provcat.hooks import Hooks
+    from provcat.node_cache import NODE_META
+
+    # 1. NodeBlobCache non-dict meta["file"], folder_done root rejection, non-str expected_digest
+    nc = NodeBlobCache(tmp_path / "nc")
+    rec_meta = nc._record("meta", "s", ["a.txt"])
+    nc._write_json(rec_meta, {"store": "s", "key": ["a.txt"], "version": "v1", "file": "corrupt"})
+    assert nc.get("s", ["a.txt"], "v1") is None
+
+    store_root = nc.root / "store"
+    store_root.mkdir(parents=True, exist_ok=True)
+    folders_root = nc.root / NODE_META / "folders"
+    folders_root.mkdir(parents=True, exist_ok=True)
+    for bad_root in (store_root, folders_root):
+        nc._write_json(
+            nc._record("done", "s", ["dir"]), {"store": "s", "key": ["dir"], "version": "v1", "path": str(bad_root)}
+        )
+        assert nc.folder_done("s", ["dir"], "v1") is None
+
+    with pytest.raises(StoreError, match="invalid expected digest"):
+        nc.materialize_from_blobs("snap", "file", 123, [])  # type: ignore[arg-type]
+
+    # 2. LocalCache._unchanged guards non-dict meta["file"]
+    lc = LocalCache(tmp_path / "lc")
+    probe = tmp_path / "probe.txt"
+    probe.write_text("hi", encoding="utf-8")
+    assert lc._unchanged(probe, "s", ["a.txt"], {"version": "v1", "file": ["not-a-dict"]}) is False
+
+    # 3. S3Store strips whitespace-only region before fallback in _make_client and _session
+    seen_regions: list[str] = []
+
+    class _FakeSession:
+        region_name = "eu-west-1"
+
+        def client(self, _svc: str, **kw: Any) -> Any:
+            seen_regions.append(kw["region_name"])
+            return object()
+
+    s3_ws = S3Store("s3", {"region": "   "})
+    monkeypatch.setattr(s3_ws, "_session", lambda: _FakeSession())
+    s3_ws._make_client()
+    assert seen_regions == ["eu-west-1"]
+
+    s3_cred = S3Store(
+        "s3",
+        {"region": "   "},
+        credential_provider=lambda _n: {
+            "AWS_ACCESS_KEY_ID": "ak",
+            "AWS_SECRET_ACCESS_KEY": "sk",
+            "AWS_DEFAULT_REGION": "ap-south-1",
+        },
+    )
+    sess = s3_cred._session()
+    assert sess.region_name == "ap-south-1"
+
+    # 4. Catalog.issue_presigned_read_for_snapshot forwards presigned=True, expires_seconds in fetch hook args
+    data_root = tmp_path / "presign_root"
+    data_root.mkdir()
+    (data_root / "f.txt").write_text("hello", encoding="utf-8")
+    seen_fetch_args: list[dict[str, Any]] = []
+
+    def _capture_fetch(ctx: Any, req: Any, nxt: Any) -> Any:
+        seen_fetch_args.append(dict(req.args))
+        return nxt(req)
+
+    hooks = Hooks({"fetch": [_capture_fetch]})
+    cat_p = Catalog(
+        {"stores": {"loc": {"driver": "file", "root": str(data_root)}}},
+        cache_root=tmp_path / "pcache",
+        hooks=hooks,
+    )
+    from dataclasses import replace
+
+    snap = replace(cat_p.snapshot("loc:///f.txt"), pinned=parse("loc:///f.txt?at=version:v1"))
+    monkeypatch.setattr(
+        cat_p.stores["loc"],
+        "issue_presigned_read",
+        lambda *_a, **_k: "https://example.test/signed",
+    )
+    assert cat_p.issue_presigned_read_for_snapshot(snap, expires_seconds=120) == "https://example.test/signed"
+    assert any(a.get("presigned") is True and a.get("expires_seconds") == 120 for a in seen_fetch_args)
+
+    # 5. CatalogTransaction: no eager _transaction clobber, guard self.fs is None, preserve pre-enter writes, rollback
+    fs = cat_p.fs(register=False)
+    unentered = fs.transaction(commit_folder="loc:///f.txt", message="unused")
+    assert fs._transaction is not unentered
+    assert fs._intrans is False
+
+    # Queued write after start_transaction() disallows entering `with fs.transaction:` and preserves queued write
+    t_pre = fs.start_transaction()
+    src_a = tmp_path / "a_pre.txt"
+    src_a.write_text("pre-queued", encoding="utf-8")
+    fs.put_file(str(src_a), "loc:///pre_queued.txt")
+    with pytest.raises(UriError, match="nested"):
+        with fs.transaction:
+            pass
+    assert fs._intrans is True
+    assert not (data_root / "pre_queued.txt").exists()
+    fs.end_transaction()
+    assert (data_root / "pre_queued.txt").read_text(encoding="utf-8") == "pre-queued"
+    with pytest.raises(UriError, match="nested"):
+        t_pre(commit_folder="loc:///f.txt", message="after-close")
+
+    # Rollback on exception inside `with fs.start_transaction():`
+    src_rb = tmp_path / "rb.txt"
+    src_rb.write_text("discard-me", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="abort-txn"):
+        with fs.start_transaction():
+            fs.put_file(str(src_rb), "loc:///rolled_back.txt")
+            raise RuntimeError("abort-txn")
+    assert fs._intrans is False
+    assert not (data_root / "rolled_back.txt").exists()
+
+    # 6. provc config set stage rejects whitespace-only --stage and trims valid --stage
+    cfg_path = tmp_path / "provcat.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "stores": {"loc": {"driver": "file", "root": str(data_root)}},
+                "schemes": {"data": {"parts": ["org"], "rest": "path", "target": "loc:///{org}/{path}"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        provc_main(
+            ["--config", str(cfg_path), "config", "set", "stage", "data://acme/a", "branch:main", "--stage", "   "]
+        )
+        == 1
+    )
+    assert (
+        provc_main(
+            ["--config", str(cfg_path), "config", "set", "stage", "data://acme/a", "branch:main", "--stage", " dev "]
+        )
+        == 0
+    )
+    saved_cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert saved_cfg["stages"]["data://acme/a"]["dev"] == "branch:main"
