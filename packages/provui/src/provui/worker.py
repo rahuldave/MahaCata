@@ -1470,6 +1470,8 @@ async def _execute_judge_job_body(
             return None, None, f"unsupported backend {backend!r}"
         settings: dict[str, Any] = {}
         if spec_doc.get("mock_response") is not None:
+            if not backend_supports(backend, "supports_offline_mock") or tools:
+                return None, None, "mock_response is only supported for offline-mock backends without tools"
             settings["mock_response"] = spec_doc["mock_response"]
         jspec = AgentSpec(
             name=f"judge-{metric_name}",

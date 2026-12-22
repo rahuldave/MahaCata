@@ -831,7 +831,7 @@ export interface RuntimeInventoryCodePkgSection {
 }
 
 export interface RuntimeInventoryDocument {
-  schema_version: number;
+  schema_version?: number | null;
   runtime_kind: string;
   image?: RuntimeInventoryImageSection | null;
   code_pkg?: RuntimeInventoryCodePkgSection | null;
@@ -841,7 +841,7 @@ export interface RuntimeInventoryDocument {
   packages: RuntimeInventoryPackage[];
   path_executables: string[];
   tools_manifest?: Record<string, unknown> | null;
-  scanners?: unknown[];
+  scanners?: unknown[] | null;
 }
 
 export interface EvidenceRuntimeInventory {

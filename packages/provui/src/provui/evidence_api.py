@@ -15,10 +15,10 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
-from provcat import EmptyConfig, ProvcatError
+from provcat import AccessDenied as ProvcatAccessDenied, EmptyConfig, ProvcatError
 from provevi import (
     LEVELS,
     EvidenceEvent,
@@ -320,7 +320,11 @@ def _has_symlinked_local_evidence(
         ev_dir = cand / "evidence"
         if ev_dir.is_symlink():
             return True
-        if (ev_dir / "events.jsonl").is_symlink() or (ev_dir / "manifest.json").is_symlink():
+        if (
+            (ev_dir / "events.jsonl").is_symlink()
+            or (ev_dir / "manifest.json").is_symlink()
+            or (ev_dir / "payloads").is_symlink()
+        ):
             return True
     return False
 
@@ -332,7 +336,14 @@ def _has_symlinked_local_payload(
     *,
     runs_root: Path | None = None,
 ) -> bool:
-    """Return True if a local run folder or its payload entry for sha256 is a symlink."""
+    """Return True if run_id/sha256 is invalid or a local run folder/payload entry for sha256 is a symlink."""
+    if not isinstance(run_id, str) or not run_id or "/" in run_id or "\\" in run_id or "\x00" in run_id:
+        return True
+    if run_id in {".", ".."}:
+        return True
+    clean_sha = sha256.strip().lower() if isinstance(sha256, str) else ""
+    if not _SHA256_RE.fullmatch(clean_sha):
+        return True
     candidates: list[Path] = []
     raw_folder = store.run_folder(run_id)
     if raw_folder is not None:
@@ -345,11 +356,11 @@ def _has_symlinked_local_payload(
         ev_dir = cand / "evidence"
         if ev_dir.is_symlink():
             return True
-        payloads_dir = ev_dir / "payloads"
-        if payloads_dir.is_symlink():
-            return True
-        if (payloads_dir / sha256).is_symlink():
-            return True
+        for payloads_dir in (ev_dir / "payloads", cand / "payloads"):
+            if payloads_dir.is_symlink():
+                return True
+            if (payloads_dir / clean_sha).is_symlink():
+                return True
     return False
 
 
@@ -360,6 +371,7 @@ def _safe_payload_bytes(
     *,
     catalog: Any = None,
     runs_root: Path | None = None,
+    pinned_bundle: str | None = None,
 ) -> bytes | None:
     """Read and SHA-256 verify one payload through the evidence store, falling back to pinned_bundle."""
     if _has_symlinked_local_payload(store, run_id, sha256, runs_root=runs_root):
@@ -388,16 +400,21 @@ def _safe_payload_bytes(
         if sha256_bytes(raw) != sha256:
             raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
         return raw
-    row = store.run(run_id)
-    pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
-    if isinstance(pinned, str) and pinned and catalog is not None:
+    if catalog is None:
+        return None
+    if pinned_bundle is not None:
+        pinned: Any = pinned_bundle.strip()
+    else:
+        row = store.run(run_id)
+        pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
+    if isinstance(pinned, str) and pinned:
         try:
             raw = read_bundle_file(catalog, pinned, f"evidence/payloads/{sha256}")
             if raw is not None:
                 if sha256_bytes(raw) != sha256:
                     raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
                 return raw
-        except HTTPException:
+        except (HTTPException, ProvcatAccessDenied):
             raise
         except Exception:  # pragma: no cover - bundle read fallback
             pass
@@ -637,30 +654,56 @@ def _check_json_tree(obj: Any, *, max_depth: int = _MAX_RUNTIME_INVENTORY_DEPTH)
     return None
 
 
-def _read_bounded_local_payload(path: Path, max_bytes: int) -> tuple[bytes | None, bool]:
+def _open_rel_file_nofollow(base_dir: Path, rel_parts: tuple[str, ...]) -> int:
+    """Walk ``base_dir`` and each component in ``rel_parts`` via ``dir_fd`` + ``O_NOFOLLOW``, returning leaf fd."""
+    if not rel_parts or any(not p or p in (".", "..") or "/" in p or "\\" in p or "\x00" in p for p in rel_parts):
+        raise ValueError("invalid relative path components")
+    dir_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    cur_fd = os.open(str(base_dir), dir_flags)
+    try:
+        for seg in rel_parts[:-1]:
+            nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return os.open(rel_parts[-1], file_flags, dir_fd=cur_fd)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(cur_fd)
+
+
+def _read_bounded_local_payload(
+    path: Path, max_bytes: int, *, base_dir: Path | None = None
+) -> tuple[bytes | None, bool]:
     """Read a regular non-symlink local payload file up to max_bytes without over-buffering."""
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        if base_dir is not None:
+            rel_parts = path.relative_to(base_dir).parts
+            fd = _open_rel_file_nofollow(base_dir, rel_parts)
+        else:
+            fd = os.open(path, flags)
     except FileNotFoundError:
         return None, False
-    except OSError as exc:
-        reason = exc.strerror or type(exc).__name__
+    except (OSError, ValueError) as exc:
+        reason = getattr(exc, "strerror", None) or type(exc).__name__
         raise HTTPException(
             status_code=400, detail=f"local payload {path.name} failed integrity check: {reason}"
         ) from None
+    f_obj: Any = None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise HTTPException(status_code=400, detail=f"local payload {path.name} is not a regular file")
         if st.st_size > max_bytes:
-            os.close(fd)
             return None, True
         f_obj = os.fdopen(fd, "rb")
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        raise
+    finally:
+        if f_obj is None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
     with f_obj:
         chunk = f_obj.read(max_bytes + 1)
     if len(chunk) > max_bytes:
@@ -672,7 +715,7 @@ def _read_bounded_bundle_file(
     catalog: Any, pinned_bundle: str, rel_path: str, max_bytes: int
 ) -> tuple[bytes | None, bool]:
     """Read one file from a pinned catalog bundle up to max_bytes without over-buffering."""
-    from provcat import NotFound, ProvcatError, parse
+    from provcat import NotFound, parse
 
     clean = rel_path.strip().lstrip("/")
     parts = clean.split("/")
@@ -690,7 +733,9 @@ def _read_bounded_bundle_file(
         if callable(info_fn):
             try:
                 meta = info_fn(target_str)
-            except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError):
+            except ProvcatAccessDenied:
+                raise
+            except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError, OSError):
                 return None, False
             if isinstance(meta, dict):
                 entry_type = meta.get("type")
@@ -701,7 +746,9 @@ def _read_bounded_bundle_file(
                     return None, True
         with fs.open(target_str, "rb") as f:
             chunk = f.read(max_bytes + 1)
-    except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError):
+    except ProvcatAccessDenied:
+        raise
+    except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError, OSError):
         return None, False
     if len(chunk) > max_bytes:
         return None, True
@@ -725,18 +772,22 @@ def _safe_payload_bytes_bounded(
             raise HTTPException(status_code=400, detail=f"local payload {sha256} failed integrity check (symlink)")
         run_folder = _safe_run_folder(store, run_id, runs_root=runs_root)
         if run_folder is not None:
-            raw, too_large = _read_bounded_local_payload(run_folder / "evidence" / "payloads" / sha256, max_bytes)
+            raw, too_large = _read_bounded_local_payload(
+                run_folder / "evidence" / "payloads" / sha256, max_bytes, base_dir=run_folder
+            )
             if too_large:
                 return None, True
             if raw is not None:
                 if sha256_bytes(raw) != sha256:
                     raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
                 return raw, False
-    pinned: Any = pinned_bundle
+    if catalog is None:
+        return None, False
+    pinned: Any = pinned_bundle.strip() if isinstance(pinned_bundle, str) else pinned_bundle
     if pinned is None:
         row = store.run(run_id)
         pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
-    if isinstance(pinned, str) and pinned and catalog is not None:
+    if isinstance(pinned, str) and pinned:
         raw, too_large = _read_bounded_bundle_file(catalog, pinned, f"evidence/payloads/{sha256}", max_bytes)
         if too_large:
             return None, True
@@ -883,9 +934,9 @@ def _extract_runtime_inventory(
                     catalog=cat_opt,
                     runs_root=runs_root,
                     check_local=False,
-                    pinned_bundle=pinned_bundle,
+                    pinned_bundle=pinned_bundle.strip(),
                 )
-    except AccessForbiddenError:
+    except (AccessForbiddenError, ProvcatAccessDenied):
         return {
             "seq": inv_event.seq,
             "time": inv_event.time,
@@ -1055,10 +1106,15 @@ def _extract_code_turns(
                     consumed.add(cseq)
             last_turn_seq_by_id[tid] = ev.seq
         raw_warnings = ev.data.get("warnings") if has_bodies else None
-        warnings = (
-            [str(w)[:_MAX_TURN_WARNING_CHARS] for w in raw_warnings[:_MAX_TURN_WARNINGS]]
-            if isinstance(raw_warnings, list)
-            else []
+        warnings: list[str] = []
+        if isinstance(raw_warnings, list):
+            for w in raw_warnings[:_MAX_TURN_WARNINGS]:
+                w_text = w if isinstance(w, str) else repr(w)
+                clean_w = w_text[:_MAX_TURN_WARNING_CHARS].encode("utf-8", errors="replace").decode("utf-8")
+                warnings.append(clean_w)
+        raw_recycled = ev.data.get("container_recycled") if has_bodies else None
+        container_recycled_val: bool | None = (
+            (raw_recycled if isinstance(raw_recycled, bool) else False) if has_bodies else None
         )
         turns.append(
             {
@@ -1083,7 +1139,7 @@ def _extract_code_turns(
                 "stderr_path": ev.data.get("stderr_path")
                 if has_bodies and isinstance(ev.data.get("stderr_path"), str)
                 else None,
-                "container_recycled": bool(ev.data.get("container_recycled", False)) if has_bodies else None,
+                "container_recycled": container_recycled_val,
                 "warnings": warnings,
                 "payload": ev.payload,
                 "linked_calls": matched_calls,
@@ -1370,15 +1426,23 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             runs_root = _runs_root_from_request(request)
             raw_bytes = _safe_payload_bytes(store, safe_id, clean_sha, catalog=None, runs_root=runs_root)
             if raw_bytes is None:
+                pinned_bundle_snap = row.get("pinned_bundle")
                 cat_opt = _open_bundle_catalog(
                     request,
                     principal,
-                    row.get("pinned_bundle"),
+                    pinned_bundle_snap,
                     rel_paths=(f"evidence/payloads/{clean_sha}",),
                     raise_on_deny=True,
                 )
                 if cat_opt is not None:
-                    raw_bytes = _safe_payload_bytes(store, safe_id, clean_sha, catalog=cat_opt, runs_root=runs_root)
+                    raw_bytes = _safe_payload_bytes(
+                        store,
+                        safe_id,
+                        clean_sha,
+                        catalog=cat_opt,
+                        runs_root=runs_root,
+                        pinned_bundle=pinned_bundle_snap if isinstance(pinned_bundle_snap, str) else None,
+                    )
         if raw_bytes is None:
             raise HTTPException(status_code=404, detail=f"no payload {clean_sha} for run {safe_id}")
         try:
@@ -1448,8 +1512,28 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             run_folder = _safe_run_folder(store, safe_id, runs_root=runs_root)
             if run_folder is not None:
                 target = _safe_output_file(run_folder, rel)
-            if target is not None:
-                file_size = target.stat().st_size
+            local_f: Any = None
+            if target is not None and run_folder is not None:
+                try:
+                    fd = _open_rel_file_nofollow(run_folder, ("output", *Path(rel).parts))
+                except (OSError, ValueError):
+                    raise HTTPException(
+                        status_code=403, detail=f"refusing to read symlinked or unsafe local output {rel!r}"
+                    ) from None
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise HTTPException(
+                            status_code=403, detail=f"refusing to read non-regular local output {rel!r}"
+                        )
+                    if st.st_nlink != 1:
+                        raise HTTPException(status_code=403, detail=f"refusing to read hardlinked local output {rel!r}")
+                    file_size = st.st_size
+                    local_f = os.fdopen(fd, "rb")
+                finally:
+                    if local_f is None:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
             else:
                 pinned_bundle = row.get("pinned_bundle")
                 cat_opt = _open_bundle_catalog(
@@ -1462,6 +1546,8 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
                 if cat_opt is not None and isinstance(pinned_bundle, str) and pinned_bundle:
                     try:
                         bundle_bytes = read_bundle_file(cat_opt, pinned_bundle, f"output/{rel}")
+                    except ProvcatAccessDenied:
+                        raise
                     except Exception:  # pragma: no cover - defensive bundle read fallback
                         bundle_bytes = None
                 if bundle_bytes is None:
@@ -1475,14 +1561,26 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             }
             if bundle_bytes is not None:
                 return Response(content=bundle_bytes, media_type="application/octet-stream", headers=headers)
-            assert target is not None
-            return FileResponse(path=target, media_type="application/octet-stream", headers=headers)
+            assert local_f is not None
+
+            def _iter_local_file() -> Any:
+                """Stream chunks from the already-opened regular file descriptor and close it on exit."""
+                try:
+                    while True:
+                        blk = local_f.read(65536)
+                        if not blk:
+                            break
+                        yield blk
+                finally:
+                    local_f.close()
+
+            return StreamingResponse(_iter_local_file(), media_type="application/octet-stream", headers=headers)
         if bundle_bytes is not None:
             chunk = bundle_bytes[: max_bytes + 4]
         else:
-            assert target is not None
-            with target.open("rb") as fh:
-                chunk = fh.read(max_bytes + 4)
+            assert local_f is not None
+            with local_f:
+                chunk = local_f.read(max_bytes + 4)
         truncated = file_size > max_bytes
         is_text, text = _decode_utf8_preview(chunk, max_bytes=max_bytes, truncated=truncated)
         return {
