@@ -225,8 +225,8 @@ def build_worker_base_env(
     input_dir: str,  # Value for PROVRUN_INPUT_DIR
     output_dir: str,  # Value for PROVRUN_OUTPUT_DIR
     scratch_dir: str,  # Value for PROVRUN_SCRATCH_DIR
-    request_path: str,  # Value for PROVRUN_REQUEST_PATH
-    events_out: str,  # Value for PROVRUN_EVENTS_OUT
+    request_path: str | None = None,  # Optional value for PROVRUN_REQUEST_PATH
+    events_out: str | None = None,  # Optional value for PROVRUN_EVENTS_OUT
     path_env: str | None = None,  # Optional PATH override
     pythonpath: str | None = None,  # Optional PYTHONPATH override
     skills_dir: str | None = None,  # Optional PROVRUN_SKILLS_DIR
@@ -254,9 +254,11 @@ def build_worker_base_env(
         "PROVRUN_INPUT_DIR": input_dir,
         "PROVRUN_OUTPUT_DIR": output_dir,
         "PROVRUN_SCRATCH_DIR": scratch_dir,
-        "PROVRUN_REQUEST_PATH": request_path,
-        "PROVRUN_EVENTS_OUT": events_out,
     }
+    if request_path is not None:
+        env_vars["PROVRUN_REQUEST_PATH"] = request_path
+    if events_out is not None:
+        env_vars["PROVRUN_EVENTS_OUT"] = events_out
     if path_env is not None:
         env_vars["PATH"] = path_env
     if pythonpath is not None:
@@ -607,6 +609,7 @@ _RESERVED_MOUNT_PREFIXES: tuple[str, ...] = (
     "/lib",
     "/lib64",
     "/run/provrun-events",
+    "/run/provrun-turns",
     "/run/mahacata",
 )
 
@@ -674,11 +677,12 @@ def _write_broker_token_file(token: str) -> tuple[tempfile.TemporaryDirectory[st
 def build_bwrap_command(
     *,
     entrypoint: tuple[str, ...],  # Worker command argv
-    code_dir: Path,  # Host code package directory mounted read-only at /code
+    code_dir: Path | None = None,  # Optional host code package directory mounted read-only at /code
     input_dir: Path,  # Host staged /input directory mounted read-only at /input
     output_dir: Path,  # Host /output directory mounted read-write at /output
     scratch_dir: Path,  # Host /scratch directory mounted read-write at /scratch
-    events_dir: Path,  # Host writable directory mounted at /run/provrun-events for PROVRUN_EVENTS_OUT
+    events_dir: Path | None = None,  # Optional host writable directory mounted at /run/provrun-events
+    turns_dir: Path | None = None,  # Optional host read-only turns directory mounted at /run/provrun-turns
     skills_dir: Path | None = None,  # Optional host staged /skills directory mounted read-only at /skills
     paged_dir: Path | None = None,  # Optional host sibling /paged directory mounted read-only at /paged
     context_packs_dir: Path | None = None,  # Optional host staged /context/packs directory mounted read-only
@@ -720,7 +724,8 @@ def build_bwrap_command(
         *_python_prefix_binds(py_bin),
     ]
 
-    cmd.extend(["--ro-bind", str(code_dir.resolve()), "/code"])
+    if code_dir is not None:
+        cmd.extend(["--ro-bind", str(code_dir.resolve()), "/code"])
     cmd.extend(["--ro-bind", str(input_dir.resolve()), "/input"])
     if paged_dir is not None:
         cmd.extend(["--ro-bind", str(paged_dir.resolve()), "/paged"])
@@ -774,21 +779,27 @@ def build_bwrap_command(
         ("tools_bin_dir", tools_bin_dir),
         ("broker_socket_path", broker_socket_path),
         ("broker_token_file", broker_token_file),
+        ("turns_dir", turns_dir),
         ("venv_dir", venv_dir),
     ):
         if mount_p is not None and mount_p.is_symlink():
             raise ProvrunError(f"{mount_lbl} must not be a symlink: {mount_p}")
     if broker_token_file is not None and not broker_token_file.is_file():
         raise ProvrunError(f"broker_token_file must be a regular file: {broker_token_file}")
-    events_path = _validate_events_path(events_dir)
-    if not events_path.exists():
-        _touch_events_nofollow(events_path)
+    events_path: Path | None = None
+    if events_dir is not None:
+        events_path = _validate_events_path(events_dir)
+        if not events_path.exists():
+            _touch_events_nofollow(events_path)
     if workspace_dir is not None:
         cmd.extend(["--bind", str(workspace_dir.resolve()), "/workspace"])
     cmd.extend(["--bind", str(output_dir.resolve()), "/output"])
     cmd.extend(["--bind", str(scratch_dir.resolve()), "/scratch"])
-    cmd.extend(["--tmpfs", "/run/provrun-events"])
-    cmd.extend(["--bind", str(events_path), "/run/provrun-events/events.ndjson"])
+    if events_path is not None:
+        cmd.extend(["--tmpfs", "/run/provrun-events"])
+        cmd.extend(["--bind", str(events_path), "/run/provrun-events/events.ndjson"])
+    if turns_dir is not None:
+        cmd.extend(["--ro-bind", str(turns_dir.resolve()), "/run/provrun-turns"])
     tmpfs_dirs: list[str] = []
     if broker_socket_path is not None:
         sock_parent = str(PurePosixPath(clean_broker_sock).parent)
@@ -815,7 +826,8 @@ def build_bwrap_command(
         cmd.extend(["--bind", str(broker_socket_path.resolve()), clean_broker_sock])
     if broker_token_file is not None:
         cmd.extend(["--ro-bind", str(broker_token_file.resolve()), "/run/mahacata/broker.token"])
-    cmd.extend(["--chdir", "/code"])
+    chdir_target = "/code" if code_dir is not None else ("/workspace" if workspace_dir is not None else "/scratch")
+    cmd.extend(["--chdir", chdir_target])
 
     path_parts = [str(py_bin.parent)]
     if eff_agent_tools_bin is not None:
@@ -834,19 +846,22 @@ def build_bwrap_command(
         if relay_host.is_symlink() or not relay_host.is_file():
             raise ProvrunError(f"enable_loopback_relay requires regular {RELAY_EXEC_BIN_NAME} in {host_bin_dir}")
         relay_env_extra["PROVRUN_RELAY_IDLE_TIMEOUT"] = str(eff_idle)
-    py_entries = [_pythonpath_entries("/code", code_dir)]
+    py_entries: list[str] = []
+    if code_dir is not None:
+        py_entries.append(_pythonpath_entries("/code", code_dir))
     if eff_agent_tools_py is not None:
         py_entries.append(eff_agent_tools_py)
+    eff_pythonpath = ":".join(p for p in py_entries if p) or None
     env_vars = build_worker_base_env(
         home="/scratch",
         tmpdir="/tmp",
         input_dir="/input",
         output_dir="/output",
         scratch_dir="/scratch",
-        request_path="/input/_request.json",
-        events_out="/run/provrun-events/events.ndjson",
+        request_path="/input/_request.json" if events_path is not None else None,
+        events_out="/run/provrun-events/events.ndjson" if events_path is not None else None,
         path_env=":".join(path_parts),
-        pythonpath=":".join(p for p in py_entries if p),
+        pythonpath=eff_pythonpath,
         skills_dir="/skills" if skills_dir is not None else None,
         paged_dir="/paged" if paged_dir is not None else None,
         context_packs_dir="/context/packs" if context_packs_dir is not None else None,
@@ -963,11 +978,12 @@ def _python_read_rules(
 def build_sandbox_exec_command(
     *,
     entrypoint: tuple[str, ...],  # Worker command argv
-    code_dir: Path,  # Host code directory allowed read-only
+    code_dir: Path | None = None,  # Optional host code directory allowed read-only
     input_dir: Path,  # Host staged input directory allowed read-only
     output_dir: Path,  # Host output directory allowed read-write
     scratch_dir: Path,  # Host scratch directory allowed read-write
-    events_dir: Path,  # Host directory containing events.ndjson (only that file is writable)
+    events_dir: Path | None = None,  # Optional host directory containing events.ndjson
+    turns_dir: Path | None = None,  # Optional host turns directory allowed read-only
     skills_dir: Path | None = None,  # Optional staged skills directory allowed read-only
     paged_dir: Path | None = None,  # Optional sibling paged directory allowed read-only
     context_packs_dir: Path | None = None,  # Optional staged context packs directory allowed read-only
@@ -1014,17 +1030,23 @@ def build_sandbox_exec_command(
     py_bin = (
         (venv_dir / "bin" / "python") if venv_dir is not None else (python_executable or Path(sys.executable)).resolve()
     )
-    events_path = _validate_events_path(events_dir)
-    if not events_path.exists():
-        _touch_events_nofollow(events_path)
-    events_path = events_path.resolve()
+    if turns_dir is not None and turns_dir.is_symlink():
+        raise ProvrunError(f"turns_dir must not be a symlink: {turns_dir}")
+    events_path: Path | None = None
+    if events_dir is not None:
+        events_path = _validate_events_path(events_dir)
+        if not events_path.exists():
+            _touch_events_nofollow(events_path)
+        events_path = events_path.resolve()
 
     home_dir = Path.home().resolve()
     if tools_bin_dir is not None and tools_bin_dir.is_symlink():
         raise ProvrunError(f"tools_bin_dir must not be a symlink: {tools_bin_dir}")
-    worker_roots = [code_dir.resolve(), input_dir.resolve(), output_dir.resolve(), scratch_dir.resolve()]
+    worker_roots = [input_dir.resolve(), output_dir.resolve(), scratch_dir.resolve()]
+    if code_dir is not None:
+        worker_roots.insert(0, code_dir.resolve())
     tools_read_root = tools_dir if tools_dir is not None else tools_bin_dir
-    for opt_root in (skills_dir, paged_dir, context_packs_dir, workspace_dir, tools_read_root):
+    for opt_root in (skills_dir, paged_dir, context_packs_dir, workspace_dir, tools_read_root, turns_dir):
         if opt_root is not None:
             worker_roots.append(opt_root.resolve())
     for worker_root in worker_roots:
@@ -1053,7 +1075,8 @@ def build_sandbox_exec_command(
     read_rules_lines = ['  (literal "/")', *(f'  (subpath "{_sbpl_quote_str(p)}")' for p in read_subpaths)]
     for lit_path in py_literals:
         read_rules_lines.append(f'  (literal "{_sbpl_quote(lit_path)}")')
-    read_rules_lines.append(f'  (literal "{_sbpl_quote(events_path)}")')
+    if events_path is not None:
+        read_rules_lines.append(f'  (literal "{_sbpl_quote(events_path)}")')
     if broker_token_file is not None:
         read_rules_lines.append(f'  (literal "{_sbpl_quote(broker_token_file)}")')
     read_rules = "\n".join(read_rules_lines)
@@ -1072,6 +1095,9 @@ def build_sandbox_exec_command(
     if broker_tcp_port is not None:
         broker_net_lines.append(f'(allow network-outbound (remote tcp "localhost:{broker_tcp_port}"))\n')
     broker_net_rule = "".join(broker_net_lines)
+    events_write_rule = (
+        f'(allow file-write-data (literal "{_sbpl_quote(events_path)}"))\n' if events_path is not None else ""
+    )
     profile = (
         "(version 1)\n"
         "(allow default)\n"
@@ -1088,25 +1114,28 @@ def build_sandbox_exec_command(
         f"{rw_rules}\n"
         '  (literal "/dev/null")\n'
         ")\n"
-        f'(allow file-write-data (literal "{_sbpl_quote(events_path)}"))\n'
+        f"{events_write_rule}"
     )
     sb_path_parts = [str(py_bin.parent)]
     if eff_host_tools_bin is not None:
         sb_path_parts.append(str(eff_host_tools_bin.resolve()))
     sb_path_parts.extend(["/usr/bin", "/bin"])
-    sb_py_entries = [_pythonpath_entries(str(code_dir.resolve()), code_dir)]
+    sb_py_entries: list[str] = []
+    if code_dir is not None:
+        sb_py_entries.append(_pythonpath_entries(str(code_dir.resolve()), code_dir))
     if eff_host_tools_py is not None:
         sb_py_entries.append(str(eff_host_tools_py.resolve()))
+    eff_sb_pythonpath = ":".join(p for p in sb_py_entries if p) or None
     env_vars = build_worker_base_env(
         home=str(scratch_dir.resolve()),
         tmpdir=str(scratch_dir.resolve()),
         input_dir=str(input_dir.resolve()),
         output_dir=str(output_dir.resolve()),
         scratch_dir=str(scratch_dir.resolve()),
-        request_path=str((input_dir / "_request.json").resolve()),
-        events_out=str(events_path),
+        request_path=str((input_dir / "_request.json").resolve()) if events_path is not None else None,
+        events_out=str(events_path) if events_path is not None else None,
         path_env=":".join(sb_path_parts),
-        pythonpath=":".join(p for p in sb_py_entries if p),
+        pythonpath=eff_sb_pythonpath,
         skills_dir=str(skills_dir.resolve()) if skills_dir is not None else None,
         paged_dir=str(paged_dir.resolve()) if paged_dir is not None else None,
         context_packs_dir=str(context_packs_dir.resolve()) if context_packs_dir is not None else None,

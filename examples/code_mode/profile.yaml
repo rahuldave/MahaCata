@@ -1,0 +1,17 @@
+api_version: provevi.profile/v1
+kind: Profile
+metadata:
+  name: code-mode-demo
+  description: Explicit opt-in governance profile for Code Mode SQL composition and RLM map-reduce demos.
+execution:
+  allow_code_mode: true
+  code_mode_max_turns: 8
+  code_mode_turn_timeout_s: 30.0
+  code_mode_inline_stdout_bytes: 4096
+  code_mode_max_turn_output_bytes: 16777216
+  llm_proxy_enabled: true
+  rlm_max_calls: 16
+  rlm_max_concurrency: 4
+  rlm_max_total_tokens: 100000
+  rlm_max_cost_usd: 1.0
+  allowed_runtimes: [bwrap, sandbox_exec, docker]

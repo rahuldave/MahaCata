@@ -34,7 +34,12 @@ _tracer = trace.get_tracer("provrun")
 OURS: set[int] = set()
 
 # The GenAI operation for each evidence step that has one.
-_OPERATION = {"model_called": "chat", "tool_called": "execute_tool", "sandbox_started": "invoke_agent"}
+_OPERATION = {
+    "model_called": "chat",
+    "tool_called": "execute_tool",
+    "code_executed": "execute_code",
+    "sandbox_started": "invoke_agent",
+}
 # Step data copied onto the span, with the attribute name of the conventions.
 _ATTRIBUTES = {
     "model": "gen_ai.request.model",

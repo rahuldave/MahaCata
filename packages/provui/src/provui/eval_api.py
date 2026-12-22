@@ -266,7 +266,15 @@ def _extract_sweep_referenced_uris(source: dict[str, Any]) -> list[str]:
         for setup_item in raw_setups:
             if not isinstance(setup_item, dict):
                 continue
-            for k in ("agent", "model", "instructions", "workspace_uri"):
+            for k in (
+                "agent",
+                "model",
+                "instructions",
+                "workspace_uri",
+                "code_runtime_image",
+                "code_pkg_uri",
+                "rlm_default_model",
+            ):
                 v = setup_item.get(k)
                 if isinstance(v, str) and "://" in v.strip():
                     referenced.append(v.strip())
@@ -520,6 +528,12 @@ def _authorize_and_lint_sweep(
                         has_llm_models_override = isinstance(raw_llms, (list, tuple)) and any(
                             isinstance(m, str) and bool(m.strip()) for m in raw_llms
                         )
+                        raw_cri = setup_item.get("code_runtime_image")
+                        has_cri_override = isinstance(raw_cri, str) and bool(raw_cri.strip())
+                        raw_cpu = setup_item.get("code_pkg_uri")
+                        has_cpu_override = isinstance(raw_cpu, str) and bool(raw_cpu.strip())
+                        raw_rdm = setup_item.get("rlm_default_model")
+                        has_rdm_override = isinstance(raw_rdm, str) and bool(raw_rdm.strip())
                         try:
                             ag_exp = _expand_agent_manifest_uris(
                                 cat,
@@ -530,6 +544,9 @@ def _authorize_and_lint_sweep(
                                 has_mcp_override=has_mcp_override,
                                 has_ro_override=has_ro_override,
                                 has_llm_models_override=has_llm_models_override,
+                                has_code_runtime_image_override=has_cri_override,
+                                has_code_pkg_uri_override=has_cpu_override,
+                                has_rlm_default_model_override=has_rdm_override,
                             )
                             transitive_all.extend(ag_exp)
                             for exp_u in ag_exp:
@@ -1762,6 +1779,17 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if len(spec.setups) * len(spec.questions) > _MAX_SWEEP_CELLS:
             raise HTTPException(status_code=400, detail=f"sweep exceeds maximum of {_MAX_SWEEP_CELLS} cells")
+        has_q_mock = any(q.mock_response is not None for q in spec.questions)
+        for setup in spec.setups:
+            has_s_mock = isinstance(setup.settings, dict) and setup.settings.get("mock_response") is not None
+            if (has_q_mock or has_s_mock) and (
+                getattr(setup, "tool_mode", "direct") != "direct"
+                or getattr(setup, "rlm_default_model", None) is not None
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="mock_response is forbidden when tool_mode != 'direct' or rlm_default_model is set",
+                )
 
         # Enforce unrooted file:// confinement and PermissionBroker checks synchronously.
         with _domain_errors(source=request.app.state.catalog_source):
@@ -1857,6 +1885,12 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 direct_assets.append(setup.instructions.strip())
             if getattr(setup, "workspace_uri", None) and "://" in str(setup.workspace_uri).strip():
                 direct_assets.append(str(setup.workspace_uri).strip())
+            if getattr(setup, "code_runtime_image", None) and "://" in str(setup.code_runtime_image).strip():
+                direct_assets.append(str(setup.code_runtime_image).strip())
+            if getattr(setup, "code_pkg_uri", None) and "://" in str(setup.code_pkg_uri).strip():
+                direct_assets.append(str(setup.code_pkg_uri).strip())
+            if getattr(setup, "rlm_default_model", None) and "://" in str(setup.rlm_default_model).strip():
+                direct_assets.append(str(setup.rlm_default_model).strip())
             raw_cp = setup.settings.get("code_pkg") if isinstance(setup.settings, dict) else None
             if isinstance(raw_cp, str) and "://" in raw_cp.strip():
                 direct_assets.append(raw_cp.strip())
@@ -1905,6 +1939,9 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                             has_mcp_override=bool(getattr(setup, "mcp_servers", ())),
                             has_ro_override=bool(getattr(setup, "provcat_ro_prefixes", ())),
                             has_llm_models_override=bool(getattr(setup, "llm_models", ())),
+                            has_code_runtime_image_override=bool(getattr(setup, "code_runtime_image", None)),
+                            has_code_pkg_uri_override=bool(getattr(setup, "code_pkg_uri", None)),
+                            has_rlm_default_model_override=bool(getattr(setup, "rlm_default_model", None)),
                             out_has_ro=inherited_ro_flags,
                         )
                     )

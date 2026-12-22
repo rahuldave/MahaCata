@@ -411,12 +411,21 @@ def _assert_run_file_confined(
         rf.agent.prompt,
         rf.agent.instructions,
         rf.agent.workspace_uri,
+        rf.agent.code_runtime_image,
+        rf.agent.code_pkg_uri,
+        rf.agent.rlm_default_model,
         rf.agent.settings.get("code_pkg"),
     ):
         if isinstance(field_val, str) and "://" in field_val:
             clean_val = field_val.strip()
             uris.append(clean_val)
-            if clean_val.startswith("code+pkg://"):
+            if clean_val.startswith("image://"):
+                im_f, im_with_sel, im_base = _manifest_folder_and_file_uris(clean_val, "image.yaml")
+                uris.extend([im_f, im_with_sel, im_base])
+            elif clean_val.startswith("model://"):
+                lm_f, lm_with_sel, lm_base = _manifest_folder_and_file_uris(clean_val, "model.yaml")
+                uris.extend([lm_f, lm_with_sel, lm_base])
+            elif clean_val.startswith("code+pkg://"):
                 uris.extend(
                     _expand_code_pkg_uris(
                         cat,
@@ -473,6 +482,9 @@ def _expand_agent_manifest_uris(
     has_mcp_override: bool = False,
     has_ro_override: bool = False,
     has_llm_models_override: bool = False,
+    has_code_runtime_image_override: bool = False,
+    has_code_pkg_uri_override: bool = False,
+    has_rlm_default_model_override: bool = False,
     out_has_ro: list[bool] | None = None,
 ) -> list[str]:
     """Read a confined agent.yaml manifest (resolving stage pins and file entries) and return active transitive URIs."""
@@ -540,6 +552,18 @@ def _expand_agent_manifest_uris(
                 if lm_u.startswith("model://"):
                     mf_l, mfile_sel_l, mfile_base_l = _manifest_folder_and_file_uris(lm_u, "model.yaml")
                     transitive.extend([mf_l, mfile_sel_l, mfile_base_l])
+    if not has_code_runtime_image_override and manifest.code_runtime_image and "://" in manifest.code_runtime_image:
+        transitive.append(manifest.code_runtime_image)
+        if manifest.code_runtime_image.startswith("image://"):
+            im_f, im_sel, im_base = _manifest_folder_and_file_uris(manifest.code_runtime_image, "image.yaml")
+            transitive.extend([im_f, im_sel, im_base])
+    if not has_code_pkg_uri_override and manifest.code_pkg_uri and "://" in manifest.code_pkg_uri:
+        transitive.append(manifest.code_pkg_uri)
+    if not has_rlm_default_model_override and manifest.rlm_default_model and "://" in manifest.rlm_default_model:
+        transitive.append(manifest.rlm_default_model)
+        if manifest.rlm_default_model.startswith("model://"):
+            rm_f, rm_sel, rm_base = _manifest_folder_and_file_uris(manifest.rlm_default_model, "model.yaml")
+            transitive.extend([rm_f, rm_sel, rm_base])
     return list(dict.fromkeys(transitive))
 
 
@@ -580,6 +604,8 @@ def _assert_sweep_confined(
             setup_code_uris.append(setup.model.strip())
         if isinstance(raw_cp, str) and raw_cp.strip().startswith("code+pkg://"):
             setup_code_uris.append(raw_cp.strip())
+        if getattr(setup, "code_pkg_uri", None) and str(setup.code_pkg_uri).strip().startswith("code+pkg://"):
+            setup_code_uris.append(str(setup.code_pkg_uri).strip())
         if setup.agent and "://" in setup.agent:
             af, afile_sel, afile_base = _manifest_folder_and_file_uris(setup.agent, "agent.yaml")
             uris.extend([setup.agent, af, afile_sel, afile_base])
@@ -592,6 +618,9 @@ def _assert_sweep_confined(
                 has_mcp_override=bool(getattr(setup, "mcp_servers", ())),
                 has_ro_override=bool(getattr(setup, "provcat_ro_prefixes", ())),
                 has_llm_models_override=bool(getattr(setup, "llm_models", ())),
+                has_code_runtime_image_override=bool(getattr(setup, "code_runtime_image", None)),
+                has_code_pkg_uri_override=bool(getattr(setup, "code_pkg_uri", None)),
+                has_rlm_default_model_override=bool(getattr(setup, "rlm_default_model", None)),
             )
             for exp_u in expanded:
                 if exp_u.strip().startswith("code+pkg://"):
@@ -617,6 +646,20 @@ def _assert_sweep_confined(
             uris.append(setup.instructions)
         if getattr(setup, "workspace_uri", None) and "://" in str(setup.workspace_uri):
             uris.append(str(setup.workspace_uri))
+        if getattr(setup, "code_runtime_image", None) and "://" in str(setup.code_runtime_image):
+            cri_u = str(setup.code_runtime_image).strip()
+            uris.append(cri_u)
+            if cri_u.startswith("image://"):
+                im_f, im_sel, im_base = _manifest_folder_and_file_uris(cri_u, "image.yaml")
+                uris.extend([im_f, im_sel, im_base])
+        if getattr(setup, "code_pkg_uri", None) and "://" in str(setup.code_pkg_uri):
+            uris.append(str(setup.code_pkg_uri).strip())
+        if getattr(setup, "rlm_default_model", None) and "://" in str(setup.rlm_default_model):
+            rdm_u = str(setup.rlm_default_model).strip()
+            uris.append(rdm_u)
+            if rdm_u.startswith("model://"):
+                rm_f, rm_sel, rm_base = _manifest_folder_and_file_uris(rdm_u, "model.yaml")
+                uris.extend([rm_f, rm_sel, rm_base])
         uris.extend(getattr(setup, "skills", ()))
         for mcp_u in getattr(setup, "mcp_servers", ()):
             uris.append(mcp_u)

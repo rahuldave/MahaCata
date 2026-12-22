@@ -87,6 +87,7 @@ POLICY_FIELDS: tuple[PolicyField, ...] = (
     PolicyField(("evidence", "bundle_required"), "bool", looser_bool=False),
     PolicyField(("data", "db", "read_only"), "bool", looser_bool=False),
     PolicyField(("execution", "allow_dirty_code"), "bool", looser_bool=True),
+    PolicyField(("execution", "allow_code_mode"), "bool", looser_bool=True, strict_default=False),
     PolicyField(("execution", "allow_external_images"), "bool", looser_bool=True, strict_default=False),
     PolicyField(("execution", "image_auto_register"), "bool", looser_bool=True, strict_default=False),
     PolicyField(("execution", "require_cataloged_images"), "bool", looser_bool=False),
@@ -99,6 +100,10 @@ POLICY_FIELDS: tuple[PolicyField, ...] = (
     PolicyField(("execution", "rlm_max_concurrency"), "cap", strict_default=4),
     PolicyField(("execution", "rlm_max_total_tokens"), "cap"),
     PolicyField(("execution", "rlm_max_cost_usd"), "cap"),
+    PolicyField(("execution", "code_mode_max_turns"), "cap", strict_default=16),
+    PolicyField(("execution", "code_mode_turn_timeout_s"), "cap", strict_default=60.0),
+    PolicyField(("execution", "code_mode_inline_stdout_bytes"), "cap", strict_default=4096),
+    PolicyField(("execution", "code_mode_max_turn_output_bytes"), "cap", strict_default=16_777_216),
     PolicyField(("delegation", "max_depth"), "cap"),
     PolicyField(("delegation", "max_fanout"), "cap"),
     PolicyField(("delegation", "max_budget_usd"), "cap"),
@@ -758,6 +763,22 @@ def _as_pos_float_opt(doc: Mapping[str, Any], path: tuple[str, ...]) -> float | 
     return float(val)
 
 
+def _as_pos_float_default(doc: Mapping[str, Any], path: tuple[str, ...], default: float) -> float:
+    """Validate a non-nullable positive finite number field at path, rejecting explicit None."""
+    present, val = _nested_get(doc, path)
+    if not present:
+        return default
+    if (
+        val is None
+        or isinstance(val, bool)
+        or not isinstance(val, (int, float))
+        or not math.isfinite(float(val))
+        or float(val) <= 0
+    ):
+        raise ProveviError(f"profile {'.'.join(path)} must be a finite positive number, not {val!r}")
+    return float(val)
+
+
 def _canonical_model_folder(raw: str) -> tuple[str, str | None]:
     """Return ``(canonical_ref, canonical_selector)`` for model:// URI matching."""
     text = raw.strip()
@@ -836,6 +857,11 @@ class ProfilePolicy:
     rlm_max_concurrency: int = 4  # Maximum concurrent RLM LLM calls per run session
     rlm_max_total_tokens: int | None = None  # Optional cumulative token cap across RLM calls per run session
     rlm_max_cost_usd: float | None = None  # Optional cumulative USD spend cap across RLM calls per run session
+    allow_code_mode: bool = False  # Opt-in flag allowing tool_mode='code' or 'hybrid' sandboxed code execution
+    code_mode_max_turns: int = 16  # Maximum run_code turns per run session
+    code_mode_turn_timeout_s: float = 60.0  # Maximum wall-clock seconds per Code Mode turn
+    code_mode_inline_stdout_bytes: int = 4096  # Maximum combined stdout+stderr bytes returned inline to the model
+    code_mode_max_turn_output_bytes: int = 16_777_216  # Maximum captured stdout+stderr bytes per turn before truncation
     allowed_tools: tuple[str, ...] = ()  # Non-empty allowlist of permitted tool names
     denied_tools: tuple[str, ...] = ()  # Denylist of forbidden tool names
     allowed_backends: tuple[str, ...] = ()  # Non-empty allowlist of permitted backend names
@@ -1267,6 +1293,11 @@ class ProfilePolicy:
             "rlm_max_concurrency": self.rlm_max_concurrency,
             "rlm_max_total_tokens": self.rlm_max_total_tokens,
             "rlm_max_cost_usd": self.rlm_max_cost_usd,
+            "allow_code_mode": self.allow_code_mode,
+            "code_mode_max_turns": self.code_mode_max_turns,
+            "code_mode_turn_timeout_s": self.code_mode_turn_timeout_s,
+            "code_mode_inline_stdout_bytes": self.code_mode_inline_stdout_bytes,
+            "code_mode_max_turn_output_bytes": self.code_mode_max_turn_output_bytes,
             "allowed_tools": list(self.allowed_tools),
             "denied_tools": list(self.denied_tools),
             "allowed_backends": list(self.allowed_backends),
@@ -1351,6 +1382,9 @@ def compile_profile_policy(
     present_lpe, raw_lpe = _nested_get(doc, ("execution", "llm_proxy_enabled"))
     if present_lpe and raw_lpe is None:
         raise ProveviError("profile execution.llm_proxy_enabled must be true or false, not None")
+    present_acm, raw_acm = _nested_get(doc, ("execution", "allow_code_mode"))
+    if present_acm and raw_acm is None:
+        raise ProveviError("profile execution.allow_code_mode must be true or false, not None")
 
     return ProfilePolicy(
         network_mode=net_mode,
@@ -1376,6 +1410,13 @@ def compile_profile_policy(
         rlm_max_concurrency=_as_pos_int_default(doc, ("execution", "rlm_max_concurrency"), 4),
         rlm_max_total_tokens=_as_pos_int_opt(doc, ("execution", "rlm_max_total_tokens")),
         rlm_max_cost_usd=_as_pos_float_opt(doc, ("execution", "rlm_max_cost_usd")),
+        allow_code_mode=_as_bool_opt(doc, ("execution", "allow_code_mode"), False),
+        code_mode_max_turns=_as_pos_int_default(doc, ("execution", "code_mode_max_turns"), 16),
+        code_mode_turn_timeout_s=_as_pos_float_default(doc, ("execution", "code_mode_turn_timeout_s"), 60.0),
+        code_mode_inline_stdout_bytes=_as_pos_int_default(doc, ("execution", "code_mode_inline_stdout_bytes"), 4096),
+        code_mode_max_turn_output_bytes=_as_pos_int_default(
+            doc, ("execution", "code_mode_max_turn_output_bytes"), 16_777_216
+        ),
         allowed_tools=_as_str_tuple(doc, ("tools", "allowed_tools")),
         denied_tools=_as_str_tuple(doc, ("tools", "denied_tools")),
         allowed_backends=_as_str_tuple(doc, ("execution", "allowed_backends")),

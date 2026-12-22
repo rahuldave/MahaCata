@@ -385,6 +385,18 @@ def _run_file_to_payload_dict(rf: Any) -> dict[str, Any]:
             **({"provcat_ro_prefixes": list(rf.agent.provcat_ro_prefixes)} if rf.agent.provcat_ro_prefixes else {}),
             **({"llm_models": list(rf.agent.llm_models)} if rf.agent.llm_models else {}),
             **({"otel_ingest": True} if rf.agent.otel_ingest else {}),
+            **({"workspace_uri": rf.agent.workspace_uri} if rf.agent.workspace_uri else {}),
+            **({"workspace_mode": rf.agent.workspace_mode} if rf.agent.workspace_mode else {}),
+            **(
+                {"workspace_export_patch": rf.agent.workspace_export_patch}
+                if rf.agent.workspace_export_patch is not None
+                else {}
+            ),
+            **({"tool_mode": rf.agent.tool_mode} if rf.agent.tool_mode != "direct" else {}),
+            **({"code_runtime_image": rf.agent.code_runtime_image} if rf.agent.code_runtime_image else {}),
+            **({"code_pkg_uri": rf.agent.code_pkg_uri} if rf.agent.code_pkg_uri else {}),
+            **({"rlm_default_model": rf.agent.rlm_default_model} if rf.agent.rlm_default_model else {}),
+            **({"direct_mcp_tools": list(rf.agent.direct_mcp_tools)} if rf.agent.direct_mcp_tools else {}),
             "settings": dict(rf.agent.settings),
             "limits": dict(rf.agent.limits),
             "stream": rf.agent.stream,
@@ -673,6 +685,10 @@ def cmd_run(args) -> int:
         or bool(rf.agent.mcp_servers)
         or bool(rf.agent.provcat_ro_prefixes)
         or bool(rf.agent.llm_models)
+        or rf.agent.tool_mode != "direct"
+        or rf.agent.code_runtime_image is not None
+        or rf.agent.code_pkg_uri is not None
+        or rf.agent.rlm_default_model is not None
         or bool(resolved_cm is not None and resolved_cm.llm_models)
         or (not _agent_uses_offline_mock(rf.agent) and rf.agent.model.startswith("model://"))
     )
@@ -884,7 +900,16 @@ def cmd_sweep(args) -> int:
         or eff_code_dir is not None
         or eff_runtime == "single_container"
         or any(
-            bool(s.mcp_servers or s.provcat_ro_prefixes or s.llm_models or s.agent)
+            bool(
+                s.mcp_servers
+                or s.provcat_ro_prefixes
+                or s.llm_models
+                or s.agent
+                or s.tool_mode != "direct"
+                or s.code_runtime_image
+                or s.code_pkg_uri
+                or s.rlm_default_model
+            )
             or s.model.startswith("code+pkg://")
             or bool(s.settings.get("code_pkg"))
             or _normalize_runtime_name(s.runtime) == "single_container"

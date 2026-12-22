@@ -91,7 +91,12 @@ _MLFLOW_ENV = {
     "MLFLOW_SUPPRESS_PRINTING_URL_TO_STDOUT": "true",
 }
 # The GenAI operation of each step that has one, as provrun's spans name it.
-_OPERATION = {"model_called": "chat", "tool_called": "execute_tool", "sandbox_started": "invoke_agent"}
+_OPERATION = {
+    "model_called": "chat",
+    "tool_called": "execute_tool",
+    "code_executed": "execute_code",
+    "sandbox_started": "invoke_agent",
+}
 # Step data that becomes a span attribute, with the attribute's name.
 _ATTRIBUTES = {
     "model": "gen_ai.request.model",

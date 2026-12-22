@@ -519,6 +519,25 @@ class DagRunExecutor(RunExecutor):
                     if setup.llm_models
                     else (list(resolved_agent.llm_models) if resolved_agent is not None else [])
                 )
+                eff_tool_mode = (
+                    setup.tool_mode
+                    if setup.tool_mode != "direct"
+                    else (resolved_agent.tool_mode if resolved_agent is not None else "direct")
+                )
+                eff_code_runtime_image = setup.code_runtime_image or (
+                    resolved_agent.code_runtime_image if resolved_agent is not None else None
+                )
+                eff_code_pkg_uri = setup.code_pkg_uri or (
+                    resolved_agent.code_pkg_uri if resolved_agent is not None else None
+                )
+                eff_rlm_default_model = setup.rlm_default_model or (
+                    resolved_agent.rlm_default_model if resolved_agent is not None else None
+                )
+                eff_direct_mcp_tools = (
+                    list(setup.direct_mcp_tools)
+                    if setup.direct_mcp_tools
+                    else (list(resolved_agent.direct_mcp_tools) if resolved_agent is not None else [])
+                )
                 eff_otel_ingest = bool(setup.otel_ingest)
                 from .runner import _normalize_runtime_name, _parse_settings_runtime
 
@@ -550,6 +569,11 @@ class DagRunExecutor(RunExecutor):
                         "eff_mcp_servers": eff_mcp_servers,
                         "eff_provcat_ro_prefixes": eff_provcat_ro_prefixes,
                         "eff_llm_models": eff_llm_models,
+                        "eff_tool_mode": eff_tool_mode,
+                        "eff_code_runtime_image": eff_code_runtime_image,
+                        "eff_code_pkg_uri": eff_code_pkg_uri,
+                        "eff_rlm_default_model": eff_rlm_default_model,
+                        "eff_direct_mcp_tools": eff_direct_mcp_tools,
                         "eff_otel_ingest": eff_otel_ingest,
                         "eff_setup_runtime": eff_setup_runtime,
                         "eff_limits": eff_limits,
@@ -736,15 +760,30 @@ class DagRunExecutor(RunExecutor):
                 eff_mcp_servers = sctx["eff_mcp_servers"]
                 eff_provcat_ro_prefixes = sctx["eff_provcat_ro_prefixes"]
                 eff_llm_models = sctx["eff_llm_models"]
+                eff_tool_mode = sctx["eff_tool_mode"]
+                eff_code_runtime_image = sctx["eff_code_runtime_image"]
+                eff_code_pkg_uri = sctx["eff_code_pkg_uri"]
+                eff_rlm_default_model = sctx["eff_rlm_default_model"]
+                eff_direct_mcp_tools = sctx["eff_direct_mcp_tools"]
                 eff_otel_ingest = sctx["eff_otel_ingest"]
                 cell_runtime = sctx["eff_setup_runtime"]
                 all_inputs = [*question.inputs, *dep_inputs]
                 eff_settings = dict(setup.settings)
                 from .backends import backend_supports, load_backend
 
+                if (eff_tool_mode != "direct" or eff_rlm_default_model is not None) and (
+                    question.mock_response is not None or eff_settings.get("mock_response") is not None
+                ):
+                    raise RunSettingError(
+                        f"setup {setup.name!r}: mock_response is forbidden when "
+                        "tool_mode != 'direct' or rlm_default_model is set"
+                    )
+
                 if (
                     question.mock_response is not None
                     and backend_supports(eff_backend, "supports_offline_mock")
+                    and eff_tool_mode == "direct"
+                    and eff_rlm_default_model is None
                     and not eff_tools
                     and not eff_mcp_servers
                     and not eff_provcat_ro_prefixes
@@ -770,6 +809,11 @@ class DagRunExecutor(RunExecutor):
                     workspace_uri=setup.workspace_uri,
                     workspace_mode=setup.workspace_mode,
                     workspace_export_patch=setup.workspace_export_patch,
+                    tool_mode=eff_tool_mode,
+                    code_runtime_image=eff_code_runtime_image,
+                    code_pkg_uri=eff_code_pkg_uri,
+                    rlm_default_model=eff_rlm_default_model,
+                    direct_mcp_tools=eff_direct_mcp_tools,
                     settings=eff_settings,
                     limits=eff_limits,
                     stream=setup.stream,

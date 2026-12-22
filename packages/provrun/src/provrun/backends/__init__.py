@@ -232,9 +232,9 @@ class InProcessBackend(Backend):
                 t_val = float(raw_timeout)
                 if not math.isfinite(t_val) or t_val <= 0:
                     raise ValueError(f"agent.limits['timeout'] must be a positive finite number, got {raw_timeout!r}")
-                # Give isolated code+pkg workers a small grace margin so run_sandboxed_worker
-                # kills the process group and raises ProvrunError instead of racing on CancelledError.
-                timeout = t_val + 2.0 if run.code_manifest is not None else t_val
+                # Give isolated code+pkg and Code Mode runs a small grace margin so sandbox runners
+                # kill the process group and raise cleanly instead of racing on CancelledError.
+                timeout = t_val + 2.0 if (run.code_manifest is not None or agent.tool_mode != "direct") else t_val
             try:
                 result = await asyncio.wait_for(self.execute(ctx, agent, run), timeout)
             except BaseException as e:

@@ -574,7 +574,9 @@ def build_docker_run_command(
     input_dir: Path,  # Host staged /input directory mounted read-only at /input
     output_dir: Path,  # Host /output directory mounted read-write at /output
     scratch_dir: Path,  # Host /scratch directory mounted read-write at /scratch
-    events_file: Path,  # Host pre-created events.ndjson file bind-mounted at /run/provrun-events/events.ndjson
+    events_file: Path | None = None,  # Optional host pre-created events.ndjson bind-mounted at /run/provrun-events
+    turns_dir: Path | None = None,  # Optional host read-only turns directory bind-mounted at /run/provrun-turns
+    detached: bool = False,  # When True, start a detached persistent container (-d without --rm)
     code_dir: Path | None = None,  # Optional host verified code directory mounted read-only at /code
     skills_dir: Path | None = None,  # Optional host staged /skills directory mounted read-only at /skills
     paged_dir: Path | None = None,  # Optional host sibling /paged directory mounted read-only at /paged
@@ -632,18 +634,25 @@ def build_docker_run_command(
     else:
         docker_net = clean_net
 
-    if events_file.is_symlink():
-        raise RunSettingError(f"container events_file must not be a symlink: {events_file}")
-    if events_file.exists() and not events_file.is_file():
-        raise RunSettingError(f"container events_file must be a regular file: {events_file}")
-    if not events_file.exists():
-        events_file.parent.mkdir(parents=True, exist_ok=True)
-        events_file.touch()
+    host_events: Path | None = None
+    if events_file is not None:
+        if events_file.is_symlink():
+            raise RunSettingError(f"container events_file must not be a symlink: {events_file}")
+        if events_file.exists() and not events_file.is_file():
+            raise RunSettingError(f"container events_file must be a regular file: {events_file}")
+        if not events_file.exists():
+            events_file.parent.mkdir(parents=True, exist_ok=True)
+            events_file.touch()
+        host_events = _validate_mount_path(events_file, label="events_file", reject_symlink=True)
 
     host_in = _validate_mount_path(input_dir, label="input_dir", must_be_dir=True)
     host_out = _validate_mount_path(output_dir, label="output_dir", must_be_dir=True)
     host_scratch = _validate_mount_path(scratch_dir, label="scratch_dir", must_be_dir=True)
-    host_events = _validate_mount_path(events_file, label="events_file", reject_symlink=True)
+    host_turns = (
+        _validate_mount_path(turns_dir, label="turns_dir", reject_symlink=True, must_be_dir=True)
+        if turns_dir is not None
+        else None
+    )
     host_skills = (
         _validate_mount_path(skills_dir, label="skills_dir", must_be_dir=True) if skills_dir is not None else None
     )
@@ -690,7 +699,7 @@ def build_docker_run_command(
     cmd: list[str] = [
         docker_bin,
         "run",
-        "--rm",
+        "-d" if detached else "--rm",
         *(["--pull", clean_pull] if clean_pull is not None else []),
         "--name",
         clean_name,
@@ -711,10 +720,10 @@ def build_docker_run_command(
         "--network",
         docker_net,
         "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=256m",
-        "--tmpfs",
-        "/run/provrun-events:rw,noexec,nosuid,size=16m",
+        "/tmp:rw,noexec,nosuid,size=64m" if detached else "/tmp:rw,noexec,nosuid,size=256m",
     ]
+    if host_events is not None:
+        cmd.extend(["--tmpfs", "/run/provrun-events:rw,noexec,nosuid,size=16m"])
     if host_broker_tok is not None:
         cmd.extend(["--tmpfs", "/run/mahacata:rw,noexec,nosuid,size=4m"])
     if memory_limit is not None:
@@ -772,12 +781,16 @@ def build_docker_run_command(
         cmd.extend(["-v", f"{host_workspace}:/workspace:rw"])
     cmd.extend(["-v", f"{host_out}:/output:rw"])
     cmd.extend(["-v", f"{host_scratch}:/scratch:rw"])
-    cmd.extend(["-v", f"{host_events}:/run/provrun-events/events.ndjson:rw"])
+    if host_events is not None:
+        cmd.extend(["-v", f"{host_events}:/run/provrun-events/events.ndjson:rw"])
+    if host_turns is not None:
+        cmd.extend(["-v", f"{host_turns}:/run/provrun-turns:ro"])
     if host_broker_sock is not None:
         cmd.extend(["-v", f"{host_broker_sock}:{clean_broker_sock}:rw"])
     if host_broker_tok is not None:
         cmd.extend(["-v", f"{host_broker_tok}:/run/mahacata/broker.token:ro"])
-    cmd.extend(["--workdir", "/code" if host_code is not None else "/scratch"])
+    workdir_target = "/code" if host_code is not None else ("/workspace" if host_workspace is not None else "/scratch")
+    cmd.extend(["--workdir", workdir_target])
 
     path_env: str | None = None
     if eff_agent_tools_bin is not None:
@@ -800,8 +813,8 @@ def build_docker_run_command(
         input_dir="/input",
         output_dir="/output",
         scratch_dir="/scratch",
-        request_path="/input/_request.json",
-        events_out="/run/provrun-events/events.ndjson",
+        request_path="/input/_request.json" if host_events is not None else None,
+        events_out="/run/provrun-events/events.ndjson" if host_events is not None else None,
         path_env=path_env,
         pythonpath=eff_pythonpath,
         skills_dir="/skills" if host_skills is not None else None,

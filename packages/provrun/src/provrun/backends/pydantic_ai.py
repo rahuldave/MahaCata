@@ -42,10 +42,12 @@ import asyncio
 import dataclasses
 import hashlib
 import inspect
+import itertools
 import json
 import math
 import os
 import re
+import stat
 import threading
 import urllib.parse
 from collections.abc import Mapping
@@ -57,6 +59,7 @@ from ..cost import estimate_call_cost, extract_usage_details
 from ..errors import ProvrunError, RunSettingError
 from ..mcp_cli import broker_http_request
 from ..mcp_gateway import McpGatewayError
+from ..outputs import write_regular_file_nofollow
 from . import InProcessBackend, Pieces, RunResult
 
 if TYPE_CHECKING:
@@ -67,7 +70,7 @@ if TYPE_CHECKING:
     from ..spec import AgentSpec, RunSpec
     from ..tools import ToolRegistry
 
-__all__ = ["PydanticAIBackend", "broker_gateway_toolset", "evidence_capability"]
+__all__ = ["PydanticAIBackend", "broker_gateway_toolset", "code_mode_toolset", "evidence_capability"]
 
 
 def _needs():
@@ -260,13 +263,15 @@ def evidence_capability(
 
 
 _BROKER_GATEWAY_SENTINEL: Any = object()
+_CODE_MODE_RUN_CODE_SENTINEL: Any = object()
+_SKIP_TOOL_CALLED_SENTINELS: tuple[Any, ...] = (_BROKER_GATEWAY_SENTINEL, _CODE_MODE_RUN_CODE_SENTINEL)
 _SAFE_TOOL_CHARS = re.compile(r"[^A-Za-z0-9_-]+")
 _MAX_TOOL_NAME_LEN = 64
 _RETRYABLE_GATEWAY_STATUSES: frozenset[int] = frozenset({400, 403, 404, 408, 413, 429, 502})
 
 
 def _is_broker_gateway_tool(run_ctx: Any, tool_name: str) -> bool:
-    """Return True only when tool_name resolves to a genuine BrokerGatewayToolset tool."""
+    """Return True when tool_name emits its own authoritative evidence (BrokerGateway or CodeMode run_code)."""
     tm = getattr(run_ctx, "tool_manager", None)
     tools = getattr(tm, "tools", None)
     if not isinstance(tools, Mapping):
@@ -275,7 +280,8 @@ def _is_broker_gateway_tool(run_ctx: Any, tool_name: str) -> bool:
     seen: set[int] = set()
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if getattr(cur, "_provrun_broker_gateway_sentinel", None) is _BROKER_GATEWAY_SENTINEL:
+        marker = getattr(cur, "_provrun_broker_gateway_sentinel", None)
+        if any(marker is s for s in _SKIP_TOOL_CALLED_SENTINELS):
             return True
         cur = getattr(cur, "source_tool", None)
     return False
@@ -534,6 +540,456 @@ def broker_gateway_toolset(
     return BrokerGatewayToolset()
 
 
+def code_mode_toolset(
+    sandbox_session: Any,  # Active CodeRunner / CodeSandboxSession executing sandboxed code turns
+    tool_index: Mapping[str, Any],  # Host policy-filtered MCP tool index snapshot
+    ctx: RunContext,  # RunContext whose recorder receives authoritative code_executed events
+    *,
+    policy: Any = None,  # Optional ProfilePolicy supplying code_mode_max_turns
+    max_retries: int = 1,  # Maximum tool retries on ModelRetry
+    toolset_id: str | None = None,  # Optional explicit PydanticAI toolset ID
+) -> AbstractToolset[Any]:  # Native PydanticAI AbstractToolset exposing search_tools and run_code
+    """Create a PydanticAI toolset exposing ``search_tools`` and ``run_code`` over a ``CodeSandboxSession``.
+
+    ``run_code`` executes inside ``sandbox_session``'s serialization lock, stamps host-authoritative
+    ``code_turn_id`` on ``BrokerGatewaySession``, emits one ``code_executed`` event directly via
+    ``ctx.recorder.emit()`` (never ``step_failed`` on non-zero script exit), and carries a sentinel
+    suppressing duplicate ``tool_called`` recording in ``evidence_capability``.
+    """
+    _needs()
+    from pydantic_ai import ModelRetry
+    from pydantic_ai.mcp import TOOL_SCHEMA_VALIDATOR
+    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
+
+    from ..code_sandbox import DEFAULT_CODE_MODE_MAX_TURNS, VALID_CODE_LANGS
+
+    eff_id = toolset_id if toolset_id is not None else f"code-mode:{ctx.run_id}"
+    max_turns = (
+        int(policy.code_mode_max_turns)
+        if policy is not None and getattr(policy, "code_mode_max_turns", None) is not None
+        else int(getattr(sandbox_session, "max_turns", DEFAULT_CODE_MODE_MAX_TURNS))
+    )
+    raw_tools = list(tool_index.get("tools") or []) if isinstance(tool_index, Mapping) else []
+    raw_servers = list(tool_index.get("servers") or []) if isinstance(tool_index, Mapping) else []
+
+    @dataclasses.dataclass(kw_only=True)
+    class _CodeModeRunCodeTool(ToolsetTool[Any]):
+        """ToolsetTool subclass suppressing duplicate tool_called wrapping for run_code."""
+
+        _provrun_broker_gateway_sentinel = _CODE_MODE_RUN_CODE_SENTINEL
+
+    class CodeModeToolset(AbstractToolset[Any]):
+        """PydanticAI AbstractToolset providing on-demand tool search and sandboxed code execution."""
+
+        def __init__(self) -> None:
+            self._turn_seq = itertools.count(1)
+
+        @property
+        def id(self) -> str | None:
+            """Return the unique identifier for this Code Mode toolset."""
+            return eff_id
+
+        async def get_tools(self, run_ctx: Any) -> dict[str, ToolsetTool[Any]]:
+            """Expose ``search_tools`` and ``run_code`` tool definitions to the model."""
+            del run_ctx
+            search_def = ToolDefinition(
+                name="search_tools",
+                description=(
+                    "Search the policy-filtered MCP tool catalog on demand. "
+                    "Returns matching tool names, descriptions, input JSON schemas, and CLI wrapper paths."
+                ),
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "description": "Case-insensitive substring query (empty string lists all tools).",
+                            "default": "",
+                        },
+                        "server": {
+                            "type": ["string", "null"],
+                            "description": "Optional MCP server name or mcp:// URI filter.",
+                            "default": None,
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            )
+            run_def = ToolDefinition(
+                name="run_code",
+                description=(
+                    "Execute a Python or Bash script inside the zero-credential sandbox. "
+                    "Import `mcp` and `llm` from `provrun_tools` (on PYTHONPATH) or run `/tools/bin/mcp-call` "
+                    "and `/tools/bin/llm-query`. Files in `/scratch`, `/workspace`, and `/output` persist across turns."
+                ),
+                parameters_json_schema={
+                    "type": "object",
+                    "properties": {
+                        "code": {
+                            "type": "string",
+                            "description": "Script source code to run inside the sandbox.",
+                        },
+                        "lang": {
+                            "type": "string",
+                            "enum": list(VALID_CODE_LANGS),
+                            "description": "Script language ('python' or 'bash'). Defaults to 'python'.",
+                            "default": "python",
+                        },
+                    },
+                    "required": ["code"],
+                    "additionalProperties": False,
+                },
+            )
+            return {
+                "search_tools": ToolsetTool(
+                    toolset=self,
+                    tool_def=search_def,
+                    max_retries=max(0, max_retries),
+                    args_validator=TOOL_SCHEMA_VALIDATOR,
+                ),
+                "run_code": _CodeModeRunCodeTool(
+                    toolset=self,
+                    tool_def=run_def,
+                    max_retries=max(0, max_retries),
+                    args_validator=TOOL_SCHEMA_VALIDATOR,
+                ),
+            }
+
+        async def call_tool(
+            self,
+            name: str,
+            tool_args: dict[str, Any],
+            run_ctx: Any,
+            tool: ToolsetTool[Any],
+        ) -> Any:
+            """Dispatch ``search_tools`` or ``run_code``."""
+            del run_ctx, tool
+            if name == "search_tools":
+                query = str(tool_args.get("query") or "").strip().lower()
+                srv_filter = tool_args.get("server")
+                clean_srv = srv_filter.strip().lower() if isinstance(srv_filter, str) and srv_filter.strip() else None
+                matches: list[dict[str, Any]] = []
+                for item in raw_tools:
+                    if not isinstance(item, Mapping):
+                        continue
+                    s_name = str(item.get("server") or "")
+                    s_uri = str(item.get("server_uri") or "")
+                    if clean_srv is not None and clean_srv not in (s_name.lower(), s_uri.lower()):
+                        continue
+                    hay = " ".join(
+                        [
+                            s_name,
+                            s_uri,
+                            str(item.get("name") or ""),
+                            str(item.get("description") or ""),
+                        ]
+                    ).lower()
+                    if query and query not in hay:
+                        continue
+                    matches.append(dict(item))
+                return {
+                    "servers": [
+                        {"server": s.get("server"), "server_uri": s.get("server_uri")}
+                        for s in raw_servers
+                        if isinstance(s, Mapping)
+                    ],
+                    "matches": matches,
+                    "total_matches": len(matches),
+                }
+
+            if name == "run_code":
+                code = tool_args.get("code")
+                if not isinstance(code, str) or not code.strip():
+                    raise ModelRetry("run_code requires a non-empty string 'code'")
+                raw_lang = tool_args.get("lang", "python")
+                lang = raw_lang.strip().lower() if isinstance(raw_lang, str) else ""
+                if lang not in VALID_CODE_LANGS:
+                    raise ModelRetry(f"run_code 'lang' must be one of {list(VALID_CODE_LANGS)}, got {raw_lang!r}")
+                if getattr(sandbox_session, "turn_count", 0) >= max_turns:
+                    raise ModelRetry(
+                        f"Code Mode turn limit ({max_turns}) reached; summarize your findings and return your answer."
+                    )
+                turn_id = f"turn_{next(self._turn_seq)}"
+                try:
+                    res = await sandbox_session.execute(turn_id, code, lang)
+                except ProvrunError as exc:
+                    raise ModelRetry(f"Code execution blocked: {exc}") from None
+
+                ev_data: dict[str, Any] = {
+                    "code_turn_id": res.turn_id,
+                    "turn_index": res.turn_index,
+                    "lang": res.lang,
+                    "exit_code": res.exit_code,
+                    "timed_out": res.timed_out,
+                    "duration_ms": res.duration_ms,
+                    "stdout_bytes": res.stdout_bytes,
+                    "stderr_bytes": res.stderr_bytes,
+                    "truncated_inline": res.truncated_inline,
+                    "script_sha256": res.script_sha256,
+                    "stdout_sha256": res.stdout_sha256,
+                    "stderr_sha256": res.stderr_sha256,
+                }
+                if res.stdout_path is not None:
+                    ev_data["stdout_path"] = res.stdout_path
+                if res.stderr_path is not None:
+                    ev_data["stderr_path"] = res.stderr_path
+                if res.container_recycled:
+                    ev_data["container_recycled"] = True
+                if res.warnings:
+                    ev_data["warnings"] = list(res.warnings)
+
+                ctx.recorder.emit(
+                    "code_executed",
+                    "CodeModeToolset",
+                    refs=[ctx.run_uri],
+                    data=ev_data,
+                    payload={"script": code, "stdout": res.stdout, "stderr": res.stderr},
+                )
+                return res.inline_output
+
+            raise ModelRetry(f"Unknown Code Mode tool {name!r}")
+
+    return CodeModeToolset()
+
+
+def _direct_host_mcp_toolset(
+    *,
+    gateway: Any,  # Host BrokerGateway executing in-process direct MCP calls with stamp_code_turn=False
+    session: Any,  # Host BrokerGatewaySession owning authorized MCP manifests
+    direct_mcp_tools: list[str],  # Validated list of "<server>/<tool>" or "mcp://.../<tool>" entries
+    tool_index: Mapping[str, Any],  # Host policy-filtered MCP tool index snapshot
+    max_retries: int = 1,  # Maximum retries on ModelRetry
+) -> AbstractToolset[Any]:
+    """Build a host-only PydanticAI toolset exposing selected ``direct_mcp_tools`` in ``hybrid`` mode.
+
+    Calls execute directly via ``gateway.call_tool(session, ..., stamp_code_turn=False)`` so
+    host-side direct calls never spoof or collide with ``active_code_turn_id``.
+    """
+    _needs()
+    from pydantic_ai import ModelRetry
+    from pydantic_ai.mcp import TOOL_SCHEMA_VALIDATOR
+    from pydantic_ai.tools import ToolDefinition
+    from pydantic_ai.toolsets import AbstractToolset, ToolsetTool
+
+    servers_map: Mapping[str, Any] = getattr(session, "servers", {}) or {}
+    by_name: dict[str, list[str]] = {}
+    for s_uri, man in servers_map.items():
+        s_name = getattr(man, "name", "")
+        if s_name:
+            by_name.setdefault(s_name, []).append(s_uri)
+
+    indexed_by_pair: dict[tuple[str, str], Mapping[str, Any]] = {}
+    for item in tool_index.get("tools") or []:
+        if isinstance(item, Mapping):
+            s_u = str(item.get("server_uri") or "")
+            t_n = str(item.get("name") or "")
+            if s_u and t_n:
+                indexed_by_pair[(s_u, t_n)] = item
+
+    used_names: set[str] = set()
+    resolved_specs: list[tuple[str, str, str, str, Mapping[str, Any] | None]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for entry in direct_mcp_tools:
+        srv_part, _, tool_part = entry.rpartition("/")
+        srv_key = srv_part.strip()
+        tool_name = tool_part.strip()
+        if srv_key.startswith("mcp://"):
+            if srv_key not in servers_map:
+                raise RunSettingError(
+                    f"direct_mcp_tools entry {entry!r} references unauthorized MCP server {srv_key!r}"
+                )
+            server_uri = srv_key
+        else:
+            matches = by_name.get(srv_key, [])
+            if not matches:
+                raise RunSettingError(
+                    f"direct_mcp_tools entry {entry!r} references unknown or unauthorized MCP server {srv_key!r}"
+                )
+            if len(matches) > 1:
+                raise RunSettingError(
+                    f"direct_mcp_tools entry {entry!r} is ambiguous across multiple MCP servers {matches!r}; "
+                    "use the full 'mcp://.../<tool>' form"
+                )
+            server_uri = matches[0]
+
+        manifest = servers_map[server_uri]
+        allowed_tools = getattr(getattr(manifest, "policy", None), "allowed_tools", ()) or ()
+        idx_item = indexed_by_pair.get((server_uri, tool_name))
+        if allowed_tools and tool_name not in allowed_tools:
+            raise RunSettingError(f"direct_mcp_tools entry {entry!r} is forbidden by mcp.yaml policy.allowed_tools")
+        if idx_item is None and not allowed_tools:
+            raise RunSettingError(
+                f"direct_mcp_tools entry {entry!r} was not found in the authorized tool catalog for {server_uri!r}"
+            )
+        if (server_uri, tool_name) in seen_pairs:
+            continue
+        seen_pairs.add((server_uri, tool_name))
+        server_name = getattr(manifest, "name", srv_key) or srv_key
+        exposed = _make_gateway_tool_name(server_name, tool_name, server_uri, used_names)
+        resolved_specs.append((exposed, server_uri, server_name, tool_name, idx_item))
+
+    @dataclasses.dataclass(kw_only=True)
+    class _HybridDirectMcpTool(ToolsetTool[Any]):
+        """ToolsetTool subclass carrying the BrokerGateway dedup sentinel."""
+
+        _provrun_broker_gateway_sentinel = _BROKER_GATEWAY_SENTINEL
+
+    class _HybridDirectMcpToolset(AbstractToolset[Any]):
+        """Host-side direct MCP toolset calling BrokerGateway.call_tool(..., stamp_code_turn=False)."""
+
+        def __init__(self) -> None:
+            self._routes: dict[str, tuple[str, str, str]] = {}
+            self._tools_map: dict[str, ToolsetTool[Any]] = {}
+            for exposed, server_uri, server_name, tool_name, idx_item in resolved_specs:
+                raw_desc = idx_item.get("description") if isinstance(idx_item, Mapping) else None
+                desc = (
+                    f"[MCP {server_name}] {raw_desc.strip()}"
+                    if isinstance(raw_desc, str) and raw_desc.strip()
+                    else f"[MCP {server_name}]"
+                )
+                raw_schema = idx_item.get("inputSchema") if isinstance(idx_item, Mapping) else None
+                tdef = ToolDefinition(
+                    name=exposed,
+                    description=desc,
+                    parameters_json_schema=_normalize_tool_schema(raw_schema),
+                    metadata={
+                        "broker_gateway": True,
+                        "hybrid_direct": True,
+                        "server_uri": server_uri,
+                        "server_name": server_name,
+                        "mcp_tool": tool_name,
+                    },
+                )
+                self._tools_map[exposed] = _HybridDirectMcpTool(
+                    toolset=self,
+                    tool_def=tdef,
+                    max_retries=max(0, max_retries),
+                    args_validator=TOOL_SCHEMA_VALIDATOR,
+                )
+                self._routes[exposed] = (server_uri, tool_name, server_name)
+
+        @property
+        def id(self) -> str | None:
+            """Return the unique identifier for this hybrid direct MCP toolset."""
+            return f"hybrid-direct-mcp:{getattr(session, 'execution_id', 'session')}"
+
+        async def get_tools(self, run_ctx: Any) -> dict[str, ToolsetTool[Any]]:
+            """Return the pre-authorized direct MCP tools for hybrid mode."""
+            del run_ctx
+            return self._tools_map
+
+        async def call_tool(
+            self,
+            name: str,
+            tool_args: dict[str, Any],
+            run_ctx: Any,
+            tool: ToolsetTool[Any],
+        ) -> Any:
+            """Execute one host-side direct MCP tool call with ``stamp_code_turn=False``."""
+            del run_ctx, tool
+            route = self._routes.get(name)
+            if route is None:
+                raise ModelRetry(f"Unknown direct MCP tool {name!r}")
+            server_uri, orig_name, server_name = route
+            if not isinstance(tool_args, Mapping):
+                raise ModelRetry(f"Arguments for {name!r} must be a JSON object")
+            args_dict = dict(tool_args)
+            try:
+                json.dumps(args_dict, allow_nan=False)
+            except (ValueError, TypeError) as exc:
+                raise ModelRetry(f"Arguments for {name!r} must be valid finite JSON: {exc}") from None
+            try:
+                result = await asyncio.to_thread(
+                    gateway.call_tool,
+                    session,
+                    server=server_uri,
+                    tool_name=orig_name,
+                    arguments=args_dict,
+                    stamp_code_turn=False,
+                )
+            except McpGatewayError as exc:
+                if exc.status_code in _RETRYABLE_GATEWAY_STATUSES:
+                    raise ModelRetry(
+                        f"MCP tool {server_name}/{orig_name} failed (HTTP {exc.status_code}): {exc}"
+                    ) from None
+                raise
+            if isinstance(result, Mapping) and result.get("isError") is True:
+                raise ModelRetry(f"MCP tool {server_name}/{orig_name} returned an error: {_dump(result)}")
+            return result
+
+    return _HybridDirectMcpToolset()
+
+
+def _code_mode_instructions_block(agent: AgentSpec, run: RunSpec) -> str:
+    """Build concise Code Mode capability instructions naming servers, llm.query(), and sandbox paths."""
+    tool_index = run.tool_index or {}
+    srv_names = sorted(
+        {
+            str(s.get("server") or "")
+            for s in (tool_index.get("servers") or [])
+            if isinstance(s, Mapping) and s.get("server")
+        }
+    )
+    lines = [
+        "## Code Mode Sandbox",
+        (
+            "You have `search_tools` (discover MCP tool schemas on demand) and `run_code` "
+            "(run Python or Bash inside an isolated zero-credential sandbox)."
+        ),
+        f"- Read-only directories: {run.agent_input} (inputs), {run.agent_tools_dir} (tools SDK & CLI).",
+        (
+            f"- Writable persistent directories: {run.agent_scratch} (scratch & /scratch/turns/ logs), "
+            f"{run.agent_output} (final artifacts)."
+        ),
+    ]
+    if run.workspace_dir is not None and run.workspace_dir.is_dir():
+        lines.append(f"- Writable workspace: {run.agent_workspace}.")
+    if srv_names:
+        lines.append(
+            "- Authorized MCP servers (call via `from provrun_tools import mcp` "
+            f"or `/tools/bin/mcp-call`): {', '.join(srv_names)}."
+        )
+    if (
+        agent.llm_models
+        or agent.rlm_default_model
+        or (run.broker_session is not None and getattr(run.broker_session, "llm_models", None))
+    ):
+        lines.append(
+            "- Recursive LLM sub-calls are available inside Python via "
+            "`from provrun_tools import llm; llm.query(...)` or `/tools/bin/llm-query`."
+        )
+    lines.append(
+        "Keep printed summaries concise; save large intermediate results to `/scratch` and inspect slices as needed."
+    )
+    return "\n".join(lines)
+
+
+def _write_response_txt_safe(output_dir: Path, output: str) -> None:
+    """Write ``/output/response.txt`` safely via ``os.lstat`` + ``O_CREAT | O_EXCL | O_NOFOLLOW`` if absent."""
+    response = output_dir / "response.txt"
+    try:
+        st = os.lstat(response)
+    except FileNotFoundError:
+        try:
+            write_regular_file_nofollow(
+                response,
+                output.encode("utf-8"),
+                root=output_dir,
+                label="output",
+                mode=0o644,
+            )
+        except (ValueError, OSError) as exc:
+            raise ProvrunError(f"failed to write /output/response.txt safely: {exc}") from exc
+        return
+    except OSError as exc:  # pragma: no cover - defensive lstat guard
+        raise ProvrunError(f"cannot inspect /output/response.txt safely: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise ProvrunError("/output/response.txt must be a regular file, not a symlink or special file")
+    if st.st_nlink != 1:
+        raise ProvrunError("/output/response.txt must not be a hard link")
+
+
 _ENV_LOCK = threading.Lock()
 
 # Maps PydanticAI provider names to (constructor_kwarg, candidate_env_vars) pairs so leased
@@ -726,48 +1182,91 @@ class PydanticAIBackend(InProcessBackend):
             )
         sandbox = Sandbox(SandboxConfig(mounts=mounts))
         registry = self._registry or ToolRegistry()
-        toolsets = [FileSystemToolset(sandbox)]
-        tools = registry.get(agent.tools)
-        if any(t.mode != "in_process" for t in tools):
-            raise ValueError("the pydantic-ai backend runs in_process tools only")
-        if tools:
-            toolsets.append(FunctionToolset([t.fn for t in tools]))
-        has_broker_sock = run.broker_socket_path is not None
-        has_broker_url = isinstance(run.broker_url, str) and bool(run.broker_url.strip())
-        if has_broker_sock or has_broker_url:
-            if not run.broker_token or not run.execution_id:
+        raw_retries = agent.limits.get("retries", 2)
+        if isinstance(raw_retries, Mapping):
+            raw_tool_retries = raw_retries.get("tools", 2)
+            gw_retries = (
+                raw_tool_retries if isinstance(raw_tool_retries, int) and not isinstance(raw_tool_retries, bool) else 2
+            )
+        else:
+            gw_retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) else 2
+
+        eff_instructions = agent.instructions or ""
+        if agent.tool_mode == "direct":
+            toolsets: list[Any] = [FileSystemToolset(sandbox)]
+            tools = registry.get(agent.tools)
+            if any(t.mode != "in_process" for t in tools):
+                raise ValueError("the pydantic-ai backend runs in_process tools only")
+            if tools:
+                toolsets.append(FunctionToolset([t.fn for t in tools]))
+            has_broker_sock = run.broker_socket_path is not None
+            has_broker_url = isinstance(run.broker_url, str) and bool(run.broker_url.strip())
+            if has_broker_sock or has_broker_url:
+                if not run.broker_token or not run.execution_id:
+                    raise RunSettingError(
+                        "PydanticAIBackend requires broker_token and execution_id alongside "
+                        "broker_socket_path or broker_url"
+                    )
+                toolsets.append(
+                    broker_gateway_toolset(
+                        execution_id=run.execution_id,
+                        token=run.broker_token,
+                        socket_path=run.broker_socket_path if has_broker_sock else None,
+                        broker_url=None if has_broker_sock else run.broker_url,
+                        max_retries=max(0, gw_retries),
+                    )
+                )
+            elif agent.mcp_servers or agent.provcat_ro_prefixes:
                 raise RunSettingError(
-                    "PydanticAIBackend requires broker_token and execution_id alongside "
-                    "broker_socket_path or broker_url"
+                    "PydanticAIBackend requires an active BrokerGateway session for mcp_servers or provcat_ro_prefixes"
                 )
-            raw_retries = agent.limits.get("retries", 2)
-            if isinstance(raw_retries, Mapping):
-                raw_tool_retries = raw_retries.get("tools", 2)
-                gw_retries = (
-                    raw_tool_retries
-                    if isinstance(raw_tool_retries, int) and not isinstance(raw_tool_retries, bool)
-                    else 2
+        else:
+            if agent.tool_mode == "code" and agent.tools:
+                raise RunSettingError(
+                    "tool_mode='code' forbids in-process agent.tools; use tool_mode='hybrid' to combine them"
                 )
-            else:
-                gw_retries = raw_retries if isinstance(raw_retries, int) and not isinstance(raw_retries, bool) else 2
-            toolsets.append(
-                broker_gateway_toolset(
-                    execution_id=run.execution_id,
-                    token=run.broker_token,
-                    socket_path=run.broker_socket_path if has_broker_sock else None,
-                    broker_url=None if has_broker_sock else run.broker_url,
+            if run.code_sandbox_session is None:
+                raise RunSettingError(
+                    f"PydanticAIBackend with tool_mode={agent.tool_mode!r} requires an active CodeSandboxSession"
+                )
+            tool_index = run.tool_index if run.tool_index is not None else {"servers": [], "tools": []}
+            toolsets = [
+                code_mode_toolset(
+                    run.code_sandbox_session,
+                    tool_index,
+                    ctx,
+                    policy=run.profile,
                     max_retries=max(0, gw_retries),
                 )
-            )
-        elif agent.mcp_servers or agent.provcat_ro_prefixes:
-            raise RunSettingError(
-                "PydanticAIBackend requires an active BrokerGateway session for mcp_servers or provcat_ro_prefixes"
-            )
+            ]
+            if agent.tool_mode == "hybrid":
+                tools = registry.get(agent.tools)
+                if any(t.mode != "in_process" for t in tools):
+                    raise ValueError("the pydantic-ai backend runs in_process tools only")
+                if tools:
+                    toolsets.append(FunctionToolset([t.fn for t in tools]))
+                if agent.direct_mcp_tools:
+                    if run.broker_gateway is None or run.broker_session is None:
+                        raise RunSettingError(
+                            "tool_mode='hybrid' with direct_mcp_tools requires an active host BrokerGateway session"
+                        )
+                    toolsets.append(
+                        _direct_host_mcp_toolset(
+                            gateway=run.broker_gateway,
+                            session=run.broker_session,
+                            direct_mcp_tools=agent.direct_mcp_tools,
+                            tool_index=tool_index,
+                            max_retries=max(0, gw_retries),
+                        )
+                    )
+            cm_block = _code_mode_instructions_block(agent, run)
+            eff_instructions = f"{eff_instructions}\n\n{cm_block}" if eff_instructions.strip() else cm_block
+
         raw_model = self._model if self._model is not None else _infer_model_with_env(infer_model, agent.model, run.env)
         model = telemetry.pydantic_ai_model(raw_model, getattr(ctx, "telemetry", None))
         pa = Agent(
             model,
-            instructions=agent.instructions or None,
+            instructions=eff_instructions or None,
             deps_type=RunDeps,
             toolsets=toolsets,
             capabilities=[evidence_capability(ctx)],
@@ -830,9 +1329,7 @@ class PydanticAIBackend(InProcessBackend):
             payload=ModelMessagesTypeAdapter.dump_json(messages).decode(),
             data={"messages": len(messages), "source": "pydantic_ai.all_messages"},
         )
-        response = run.output_dir / "response.txt"
-        if not response.exists():
-            response.write_text(output, encoding="utf-8")
+        _write_response_txt_safe(run.output_dir, output)
         usage = result.usage
         return RunResult(
             output,

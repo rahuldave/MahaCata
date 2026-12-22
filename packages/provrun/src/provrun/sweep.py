@@ -102,6 +102,11 @@ class SweepSetup:
     workspace_uri: str | None = None  # Optional catalog folder URI projected writable at /workspace
     workspace_mode: str | None = None  # Optional workspace mode ("writable")
     workspace_export_patch: bool | None = None  # Optional override for host /output/workspace.patch export
+    tool_mode: str = "direct"  # Tool execution mode: "direct", "code", or "hybrid"
+    code_runtime_image: str | None = None  # Optional image:// URI for Docker-backed Code Mode runs
+    code_pkg_uri: str | None = None  # Optional code+pkg:// URI for bwrap/sandbox-exec Code Mode runs
+    rlm_default_model: str | None = None  # Optional default model:// URI or pinned model ID for /llm/complete
+    direct_mcp_tools: tuple[str, ...] = ()  # Direct MCP tools exposed alongside CodeMode in hybrid mode
     runtime: str | None = None  # Optional per-setup runtime override (bwrap, sandbox_exec, single_container, none)
 
     def __post_init__(self) -> None:
@@ -141,6 +146,11 @@ class SweepSetup:
                 workspace_uri=self.workspace_uri,
                 workspace_mode=self.workspace_mode,
                 workspace_export_patch=self.workspace_export_patch,
+                tool_mode=self.tool_mode,
+                code_runtime_image=self.code_runtime_image,
+                code_pkg_uri=self.code_pkg_uri,
+                rlm_default_model=self.rlm_default_model,
+                direct_mcp_tools=list(self.direct_mcp_tools),
                 settings=dict(self.settings),
                 limits=dict(self.limits),
                 stream=self.stream,
@@ -332,6 +342,11 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
             "workspace_uri",
             "workspace_mode",
             "workspace_export_patch",
+            "tool_mode",
+            "code_runtime_image",
+            "code_pkg_uri",
+            "rlm_default_model",
+            "direct_mcp_tools",
             "runtime",
             "settings",
             "limits",
@@ -407,6 +422,21 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
         ws_patch_raw = raw.get("workspace_export_patch")
         if ws_patch_raw is not None and not isinstance(ws_patch_raw, bool):
             raise RunFileError(f"{where}: setups[{idx}].workspace_export_patch must be true or false")
+        tool_mode_raw = raw.get("tool_mode", "direct")
+        if not isinstance(tool_mode_raw, str) or not tool_mode_raw.strip():
+            raise RunFileError(f"{where}: setups[{idx}].tool_mode must be 'direct', 'code', or 'hybrid'")
+        cri_raw = raw.get("code_runtime_image")
+        if cri_raw is not None and (not isinstance(cri_raw, str) or not cri_raw.strip()):
+            raise RunFileError(f"{where}: setups[{idx}].code_runtime_image must be an image:// URI string")
+        cpu_raw = raw.get("code_pkg_uri")
+        if cpu_raw is not None and (not isinstance(cpu_raw, str) or not cpu_raw.strip()):
+            raise RunFileError(f"{where}: setups[{idx}].code_pkg_uri must be a code+pkg:// URI string")
+        rdm_raw = raw.get("rlm_default_model")
+        if rdm_raw is not None and (not isinstance(rdm_raw, str) or not rdm_raw.strip()):
+            raise RunFileError(f"{where}: setups[{idx}].rlm_default_model must be a non-empty string")
+        dmt_raw = raw.get("direct_mcp_tools", [])
+        if not isinstance(dmt_raw, list) or not all(isinstance(t, str) for t in dmt_raw):
+            raise RunFileError(f"{where}: setups[{idx}].direct_mcp_tools must be a list of '<server>/<tool>' strings")
         setup_rt = raw.get("runtime")
         if setup_rt is not None and (not isinstance(setup_rt, str) or not setup_rt.strip()):
             raise RunFileError(f"{where}: setups[{idx}].runtime must be a non-empty string when provided")
@@ -443,6 +473,11 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
                     workspace_uri=ws_uri_raw.strip() if isinstance(ws_uri_raw, str) else None,
                     workspace_mode=ws_mode_raw.strip() if isinstance(ws_mode_raw, str) else None,
                     workspace_export_patch=ws_patch_raw,
+                    tool_mode=tool_mode_raw.strip().lower(),
+                    code_runtime_image=cri_raw.strip() if isinstance(cri_raw, str) else None,
+                    code_pkg_uri=cpu_raw.strip() if isinstance(cpu_raw, str) else None,
+                    rlm_default_model=rdm_raw.strip() if isinstance(rdm_raw, str) else None,
+                    direct_mcp_tools=tuple(t.strip() for t in dmt_raw),
                     runtime=setup_rt.strip() if isinstance(setup_rt, str) else None,
                 )
             )
@@ -650,6 +685,50 @@ def lint_sweep_spec(
     except (RunFileError, ValueError, TypeError) as exc:
         return LintResult(ok=False, issues=(LintIssue("error", "$", str(exc)),))
 
+    for idx, setup in enumerate(spec.setups):
+        if setup.agent:
+            continue
+        if setup.tool_mode == "direct":
+            if setup.code_runtime_image is not None:
+                issues.append(
+                    LintIssue(
+                        "error",
+                        f"setups[{idx}].code_runtime_image",
+                        "code_runtime_image requires tool_mode='code' or 'hybrid'",
+                    )
+                )
+            if setup.code_pkg_uri is not None:
+                issues.append(
+                    LintIssue(
+                        "error", f"setups[{idx}].code_pkg_uri", "code_pkg_uri requires tool_mode='code' or 'hybrid'"
+                    )
+                )
+            if setup.direct_mcp_tools:
+                issues.append(
+                    LintIssue(
+                        "error",
+                        f"setups[{idx}].direct_mcp_tools",
+                        "direct_mcp_tools is only permitted when tool_mode='hybrid'",
+                    )
+                )
+        elif setup.tool_mode == "code":
+            if setup.tools:
+                issues.append(
+                    LintIssue(
+                        "error",
+                        f"setups[{idx}].tools",
+                        "tool_mode='code' forbids in-process tools; use tool_mode='hybrid'",
+                    )
+                )
+            if setup.direct_mcp_tools:
+                issues.append(
+                    LintIssue(
+                        "error",
+                        f"setups[{idx}].direct_mcp_tools",
+                        "direct_mcp_tools is only permitted when tool_mode='hybrid'",
+                    )
+                )
+
     if catalog is not None:
         from provcat import ProvcatError
 
@@ -750,6 +829,39 @@ def lint_sweep_spec(
                     mres.resolve_model(catalog, lm_uri, env=spec.settings.env, mode="lenient")
                 except Exception as exc:
                     issues.append(LintIssue("error", f"{llm_prefix}[{lm_idx}]", str(exc)))
+            eff_rdm = setup.rlm_default_model or (ag_manifest.rlm_default_model if ag_manifest is not None else None)
+            if eff_rdm and eff_rdm.startswith("model://"):
+                rdm_path = (
+                    f"setups[{idx}].rlm_default_model"
+                    if setup.rlm_default_model
+                    else f"setups[{idx}].agent.rlm_default_model"
+                )
+                try:
+                    mres.resolve_model(catalog, eff_rdm, env=spec.settings.env, mode="lenient")
+                except Exception as exc:
+                    issues.append(LintIssue("error", rdm_path, str(exc)))
+            eff_cri = setup.code_runtime_image or (ag_manifest.code_runtime_image if ag_manifest is not None else None)
+            if eff_cri:
+                from provcat import read_image
+
+                cri_path = (
+                    f"setups[{idx}].code_runtime_image"
+                    if setup.code_runtime_image
+                    else f"setups[{idx}].agent.code_runtime_image"
+                )
+                try:
+                    read_image(catalog, eff_cri, mode="lenient")
+                except Exception as exc:
+                    issues.append(LintIssue("error", cri_path, str(exc)))
+            eff_cpu = setup.code_pkg_uri or (ag_manifest.code_pkg_uri if ag_manifest is not None else None)
+            if eff_cpu:
+                from .code_pkg import read_code_pkg
+
+                cpu_path = f"setups[{idx}].code_pkg_uri" if setup.code_pkg_uri else f"setups[{idx}].agent.code_pkg_uri"
+                try:
+                    read_code_pkg(catalog, eff_cpu, mode="lenient")
+                except Exception as exc:
+                    issues.append(LintIssue("error", cpu_path, str(exc)))
         for idx, q in enumerate(spec.questions):
             if q.prompt.startswith("prompt://"):
                 try:
