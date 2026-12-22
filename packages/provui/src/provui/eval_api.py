@@ -997,7 +997,7 @@ def _read_payload_json(
                     return None
                 ev_folder = ev_dir
                 allow_store_read = True
-            elif not run_dir.exists() and store.uses_external_payloads():
+            elif not ev_dir.exists() and store.uses_external_payloads():
                 allow_store_read = True
         if allow_store_read:
             try:
@@ -2163,6 +2163,8 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             raise HTTPException(status_code=400, detail="tools are only supported for agentic judge mode")
         if uses_llm:
             allowed_judges = judge_backends()
+            if not allowed_judges:
+                raise HTTPException(status_code=400, detail="no judge backends are registered")
             if payload.backend not in allowed_judges:
                 raise HTTPException(
                     status_code=400,
@@ -2676,6 +2678,8 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 if ig.decision == "grant":
                     gated_inputs.append({**inp, "redacted": False})
                     input_uris_for_filter.append(iuri)
+                    if canon_in and canon_in != iuri:
+                        input_uris_for_filter.append(canon_in)
                     facets["inputs"].add(canon_in)
                 else:
                     gated_inputs.append(
@@ -2961,6 +2965,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
                 for a in store.assessments(run_id=rid)
                 for jrid in [(a.get("metadata") or {}).get("judge_run_id")]
                 if isinstance(jrid, str)
+                and jrid.strip()
                 and _can_eval_target(request, principal, action="evidence.read", store=store, run_ids=[jrid])
             ]
             items.append(

@@ -692,8 +692,15 @@ export function EvidenceWorkspace({
                     <div className="mt-4 space-y-4">
                       {data.runtime_inventory.redacted ? (
                         <div className="rounded-lg border border-amber-900/70 bg-amber-950/30 p-3 text-amber-200">
-                          Full runtime inventory details require <code className="font-mono">evidence.bodies</code>{" "}
-                          permission. Recorded SHA-256:{" "}
+                          {data.runtime_inventory.error ? (
+                            <>{asText(data.runtime_inventory.error)} </>
+                          ) : (
+                            <>
+                              Full runtime inventory details require{" "}
+                              <code className="font-mono">evidence.bodies</code> permission.{" "}
+                            </>
+                          )}
+                          Recorded SHA-256:{" "}
                           <code className="font-mono">{asText(data.runtime_inventory.sha256)}</code>
                         </div>
                       ) : data.runtime_inventory.error ? (
@@ -902,8 +909,12 @@ export function EvidenceWorkspace({
                       const isStructuredTurnPayload =
                         payloadObj !== null &&
                         (typeof payloadObj.script === "string" ||
-                          (typeof payloadObj.stdout === "string" && payloadObj.stdout.length > 0) ||
-                          (typeof payloadObj.stderr === "string" && payloadObj.stderr.length > 0));
+                          (payloadObj.stdout !== undefined &&
+                            payloadObj.stdout !== null &&
+                            payloadObj.stdout !== "") ||
+                          (payloadObj.stderr !== undefined &&
+                            payloadObj.stderr !== null &&
+                            payloadObj.stderr !== ""));
                       return (
                         <div key={turnKey} className="rounded-lg border border-slate-800 bg-slate-950/70">
                           <button
