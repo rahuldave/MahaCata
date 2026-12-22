@@ -1465,7 +1465,8 @@ async def _execute_judge_job_body(
         backend = str(spec_doc.get("backend") or "litellm").strip()
         if not model:
             return None, None, "judge mode requires model"
-        if backend not in _ALLOWED_JUDGE_BACKENDS:
+        allowed_judges = judge_backends()
+        if backend not in allowed_judges:
             return None, None, f"unsupported backend {backend!r}"
         settings: dict[str, Any] = {}
         if spec_doc.get("mock_response") is not None:

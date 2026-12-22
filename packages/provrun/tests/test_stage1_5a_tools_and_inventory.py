@@ -1005,3 +1005,67 @@ def test_tools_cli_stager_runner_and_inventory_edge_coverage(tmp_path: Path, mon
     monkeypatch.undo()
     assert out_raw_noamb.status == "completed", out_raw_noamb.error
     assert len(rsm.revoked) >= 1
+
+
+def test_runtime_inventory_surrogateescape_and_none_metadata_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify non-UTF-8 PATH filenames are sanitized and distributions with metadata=None do not crash probing."""
+    import importlib.metadata
+    import os
+    import subprocess
+
+    from provrun.runtime_inventory import _PYTHON_PROBE_SNIPPET, _scan_path_executables, inspect_local_runtime_facts
+
+    bin_dir = tmp_path / "weird_bin"
+    bin_dir.mkdir()
+    bad_exe_bytes = os.fsencode(bin_dir) + b"/bad\x80bin"
+    with open(bad_exe_bytes, "wb") as fh:
+        fh.write(b"#!/bin/sh\nexit 0\n")
+    os.chmod(bad_exe_bytes, 0o755)
+
+    # 1. Host _scan_path_executables produces valid UTF-8 strings (no lone surrogates)
+    found = _scan_path_executables(str(bin_dir))
+    assert len(found) == 1
+    assert found[0] == "bad\ufffdbin"
+    found[0].encode("utf-8")
+
+    # 2. Host inspect_local_runtime_facts tolerates real Distribution subclasses whose metadata is None
+    class _NoneMetaDist(importlib.metadata.Distribution):
+        @property
+        def metadata(self) -> Any:
+            return None
+
+        def read_text(self, _filename: str) -> str | None:
+            return None
+
+        def locate_file(self, path: str | os.PathLike[str]) -> os.PathLike[str]:
+            return Path(path)
+
+    orig_dists = importlib.metadata.distributions
+    monkeypatch.setattr(importlib.metadata, "distributions", lambda: [_NoneMetaDist(), *orig_dists()])
+    local_facts = inspect_local_runtime_facts(path_env=str(bin_dir))
+    assert local_facts["path_executables"] == ["bad\ufffdbin"]
+    monkeypatch.undo()
+
+    # 3. Container _PYTHON_PROBE_SNIPPET tolerates real Distribution subclasses with metadata=None and non-UTF-8 PATH
+    wrapper = (
+        "import importlib.metadata as _im\n"
+        "from pathlib import Path as _P\n"
+        "class _NoneMetaDist(_im.Distribution):\n"
+        "    @property\n"
+        "    def metadata(self):\n"
+        "        return None\n"
+        "    def read_text(self, _filename):\n"
+        "        return None\n"
+        "    def locate_file(self, path):\n"
+        "        return _P(path)\n"
+        "_orig = _im.distributions\n"
+        "_im.distributions = lambda: [_NoneMetaDist(), *_orig()]\n" + _PYTHON_PROBE_SNIPPET
+    )
+    env = dict(os.environ)
+    env["PATH"] = str(bin_dir)
+    proc = subprocess.run([sys.executable, "-c", wrapper], env=env, capture_output=True, text=True, check=True)
+    parsed = json.loads(proc.stdout)
+    assert parsed["path_executables"] == ["bad\ufffdbin"]
+    json.dumps(parsed, ensure_ascii=False).encode("utf-8")

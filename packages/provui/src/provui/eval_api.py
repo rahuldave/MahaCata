@@ -39,7 +39,7 @@ from provevi.evals import (
 )
 from provrun import ProvrunError, SweepSpec, build_sweep_dag, format_sweep_dag_mermaid, lint_sweep_spec
 from provrun.access import Grant
-from provrun.backends import backend_supports
+from provrun.backends import backend_supports, judge_backends
 from provrun.executors import _child_slug
 from provrun.spec import load_yaml
 
@@ -62,7 +62,6 @@ from .identity import Principal
 from .jobs import JobSupervisor, execution_to_public_dict
 from .noun_api import _sanitize_run_row, _validate_run_id, _validate_surface
 from .worker import (
-    _ALLOWED_JUDGE_BACKENDS,
     _METRIC_NAME_RE,
     _BlockedFileStore,
     _assert_sweep_confined,
@@ -2163,10 +2162,11 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
         if payload.tools and payload.mode != "agentic":
             raise HTTPException(status_code=400, detail="tools are only supported for agentic judge mode")
         if uses_llm:
-            if payload.backend not in _ALLOWED_JUDGE_BACKENDS:
+            allowed_judges = judge_backends()
+            if payload.backend not in allowed_judges:
                 raise HTTPException(
                     status_code=400,
-                    detail=f"backend must be one of {', '.join(sorted(_ALLOWED_JUDGE_BACKENDS))}",
+                    detail=f"backend must be one of {', '.join(sorted(allowed_judges))}",
                 )
             if payload.tools and not backend_supports(payload.backend, "supports_tools"):
                 raise HTTPException(
@@ -2177,7 +2177,7 @@ def eval_api_router() -> APIRouter:  # FastAPI router exposing the guarded Evalu
             ):
                 raise HTTPException(
                     status_code=400,
-                    detail="mock_response is only supported for the litellm backend without tools",
+                    detail="mock_response is only supported for offline-mock backends without tools",
                 )
         from provrun.runner import _normalize_runtime_name, _valid_session_id
 

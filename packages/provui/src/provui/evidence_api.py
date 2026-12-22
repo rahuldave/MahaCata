@@ -65,6 +65,8 @@ _SAFE_ASCII_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]")
 _LEVEL_ORDER = {lvl: idx for idx, lvl in enumerate(LEVELS)}
 _MAX_RUNTIME_INVENTORY_BYTES = 2 * 1024 * 1024
 _MAX_RUNTIME_INVENTORY_DEPTH = 32
+_MAX_TURN_WARNINGS = 32
+_MAX_TURN_WARNING_CHARS = 512
 
 
 class VerifyEvidencePayload(BaseModel):
@@ -654,12 +656,13 @@ def _read_bounded_local_payload(path: Path, max_bytes: int) -> tuple[bytes | Non
         if st.st_size > max_bytes:
             os.close(fd)
             return None, True
+        f_obj = os.fdopen(fd, "rb")
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(fd)
         raise
-    with os.fdopen(fd, "rb") as f:
-        chunk = f.read(max_bytes + 1)
+    with f_obj:
+        chunk = f_obj.read(max_bytes + 1)
     if len(chunk) > max_bytes:
         return None, True
     return chunk, False
@@ -673,14 +676,30 @@ def _read_bounded_bundle_file(
 
     clean = rel_path.strip().lstrip("/")
     parts = clean.split("/")
+    if not clean or any(seg in ("", ".", "..") for seg in parts):
+        return None, False
     try:
         target = parse(pinned_bundle)
         if target.selector is None:
             return None, False
         for seg in parts:
             target = target.child(seg)
+        target_str = str(target)
         fs = catalog.fs(register=False)
-        with fs.open(str(target), "rb") as f:
+        info_fn = getattr(fs, "info", None)
+        if callable(info_fn):
+            try:
+                meta = info_fn(target_str)
+            except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError):
+                return None, False
+            if isinstance(meta, dict):
+                entry_type = meta.get("type")
+                if entry_type not in (None, "file"):
+                    return None, False
+                size_val = meta.get("size")
+                if isinstance(size_val, int) and not isinstance(size_val, bool) and size_val > max_bytes:
+                    return None, True
+        with fs.open(target_str, "rb") as f:
             chunk = f.read(max_bytes + 1)
     except (FileNotFoundError, IsADirectoryError, NotFound, ProvcatError):
         return None, False
@@ -697,21 +716,26 @@ def _safe_payload_bytes_bounded(
     max_bytes: int,
     catalog: Any = None,
     runs_root: Path | None = None,
+    check_local: bool = True,
+    pinned_bundle: str | None = None,
 ) -> tuple[bytes | None, bool]:
     """Read and SHA-256 verify one payload up to max_bytes before buffering, returning (bytes, too_large)."""
-    if _has_symlinked_local_payload(store, run_id, sha256, runs_root=runs_root):
-        raise HTTPException(status_code=400, detail=f"local payload {sha256} failed integrity check (symlink)")
-    run_folder = _safe_run_folder(store, run_id, runs_root=runs_root)
-    if run_folder is not None:
-        raw, too_large = _read_bounded_local_payload(run_folder / "evidence" / "payloads" / sha256, max_bytes)
-        if too_large:
-            return None, True
-        if raw is not None:
-            if sha256_bytes(raw) != sha256:
-                raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
-            return raw, False
-    row = store.run(run_id)
-    pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
+    if check_local:
+        if _has_symlinked_local_payload(store, run_id, sha256, runs_root=runs_root):
+            raise HTTPException(status_code=400, detail=f"local payload {sha256} failed integrity check (symlink)")
+        run_folder = _safe_run_folder(store, run_id, runs_root=runs_root)
+        if run_folder is not None:
+            raw, too_large = _read_bounded_local_payload(run_folder / "evidence" / "payloads" / sha256, max_bytes)
+            if too_large:
+                return None, True
+            if raw is not None:
+                if sha256_bytes(raw) != sha256:
+                    raise HTTPException(status_code=400, detail=f"payload {sha256} failed SHA-256 integrity check")
+                return raw, False
+    pinned: Any = pinned_bundle
+    if pinned is None:
+        row = store.run(run_id)
+        pinned = row.get("pinned_bundle") if isinstance(row, dict) else None
     if isinstance(pinned, str) and pinned and catalog is not None:
         raw, too_large = _read_bounded_bundle_file(catalog, pinned, f"evidence/payloads/{sha256}", max_bytes)
         if too_large:
@@ -725,6 +749,9 @@ def _safe_payload_bytes_bounded(
 
 def _validate_runtime_inventory_doc(doc: dict[str, Any]) -> str | None:
     """Validate schema-v1 runtime_inventory.json structure so malformed payloads fail inline."""
+    sv = doc.get("schema_version")
+    if sv is not None and (not isinstance(sv, int) or isinstance(sv, bool) or sv < 1):
+        return "runtime inventory 'schema_version' must be a positive integer"
     if not isinstance(doc.get("runtime_kind"), str) or not doc["runtime_kind"].strip():
         return "runtime inventory missing valid runtime_kind string"
     for str_key in ("os", "arch"):
@@ -770,6 +797,9 @@ def _validate_runtime_inventory_doc(doc: dict[str, Any]) -> str | None:
     tm = doc.get("tools_manifest")
     if tm is not None and not isinstance(tm, dict):
         return "runtime inventory 'tools_manifest' must be an object or null"
+    scanners = doc.get("scanners")
+    if scanners is not None and not isinstance(scanners, list):
+        return "runtime inventory 'scanners' must be a list or null"
     return None
 
 
@@ -788,7 +818,7 @@ def _extract_runtime_inventory(
     inv_event: EvidenceEvent | None = None
     inv_sha = ""
     for ev in events:
-        if ev.type != "sandbox_started":
+        if ev.type != "sandbox_started" or ev.confidence != "observed":
             continue
         raw_sha = ev.data.get("runtime_inventory_sha256")
         if isinstance(raw_sha, str) and _SHA256_RE.fullmatch(raw_sha):
@@ -798,7 +828,7 @@ def _extract_runtime_inventory(
         return None
 
     raw_payload_sha = inv_event.payload if isinstance(inv_event.payload, str) else ""
-    payload_sha = raw_payload_sha if _SHA256_RE.fullmatch(raw_payload_sha) else inv_sha
+    payload_sha: str | None = raw_payload_sha if _SHA256_RE.fullmatch(raw_payload_sha) else None
 
     if not has_bodies:
         return {
@@ -812,6 +842,18 @@ def _extract_runtime_inventory(
             "error": None,
         }
 
+    if payload_sha is None:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": None,
+            "available": False,
+            "redacted": False,
+            "inventory": None,
+            "error": "runtime inventory payload reference is missing or invalid",
+        }
+
     raw_bytes: bytes | None = None
     too_large = False
     try:
@@ -822,6 +864,7 @@ def _extract_runtime_inventory(
             max_bytes=_MAX_RUNTIME_INVENTORY_BYTES,
             catalog=None,
             runs_root=runs_root,
+            check_local=True,
         )
         if raw_bytes is None and not too_large and isinstance(pinned_bundle, str) and pinned_bundle.strip():
             cat_opt = _open_bundle_catalog(
@@ -829,7 +872,7 @@ def _extract_runtime_inventory(
                 principal,
                 pinned_bundle,
                 rel_paths=(f"evidence/payloads/{payload_sha}",),
-                raise_on_deny=False,
+                raise_on_deny=True,
             )
             if cat_opt is not None:
                 raw_bytes, too_large = _safe_payload_bytes_bounded(
@@ -839,8 +882,22 @@ def _extract_runtime_inventory(
                     max_bytes=_MAX_RUNTIME_INVENTORY_BYTES,
                     catalog=cat_opt,
                     runs_root=runs_root,
+                    check_local=False,
+                    pinned_bundle=pinned_bundle,
                 )
-    except HTTPException as exc:
+    except AccessForbiddenError:
+        return {
+            "seq": inv_event.seq,
+            "time": inv_event.time,
+            "sha256": inv_sha,
+            "payload_sha256": payload_sha,
+            "available": False,
+            "redacted": True,
+            "inventory": None,
+            "error": "catalog access required to read pinned bundle payload",
+        }
+    except (HTTPException, ProvcatError) as exc:
+        detail = str(exc.detail) if isinstance(exc, HTTPException) else "catalog error reading pinned bundle payload"
         return {
             "seq": inv_event.seq,
             "time": inv_event.time,
@@ -849,7 +906,7 @@ def _extract_runtime_inventory(
             "available": False,
             "redacted": False,
             "inventory": None,
-            "error": str(exc.detail),
+            "error": detail,
         }
 
     if too_large:
@@ -981,7 +1038,7 @@ def _extract_code_turns(
     consumed_seqs_by_turn: dict[str, set[int]] = {}
     last_turn_seq_by_id: dict[str, int] = {}
     for ev in events:
-        if ev.type != "code_executed":
+        if ev.type != "code_executed" or ev.confidence != "observed":
             continue
         safe = shown_at(ev, "usage")
         safe_data = safe.get("data", {}) if safe else {}
@@ -998,7 +1055,11 @@ def _extract_code_turns(
                     consumed.add(cseq)
             last_turn_seq_by_id[tid] = ev.seq
         raw_warnings = ev.data.get("warnings") if has_bodies else None
-        warnings = [str(w) for w in raw_warnings] if isinstance(raw_warnings, list) else []
+        warnings = (
+            [str(w)[:_MAX_TURN_WARNING_CHARS] for w in raw_warnings[:_MAX_TURN_WARNINGS]]
+            if isinstance(raw_warnings, list)
+            else []
+        )
         turns.append(
             {
                 "seq": ev.seq,
@@ -1022,7 +1083,7 @@ def _extract_code_turns(
                 "stderr_path": ev.data.get("stderr_path")
                 if has_bodies and isinstance(ev.data.get("stderr_path"), str)
                 else None,
-                "container_recycled": bool(ev.data.get("container_recycled", False)) if has_bodies else False,
+                "container_recycled": bool(ev.data.get("container_recycled", False)) if has_bodies else None,
                 "warnings": warnings,
                 "payload": ev.payload,
                 "linked_calls": matched_calls,
@@ -1053,7 +1114,7 @@ def _extract_code_turns(
                 "stderr_sha256": None,
                 "stdout_path": None,
                 "stderr_path": None,
-                "container_recycled": False,
+                "container_recycled": None,
                 "warnings": [],
                 "payload": None,
                 "linked_calls": remaining,
