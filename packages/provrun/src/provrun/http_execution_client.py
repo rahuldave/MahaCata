@@ -259,8 +259,18 @@ def _validate_control_base_url(base_url: str, *, allow_insecure_http: bool = Fal
     if port is not None and port == 0:
         raise RunSettingError(f"control_plane base_url must not use port 0 in {base_url!r}")
     if parsed.path:
-        if "//" in parsed.path or any(seg in (".", "..") for seg in parsed.path.split("/")):
+        raw_segs = parsed.path.split("/")
+        if "//" in parsed.path or any(seg in (".", "..") for seg in raw_segs):
             raise RunSettingError(f"control_plane base_url path contains disallowed segments: {base_url!r}")
+        for seg in raw_segs:
+            decoded_seg = urllib.parse.unquote(seg)
+            if (
+                decoded_seg in (".", "..")
+                or "/" in decoded_seg
+                or "\\" in decoded_seg
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_seg)
+            ):
+                raise RunSettingError(f"control_plane base_url path contains disallowed encoded segments: {base_url!r}")
     if scheme == "http" and not allow_insecure_http and host not in _LOOPBACK_HOSTS:
         raise RunSettingError(f"control_plane base_url requires https:// for non-loopback host {host!r}")
     return raw

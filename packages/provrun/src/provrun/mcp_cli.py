@@ -1358,7 +1358,7 @@ def stage_tools_bin(
 
 def _rmtree_nofollow(parent_fd: int, name: str) -> None:
     """Recursively remove a subdirectory under ``parent_fd`` without following symlinks."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     sub_fd = os.open(name, flags, dir_fd=parent_fd)
     try:
         os.fchmod(sub_fd, 0o700)

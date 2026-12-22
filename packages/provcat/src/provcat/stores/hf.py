@@ -298,7 +298,7 @@ class HfStore(Store):
         """Include custom token_env entries alongside default Hugging Face env keys."""
         keys: list[Any] = list(cls.worker_env_keys)
         raw = options.get("token_env") if hasattr(options, "get") else None
-        if isinstance(raw, list):
+        if isinstance(raw, (list, tuple)):
             keys.extend(raw)
         return cls._clean_env_keys(keys)
 

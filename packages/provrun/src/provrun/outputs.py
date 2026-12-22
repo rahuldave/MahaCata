@@ -174,17 +174,20 @@ def _hash_fd(fd: int) -> tuple[str, int]:
     return h.hexdigest(), size
 
 
-_PATCH_CONTROL_CHARS = ("\r", "\n", "\t", "\x00", "\u0085", "\u2028", "\u2029")
+_PATCH_CONTROL_CHARS = ("\r", "\n", "\t", "\x00", "\x0b", "\x0c", "\x1b", "\u0085", "\u2028", "\u2029")
 
 
 def _escape_patch_text(raw: str) -> str:
-    """Escape CR, LF, TAB, NUL, Unicode line separators, and backslashes in patch notes."""
+    """Escape CR, LF, TAB, VT, FF, ESC, NUL, Unicode line separators, and backslashes in patch notes."""
     return (
         raw.replace("\\", "\\\\")
         .replace("\r", "\\r")
         .replace("\n", "\\n")
         .replace("\t", "\\t")
         .replace("\x00", "\\x00")
+        .replace("\x0b", "\\x0b")
+        .replace("\x0c", "\\x0c")
+        .replace("\x1b", "\\x1b")
         .replace("\u0085", "\\u0085")
         .replace("\u2028", "\\u2028")
         .replace("\u2029", "\\u2029")
@@ -234,6 +237,35 @@ def _classify_and_hash_fd(fd: int, *, initial_size: int, max_file_bytes: int) ->
             is_binary = True
     kind = "oversized" if oversized else ("binary" if is_binary else "text")
     return kind, h.hexdigest()
+
+
+def _files_identical_nofollow(base_root: Path, ws_root: Path, rel: str) -> bool:
+    """Stream-compare two regular files in O(chunk) RAM without following symlinks."""
+    try:
+        b_fd, b_st = open_regular_file_nofollow(base_root / rel, base_root, label="workspace baseline")
+    except (ValueError, OSError):
+        return False
+    try:
+        try:
+            w_fd, w_st = open_regular_file_nofollow(ws_root / rel, ws_root, label="workspace")
+        except (ValueError, OSError):
+            return False
+        try:
+            if b_st.st_size != w_st.st_size:
+                return False
+            while True:
+                b_chunk = os.read(b_fd, _HASH_CHUNK_BYTES)
+                w_chunk = os.read(w_fd, _HASH_CHUNK_BYTES)
+                if b_chunk != w_chunk:
+                    return False
+                if not b_chunk:
+                    return True
+        except OSError:
+            return False
+        finally:
+            os.close(w_fd)
+    finally:
+        os.close(b_fd)
 
 
 def _read_text_lines_for_diff(root: Path, rel: str, *, label: str, max_file_bytes: int) -> list[str] | None:
@@ -464,6 +496,13 @@ def generate_workspace_patch(
             b_kind, b_sha = base_files[rel]
             w_kind, w_sha = ws_files[rel]
             if b_sha is not None and b_sha == w_sha:
+                continue
+            if (
+                b_sha is None
+                and w_sha is None
+                and baseline_dir is not None
+                and _files_identical_nofollow(baseline_dir, workspace_dir, rel)
+            ):
                 continue
             if b_kind != "text" or w_kind != "text":
                 _append_chunk(f"# binary or oversized file modified: {_escape_patch_text(rel)}\n")

@@ -149,3 +149,14 @@ def test_typed_commit_errors_and_catalog_commit(tmp_path: Path, monkeypatch: pyt
             message="strict write when commit raises CommitsNotSupported",
             mode="strict",
         )
+
+
+def test_github_and_hf_worker_env_keys_accept_tuple_token_env() -> None:
+    """GithubStore and HfStore worker_env_keys_for_options accept tuple token_env values."""
+    from provcat.stores.github import GithubStore
+    from provcat.stores.hf import HfStore
+
+    gh_keys = GithubStore.worker_env_keys_for_options({"token_env": ("CUSTOM_GH_TOK", "ALT_GH_TOK")})
+    assert "CUSTOM_GH_TOK" in gh_keys and "ALT_GH_TOK" in gh_keys
+    hf_keys = HfStore.worker_env_keys_for_options({"token_env": ("CUSTOM_HF_TOK",)})
+    assert "CUSTOM_HF_TOK" in hf_keys

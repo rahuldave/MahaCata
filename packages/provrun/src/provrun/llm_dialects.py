@@ -47,7 +47,7 @@ _EXTRA_HEADER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}\Z")
 _FORBIDDEN_INBOUND_HEADERS: frozenset[str] = FORBIDDEN_AUTH_HEADERS | frozenset(
     {"authorization", "proxy-authorization", "x-api-key", "x-goog-api-key", "cookie", "accept-encoding"}
 )
-_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?o[134](?:$|[-._])")
+_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai[/:])?o[134](?:$|[-._])")
 
 
 def _int_or_none(val: Any) -> int | None:
@@ -104,6 +104,8 @@ def _validate_https_default_base_url(url: str | None) -> str | None:
         raise ValueError("default_base_url must be None or a non-empty HTTPS URL")
     if any(ord(ch) <= 32 or ord(ch) == 127 for ch in url):
         raise ValueError("default_base_url must not contain whitespace or control characters")
+    if any(ord(ch) > 127 for ch in url):
+        raise ValueError("default_base_url must contain only ASCII characters")
     clean = url.rstrip("/")
     parsed = urllib.parse.urlsplit(clean)
     if parsed.scheme.lower() != "https" or not parsed.hostname:

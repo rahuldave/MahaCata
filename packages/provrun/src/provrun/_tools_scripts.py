@@ -121,12 +121,25 @@ def main(argv):
         _kill_pg(pgid, signum)
         raise _TerminatedBySignal(signum)
 
-    signal.signal(signal.SIGTERM, _on_sig)
-    signal.signal(signal.SIGINT, _on_sig)
-
     timed_out = False
+    rc = -1
     try:
-        rc = proc.wait(timeout=timeout)
+        signal.signal(signal.SIGTERM, _on_sig)
+        signal.signal(signal.SIGINT, _on_sig)
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            timed_out = True
+            _kill_pg(pgid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                _kill_pg(pgid, signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=2.0)
+            rc = 124
     except _TerminatedBySignal as sig_exc:
         try:
             rc = proc.wait(timeout=0.5)
@@ -135,18 +148,6 @@ def main(argv):
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=1.0)
             rc = -sig_exc.signum
-    except subprocess.TimeoutExpired:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        timed_out = True
-        _kill_pg(pgid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            _kill_pg(pgid, signal.SIGKILL)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=2.0)
-        rc = 124
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)

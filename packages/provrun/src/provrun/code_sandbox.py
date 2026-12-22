@@ -141,7 +141,7 @@ class CodeRunner(Protocol):
 
 
 def _configured_broker_max_response_bytes() -> str | None:
-    """Return host PROVRUN_BROKER_MAX_RESPONSE_BYTES when set to a positive integer above the 4 MiB default."""
+    """Return host PROVRUN_BROKER_MAX_RESPONSE_BYTES when set to a positive integer."""
     raw = os.environ.get("PROVRUN_BROKER_MAX_RESPONSE_BYTES", "").strip()
     if not raw:
         return None
@@ -207,7 +207,11 @@ def format_inline_turn_output(
     inline_cap_bytes: int,  # Maximum combined inline bytes before switching to head+tail preview
     truncated_output: bool,  # True when raw pipe output hit max_turn_output_bytes
 ) -> tuple[str, bool]:  # (formatted_inline_text, truncated_inline)
-    """Format turn output for the LLM, returning full text under the cap or a bounded head+tail preview."""
+    """Format turn output for the LLM, returning full text under the cap or a bounded head+tail preview.
+
+    When output is truncated, the metadata header and ``/scratch/turns`` pointers are always preserved
+    even if ``inline_cap_bytes`` is smaller than the metadata block (in which case previews are omitted).
+    """
     combined_bytes = stdout_bytes + stderr_bytes
     header_parts = [f"exit_code={exit_code}"]
     if timed_out:
@@ -235,6 +239,8 @@ def format_inline_turn_output(
     ]
     meta_block = "\n".join(meta_lines)
     meta_bytes = len(meta_block.encode("utf-8"))
+    if inline_cap_bytes <= meta_bytes:
+        return meta_block, True
     sections = [meta_block]
     if stdout and stderr:
         labels_bytes = len("\n--- stdout preview ---\n".encode("utf-8")) + len(
@@ -1012,7 +1018,13 @@ class CodeSandboxSession:
                 raise ProvrunError("CodeSandboxSession must be started and open before execute()")
             if self._turn_counter >= self.max_turns:
                 raise ProvrunError(f"Code Mode turn limit ({self.max_turns}) exceeded")
-            clean_turn_id = explicit_turn_id if explicit_turn_id is not None else f"turn_{self._turn_counter + 1}"
+            if explicit_turn_id is not None:
+                clean_turn_id = explicit_turn_id
+            else:
+                cand_idx = self._turn_counter + 1
+                while f"turn_{cand_idx}" in self._used_turn_ids:
+                    cand_idx += 1
+                clean_turn_id = f"turn_{cand_idx}"
             if clean_turn_id in self._used_turn_ids:
                 raise RunSettingError(f"duplicate code turn_id {clean_turn_id!r}")
             self._used_turn_ids.add(clean_turn_id)
@@ -1073,7 +1085,8 @@ class CodeSandboxSession:
                     await asyncio.wait_for(proc.wait(), timeout=eff_timeout + _HOST_TIMEOUT_GRACE_S)
                     exit_code = int(proc.returncode if proc.returncode is not None else -1)
                     elapsed_s = time.monotonic() - started_t
-                    if exit_code == 124 and elapsed_s >= max(0.0, eff_timeout - 0.15):
+                    timeout_slack = min(0.15, eff_timeout * 0.25)
+                    if exit_code == 124 and elapsed_s >= max(0.0, eff_timeout - timeout_slack):
                         timed_out = True
                 except asyncio.TimeoutError:
                     timed_out = True
