@@ -682,12 +682,13 @@ class ModelResolver:
         *,
         env: str,  # Active run environment checked against allowed_envs
         mode: str = "lenient",  # "strict" enforces pinned model:// and rejects unversioned file stores
+        backend: str | None = None,  # Optional agent backend name (only "workflow" permits code+pkg:// pass-through)
     ) -> ModelManifest | None:  # Resolved ModelManifest, or None when bare model string is allowed
         """Pin and validate a ``model://`` manifest, or permit a bare model string in lenient mode."""
         if not isinstance(model_ref, str) or not model_ref.strip():
             raise RunSettingError("model must be a non-empty string")
         if not model_ref.startswith("model://"):
-            if model_ref.startswith("code+pkg://"):
+            if model_ref.startswith("code+pkg://") and (backend is None or backend.strip().lower() == "workflow"):
                 return None
             has_model_scheme = "model" in getattr(catalog.resolver, "specs", {})
             if mode == "strict" and has_model_scheme:

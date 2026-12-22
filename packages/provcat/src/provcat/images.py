@@ -953,7 +953,14 @@ def _read_image_by_sha256(
             saw_malformed = True
             continue
         had_existing_manifest = True
-        if idx == 0 and unpinned_latest and latest is not None and "?at=version:" in latest.pinned_uri:
+        latest_sel = parse(latest.pinned_uri).selector if latest is not None else None
+        if (
+            idx == 0
+            and unpinned_latest
+            and latest is not None
+            and latest_sel is not None
+            and latest_sel.kind == "version"
+        ):
             if cand.sha256 == latest.sha256:
                 unpinned_latest = False
         if cand.digest == target_digest:
@@ -962,7 +969,7 @@ def _read_image_by_sha256(
         f"no committed image.yaml under {parsed_uri.folder_uri} matches digest {target_digest} "
         f"(checked latest + {len(commits)} prior commits)"
     )
-    if (not had_existing_manifest and not saw_malformed) or (
+    if (not had_existing_manifest and not saw_malformed and len(commits) < _SHA256_LOG_SCAN_LIMIT) or (
         parsed_uri.name == "_digest"
         and not saw_malformed
         and not unpinned_latest
@@ -1113,9 +1120,11 @@ def write_image(
                 raise
         return pinned, digest
 
+    admit_manifest_dict = parsed.to_dict()
+    admit_manifest_dict.pop("admission", None)
     admit_kwargs: dict[str, Any] = {
         "kind": "image",
-        "manifest": parsed.to_dict(),
+        "manifest": admit_manifest_dict,
         "origin": parsed_uri.origin,
         "mode": clean_mode,
         "auto_registered": bool(auto_registered),

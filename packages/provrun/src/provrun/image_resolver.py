@@ -135,6 +135,8 @@ def _check_registry_and_mirrors_http_policy(
 ) -> None:
     """Reject ``insecure_http: true`` on ``reg_host`` or any mapped mirror host outside ``dev``/``lenient``."""
     clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if clean_mode not in ("lenient", "strict"):
+        raise RunSettingError(f"invalid evidence mode {mode!r}; expected 'lenient' or 'strict'")
     if catalog is None or (clean_mode != "strict" and env == "dev"):
         return
     checked: set[str] = set()
@@ -157,6 +159,8 @@ def _check_raw_oci_http_policy(
 ) -> None:
     """Reject ``insecure_http: true`` on a raw OCI ref's host or configured mirrors outside ``dev``/``lenient``."""
     clean_mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if clean_mode not in ("lenient", "strict"):
+        raise RunSettingError(f"invalid evidence mode {mode!r}; expected 'lenient' or 'strict'")
     if catalog is None or (clean_mode != "strict" and env == "dev"):
         return
     reg_host = resolve_registry_host(raw_ref)
@@ -349,6 +353,7 @@ def _verify_resolved_image_matches_runtime(
             if not res_ref:
                 raise RunSettingError("resolved_image ref must be non-empty")
             if resolved_image.image_source_kind == "registry":
+                _validate_oci_image_ref(res_ref, field_name="resolved_image")
                 if resolved_image.image_digest and not res_ref.endswith(f"@{resolved_image.image_digest}"):
                     raise RunSettingError(
                         f"resolved_image ref ({res_ref!r}) must be pinned to @{resolved_image.image_digest}"
@@ -1497,8 +1502,10 @@ class ImageResolver:
             else:
                 info = _docker_inspect_json(docker_bin, canonical_pull_ref, env=inspect_env)
                 if info is not None:
-                    resolved_ref = canonical_pull_ref
-                    actual_id = str(info.get("Id") or "").strip()
+                    cand_id = str(info.get("Id") or "").strip()
+                    if not manifest.image_id or cand_id == manifest.image_id:
+                        resolved_ref = canonical_pull_ref
+                        actual_id = cand_id
 
             # Pull missing image: try mirrors first (empty DOCKER_CONFIG), then canonical (per-host DOCKER_CONFIG)
             if not actual_id:
@@ -1581,6 +1588,11 @@ class ImageResolver:
                             )
                         resolved_ref = _normalize_repo_digest(matched_rd, canonical_pull_ref, digest)
                     else:
+                        if manifest.image_id and actual_id != manifest.image_id:
+                            raise ProvrunError(
+                                f"pulled image {canonical_pull_ref!r} image_id mismatch: "
+                                f"daemon has {actual_id!r}, expected {manifest.image_id!r}"
+                            )
                         resolved_ref = canonical_pull_ref
 
             return ResolvedImageContext(
@@ -1621,7 +1633,7 @@ def image_registry_gate(
     if isinstance(single_pol, ProfilePolicy):
         gate_policies.append(single_pol)
     extra_pols = req.args.get("policies")
-    if isinstance(extra_pols, (list, tuple)):
+    if isinstance(extra_pols, Sequence) and not isinstance(extra_pols, (str, bytes)):
         for p in extra_pols:
             if isinstance(p, ProfilePolicy) and p not in gate_policies:
                 gate_policies.append(p)

@@ -3091,6 +3091,18 @@ async def _steps(
                     )
                 )
                 try:
+                    exp_im = resolved_container_rt.image_manifest
+                    if img_manifest is not None and (
+                        (exp_im.pinned_uri or "") != (img_manifest.pinned_uri or "")
+                        or (exp_im.sha256 or "") != (img_manifest.sha256 or "")
+                        or (exp_im.digest or "") != (img_manifest.digest or "")
+                        or (exp_im.source.kind, exp_im.image_id, exp_im.user)
+                        != (img_manifest.source.kind, img_manifest.image_id, img_manifest.user)
+                    ):
+                        raise RunSettingError(
+                            f"authorized image manifest {img_manifest.pinned_uri or img_manifest.uri!r} "
+                            f"drifted from preflight manifest {exp_im.pinned_uri or exp_im.uri!r}"
+                        )
                     await _off_loop(functools.partial(ctx.broker.record, ctx, img_grant, purpose="container_image"))
                     backend_verifier = getattr(backend, "_attestation_verifier", None)
                     custom_v = (
@@ -3098,7 +3110,7 @@ async def _steps(
                         if backend_verifier is not None and code_manifest is not None
                         else None
                     )
-                    run.resolved_image = await _off_loop(
+                    ensured_img = await _off_loop(
                         functools.partial(
                             ImageResolver(
                                 docker_bin=getattr(backend, "_docker_bin", None),
@@ -3118,6 +3130,16 @@ async def _steps(
                             tenant=org,
                         )
                     )
+                    if ensured_img is not None and (
+                        (exp_im.pinned_uri and ensured_img.image_pinned_uri != exp_im.pinned_uri)
+                        or (exp_im.sha256 and ensured_img.image_yaml_sha256 != exp_im.sha256)
+                        or (exp_im.digest or "") != (ensured_img.image_digest or "")
+                    ):
+                        raise RunSettingError(
+                            f"resolved image {ensured_img.image_pinned_uri or ensured_img.image_uri!r} "
+                            f"drifted from preflight manifest {exp_im.pinned_uri or exp_im.uri!r}"
+                        )
+                    run.resolved_image = ensured_img
                 finally:
                     if img_lease is not None and eff_sm is not None:
                         eff_sm.revoke(img_lease)
