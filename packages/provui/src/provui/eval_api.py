@@ -494,8 +494,8 @@ def _authorize_and_lint_sweep(
                         )
                     except ProvuiError as exc:
                         raise HTTPException(status_code=403, detail=str(exc)) from None
+            transitive_all: list[str] = list(code_pkg_transitive)
             if isinstance(raw_setups, (list, tuple)):
-                transitive_all: list[str] = list(code_pkg_transitive)
                 for setup_item in raw_setups:
                     if not isinstance(setup_item, dict):
                         continue
@@ -567,11 +567,11 @@ def _authorize_and_lint_sweep(
                                     )
                         except ProvuiError as exc:
                             raise HTTPException(status_code=403, detail=str(exc)) from None
-                dedup_transitive = list(dict.fromkeys(transitive_all))
-                for t_uri in dedup_transitive:
-                    _check_broker_read(t_uri)
-                for t_uri in dedup_transitive:
-                    _check_confined(t_uri)
+            dedup_transitive = list(dict.fromkeys(transitive_all))
+            for t_uri in dedup_transitive:
+                _check_broker_read(t_uri)
+            for t_uri in dedup_transitive:
+                _check_confined(t_uri)
     res = lint_sweep_spec(source, catalog=cat)
     roots = _local_store_roots(cat=cat, source=request.app.state.catalog_source)
     if not roots or not res.issues:

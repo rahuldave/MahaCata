@@ -350,7 +350,7 @@ def request_canonical_segments(
     if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
         raw_str = bytes(raw_bytes).decode("latin-1").split("?", 1)[0].split("#", 1)[0]
         root_path = str(request.scope.get("root_path") or "").rstrip("/")
-        if root_path and raw_str.startswith(root_path):
+        if root_path and (raw_str == root_path or raw_str.startswith(root_path + "/")):
             raw_str = raw_str[len(root_path) :] or "/"
         return _canonical_segments(raw_str)
     decoded_path = str(request.scope.get("path") or request.url.path or "/")

@@ -189,7 +189,7 @@ _SECRET_KEY_TOKENS = (
     "header",
     "extra_body",
 )
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+)@")
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s?#]+)@")
 _AGENT_SPEC_BASE_FIELDS = ("backend", "model", "mode", "tools", "limits")
 _AGENT_SPEC_BODY_FIELDS = ("instructions", "settings", "output_schema", "stream")
 
@@ -684,7 +684,7 @@ async def _tail_execution_sse(
             continue
         if handle.status in TERMINAL_EXECUTION_STATUSES:
             synth: dict[str, Any] = {"n": last_n + 1, "type": "done", "status": handle.status}
-            if handle.run_ids:
+            if handle.run_ids and handle.kind != "judge_pass":
                 synth["run_id"] = handle.run_ids[0]
                 if level == "bodies":
                     ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
