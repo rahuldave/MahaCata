@@ -49,6 +49,14 @@ function shortName(uri: string): string {
   return segs[segs.length - 1] || uri;
 }
 
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function asText(val: unknown, fallback = "—"): string {
+  return typeof val === "string" && val.length > 0 ? val : fallback;
+}
+
 interface EvidenceWorkspaceProps {
   runId: string;
   initialTab?: string;
@@ -74,14 +82,18 @@ export function EvidenceWorkspace({
   const [launcherInitial, setLauncherInitial] = useState<RunLauncherInitial | null>(null);
   const [launcherKey, setLauncherKey] = useState(0);
 
-  // Tab 1: verification + external bundle
+  // Tab 1: verification + external bundle + runtime inventory
   const [bundleUri, setBundleUri] = useState("");
   const [requireBundle, setRequireBundle] = useState(false);
   const [verifyRes, setVerifyRes] = useState<EvidenceVerifyResponse | null>(null);
   const [verifying, setVerifying] = useState(false);
+  const [invExpanded, setInvExpanded] = useState(true);
+  const [invPkgFilter, setInvPkgFilter] = useState("");
+  const [invExeFilter, setInvExeFilter] = useState("");
 
-  // Tab 2: expanded event + payloads cache
+  // Tab 2: expanded event + code execution turns + payloads cache
   const [expandedSeq, setExpandedSeq] = useState<number | null>(null);
+  const [expandedTurnKey, setExpandedTurnKey] = useState<string | null>(null);
   const [payloads, setPayloads] = useState<Record<string, EvidencePayloadResponse>>({});
   const [loadingPayload, setLoadingPayload] = useState<string | null>(null);
 
@@ -127,7 +139,11 @@ export function EvidenceWorkspace({
     setVerifying(false);
     setBundleUri("");
     setRequireBundle(false);
+    setInvExpanded(true);
+    setInvPkgFilter("");
+    setInvExeFilter("");
     setExpandedSeq(null);
+    setExpandedTurnKey(null);
     setPayloads({});
     setLoadingPayload(null);
     setOutputPreview(null);
@@ -624,92 +640,548 @@ export function EvidenceWorkspace({
                   </div>
                 </section>
               </div>
+
+              {data.runtime_inventory && (
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-white">
+                        Runtime &amp; Tool Inventory
+                        <HelpTip
+                          title="Verified runtime_inventory.json"
+                          body="Hash-verified snapshot of OS, architecture, interpreters, installed packages, PATH executables, and staged /tools attached to sandbox_started. Full details require evidence.bodies."
+                          docPath="provrun.html"
+                        />
+                      </h2>
+                      {typeof data.runtime_inventory.inventory?.runtime_kind === "string" &&
+                        data.runtime_inventory.inventory.runtime_kind && (
+                          <span className="rounded bg-indigo-950/80 px-2 py-0.5 font-mono text-[11px] text-indigo-300">
+                            {data.runtime_inventory.inventory.runtime_kind}
+                          </span>
+                        )}
+                      {isPlainRecord(data.runtime_inventory.inventory) && (
+                        <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                          {asText(data.runtime_inventory.inventory.os)} /{" "}
+                          {asText(data.runtime_inventory.inventory.arch)}
+                        </span>
+                      )}
+                      <span className="font-mono text-[11px] text-slate-500">
+                        sha256: {asText(data.runtime_inventory.sha256, "").slice(0, 16) || "—"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setInvExpanded((v) => !v)}
+                      className="rounded border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:border-slate-500"
+                    >
+                      {invExpanded ? "Collapse" : "Expand"}
+                    </button>
+                  </div>
+
+                  {invExpanded && (
+                    <div className="mt-4 space-y-4">
+                      {data.runtime_inventory.redacted ? (
+                        <div className="rounded-lg border border-amber-900/70 bg-amber-950/30 p-3 text-amber-200">
+                          Full runtime inventory details require <code className="font-mono">evidence.bodies</code>{" "}
+                          permission. Recorded SHA-256:{" "}
+                          <code className="font-mono">{asText(data.runtime_inventory.sha256)}</code>
+                        </div>
+                      ) : data.runtime_inventory.error ? (
+                        <div className="rounded-lg border border-rose-900/70 bg-rose-950/30 p-3 text-rose-200">
+                          Could not load runtime inventory: {asText(data.runtime_inventory.error, "unknown error")}
+                        </div>
+                      ) : (
+                        isPlainRecord(data.runtime_inventory.inventory) &&
+                        (() => {
+                          const inv = data.runtime_inventory.inventory;
+                          const allPkgs = Array.isArray(inv.packages)
+                            ? inv.packages.filter(
+                                (p): p is { ecosystem: string; name: string; version: string } =>
+                                  isPlainRecord(p) && typeof p.name === "string" && typeof p.version === "string",
+                              )
+                            : [];
+                          const pkgNeedle = invPkgFilter.trim().toLowerCase();
+                          const filteredPkgs = allPkgs.filter(
+                            (p) =>
+                              !pkgNeedle ||
+                              p.name.toLowerCase().includes(pkgNeedle) ||
+                              p.version.toLowerCase().includes(pkgNeedle),
+                          );
+                          const allExes = Array.isArray(inv.path_executables)
+                            ? inv.path_executables.filter((e): e is string => typeof e === "string")
+                            : [];
+                          const exeNeedle = invExeFilter.trim().toLowerCase();
+                          const filteredExes = allExes.filter(
+                            (e) => !exeNeedle || e.toLowerCase().includes(exeNeedle),
+                          );
+                          const interpEntries = isPlainRecord(inv.interpreters)
+                            ? Object.entries(inv.interpreters).filter(
+                                (entry): entry is [string, string | null] =>
+                                  typeof entry[1] === "string" || entry[1] === null,
+                              )
+                            : [];
+                          const imgSec = isPlainRecord(inv.image) ? inv.image : null;
+                          const imgLineage = imgSec && isPlainRecord(imgSec.lineage) ? imgSec.lineage : null;
+                          const codePkgSec = isPlainRecord(inv.code_pkg) ? inv.code_pkg : null;
+                          return (
+                            <>
+                              <div className="grid gap-4 lg:grid-cols-2">
+                                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                                  <p className="font-semibold text-slate-200">Interpreters &amp; Provenance</p>
+                                  <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5 font-mono text-[11px]">
+                                    {interpEntries.map(([name, ver]) => (
+                                      <div key={name} className="contents">
+                                        <dt className="text-slate-400">{name}</dt>
+                                        <dd className="truncate text-slate-200">{asText(ver)}</dd>
+                                      </div>
+                                    ))}
+                                    {imgSec && (
+                                      <>
+                                        <dt className="text-slate-400">image.uri</dt>
+                                        <dd className="truncate text-indigo-300">{asText(imgSec.uri)}</dd>
+                                        <dt className="text-slate-400">image.digest</dt>
+                                        <dd className="truncate text-slate-200">{asText(imgSec.digest)}</dd>
+                                        <dt className="text-slate-400">image.image_id</dt>
+                                        <dd className="truncate text-slate-200">{asText(imgSec.image_id)}</dd>
+                                        {typeof imgLineage?.dockerfile === "string" && imgLineage.dockerfile && (
+                                          <>
+                                            <dt className="text-slate-400">dockerfile</dt>
+                                            <dd className="truncate text-slate-200">{imgLineage.dockerfile}</dd>
+                                          </>
+                                        )}
+                                        {typeof imgLineage?.base_image === "string" && imgLineage.base_image && (
+                                          <>
+                                            <dt className="text-slate-400">base_image</dt>
+                                            <dd className="truncate text-slate-200">{imgLineage.base_image}</dd>
+                                          </>
+                                        )}
+                                      </>
+                                    )}
+                                    {codePkgSec && (
+                                      <>
+                                        <dt className="text-slate-400">code_pkg.uri</dt>
+                                        <dd className="truncate text-indigo-300">{asText(codePkgSec.uri)}</dd>
+                                        <dt className="text-slate-400">code_pkg.lockfile</dt>
+                                        <dd className="truncate text-slate-200">{asText(codePkgSec.lockfile)}</dd>
+                                      </>
+                                    )}
+                                  </dl>
+                                </div>
+
+                                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                                  <p className="font-semibold text-slate-200">Staged /tools Manifest</p>
+                                  {isPlainRecord(inv.tools_manifest) ? (
+                                    <pre className="mt-2 max-h-44 overflow-auto rounded bg-slate-900 p-2 font-mono text-[11px] text-slate-200">
+                                      {JSON.stringify(inv.tools_manifest, null, 2)}
+                                    </pre>
+                                  ) : (
+                                    <p className="mt-2 text-slate-500">No staged /tools manifest recorded.</p>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="grid gap-4 lg:grid-cols-2">
+                                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <p className="font-semibold text-slate-200">
+                                      Installed Packages ({filteredPkgs.length} / {allPkgs.length})
+                                    </p>
+                                    <input
+                                      value={invPkgFilter}
+                                      onChange={(e) => setInvPkgFilter(e.target.value)}
+                                      placeholder="Filter packages..."
+                                      className="w-40 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white"
+                                    />
+                                  </div>
+                                  {filteredPkgs.length === 0 ? (
+                                    <p className="mt-2 text-slate-500">No matching packages.</p>
+                                  ) : (
+                                    <div className="mt-2 max-h-48 overflow-auto font-mono text-[11px]">
+                                      <ul className="divide-y divide-slate-800/70">
+                                        {filteredPkgs.slice(0, 200).map((pkg, idx) => (
+                                          <li
+                                            key={`${asText(pkg.ecosystem, "pkg")}-${pkg.name}-${pkg.version}-${idx}`}
+                                            className="flex items-center justify-between py-1"
+                                          >
+                                            <span className="text-slate-200">{pkg.name}</span>
+                                            <span className="text-slate-400">{pkg.version}</span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                      {filteredPkgs.length > 200 && (
+                                        <p className="mt-1 text-slate-500">
+                                          Showing first 200 of {filteredPkgs.length} packages; refine filter to narrow.
+                                        </p>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <p className="font-semibold text-slate-200">
+                                      PATH Executables ({filteredExes.length} / {allExes.length})
+                                    </p>
+                                    <input
+                                      value={invExeFilter}
+                                      onChange={(e) => setInvExeFilter(e.target.value)}
+                                      placeholder="Filter binaries..."
+                                      className="w-40 rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-[11px] text-white"
+                                    />
+                                  </div>
+                                  {filteredExes.length === 0 ? (
+                                    <p className="mt-2 text-slate-500">No matching executables.</p>
+                                  ) : (
+                                    <div className="mt-2 flex max-h-48 flex-wrap gap-1.5 overflow-auto font-mono text-[11px]">
+                                      {filteredExes.slice(0, 200).map((exe, idx) => (
+                                        <span
+                                          key={`${exe}-${idx}`}
+                                          className="rounded border border-slate-800 bg-slate-900 px-1.5 py-0.5 text-slate-300"
+                                        >
+                                          {exe}
+                                        </span>
+                                      ))}
+                                      {filteredExes.length > 200 && (
+                                        <span className="text-slate-500">
+                                          +{filteredExes.length - 200} more
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                </div>
+                              </div>
+                            </>
+                          );
+                        })()
+                      )}
+                    </div>
+                  )}
+                </section>
+              )}
             </div>
           )}
 
           {/* TAB 2: Event Timeline & Payloads */}
           {tab === "events" && (
-            <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-white">
-                  Event Timeline ({data.events.length})
-                  <HelpTip
-                    title="Hash-Chained Evidence Events"
-                    body="Immutable sequence of events linking inputs, broker grants, model calls, tool calls, and outputs. Payload bodies require evidence.bodies permission."
-                    docPath="provevi.html"
-                  />
-                </h2>
-                <span className="text-slate-400">
-                  Bodies access: {data.has_bodies_access ? "granted" : "restricted (usage only)"}
-                </span>
-              </div>
-              <div className="mt-3 space-y-2">
-                {data.events.map((ev) => {
-                  const open = expandedSeq === ev.seq;
-                  const payloadEntry = ev.payload ? payloads[ev.payload] : null;
-                  return (
-                    <div key={ev.seq} className="rounded-lg border border-slate-800 bg-slate-950/70">
-                      <button
-                        type="button"
-                        onClick={() => setExpandedSeq(open ? null : ev.seq)}
-                        className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left font-mono hover:bg-slate-900/70"
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="text-slate-500">#{ev.seq}</span>
-                          <span className="text-indigo-300">{ev.type}</span>
-                          <span className="text-slate-400">{ev.component || "—"}</span>
-                          {ev.payload && (
-                            <span className="rounded bg-indigo-950/80 px-1.5 py-0.5 text-[10px] text-indigo-300">
-                              payload
-                            </span>
-                          )}
-                        </div>
-                        <span className="text-[11px] text-slate-500">{ev.time}</span>
-                      </button>
-                      {open && (
-                        <div className="space-y-3 border-t border-slate-800 p-3 font-mono text-[11px]">
-                          <div className="grid gap-1 text-slate-400 sm:grid-cols-2">
-                            <span>confidence: {ev.confidence}</span>
-                            <span>prev: {ev.prev ? ev.prev.slice(0, 16) : "genesis"}</span>
-                            {ev.refs.length > 0 && <span className="sm:col-span-2">refs: {ev.refs.join(", ")}</span>}
-                          </div>
-                          <div>
-                            <p className="mb-1 text-slate-400">Event data:</p>
-                            <pre className="max-h-60 overflow-auto rounded bg-slate-900 p-2 text-slate-200">
-                              {JSON.stringify(ev.full_data ?? ev.data, null, 2)}
-                            </pre>
-                          </div>
-                          {ev.payload && (
-                            <div className="space-y-2">
-                              <div className="flex items-center justify-between">
-                                <span className="text-slate-400">Payload SHA-256: {ev.payload}</span>
-                                {data.has_bodies_access && !payloadEntry && (
-                                  <button
-                                    type="button"
-                                    disabled={loadingPayload === ev.payload}
-                                    onClick={() => void handleFetchPayload(ev.payload!)}
-                                    className="rounded border border-indigo-700 bg-indigo-950/70 px-2.5 py-1 text-indigo-200 hover:bg-indigo-900"
-                                  >
-                                    {loadingPayload === ev.payload ? "Loading..." : "Load Verified Payload"}
-                                  </button>
+            <div className="space-y-4">
+              {(data.code_turns?.length ?? 0) > 0 && (
+                <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-sm font-semibold text-white">
+                      Code Execution Turns ({data.code_turns!.length})
+                      <HelpTip
+                        title="Code Mode Turns & Linked Broker Calls"
+                        body="Each code_executed turn grouped with the host-observed MCP tool_called and RLM model_called events stamped with its code_turn_id. Script and output bodies require evidence.bodies."
+                        docPath="provrun.html"
+                      />
+                    </h2>
+                    <span className="text-slate-400">
+                      Bodies access: {data.has_bodies_access ? "granted" : "restricted (usage only)"}
+                    </span>
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {data.code_turns!.map((turn, idx) => {
+                      const turnKey = `${turn.code_turn_id ?? "turn"}-${turn.seq}-${idx}`;
+                      const open = expandedTurnKey === turnKey;
+                      const turnPayload = turn.payload ? payloads[turn.payload] : null;
+                      const payloadObj =
+                        turnPayload && isPlainRecord(turnPayload.content) ? turnPayload.content : null;
+                      const isStructuredTurnPayload =
+                        payloadObj !== null &&
+                        (typeof payloadObj.script === "string" ||
+                          (typeof payloadObj.stdout === "string" && payloadObj.stdout.length > 0) ||
+                          (typeof payloadObj.stderr === "string" && payloadObj.stderr.length > 0));
+                      return (
+                        <div key={turnKey} className="rounded-lg border border-slate-800 bg-slate-950/70">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedTurnKey(open ? null : turnKey)}
+                            className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left font-mono hover:bg-slate-900/70"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-indigo-300">
+                                {turn.code_turn_id || `turn #${turn.turn_index ?? idx + 1}`}
+                              </span>
+                              {turn.lang && (
+                                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
+                                  {turn.lang}
+                                </span>
+                              )}
+                              {turn.orphan ? (
+                                <span className="rounded bg-amber-950/80 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                  incomplete turn
+                                </span>
+                              ) : turn.timed_out ? (
+                                <span className="rounded bg-rose-950/80 px-1.5 py-0.5 text-[10px] text-rose-300">
+                                  timed out
+                                </span>
+                              ) : (
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] ${
+                                    turn.exit_code === 0
+                                      ? "bg-emerald-950/80 text-emerald-300"
+                                      : "bg-rose-950/80 text-rose-300"
+                                  }`}
+                                >
+                                  exit {turn.exit_code ?? "—"}
+                                </span>
+                              )}
+                              {turn.container_recycled && (
+                                <span className="rounded bg-amber-950/80 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                  container recycled
+                                </span>
+                              )}
+                              <span className="rounded bg-cyan-950/70 px-1.5 py-0.5 text-[10px] text-cyan-300">
+                                {turn.linked_calls.length} observed{" "}
+                                {turn.linked_calls.length === 1 ? "call" : "calls"}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-3 text-[11px] text-slate-400">
+                              {turn.duration_ms !== null && <span>{turn.duration_ms.toFixed(1)} ms</span>}
+                              {turn.stdout_bytes !== null && <span>stdout {turn.stdout_bytes} B</span>}
+                              {turn.stderr_bytes !== null && turn.stderr_bytes > 0 && (
+                                <span>stderr {turn.stderr_bytes} B</span>
+                              )}
+                              <span className="text-slate-500">{turn.time}</span>
+                            </div>
+                          </button>
+
+                          {open && (
+                            <div className="space-y-3 border-t border-slate-800 p-3 font-mono text-[11px]">
+                              <div className="grid gap-1 text-slate-400 sm:grid-cols-2">
+                                {turn.script_sha256 && <span>script_sha256: {turn.script_sha256.slice(0, 16)}</span>}
+                                {turn.stdout_sha256 && <span>stdout_sha256: {turn.stdout_sha256.slice(0, 16)}</span>}
+                                {turn.stderr_sha256 && <span>stderr_sha256: {turn.stderr_sha256.slice(0, 16)}</span>}
+                                {turn.stdout_path && <span>stdout_path: {turn.stdout_path}</span>}
+                                {turn.stderr_path && <span>stderr_path: {turn.stderr_path}</span>}
+                              </div>
+
+                              {turn.warnings.length > 0 && (
+                                <div className="rounded border border-amber-900/70 bg-amber-950/30 p-2 text-amber-200">
+                                  {turn.warnings.map((w, wi) => (
+                                    <p key={wi}>{w}</p>
+                                  ))}
+                                </div>
+                              )}
+
+                              {turn.payload && (
+                                <div className="space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="text-slate-400">Turn payload SHA-256: {turn.payload}</span>
+                                    {data.has_bodies_access && !turnPayload && (
+                                      <button
+                                        type="button"
+                                        disabled={loadingPayload === turn.payload}
+                                        onClick={() => void handleFetchPayload(turn.payload!)}
+                                        className="rounded border border-indigo-700 bg-indigo-950/70 px-2.5 py-1 text-indigo-200 hover:bg-indigo-900"
+                                      >
+                                        {loadingPayload === turn.payload
+                                          ? "Loading..."
+                                          : "Inspect Script & Output"}
+                                      </button>
+                                    )}
+                                  </div>
+                                  {isStructuredTurnPayload && payloadObj ? (
+                                    <div className="space-y-2">
+                                      {typeof payloadObj.script === "string" && (
+                                        <div>
+                                          <p className="mb-1 text-slate-400">Script:</p>
+                                          <pre className="max-h-60 overflow-auto rounded border border-indigo-900/60 bg-slate-900 p-2 text-sky-200">
+                                            {payloadObj.script}
+                                          </pre>
+                                        </div>
+                                      )}
+                                      {typeof payloadObj.stdout === "string" && payloadObj.stdout.length > 0 && (
+                                        <div>
+                                          <p className="mb-1 text-slate-400">stdout:</p>
+                                          <pre className="max-h-56 overflow-auto rounded border border-emerald-900/60 bg-slate-900 p-2 text-emerald-200">
+                                            {payloadObj.stdout}
+                                          </pre>
+                                        </div>
+                                      )}
+                                      {typeof payloadObj.stderr === "string" && payloadObj.stderr.length > 0 && (
+                                        <div>
+                                          <p className="mb-1 text-slate-400">stderr:</p>
+                                          <pre className="max-h-56 overflow-auto rounded border border-rose-900/60 bg-slate-900 p-2 text-rose-200">
+                                            {payloadObj.stderr}
+                                          </pre>
+                                        </div>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    turnPayload && (
+                                      <pre className="max-h-64 overflow-auto rounded border border-indigo-900/60 bg-slate-900 p-2 text-emerald-200">
+                                        {typeof turnPayload.content === "string"
+                                          ? turnPayload.content
+                                          : JSON.stringify(turnPayload.content, null, 2)}
+                                      </pre>
+                                    )
+                                  )}
+                                </div>
+                              )}
+
+                              <div>
+                                <p className="mb-1.5 font-sans text-xs font-semibold text-slate-200">
+                                  Linked Host-Observed Calls ({turn.linked_calls.length})
+                                </p>
+                                {turn.linked_calls.length === 0 ? (
+                                  <p className="font-sans text-slate-500">
+                                    No host-observed MCP or LLM sub-calls recorded during this turn.
+                                  </p>
+                                ) : (
+                                  <div className="space-y-2">
+                                    {turn.linked_calls.map((call) => {
+                                      const callPayload = call.payload ? payloads[call.payload] : null;
+                                      const label =
+                                        call.type === "tool_called"
+                                          ? String(call.data.tool || call.component || "mcp_tool")
+                                          : String(call.data.model || call.data.model_uri || call.component || "llm");
+                                      return (
+                                        <div
+                                          key={call.seq}
+                                          className="rounded border border-slate-800 bg-slate-900/80 p-2.5"
+                                        >
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div className="flex items-center gap-2">
+                                              <span className="text-slate-500">#{call.seq}</span>
+                                              <span
+                                                className={`rounded px-1.5 py-0.5 text-[10px] ${
+                                                  call.type === "tool_called"
+                                                    ? "bg-amber-950/80 text-amber-200"
+                                                    : "bg-indigo-950/80 text-indigo-200"
+                                                }`}
+                                              >
+                                                {call.type}
+                                              </span>
+                                              <span className="text-slate-200">{label}</span>
+                                              <span className="rounded bg-emerald-950/70 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                                {call.confidence}
+                                              </span>
+                                            </div>
+                                            <span className="text-slate-500">{call.time}</span>
+                                          </div>
+                                          <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-slate-950 p-2 text-slate-300">
+                                            {JSON.stringify(call.data, null, 2)}
+                                          </pre>
+                                          {call.payload && data.has_bodies_access && (
+                                            <div className="mt-2 space-y-1.5">
+                                              {!callPayload ? (
+                                                <button
+                                                  type="button"
+                                                  disabled={loadingPayload === call.payload}
+                                                  onClick={() => void handleFetchPayload(call.payload!)}
+                                                  className="rounded border border-indigo-700 bg-indigo-950/70 px-2 py-0.5 text-indigo-200 hover:bg-indigo-900"
+                                                >
+                                                  {loadingPayload === call.payload
+                                                    ? "Loading..."
+                                                    : "Load Call Payload"}
+                                                </button>
+                                              ) : (
+                                                <pre className="max-h-56 overflow-auto rounded border border-indigo-900/60 bg-slate-950 p-2 text-emerald-200">
+                                                  {typeof callPayload.content === "string"
+                                                    ? callPayload.content
+                                                    : JSON.stringify(callPayload.content, null, 2)}
+                                                </pre>
+                                              )}
+                                            </div>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
                                 )}
                               </div>
-                              {payloadEntry && (
-                                <pre className="max-h-72 overflow-auto rounded border border-indigo-900/60 bg-slate-900 p-2 text-emerald-200">
-                                  {typeof payloadEntry.content === "string"
-                                    ? payloadEntry.content
-                                    : JSON.stringify(payloadEntry.content, null, 2)}
-                                </pre>
-                              )}
                             </div>
                           )}
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-sm font-semibold text-white">
+                    Event Timeline ({data.events.length})
+                    <HelpTip
+                      title="Hash-Chained Evidence Events"
+                      body="Immutable sequence of events linking inputs, broker grants, model calls, tool calls, and outputs. Payload bodies require evidence.bodies permission."
+                      docPath="provevi.html"
+                    />
+                  </h2>
+                  <span className="text-slate-400">
+                    Bodies access: {data.has_bodies_access ? "granted" : "restricted (usage only)"}
+                  </span>
+                </div>
+                <div className="mt-3 space-y-2">
+                  {data.events.map((ev) => {
+                    const open = expandedSeq === ev.seq;
+                    const payloadEntry = ev.payload ? payloads[ev.payload] : null;
+                    return (
+                      <div key={ev.seq} className="rounded-lg border border-slate-800 bg-slate-950/70">
+                        <button
+                          type="button"
+                          onClick={() => setExpandedSeq(open ? null : ev.seq)}
+                          className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left font-mono hover:bg-slate-900/70"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="text-slate-500">#{ev.seq}</span>
+                            <span className="text-indigo-300">{ev.type}</span>
+                            <span className="text-slate-400">{ev.component || "—"}</span>
+                            {ev.payload && (
+                              <span className="rounded bg-indigo-950/80 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                                payload
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[11px] text-slate-500">{ev.time}</span>
+                        </button>
+                        {open && (
+                          <div className="space-y-3 border-t border-slate-800 p-3 font-mono text-[11px]">
+                            <div className="grid gap-1 text-slate-400 sm:grid-cols-2">
+                              <span>confidence: {ev.confidence}</span>
+                              <span>prev: {ev.prev ? ev.prev.slice(0, 16) : "genesis"}</span>
+                              {ev.refs.length > 0 && <span className="sm:col-span-2">refs: {ev.refs.join(", ")}</span>}
+                            </div>
+                            <div>
+                              <p className="mb-1 text-slate-400">Event data:</p>
+                              <pre className="max-h-60 overflow-auto rounded bg-slate-900 p-2 text-slate-200">
+                                {JSON.stringify(ev.full_data ?? ev.data, null, 2)}
+                              </pre>
+                            </div>
+                            {ev.payload && (
+                              <div className="space-y-2">
+                                <div className="flex items-center justify-between">
+                                  <span className="text-slate-400">Payload SHA-256: {ev.payload}</span>
+                                  {data.has_bodies_access && !payloadEntry && (
+                                    <button
+                                      type="button"
+                                      disabled={loadingPayload === ev.payload}
+                                      onClick={() => void handleFetchPayload(ev.payload!)}
+                                      className="rounded border border-indigo-700 bg-indigo-950/70 px-2.5 py-1 text-indigo-200 hover:bg-indigo-900"
+                                    >
+                                      {loadingPayload === ev.payload ? "Loading..." : "Load Verified Payload"}
+                                    </button>
+                                  )}
+                                </div>
+                                {payloadEntry && (
+                                  <pre className="max-h-72 overflow-auto rounded border border-indigo-900/60 bg-slate-900 p-2 text-emerald-200">
+                                    {typeof payloadEntry.content === "string"
+                                      ? payloadEntry.content
+                                      : JSON.stringify(payloadEntry.content, null, 2)}
+                                  </pre>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
           )}
 
           {/* TAB 3: Span Waterfall */}
