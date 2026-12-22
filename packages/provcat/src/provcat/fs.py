@@ -33,6 +33,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -147,23 +148,22 @@ class CatalogTransaction(Transaction):
         metadata: dict[str, str] | None = None,  # Optional commit metadata key-value pairs
     ) -> CatalogTransaction:  # Configured transaction context manager
         """Configure a transaction that optionally commits a folder on clean exit."""
-        if self.fs._intrans:
+        if self.fs is None or self.fs._intrans:
             raise UriError("nested catalog transactions are not supported")
         if commit_folder is not None and not message:
             raise UriError(f"{commit_folder}: a transactional commit needs a message")
-        txn = CatalogTransaction(self.fs, commit_folder=commit_folder, message=message, metadata=metadata)
-        self.fs._transaction = txn
-        return txn
+        return CatalogTransaction(self.fs, commit_folder=commit_folder, message=message, metadata=metadata)
 
     def start(self) -> None:
         """Start the transaction, refusing nested transactions."""
         if self.fs is None:
             raise UriError("nested catalog transactions are not supported")
         if self.fs._intrans:
-            if self._started_unentered and self.fs._transaction is self:
+            if self._started_unentered and self.fs._transaction is self and not self.files:
                 self._started_unentered = False
                 return
             raise UriError("nested catalog transactions are not supported")
+        self.fs._transaction = self
         super().start()
 
     def complete(
@@ -831,7 +831,9 @@ class CatalogFileSystem(AbstractFileSystem):
             raise UriError(f"{rpath}: glob patterns are not allowed in sync_readonly")
         u = parse(raw)
         dst = Path(lpath)
-        if dst.is_symlink() or dst.parent.is_symlink():
+        if dst.is_symlink() or (
+            dst.parent.is_symlink() and not (sys.platform == "darwin" and str(dst.parent) in ("/tmp", "/var", "/etc"))
+        ):
             raise UriError(f"{dst}: symlinks are not allowed as sync targets")
         if dst.exists():
             raise FileExistsError(f"{dst}: sync target already exists")

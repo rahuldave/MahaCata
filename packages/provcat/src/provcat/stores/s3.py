@@ -66,10 +66,12 @@ class S3Store(ObjectStore):
         o = self.options
         style = o.get("addressing_style") or ("path" if o.get("endpoint_url") else "auto")
         session = self._session()
+        raw_region = o.get("region")
+        opt_region = raw_region.strip() if isinstance(raw_region, str) else ""
         return session.client(
             "s3",
             endpoint_url=o.get("endpoint_url"),
-            region_name=o.get("region") or session.region_name or "us-east-1",
+            region_name=opt_region or session.region_name or "us-east-1",
             config=Config(s3={"addressing_style": style}, retries={"max_attempts": 3}),
         )
 
@@ -88,11 +90,18 @@ class S3Store(ObjectStore):
             access_key = str(raw_ak).strip() if raw_ak is not None else ""
             secret_key = str(raw_sk).strip() if raw_sk is not None else ""
             session_token = str(raw_st).strip() if raw_st is not None else ""
-            region = (
-                self.options.get("region")
-                or creds.get("AWS_DEFAULT_REGION")
-                or creds.get("AWS_REGION")
-                or creds.get("region")
+            region = next(
+                (
+                    str(cand).strip()
+                    for cand in (
+                        self.options.get("region"),
+                        creds.get("AWS_DEFAULT_REGION"),
+                        creds.get("AWS_REGION"),
+                        creds.get("region"),
+                    )
+                    if isinstance(cand, str) and cand.strip()
+                ),
+                "",
             )
             if not (access_key and secret_key):
                 raise StoreError(f"store {self.name}: credential_provider returned no S3 credentials")
@@ -108,7 +117,7 @@ class S3Store(ObjectStore):
                 aws_access_key_id=access_key,
                 aws_secret_access_key=secret_key,
                 aws_session_token=session_token or None,
-                region_name=str(region).strip() if region else "us-east-1",
+                region_name=region or "us-east-1",
                 botocore_session=bc_session,
             )
         try:

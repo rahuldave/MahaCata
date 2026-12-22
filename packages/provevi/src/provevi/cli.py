@@ -1060,6 +1060,7 @@ def main(
         "telemetry", help="print what the telemetry policy blocked in a run, and the problems the run found"
     )
     t.add_argument("run")
+    _add_store_override(t)
     t.set_defaults(fn=cmd_telemetry)
     p = sub.add_parser("policy", help="check a telemetry policy file, and the installed versions of its libraries")
     p.add_argument("file")
@@ -1085,6 +1086,7 @@ def main(
     # ui, verify
     u = sub.add_parser("ui", help="open MLflow's viewer on the store's own file, on this machine only")
     u.add_argument("--port", type=int, default=5000, help="the port, on 127.0.0.1 (default 5000)")
+    _add_store_override(u)
     u.set_defaults(fn=cmd_ui)
     v = sub.add_parser("verify", help="check the evidence, the outputs and the committed bundle of a run")
     add_verify_arguments(v)

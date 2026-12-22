@@ -2291,7 +2291,7 @@ class SqliteRecord(RunRecord):
             resolved = _safe_local_payload_path(self.folder / "payloads", name, check_evidence_ancestors=True)
             return sha256_bytes(resolved.read_bytes()) if resolved is not None else None
         p = self._payload_path(name)
-        if p is None:
+        if p is None or p.name != name:
             return None
         resolved = _safe_local_payload_path(p.parent, p.name, check_evidence_ancestors=True)
         return sha256_bytes(resolved.read_bytes()) if resolved is not None else None
@@ -2328,7 +2328,7 @@ class SqliteRecord(RunRecord):
             resolved = _safe_local_payload_path(self.folder / "payloads", name, check_evidence_ancestors=True)
             return resolved.read_bytes() if resolved is not None else None
         p = self._payload_path(name)
-        if p is None:
+        if p is None or p.name != name:
             return None
         resolved = _safe_local_payload_path(p.parent, p.name, check_evidence_ancestors=True)
         return resolved.read_bytes() if resolved is not None else None

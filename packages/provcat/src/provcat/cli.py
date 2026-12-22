@@ -109,10 +109,16 @@ def _scope_hint(raw: dict, section: str, key: str) -> str:
 def _config_set(args: argparse.Namespace) -> None:
     """Handle `provc config set <kind> <key> <spec>`."""
     section = _CONFIG_KIND_TO_SECTION[args.kind]
-    if getattr(args, "stage", None) is not None and args.kind != "stage":
+    raw_stage = getattr(args, "stage", None)
+    if raw_stage is not None and args.kind != "stage":
         raise ConfigError("--stage is only valid when setting kind 'stage'")
+    clean_stage: str | None = None
+    if raw_stage is not None:
+        if not isinstance(raw_stage, str) or not raw_stage.strip():
+            raise ConfigError("--stage must be a non-empty stage name")
+        clean_stage = raw_stage.strip()
     tenant, admin, scope = _resolve_config_scope(args.kind, args.tenant, args.config_tenant, args.admin)
-    if args.kind == "stage" and getattr(args, "stage", None) is not None:
+    if args.kind == "stage" and clean_stage is not None:
         if not isinstance(args.spec, str) or not args.spec.strip():
             raise ConfigError("stage value must be a non-empty selector string")
         spec = args.spec.strip()
@@ -127,11 +133,11 @@ def _config_set(args: argparse.Namespace) -> None:
             container = updated.setdefault("tenants", {}).setdefault(tenant, {})
         else:
             container = updated
-        if args.kind == "stage" and getattr(args, "stage", None) is not None:
+        if args.kind == "stage" and clean_stage is not None:
             stages_map = container.setdefault(section, {}).setdefault(args.key, {})
             if not isinstance(stages_map, dict):
                 raise ConfigError(f"stages.{args.key} must be a mapping")
-            stages_map[args.stage] = spec
+            stages_map[clean_stage] = spec
         else:
             container.setdefault(section, {})[args.key] = spec
         validate_config(updated, source.location)
@@ -143,7 +149,7 @@ def _config_set(args: argparse.Namespace) -> None:
             "kind": args.kind,
             "section": section,
             "key": args.key,
-            **({"stage": args.stage} if getattr(args, "stage", None) is not None else {}),
+            **({"stage": clean_stage} if clean_stage is not None else {}),
             "scope": scope,
             "source": source.location,
         }
