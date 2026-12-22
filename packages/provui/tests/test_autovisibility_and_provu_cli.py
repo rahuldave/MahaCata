@@ -1722,7 +1722,8 @@ async def test_noun_api_edge_cases_catalog_errors_comparable_and_verify(tmp_path
         def raw(self) -> Any:
             raise RuntimeError("broken config")
 
-    assert _resolve_principal_tenant(_BrokenSource(), principal) is None
+    with pytest.raises(RuntimeError, match="broken config"):
+        _resolve_principal_tenant(_BrokenSource(), principal)
 
     _, provider, headers = _seed_user(tmp_path)
     exps_root = tmp_path / "exps"

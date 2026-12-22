@@ -20,6 +20,7 @@ from provcat import (
     IMAGE_KINDS,
     ConfigError,
     ConfigSource,
+    EmptyConfig,
     ImageAttestation,
     ImageLineage,
     ImageManifest,
@@ -44,8 +45,8 @@ from provrun.cli_images import (
 )
 from provrun.code_pkg import _validate_oci_image_ref
 from provrun.context import evidence_mode
-from provrun.errors import ProvrunError
-from provrun.image_resolver import _effective_registry_host, resolve_registry_host
+from provrun.errors import ProvrunError, RunSettingError
+from provrun.image_resolver import _effective_registry_host, map_ref_to_mirror, resolve_registry_host
 from provrun.secrets import SecretError, SecretLease, SecretsManager, default_secrets_manager, parse_credential_ref
 from pydantic import BaseModel, Field
 
@@ -109,11 +110,19 @@ class ImageRefreshPayload(BaseModel):
     message: str | None = None
 
 
+def _strip_image_resource_slashes(raw: str) -> str:
+    """Strip query selector and trailing slashes while preserving the bare ``image://`` scheme root."""
+    base = raw.strip().split("?", 1)[0]
+    if base.lower().rstrip("/") == "image:":
+        return "image://"
+    return base.rstrip("/") or "image://"
+
+
 def _images_list_resource(request: Request) -> str:
     """Resolve the broker resource URI for ``GET /api/v1/images``."""
     prefix = request.query_params.get("prefix")
     if isinstance(prefix, str) and prefix.strip():
-        return prefix.strip().split("?", 1)[0].rstrip("/") or "image://"
+        return _strip_image_resource_slashes(prefix)
     return "image://"
 
 
@@ -125,7 +134,7 @@ def _image_query_resource(request: Request) -> str:
     try:
         return validate_image_uri(raw).folder_uri
     except ConfigError:
-        return raw.strip().split("?", 1)[0].rstrip("/") or "image://"
+        return _strip_image_resource_slashes(raw)
 
 
 async def _image_body_resource(request: Request) -> str:
@@ -163,7 +172,7 @@ async def _image_body_resource(request: Request) -> str:
         try:
             return validate_image_uri(uri_val).folder_uri
         except ConfigError:
-            return uri_val.strip().split("?", 1)[0].rstrip("/") or "image://"
+            return _strip_image_resource_slashes(uri_val)
     return "image://"
 
 
@@ -333,11 +342,14 @@ def _web_image_secrets_manager(
     allowed: set[tuple[str, str]] = set()
     for host in dict.fromkeys(registry_hosts):
         reg_cfg = cat.registry_config(host, tenant=org)
-        raw_ref = reg_cfg.get("credential_ref") if isinstance(reg_cfg, Mapping) else None
-        if isinstance(raw_ref, str) and raw_ref.strip():
-            norm = _normalize_web_cred_ref(raw_ref)
-            if not _is_server_reserved_cred(norm[0], norm[1]):
-                allowed.add(norm)
+        if not isinstance(reg_cfg, Mapping):
+            continue
+        for key in ("credential_ref", "username_ref"):
+            raw_ref = reg_cfg.get(key)
+            if isinstance(raw_ref, str) and raw_ref.strip():
+                norm = _normalize_web_cred_ref(raw_ref)
+                if not _is_server_reserved_cred(norm[0], norm[1]):
+                    allowed.add(norm)
     return _AllowlistedWebSecretsManager(inner, allowed_refs=frozenset(allowed))
 
 
@@ -360,24 +372,32 @@ def _prepare_web_image_secrets(
             if manifest.source.kind == "registry":
                 eff_host = _assert_web_image_manifest_credential_allowed(cat, manifest, org=org)
                 hosts.append(eff_host)
-                for mir in manifest.source.mirrors:
-                    hosts.append(resolve_registry_host(mir))
+                raw_mirrors = list(manifest.source.mirrors)
+                reg_cfg = cat.registry_config(eff_host, tenant=org)
+                if isinstance(reg_cfg, Mapping):
+                    for cfg_m in reg_cfg.get("mirrors") or ():
+                        if isinstance(cfg_m, str) and cfg_m.strip() and cfg_m.strip() not in raw_mirrors:
+                            raw_mirrors.append(cfg_m.strip())
+                for mir in raw_mirrors:
+                    mapped = map_ref_to_mirror(manifest.source.ref, mir, digest=manifest.digest)
+                    hosts.append(resolve_registry_host(mapped))
         else:
             hosts.append(resolve_registry_host(clean))
     return _web_image_secrets_manager(request, cat, org=org, registry_hosts=tuple(hosts))
 
 
 def _open_image_catalog(request: Request, principal: Principal, org: str | None) -> tuple[Any, Any]:
-    """Open a safe catalog scoped to ``org`` when configured as a tenant, otherwise the default view."""
+    """Open a safe catalog scoped to ``org`` when configured as a tenant, failing closed for unknown tenants."""
+    source = request.app.state.catalog_source
     eff_tenant: str | None = None
-    if org:
-        try:
-            raw_cfg = request.app.state.catalog_source.raw()
-            tenants = raw_cfg.get("tenants") if isinstance(raw_cfg, Mapping) else None
-            if isinstance(tenants, Mapping) and org in tenants:
+    if source is not None and not isinstance(source, EmptyConfig):
+        raw_cfg = source.raw()
+        tenants = raw_cfg.get("tenants") if isinstance(raw_cfg, Mapping) else None
+        if isinstance(tenants, Mapping) and tenants:
+            if org and org in tenants:
                 eff_tenant = org
-        except Exception:
-            eff_tenant = None
+            elif "systems" not in principal.roles:
+                raise HTTPException(status_code=403, detail="tenant is not configured for this principal")
     return _open_safe_catalog(request, principal, tenant=eff_tenant)
 
 
@@ -849,6 +869,7 @@ def images_api_router() -> APIRouter:  # FastAPI APIRouter mounting /api/v1/imag
                     manifest,
                     message=payload.message,
                     mode=eff_mode,
+                    policy=policy_obj,
                 )
                 saved = read_image(cat, pinned, mode="lenient")
             except HTTPException:
@@ -900,6 +921,7 @@ def images_api_router() -> APIRouter:  # FastAPI APIRouter mounting /api/v1/imag
             try:
                 policy_obj = _authorize_and_compile_profile(request, principal, cat, payload.profile_pin)
                 existing = read_image(cat, parsed_uri.folder_uri, mode=eff_mode)
+                _validate_non_root_user(existing.user)
                 _check_optional_profile(
                     cat, policy_obj, existing, org=parsed_uri.org, env=parsed_uri.env, mode=eff_mode
                 )
@@ -919,6 +941,12 @@ def images_api_router() -> APIRouter:  # FastAPI APIRouter mounting /api/v1/imag
                     )
                     updated = replace(existing, image_id=new_id, digest=new_digest or existing.digest)
                 else:
+                    last_seg = existing.source.ref.split("@", 1)[0].rsplit("/", 1)[-1]
+                    if existing.name == "_digest" or ":" not in last_seg:
+                        raise RunSettingError(
+                            f"cannot refresh digest-only untagged image {parsed_uri.folder_uri!r} "
+                            f"(source.ref={existing.source.ref!r}); register or import a tagged ref instead"
+                        )
                     eff_reg_host = _assert_web_image_manifest_credential_allowed(cat, existing, org=parsed_uri.org)
                     sm = _web_image_secrets_manager(request, cat, org=parsed_uri.org, registry_hosts=(eff_reg_host,))
                     _preflight_profile_for_image(
@@ -967,6 +995,7 @@ def images_api_router() -> APIRouter:  # FastAPI APIRouter mounting /api/v1/imag
                     updated,
                     message=payload.message or f"refresh image {parsed_uri.folder_uri}",
                     mode=eff_mode,
+                    policy=policy_obj,
                 )
                 saved = read_image(cat, pinned, mode="lenient")
             except HTTPException:

@@ -1419,7 +1419,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
         denied = authorize_run_resources(request.app.state.broker, principal, safe_id, store, action="evidence.bodies")
         if denied is not None:
             raise AccessForbiddenError(denied)
-        with _domain_errors():
+        with _domain_errors(source=getattr(request.app.state, "catalog_source", None)):
             row = store.run(safe_id)
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
@@ -1490,7 +1490,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             raise AccessForbiddenError(denied)
         bundle_bytes: bytes | None = None
         target: Path | None = None
-        with _domain_errors():
+        with _domain_errors(source=getattr(request.app.state, "catalog_source", None)):
             row = store.run(safe_id)
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
@@ -1622,7 +1622,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             if not b_grant.granted:
                 raise AccessForbiddenError(b_grant)
 
-        with _domain_errors():
+        with _domain_errors(source=getattr(request.app.state, "catalog_source", None)):
             row = store.run(safe_id)
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")
@@ -1875,7 +1875,7 @@ def evidence_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 4 Ev
             bodies_grant = _check_bodies_permission(request, principal, safe_id)
             if not bodies_grant.granted:
                 raise AccessForbiddenError(bodies_grant)
-        with _domain_errors():
+        with _domain_errors(source=getattr(request.app.state, "catalog_source", None)):
             row = store.run(safe_id)
             if row is None:
                 raise HTTPException(status_code=404, detail=f"no run {safe_id} in evidence store")

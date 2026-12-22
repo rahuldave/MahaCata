@@ -215,7 +215,7 @@ def test_seed_demo_noun_apis_and_spa_fallback(tmp_path: Path, monkeypatch: pytes
                     f"/api/v1/experiments/compare?uris={base_uri}&uris={canary_uri}", headers=headers
                 )
                 assert cmp_app_type.status_code == 200
-                assert cmp_app_type.json()["compatibility"] == "same_app_and_type"
+                assert cmp_app_type.json()["compatibility"] == "same_project_and_type"
                 assert len(cmp_app_type.json()["runs"]) == 3
 
                 cmp_type = await client.get(

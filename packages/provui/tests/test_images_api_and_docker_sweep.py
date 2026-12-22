@@ -1693,19 +1693,15 @@ def test_pr2_minor_followups_provui(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         )
         assert client.get("/api/v1/images").status_code == 403
 
-    # 4. _open_image_catalog handles source.raw() errors gracefully
+    # 4. _open_image_catalog fails closed instead of widening to admin view on source.raw() errors
     env2 = _build_provui_env(tmp_path / "raw_err")
-    orig_raw = env2["app"].state.catalog_source.raw
-    raw_calls = [0]
 
     def _flaky_raw():
-        raw_calls[0] += 1
-        if raw_calls[0] == 1:
-            raise RuntimeError("boom")
-        return orig_raw()
+        raise RuntimeError("boom")
 
     monkeypatch.setattr(env2["app"].state.catalog_source, "raw", _flaky_raw)
-    assert env2["client"].get(f"/api/v1/images/detail?uri={env2['img_uri']}").status_code == 200
+    with pytest.raises(RuntimeError, match="boom"):
+        env2["client"].get(f"/api/v1/images/detail?uri={env2['img_uri']}")
 
     # 5. catalog_api._validate_and_save rejects non-commit image:// stages; _discover_manifest_folders passes max_depth
     src = YamlConfig(env["cfg_path"], writable=True)

@@ -1845,7 +1845,7 @@ def test_phase5c3_api_edge_and_error_branches(tmp_path: Path, monkeypatch: pytes
 
         def _broken_fs(*args, **kwargs):
             fs = orig_fs(*args, **kwargs)
-            fs.pin = lambda _u: (_ for _ in ()).throw(RuntimeError("pin err"))  # type: ignore[method-assign]
+            fs.pin = lambda _u: (_ for _ in ()).throw(OSError("pin err"))  # type: ignore[method-assign]
             fs.exists = lambda _u: (_ for _ in ()).throw(RuntimeError("exists err"))  # type: ignore[method-assign]
             return fs
 

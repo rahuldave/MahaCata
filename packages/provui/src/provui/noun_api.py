@@ -58,10 +58,12 @@ def _validate_session_id(session_id: str) -> str:
 
 def _validate_surface(surface: str) -> str:
     """Return a trimmed non-empty surface label without control characters."""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in surface):
+        raise HTTPException(status_code=400, detail=f"invalid surface: {surface!r}")
     clean = surface.strip()
     if not clean:
         raise HTTPException(status_code=400, detail="surface must be a non-empty string")
-    if len(clean) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+    if len(clean) > 128:
         raise HTTPException(status_code=400, detail=f"invalid surface: {surface!r}")
     return clean
 
@@ -109,6 +111,8 @@ def _compatibility_basis(experiments: list[dict[str, Any]]) -> str:
     types = {e.get("type") for e in experiments}
     same_project = len(projects) == 1 and next(iter(projects)) is not None
     same_app = len(apps) == 1 and next(iter(apps)) is not None
+    if same_project and same_app and next(iter(apps)) == next(iter(projects)):
+        same_app = False
     same_type = len(types) == 1 and next(iter(types)) is not None
     if (same_app or same_project) and same_type:
         return "same_app_and_type" if same_app else "same_project_and_type"
@@ -215,16 +219,16 @@ def _redact_experiment_summary(
 
 
 def _resolve_principal_tenant(source: Any, principal: Principal) -> str | None:
-    """Return principal.org when configured as a tenant in source, else None."""
+    """Return principal.org when configured as a tenant, failing closed for non-systems unknown tenants."""
     if source is None or isinstance(source, EmptyConfig):
         return None
-    try:
-        raw = source.raw()
-    except Exception:
-        return None
+    raw = source.raw()
     tenants = raw.get("tenants") if isinstance(raw, Mapping) else None
-    if isinstance(tenants, Mapping) and principal.org in tenants:
-        return principal.org
+    if isinstance(tenants, Mapping) and tenants:
+        if principal.org in tenants:
+            return principal.org
+        if "systems" not in principal.roles:
+            raise HTTPException(status_code=403, detail="tenant is not configured for this principal")
     return None
 
 

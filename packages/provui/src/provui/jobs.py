@@ -360,6 +360,7 @@ class JobSupervisor:
             )
         )
         self._lock = threading.Lock()
+        self._terminal_lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
         self._spawning: set[str] = set()
         self._cancelling: set[str] = set()
@@ -890,8 +891,16 @@ class JobSupervisor:
             raise ProvuiError("sweep execution requires evidence_db to be configured")
         setups = sweep_dict.get("setups") if isinstance(sweep_dict, Mapping) else {}
         questions = sweep_dict.get("questions") if isinstance(sweep_dict, Mapping) else []
+        if isinstance(setups, Mapping):
+            setup_names = list(setups.keys())
+        elif isinstance(setups, (list, tuple)):
+            setup_names = [
+                str(s.get("name") or f"setup-{idx}") for idx, s in enumerate(setups) if isinstance(s, Mapping)
+            ]
+        else:
+            setup_names = []
         summary_params: dict[str, Any] = {
-            "setups": list(setups.keys()) if isinstance(setups, Mapping) else [],
+            "setups": setup_names,
             "question_count": len(questions) if isinstance(questions, list) else 0,
             "skip_existing": skip_existing,
         }
@@ -1338,17 +1347,18 @@ class JobSupervisor:
             else:
                 final_status = "failed"
                 err = f"worker exited with code {exit_code}"
-            updated, _ = self.execution_store.transition_status(
-                execution_id,
-                final_status,
-                finished_at=_utc_now(),
-                exit_code=exit_code,
-                error=err,
-                respect_cancel_requested=True,
-            )
-            if updated is not None:
-                rid = None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
-                _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
+            with self._terminal_lock:
+                updated, _ = self.execution_store.transition_status(
+                    execution_id,
+                    final_status,
+                    finished_at=_utc_now(),
+                    exit_code=exit_code,
+                    error=err,
+                    respect_cancel_requested=True,
+                )
+                if updated is not None:
+                    rid = None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
+                    _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
         finally:
             with self._lock:
                 self._procs.pop(execution_id, None)
@@ -1368,7 +1378,7 @@ class JobSupervisor:
         if hasattr(proc, "wait"):
             try:
                 proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:  # pragma: no cover - immediate kill guard
+            except (subprocess.TimeoutExpired, OSError, TypeError):
                 pass
 
     def _terminate_pid(self, pid: int) -> None:
@@ -1398,17 +1408,23 @@ class JobSupervisor:
         try:
             self._terminate_proc(proc)
             self._release_orchestrator_leases(execution_id)
-            done_rid = None if cur.kind == "judge_pass" else (cur.run_ids[0] if cur.run_ids else None)
-            if cur.event_log_path:
-                safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
-                if safe is not None:
-                    _append_done_if_missing(safe, status="cancelled", run_id=done_rid)
-            updated, _ = self.execution_store.transition_status(
-                execution_id,
-                "cancelled",
-                finished_at=_utc_now(),
-                error="cancelled by user",
-            )
+            with self._terminal_lock:
+                updated, _ = self.execution_store.transition_status(
+                    execution_id,
+                    "cancelled",
+                    finished_at=_utc_now(),
+                    error="cancelled by user",
+                )
+                done_handle = updated or cur
+                done_rid = (
+                    None
+                    if done_handle.kind == "judge_pass"
+                    else (done_handle.run_ids[0] if done_handle.run_ids else None)
+                )
+                if done_handle.event_log_path:
+                    safe = _safe_execution_log_path(done_handle.event_log_path, self.allowed_log_roots())
+                    if safe is not None:
+                        _append_done_if_missing(safe, status=done_handle.status, run_id=done_rid)
         finally:
             with self._lock:
                 self._cancelling.discard(execution_id)

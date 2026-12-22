@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import copy
 import hashlib
 import ipaddress
@@ -14,7 +15,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -28,6 +29,7 @@ from provcat import (
     EtcdConfig,
     NotFound,
     OfflineMiss,
+    ProvcatError,
     ResolveError,
     StoreError,
     UriError,
@@ -234,7 +236,8 @@ def _canonical_uri_str(uri: str) -> str:
     try:
         return str(parse(cleaned))
     except UriError:
-        return cleaned.rstrip("/") or cleaned
+        base = unquote(cleaned.split("?", 1)[0]).rstrip("/")
+        return base or cleaned
 
 
 def _canonical_resource(kind: str, uri: str) -> str:
@@ -1885,15 +1888,28 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 raw = handle.read(max_bytes + 1)
         truncated = len(raw) > max_bytes
         sample = raw[:max_bytes]
-        digest = hashlib.sha256(sample).hexdigest()
+        text: str | None = None
+        is_text = False
+        content_b64: str | None = None
         try:
-            text: str | None = sample.decode("utf-8")
+            text = sample.decode("utf-8")
             is_text = True
-            content_b64: str | None = None
         except UnicodeDecodeError:
-            text = None
-            is_text = False
-            content_b64 = base64.b64encode(sample).decode("ascii")
+            if truncated:
+                dec = codecs.getincrementaldecoder("utf-8")()
+                try:
+                    decoded = dec.decode(sample, final=False)
+                except UnicodeDecodeError:
+                    decoded = ""
+                else:
+                    pending_len = len(dec.getstate()[0])
+                    if pending_len < len(sample):
+                        sample = sample[: len(sample) - pending_len]
+                        text = decoded
+                        is_text = True
+            if not is_text:
+                content_b64 = base64.b64encode(sample).decode("ascii")
+        digest = hashlib.sha256(sample).hexdigest()
         return {
             "uri": uri,
             "physical": str(res.physical),
@@ -2034,7 +2050,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if payload.kind == "entry":
             if not payload.prefix or not payload.target:
                 raise HTTPException(status_code=400, detail="entry requires prefix and target")
-            with request.app.state.config_lock, source.locked(), _domain_errors():
+            with request.app.state.config_lock, _domain_errors(source=source), source.locked():
                 updated = copy.deepcopy(source.raw())
                 bucket = _target_bucket(updated, payload.tenant)
                 entries = bucket.setdefault("entries", {})
@@ -2048,7 +2064,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if payload.kind == "stage":
             if not payload.uri or not payload.stage or not payload.target:
                 raise HTTPException(status_code=400, detail="stage requires uri, stage and target")
-            with request.app.state.config_lock, source.locked(), _domain_errors():
+            with request.app.state.config_lock, _domain_errors(source=source), source.locked():
                 updated = copy.deepcopy(source.raw())
                 bucket = _target_bucket(updated, payload.tenant)
                 stages = bucket.setdefault("stages", {})
@@ -2069,7 +2085,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 spec["tenant"] = payload.tenant_part
             if payload.match:
                 spec["match"] = dict(payload.match)
-            with request.app.state.config_lock, source.locked(), _domain_errors():
+            with request.app.state.config_lock, _domain_errors(source=source), source.locked():
                 updated = copy.deepcopy(source.raw())
                 updated.setdefault("schemes", {})[payload.name] = spec
                 _validate_and_save(source, updated)
@@ -2079,7 +2095,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if not payload.name or not payload.driver:
             raise HTTPException(status_code=400, detail="store requires name and driver")
         clean_options = _validate_web_store_options(payload.driver, payload.options)
-        with request.app.state.config_lock, source.locked(), _domain_errors():
+        with request.app.state.config_lock, _domain_errors(source=source), source.locked():
             updated = copy.deepcopy(source.raw())
             bucket = _target_bucket(updated, payload.tenant)
             stores = bucket.setdefault("stores", {})
@@ -2310,7 +2326,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             _, label = _source_display(source)
             raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
         _reject_interpolations(payload.model_dump(), "project")
-        with request.app.state.config_lock, source.locked(), _domain_errors(source=source):
+        with request.app.state.config_lock, _domain_errors(source=source), source.locked():
             manifest = ProjectManifest(
                 kind=payload.kind,
                 description=payload.description,
@@ -2338,7 +2354,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
         if not _is_writable_source(source):
             _, label = _source_display(source)
             raise HTTPException(status_code=400, detail=f"catalog config {label} is read-only")
-        with request.app.state.config_lock, source.locked(), _domain_errors(source=source):
+        with request.app.state.config_lock, _domain_errors(source=source), source.locked():
             try:
                 deleted = delete_project(source, uri, tenant=tenant)
             except ProveviError as exc:
@@ -2396,7 +2412,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 _reject_interpolations(manifest.to_dict(), uri)
                 planned.append((uri, manifest))
 
-        with request.app.state.config_lock, source.locked(), _domain_errors():
+        with request.app.state.config_lock, _domain_errors(source=source), source.locked():
             updated = copy.deepcopy(source.raw())
             registered: list[dict[str, Any]] = []
             changed = False
@@ -2684,7 +2700,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             )
             if not exp_grant.granted:
                 raise AccessForbiddenError(exp_grant)
-        with request.app.state.config_lock, source.locked(), _domain_errors(source=source):
+        with request.app.state.config_lock, _domain_errors(source=source), source.locked():
             manifest = AppManifest(
                 name=payload.name,
                 description=payload.description,
@@ -2728,7 +2744,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             )
             if not del_grant.granted:
                 raise AccessForbiddenError(del_grant)
-        with request.app.state.config_lock, source.locked(), _domain_errors(source=source):
+        with request.app.state.config_lock, _domain_errors(source=source), source.locked():
             try:
                 if not _is_writable_source(source):
                     read_app(source, canon_app, tenant=tenant)
@@ -2904,7 +2920,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             fs = cat.fs(register=False)
             try:
                 pinned_uri = fs.pin(file_with_sel)
-            except Exception:
+            except (ProvcatError, OSError, ValueError):
                 pinned_uri = file_with_sel
             if fs.isdir(pinned_uri):
                 raise HTTPException(status_code=404, detail=f"no model manifest at {folder_uri}: path is a directory")
@@ -3147,7 +3163,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             fs = cat.fs(register=False)
             try:
                 pinned_uri = fs.pin(file_with_sel)
-            except Exception:
+            except (ProvcatError, OSError, ValueError):
                 pinned_uri = file_with_sel
             if fs.isdir(pinned_uri):
                 raise HTTPException(status_code=404, detail=f"no agent manifest at {folder_uri}: path is a directory")
@@ -3781,6 +3797,7 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
     async def evidence_lineage(
         request: Request,
         uri: str = Query(..., min_length=1),
+        limit: int = Query(default=100, ge=1, le=500),
         principal: Principal = Depends(current_principal),
         grant: Grant = Depends(current_grant),
     ) -> dict[str, Any]:
@@ -3801,6 +3818,8 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             run_ids = store.runs_reading(uri)
             runs_out: list[dict[str, Any]] = []
             for run_id in run_ids:
+                if len(runs_out) >= limit:
+                    break
                 if not can_access_run(broker, principal, run_id, store, action="evidence.read"):
                     continue
                 row = store.run(run_id)
