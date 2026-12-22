@@ -665,6 +665,16 @@ export function EvidenceWorkspace({
                           {asText(data.runtime_inventory.inventory.arch)}
                         </span>
                       )}
+                      {data.runtime_inventory.redacted && (
+                        <span className="rounded bg-amber-950/80 px-2 py-0.5 font-mono text-[11px] text-amber-300">
+                          redacted
+                        </span>
+                      )}
+                      {!data.runtime_inventory.redacted && data.runtime_inventory.error && (
+                        <span className="rounded bg-rose-950/80 px-2 py-0.5 font-mono text-[11px] text-rose-300">
+                          error
+                        </span>
+                      )}
                       <span className="font-mono text-[11px] text-slate-500">
                         sha256: {asText(data.runtime_inventory.sha256, "").slice(0, 16) || "—"}
                       </span>
@@ -697,7 +707,10 @@ export function EvidenceWorkspace({
                           const allPkgs = Array.isArray(inv.packages)
                             ? inv.packages.filter(
                                 (p): p is { ecosystem: string; name: string; version: string } =>
-                                  isPlainRecord(p) && typeof p.name === "string" && typeof p.version === "string",
+                                  isPlainRecord(p) &&
+                                  typeof p.ecosystem === "string" &&
+                                  typeof p.name === "string" &&
+                                  typeof p.version === "string",
                               )
                             : [];
                           const pkgNeedle = invPkgFilter.trim().toLowerCase();
@@ -918,9 +931,11 @@ export function EvidenceWorkspace({
                               ) : (
                                 <span
                                   className={`rounded px-1.5 py-0.5 text-[10px] ${
-                                    turn.exit_code === 0
-                                      ? "bg-emerald-950/80 text-emerald-300"
-                                      : "bg-rose-950/80 text-rose-300"
+                                    turn.exit_code === null
+                                      ? "bg-slate-800 text-slate-300"
+                                      : turn.exit_code === 0
+                                        ? "bg-emerald-950/80 text-emerald-300"
+                                        : "bg-rose-950/80 text-rose-300"
                                   }`}
                                 >
                                   exit {turn.exit_code ?? "—"}
@@ -967,7 +982,14 @@ export function EvidenceWorkspace({
                               {turn.payload && (
                                 <div className="space-y-2">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <span className="text-slate-400">Turn payload SHA-256: {turn.payload}</span>
+                                    <div className="flex items-center gap-2">
+                                      <span className="text-slate-400">Turn payload SHA-256: {turn.payload}</span>
+                                      {turnPayload?.truncated && (
+                                        <span className="rounded bg-amber-950/80 px-1.5 py-0.5 text-[10px] text-amber-300">
+                                          truncated
+                                        </span>
+                                      )}
+                                    </div>
                                     {data.has_bodies_access && !turnPayload && (
                                       <button
                                         type="button"
@@ -991,22 +1013,30 @@ export function EvidenceWorkspace({
                                           </pre>
                                         </div>
                                       )}
-                                      {typeof payloadObj.stdout === "string" && payloadObj.stdout.length > 0 && (
-                                        <div>
-                                          <p className="mb-1 text-slate-400">stdout:</p>
-                                          <pre className="max-h-56 overflow-auto rounded border border-emerald-900/60 bg-slate-900 p-2 text-emerald-200">
-                                            {payloadObj.stdout}
-                                          </pre>
-                                        </div>
-                                      )}
-                                      {typeof payloadObj.stderr === "string" && payloadObj.stderr.length > 0 && (
-                                        <div>
-                                          <p className="mb-1 text-slate-400">stderr:</p>
-                                          <pre className="max-h-56 overflow-auto rounded border border-rose-900/60 bg-slate-900 p-2 text-rose-200">
-                                            {payloadObj.stderr}
-                                          </pre>
-                                        </div>
-                                      )}
+                                      {payloadObj.stdout !== undefined &&
+                                        payloadObj.stdout !== null &&
+                                        payloadObj.stdout !== "" && (
+                                          <div>
+                                            <p className="mb-1 text-slate-400">stdout:</p>
+                                            <pre className="max-h-56 overflow-auto rounded border border-emerald-900/60 bg-slate-900 p-2 text-emerald-200">
+                                              {typeof payloadObj.stdout === "string"
+                                                ? payloadObj.stdout
+                                                : JSON.stringify(payloadObj.stdout, null, 2)}
+                                            </pre>
+                                          </div>
+                                        )}
+                                      {payloadObj.stderr !== undefined &&
+                                        payloadObj.stderr !== null &&
+                                        payloadObj.stderr !== "" && (
+                                          <div>
+                                            <p className="mb-1 text-slate-400">stderr:</p>
+                                            <pre className="max-h-56 overflow-auto rounded border border-rose-900/60 bg-slate-900 p-2 text-rose-200">
+                                              {typeof payloadObj.stderr === "string"
+                                                ? payloadObj.stderr
+                                                : JSON.stringify(payloadObj.stderr, null, 2)}
+                                            </pre>
+                                          </div>
+                                        )}
                                     </div>
                                   ) : (
                                     turnPayload && (

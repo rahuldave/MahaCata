@@ -84,8 +84,11 @@ _PYTHON_PROBE_SNIPPET = (
     "pkgs = []\n"
     "seen = set()\n"
     "for d in importlib.metadata.distributions():\n"
-    "    name = (d.metadata.get('Name') or '').strip()\n"
-    "    ver = (d.version or '').strip()\n"
+    "    meta = d.metadata\n"
+    "    if meta is None:\n"
+    "        continue\n"
+    "    name = (meta.get('Name') or '').strip()\n"
+    "    ver = (meta.get('Version') or '').strip()\n"
     "    if name and (name.lower(), ver) not in seen:\n"
     "        seen.add((name.lower(), ver))\n"
     "        pkgs.append({'ecosystem': 'python', 'name': name, 'version': ver})\n"
@@ -98,7 +101,8 @@ _PYTHON_PROBE_SNIPPET = (
     "        for entry in os.scandir(d):\n"
     "            try:\n"
     "                if entry.is_file() and os.access(entry.path, os.X_OK):\n"
-    "                    exes.add(entry.name)\n"
+    "                    safe_name = entry.name.encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')\n"
+    "                    exes.add(safe_name)\n"
     "            except OSError:\n"
     "                pass\n"
     "    except OSError:\n"
@@ -540,7 +544,8 @@ def _scan_path_executables(path_env: str | None = None) -> list[str]:
                 for entry in it:
                     with contextlib.suppress(OSError):
                         if entry.is_file() and os.access(entry.path, os.X_OK):
-                            exes.add(entry.name)
+                            safe_name = entry.name.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+                            exes.add(safe_name)
         except OSError:
             continue
     return sorted(exes)[:_MAX_PATH_EXECUTABLES]
@@ -580,8 +585,11 @@ def inspect_local_runtime_facts(
 
     pkgs: list[dict[str, str]] = []
     for dist in importlib.metadata.distributions():
-        name = (dist.metadata.get("Name") or "").strip() if dist.metadata is not None else ""
-        ver = (dist.version or "").strip()
+        meta = dist.metadata
+        if meta is None:
+            continue
+        name = (meta.get("Name") or "").strip()
+        ver = (meta.get("Version") or "").strip()
         if name:
             pkgs.append({"ecosystem": "python", "name": name, "version": ver})
     return _normalize_facts(

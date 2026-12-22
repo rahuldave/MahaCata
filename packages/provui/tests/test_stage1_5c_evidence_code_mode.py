@@ -304,7 +304,7 @@ def test_stage1_5c_runtime_inventory_and_code_turns_rbac_and_linking(tmp_path: P
     assert t1_nb["duration_ms"] == 42.2
     assert t1_nb["stdout_path"] is None
     assert t1_nb["stderr_path"] is None
-    assert t1_nb["container_recycled"] is False
+    assert t1_nb["container_recycled"] is None
     assert t1_nb["warnings"] == []
     assert "secret_note" not in t1_nb["linked_calls"][0]["data"]
     assert "raw_prompt_hint" not in t1_nb["linked_calls"][1]["data"]
@@ -663,7 +663,7 @@ def test_stage1_5c_r1_must_fixes_and_100_coverage(tmp_path: Path, monkeypatch: p
     assert st_deep == 200
     assert body_deep["runtime_inventory"]["available"] is False
     assert "nesting depth" in body_deep["runtime_inventory"]["error"]
-    # Also verify list nesting depth triggers _exceeds_json_depth
+    # Also verify list nesting depth triggers _check_json_tree
     deep_list = (
         b'{"arch":"x86_64","interpreters":{},"os":"linux","packages":[],"path_executables":[],"runtime_kind":"docker","tools_manifest":{"x":'
         + (b"[" * 40)
@@ -788,3 +788,348 @@ def test_stage1_5c_r1_must_fixes_and_100_coverage(tmp_path: Path, monkeypatch: p
     assert turns[1]["orphan"] is True and turns[1]["code_turn_id"] == " turn_1 "
     assert turns[2]["orphan"] is False and [c["data"]["tool"] for c in turns[2]["linked_calls"]] == ["first_call"]
     assert turns[3]["orphan"] is False and [c["data"]["tool"] for c in turns[3]["linked_calls"]] == ["second_call"]
+    assert turns[0]["container_recycled"] is None
+
+
+def test_stage1_5d1_provui_evidence_and_judge_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PR 1.5D-1 provui hardening: schema checks, observed confidence, catalog RBAC, caps, and dynamic judges."""
+    import os
+
+    import provui.eval_api as eval_mod
+    import provui.evidence_api as ev_mod
+    import provui.worker as worker_mod
+    from provcat import ProvcatError
+    from provui.evidence_api import (
+        _read_bounded_bundle_file,
+        _read_bounded_local_payload,
+        _validate_runtime_inventory_doc,
+    )
+
+    # 1. schema_version and scanners validation
+    base_doc: dict[str, Any] = {
+        "schema_version": 1,
+        "runtime_kind": "bwrap",
+        "os": "linux",
+        "arch": "x86_64",
+        "interpreters": {},
+        "packages": [],
+        "path_executables": [],
+        "scanners": [],
+    }
+    assert _validate_runtime_inventory_doc(base_doc) is None
+    assert _validate_runtime_inventory_doc({**base_doc, "schema_version": None, "scanners": None}) is None
+    for mut, needle in (
+        ({"schema_version": 0}, "schema_version"),
+        ({"schema_version": True}, "schema_version"),
+        ({"schema_version": "1"}, "schema_version"),
+        ({"scanners": "not-a-list"}, "scanners"),
+    ):
+        err = _validate_runtime_inventory_doc({**base_doc, **mut})
+        assert err is not None and needle in err
+
+    # 2. _read_bounded_local_payload closes fd if os.fdopen fails
+    f_ok = tmp_path / "fdopen_fail.bin"
+    f_ok.write_bytes(b"abc")
+    closed_fds: list[int] = []
+    orig_close = os.close
+
+    def _track_close(fd: int) -> None:
+        closed_fds.append(fd)
+        orig_close(fd)
+
+    monkeypatch.setattr(ev_mod.os, "fdopen", lambda _fd, _mode: (_ for _ in ()).throw(OSError("boom")))
+    monkeypatch.setattr(ev_mod.os, "close", _track_close)
+    with pytest.raises(OSError, match="boom"):
+        _read_bounded_local_payload(f_ok, 128)
+    assert len(closed_fds) == 1
+    monkeypatch.undo()
+
+    # 3. _read_bounded_bundle_file rejects bad rel_paths, non-file types, and oversized entries without fs.open()
+    class _FakeFs:
+        def __init__(
+            self,
+            size: int | None,
+            *,
+            entry_type: str | None = "file",
+            raise_info: Exception | None = None,
+        ) -> None:
+            self._size = size
+            self._entry_type = entry_type
+            self._raise_info = raise_info
+            self.opened = False
+
+        def info(self, _path: str) -> dict[str, Any]:
+            if self._raise_info is not None:
+                raise self._raise_info
+            return {"type": self._entry_type, "size": self._size}
+
+        def open(self, _path: str, _mode: str) -> Any:
+            self.opened = True
+            raise AssertionError("fs.open should not be called when info() short-circuits")
+
+    class _FakeCatalog:
+        def __init__(self, fs_obj: Any) -> None:
+            self._fs = fs_obj
+
+        def fs(self, *, register: bool = False) -> Any:
+            del register
+            return self._fs
+
+    pin = "run://acme/risk/dev/r1?at=commit:" + "a" * 40
+    fs_big = _FakeFs(size=9999)
+    for bad_rel in ("", "/", "a/../b", "a/./b", "a//b"):
+        assert _read_bounded_bundle_file(_FakeCatalog(fs_big), pin, bad_rel, 64) == (None, False)
+    assert _read_bounded_bundle_file(_FakeCatalog(fs_big), pin, "evidence/payloads/x", 64) == (None, True)
+    assert fs_big.opened is False
+    fs_dir = _FakeFs(size=0, entry_type="directory")
+    assert _read_bounded_bundle_file(_FakeCatalog(fs_dir), pin, "evidence/payloads/x", 64) == (None, False)
+    assert fs_dir.opened is False
+    fs_miss = _FakeFs(size=None, raise_info=FileNotFoundError("missing"))
+    assert _read_bounded_bundle_file(_FakeCatalog(fs_miss), pin, "evidence/payloads/x", 64) == (None, False)
+    assert fs_miss.opened is False
+
+    # 4. Non-observed sandbox_started/code_executed ignored; missing payload ref fails inline; warnings capped
+    runs_root = tmp_path / "runs_d1"
+    store = SqliteStore(tmp_path / "ev_d1.db")
+
+    rf_unobs = runs_root / "run-d1-unobs"
+    ev_unobs = rf_unobs / "evidence"
+    ev_unobs.mkdir(parents=True, exist_ok=True)
+    rec = EvidenceRecorder("run-d1-unobs", "alice@example.com", ev_unobs, store=store)
+    rec.emit("run_created", "runner", data={"org": "acme", "domain": "risk", "env": "dev"})
+    rec.emit(
+        "sandbox_started",
+        "SelfReport",
+        confidence="inferred",
+        data={"runtime_inventory_sha256": "a" * 64},
+        payload={"runtime_kind": "fake"},
+    )
+    rec.emit(
+        "code_executed",
+        "SelfReport",
+        confidence="inferred",
+        data={"code_turn_id": "turn_spoof", "turn_index": 1, "lang": "python", "exit_code": 0},
+    )
+    rec.emit(
+        "code_executed",
+        "CodeModeToolset",
+        confidence="observed",
+        data={
+            "code_turn_id": "turn_real",
+            "turn_index": 1,
+            "lang": "python",
+            "exit_code": 0,
+            "warnings": [f"w{i}-" + ("x" * 700) for i in range(40)],
+        },
+    )
+    rec.emit("run_completed", "runner", data={"status": "completed"})
+    rec.close()
+
+    rf_nopay = runs_root / "run-d1-nopay"
+    ev_nopay = rf_nopay / "evidence"
+    ev_nopay.mkdir(parents=True, exist_ok=True)
+    rec2 = EvidenceRecorder("run-d1-nopay", "alice@example.com", ev_nopay, store=store)
+    rec2.emit("run_created", "runner", data={"org": "acme", "domain": "risk", "env": "dev"})
+    rec2.emit(
+        "sandbox_started",
+        "PydanticAIBackend",
+        confidence="observed",
+        data={"runtime_inventory_sha256": "b" * 64},
+    )
+    rec2.emit("run_completed", "runner", data={"status": "completed"})
+    rec2.close()
+
+    auth, headers = _make_auth(tmp_path)
+    app = create_app(auth_provider=auth, broker=AllowAllBroker(), evidence_store=store)
+
+    st_u, body_u = asyncio.run(_get_json(app, "/api/v1/evidence/runs/run-d1-unobs", headers))
+    assert st_u == 200
+    assert body_u["runtime_inventory"] is None
+    assert len(body_u["code_turns"]) == 1
+    assert body_u["code_turns"][0]["code_turn_id"] == "turn_real"
+    assert len(body_u["code_turns"][0]["warnings"]) == 32
+    assert all(len(w) == 512 for w in body_u["code_turns"][0]["warnings"])
+
+    st_np, body_np = asyncio.run(_get_json(app, "/api/v1/evidence/runs/run-d1-nopay", headers))
+    assert st_np == 200
+    assert body_np["runtime_inventory"]["available"] is False
+    assert body_np["runtime_inventory"]["payload_sha256"] is None
+    assert "missing or invalid" in body_np["runtime_inventory"]["error"]
+
+    # 5. Catalog read denial -> redacted: True; ProvcatError -> inline error (no 500)
+    store_root = tmp_path / "cat_d1"
+    cat_cfg = {
+        "stores": {"local": {"driver": "file", "root": str(store_root)}},
+        "schemes": {
+            "run": {
+                "parts": ["org", "domain", "env", "run_id"],
+                "rest": "path",
+                "target": "local:///runs/{org}/{domain}/{env}/{run_id}/{path}",
+            },
+        },
+    }
+    cat_path = tmp_path / "provcat_d1.yaml"
+    cat_path.write_text(yaml.safe_dump(cat_cfg), encoding="utf-8")
+    cat = Catalog.open(str(cat_path))
+    info_cat = _seed_code_mode_run(store, runs_root, "run-d1-cat", include_inventory=True)
+    b_uri = "run://acme/risk/dev/run-d1-cat"
+    inv_sha = info_cat["inv_sha"]
+    assert inv_sha is not None
+    cat.put(
+        f"{b_uri}/evidence/payloads/{inv_sha}", (info_cat["folder"] / "evidence" / "payloads" / inv_sha).read_bytes()
+    )
+    pinned_cat = str(cat.commit(b_uri, "seed"))
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("UPDATE provevi_runs SET pinned_bundle = ? WHERE run_id = ?", (pinned_cat, "run-d1-cat"))
+        conn.commit()
+    shutil.rmtree(info_cat["folder"])
+
+    class _NoCatalogReadBroker(AllowAllBroker):
+        def decide_action(self, request: ActionRequest) -> Grant:
+            if request.action == "catalog.read":
+                return Grant(
+                    id="grant-no-cat",
+                    uri=request.resource,
+                    mode="api",
+                    decision="deny",
+                    reason="catalog.read denied by test policy",
+                    expires_at=None,
+                    policy="no_cat_test",
+                )
+            return super().decide_action(request)
+
+    app_nocat = create_app(
+        auth_provider=auth,
+        broker=_NoCatalogReadBroker(),
+        catalog_source=YamlConfig(cat_path),
+        evidence_store=store,
+    )
+    st_nc, body_nc = asyncio.run(_get_json(app_nocat, "/api/v1/evidence/runs/run-d1-cat", headers))
+    assert st_nc == 200
+    assert body_nc["runtime_inventory"]["available"] is False
+    assert body_nc["runtime_inventory"]["redacted"] is True
+    assert "catalog access required" in body_nc["runtime_inventory"]["error"]
+
+    app_cat = create_app(
+        auth_provider=auth,
+        broker=AllowAllBroker(),
+        catalog_source=YamlConfig(cat_path),
+        evidence_store=store,
+    )
+    monkeypatch.setattr(
+        ev_mod,
+        "_open_bundle_catalog",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ProvcatError("backend down")),
+    )
+    st_pe, body_pe = asyncio.run(_get_json(app_cat, "/api/v1/evidence/runs/run-d1-cat", headers))
+    assert st_pe == 200
+    assert body_pe["runtime_inventory"]["available"] is False
+    assert body_pe["runtime_inventory"]["redacted"] is False
+    assert "catalog error" in body_pe["runtime_inventory"]["error"]
+    monkeypatch.undo()
+
+    # 5b. TOCTOU guard: concurrent provevi_runs.pinned_bundle change after _open_bundle_catalog does not redirect read
+    other_uri = "run://acme/risk/dev/run-d1-other"
+    cat.put(f"{other_uri}/evidence/payloads/{inv_sha}", b'{"tampered":true}')
+    pinned_other = str(cat.commit(other_uri, "other"))
+    orig_open_bundle = ev_mod._open_bundle_catalog
+
+    def _mutating_open_bundle(*a: Any, **kw: Any) -> Any:
+        cat_ret = orig_open_bundle(*a, **kw)
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE provevi_runs SET pinned_bundle = ? WHERE run_id = ?", (pinned_other, "run-d1-cat"))
+            conn.commit()
+        return cat_ret
+
+    monkeypatch.setattr(ev_mod, "_open_bundle_catalog", _mutating_open_bundle)
+    st_toctou, body_toctou = asyncio.run(_get_json(app_cat, "/api/v1/evidence/runs/run-d1-cat", headers))
+    assert st_toctou == 200
+    # Must read from the original authorized pinned_cat (valid inventory), NOT from pinned_other (tampered)
+    assert body_toctou["runtime_inventory"]["available"] is True
+    assert body_toctou["runtime_inventory"]["inventory"]["runtime_kind"] == "docker"
+    monkeypatch.undo()
+
+    # 6. Dynamic judge_backends() in eval_api & worker + generalized mock_response error
+    from types import SimpleNamespace
+
+    from provui.jobs import JobSupervisor
+
+    app_jobs = create_app(
+        auth_provider=auth,
+        broker=AllowAllBroker(),
+        evidence_store=store,
+        job_supervisor=JobSupervisor(work_dir=tmp_path / "work_d1", evidence_db=store.path),
+    )
+
+    async def _post_json(app_inst: Any, path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        transport = httpx.ASGITransport(app=app_inst)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.post(path, headers=headers, json=body)
+            return resp.status_code, resp.json()
+
+    monkeypatch.setattr(eval_mod, "judge_backends", lambda: frozenset({"custom_judge_plugin"}))
+    st_j1, body_j1 = asyncio.run(
+        _post_json(
+            app_jobs,
+            "/api/v1/evals/judges",
+            {
+                "run_ids": ["run-d1-unobs"],
+                "metric_name": "quality",
+                "mode": "llm",
+                "model": "gpt-4o-mini",
+                "backend": "not_registered",
+            },
+        )
+    )
+    assert st_j1 == 400 and "custom_judge_plugin" in str(body_j1["detail"])
+    monkeypatch.undo()
+
+    st_j2, body_j2 = asyncio.run(
+        _post_json(
+            app_jobs,
+            "/api/v1/evals/judges",
+            {
+                "run_ids": ["run-d1-unobs"],
+                "metric_name": "quality",
+                "mode": "llm",
+                "model": "gpt-4o-mini",
+                "backend": "pydantic-ai",
+                "mock_response": '{"score": 1.0}',
+            },
+        )
+    )
+    assert st_j2 == 400 and "offline-mock backends without tools" in str(body_j2["detail"])
+
+    spec_file = tmp_path / "judge_spec.json"
+    spec_file.write_text(
+        json.dumps(
+            {
+                "mode": "llm",
+                "metric_name": "quality",
+                "model": "gpt-4o-mini",
+                "backend": "litellm",
+                "run_ids": ["run-d1-unobs"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    finished_errors: list[str] = []
+
+    class _FakeExecStore:
+        def transition_status(self, _eid: str, status: str, *, error_summary: str | None = None, **_kw: Any) -> Any:
+            if error_summary:
+                finished_errors.append(error_summary)
+            return SimpleNamespace(run_ids=(), status=status)
+
+    monkeypatch.setattr(worker_mod, "judge_backends", lambda: frozenset({"custom_judge_plugin"}))
+    rc_w = asyncio.run(
+        worker_mod._execute_judge_job_body(
+            SimpleNamespace(spec_file=str(spec_file), evidence_db=str(store.path), runs_root=str(runs_root)),
+            _FakeExecStore(),  # type: ignore[arg-type]
+            "exec-d1-judge",
+            tmp_path / "judge_stream.jsonl",
+        )
+    )
+    assert rc_w == 1
+    assert any("unsupported backend" in err for err in finished_errors)
+    monkeypatch.undo()

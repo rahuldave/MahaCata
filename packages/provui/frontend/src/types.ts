@@ -848,7 +848,7 @@ export interface EvidenceRuntimeInventory {
   seq: number;
   time: string;
   sha256: string;
-  payload_sha256: string;
+  payload_sha256: string | null;
   available: boolean;
   redacted: boolean;
   inventory: RuntimeInventoryDocument | null;
@@ -884,7 +884,7 @@ export interface EvidenceCodeTurn {
   stderr_sha256: string | null;
   stdout_path: string | null;
   stderr_path: string | null;
-  container_recycled: boolean;
+  container_recycled: boolean | null;
   warnings: string[];
   payload: string | null;
   linked_calls: EvidenceCodeTurnLinkedCall[];
