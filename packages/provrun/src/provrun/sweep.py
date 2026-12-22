@@ -427,12 +427,16 @@ def _parse_setup_entries(raw_setups: Any, top_models: list[str], where: str) -> 
             raise RunFileError(f"{where}: setups[{idx}].tool_mode must be 'direct', 'code', or 'hybrid'")
         cri_raw = raw.get("code_runtime_image")
         if cri_raw is not None:
-            if not isinstance(cri_raw, str) or not cri_raw.strip().startswith("image://"):
-                raise RunFileError(f"{where}: setups[{idx}].code_runtime_image must be an image:// URI string")
+            if not isinstance(cri_raw, str) or not cri_raw.strip().startswith("image://") or not cri_raw.strip()[8:]:
+                raise RunFileError(f"{where}: setups[{idx}].code_runtime_image must be a non-empty image:// URI string")
         cpu_raw = raw.get("code_pkg_uri")
         if cpu_raw is not None:
-            if not isinstance(cpu_raw, str) or not cpu_raw.strip().startswith("code+pkg://"):
-                raise RunFileError(f"{where}: setups[{idx}].code_pkg_uri must be a code+pkg:// URI string")
+            if (
+                not isinstance(cpu_raw, str)
+                or not cpu_raw.strip().startswith("code+pkg://")
+                or not cpu_raw.strip()[11:]
+            ):
+                raise RunFileError(f"{where}: setups[{idx}].code_pkg_uri must be a non-empty code+pkg:// URI string")
         rdm_raw = raw.get("rlm_default_model")
         if rdm_raw is not None and (not isinstance(rdm_raw, str) or not rdm_raw.strip()):
             raise RunFileError(f"{where}: setups[{idx}].rlm_default_model must be a non-empty string")

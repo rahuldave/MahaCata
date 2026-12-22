@@ -950,7 +950,7 @@ async def run_container_worker(
     resolved_image: ResolvedImageContext | None = None,  # Optional host-verified image context (--pull=never)
     catalog: Catalog | None = None,  # Optional provcat Catalog for resolving image:// manifests
     secrets_manager: SecretsManager | None = None,  # Optional SecretsManager for host-side image pull auth
-    env_name: str = "dev",  # Lifecycle environment used when resolving image:// directly
+    env_name: str | None = None,  # Optional lifecycle environment override (defaults to ctx.env, else "dev")
     sidecar_image: str | None = None,  # Optional OCI image for the broker proxy sidecar (defaults to worker image)
     relay_idle_timeout: float = _DEFAULT_RELAY_IDLE_TIMEOUT,  # Idle timeout (s) for the broker proxy sidecar
 ) -> WorkerRunResult:  # Validated output summary, parsed JSON, usage, and imported event count
@@ -958,6 +958,7 @@ async def run_container_worker(
     if manifest.container is None:
         raise RunSettingError(f"code package {manifest.name!r} has no runtime.container section")
     clean_mode = mode.strip().lower()
+    eff_env = env_name or getattr(ctx, "env", None) or "dev"
     clean_net = _validate_network_mode(network_mode, profile=profile)
     if clean_mode == "strict" and clean_net != "none" and profile is None:
         raise RunSettingError("strict mode requires a governance profile allowing network_mode != 'none'")
@@ -988,7 +989,7 @@ async def run_container_worker(
             image_ref_or_uri=manifest.container.image,
             catalog=catalog,
             org=getattr(ctx, "org", None),
-            env=env_name,
+            env=eff_env,
             mode=clean_mode,
             expected_user=manifest.container.user,
             expected_attestation=manifest.container.attestation,
@@ -1086,7 +1087,7 @@ async def run_container_worker(
                 ctx,
                 manifest.container.image,
                 catalog=catalog,
-                env=env_name,
+                env=eff_env,
                 code_uri=manifest.pinned_uri or manifest.uri or None,
                 mode=clean_mode,
                 secrets_manager=eff_sm,
@@ -1107,7 +1108,7 @@ async def run_container_worker(
                     img_manifest,
                     img_lease,
                     catalog=catalog,
-                    env=env_name,
+                    env=eff_env,
                     secrets_manager=eff_sm,
                     policy=profile,
                     mode=clean_mode,
@@ -1137,7 +1138,7 @@ async def run_container_worker(
                     ctx,
                     eff_run_image,
                     catalog=catalog,
-                    env=env_name,
+                    env=eff_env,
                     code_uri=manifest.pinned_uri or manifest.uri or None,
                     mode=clean_mode,
                     secrets_manager=eff_sm,
@@ -1178,7 +1179,7 @@ async def run_container_worker(
                         None,
                         img_lease,
                         catalog=catalog,
-                        env=env_name,
+                        env=eff_env,
                         secrets_manager=eff_sm,
                         policy=profile,
                         mode=clean_mode,
@@ -1196,7 +1197,7 @@ async def run_container_worker(
                 from .image_resolver import _check_raw_oci_http_policy
 
                 _check_raw_oci_http_policy(
-                    catalog, eff_run_image, tenant=getattr(ctx, "org", None), env=env_name, mode=clean_mode
+                    catalog, eff_run_image, tenant=getattr(ctx, "org", None), env=eff_env, mode=clean_mode
                 )
                 verify_container_attestation(
                     manifest,
@@ -1419,36 +1420,109 @@ async def run_container_worker(
 
                 sidecar_img = _validate_oci_image_ref(sidecar_image, field_name="sidecar image")
                 if sidecar_img.startswith("image://"):
-                    raise RunSettingError(
-                        f"sidecar image {sidecar_img!r} must be resolved before calling run_container_worker"
-                    )
-                if clean_mode == "strict" and extract_image_digest(sidecar_img) is None:
-                    raise RunSettingError(
-                        f"strict mode requires digest-pinned sidecar image (image@sha256:...), got {sidecar_img!r}"
-                    )
-                _check_raw_oci_http_policy(
-                    catalog,
-                    sidecar_img,
-                    tenant=getattr(ctx, "org", None),
-                    env=getattr(ctx, "env", None) or env_name,
-                    mode=clean_mode,
-                )
-                if profile is not None:
-                    try:
-                        profile.check_image(
-                            None,
-                            raw_ref=sidecar_img,
-                            origin="ext",
-                            source_kind="registry",
-                            resolved_ref=sidecar_img,
-                            mode=clean_mode,
+                    if catalog is None:
+                        raise RunSettingError(
+                            f"sidecar image {sidecar_img!r} must be resolved before calling run_container_worker"
                         )
-                    except ProveviError as exc:
-                        raise RunSettingError(str(exc)) from exc
-                forbid_ambient_pull = clean_mode == "strict" or (
-                    profile is not None and not profile.ambient_credentials_allowed
-                )
-                sidecar_pull: str | None = "never" if forbid_ambient_pull else None
+                    if profile is not None:
+                        try:
+                            profile.check_uri_scheme("image")
+                        except ProveviError as exc:
+                            raise RunSettingError(str(exc)) from exc
+                    sc_sm = secrets_manager if secrets_manager is not None else ctx.broker.secrets_manager
+                    sc_grant, sc_manifest, sc_lease = ctx.broker.authorize_container_image(
+                        ctx,
+                        sidecar_img,
+                        catalog=catalog,
+                        env=eff_env,
+                        code_uri=manifest.pinned_uri or manifest.uri or None,
+                        mode=clean_mode,
+                        secrets_manager=sc_sm,
+                    )
+                    try:
+                        if profile is not None and sc_manifest is not None:
+                            sc_src_kind = sc_manifest.source.kind
+                            sc_reg_ref = (
+                                (sc_manifest.source.ref.split("@", 1)[0] + f"@{sc_manifest.digest}")
+                                if (sc_src_kind == "registry" and sc_manifest.digest)
+                                else (sc_manifest.source.ref if sc_src_kind == "registry" else None)
+                            )
+                            sc_mirrors: list[str] = []
+                            if sc_src_kind == "registry":
+                                sc_reg_host = resolve_registry_host(sc_manifest.source.ref)
+                                sc_reg_cfg = _safe_registry_config(
+                                    catalog, sc_reg_host, tenant=getattr(ctx, "org", None)
+                                )
+                                if sc_reg_cfg is not None:
+                                    sc_mirrors = [
+                                        m for m in (getattr(sc_reg_cfg, "mirrors", None) or ()) if isinstance(m, str)
+                                    ]
+                            try:
+                                profile.check_image(
+                                    sc_manifest.pinned_uri or sc_manifest.uri,
+                                    raw_ref=None,
+                                    origin=sc_manifest.origin,
+                                    source_kind=sc_src_kind,
+                                    resolved_ref=sc_reg_ref,
+                                    mirrors=sc_mirrors,
+                                    mode=clean_mode,
+                                )
+                            except ProveviError as exc:
+                                raise RunSettingError(str(exc)) from exc
+                        ctx.broker.record(ctx, sc_grant, purpose="sidecar_image")
+                        sc_resolved = await asyncio.to_thread(
+                            ImageResolver(
+                                docker_bin=docker_bin,
+                                cosign_key=cosign_key,
+                                attestation_verifier=None,
+                            ).ensure_image,
+                            sc_grant,
+                            sc_manifest,
+                            sc_lease,
+                            catalog=catalog,
+                            env=eff_env,
+                            secrets_manager=sc_sm,
+                            policy=profile,
+                            mode=clean_mode,
+                            effective_user=sc_manifest.user if sc_manifest is not None else "1000:1000",
+                            effective_attestation=(
+                                sc_manifest.attestation.kind if sc_manifest is not None else "mounted_source"
+                            ),
+                            tenant=getattr(ctx, "org", None),
+                        )
+                    finally:
+                        if sc_lease is not None and sc_sm is not None:
+                            sc_sm.revoke(sc_lease)
+                    sidecar_img = sc_resolved.image_resolved_ref or sc_resolved.image_id
+                    sidecar_pull = "never"
+                else:
+                    if clean_mode == "strict" and extract_image_digest(sidecar_img) is None:
+                        raise RunSettingError(
+                            f"strict mode requires digest-pinned sidecar image (image@sha256:...), got {sidecar_img!r}"
+                        )
+                    _check_raw_oci_http_policy(
+                        catalog,
+                        sidecar_img,
+                        tenant=getattr(ctx, "org", None),
+                        env=eff_env,
+                        mode=clean_mode,
+                    )
+                    if profile is not None:
+                        try:
+                            profile.check_image(
+                                None,
+                                raw_ref=sidecar_img,
+                                origin="ext",
+                                source_kind="registry",
+                                resolved_ref=sidecar_img,
+                                mode=clean_mode,
+                            )
+                        except ProveviError as exc:
+                            raise RunSettingError(str(exc)) from exc
+                    forbid_ambient_pull = clean_mode == "strict" or (
+                        profile is not None and not profile.ambient_credentials_allowed
+                    )
+                    sidecar_pull = "never" if forbid_ambient_pull else None
             else:
                 sidecar_img = eff_run_image
                 sidecar_pull = pull_policy
@@ -1554,12 +1628,14 @@ async def run_container_worker(
             raise
     finally:
         try:
-            if sidecar_started:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(_force_remove_container, probe.binary, sidecar_name)
-            if internal_net is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(_remove_internal_network, probe.binary, internal_net)
+            try:
+                if sidecar_started:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(_force_remove_container, probe.binary, sidecar_name)
+            finally:
+                if internal_net is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(_remove_internal_network, probe.binary, internal_net)
         finally:
             try:
                 if broker_tok_tmp is not None:
@@ -2287,10 +2363,16 @@ class LocalDockerOrchestrator(Orchestrator):
         created_dt = self._parse_docker_created_at(created_raw)
         if created_dt is None:
             return False
-        if isinstance(min_orphan_age_seconds, bool) or not math.isfinite(float(min_orphan_age_seconds)):
+        if isinstance(min_orphan_age_seconds, bool):
             eff_age = _UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS
         else:
-            eff_age = max(0.0, float(min_orphan_age_seconds))
+            age_f = float(min_orphan_age_seconds)
+            if math.isinf(age_f) and age_f > 0:
+                return False
+            if not math.isfinite(age_f):
+                eff_age = _UNKNOWN_ORPHAN_SWEEP_AGE_SECONDS
+            else:
+                eff_age = max(0.0, age_f)
         return (now_utc - created_dt).total_seconds() >= eff_age
 
     def _cleanup_orphan_sidecars_and_networks(

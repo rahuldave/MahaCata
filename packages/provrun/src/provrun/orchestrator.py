@@ -1098,7 +1098,7 @@ class SqliteExecutionStore(ExecutionStore):
                 if (
                     cand_ext != cur.external_ref
                     and not allow_host_pid_update
-                    and (_pid_from_ref(cand_ext) is not None or _pid_from_ref(cur.external_ref) is not None)
+                    and (cur.external_ref is not None or _pid_from_ref(cand_ext) is not None)
                 ):
                     new_ext = cur.external_ref
                 else:
@@ -2461,4 +2461,39 @@ class LocalProcessOrchestrator(Orchestrator):
                         self.store.append_event(handle.event_log_path, event_doc)
                     self._revoke_leases(handle.execution_id)
                     reconciled.append(updated)
+        self._sweep_orphan_control_tokens(skip_ids=skipped)
         return reconciled
+
+    def _sweep_orphan_control_tokens(self, *, skip_ids: set[str]) -> None:
+        """Unlink stale `.control_tokens/<eid>.control.token` files whose execution is terminal or gone."""
+        token_dir = self.work_dir / ".control_tokens"
+        try:
+            st_dir = os.lstat(token_dir)
+        except OSError:
+            return
+        if not stat.S_ISDIR(st_dir.st_mode) or stat.S_ISLNK(st_dir.st_mode):
+            return
+        suffix = ".control.token"
+        try:
+            entries = list(os.listdir(token_dir))
+        except OSError:
+            return
+        for name in entries:
+            if not name.endswith(suffix):
+                continue
+            eid = name[: -len(suffix)]
+            if not _EXEC_ID_RE.fullmatch(eid):
+                continue
+            if eid in skip_ids or eid in self._procs or (eid in self._tasks and not self._tasks[eid].done()):
+                continue
+            existing = self.store.get(eid)
+            if existing is not None and existing.status not in TERMINAL_EXECUTION_STATUSES:
+                continue
+            fpath = token_dir / name
+            try:
+                st_f = os.lstat(fpath)
+                if not stat.S_ISLNK(st_f.st_mode) and stat.S_ISREG(st_f.st_mode):
+                    fpath.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._control_token_files.pop(eid, None)

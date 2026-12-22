@@ -3390,15 +3390,28 @@ async def _steps(
                 from .sandbox_uv import ensure_uv_venv
 
                 sb_kind = resolve_local_sandbox(code_manifest, agent.settings, mode=eff_mode) or "none"
-                local_venv: Path | None = None
-                if code_dir is not None and code_manifest.local_uv is not None:
+                same_cm_venv = (
+                    run.code_venv_dir is not None
+                    and code_mode_manifest is not None
+                    and code_mode_source_dir is not None
+                    and code_dir is not None
+                    and code_mode_source_dir.resolve() == code_dir.resolve()
+                    and code_mode_manifest.source.lockfile == code_manifest.source.lockfile
+                    and code_mode_manifest.source.lockfile_sha256 == code_manifest.source.lockfile_sha256
+                )
+                local_venv: Path | None = run.code_venv_dir if same_cm_venv else None
+                if local_venv is None and code_dir is not None and code_manifest.local_uv is not None:
+                    venv_cache_override = getattr(backend, "venv_cache_root", None)
+                    uv_bin_override = getattr(backend, "uv_bin", None)
                     with contextlib.suppress(Exception):
                         local_venv = await _off_loop(
                             functools.partial(
                                 ensure_uv_venv,
                                 code_dir,
+                                cache_root=venv_cache_override,
                                 lockfile=code_manifest.source.lockfile,
                                 expected_lockfile_sha256=code_manifest.source.lockfile_sha256,
+                                uv_bin=uv_bin_override,
                             )
                         )
                 facts = await _off_loop(functools.partial(inspect_local_runtime_facts, venv_dir=local_venv))

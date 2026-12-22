@@ -802,7 +802,13 @@ def _read_http_body(headers: Any, rfile: Any, *, max_bytes: int, timeout: float 
             size_line = rfile.readline(65)
             if not size_line or not size_line.endswith(b"\r\n") or len(size_line) > 64:
                 raise McpGatewayError("invalid chunked transfer encoding", status_code=400)
-            size_hex = size_line[:-2].split(b";", 1)[0].strip()
+            size_body = size_line[:-2]
+            if b"\r" in size_body or b"\n" in size_body:
+                raise McpGatewayError("invalid chunked transfer encoding", status_code=400)
+            if b";" in size_body:
+                size_hex = size_body.split(b";", 1)[0].rstrip(b" \t")
+            else:
+                size_hex = size_body
             if not size_hex:
                 raise McpGatewayError("missing chunk size in chunked body", status_code=400)
             if not _CHUNK_HEX_RE.fullmatch(size_hex):
@@ -824,9 +830,10 @@ def _read_http_body(headers: Any, rfile: Any, *, max_bytes: int, timeout: float 
             if total + chunk_len > max_bytes:
                 raise McpGatewayError("request body exceeds gateway limit", status_code=413)
             remaining = chunk_len
+            read_fn = getattr(rfile, "read1", rfile.read)
             while remaining > 0:
                 _check_deadline()
-                piece = rfile.read(remaining)
+                piece = read_fn(remaining)
                 if not piece:
                     raise McpGatewayError("incomplete chunked request body", status_code=400)
                 chunks.append(piece)
@@ -851,9 +858,10 @@ def _read_http_body(headers: Any, rfile: Any, *, max_bytes: int, timeout: float 
         raise McpGatewayError("request body exceeds gateway limit", status_code=413)
     buf: list[bytes] = []
     remaining = length
+    read_fn = getattr(rfile, "read1", rfile.read)
     while remaining > 0:
         _check_deadline()
-        piece = rfile.read(remaining)
+        piece = read_fn(remaining)
         if not piece:
             break
         buf.append(piece)
@@ -2178,7 +2186,7 @@ class BrokerGateway:
                     ) from None
                 try:
                     auth_st = os.fstat(auth_fd)
-                    if not stat.S_ISREG(auth_st.st_mode) or auth_st.st_size > 65_536:
+                    if not stat.S_ISREG(auth_st.st_mode) or auth_st.st_nlink != 1 or auth_st.st_size > 65_536:
                         raise McpGatewayError(
                             f"credential lease file for {manifest.pinned_model_id!r} is not a bounded regular file",
                             status_code=502,
@@ -2197,6 +2205,11 @@ class BrokerGateway:
                             )
                         auth_chunks.append(auth_piece)
                     secret_val = b"".join(auth_chunks).decode("utf-8").strip()
+                except (OSError, UnicodeDecodeError):
+                    raise McpGatewayError(
+                        f"credential lease file for {manifest.pinned_model_id!r} cannot be read as UTF-8",
+                        status_code=502,
+                    ) from None
                 finally:
                     os.close(auth_fd)
             if not secret_val:
@@ -3614,12 +3627,16 @@ def _make_gateway_handler(
                 except (TimeoutError, OSError):
                     self.close_connection = True
                     return
+                ce_headers = self.headers.get_all("Content-Encoding") or []
+                if len(ce_headers) > 1:
+                    self._send_json(400, {"error": "multiple Content-Encoding headers are not supported"})
+                    return
                 try:
                     status, resp_obj = gateway.ingest_otlp_traces(
                         session,
                         raw,
                         content_type=self.headers.get("Content-Type"),
-                        content_encoding=self.headers.get("Content-Encoding"),
+                        content_encoding=ce_headers[0] if ce_headers else None,
                     )
                 except McpGatewayError as exc:
                     self._send_json(exc.status_code, {"error": str(exc)})
