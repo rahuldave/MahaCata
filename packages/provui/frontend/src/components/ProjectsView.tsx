@@ -666,8 +666,8 @@ export function ProjectsView({
 
                 {projectApps.length === 0 ? (
                   <p className="text-slate-500">
-                    No user-facing apps registered under this project yet. The database table (
-                    <span className="font-mono">provevi_apps</span>) is ready when you bind entry UIs and profiles.
+                    No user-facing apps registered under this project yet. Add an app record to bind entry UIs and
+                    governance profiles.
                   </p>
                 ) : (
                   <div className="space-y-2">

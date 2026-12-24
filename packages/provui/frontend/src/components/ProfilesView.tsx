@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, fetchProfiles, previewProfile, saveProfile, showProfile } from "../api";
 import type { ProfilePreviewResponse, ProfileShowResponse, ProfilesListResponse } from "../types";
 import { profileUriToPath, runPath, userAppUriToPath } from "../urlState";
@@ -83,6 +83,8 @@ export function ProfilesView({
   const [formMessage, setFormMessage] = useState("update profile");
   const [saving, setSaving] = useState(false);
   const [previewing, setPreviewing] = useState(false);
+  const listSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   useEffect(() => {
     setActiveTab(initialTab || "overview");
@@ -105,6 +107,7 @@ export function ProfilesView({
   );
 
   const loadList = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -113,16 +116,21 @@ export function ProfilesView({
         level: levelFilter || undefined,
         q: searchQuery || undefined,
       });
+      if (listSeqRef.current !== seq) return;
       setListData(res);
     } catch (err) {
+      if (listSeqRef.current !== seq) return;
       handleApiError(err);
     } finally {
-      setLoading(false);
+      if (listSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [statusFilter, levelFilter, searchQuery, handleApiError]);
 
   const loadDetail = useCallback(async () => {
     if (!profileUri) return;
+    const seq = ++detailSeqRef.current;
     setLoading(true);
     setError(null);
     setDetail(null);
@@ -130,14 +138,18 @@ export function ProfilesView({
     try {
       const target = versionAt ? `${profileUri}?at=${versionAt}` : profileUri;
       const res = await showProfile(target);
+      if (detailSeqRef.current !== seq) return;
       setDetail(res);
       setFormUri(res.uri);
       setFormRawYaml(res.raw_yaml);
     } catch (err) {
+      if (detailSeqRef.current !== seq) return;
       setDetail(null);
       handleApiError(err);
     } finally {
-      setLoading(false);
+      if (detailSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [profileUri, versionAt, handleApiError]);
 

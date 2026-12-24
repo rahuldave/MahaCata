@@ -1492,27 +1492,46 @@ async def _execute_judge_job_body(
             for j_uri in (model, jspec.instructions):
                 if isinstance(j_uri, str) and "://" in j_uri:
                     _assert_uri_confined(cat, j_uri)
+
+            def _norm_exp(raw: Any) -> str | None:
+                """Normalize a stored experiment pin, URI, or bare ID into canonical experiment:// form."""
+                val = str(raw or "").strip()
+                if not val:
+                    return None
+                return val if "://" in val else f"experiment://{val.lstrip('/')}"
+
+            default_exp = _norm_exp(spec_doc.get("experiment_uri"))
             for owner_u in (
                 spec_doc.get("profile_pin"),
                 spec_doc.get("app_uri"),
                 spec_doc.get("project_uri"),
+                default_exp,
             ):
                 if isinstance(owner_u, str) and "://" in owner_u:
                     _assert_uri_confined(cat, owner_u)
+            target_rows = [r for rid in run_ids for r in (evidence_store.run(rid),) if isinstance(r, dict)]
+            row_exps = [
+                exp
+                for r in target_rows
+                if (exp := _norm_exp(r.get("experiment_pin") or r.get("experiment_uri") or r.get("experiment_id")))
+            ]
+            for cand_exp in dict.fromkeys(row_exps):
+                _assert_uri_confined(cat, cand_exp)
             j_bscheme = str(spec_doc.get("bundle_scheme") or "").strip() or None
             if j_bscheme:
-                target_rows = [r for rid in run_ids for r in (evidence_store.run(rid),) if isinstance(r, dict)]
                 ode_triples = list(
                     dict.fromkeys(
                         (
                             str(r.get("org") or "default"),
                             str(r.get("domain") or "eval"),
                             str(r.get("env") or "dev"),
+                            _norm_exp(r.get("experiment_pin") or r.get("experiment_uri") or r.get("experiment_id"))
+                            or default_exp,
                         )
                         for r in target_rows
                     )
-                ) or [("default", "eval", "dev")]
-                for t_org, t_domain, t_env in ode_triples:
+                ) or [("default", "eval", "dev", default_exp)]
+                for t_org, t_domain, t_env, t_exp in ode_triples:
                     dummy_jrf = RunFile(
                         settings=RunSettings(
                             org=t_org,
@@ -1524,6 +1543,7 @@ async def _execute_judge_job_body(
                         agent=jspec,
                         project=str(spec_doc["project_uri"]).strip() if spec_doc.get("project_uri") else None,
                         app=str(spec_doc["app_uri"]).strip() if spec_doc.get("app_uri") else None,
+                        experiment=t_exp,
                     )
                     _assert_bundle_scheme_confined(cat, dummy_jrf)
         except ProvuiError as exc:

@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import type { EvalSweepDag, EvalSweepDagEdge } from "../types";
 
@@ -537,6 +537,15 @@ export function WorkflowDagDiagram({
 }: WorkflowDagDiagramProps) {
   const [viewMode, setViewMode] = useState<"diagram" | "mermaid">("diagram");
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
   const rawMarkerId = useId();
   const markerId = `dag-arrow-${rawMarkerId.replace(/[^A-Za-z0-9_-]/g, "")}`;
 
@@ -642,13 +651,23 @@ export function WorkflowDagDiagram({
 
   const handleCopyMermaid = async () => {
     if (!graph.mermaid) return;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
     try {
       await navigator.clipboard.writeText(graph.mermaid);
       setCopyState("copied");
-      window.setTimeout(() => setCopyState("idle"), 1500);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopyState("idle");
+      }, 1500);
     } catch {
       setCopyState("error");
-      window.setTimeout(() => setCopyState("idle"), 2500);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopyState("idle");
+      }, 2500);
     }
   };
 

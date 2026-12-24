@@ -542,8 +542,8 @@ export function EvalWorkbenchView({
       setNewQuestionPrompt("");
       return;
     }
-    if (/^questions:\s*(\[\s*\])?\s*$/m.test(cfgSweepYaml)) {
-      setCfgSweepYaml(cfgSweepYaml.replace(/^questions:\s*(\[\s*\])?\s*$/m, `questions:\n${block}`));
+    if (/^questions:\s*(\[\s*\])?\s*(#.*)?$/m.test(cfgSweepYaml)) {
+      setCfgSweepYaml(cfgSweepYaml.replace(/^questions:\s*(\[\s*\])?\s*(#.*)?$/m, `questions:\n${block}`));
     } else {
       setCfgSweepYaml(`${cfgSweepYaml.trimEnd()}\nquestions:\n${block}\n`);
     }
@@ -2000,7 +2000,7 @@ export function EvalWorkbenchView({
                     onClick={() => void handleCancelActiveJob()}
                     className="rounded-lg border border-rose-700 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-950/60"
                   >
-                    Cancel Job
+                    Cancel Execution
                   </button>
                 )}
               </div>

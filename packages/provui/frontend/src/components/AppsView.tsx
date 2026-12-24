@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ApiError,
   deleteProjectApp,
@@ -87,6 +87,8 @@ export function AppsView({
   const [formEntrypoints, setFormEntrypoints] = useState("POST /api/v1/runs");
   const [formStatus, setFormStatus] = useState("draft");
   const [saving, setSaving] = useState(false);
+  const listSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   useEffect(() => {
     setActiveTab(initialTab || "overview");
@@ -110,6 +112,7 @@ export function AppsView({
   );
 
   const loadList = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -117,23 +120,29 @@ export function AppsView({
         fetchProjectApps(projectFilter || undefined, statusFilter || undefined),
         fetchProjects().catch(() => ({ configured: true, projects: [] as ProjectRecord[], grant_id: "" })),
       ]);
+      if (listSeqRef.current !== seq) return;
       setApps(appsRes.apps);
       setProjects(projRes.projects);
     } catch (err) {
+      if (listSeqRef.current !== seq) return;
       handleApiError(err);
     } finally {
-      setLoading(false);
+      if (listSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [projectFilter, statusFilter, handleApiError]);
 
   const loadDetail = useCallback(async () => {
     if (!appUri) return;
+    const seq = ++detailSeqRef.current;
     setLoading(true);
     setError(null);
     setDetail(null);
     setConfirmDelete(false);
     try {
       const res = await showProjectApp(appUri);
+      if (detailSeqRef.current !== seq) return;
       setDetail(res);
       setFormAppUri(res.app.app_uri);
       setFormProjectUri(res.app.project_uri);
@@ -149,10 +158,13 @@ export function AppsView({
       setFormEntrypoints(res.app.entrypoints.join("\n"));
       setFormStatus(res.app.status);
     } catch (err) {
+      if (detailSeqRef.current !== seq) return;
       setDetail(null);
       handleApiError(err);
     } finally {
-      setLoading(false);
+      if (detailSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [appUri, handleApiError]);
 

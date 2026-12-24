@@ -388,7 +388,7 @@ export function RunsView({
             <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-slate-800 text-slate-400">
-                  <th className="py-2 pr-3 font-medium">Job ID</th>
+                  <th className="py-2 pr-3 font-medium">Execution ID</th>
                   <th className="px-2 py-2 font-medium">Kind</th>
                   <th className="px-2 py-2 font-medium">Status</th>
                   <th className="px-2 py-2 font-medium">Run ID</th>

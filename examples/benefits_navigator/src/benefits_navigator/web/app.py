@@ -13,14 +13,14 @@ import os
 import re
 import secrets
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from provclient import (
     AsyncPlatformClient,
@@ -63,21 +63,23 @@ def _validate_safe_id(value: str, label: str) -> str:
 
 def validate_provui_url(raw_url: str) -> str:
     """Validate that PROVUI_URL is a clean http(s) origin without credentials, path, query or control chars."""
-    if not isinstance(raw_url, str) or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in raw_url):
+    if not isinstance(raw_url, str) or any(ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw_url):
         raise ValueError(f"invalid PROVUI_URL: {raw_url!r}")
     cleaned = raw_url.rstrip("/")
     parsed = urlsplit(cleaned)
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError(f"invalid PROVUI_URL port: {raw_url!r}") from exc
     if (
         parsed.scheme not in ("http", "https")
         or not parsed.netloc
         or not parsed.hostname
+        or port == 0
+        or parsed.netloc.endswith(":")
+        or any(bad in parsed.netloc for bad in ("@", "\\", ";", "%"))
         or parsed.username is not None
         or parsed.password is not None
-        or "@" in parsed.netloc
         or parsed.path
         or parsed.query
         or parsed.fragment
@@ -89,9 +91,9 @@ def validate_provui_url(raw_url: str) -> str:
 class LoginRequest(BaseModel):
     """Browser sign-in credentials forwarded to ``provui`` ``POST /auth/token``."""
 
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="forbid")
 
-    username: str = Field(min_length=1, max_length=128)
+    username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
     password: str = Field(min_length=1, max_length=256)
 
 
@@ -236,20 +238,26 @@ def create_app(
     @web_app.post("/api/login")
     async def login(body: LoginRequest) -> dict[str, Any]:
         """Authenticate against provui POST /auth/token and return a signed bearer token."""
-        async with httpx.AsyncClient(
-            base_url=web_app.state.provui_url,
-            timeout=30.0,
-            transport=web_app.state.transport,
-        ) as http_client:
-            resp = await http_client.post(
-                "/auth/token",
-                json={"username": body.username, "password": body.password},
-            )
+        try:
+            async with httpx.AsyncClient(
+                base_url=web_app.state.provui_url,
+                timeout=30.0,
+                transport=web_app.state.transport,
+            ) as http_client:
+                resp = await http_client.post(
+                    "/auth/token",
+                    json={"username": body.username, "password": body.password},
+                )
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"provui unreachable: {exc}") from None
         if resp.status_code == 401:
             raise HTTPException(status_code=401, detail="invalid username or password")
         if not (200 <= resp.status_code < 300):
             raise HTTPException(status_code=502, detail=f"provui authentication error (HTTP {resp.status_code})")
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError:
+            raise HTTPException(status_code=502, detail="provui returned a non-JSON authentication response") from None
         token = data.get("access_token") if isinstance(data, dict) else None
         if not isinstance(token, str) or not token:
             raise HTTPException(status_code=502, detail="provui did not return an access_token")

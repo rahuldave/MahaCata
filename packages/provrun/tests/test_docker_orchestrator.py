@@ -53,6 +53,8 @@ from provrun.cli import main as provr_main
 from provrun.spec import RunSpec
 from provrun.worker_protocol import WorkerRequest
 
+pytestmark = pytest.mark.xdist_group("docker")
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BENEFITS_EXAMPLE = REPO_ROOT / "examples" / "benefits_navigator"
 FINANCE_EXAMPLE = REPO_ROOT / "examples" / "financial_analysis"

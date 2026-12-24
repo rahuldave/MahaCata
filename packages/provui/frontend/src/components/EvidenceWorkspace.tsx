@@ -208,7 +208,16 @@ export function EvidenceWorkspace({
           ? rf.agent.provcat_ro_prefixes.map(String)
           : [],
         stream: typeof rf.agent.stream === "boolean" ? rf.agent.stream : true,
-        profilePin: typeof rf.profile_pin === "string" ? rf.profile_pin : (data?.run.profile_pin ?? undefined),
+        profilePin:
+          typeof rf.run.profile_pin === "string"
+            ? rf.run.profile_pin
+            : typeof rf.profile_pin === "string"
+              ? rf.profile_pin
+              : (data?.run.profile_pin ?? undefined),
+        evidenceMode:
+          typeof rf.run.mode === "string"
+            ? rf.run.mode
+            : (data?.run.mode ?? undefined),
         surface: data?.run.surface ?? undefined,
         sessionId: data?.run.session_id ?? undefined,
         yaml: res.yaml,

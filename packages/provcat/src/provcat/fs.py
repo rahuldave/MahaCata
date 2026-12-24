@@ -748,13 +748,16 @@ class CatalogFileSystem(AbstractFileSystem):
     ) -> None:  # Deletes files; refuses deletion on pinned or fixed versions
         """Delete files or branch folders. Refuses deletion on pinned commit or version URIs."""
         paths = [path] if isinstance(path, (str, Uri)) else list(path)
+        raw_paths: list[str] = []
         for p in paths:
             raw = self._strip_protocol(str(p))
+            raw_paths.append(raw)
             if not _is_glob(raw):
                 u = parse(raw)
                 if u.selector is not None and u.selector.kind != "branch":
                     raise UriError(f"{u}: cannot delete a pinned or fixed version (?at={u.selector})")
-        expanded = self.expand_path(path, recursive=recursive, maxdepth=maxdepth)
+        expand_target: str | list[str] = raw_paths[0] if isinstance(path, (str, Uri)) else raw_paths
+        expanded = self.expand_path(expand_target, recursive=recursive, maxdepth=maxdepth)
         for p in reversed(expanded):
             if recursive:
                 try:

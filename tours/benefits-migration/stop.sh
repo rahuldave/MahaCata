@@ -14,7 +14,10 @@ for name in web provui clinic_mcp; do
   if [ -f "$pid_file" ]; then
     pid="$(cat "$pid_file" 2>/dev/null || true)"
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-      mapfile -t children < <(pgrep -P "$pid" 2>/dev/null || true)
+      children=()
+      while IFS= read -r cpid; do
+        [ -n "$cpid" ] && children+=("$cpid")
+      done < <(pgrep -P "$pid" 2>/dev/null || true)
       pkill -P "$pid" 2>/dev/null || true
       if [ "${#children[@]}" -gt 0 ]; then
         kill "${children[@]}" 2>/dev/null || true

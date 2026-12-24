@@ -1814,32 +1814,38 @@ def test_phase3_edge_branches_and_full_coverage(tmp_path: Path, monkeypatch: pyt
 
     # Trigger _forward_term OSError branch when child.terminate() raises OSError
     (repo_e / "tours" / "provrun" / "run.sh").write_text(
-        f"#!/usr/bin/env bash\nkill -TERM {os.getpid()}\nsleep 0.2\n",
+        f"#!/usr/bin/env bash\nkill -TERM {os.getpid()}\nexec sleep 5\n",
         encoding="utf-8",
     )
     orig_term = worker_mod.subprocess.Popen.terminate
-    monkeypatch.setattr(worker_mod.subprocess.Popen, "terminate", lambda _self: (_ for _ in ()).throw(OSError("gone")))
+
+    def _term_and_raise(proc: object) -> None:
+        orig_term(proc)
+        raise OSError("gone")
+
     j_tc2 = _seed_exec(store, kind="tour", status="running", actor="alice@example.com")
-    worker_mod.main(
-        [
-            "tour",
-            "--executions-db",
-            str(store.path),
-            "--execution-id",
-            j_tc2.execution_id,
-            "--tour-id",
-            "provrun",
-            "--repo-root",
-            str(repo_e),
-            "--stream-file",
-            str(tmp_path / "tc2.jsonl"),
-            "--log-file",
-            str(tmp_path / "tc2.log"),
-            "--scratch-dir",
-            str(tmp_path / "tc2-scratch"),
-        ]
-    )
-    monkeypatch.setattr(worker_mod.subprocess.Popen, "terminate", orig_term)
+    with monkeypatch.context() as mp:
+        mp.setattr(worker_mod.subprocess.Popen, "terminate", _term_and_raise)
+        rc_tc2 = worker_mod.main(
+            [
+                "tour",
+                "--executions-db",
+                str(store.path),
+                "--execution-id",
+                j_tc2.execution_id,
+                "--tour-id",
+                "provrun",
+                "--repo-root",
+                str(repo_e),
+                "--stream-file",
+                str(tmp_path / "tc2.jsonl"),
+                "--log-file",
+                str(tmp_path / "tc2.log"),
+                "--scratch-dir",
+                str(tmp_path / "tc2-scratch"),
+            ]
+        )
+    assert rc_tc2 == 143 and store.get(j_tc2.execution_id).status == "cancelled"
 
     # Trigger _execute_run_job SIGTERM CancelledError branch
     class _CancellingLive:

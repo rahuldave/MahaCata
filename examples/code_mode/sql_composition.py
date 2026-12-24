@@ -14,10 +14,12 @@ the host-authoritative ``code_turn_id``.
 
 Run offline (no API key needed):
     uv run python examples/code_mode/sql_composition.py
+    uv run python examples/code_mode/sql_composition.py --workspace /tmp/mahacata-code-mode-ws
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import http.server
 import json
@@ -27,8 +29,8 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from provcat import Catalog, McpManifest, McpPolicyConfig, write_mcp
-from provevi import compile_profile_policy, read_events, verify_run
+from provcat import Catalog, McpManifest, McpPolicyConfig, YamlConfig, write_mcp
+from provevi import SqliteStore, compile_profile_policy, read_events, verify_run
 from provrun import AgentSpec, run_agent
 from provrun.backends.pydantic_ai import PydanticAIBackend
 
@@ -158,35 +160,118 @@ def _make_scripted_model() -> Any:
     return FunctionModel(_fn)
 
 
-def run_demo(work_dir: Path | None = None) -> dict[str, Any]:
+def _ensure_provui_workspace(workspace: Path) -> tuple[Catalog, SqliteStore, Path]:
+    """Create or open a persistent provui-ready workspace with catalog, SQLite store, and users.yaml."""
+    import yaml
+
+    from provui.auth import UserRecord, hash_password, save_users_file
+    from provui.identity import Principal
+
+    workspace.mkdir(parents=True, exist_ok=True)
+    cfg_path = workspace / "provcat.yaml"
+    existing: dict[str, Any] = {}
+    if cfg_path.is_file():
+        loaded = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            existing = loaded
+    stores = dict(existing.get("stores") or {})
+    stores.setdefault("local", {"driver": "file", "root": str(workspace / "store")})
+    schemes = dict(existing.get("schemes") or {})
+    default_schemes = {
+        "data": {
+            "parts": ["org", "domain", "env"],
+            "rest": "path",
+            "target": "local:///data/{org}/{domain}/{env}/{path}",
+        },
+        "mcp": {
+            "parts": ["org", "domain", "env", "name"],
+            "rest": "path",
+            "target": "local:///mcps/{org}/{domain}/{env}/{name}/{path}",
+        },
+        "model": {
+            "parts": ["org", "domain", "env", "name"],
+            "rest": "path",
+            "target": "local:///models/{org}/{domain}/{env}/{name}/{path}",
+        },
+        "image": {
+            "parts": ["org", "domain", "env"],
+            "rest": "path",
+            "pass_selector": True,
+            "target": "local:///images/{org}/{domain}/{env}/{path}",
+        },
+        "run": {
+            "parts": ["org", "domain", "env"],
+            "rest": "path",
+            "target": "local:///runs/{org}/{domain}/{env}/{path}",
+        },
+    }
+    for name, spec in default_schemes.items():
+        schemes.setdefault(name, spec)
+    existing["stores"] = stores
+    existing["schemes"] = schemes
+    cfg_path.write_text(yaml.safe_dump(existing, sort_keys=False), encoding="utf-8")
+
+    users_file = workspace / "users.yaml"
+    if not users_file.is_file():
+        save_users_file(
+            users_file,
+            {
+                "operator": UserRecord(
+                    principal=Principal(
+                        id="operator",
+                        actor="operator@acme.example",
+                        display_name="Code Mode Operator",
+                        org="acme",
+                        roles=("researcher", "systems", "compliance"),
+                    ),
+                    password_hash=hash_password("demo-ops-pass-123"),
+                )
+            },
+        )
+    cat = Catalog.open(YamlConfig(cfg_path, writable=True))
+    ev_store = SqliteStore(workspace / "evidence.db", create=True)
+    return cat, ev_store, workspace / "runs"
+
+
+def run_demo(work_dir: Path | None = None, *, workspace: Path | None = None) -> dict[str, Any]:
     """Run the two-SQL-query Code Mode composition demo and return a verified summary dict."""
     import yaml
 
     profile_doc = yaml.safe_load((Path(__file__).parent / "profile.yaml").read_text(encoding="utf-8"))
     policy = compile_profile_policy(profile_doc)
 
-    tmp_ctx = tempfile.TemporaryDirectory(prefix="mahacata-sql-demo-") if work_dir is None else None
-    root = Path(tmp_ctx.name) if tmp_ctx is not None else work_dir
+    target_dir = workspace if workspace is not None else work_dir
+    tmp_ctx = tempfile.TemporaryDirectory(prefix="mahacata-sql-demo-") if target_dir is None else None
+    root = Path(tmp_ctx.name) if tmp_ctx is not None else target_dir
     assert root is not None
     root.mkdir(parents=True, exist_ok=True)
     try:
         db_path = root / "orders.db"
+        if db_path.exists():
+            db_path.unlink()
         _seed_orders_db(db_path)
         srv, port = _start_sql_mcp_server(db_path)
         try:
-            cfg = {
-                "stores": {"local": {"driver": "file", "root": str(root / "store")}},
-                "schemes": {
-                    "mcp": {
-                        "parts": ["org", "domain", "env", "name"],
-                        "rest": "path",
-                        "target": "local:///mcps/{org}/{domain}/{env}/{name}/{path}",
-                    }
-                },
-            }
-            cfg_path = root / "catalog.yaml"
-            cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-            cat = Catalog.open(str(cfg_path))
+            ev_store: SqliteStore | None = None
+            bundle_scheme: str | None = None
+            if workspace is not None:
+                cat, ev_store, runs_root = _ensure_provui_workspace(workspace)
+                bundle_scheme = "run"
+            else:
+                cfg = {
+                    "stores": {"local": {"driver": "file", "root": str(root / "store")}},
+                    "schemes": {
+                        "mcp": {
+                            "parts": ["org", "domain", "env", "name"],
+                            "rest": "path",
+                            "target": "local:///mcps/{org}/{domain}/{env}/{name}/{path}",
+                        }
+                    },
+                }
+                cfg_path = root / "catalog.yaml"
+                cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+                cat = Catalog.open(str(cfg_path))
+                runs_root = root / "runs"
             write_mcp(
                 cat,
                 "mcp://acme/analytics/dev/sql",
@@ -212,7 +297,9 @@ def run_demo(work_dir: Path | None = None) -> dict[str, Any]:
                     domain="analytics",
                     env="dev",
                     actor="demo@example.com",
-                    runs_root=root / "runs",
+                    runs_root=runs_root,
+                    store=ev_store,
+                    bundle_scheme=bundle_scheme,
                     profile=policy,
                     allow_http_loopback=True,
                     backend=PydanticAIBackend(model=_make_scripted_model()),
@@ -222,8 +309,8 @@ def run_demo(work_dir: Path | None = None) -> dict[str, Any]:
             code_evs = [e for e in events if e.type == "code_executed"]
             mcp_evs = [e for e in events if e.type == "tool_called" and e.data.get("server_name") == "sql"]
             sb_ev = next(e for e in events if e.type == "sandbox_started")
-            v = verify_run(outcome.folder)
-            return {
+            v = verify_run(outcome.folder, catalog=cat, require_bundle=workspace is not None)
+            summary: dict[str, Any] = {
                 "run_id": outcome.run_id,
                 "status": outcome.status,
                 "verified": v.ok,
@@ -233,6 +320,10 @@ def run_demo(work_dir: Path | None = None) -> dict[str, Any]:
                 "runtime_inventory_sha256": sb_ev.data.get("runtime_inventory_sha256"),
                 "response": (outcome.folder / "output" / "response.txt").read_text(encoding="utf-8").strip(),
             }
+            if workspace is not None:
+                summary["workspace"] = str(workspace)
+                summary["pinned_bundle"] = v.pinned
+            return summary
         finally:
             srv.shutdown()
             srv.server_close()
@@ -241,5 +332,18 @@ def run_demo(work_dir: Path | None = None) -> dict[str, Any]:
             tmp_ctx.cleanup()
 
 
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse optional --workspace CLI arguments."""
+    parser = argparse.ArgumentParser(description="Run the offline Code Mode two-SQL-query composition demo.")
+    parser.add_argument(
+        "--workspace",
+        type=Path,
+        default=None,
+        help="Persistent directory seeded with provcat.yaml, evidence.db, users.yaml, and run:// bundles.",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":  # pragma: no cover
-    print(json.dumps(run_demo(), indent=2))
+    args = _parse_args()
+    print(json.dumps(run_demo(workspace=args.workspace), indent=2))

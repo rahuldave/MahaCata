@@ -19,6 +19,8 @@ from provevi.telemetry import TelemetryPolicy
 mlflow = pytest.importorskip("mlflow")
 from mlflow import MlflowClient  # noqa: E402
 
+pytestmark = pytest.mark.xdist_group("docker")
+
 RUN = "run-20261102T000000Z-00000001"
 TRACE = "0ef832e64a31e762a3a71db85aad1dfb"
 ROOT, MODEL, STAGE = "5cbc834163472ee3", "5456c737b6e94dda", "a7801c8ddb80b82a"

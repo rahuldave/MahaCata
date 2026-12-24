@@ -138,7 +138,7 @@ export function LiveFeedPanel({
               onClick={() => void handleCancel()}
               className="rounded-lg border border-rose-700 px-2.5 py-1 font-medium text-rose-300 hover:bg-rose-950 disabled:opacity-50"
             >
-              {cancelling ? "Cancelling..." : "Cancel Job"}
+              {cancelling ? "Cancelling..." : "Cancel Execution"}
             </button>
           )}
           {onClose && (
