@@ -554,7 +554,7 @@ class SqliteExecutionStore(ExecutionStore):
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         """Open a SQLite connection with row factory enabled (WAL for writers, read-only URI when requested)."""
         if readonly:
-            conn = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=5.0)
+            conn = sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=5.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000")
             return conn
@@ -773,7 +773,7 @@ class SqliteExecutionStore(ExecutionStore):
                 SELECT * FROM provrun_executions
                 WHERE EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
                 {kind_clause}
-                ORDER BY updated_at DESC LIMIT 1
+                ORDER BY updated_at DESC, rowid DESC LIMIT 1
                 """,
                 params,
             ).fetchone()
@@ -1443,6 +1443,20 @@ def _extract_run_ids(result: Any) -> tuple[str, ...]:
         raw_ids = result.get("run_ids")
         if isinstance(raw_ids, list):
             return tuple(str(x) for x in raw_ids if x)
+        if "dag_run_id" in result or "cells" in result:
+            ids_d: list[str] = []
+            dag_id = result.get("dag_run_id")
+            if isinstance(dag_id, str) and dag_id:
+                ids_d.append(dag_id)
+            raw_cells = result.get("cells")
+            if isinstance(raw_cells, list):
+                for cell in raw_cells:
+                    if isinstance(cell, dict):
+                        cid = cell.get("run_id")
+                        if isinstance(cid, str) and cid and cid not in ids_d:
+                            ids_d.append(cid)
+            if ids_d:
+                return tuple(ids_d)
         rid = result.get("run_id")
         if isinstance(rid, str) and rid:
             return (rid,)
@@ -2019,19 +2033,21 @@ class LocalProcessOrchestrator(Orchestrator):
         assert updated is not None
         if updated.status == "cancelled":
             try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):  # pragma: no cover - already exited
-                pass
-            try:
-                await asyncio.wait_for(proc.communicate(), timeout=2.0)
-            except asyncio.TimeoutError:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover - already exited
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):  # pragma: no cover - already exited
                     pass
-                await proc.communicate()
-            self._procs.pop(plan.execution_id, None)
-            self._revoke_leases(plan.execution_id)
+                try:
+                    await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):  # pragma: no cover - already exited
+                        pass
+                    await proc.communicate()
+            finally:
+                self._procs.pop(plan.execution_id, None)
+                self._revoke_leases(plan.execution_id)
             return updated
         self._proc_waiters[plan.execution_id] = asyncio.create_task(self._watch_subprocess(plan.execution_id, proc))
         return updated
@@ -2280,14 +2296,16 @@ class LocalProcessOrchestrator(Orchestrator):
             finally:
                 self._cancelling.discard(eid)
             self._procs.pop(eid, None)
-            cur_after = self.store.get(eid)
-            if cur_after is not None and cur_after.status not in TERMINAL_EXECUTION_STATUSES:
-                if cur_after.event_log_path:
-                    self.store.append_event(
-                        cur_after.event_log_path, {"type": "execution_cancelled", "execution_id": eid}
-                    )
-                self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
-            self._revoke_leases(eid)
+            try:
+                cur_after = self.store.get(eid)
+                if cur_after is not None and cur_after.status not in TERMINAL_EXECUTION_STATUSES:
+                    if cur_after.event_log_path:
+                        self.store.append_event(
+                            cur_after.event_log_path, {"type": "execution_cancelled", "execution_id": eid}
+                        )
+                    self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
+            finally:
+                self._revoke_leases(eid)
             return await self.status(eid)
 
         if cur.topology == "in_process":
@@ -2303,12 +2321,14 @@ class LocalProcessOrchestrator(Orchestrator):
                 error="cancelled",
             )
             if transitioned and updated is not None:
-                if updated.event_log_path:
-                    self.store.append_event(
-                        updated.event_log_path,
-                        {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
-                    )
-                self._revoke_leases(eid)
+                try:
+                    if updated.event_log_path:
+                        self.store.append_event(
+                            updated.event_log_path,
+                            {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
+                        )
+                finally:
+                    self._revoke_leases(eid)
                 return updated
             if updated is None or updated.status in TERMINAL_EXECUTION_STATUSES:
                 return updated or cur
@@ -2352,12 +2372,14 @@ class LocalProcessOrchestrator(Orchestrator):
         )
         if pid is None and updated is not None:
             await _signal_handle_pid(updated)
-        if transitioned and updated is not None and (updated.event_log_path or cur.event_log_path):
-            self.store.append_event(
-                updated.event_log_path or cur.event_log_path or "",
-                {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
-            )
-        self._revoke_leases(eid)
+        try:
+            if transitioned and updated is not None and (updated.event_log_path or cur.event_log_path):
+                self.store.append_event(
+                    updated.event_log_path or cur.event_log_path or "",
+                    {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
+                )
+        finally:
+            self._revoke_leases(eid)
         assert updated is not None
         return updated
 
@@ -2368,6 +2390,7 @@ class LocalProcessOrchestrator(Orchestrator):
         """Await completion of handle_or_id (locally or cross-process) and return its ExecutionOutcome."""
         eid = self._id_of(handle_or_id)
         task = self._tasks.get(eid)
+        waiter = self._proc_waiters.get(eid)
         if task is not None:
             try:
                 await asyncio.shield(task)
@@ -2377,8 +2400,7 @@ class LocalProcessOrchestrator(Orchestrator):
                     raise
             except Exception:
                 pass
-        waiter = self._proc_waiters.get(eid)
-        if waiter is not None:
+        elif waiter is not None:
             try:
                 await asyncio.shield(waiter)
             except asyncio.CancelledError:

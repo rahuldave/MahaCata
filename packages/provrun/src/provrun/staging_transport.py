@@ -229,6 +229,16 @@ class StagingEntry:
                 raise ValueError(
                     f"folder staging entry {self.name!r} has colliding paths {twins[0]!r} and {twins[1]!r}"
                 )
+            dir_prefixes: set[tuple[str, ...]] = set()
+            for tup in rel_tuples:
+                for depth in range(1, len(tup)):
+                    dir_prefixes.add(tup[:depth])
+            for ref in files:
+                file_tup = tuple(ref.rel_path.split("/"))
+                if file_tup in dir_prefixes:
+                    raise ValueError(
+                        f"folder staging entry {self.name!r} has file/directory collision at {ref.rel_path!r}"
+                    )
 
     def to_dict(self) -> dict[str, Any]:  # Wire-format dictionary including presigned URLs
         """Serialize this staging entry for manifest transport."""

@@ -207,6 +207,7 @@ class DagRunExecutor(RunExecutor):
         allow_http_loopback: bool = False,  # Permit http:// loopback MCP servers in BrokerGateway
         node_cache: str | Path | None = None,  # Optional NodeBlobCache root forwarded to orchestrated cell payloads
         tool_registry: Any = None,  # Optional ToolRegistry passed to PydanticAIBackend for tool-using setups
+        tools_dir: str | Path | None = None,  # Optional tools folder forwarded to orchestrated cell payloads
         resolved_image: Any = None,  # Optional single host-verified ResolvedImageContext for container setups
         resolved_images: Mapping[str, Any] | None = None,  # Optional per-setup ResolvedImageContext map
     ) -> None:
@@ -262,6 +263,7 @@ class DagRunExecutor(RunExecutor):
         self.allow_http_loopback = allow_http_loopback
         self.node_cache = node_cache
         self.tool_registry = tool_registry
+        self.tools_dir = str(Path(tools_dir).expanduser().resolve()) if tools_dir is not None else None
         self.resolved_image = resolved_image
         self.resolved_images: dict[str, Any] = dict(resolved_images) if resolved_images is not None else {}
 
@@ -320,7 +322,9 @@ class DagRunExecutor(RunExecutor):
                     read_profile_chain(eff_catalog, eff_profile_pin), profile_pin=eff_profile_pin
                 )
                 _check_policy_surfaces([compiled_profile], self.surface, external_facing=self.external_facing)
-                if raw_project is not None:
+                if raw_project is not None or (
+                    project_record is not None and project_record.uri.startswith("project://")
+                ):
                     compiled_profile.check_uri_scheme("project")
                 if raw_app is not None:
                     compiled_profile.check_uri_scheme("app")
@@ -1033,7 +1037,11 @@ class DagRunExecutor(RunExecutor):
                         "policy": (
                             str(self.policy)
                             if isinstance(self.policy, (str, Path))
-                            else (self.policy.to_dict() if hasattr(self.policy, "to_dict") else None)
+                            else (
+                                dict(self.policy)
+                                if isinstance(self.policy, Mapping)
+                                else (self.policy.to_dict() if hasattr(self.policy, "to_dict") else None)
+                            )
                         ),
                         "project": raw_project,
                         "app": raw_app,
@@ -1052,6 +1060,7 @@ class DagRunExecutor(RunExecutor):
                         "code_dir": str(self.code_dir) if self.code_dir is not None else None,
                         "session_id": self.session_id,
                         "allow_http_loopback": self.allow_http_loopback,
+                        "tools_dir": self.tools_dir,
                         "resolved_image": (
                             cell_resolved_image.to_dict()
                             if cell_resolved_image is not None and hasattr(cell_resolved_image, "to_dict")
@@ -1341,15 +1350,16 @@ def _validate_assessment_value(val: Any, label: str) -> Any:
 
 def _extract_dict_score(payload: dict[str, Any], label: str) -> Any:
     """Extract a validated scalar score from a code-judge dict (score, value, or boolean acceptable)."""
+    if "acceptable" in payload and payload["acceptable"] is not None:
+        acc = payload["acceptable"]
+        if not isinstance(acc, bool):
+            raise ProveviError(f"code judge {label}.acceptable must be a bool, got {type(acc).__name__}")
     if "score" in payload and payload["score"] is not None:
         return _validate_assessment_value(payload["score"], f"{label}.score")
     if "value" in payload and payload["value"] is not None:
         return _validate_assessment_value(payload["value"], f"{label}.value")
     if "acceptable" in payload and payload["acceptable"] is not None:
-        acc = payload["acceptable"]
-        if not isinstance(acc, bool):
-            raise ProveviError(f"code judge {label}.acceptable must be a bool, got {type(acc).__name__}")
-        return 1.0 if acc else 0.0
+        return 1.0 if payload["acceptable"] else 0.0
     raise ProveviError(f"code judge {label} dict must include 'score', 'value', or boolean 'acceptable'")
 
 

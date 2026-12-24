@@ -233,10 +233,17 @@ class ContainerRuntime:
 
         if self.user is None:
             usr: str | None = None if is_catalog_uri else "1000:1000"
+        elif not isinstance(self.user, str):
+            raise RunSettingError(f"code.yaml runtime.container.user must be numeric uid:gid, got {self.user!r}")
         else:
-            clean_usr = self.user.strip() if isinstance(self.user, str) and self.user.strip() else ""
+            clean_usr = self.user.strip()
             if not clean_usr:
-                usr = None if is_catalog_uri else "1000:1000"
+                if is_catalog_uri:
+                    usr = None
+                else:
+                    raise RunSettingError(
+                        f"code.yaml runtime.container.user must be numeric uid:gid, got {self.user!r}"
+                    )
             elif not re.fullmatch(r"^[0-9]+:[0-9]+\Z", clean_usr):
                 raise RunSettingError(f"code.yaml runtime.container.user must be numeric uid:gid, got {self.user!r}")
             else:

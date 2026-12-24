@@ -427,33 +427,39 @@ class PlatformClient:
         eid = _validate_segment(execution_id, "execution_id")
         safe_level = _validate_level(level)
         eff_timeout = _validate_timeout_opt(timeout_s)
-        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+        safe_after = max(0, int(after))
         extra = {"Accept": "text/event-stream"}
         if last_event_id is not None:
             extra["Last-Event-ID"] = str(int(last_event_id))
-        parser = _SSEParser()
-        try:
-            with self._client.stream(
-                "GET",
-                f"/api/v1/executions/{eid}/events",
-                params={"level": safe_level, "after": max(0, int(after))},
-                headers=self._auth_headers(extra),
-                timeout=_sse_timeout(self._timeout, eff_timeout),
-            ) as resp:
-                if not (200 <= resp.status_code < 300):
-                    resp.read()
-                    _raise_for_response(resp)
-                for line in resp.iter_lines():
-                    if deadline is not None and time.monotonic() > deadline:
-                        raise ProvclientError(f"SSE stream for {eid} exceeded timeout_s={eff_timeout}")
-                    ev = parser.feed(line)
-                    if ev is not None:
-                        yield ev
-                tail = parser.flush()
-                if tail is not None:
-                    yield tail
-        except httpx.HTTPError as exc:
-            raise ProvclientError(f"SSE stream request failed: {exc}") from exc
+
+        def _iter() -> Iterator[StreamEvent]:
+            """Iterate SSE frames from the validated execution stream."""
+            deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+            parser = _SSEParser()
+            try:
+                with self._client.stream(
+                    "GET",
+                    f"/api/v1/executions/{eid}/events",
+                    params={"level": safe_level, "after": safe_after},
+                    headers=self._auth_headers(extra),
+                    timeout=_sse_timeout(self._timeout, eff_timeout),
+                ) as resp:
+                    if not (200 <= resp.status_code < 300):
+                        resp.read()
+                        _raise_for_response(resp)
+                    for line in resp.iter_lines():
+                        if deadline is not None and time.monotonic() > deadline:
+                            raise ProvclientError(f"SSE stream for {eid} exceeded timeout_s={eff_timeout}")
+                        ev = parser.feed(line)
+                        if ev is not None:
+                            yield ev
+                    tail = parser.flush()
+                    if tail is not None:
+                        yield tail
+            except httpx.HTTPError as exc:
+                raise ProvclientError(f"SSE stream request failed: {exc}") from exc
+
+        return _iter()
 
     def get_output(
         self,
@@ -641,9 +647,13 @@ class PlatformClient:
         timeout_s: float | None = None,  # Optional overall wall-clock timeout in seconds for event streaming
     ) -> RunCompletion:  # Completed run summary, events and optional fetched artifact
         """Submit a run, stream events until ``done``, raise on failure and optionally fetch one output."""
+        safe_level = _validate_level(level)
+        eff_timeout = _validate_timeout_opt(timeout_s)
+        if fetch_artifact is not None:
+            _validate_artifact_path(fetch_artifact)
         sub = self.submit_run(payload, runtime=runtime, mode=mode)
         events: list[StreamEvent] = []
-        for ev in self.stream_events(sub.execution_id, level=level, timeout_s=timeout_s):
+        for ev in self.stream_events(sub.execution_id, level=safe_level, timeout_s=eff_timeout):
             events.append(ev)
             if on_event is not None:
                 on_event(ev)
@@ -778,7 +788,7 @@ class AsyncPlatformClient:
         resp = await self._request("GET", f"/api/v1/executions/{eid}", headers=self._auth_headers())
         return _decode_json_object(resp)
 
-    async def stream_events(
+    def stream_events(
         self,
         execution_id: str,  # Execution identifier (exec-...)
         *,
@@ -791,33 +801,39 @@ class AsyncPlatformClient:
         eid = _validate_segment(execution_id, "execution_id")
         safe_level = _validate_level(level)
         eff_timeout = _validate_timeout_opt(timeout_s)
-        deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+        safe_after = max(0, int(after))
         extra = {"Accept": "text/event-stream"}
         if last_event_id is not None:
             extra["Last-Event-ID"] = str(int(last_event_id))
-        parser = _SSEParser()
-        try:
-            async with self._client.stream(
-                "GET",
-                f"/api/v1/executions/{eid}/events",
-                params={"level": safe_level, "after": max(0, int(after))},
-                headers=self._auth_headers(extra),
-                timeout=_sse_timeout(self._timeout, eff_timeout),
-            ) as resp:
-                if not (200 <= resp.status_code < 300):
-                    await resp.aread()
-                    _raise_for_response(resp)
-                async for line in resp.aiter_lines():
-                    if deadline is not None and time.monotonic() > deadline:
-                        raise ProvclientError(f"SSE stream for {eid} exceeded timeout_s={eff_timeout}")
-                    ev = parser.feed(line)
-                    if ev is not None:
-                        yield ev
-                tail = parser.flush()
-                if tail is not None:
-                    yield tail
-        except httpx.HTTPError as exc:
-            raise ProvclientError(f"SSE stream request failed: {exc}") from exc
+
+        async def _aiter() -> AsyncIterator[StreamEvent]:
+            """Asynchronously iterate SSE frames from the validated execution stream."""
+            deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
+            parser = _SSEParser()
+            try:
+                async with self._client.stream(
+                    "GET",
+                    f"/api/v1/executions/{eid}/events",
+                    params={"level": safe_level, "after": safe_after},
+                    headers=self._auth_headers(extra),
+                    timeout=_sse_timeout(self._timeout, eff_timeout),
+                ) as resp:
+                    if not (200 <= resp.status_code < 300):
+                        await resp.aread()
+                        _raise_for_response(resp)
+                    async for line in resp.aiter_lines():
+                        if deadline is not None and time.monotonic() > deadline:
+                            raise ProvclientError(f"SSE stream for {eid} exceeded timeout_s={eff_timeout}")
+                        ev = parser.feed(line)
+                        if ev is not None:
+                            yield ev
+                    tail = parser.flush()
+                    if tail is not None:
+                        yield tail
+            except httpx.HTTPError as exc:
+                raise ProvclientError(f"SSE stream request failed: {exc}") from exc
+
+        return _aiter()
 
     async def get_output(
         self,
@@ -1005,9 +1021,13 @@ class AsyncPlatformClient:
         timeout_s: float | None = None,  # Optional overall wall-clock timeout in seconds for event streaming
     ) -> RunCompletion:  # Completed run summary, events and optional fetched artifact
         """Submit a run, stream events until ``done``, raise on failure and optionally fetch one output."""
+        safe_level = _validate_level(level)
+        eff_timeout = _validate_timeout_opt(timeout_s)
+        if fetch_artifact is not None:
+            _validate_artifact_path(fetch_artifact)
         sub = await self.submit_run(payload, runtime=runtime, mode=mode)
         events: list[StreamEvent] = []
-        async for ev in self.stream_events(sub.execution_id, level=level, timeout_s=timeout_s):
+        async for ev in self.stream_events(sub.execution_id, level=safe_level, timeout_s=eff_timeout):
             events.append(ev)
             if on_event is not None:
                 maybe_awaitable = on_event(ev)
