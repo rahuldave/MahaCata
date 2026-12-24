@@ -631,6 +631,8 @@ export interface RerunSpecResponse {
       env?: string;
       actor?: string;
       bundle_scheme?: string;
+      mode?: string;
+      profile_pin?: string;
       allow?: string[];
       [key: string]: unknown;
     };

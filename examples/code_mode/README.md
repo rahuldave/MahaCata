@@ -19,3 +19,20 @@ uv run python examples/code_mode/sql_composition.py
 ```bash
 uv run python examples/code_mode/rlm_map_reduce.py
 ```
+
+## 3. Inspect verified runs in `provui`
+
+Pass `--workspace DIR` to both scripts to write `provcat.yaml`, `users.yaml`, `evidence.db`, and committed `run://` bundles into one directory.
+
+```bash
+uv run python examples/code_mode/sql_composition.py --workspace /tmp/mahacata-code-mode-ws
+uv run python examples/code_mode/rlm_map_reduce.py --workspace /tmp/mahacata-code-mode-ws
+PROVUI_SESSION_SECRET="dev-session-secret-change-me" uv run provu serve \
+  --catalog /tmp/mahacata-code-mode-ws/provcat.yaml \
+  --evidence-db /tmp/mahacata-code-mode-ws/evidence.db \
+  --runs-root /tmp/mahacata-code-mode-ws/runs \
+  --users /tmp/mahacata-code-mode-ws/users.yaml \
+  --port 8765
+```
+
+Sign in as `operator` (`demo-ops-pass-123`) and open either run in `provui`. Tab 1 (**Overview**) shows the verified `runtime_inventory.json` summary, and Tab 2 (**Timeline & Payloads**) shows **Code Execution Turns** linked by `code_turn_id` to their `observed` SQL and `/llm/complete` calls.

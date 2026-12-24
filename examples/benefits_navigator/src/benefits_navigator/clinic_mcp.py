@@ -96,6 +96,8 @@ def make_clinic_mcp_server(
                 self._send_json(404, {"error": "not found"})
                 return
             auth = self.headers.get("Authorization", "")
+            if len(received_headers) >= 256:
+                del received_headers[:-255]
             received_headers.append({k.lower(): v for k, v in self.headers.items()})
             if not hmac.compare_digest(auth, expected_auth):
                 self._send_json(401, {"error": "missing or invalid bearer token"})
@@ -103,8 +105,12 @@ def make_clinic_mcp_server(
             if self.headers.get("Transfer-Encoding"):
                 self._send_json(501, {"error": "Transfer-Encoding not supported"})
                 return
+            cl_values = self.headers.get_all("Content-Length") or []
+            if len(cl_values) > 1:
+                self._send_json(400, {"error": "duplicate Content-Length header"})
+                return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                length = int(cl_values[0] if cl_values else "0")
             except ValueError:
                 self._send_json(400, {"error": "invalid Content-Length"})
                 return

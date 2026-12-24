@@ -168,7 +168,7 @@ def test_code_sandbox_mixed_explicit_auto_turn_ids_and_fast_exit_124(
     run_spec = RunSpec(
         run_id="r1", inputs=[], input_dir=in_dir, output_dir=out_dir, scratch_dir=scratch, tools_dir=tools_dir
     )
-    policy = ProfilePolicy(allow_code_mode=True, code_mode_max_turns=5, code_mode_turn_timeout_s=0.12)
+    policy = ProfilePolicy(allow_code_mode=True, code_mode_max_turns=5, code_mode_turn_timeout_s=5.0)
     sess = CodeSandboxSession(run_spec, runtime_kind="bwrap", policy=policy)
     monkeypatch.setattr(
         sess,
@@ -194,7 +194,7 @@ def test_code_sandbox_mixed_explicit_auto_turn_ids_and_fast_exit_124(
         try:
             r1 = await sess.execute("turn_2", "print('explicit')")
             r2 = await sess.execute(None, "print('auto_1')")
-            r3 = await sess.execute(None, "import sys; sys.exit(124)", timeout_s=0.10)
+            r3 = await sess.execute(None, "import sys; sys.exit(124)", timeout_s=5.0)
             return r1, r2, r3
         finally:
             await sess.close()

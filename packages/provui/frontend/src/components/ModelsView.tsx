@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, fetchModels, saveModel, showModel } from "../api";
 import type { ModelShowResponse, ModelsListResponse, RegistryPermissionsMatrix, RegistryRunRow } from "../types";
 import { modelUriToPath, runPath } from "../urlState";
@@ -182,6 +182,8 @@ export function ModelsView({
   const [formRawYaml, setFormRawYaml] = useState("");
   const [formMessage, setFormMessage] = useState("commit model manifest");
   const [saving, setSaving] = useState(false);
+  const listSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   useEffect(() => {
     setActiveTab(initialTab || "overview");
@@ -207,6 +209,7 @@ export function ModelsView({
   );
 
   const loadList = useCallback(async () => {
+    const seq = ++listSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -215,22 +218,28 @@ export function ModelsView({
         env: envFilter || undefined,
         q: searchQuery || undefined,
       });
+      if (listSeqRef.current !== seq) return;
       setListData(res);
     } catch (err) {
+      if (listSeqRef.current !== seq) return;
       handleApiError(err);
     } finally {
-      setLoading(false);
+      if (listSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [providerFilter, envFilter, searchQuery, handleApiError]);
 
   const loadDetail = useCallback(async () => {
     if (!modelUri) return;
+    const seq = ++detailSeqRef.current;
     setLoading(true);
     setError(null);
     setDetail(null);
     try {
       const target = versionAt ? `${modelUri}?at=${versionAt}` : modelUri;
       const res = await showModel(target);
+      if (detailSeqRef.current !== seq) return;
       setDetail(res);
       setFormUri(res.uri);
       setFormRawYaml(res.raw_yaml);
@@ -254,10 +263,13 @@ export function ModelsView({
         setFormClassMax(res.model.data_classification_max ?? "");
       }
     } catch (err) {
+      if (detailSeqRef.current !== seq) return;
       setDetail(null);
       handleApiError(err);
     } finally {
-      setLoading(false);
+      if (detailSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [modelUri, versionAt, handleApiError]);
 

@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/code/src
 
 WORKDIR /code
-COPY src/ /code/src/
+COPY --chmod=a+rX src/ /code/src/
 
 USER 1000:1000
 ENTRYPOINT ["python", "-m", "benefits_navigator.worker"]

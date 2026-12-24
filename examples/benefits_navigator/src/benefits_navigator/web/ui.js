@@ -61,6 +61,16 @@ async function loadConfig() {
   }
 }
 
+async function readResponseJson(resp) {
+  const text = await resp.text();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { detail: text.slice(0, 300) || ('HTTP ' + resp.status) };
+  }
+}
+
 async function handleLogin(event) {
   event.preventDefault();
   el('login-btn').disabled = true;
@@ -74,9 +84,9 @@ async function handleLogin(event) {
         password: el('password').value,
       }),
     });
-    const data = await resp.json();
+    const data = await readResponseJson(resp);
     if (!resp.ok) {
-      throw new Error(data.detail || 'Sign-in failed');
+      throw new Error(data.detail || ('Sign-in failed (HTTP ' + resp.status + ')'));
     }
     bearerToken = data.access_token;
     const actor = (data.principal && data.principal.actor) || el('username').value.trim();
@@ -155,7 +165,7 @@ function renderResult(res) {
   if (resMode === 'v2') {
     spec2Box.hidden = false;
     el('staged-summary').textContent =
-      'Upfront /input/ staged: ' + (out.staged_input_count || 5) + ' CSV tables (0 plan docs copied upfront).';
+      'Upfront /input/ staged: ' + (out.staged_input_count ?? 5) + ' CSV tables (0 plan docs copied upfront).';
     el('paged-plan').textContent = out.paged_plan_path
       ? 'Demand-paged plan (role="paged"): ' + out.paged_plan_path + ' (' + (out.paged_plan_uri || '') + ')'
       : 'No plan document paged.';
@@ -231,6 +241,7 @@ async function handleSubmit(event) {
   }
   busy = true;
   el('submit').disabled = true;
+  el('new-session').disabled = true;
   setStatus(
     archMode === 'v2'
       ? 'Running benefits-v2 (NodeBlobCache + provcat-ro + BrokerGateway MCP) and verifying bundle...'
@@ -257,7 +268,7 @@ async function handleSubmit(event) {
       },
       body: JSON.stringify(body),
     });
-    const data = await resp.json();
+    const data = await readResponseJson(resp);
     if (!resp.ok) {
       throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail));
     }
@@ -265,13 +276,19 @@ async function handleSubmit(event) {
     lastRunId = data.run_id;
     el('session-label').textContent = sessionId;
     renderResult(data);
-    setStatus('Completed and verified run ' + data.run_id);
+    setStatus(
+      data.verified
+        ? 'Completed and verified run ' + data.run_id
+        : 'Completed run ' + data.run_id + ' (bundle verification failed)',
+      !data.verified
+    );
     await refreshSessionHistory();
   } catch (err) {
     setStatus('Error: ' + err.message, true);
   } finally {
     busy = false;
     el('submit').disabled = false;
+    el('new-session').disabled = false;
   }
 }
 
@@ -280,9 +297,12 @@ el('mode-v2').addEventListener('click', () => setArchMode('v2'));
 el('login-form').addEventListener('submit', handleLogin);
 el('benefit-form').addEventListener('submit', handleSubmit);
 el('new-session').addEventListener('click', () => {
+  if (busy) return;
   sessionId = null;
   lastRunId = null;
   el('session-label').textContent = 'new';
+  el('result').hidden = true;
+  el('empty').hidden = false;
   refreshSessionHistory();
 });
 loadConfig();

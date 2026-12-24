@@ -42,6 +42,11 @@ export function HelpTip({ title, body, uri, docPath }: HelpTipProps) {
           e.stopPropagation();
           setOpen((v) => !v);
         }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.stopPropagation();
+          }
+        }}
         className="ml-1.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-slate-600 bg-slate-900 text-[10px] font-bold leading-none text-slate-300 transition hover:border-indigo-400 hover:bg-indigo-950 hover:text-indigo-200 focus:outline-none focus:ring-1 focus:ring-indigo-400"
       >
         ?

@@ -721,9 +721,9 @@ def noun_api_router() -> APIRouter:  # Guarded APIRouter for apps/runs, experime
                 candidate_sets.append(set(store.runs_of_experiment(_normalize_exp_uri(experiment))))
             if agent:
                 candidate_sets.append(set(store.runs_of_agent(agent)))
-            if session_id:
+            if session_id is not None:
                 candidate_sets.append(set(store.runs_of_session(_validate_session_id(session_id))))
-            if surface:
+            if surface is not None:
                 candidate_sets.append(set(store.runs_of_surface(_validate_surface(surface))))
             all_ids = store.list_runs()
             if candidate_sets:

@@ -127,7 +127,7 @@ function RunsTable({
   title: string;
   subtitle: string;
   runs: RegistryRunRow[];
-  onNavigate: (path: string) => void;
+  onNavigate: (path: string, opts?: { replace?: boolean }) => void;
 }) {
   return (
     <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 text-xs">
@@ -227,7 +227,7 @@ export function ImagesView({
         if (e) params.set("env", e);
         if (searchQuery) params.set("q", searchQuery);
         const qs = params.toString();
-        onNavigate(qs ? `/images?${qs}` : "/images");
+        onNavigate(qs ? `/images?${qs}` : "/images", next.env !== undefined ? { replace: true } : undefined);
       }
     },
     [originFilter, kindFilter, sourceKindFilter, envFilter, imageUri, searchQuery, onNavigate],
