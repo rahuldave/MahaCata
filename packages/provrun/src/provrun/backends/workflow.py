@@ -546,7 +546,13 @@ class WorkflowBackend(InProcessBackend):
             has_json_output = True
             json_output = candidate
         elif has_json_output:
-            json.dumps(json_output, allow_nan=False)
+            try:
+                json.dumps(json_output, allow_nan=False)
+            except Exception:
+                stale_json = run.output_dir / "response.json"
+                if stale_json.exists() and not stale_json.is_symlink():
+                    stale_json.unlink(missing_ok=True)
+                raise
 
         resp_txt = run.output_dir / "response.txt"
         if not resp_txt.exists():

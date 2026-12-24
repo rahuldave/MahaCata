@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hashlib
 import math
 import os
@@ -467,6 +468,16 @@ def probe_sandbox_exec(
     return SandboxExecProbeResult(ok=True, binary=binary)
 
 
+def _ready_marker_matches(ready_marker: Path, venv_python: Path, expected_sha: str) -> bool:
+    """Return True when the cached venv marker exists, is readable, and matches expected_sha."""
+    if not (ready_marker.is_file() and venv_python.exists()):
+        return False
+    try:
+        return ready_marker.read_text(encoding="utf-8").strip() == expected_sha
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def ensure_uv_venv(
     code_dir: str | Path,  # Directory holding pyproject.toml and optional uv.lock
     *,
@@ -504,7 +515,7 @@ def ensure_uv_venv(
     venv_dir = cache_dir / f"{abi}-{actual_sha}"
     ready_marker = venv_dir / ".provrun-ready"
     venv_python = venv_dir / "bin" / "python"
-    if ready_marker.is_file() and venv_python.exists():
+    if _ready_marker_matches(ready_marker, venv_python, actual_sha):
         return venv_dir
 
     uv_path = uv_bin or shutil.which("uv")
@@ -522,13 +533,22 @@ def ensure_uv_venv(
                 f"uv sync failed for {root} (exit {proc.returncode}): {(proc.stderr or proc.stdout).strip()}"
             )
         (staging_dir / ".provrun-ready").write_text(actual_sha + "\n", encoding="utf-8")
-        try:
-            staging_dir.rename(venv_dir)
-        except OSError:  # pragma: no cover - concurrent cache population race
-            if ready_marker.is_file() and venv_python.exists():
-                shutil.rmtree(staging_dir, ignore_errors=True)
-                return venv_dir
-            raise
+        lock_file = cache_dir / f".lock-{abi}-{actual_sha}"
+        with lock_file.open("a+b") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                if _ready_marker_matches(ready_marker, venv_python, actual_sha):
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                    return venv_dir
+                tombstone: Path | None = None
+                if venv_dir.exists() or venv_dir.is_symlink():
+                    tombstone = cache_dir / f".stale-{abi}-{actual_sha[:12]}-{uuid.uuid4().hex[:8]}"
+                    venv_dir.rename(tombstone)
+                staging_dir.rename(venv_dir)
+                if tombstone is not None:
+                    shutil.rmtree(tombstone, ignore_errors=True)
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
     except BaseException:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
@@ -583,11 +603,13 @@ def _python_prefix_binds(python_bin: Path) -> list[str]:
     resolved_bin = python_bin.resolve()
     _add_ro_bind(resolved_bin.parent.parent, resolved_bin.parent.parent)
     cur = python_bin
-    seen_links: set[Path] = set()
-    while cur.is_symlink() and len(seen_links) < 16:
-        if cur in seen_links:
+    seen_inodes: set[tuple[int, int]] = set()
+    while cur.is_symlink() and len(seen_inodes) < 16:
+        st = os.lstat(cur)
+        key = (st.st_dev, st.st_ino)
+        if key in seen_inodes:
             raise ProvrunError(f"symlink loop detected while resolving python binary: {cur}")
-        seen_links.add(cur)
+        seen_inodes.add(key)
         raw_target = Path(os.readlink(cur))
         nxt = raw_target if raw_target.is_absolute() else (cur.parent / raw_target)
         target_prefix = nxt.parent.parent

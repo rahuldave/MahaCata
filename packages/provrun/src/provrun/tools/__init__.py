@@ -80,7 +80,9 @@ class ToolRegistry:
         """Import each module in folder, and add the tools in its TOOLS list.
 
         A module whose name starts with _ is skipped. Raises ValueError for a
-        module with no TOOLS."""
+        missing folder or a module with no TOOLS."""
+        if not folder.is_dir():
+            raise ValueError(f"tools folder does not exist or is not a directory: {folder}")
         for path in sorted(folder.glob("*.py")):
             if path.name.startswith("_"):
                 continue

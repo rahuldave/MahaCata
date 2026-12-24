@@ -146,26 +146,33 @@ def _dry_run_preflight(
     elif code_dir is not None:
         eff_ct_dry = None
         cdir_yaml = Path(code_dir).expanduser().resolve() / "code.yaml"
-        if cdir_yaml.is_file():
-            import hashlib
+        if not cdir_yaml.is_file():
+            raise RunSettingError(f"--code-dir {code_dir!r} does not contain a code.yaml manifest")
+        import hashlib
 
-            from .code_pkg import parse_code_manifest, resolve_container_runtime
+        import yaml as _yaml
 
+        from .code_pkg import parse_code_manifest, resolve_container_runtime
+
+        try:
             raw_cbytes = cdir_yaml.read_bytes()
-            code_manifest = parse_code_manifest(
-                load_yaml(raw_cbytes.decode("utf-8")),
-                sha256=hashlib.sha256(raw_cbytes).hexdigest(),
+            raw_cdoc = load_yaml(raw_cbytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, _yaml.YAMLError, ValueError) as exc:
+            raise RunSettingError(f"invalid code.yaml in {cdir_yaml.parent}: {exc}") from exc
+        code_manifest = parse_code_manifest(
+            raw_cdoc,
+            sha256=hashlib.sha256(raw_cbytes).hexdigest(),
+        )
+        eff_runtime = _select_code_runtime(
+            code_manifest, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
+        )
+        if eff_runtime == "single_container" and code_manifest.container is not None:
+            eff_ct_dry = resolve_container_runtime(
+                code_manifest,
+                catalog=catalog,
+                mode=eff_mode,
+                image_override=container_image,
             )
-            eff_runtime = _select_code_runtime(
-                code_manifest, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode
-            )
-            if eff_runtime == "single_container" and code_manifest.container is not None:
-                eff_ct_dry = resolve_container_runtime(
-                    code_manifest,
-                    catalog=catalog,
-                    mode=eff_mode,
-                    image_override=container_image,
-                )
         if container_image is not None and eff_ct_dry is None:
             raise RunSettingError("--container-image can only be used with single_container runs")
     else:
@@ -607,9 +614,15 @@ def cmd_run(args) -> int:
         cdir_yaml = Path(args.code_dir).expanduser().resolve() / "code.yaml"
         if not cdir_yaml.is_file():
             raise RunSettingError(f"--code-dir {args.code_dir!r} does not contain a code.yaml manifest")
+        import yaml as _yaml
+
         from .code_pkg import parse_code_manifest
 
-        resolved_cm = parse_code_manifest(load_yaml(cdir_yaml.read_text(encoding="utf-8")))
+        try:
+            raw_cdoc = load_yaml(cdir_yaml.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, _yaml.YAMLError, ValueError) as exc:
+            raise RunSettingError(f"invalid code.yaml in {cdir_yaml.parent}: {exc}") from exc
+        resolved_cm = parse_code_manifest(raw_cdoc)
         resolved_rt = _select_code_runtime(resolved_cm, rf.agent.settings, explicit_runtime=eff_runtime, mode=eff_mode)
         if resolved_rt == "single_container" and resolved_cm.container is not None:
             plan_image = eff_container_image if eff_container_image is not None else resolved_cm.container.image
