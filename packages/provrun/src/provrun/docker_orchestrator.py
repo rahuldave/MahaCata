@@ -57,6 +57,7 @@ from .mcp_cli import RELAY_EXEC_BIN_NAME, stage_tools_bin
 from .orchestrator import (
     _NEVER_FORWARD_ENV_KEYS,
     _QUEUED_RECONCILE_GRACE_SECONDS,
+    PARKED_EXECUTION_STATUSES,
     TERMINAL_EXECUTION_STATUSES,
     ExecutionHandle,
     ExecutionOutcome,
@@ -2223,7 +2224,7 @@ class LocalDockerOrchestrator(Orchestrator):
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
     ) -> ExecutionHandle:  # Updated ExecutionHandle after cancellation
-        """Cancel a running container execution and stop its labeled Docker container(s)."""
+        """Cancel a running or parked container execution and stop its labeled Docker container(s)."""
         eid = self._id_of(handle_or_id)
         cur = await self.status(eid)
         if cur.status in TERMINAL_EXECUTION_STATUSES:
@@ -2246,7 +2247,14 @@ class LocalDockerOrchestrator(Orchestrator):
             if cur_after.status in TERMINAL_EXECUTION_STATUSES:
                 return cur_after
             fin = _utc_now()
-            updated, transitioned = self.store.transition_status(eid, "cancelled", finished_at=fin, error="cancelled")
+            cancel_kw: dict[str, Any] = {"finished_at": fin, "error": "cancelled"}
+            if cur_after.status in PARKED_EXECUTION_STATUSES:
+                cancel_kw["allow_from_parked"] = True
+            updated, transitioned = self.store.transition_status(eid, "cancelled", **cancel_kw)
+            if not transitioned and updated is not None and updated.status in PARKED_EXECUTION_STATUSES:
+                updated, transitioned = self.store.transition_status(
+                    eid, "cancelled", finished_at=fin, error="cancelled", allow_from_parked=True
+                )
             if transitioned and cur_after.event_log_path:
                 self.store.append_event(
                     cur_after.event_log_path,
@@ -2486,10 +2494,38 @@ class LocalDockerOrchestrator(Orchestrator):
         skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
         grace_seconds: float = _QUEUED_RECONCILE_GRACE_SECONDS,  # Startup grace window before marking missing
     ) -> list[ExecutionHandle]:  # Handles marked failed/cancelled because their container is no longer running
-        """Inspect Docker container labels, mark orphaned executions, and clean up orphan sidecars and networks."""
+        """Inspect Docker labels, fence and mark orphaned executions, and clean up sidecars and networks.
+
+        Skips `queued_for_dispatch` and mid-recovery rows, and fences each `transition_status()`
+        call with `fencing_epoch` or `require_no_lease` before stopping containers or removing
+        networks. Marks handles `cancelled` when `cancel_requested` is set, or `failed` otherwise.
+        """
         caller_skip = frozenset(skip_ids)
         skip_set = set(caller_skip) | {eid for eid, t in self._tasks.items() if not t.done()}
-        all_reconcilable = [h for h in self.store.list_reconcilable() if h.orchestrator_name == self.name]
+        all_reconcilable: list[ExecutionHandle] = []
+        lease_epochs: dict[str, int] = {}
+        no_lease_eids: set[str] = set()
+        for h in self.store.list_reconcilable():
+            if h.orchestrator_name != self.name:
+                continue
+            is_stage1_candidate = h.status == "running" or (
+                h.status == "queued" and not bool((h.metadata or {}).get("queued_for_dispatch"))
+            )
+            if not is_stage1_candidate:
+                continue
+            supports_leases = True
+            try:
+                lease = self.store.get_lease(h.execution_id)
+            except NotImplementedError:
+                lease = None
+                supports_leases = False
+            if lease is not None:
+                if lease.recovered_from_epoch != lease.fencing_epoch:
+                    continue
+                lease_epochs[h.execution_id] = lease.fencing_epoch
+            elif supports_leases:
+                no_lease_eids.add(h.execution_id)
+            all_reconcilable.append(h)
         grace_eids = {
             h.execution_id for h in all_reconcilable if self._is_within_startup_grace(h, grace_seconds=grace_seconds)
         }
@@ -2513,26 +2549,32 @@ class LocalDockerOrchestrator(Orchestrator):
         for handle in candidates:
             if handle.execution_id in live_eids:
                 continue
+            cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
+            target_status = "cancelled" if cancel_requested else "failed"
+            err_msg = "cancelled" if cancel_requested else "reconciled: container no longer running"
+            trans_kw: dict[str, Any] = {"finished_at": now, "error": err_msg}
+            if handle.execution_id in lease_epochs:
+                trans_kw["fencing_epoch"] = lease_epochs[handle.execution_id]
+            elif handle.execution_id in no_lease_eids:
+                trans_kw["require_no_lease"] = True
+            updated, did_transition = self.store.transition_status(
+                handle.execution_id,
+                target_status,
+                **trans_kw,
+            )
+            if not did_transition:
+                continue
             with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
                 await asyncio.to_thread(self._stop_containers_by_label, handle.execution_id)
             with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
                 await asyncio.to_thread(self._remove_networks_by_label, handle.execution_id)
-            cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
-            target_status = "cancelled" if cancel_requested else "failed"
-            err_msg = "cancelled" if cancel_requested else "reconciled: container no longer running"
-            updated, did_transition = self.store.transition_status(
-                handle.execution_id,
-                target_status,
-                finished_at=now,
-                error=err_msg,
-            )
-            if did_transition and handle.event_log_path:
+            if handle.event_log_path:
                 ev_type = "execution_cancelled" if cancel_requested else "execution_failed"
                 ev_doc: dict[str, Any] = {"type": ev_type, "execution_id": handle.execution_id, "ts": now}
                 if not cancel_requested:
                     ev_doc["error"] = err_msg
                 self.store.append_event(handle.event_log_path, ev_doc)
-            if did_transition and updated is not None:
+            if updated is not None:
                 transitioned.append(updated)
             self.release_leases(handle.execution_id)
         if predicate is None:

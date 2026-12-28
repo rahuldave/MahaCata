@@ -109,9 +109,9 @@ class ExecutionStatusSnapshot:
     """Narrow view of one execution returned by the control-plane reporter."""
 
     execution_id: str  # Stable orchestration execution ID
-    status: str  # queued | running | completed | failed | cancelled
+    status: str  # queued | running | waiting_human | paused | completed | failed | cancelled
     cancel_requested: bool = False  # True when an operator requested cancellation
-    fencing_epoch: int = 0  # Lease fencing epoch (0 in Stage 1)
+    fencing_epoch: int = 0  # Lease fencing epoch (0 when no worker lease exists)
     run_ids: tuple[str, ...] = ()  # Attached provevi run IDs owned by this execution
     heartbeat_at: str | None = None  # ISO-8601 UTC timestamp of latest heartbeat
 
@@ -170,8 +170,8 @@ class ExecutionReporter(ABC):
         execution_id: str,  # Execution ID to refresh
         *,
         external_ref: str | None = None,  # Optional PID or remote job reference
-    ) -> ExecutionStatusSnapshot:  # Updated snapshot; raises ExecutionFencedError if cancelled or terminal
-        """Refresh shim liveness and raise ExecutionFencedError if cancelled or terminal."""
+    ) -> ExecutionStatusSnapshot:  # Updated snapshot; raises ExecutionFencedError if rejected
+        """Refresh shim liveness and raise ExecutionFencedError if cancelled, terminal, parked, or fenced."""
 
     @abstractmethod
     def append_events(
@@ -307,7 +307,7 @@ class SqliteExecutionReporter(ExecutionReporter):
         *,
         external_ref: str | None = None,  # Optional PID or remote job reference
     ) -> ExecutionStatusSnapshot:  # Updated snapshot
-        """Refresh heartbeat_at in SQLite, raising ExecutionFencedError if cancelled or terminal."""
+        """Refresh heartbeat_at in SQLite and raise ExecutionFencedError if cancelled, terminal, parked, or fenced."""
         handle, ok, reason = self.store.heartbeat(execution_id, external_ref=external_ref)
         if handle is None:
             raise ProvrunError(f"execution {execution_id!r} not found")
@@ -320,7 +320,7 @@ class SqliteExecutionReporter(ExecutionReporter):
         execution_id: str,  # Execution ID owning the event stream
         events: Sequence[Mapping[str, Any]],  # Progress event dictionaries to append
     ) -> int:  # Count of accepted non-duplicate events
-        """Deduplicate by (execution_id, seq) and append progress events to stream.jsonl."""
+        """Deduplicate by (execution_id, fencing_epoch, seq) and append progress events to stream.jsonl."""
         if not events:
             return 0
         normalized: list[dict[str, Any]] = []
@@ -358,6 +358,8 @@ class SqliteExecutionReporter(ExecutionReporter):
             raise ProvrunError(f"execution {execution_id!r} not found")
         if reason == "terminal":
             raise ExecutionFencedError(f"execution {execution_id!r} is already terminal")
+        if reason != "ok":
+            raise ExecutionFencedError(f"cannot append events for {execution_id!r}: {reason}")
         return accepted
 
     def attach_run_id(
@@ -365,7 +367,7 @@ class SqliteExecutionReporter(ExecutionReporter):
         execution_id: str,  # Execution ID claiming run_id
         run_id: str,  # Validated provevi run_id minted by this shim
     ) -> ExecutionStatusSnapshot:  # Updated snapshot including run_id
-        """Attach run_id atomically, raising ExecutionFencedError if terminal or owned elsewhere."""
+        """Attach run_id atomically and raise ExecutionFencedError if terminal, parked, fenced, or owned elsewhere."""
         handle, ok, reason = self.store.attach_run_id_checked(execution_id, run_id)
         if handle is None:
             raise ProvrunError(f"execution {execution_id!r} not found")
