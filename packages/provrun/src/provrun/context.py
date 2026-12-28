@@ -28,7 +28,7 @@ import json
 import re
 import secrets
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -177,7 +177,7 @@ class RunContext:
     experiment_name: str = "default"  # Experiment segment in run://org/domain/env/project/experiment/run_id
     bundle_domain: str | None = None  # Optional domain override from the owning experiment URI
     bundle_env: str | None = None  # Optional env override from the owning experiment URI
-    status: str = "open"  # "open", then "completed" or "failed" once finish has run
+    status: str = "open"  # "open", then "completed", "failed" or "paused" once finish has run
     trace: dict = field(default_factory=dict)  # The trace and span IDs of the run's root span
     telemetry: Any = None  # The run's provrun.telemetry.Telemetry, when run_agent runs it
     on_text: Any = None  # Called with each piece of a streamed reply, as it comes
@@ -298,9 +298,12 @@ class RunContext:
 
     def finish(
         self,
-        error: BaseException | None = None,  # The error that failed the run; None for a run that completed
+        error: BaseException | None = None,  # The error that failed the run; None for a run that completed or paused
+        *,
+        status: str | None = None,  # Optional explicit ending status: "completed", "failed", or "paused"
+        pause_data: Mapping[str, Any] | None = None,  # Optional extra metadata attached to run_paused
     ) -> Bundle:  # Where the bundle went
-        """Write run_completed or run_failed, close the evidence, and write the bundle.
+        """Write run_completed, run_failed, or run_paused, close the evidence, and write the bundle.
 
         A run can finish once. A second finish raises RuntimeError.
         An EvidenceError from writing or closing the evidence is raised once
@@ -308,17 +311,29 @@ class RunContext:
         raises EvidenceError too."""
         if self.status != "open":
             raise RuntimeError(f"{self.run_id} has already finished")
-        self.status = "failed" if error else "completed"
+        if status is not None:
+            if status not in ("completed", "failed", "paused"):
+                raise RunSettingError(f"finish status must be 'completed', 'failed', or 'paused'; got {status!r}")
+            if error is not None and status != "failed":
+                raise RunSettingError(f"finish status {status!r} cannot be combined with error")
+            target_status = status
+        else:
+            target_status = "failed" if error else "completed"
+        self.status = target_status
         lost = None
         try:
-            if error is None:
+            if target_status == "completed":
                 self.recorder.emit("run_completed", "RunContext", refs=[self.run_uri], data=dict(self.trace))
+            elif target_status == "paused":
+                data = {**(dict(pause_data) if pause_data else {}), **self.trace}
+                self.recorder.emit("run_paused", "RunContext", refs=[self.run_uri], data=data)
             else:
+                err_msg = f"{error.__class__.__name__}: {error}" if error is not None else "run failed"
                 self.recorder.emit(
                     "run_failed",
                     "RunContext",
                     refs=[self.run_uri],
-                    data={"error": f"{error.__class__.__name__}: {error}", **self.trace},
+                    data={"error": err_msg, **self.trace},
                 )
         except EvidenceError as e:
             lost = e  # the manifest records it; close the evidence and write the bundle anyway

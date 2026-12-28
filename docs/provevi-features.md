@@ -342,7 +342,7 @@ provrun can give a live feed of a run, which a program such as a web app streams
 
 ```
 $ uv run python tours/provevi/replay.py $RUN2 names
-run_created              agent backend domain env mode org span_id trace_id
+run_created              agent attempt_index backend domain env execution_id mode org span_id trace_id
 access_requested         mode
 access_granted           decision grant_id mode policy
 context_resolved         grant_id parent_span_id span_id started_at trace_id
@@ -434,10 +434,10 @@ run-20261102T192005Z-c93d67ab completed 81c0f05189eb verifies
 
 ## Projects, apps, profiles, sessions, surfaces and evaluations
 
-Schema v9 extends `SqliteStore` and `prove` for multi-surface applications and evaluation workbenches:
+Schema v10 extends `SqliteStore` and `prove` for multi-surface applications, durable execution links and evaluation workbenches:
 
 - **Governance nouns (`prove project`, `prove app`, `prove profile`).** Register 4-segment `project://` suites, 5-segment `app://` surfaces and inheritable `profile://` governance policies, then query runs with `runs_of_project()`, `runs_of_app()` and `runs_of_profile()`.
-- **Multi-turn sessions, surfaces and demand-paged lineage.** Filter runs by interaction session (`runs_of_session()`) or access surface (`runs_of_surface()`), and trace both upfront inputs and `role="paged"` lazy reads through `runs_reading()`.
+- **Multi-turn sessions, surfaces, executions and demand-paged lineage.** Filter runs by interaction session (`runs_of_session()`), access surface (`runs_of_surface()`) or orchestrator execution (`runs_of_execution()`). Trace both upfront inputs and `role="paged"` lazy reads through `runs_reading()`. A run that ends with `run_paused` is sealed with status `paused`.
 - **Evaluations and catalog-first verification.** Record structured run or span assessments (`prove assess`), blind A/B votes (`prove pairwise`), Elo rankings (`prove elo`) and filtered leaderboards (`prove leaderboard`), and verify sealed runs directly from their committed `pinned_bundle` URI when the local run folder is absent.
 - **Model, agent and container image lineage.** Query runs by cataloged model (`runs_of_model()`), agent (`runs_of_agent_uri()`) or container image (`runs_of_image()`), and govern container runs with `ProfilePolicy` image rules (`allowed_images`, `allowed_image_registries`, `allow_external_images`, `allowed_image_sources`, `require_cataloged_images` and `image_auto_register`). See [Cataloged container images](images.md).
 

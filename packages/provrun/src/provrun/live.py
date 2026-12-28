@@ -100,7 +100,7 @@ class LiveFeed(Sink):
         """Parse one evidence JSON line and queue any live items allowed by level."""
         event = EvidenceEvent.from_line(line)
         self.run_id = self.run_id or event.run_id
-        if event.type in ("run_completed", "run_failed"):
+        if event.type in ("run_completed", "run_failed", "run_paused"):
             self.ending = _status(event)
         item = shown_at(event, self.level)
         if item is None:
@@ -219,6 +219,8 @@ def _status(ending: EvidenceEvent) -> str:
     # ends with run_failed, whose error is CancelledError.
     if ending.type == "run_completed":
         return "completed"
+    if ending.type == "run_paused":
+        return "paused"
     error = ending.data.get("error")
     return "cancelled" if isinstance(error, str) and error.startswith("CancelledError") else "failed"
 

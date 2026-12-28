@@ -290,7 +290,7 @@ for item in replay(store, run_id, level):
 
 ```
 $ uv run python tours/provevi/replay.py $RUN2 names
-run_created              agent backend domain env mode org span_id trace_id
+run_created              agent attempt_index backend domain env execution_id mode org span_id trace_id
 access_requested         mode
 access_granted           decision grant_id mode policy
 context_resolved         grant_id parent_span_id span_id started_at trace_id
@@ -306,7 +306,7 @@ run_completed            span_id trace_id
 {"n": 14, "run_id": "run-20261102T192005Z-c93d67ab", "status": "completed", "type": "done"}
 
 $ uv run python tours/provevi/replay.py $RUN2 bodies
-run_created              agent backend domain env mode org span_id spec telemetry trace_id
+run_created              agent attempt_index backend domain env execution_id mode org span_id spec telemetry trace_id
 access_requested         mode purpose
 access_granted           decision expires_at grant_id mode policy reason
 context_resolved         grant_id parent_span_id physical span_id started_at trace_id

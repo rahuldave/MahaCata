@@ -85,7 +85,7 @@ Each step of a run writes an evidence event. The steps of one run follow this or
 5. `Backend` writes `sandbox_started`, `prompt_rendered`, each `model_called` and each `tool_called`, and then `sandbox_completed`.
 6. `Stager` hashes each input again and writes `input_verified`.
 7. `Outputter` writes `output_artifact_created` for each output.
-8. `RunContext` writes `run_completed` or `run_failed`, and then commits the evidence bundle.
+8. `RunContext` writes `run_completed`, `run_failed` or `run_paused`, and then commits the evidence bundle.
 
 A step that raises an error writes `step_failed`. The PydanticAI backend also writes `trace_imported`, immediately before `sandbox_completed`. The agent can write `note_added`.
 
@@ -223,7 +223,7 @@ These parts of the earlier runtime were adapted later on MahaCata's own provenan
 - **Cartesian sweeps and `depends_on` question DAGs** live in `provrun.sweep` (`SweepSpec`, `run_sweep`, `provr sweep`). `DagRunExecutor` opens a parent coordinator run (`run_kind="dag"`), links every cell's `parent_run` to that coordinator, stores upstream edges in `depends_on_runs`, stages upstream outputs from pinned bundle URIs and keys gap-fill in `SqliteStore` on staged upstream input pins, runtime and code/image digests.
 - **Judge passes** live in `run_judge_pass()` and `JudgeExecutor` (`CodeJudge`, `RubricJudge`, `ReferenceJudge`, `AgenticJudge`, `EloJudge`), writing rows into `provevi_assessments` and `provevi_pairwise`.
 - **Offline cost, cache savings and reasoning token accounting** live in `provrun.cost`, writing `cost_usd`, `saved_cache_cost_usd`, `cached_tokens` and `reasoning_tokens` into `model_called` events without network calls.
-- **Elo ratings, composite scores, Cohen's kappa and post-seal MLflow copies** live in `provevi` (`provevi.evals`, `SqliteStore` Schema v9 and `provevi.mlflow_copy`).
+- **Elo ratings, composite scores, Cohen's kappa and post-seal MLflow copies** live in `provevi` (`provevi.evals`, `SqliteStore` Schema v10 and `provevi.mlflow_copy`).
 
 These parts of the earlier runtime stay out:
 

@@ -626,7 +626,7 @@ def build_rerun_spec(
                     "agent_path": ev.data.get("agent_path"),
                 }
             )
-        elif ev.type in ("run_completed", "run_failed", "bundle_written") and bundle_uri is None:
+        elif ev.type in ("run_completed", "run_failed", "run_paused", "bundle_written") and bundle_uri is None:
             b = ev.data.get("bundle")
             if isinstance(b, str) and "://" in b:
                 bundle_uri = b

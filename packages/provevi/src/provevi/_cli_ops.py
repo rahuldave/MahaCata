@@ -56,8 +56,11 @@ _TRACE_EVENTS = frozenset(
         "trace_imported",
         "output_artifact_created",
         "step_failed",
+        "attempt_recovered",
+        "unsafe_effect_ambiguous",
         "run_completed",
         "run_failed",
+        "run_paused",
     }
 )
 

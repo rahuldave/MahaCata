@@ -160,7 +160,7 @@ provevi writes all three through MLflow's client, `MlflowClient(tracking_uri=...
 
 ## Phase 5: experiments and agent classes
 
-**Status: built** (later migrations extended SQLite from Schema v2 through Schema v9 with projects, apps, profiles, assessments, pairwise votes, sessions, surfaces and `runs_of_image()`). [The design](provevi-design.md#experiments-agents-and-workflows) says what an experiment, an agent class and a parent run are. Decided on 2026-11-05.
+**Status: built** (later migrations extended SQLite from Schema v2 through Schema v10 with projects, apps, profiles, assessments, pairwise votes, sessions, surfaces, `execution_id`, `run_paused`, and `runs_of_image()`). [The design](provevi-design.md#experiments-agents-and-workflows) says what an experiment, an agent class and a parent run are. Decided on 2026-11-05.
 
 1. **provevi:** write the experiment file, `experiment.yaml`, and functions that write and commit it, and read it at a pin, through provcat.
 2. **provevi:** bring the store's schema to version 2. It keeps agent classes and their versions, derived from the runs, and the versions of each experiment that runs report. An earlier store's experiment rows become agent classes.

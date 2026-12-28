@@ -72,7 +72,7 @@ def _write_run(
 
 def test_v9_schema_records_and_queries_surface_chronologically(tmp_path: Path) -> None:
     """Runs sharing a surface are persisted in provevi_runs and ordered chronologically."""
-    assert SCHEMA_VERSION == 9
+    assert SCHEMA_VERSION == 10
     store = SqliteStore(tmp_path / "evidence.db", create=True)
     _write_run(store, tmp_path, "run-001", started_at="2026-12-10T01:00:00Z", surface="react_app")
     _write_run(store, tmp_path, "run-002", started_at="2026-12-10T02:00:00Z", surface="cli")

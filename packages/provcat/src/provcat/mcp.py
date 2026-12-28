@@ -56,6 +56,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AGENT_MCP_HOSTING_MODES",
     "MCP_API_VERSION",
+    "MCP_DELIVERY_SEMANTICS",
     "MCP_KINDS",
     "MCP_TRANSPORTS",
     "AgentMcpBoundContext",
@@ -73,6 +74,12 @@ __all__ = [
 ]
 
 MCP_API_VERSION: str = "provcat.mcp/v1"
+MCP_DELIVERY_SEMANTICS: tuple[str, ...] = (
+    "idempotent_with_key",
+    "connector_deduplicated",
+    "at_least_once",
+    "unsafe_to_retry",
+)
 MCP_KINDS: tuple[str, ...] = ("external_mcp", "agent_mcp", "builtin_mcp")
 MCP_TRANSPORTS: tuple[str, ...] = ("streamable_http",)
 AGENT_MCP_HOSTING_MODES: tuple[str, ...] = ("broker_gateway", "internal_service")
@@ -118,6 +125,7 @@ _POLICY_KEYS = frozenset(
         "max_response_bytes",
         "rate_limit_rpm",
         "timeout_seconds",
+        "delivery_semantics",
     }
 )
 _HOSTING_KEYS = frozenset({"mode", "url"})
@@ -220,6 +228,7 @@ class McpPolicyConfig:
     max_response_bytes: int = 262_144  # Maximum upstream response size in bytes
     rate_limit_rpm: int = 120  # Maximum calls per rolling 60-second window per run
     timeout_seconds: float = 30.0  # Upstream request timeout in seconds
+    delivery_semantics: str | None = None  # Optional retry barrier contract; omitted preserves existing digests
 
     def __post_init__(self) -> None:
         if not isinstance(self.read_only, bool):
@@ -246,13 +255,26 @@ class McpPolicyConfig:
             or self.timeout_seconds > 3600.0
         ):
             raise ConfigError("mcp.yaml policy.timeout_seconds must be a finite number in (0, 3600]")
+        if self.delivery_semantics is not None:
+            if not isinstance(self.delivery_semantics, str) or self.delivery_semantics not in MCP_DELIVERY_SEMANTICS:
+                raise ConfigError(
+                    f"mcp.yaml policy.delivery_semantics must be one of {MCP_DELIVERY_SEMANTICS} or null, "
+                    f"got {self.delivery_semantics!r}"
+                )
         object.__setattr__(self, "allowed_tools", allowed_tools)
         object.__setattr__(self, "allowed_callers", allowed_callers)
         object.__setattr__(self, "timeout_seconds", float(self.timeout_seconds))
 
+    @property
+    def effective_delivery_semantics(self) -> str:  # Effective retry barrier contract at runtime
+        """Return declared delivery_semantics, defaulting to idempotent_with_key or unsafe_to_retry."""
+        if self.delivery_semantics is not None:
+            return self.delivery_semantics
+        return "idempotent_with_key" if self.read_only else "unsafe_to_retry"
+
     def to_dict(self) -> dict[str, Any]:  # YAML-serializable policy mapping
         """Return a dictionary representation of this MCP policy."""
-        return {
+        out: dict[str, Any] = {
             "read_only": self.read_only,
             "allowed_tools": list(self.allowed_tools),
             "allowed_callers": list(self.allowed_callers),
@@ -261,6 +283,9 @@ class McpPolicyConfig:
             "rate_limit_rpm": self.rate_limit_rpm,
             "timeout_seconds": self.timeout_seconds,
         }
+        if self.delivery_semantics is not None:
+            out["delivery_semantics"] = self.delivery_semantics
+        return out
 
 
 @dataclass(frozen=True)
@@ -582,6 +607,7 @@ def parse_mcp_manifest(
             max_response_bytes=raw_pol.get("max_response_bytes", 262_144),
             rate_limit_rpm=raw_pol.get("rate_limit_rpm", 120),
             timeout_seconds=raw_pol.get("timeout_seconds", 30.0),
+            delivery_semantics=raw_pol.get("delivery_semantics"),
         )
 
     hosting_cfg: AgentMcpHosting | None = None

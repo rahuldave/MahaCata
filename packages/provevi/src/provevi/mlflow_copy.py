@@ -477,7 +477,7 @@ def _fill(
 
     trace_id, n = _write_trace(client, experiment_id, mlflow_run_id, events, record, level)
     assessed = _write_assessments(client, trace_id, record, events, level) if trace_id else 0
-    status = "FINISHED" if ending.type == "run_completed" else "FAILED"
+    status = "FINISHED" if ending.type in ("run_completed", "run_paused") else "FAILED"
     client.set_terminated(mlflow_run_id, status=status, end_time=_ns(ending.time) // 1_000_000)
     client.delete_tag(mlflow_run_id, UNFINISHED_TAG)
     return {
@@ -642,7 +642,7 @@ def _write_trace(
             _ns(ending.time),
             root_attrs,
             level,
-            error=ending.type != "run_completed",
+            error=ending.type not in ("run_completed", "run_paused"),
             span_events=loose if level == "bodies" else [],
         )
     ]

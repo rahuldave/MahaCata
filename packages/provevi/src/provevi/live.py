@@ -88,6 +88,7 @@ _NAME_KEYS = frozenset(
         "parent_run",
         "session_id",
         "surface",
+        "execution_id",
         "app_sha256",
         "project_sha256",
         "experiment_type",
@@ -142,6 +143,7 @@ def _plain_value(key: str, value: Any) -> bool:
 
 
 _CODE_EXECUTED_INT_NAME_KEYS = frozenset({"turn_index", "exit_code"})
+_DURABILITY_INT_NAME_KEYS = frozenset({"attempt_index", "fencing_epoch"})
 _CODE_EXECUTED_STR_NAME_KEYS = frozenset({"code_turn_id", "lang"})
 _CODE_EXECUTED_BOOL_NAME_KEYS = frozenset({"timed_out"})
 _CODE_EXECUTED_USAGE_NUM_KEYS = frozenset({"duration_ms", "stdout_bytes", "stderr_bytes"})
@@ -186,6 +188,9 @@ def _shown_data(event: EvidenceEvent, level: str) -> dict:
                     data[k] = v
                 elif k in _CODE_EXECUTED_USAGE_SHA_KEYS and isinstance(v, str) and _SHA256.fullmatch(v):
                     data[k] = v
+        elif k in _DURABILITY_INT_NAME_KEYS:
+            if isinstance(v, int) and not isinstance(v, bool):
+                data[k] = v
         elif k in _USAGE_KEYS:
             if level == "usage" and _number(v):
                 data[k] = v
@@ -414,9 +419,11 @@ def _items(events: list[EvidenceEvent], record: RunRecord, level: str, run_id: s
 
 
 def _status(ending: EvidenceEvent) -> str:
-    """completed, failed, or cancelled for a run that provrun cancelled, whose
+    """completed, paused, failed, or cancelled for a run that provrun cancelled, whose
     run_failed names the error CancelledError."""
     if ending.type == "run_completed":
         return "completed"
+    if ending.type == "run_paused":
+        return "paused"
     error = ending.data.get("error")
     return "cancelled" if isinstance(error, str) and error.startswith("CancelledError") else "failed"
