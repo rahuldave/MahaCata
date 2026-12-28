@@ -2,13 +2,13 @@
 
 ## Summary
 
-Stage 2 adds crash-safe durability, checkpoints for workflows and agents, and typed human-in-the-loop (HITL) waits to MahaCata. Every component runs on one machine using SQLite (`executions.db`), local epoch-prefixed NDJSON logs, and local `bwrap`, `sandbox-exec`, or Docker sandboxes alongside `provui`, `provr`, and `provclient`. It also defines narrow abstractions (`ExecutionStore`, `JournalBackend`, `ui_doc`, and `provrun_sessions`). With those abstractions, Stage 5 plugs in PostgreSQL, S3 or Azure Blob epoch logs, Entra ID drivers, and Microsoft Teams Adaptive Cards. Core `provrun` and `provevi` contracts do not change.
+Stage 2 adds crash-safe durability, checkpoints for workflows and agents, and typed human-in-the-loop (HITL) waits to MahaCata. Every component runs on one machine with SQLite (`executions.db`), local epoch-prefixed NDJSON logs, and local sandboxes (`bwrap`, `sandbox-exec`, or Docker) alongside `provui`, `provr`, and `provclient`. It also defines narrow abstractions (`ExecutionStore`, `JournalBackend`, `ui_doc`, and `provrun_sessions`). With those abstractions, Stage 5 plugs in PostgreSQL, S3 or Azure Blob epoch logs, Entra ID drivers, and Microsoft Teams Adaptive Cards. Core `provrun` and `provevi` contracts do not change.
 
 The work ships as four independent pull requests:
 
-1. **PR 2A (Split `ExecutionStore` and `JournalBackend`, fenced leases, checkpoints, effects, sessions, and Seal-on-Pause recovery).** Split relational coordination tables in `SqliteExecutionStore` from an append-only `JournalBackend` ABC (`LocalFileJournalBackend`). Turn on `PRAGMA foreign_keys=ON` and add `provrun_worker_leases` (`fencing_epoch` and `recovered_from_epoch`), thin `provrun_checkpoints` pointers, `provrun_effects`, `provrun_waits`, `provrun_wait_events`, `provrun_steer_inbox`, and `provrun_sessions`. Add `waiting_human` and `paused` execution statuses, plus `run_paused` and `execution_id` linkage in `provevi` (Schema v10). Also add `Orchestrator.park()` and `resume()`, `delivery_semantics` on `mcp.yaml`, shim epoch fencing, Seal-on-Pause recovery, and a shared conformance test suite.
+1. **PR 2A (Single ACID `ExecutionStore` with transactional outbox, fenced leases, checkpoints, effects, sessions, and Seal-on-Pause recovery).** `SqliteExecutionStore` (`executions.db`) is the single atomic commit point for live coordination state. It turns on `PRAGMA foreign_keys=ON` and adds `provrun_worker_leases` (`fencing_epoch` and `recovered_from_epoch`), thin `provrun_checkpoints` pointers, `provrun_effects`, `provrun_waits`, `provrun_wait_events`, `provrun_steer_inbox`, `provrun_sessions`, and `provrun_journal_outbox`. Committed outbox rows drain idempotently into `JournalBackend` (`LocalFileJournalBackend`) through `flush_journal_outbox()`, so no hot-path dual-write exists between SQL and disk or S3. Every park and status transition passes through one state-machine gate inside `ExecutionStore`. PR 2A also adds `waiting_human` and `paused` execution statuses, plus `run_paused` and `execution_id` linkage in `provevi` (Schema v10). Last, it adds `Orchestrator.park()` and `resume()`, `delivery_semantics` on `mcp.yaml`, shim epoch fencing, Seal-on-Pause recovery, and an exhaustive state-transition conformance suite.
 2. **PR 2B (Mixed runtime checkpoints, `WorkflowContext.step()`, `ProfilePolicy.human_in_loop`, core `hitl.py` and `ui_doc.py` validators, and HITL entry paths).** Wire per-turn checkpoints into `PydanticAIBackend` (`DeferredToolRequests` and Stage 1.5 Code Mode `/scratch/turns/` snapshots) and `provrun-worker-v1` checkpoint and pause frames. Add backwards-compatible `WorkflowContext.step()` and `async_step()` memoization over `provrun_effects`. Add `provrun/hitl.py` (built-in Pydantic models) and `provrun/ui_doc.py` (fail-closed `ui_doc` parser) before any wait writes `ui_doc`. Compile `ProfilePolicy.human_in_loop`, add `BrokerGateway` `202 waiting_human` interception and `/human/ask`, replace the Stage 1.5 `human.ask()` stub, and register HITL and recovery events in `provevi`.
-3. **PR 2C (`provui` wait API and React renderer, `provr` CLI, and `provclient` SDK).** Expose `/api/v1/waits*`, `/steer`, and `/resume` routes guarded by `@require` and resource confinement, plus numbered broadcast-and-dismiss SSE events backed by `provrun_wait_events`. PR 2C adds optional `input_schema` and `ui_doc` on `AppManifest`, the `provui` `/waits` form renderer, `provclient` wait and `waiting_human` helpers, and `provr waits`, `provr steer`, and `provr attach`.
+3. **PR 2C (`provui` wait API and React renderer, `provr` CLI, and `provclient` SDK).** Expose `/api/v1/waits*`, `/steer`, and `/resume` routes guarded by `@require` and resource confinement, plus numbered broadcast-and-dismiss SSE events backed by `provrun_wait_events`. PR 2C adds optional `input_schema` and `ui_doc` on `AppManifest` and the `provui` `/waits` form renderer. It also adds `provclient` wait and `waiting_human` helpers, plus `provr waits`, `provr steer`, and `provr attach`.
 4. **PR 2D (Local testable HITL examples, example updates, and site docs).** Add a gated Code Mode approval example (`examples/code_mode/sql_hitl_approval.py` with `profile_hitl.yaml`). Add a reviewer override flow in `examples/benefits_navigator/` (`code+pkg://` worker plus `provclient` web UI). Ship a minimal zero-React form-filling app (`examples/hitl_form_app/`) that tests `WorkflowContext.step()` and `SIGKILL` crash recovery, and update site documentation.
 
 ## 1. Motivation and local-first scope
@@ -36,46 +36,59 @@ Six capabilities stay deferred so Stage 2 remains compact and reviewable:
 Stage 2 preserves the Stage 1 and Stage 1.5 zero-credential worker boundary and adds six durability and HITL invariants:
 
 - **Sealed `provevi` runs stay immutable.** Mutable queues, worker leases, active waits, and steering rows never enter `evidence.db` or sealed `run://` bundles. Pausing or recovering seals attempt `N` (`run_paused` or `run_failed`) and opens linked attempt `N+1` with a new `run_id` sharing `execution_id` and `session_id`.
-- **No heavy append-only log in SQLite or PostgreSQL.** `ExecutionStore` holds small relational state tables and thin checkpoint URI pointers. Append-only per-execution attempt logs live behind `JournalBackend`, and MahaCata never rebuilds SQL coordination tables by replaying logs.
+- **One ACID commit point and no hot-path dual-writes.** `ExecutionStore` holds small relational state tables, thin checkpoint URI pointers, and `provrun_journal_outbox`. Every transition commits state and its coarse outbox milestone in one SQL transaction. `JournalBackend` drains committed outbox rows idempotently to disk (and later S3 or Azure Blob), and MahaCata never rebuilds SQL coordination tables by replaying logs.
 - **Fenced single-writer ownership and rotated shim tokens.** Every mutating write from a worker or shim requires the current `fencing_epoch`. A stalled worker whose lease expired receives `ExecutionFencedError` (`409 Conflict`) and cannot overwrite checkpoints, effects, or terminal status. Resuming attempt `N+1` rotates `shim_token_sha256` so attempt `N` shims cannot mutate attempt `N+1`.
 - **Unsafe effects fail closed on crash.** Any tool or workflow step with `delivery_semantics: unsafe_to_retry` that entered `started` before a worker died transitions to `ambiguous` on recovery. Automatic retry stops with `unsafe_effect_ambiguous` until an operator or reviewer intervenes.
 - **Host-only checkpoint custody and `O_NOFOLLOW` snapshot handling.** Serialized `messages` blobs live in a host-only `0o700` directory outside every sandbox mount so workers cannot tamper with LLM history before resume. Host snapshot and restore of `/scratch` and `/workspace` enforce `O_NOFOLLOW`, regular-file checks (`S_ISREG`, `st_nlink == 1`), and byte and file-count caps. They also reject tar-slip paths and escape symlinks and restore Docker `uid_differs` modes.
 - **Zero executable code in `ui_doc` and non-spoofable waits.** `ui_doc` validation runs before saving or rendering and rejects raw HTML, `<script>`, `<iframe>`, `on*` attributes, unsafe URL schemes, external images, and unknown tags. Untrusted sandbox code cannot spoof policy approvals, downgrade `required_roles` or `forbid_self_approval`, or trigger a pause without a host-committed `provrun_waits` row.
 
-## 3. Split `ExecutionStore` and `JournalBackend` architecture (PR 2A)
+## 3. Single-ACID `ExecutionStore` with outbox and archive `JournalBackend` (PR 2A)
 
-Bundling relational queries and append-only logs into one interface forces either SQL log bloat or broken global queries on object storage. Stage 2 splits them into two small ABCs in `packages/provrun/src/provrun/orchestrator.py` and a new `packages/provrun/src/provrun/journal.py`, verified by one shared conformance test suite (`packages/provrun/tests/conformance_durability.py`).
+A durable execution engine needs one atomic commit point and one state-machine gate. Writing live state to SQL and a separate log file in two steps creates dual-write crash windows. Stage 2 commits live coordination rows and coarse milestone records together in `ExecutionStore` (`packages/provrun/src/provrun/orchestrator.py`), then drains committed outbox rows idempotently into `JournalBackend` (`packages/provrun/src/provrun/journal.py`). Shared conformance suites (`packages/provrun/tests/conformance_journal.py` and `packages/provrun/tests/conformance_durability.py`) verify both interfaces across an exhaustive transition matrix.
 
 ```text
 +-------------------------------------------------------------------------------+
 | BrokerGateway + Orchestrator + bwrap / sandbox-exec / Docker Workers          |
-| (Reads/writes through ExecutionStore + JournalBackend + EvidenceStore ABCs)   |
-+-------+-------------------------------+-------------------------------+-------+
-        | (Small transactional SQL      | (Append-only epoch logs       | (Immutable audit)
-        |  state and global queries)    |  and domain_refs)             |
-        v                               v                               v
-+---------------------------+  +----------------------------+  +---------------------------+
-| ExecutionStore (SQL)      |  | JournalBackend (Pluggable) |  | provevi (EvidenceStore)   |
-|  * SqliteExecutionStore   |  |  * LocalFileJournalBackend |  |  * Seal-on-Pause Linked   |
-|    (Stage 2 local)        |  |    (Stage 2 epoch NDJSON)  |  |    run:// bundles         |
-|  * PostgresExecutionStore |  |  * ObjectStoreJournal      |  |    (Schema v10)           |
-|    (Stage 5)              |  |    (Stage 5 S3/Blob)       |  |  * SqliteStore (Stage 2)  |
-|  * leases (epoch, from)   |  |  * DevLogJournal (opt.)    |  |  * Postgres + Blob        |
-|  * checkpoints, effects,  |  +----------------------------+  +---------------------------+
-|    waits, wait_events,    |
-|    steer, sessions        |
-+---------------------------+
+| (All transitions pass through ONE ExecutionStore state-machine gate)          |
++-------+-------------------------------------------------------+---------------+
+        | (Single ACID SQL commit:                              | (Immutable audit
+        |  state + waits + effects + outbox)                    |  sealed on pause)
+        v                                                       v
++---------------------------------------+              +---------------------------+
+| ExecutionStore (Single ACID SQL)      |              | provevi (EvidenceStore)   |
+|  * SqliteExecutionStore (Stage 2)     |  idempotent  |  * Seal-on-Pause Linked   |
+|  * PostgresExecutionStore (Stage 5)   |  outbox      |    run:// bundles         |
+|  * leases (epoch, recovered_from)     |  flush       |    (Schema v10)           |
+|  * checkpoints, effects, waits,       +------------->+---------------------------+
+|    wait_events, steer, sessions       |              | JournalBackend (Archive)  |
+|  * provrun_journal_outbox             |              |  * LocalFileJournalBackend|
++---------------------------------------+              |  * ObjectStoreJournal     |
+                                                       |    (Stage 5 S3 / Blob)    |
+                                                       +---------------------------+
 ```
 
-The diagram above shows the three-way store boundary. `ExecutionStore` serves atomic queues, approval inboxes, and barrier lookups. `JournalBackend` stores per-execution epoch event batches on disk (and later on S3 or Azure Blob). `provevi` keeps sealed hash-chained evidence separate from mutable execution state.
+The diagram above shows the boundary between the three stores. `ExecutionStore` is the single transactional commit point for queues, worker leases, approval inboxes, effect barriers, and outbox rows. `JournalBackend` and host `0o700` blob directories hold only immutable payloads and idempotent archives exported from committed outbox rows. `provevi` keeps sealed hash-chained compliance evidence separate from mutable execution state.
 
-### 3.1 Data stored in `JournalBackend` and other stores
+### 3.0 PR 2A implementation split and seam invariants
 
-| Data class | Stored in `JournalBackend`? | Authoritative store | Purpose |
+PR 2A lands in six small, stacked pull requests cut along module seams. Each slice stays reviewable and never leaves a half-wired Stage 1/Stage 2 boundary:
+
+| Slice | Module boundary | Must not modify | Key invariant |
 |---|---|---|---|
-| Per-attempt orchestration milestones (step checkpoints, effect transitions, wait opened or resolved, steer consumed, recovery markers) | Yes | `JournalBackend` (epoch-scoped NDJSON in Stage 2; S3 or Azure Blob batches in Stage 5) | Replayed on crash recovery to seal attempt `N` into `provevi` and resume attempt `N+1` |
-| Session and domain links (`session_id`, `domain_refs` such as `issue://`, `code+pkg://`, `run://`) | Yes | `JournalBackend` plus `provrun_sessions` pointer in SQL | Links multi-run conversations, HITL answers, and catalog references |
-| Live coordination state (queues, worker leases, active waits, wait event sequence, effect lookup, steer inbox) | No | `ExecutionStore` (`executions.db` SQLite tables in Stage 2) | Authoritative transactional state; never rebuilt by replaying logs |
+| **PR 2A-1** | `provcat.mcp`, `provevi` Schema v10 (`run_paused`, `execution_id`), `RunContext.finish(status="paused")`, `runner.py` `attempt_index` | `executions.db`, `orchestrator.py`, `journal.py` | Immutable `provevi` bundles seal cleanly on pause and index by `execution_id`. |
+| **PR 2A-2a** | Standalone `provrun/journal.py` (`JournalBackend`, `JournalRecord`, `LocalFileJournalBackend`), `__init__.py` journal exports, `JournalBackendConformance` | `orchestrator.py`, `docker_orchestrator.py`, `provui` | Zero SQLite or orchestrator dependencies; atomic `O_NOFOLLOW`/`O_EXCL`/`0o600` batches, strict `from_dict()`, per-batch seq monotonicity, and verified `.idem-*.json` receipts. |
+| **PR 2A-2b** | Dedicated `provrun/durability_store.py` (self-validating `__post_init__` dataclasses + 8 durability tables CRUD/fencing + `flush_journal_outbox()`) wired as a mixin into `SqliteExecutionStore` | Stage 1 `reconcile()`, `cancel()`, `list_reconcilable()`, `provui` | Every record dataclass validates non-empty strings, positive non-bool ints, and finite JSON once in `__post_init__`; `_safe_wait_event_payload()` keeps authoritative keys immutable; zero Stage 1 orchestrator behavior changes. |
+| **PR 2A-2c** | Single state-machine gate in `SqliteExecutionStore` (`_park_in_tx`, `park_execution`, `prepare_resume`, `transition_status`, `claim_next_queued`, `report_execution_status`, epoch-keyed `provrun_execution_event_seqs` + atomic Stage 1 migration) plus matching guards in `http_execution_client.py`, `internal_executions_api.py`, and Stage 1 `reconcile()`/`cancel()` | Orchestrator `park()`/`resume()` runtime and crash-sealing | The state-machine gate and every Stage 1 caller that touches parked or mid-recovery rows land atomically in one PR so no half-wired seam exists. |
+| **PR 2A-3** | `Orchestrator.park()`/`resume()`, `LocalProcessOrchestrator` and `LocalDockerOrchestrator` crash-sealing and recovery, `JobSupervisor` parked states, `HttpExecutionClient` and `internal_executions_api.py` durability HTTP routes, `orchestrator_worker.py`, `sandbox_uv.py` | Already-tested store/journal core except orchestrator wiring | Epoch-fenced parked-runtime teardown, multi-run crash sealing across all `run_ids`, fail-closed SQLite/UTF-8 evidence sealing, and rotated shim tokens. |
+| **PR 2A-4** | Non-blocking polish and follow-up hardening collected from 2A-1 through 2A-3 | Core contracts | Hardening and extra edge-case coverage without blocking Stage 2B. |
+
+### 3.1 Data stored across the three stores
+
+| Data class | Committed in SQL outbox? | Authoritative store | Purpose |
+|---|---|---|---|
+| Live coordination state (queues, worker leases, active waits, wait event sequence, effect lookup, steer inbox) | No (direct SQL tables) | `ExecutionStore` (`executions.db` SQLite tables in Stage 2; PostgreSQL in Stage 5) | Single ACID source of truth; validated through one state-machine gate |
+| Coarse orchestration milestones (park, wait opened, resume, cancel) | Yes (`provrun_journal_outbox`) | `ExecutionStore` first, exported idempotently to `JournalBackend` (`flush_journal_outbox()`) | Crash-safe archive with zero dual-write races between SQL and disk or S3 |
+| Large checkpoint payloads (`messages.json`, `/scratch`, `/workspace` snapshots) | No (thin URI pointer in SQL) | Host `0o700` blob directory (Stage 2) or S3 / Azure Blob (Stage 5) | Written once by content hash before SQL records the pointer |
 | Sealed audit evidence (`events.jsonl`, `payloads/`, `manifest.json`) | No (separate chain) | `provevi` (`SqliteStore` and `FileStore` `run://` bundles) | Tamper-evident compliance proof sealed on pause or completion |
 | Ephemeral streaming UI data (token deltas, live progress ticks) | No | SSE only | Delivered live without writing per-token rows to SQL or disk |
 
@@ -85,7 +98,7 @@ Stage 2 updates `EXECUTION_STATUSES` in `packages/provrun/src/provrun/orchestrat
 
 `SqliteExecutionStore._connect()` turns on `PRAGMA foreign_keys=ON` alongside `WAL` and `busy_timeout`. Standalone `run_agent()` runs that turn on durability or HITL without an outer `Orchestrator` register a canonical `provrun_executions` row through `new_execution_id()`. They never pass a hashed `gw_exec_id` into foreign-key tables. `packages/provui/src/provui/jobs.py:_EXEC_ID_RE` aligns with `orchestrator.py` and `guard.py` (up to 128 characters), and every path join on `execution_id` (including `LocalFileJournalBackend`) keeps an explicit `".." not in execution_id` guard.
 
-`SqliteExecutionStore` adds seven small tables beside `provrun_executions` (preserving Stage 1's `provrun_execution_event_seqs` dedup table):
+`SqliteExecutionStore` adds eight small tables beside `provrun_executions` (preserving Stage 1's `provrun_execution_event_seqs` dedup table):
 
 ```sql
 -- 1. Fenced worker lease using {fencing_epoch, recovered_from_epoch}.
@@ -223,6 +236,27 @@ CREATE TABLE IF NOT EXISTS provrun_sessions (
     context_pack_uri     TEXT,
     updated_at           TEXT NOT NULL
 );
+
+-- 8. Transactional outbox committed atomically with execution state transitions.
+--    flush_journal_outbox() drains pending rows idempotently into JournalBackend.
+CREATE TABLE IF NOT EXISTS provrun_journal_outbox (
+    outbox_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    execution_id     TEXT NOT NULL REFERENCES provrun_executions(execution_id),
+    fencing_epoch    INTEGER NOT NULL DEFAULT 1,
+    seq              INTEGER NOT NULL,
+    attempt_id       TEXT NOT NULL DEFAULT '',
+    event_type       TEXT NOT NULL,
+    payload_json     TEXT NOT NULL DEFAULT '{}',
+    domain_refs_json TEXT NOT NULL DEFAULT '[]',
+    idempotency_key  TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    flushed_at       TEXT,
+    UNIQUE (execution_id, idempotency_key),
+    UNIQUE (execution_id, fencing_epoch, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_provrun_outbox_pending
+    ON provrun_journal_outbox(execution_id, outbox_id)
+    WHERE flushed_at IS NULL;
 ```
 
 ### 3.3 `JournalBackend` contract and `LocalFileJournalBackend`
@@ -271,19 +305,21 @@ class JournalBackend(ABC):
         """Read committed records after after_seq in sequence order."""
 ```
 
-`LocalFileJournalBackend` validates `execution_id`, `fencing_epoch`, and `seq` formats and opens parent directories with `O_DIRECTORY | O_NOFOLLOW`. It writes immutable epoch-scoped files at `<work_dir>/<execution_id>/journal/epoch-<fencing_epoch>/batch-<seq>.ndjson` with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`). It enforces `expected_seq` and calls `os.fsync()` on the batch file, the idempotency receipt, and the parent directory. If a crash interrupts receipt writing, an existing `batch-<seq>.ndjson` with matching content SHA-256 counts as an idempotent replay. In Stage 5, `ObjectStoreJournalBackend` writes the same epoch-prefixed gzipped batches to S3 or Azure Blob with `If-None-Match: *` and requires no changes to `ExecutionStore` or `Orchestrator`.
+`LocalFileJournalBackend` validates `execution_id`, `fencing_epoch`, and `seq` formats and opens parent directories with `O_DIRECTORY | O_NOFOLLOW` (mode `0o700` when created). Under `fcntl.flock(LOCK_EX)` on the epoch directory, it writes immutable epoch-scoped files at `<work_dir>/<execution_id>/journal/epoch-<fencing_epoch>/batch-<first_seq>.ndjson`. It stages each batch in a temp file with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`) and links it into place through `os.link()`. If `os.link` lacks `dir_fd`, it writes directly with `O_CREAT | O_EXCL | O_NOFOLLOW`. It enforces `expected_seq` and calls `os.fsync()` on the batch file, the `.idem-*.json` receipt, and the epoch directory.
+
+Receipts verify `content_sha256`, `first_seq`, and `highest_seq`. When a caller sets `idempotency_key` and a crash interrupts receipt writing, an existing `batch-<first_seq>.ndjson` with matching content SHA-256 counts as an idempotent replay. Without `idempotency_key`, an existing batch raises `ExecutionFencedError`. In Stage 5, `ObjectStoreJournalBackend` writes the same epoch-prefixed gzipped batches to S3 or Azure Blob with `If-None-Match: *` and requires no changes to `ExecutionStore` or `Orchestrator`.
 
 ### 3.4 `provevi` Schema v10 and `delivery_semantics` for Seal-on-Pause
 
 PR 2A makes three foundational runtime updates so Seal-on-Pause works end to end without breaking verification:
 
-- **`run_paused` and `execution_id` in `provevi` (Schema v10).** PR 2A adds `"run_paused"` alongside `"run_completed"` and `"run_failed"` in `ENDINGS` across `packages/provevi/src/provevi/checks.py`, `packages/provevi/src/provevi/sqlite.py` (which maps `run_paused` to `provevi_runs.status = "paused"`), `packages/provevi/src/provevi/telemetry.py`, `packages/provrun/src/provrun/context.py` (`RunContext.finish(..., status="paused")`), `packages/provrun/src/provrun/evidence.py`, `packages/provrun/src/provrun/live.py`, and `packages/provevi/src/provevi/_cli_ops.py`. It also records `execution_id` and `attempt_index` in `run_created` data and adds an indexed `execution_id` column on `provevi_runs` with a clean migration from Schema v9.
+- **`run_paused` and `execution_id` in `provevi` (Schema v10).** PR 2A adds `"run_paused"` alongside `"run_completed"` and `"run_failed"` in `ENDINGS`. It updates `packages/provevi/src/provevi/checks.py`, `packages/provevi/src/provevi/sqlite.py` (which maps `run_paused` to `provevi_runs.status = "paused"`), `packages/provevi/src/provevi/telemetry.py`, and `packages/provevi/src/provevi/_cli_ops.py`. It also updates `packages/provrun/src/provrun/context.py` (`RunContext.finish(..., status="paused")`), `packages/provrun/src/provrun/evidence.py`, and `packages/provrun/src/provrun/live.py`. It records `execution_id` and `attempt_index` in `run_created` data and adds an indexed `execution_id` column on `provevi_runs` with a clean migration from Schema v9.
 - **`McpPolicyConfig.delivery_semantics`.** PR 2A adds an optional `delivery_semantics` field under `policy:` in `packages/provcat/src/provcat/mcp.py` (`_POLICY_KEYS`). The field accepts `"idempotent_with_key"`, `"connector_deduplicated"`, `"at_least_once"`, and `"unsafe_to_retry"`. When YAML omits the field, `McpPolicyConfig.to_dict()` omits the key to preserve existing manifest digests. At runtime, omitted values default to `"idempotent_with_key"` when `read_only: true` and `"unsafe_to_retry"` when `read_only: false`.
-- **Internal shim epoch fencing and `Orchestrator.park()` / `resume()`.** PR 2A extends `Orchestrator(ABC)` with `park(execution_id, *, reason, wait_id=None)` and `resume(execution_id)`, and updates `LocalProcessOrchestrator`, `LocalDockerOrchestrator`, `orchestrator_worker.py`, and ABC test subclasses. `ExecutionReporter` (`http_execution_client.py`) and `internal_executions_api.py` pass `fencing_epoch` on mutating shim calls and return `409 ExecutionFencedError` on mismatch. Those endpoints also accept non-terminal `waiting_human` and `paused` status transitions plus internal checkpoint, effect, and wait calls.
+- **Internal shim epoch fencing and `Orchestrator.park()` / `resume()`.** PR 2A extends `Orchestrator(ABC)` with `park(execution_id, *, reason, wait_id=None)` and `resume(execution_id)`. It updates `LocalProcessOrchestrator`, `LocalDockerOrchestrator`, `orchestrator_worker.py`, and ABC test subclasses. `ExecutionReporter` (`http_execution_client.py`) and `internal_executions_api.py` pass `fencing_epoch` on mutating shim calls and return `409 ExecutionFencedError` on mismatch. Those endpoints also accept non-terminal `waiting_human` and `paused` status transitions plus internal checkpoint, effect, and wait calls.
 
 Both `LocalProcessOrchestrator` and `LocalDockerOrchestrator` implement the same Seal-on-Pause and recovery flow:
 
-1. **Normal pause (`waiting_human` or `paused`).** The host writes checkpoint blobs (`messages` in the host-only `0o700` dir, plus `/scratch/turns/` and `/workspace` snapshots with `O_NOFOLLOW` and size caps). It commits `provrun_checkpoints` fenced by `WHERE fencing_epoch = ?` and appends a `wait_opened` record to `JournalBackend`. It then seals attempt `N`'s `provevi` bundle with `run_paused`, stops any local subprocess or Docker container, and sets `provrun_executions.status = "waiting_human"` (keeping `ok = True` in `orchestrator_worker.py`).
+1. **Normal pause (`waiting_human` or `paused`).** The host writes checkpoint blobs (`messages` in the host-only `0o700` dir, plus `/scratch/turns/` and `/workspace` snapshots with `O_NOFOLLOW` and size caps). It commits `provrun_checkpoints` and a `wait_opened` row in `provrun_journal_outbox` in one SQL transaction fenced by `WHERE fencing_epoch = ?`. It then drains pending outbox rows idempotently into `JournalBackend` through `flush_journal_outbox()`. Last, it seals attempt `N`'s `provevi` bundle with `run_paused`, stops any local subprocess or Docker container, and sets `provrun_executions.status = "waiting_human"` (keeping `ok = True` in `orchestrator_worker.py`).
 2. **Crash recovery (`reconcile()`).** Reconcile skips any worker that exited cleanly into an active `provrun_waits` row (`waiting_human`). For dead workers or expired leases, `reconcile()` claims recovery with an atomic SQL CAS (`UPDATE provrun_worker_leases SET fencing_epoch = fencing_epoch + 1, ... WHERE execution_id = ? AND fencing_epoch = ?`). That update keeps `recovered_from_epoch` at the old value so concurrent reconcilers cannot race. Next, `reconcile()` scans `provrun_effects WHERE execution_id = ? AND status = 'started'` directly in SQLite alongside previous-epoch `JournalBackend` records. It transitions `unsafe_to_retry` rows to `ambiguous` and other started rows to `failed`, fenced by epoch. It then writes `observed` closing events (`tool_called` `status="interrupted"`, `attempt_recovered`, `unsafe_effect_ambiguous`) into attempt `N`, seals attempt `N` with `run_failed`, and CAS-sets `recovered_from_epoch = fencing_epoch` (`WHERE fencing_epoch = ? AND recovered_from_epoch != fencing_epoch`). If a crash interrupts recovery, the next reconciler sees `recovered_from_epoch != fencing_epoch` and finishes sealing safely.
 3. **Resume (`attempt N+1`).** Resolving an active wait or calling `Orchestrator.resume()` rotates `shim_token_sha256`, bumps `attempt_index`, and transitions `waiting_human` or `paused` back to `queued` with `metadata_json.queued_for_dispatch = 1` (so `claim_next_queued()` dispatches it). Attempt `N+1` opens a new `run_id` sharing `execution_id` and `session_id` (linked through `parent_run`) and restores the latest checkpoint blobs before continuing.
 
@@ -294,7 +330,7 @@ Both `LocalProcessOrchestrator` and `LocalDockerOrchestrator` implement the same
 Three runtime shapes execute on Stage 2 durability without OS heap serialization:
 
 - **`PydanticAIBackend` (direct, code, and hybrid modes).** When `human_in_loop` or durability is active, `Agent(...)` includes `DeferredToolRequests` in `output_type`, and `pa.run(...)` passes saved `message_history` and `deferred_tool_results` on resume. After each model and tool turn, the host serializes the message history into the host-only `0o700` blob store (`messages_sha256`, `messages_uri`). When present, it also snapshots `<scratch_dir>/turns/` (`scratch_snapshot_uri`) and the `/workspace` delta (`workspace_snapshot_uri`) and commits a fenced `provrun_checkpoints` row. Between turns, the runner drains `provrun_steer_inbox`, emits `observed` `human_steered` events in `provevi`, and injects steering messages into the next turn.
-- **`WorkflowBackend` (`WorkflowContext.step()` and `async_step()`).** Existing callers pass `step(name, args, fn)` and `async_step(name, args, coro_fn)` (`packages/provrun/src/provrun/backends/workflow.py`). PR 2B extends both signatures backwards-compatibly with optional `*, key: str | None = None, semantics: str = "idempotent_with_key"`. When `key` is set, `step()` computes `effect_key = sha256(f"{execution_id}:{key}")` and `request_sha256 = sha256(canonical_json(args))`. If `provrun_effects` holds `status == "ambiguous"` (or `status == "started"` for `unsafe_to_retry`), it fails closed with `unsafe_effect_ambiguous`. If `status == "completed"`, it verifies that `request_sha256` matches and fails closed when a caller reuses `key` with different arguments. It then reads `response_uri` with `O_NOFOLLOW`, checks `response_sha256`, and returns the cached result without calling `fn()` again.
+- **`WorkflowBackend` (`WorkflowContext.step()` and `async_step()`).** Existing callers pass `step(name, args, fn)` and `async_step(name, args, coro_fn)` (`packages/provrun/src/provrun/backends/workflow.py`). PR 2B extends both signatures backwards-compatibly with optional `*, key: str | None = None, semantics: str = "idempotent_with_key"`, routed through a small `ContextVar`-scoped `EffectInterpreter` supporting `live`, `recovery`, and `historical_replay` modes. When a caller sets `key`, `step()` computes `effect_key = sha256(f"{execution_id}:{key}")` and `request_sha256 = sha256(canonical_json(args))`. If `provrun_effects` holds `status == "ambiguous"` (or `status == "started"` for `unsafe_to_retry`), it fails closed with `unsafe_effect_ambiguous`. If `status == "completed"`, it verifies that `request_sha256` matches and fails closed when a caller reuses `key` with different arguments. It then reads `response_uri` with `O_NOFOLLOW`, checks `response_sha256`, and returns the cached result without calling `fn()` again. In `historical_replay` mode, unrecorded external effects fail closed instead of calling `fn()`.
 - **Sandboxed `code+pkg://` workers (`provrun-worker-v1`).** `TraceImporter` (`packages/provrun/src/provrun/worker_protocol.py`) extends accepted `kind` values with `"checkpoint"` and `"paused"` in the existing `{"schema": "provrun-worker-v1", "seq": <int>, "kind": ..., "data": ...}` envelope. `sandbox_uv.py`, `docker_orchestrator.py`, and `code_sandbox.py` treat exit code `75` as a clean pause only when `ExecutionStore` confirms an active `provrun_waits` row for `(execution_id, attempt_id, fencing_epoch)`. Without that row, exit `75` fails the run so untrusted code cannot spoof pauses. Inside Code Mode, a turn subprocess that exits `75` after `human.ask()` signals `CodeSandboxSession` and `CodeModeToolset`. They pass a pause signal to `PydanticAIBackend`, which checkpoints and parks the run. On resume, host staging supplies `/input/_checkpoint.json` and `/input/_wait_response.json` read-only.
 
 ### 4.2 `ProfilePolicy.human_in_loop` compilation
@@ -331,7 +367,7 @@ Any `PydanticAIBackend` tool, `WorkflowBackend` step, or Code Mode script may pa
 
 **Pure-data `ui_doc` layout specification (`ui_doc.py`):**
 
-Domain authors and agents need interactive forms and review screens that work without React code. These screens must render across `provui`, external web apps, CLI terminals, and future Microsoft Teams Adaptive Cards. To support that, `provrun_waits.ui_doc_text` and optional `AppManifest` start screens (`input_schema` and `ui_doc` in `apps:` config) accept a constrained Markdown document (`ui_doc`).
+Domain authors and agents need interactive forms and review screens that work without React code. These screens must render across `provui`, external web apps, CLI terminals, and future Microsoft Teams Adaptive Cards. To support those clients, `provrun_waits.ui_doc_text` and optional `AppManifest` start screens (`input_schema` and `ui_doc` in `apps:` config) accept a constrained Markdown document (`ui_doc`).
 
 - **Allowed Markdown.** Standard headings, paragraphs, bold, italic, code spans, bullet lists, and Markdown tables. Markdown links accept only `http://` and `https://` URLs and reject `javascript:`, `data:`, `vbscript:`, and `file:`. The parser also blocks external Markdown image embeds (`![alt](url)`) to prevent tracking beacons or SSRF.
 - **Seven allowlisted declarative tags (zero JavaScript):**
@@ -412,8 +448,8 @@ Every Stage 2 capability ships with offline, single-machine examples testable in
 
 Stage 2 lands in four PRs, each updating its own tests and docs before the next PR opens:
 
-1. **PR 2A (`ExecutionStore` + `JournalBackend` split, SQLite tables, `provevi` Schema v10, `delivery_semantics`, Seal-on-Pause, conformance tests).**
-   - Scope: `provcat/mcp.py`, `provevi/checks.py`, `provevi/sqlite.py`, `provevi/telemetry.py`, `provevi/_cli_ops.py`, `provrun/context.py`, `provrun/evidence.py`, `provrun/live.py`, `provrun/journal.py`, `provrun/orchestrator.py`, `provrun/docker_orchestrator.py`, `provrun/orchestrator_worker.py`, `provrun/http_execution_client.py`, `provui/internal_executions_api.py`, `provui/jobs.py` (`_EXEC_ID_RE`), ABC test subclasses, and `provrun/tests/conformance_durability.py`.
+1. **PR 2A (Single ACID `ExecutionStore`, transactional outbox, archive `JournalBackend`, SQLite tables, `provevi` Schema v10, `delivery_semantics`, Seal-on-Pause, conformance tests).**
+   - Scope: `provcat/mcp.py`, `provevi/checks.py`, `provevi/sqlite.py`, `provevi/telemetry.py`, `provevi/_cli_ops.py`, `provrun/context.py`, `provrun/evidence.py`, `provrun/live.py`, `provrun/journal.py`, `provrun/durability_store.py`, `provrun/orchestrator.py`, `provrun/docker_orchestrator.py`, `provrun/orchestrator_worker.py`, `provrun/http_execution_client.py`, `provui/internal_executions_api.py`, `provui/jobs.py` (`_EXEC_ID_RE`), ABC test subclasses, `provrun/tests/conformance_journal.py`, and `provrun/tests/conformance_durability.py`.
    - Verification: Conformance tests cover `SqliteExecutionStore` (`PRAGMA foreign_keys=ON`) and `LocalFileJournalBackend` (`fsync`, `O_NOFOLLOW`, crash-before-receipt idempotency), stale-epoch `409 ExecutionFencedError` rejection, and rotated `shim_token_sha256` on resume. Tests also cover concurrent double-reconcile CAS, double-crash mid-recovery (`recovered_from_epoch != fencing_epoch`), the `unsafe_to_retry` -> `ambiguous` auto-retry block, `run_paused` verification in `provevi.verify_run()`, and single-active-wait uniqueness.
 2. **PR 2B (Mixed runtime checkpoints, `WorkflowContext.step()`, `ProfilePolicy.human_in_loop`, `hitl.py` + `ui_doc.py` validators, `BrokerGateway` interception, `human.ask()`, `provevi` events).**
    - Scope: `provrun/hitl.py`, `provrun/ui_doc.py`, `provevi/profiles.py`, `provevi/live.py`, `provevi/_cli_ops.py`, `provevi/mlflow_copy.py`, `provrun/evidence.py`, `provrun/otel.py`, `provrun/mcp_gateway.py`, `provrun/mcp_cli.py`, `provrun/_tools_scripts.py`, `provrun/worker_protocol.py`, `provrun/sandbox_uv.py`, `provrun/docker_orchestrator.py`, `provrun/code_sandbox.py`, `provrun/backends/pydantic_ai.py`, `provrun/backends/workflow.py`, and `provrun/runner.py`.

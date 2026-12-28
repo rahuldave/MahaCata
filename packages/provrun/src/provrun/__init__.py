@@ -104,6 +104,7 @@ from .http_execution_client import (
     build_execution_reporter,
     read_control_token_file,
 )
+from .journal import JournalBackend, JournalRecord, LocalFileJournalBackend
 from .image_resolver import (
     DOCKER_HUB_AUTH_KEYS,
     ImageResolver,
@@ -368,6 +369,8 @@ __all__ = [
     "ImageResolver",
     "InputCheckError",
     "InputSpec",
+    "JournalBackend",
+    "JournalRecord",
     "JudgeExecutor",
     "LOCAL_SANDBOX_MODES",
     "LLM_QUERY_BIN_NAME",
@@ -380,6 +383,7 @@ __all__ = [
     "LocalDockerOrchestrator",
     "LocalEncryptedSecretsManager",
     "LocalEnvSecretsManager",
+    "LocalFileJournalBackend",
     "LocalProcessOrchestrator",
     "LocalUvRuntime",
     "MAX_GATEWAY_REQUEST_BYTES",
