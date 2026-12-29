@@ -146,7 +146,7 @@ def _make_worker_token_dependency() -> Callable[[Request], Any]:
     """Create the FastAPI dependency enforcing per-execution shim bearer tokens without cookies or CORS."""
 
     async def _enforce_worker_token(request: Request) -> None:
-        """Reject browser Origin/Cookie requests and verify the scoped per-execution Bearer token."""
+        """Reject browser Origin/Sec-Fetch/Cookie headers and bad `execution_id` values, and check the Bearer token."""
         if request.headers.get("origin") is not None:
             raise HTTPException(status_code=403, detail="cross-origin requests are not allowed on internal routes")
         if request.headers.get("cookie") is not None:
@@ -164,7 +164,7 @@ def _make_worker_token_dependency() -> Callable[[Request], Any]:
         if not sep or scheme.lower() != "bearer" or not token:
             raise HTTPException(status_code=401, detail="invalid worker bearer token")
         exec_id = str(request.path_params.get("execution_id") or "")
-        if not _EXEC_ID_RE.fullmatch(exec_id):
+        if not _EXEC_ID_RE.fullmatch(exec_id) or ".." in exec_id:
             raise HTTPException(status_code=400, detail="invalid execution_id")
         sup = getattr(request.app.state, "job_supervisor", None)
         store = sup.execution_store if sup is not None else getattr(request.app.state, "execution_store", None)

@@ -97,6 +97,7 @@ from .executors import (
 from .http_execution_client import (
     CONTROL_TOKEN_FILE_ENV,
     CONTROL_URL_ENV,
+    FENCING_EPOCH_ENV,
     ExecutionReporter,
     ExecutionStatusSnapshot,
     HttpExecutionClient,
@@ -388,6 +389,7 @@ __all__ = [
     "ExecutionReporter",
     "ExecutionStatusSnapshot",
     "ExecutionStore",
+    "FENCING_EPOCH_ENV",
     "GRANTED_BY_RESOURCE_BROKER",
     "GeminiDialect",
     "Grant",

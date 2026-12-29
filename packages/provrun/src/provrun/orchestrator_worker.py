@@ -45,8 +45,12 @@ def _open_worker_catalog(
 
 def run_worker_payload(
     payload_path: str | Path,  # Path to the JSON worker payload file written by LocalProcessOrchestrator
-) -> int:  # Process exit code (0 on success, 2 on EvidenceError, 1 on other failures)
-    """Execute one serialized single_run or dag_sweep payload in an isolated subprocess."""
+) -> int:  # Exit code (0 on success/pause, 2 on EvidenceError, 1 on other failures, 143 on cancel/fenced)
+    """Execute one serialized `single_run` or `dag_sweep` payload in an isolated subprocess.
+
+    Reports `paused` outcomes with exit code `0` and promotes them to `waiting_human`
+    when the execution snapshot has `active_wait_id` set.
+    """
     doc = json.loads(Path(payload_path).read_text(encoding="utf-8"))
     execution_id = str(doc["execution_id"])
     kind = str(doc["kind"])
@@ -87,6 +91,7 @@ def run_worker_payload(
         ev_store = open_store(payload["evidence_store"]) if payload.get("evidence_store") else None
         runs_root = Path(payload["runs_root"]) if payload.get("runs_root") else None
 
+        paused_status: str | None = None
         if kind == "single_run":
             rf = RunFile.from_dict(payload["run_file"], where="worker-run")
             optional_kw: dict[str, Any] = {}
@@ -145,8 +150,10 @@ def run_worker_payload(
             ).execute_sync()
             result_doc = outcome.to_dict()
             run_ids = _extract_run_ids(outcome)
-            ok = outcome.status == "completed"
+            is_paused = outcome.status in ("paused", "waiting_human")
+            ok = outcome.status == "completed" or is_paused
             err = None if ok else str(outcome.error or "run failed")
+            paused_status = outcome.status if is_paused else None
         elif kind == "dag_sweep":
             spec = SweepSpec.from_dict(payload["sweep_doc"], where="worker-sweep")
             worker_tool_registry = None
@@ -218,8 +225,12 @@ def run_worker_payload(
 
         if result_path is not None and not isinstance(reporter, HttpExecutionClient):
             _atomic_write_json(result_path, result_doc, mode=0o600)
-        final_status = "completed" if ok else "failed"
-        exit_code = 0 if ok else 1
+        if paused_status is not None:
+            final_status = paused_status
+            exit_code = 0
+        else:
+            final_status = "completed" if ok else "failed"
+            exit_code = 0 if ok else 1
     except Exception as exc:
         exit_code = 2 if isinstance(exc, EvidenceError) else 1
         err_msg = f"{exc.__class__.__name__}: {exc}"
@@ -259,6 +270,10 @@ def run_worker_payload(
         if isinstance(reporter, HttpExecutionClient):
             ts_kwargs["result"] = bound_result_payload(result_doc)
         try:
+            if paused_status is not None:
+                snap = reporter.get(execution_id)
+                if snap is not None and snap.active_wait_id:
+                    final_status = "waiting_human"
             reporter.transition_status(execution_id, final_status, **ts_kwargs)
         except ExecutionFencedError:
             cur_snap = None

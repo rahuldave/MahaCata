@@ -532,7 +532,7 @@ async def test_cli_and_web_executions_unified_api_and_security(tmp_path: Path, m
             assert (await client.get("/api/v1/executions?status=&kind=", headers=headers)).status_code == 200
             assert (await client.get("/api/v1/executions?status=bogus", headers=headers)).status_code == 400
             assert (await client.get("/api/v1/executions?kind=bogus", headers=headers)).status_code == 400
-            assert (await client.get("/api/v1/executions/bad-id", headers=headers)).status_code == 400
+            assert (await client.get("/api/v1/executions/bad..id", headers=headers)).status_code == 400
             assert (
                 await client.get("/api/v1/executions/exec-20260101T000000Z-00000000", headers=headers)
             ).status_code == 404
@@ -1083,7 +1083,7 @@ async def test_single_store_r2_adversarial_regressions(tmp_path: Path) -> None:
             metadata={"source": "provui", "queued_for_dispatch": True},
         )
     )
-    bad_id = "bad-exec-id-for-dir"
+    bad_id = "bad..exec-id-for-dir"
     exec_store.upsert(
         ExecutionHandle(
             execution_id=bad_id,

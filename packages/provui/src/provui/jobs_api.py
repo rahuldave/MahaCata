@@ -169,8 +169,8 @@ class RunTourPayload(BaseModel):
 
 
 def _validate_execution_id(execution_id: str) -> str:
-    """Validate that execution_id matches exec-<YYYYMMDDTHHMMSSZ>-<hex8>."""
-    if not _EXEC_ID_RE.fullmatch(execution_id):
+    """Validate that `execution_id` matches the safe execution ID pattern without traversal."""
+    if not _EXEC_ID_RE.fullmatch(execution_id) or ".." in execution_id:
         raise HTTPException(status_code=400, detail=f"invalid execution ID: {execution_id!r}")
     return execution_id
 

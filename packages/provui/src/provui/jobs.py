@@ -18,9 +18,11 @@ from collections.abc import Callable, Coroutine, Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
 
+from provrun.errors import ExecutionFencedError
 from provrun.orchestrator import (
     EXECUTION_KINDS,
     EXECUTION_STATUSES,
+    PARKED_EXECUTION_STATUSES,
     TERMINAL_EXECUTION_STATUSES,
     ExecutionHandle,
     ExecutionStore,
@@ -28,6 +30,7 @@ from provrun.orchestrator import (
     Orchestrator,
     RuntimeConfig,
     SqliteExecutionStore,
+    _is_current_attempt_epoch,
     _is_pid_alive as _orch_pid_alive,
     _utc_now,
     default_executions_db,
@@ -45,7 +48,8 @@ __all__ = [
     "execution_to_public_dict",
 ]
 
-_EXEC_ID_RE = re.compile(r"^exec-\d{8}T\d{6}Z-[0-9a-f]{8}\Z")
+_EXEC_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_AUTO_EPOCH: Any = object()
 _HIDDEN_META_TOKENS = (
     "secret",
     "token",
@@ -166,19 +170,35 @@ def _has_symlink_under(path: Path, anchor: Path) -> bool:
         cur = parent
 
 
-def _safe_execution_log_path(raw_path: str | None, roots: Iterable[Path]) -> Path | None:
-    """Validate that a log or event_log_path is a non-symlink regular file confined inside roots."""
+def _safe_execution_log_path(
+    raw_path: str | None,
+    roots: Iterable[Path],
+    *,
+    allow_missing: bool = False,
+) -> Path | None:
+    """Validate that a log or event_log_path is a non-symlink regular file confined inside roots.
+
+    When `allow_missing` is True, permits a path that does not yet exist if it contains no `..`
+    parts, does not point to an existing non-file, and resolves inside one of `roots`.
+    """
     if not raw_path or "\x00" in raw_path:
         return None
     spath = Path(raw_path)
     if spath.is_symlink():
         return None
-    try:
-        resolved = spath.resolve(strict=True)
-    except OSError:
-        return None
-    if not resolved.is_file():
-        return None
+    if allow_missing:
+        if ".." in spath.parts:
+            return None
+        resolved = spath.resolve(strict=False)
+        if resolved.exists() and not resolved.is_file():
+            return None
+    else:
+        try:
+            resolved = spath.resolve(strict=True)
+        except OSError:
+            return None
+        if not resolved.is_file():
+            return None
     for root in roots:
         r_res = Path(root).resolve()
         if not resolved.is_relative_to(r_res):
@@ -298,6 +318,60 @@ def _append_done_if_missing(
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _append_parked_event_if_missing(
+    stream_path: Path,
+    *,
+    status: str,
+    execution_id: str,
+    wait_id: str | None,
+    park_key: str,
+) -> None:
+    """Append one numbered parked frame safely (`O_NOFOLLOW`, `S_ISREG`, `flock`) if `park_key` is absent."""
+    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    if stream_path.is_symlink():
+        return
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(stream_path), flags, 0o600)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return
+    except OSError:  # pragma: no cover - fstat failure on freshly opened fd
+        os.close(fd)
+        return
+    with os.fdopen(fd, "r+", encoding="utf-8", errors="replace") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            handle.seek(0)
+            count = 0
+            for line in handle:
+                text = line.strip()
+                if not text:
+                    continue
+                count += 1
+                try:
+                    item = json.loads(text)
+                except ValueError:
+                    continue
+                if isinstance(item, dict) and item.get("park_key") == park_key:
+                    return
+            park_item: dict[str, Any] = {
+                "n": count + 1,
+                "type": status,
+                "execution_id": execution_id,
+                "wait_id": wait_id,
+                "park_key": park_key,
+            }
+            handle.seek(0, os.SEEK_END)
+            handle.write(json.dumps(park_item) + "\n")
+            handle.flush()
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 class JobSupervisor:
     """Thin web execution queue adapter backed directly by provrun ExecutionStore and Orchestrator."""
 
@@ -362,8 +436,10 @@ class JobSupervisor:
         self._lock = threading.Lock()
         self._terminal_lock = threading.Lock()
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._proc_epochs: dict[str, int | None] = {}
         self._spawning: set[str] = set()
         self._cancelling: set[str] = set()
+        self._shutting_down: set[str] = set()
         self._closing = False
 
     def get_execution(
@@ -619,7 +695,7 @@ class JobSupervisor:
 
     def _exec_dir(self, execution_id: str) -> Path:
         """Return and create the server-local working directory for one execution."""
-        if not _EXEC_ID_RE.fullmatch(execution_id):
+        if not _EXEC_ID_RE.fullmatch(execution_id) or ".." in execution_id:
             raise ProvuiError(f"invalid execution_id: {execution_id!r}")
         folder = self.work_dir / execution_id
         folder.mkdir(parents=True, exist_ok=True)
@@ -1285,6 +1361,25 @@ class JobSupervisor:
                 raise ProvuiError(
                     f"orchestrator {type(self.orchestrator).__name__} cannot spawn local workers"
                 ) from exc
+        except ExecutionFencedError:
+            cur_f = self.execution_store.get(eid)
+            if (
+                cur_f is not None
+                and bool((cur_f.metadata or {}).get("cancel_requested"))
+                and cur_f.status not in TERMINAL_EXECUTION_STATUSES
+            ):
+                trans_h, _ = self.execution_store.transition_status(
+                    eid,
+                    "cancelled",
+                    finished_at=_utc_now(),
+                    error="cancelled by user",
+                    allow_from_parked=True,
+                )
+                if trans_h is not None and trans_h.status in TERMINAL_EXECUTION_STATUSES and stream_path is not None:
+                    safe = _safe_execution_log_path(str(stream_path), self.allowed_log_roots())
+                    if safe is not None:
+                        _append_done_if_missing(safe, status=trans_h.status)
+            return False
         except Exception as exc:
             self._release_orchestrator_leases(eid)
             if stream_path is not None:
@@ -1301,69 +1396,134 @@ class JobSupervisor:
 
         cancel_requested = bool(updated is not None and (updated.metadata or {}).get("cancel_requested"))
         if not transitioned or updated is None or cancel_requested:
-            # Cancelled externally between claim and spawn: stop the worker immediately.
+            # Launch lost transition or was cancelled externally between claim and spawn: stop the worker immediately.
             self._terminate_proc(proc)
             self._release_orchestrator_leases(eid)
-            term_status = (
-                updated.status if updated is not None and updated.status in TERMINAL_EXECUTION_STATUSES else "cancelled"
-            )
-            safe = _safe_execution_log_path(str(stream_path), self.allowed_log_roots())
-            if safe is not None:
-                _append_done_if_missing(safe, status=term_status)
-            if updated is not None and updated.status not in TERMINAL_EXECUTION_STATUSES:
-                self.execution_store.transition_status(
-                    eid,
-                    "cancelled",
-                    finished_at=_utc_now(),
-                    error="cancelled by user",
-                )
+            if updated is not None and (cancel_requested or updated.status in TERMINAL_EXECUTION_STATUSES):
+                final_handle = updated
+                if updated.status not in TERMINAL_EXECUTION_STATUSES:
+                    trans_handle, _ = self.execution_store.transition_status(
+                        eid,
+                        "cancelled",
+                        finished_at=_utc_now(),
+                        error="cancelled by user",
+                        allow_from_parked=True,
+                    )
+                    if trans_handle is not None:
+                        final_handle = trans_handle
+                if final_handle.status in TERMINAL_EXECUTION_STATUSES:
+                    safe = _safe_execution_log_path(str(stream_path), self.allowed_log_roots())
+                    if safe is not None:
+                        _append_done_if_missing(safe, status=final_handle.status)
             return False
+        raw_ep = (updated.metadata or {}).get("fencing_epoch") if updated is not None else None
+        launched_epoch = raw_ep if isinstance(raw_ep, int) and not isinstance(raw_ep, bool) and raw_ep >= 1 else None
+        if launched_epoch is None:
+            try:
+                cur_lease = self.execution_store.get_lease(eid)
+            except NotImplementedError:
+                cur_lease = None
+            if cur_lease is not None:
+                launched_epoch = cur_lease.fencing_epoch
         self._procs[eid] = proc
+        self._proc_epochs[eid] = launched_epoch
         watcher = threading.Thread(
             target=self._watch_process,
             args=(eid, proc, stream_path),
+            kwargs={"attempt_epoch": launched_epoch},
             daemon=True,
             name=f"provui-exec-{eid}",
         )
         watcher.start()
         return True
 
-    def _watch_process(self, execution_id: str, proc: subprocess.Popen[bytes], stream_path: Path) -> None:
-        """Wait for a worker subprocess to exit, revoke leases, finalize unrecorded crashes and dispatch next."""
+    def _watch_process(
+        self,
+        execution_id: str,
+        proc: subprocess.Popen[bytes],
+        stream_path: Path,
+        *,
+        attempt_epoch: Any = _AUTO_EPOCH,
+    ) -> None:
+        """Wait for a worker subprocess to exit, preserve parked rows, fence stale epochs, and dispatch next."""
+        supports_leases = True
+        if attempt_epoch is _AUTO_EPOCH:
+            try:
+                cur_l = self.execution_store.get_lease(execution_id)
+            except NotImplementedError:
+                cur_l = None
+                supports_leases = False
+            eff_epoch: int | None = cur_l.fencing_epoch if cur_l is not None else None
+        else:
+            eff_epoch = attempt_epoch
+            if eff_epoch is None:
+                try:
+                    self.execution_store.get_lease(execution_id)
+                except NotImplementedError:
+                    supports_leases = False
         exit_code = proc.wait()
-        self._release_orchestrator_leases(execution_id)
+        with self._lock:
+            cur_proc = self._procs.get(execution_id)
+            owns_epoch = _is_current_attempt_epoch(self.execution_store, execution_id, eff_epoch)
+            owns_proc = (cur_proc is proc or cur_proc is None) and owns_epoch
+            if owns_proc:
+                self._release_orchestrator_leases(execution_id)
         try:
+            if not owns_proc:
+                return
             with self._lock:
-                was_cancelled = execution_id in self._cancelling
+                user_cancelled = execution_id in self._cancelling
+                is_shutdown = execution_id in self._shutting_down
             cur_h = self.execution_store.get(execution_id)
             if cur_h is not None and (cur_h.metadata or {}).get("cancel_requested"):
-                was_cancelled = True
-            if was_cancelled:
+                user_cancelled = True
+            if not user_cancelled and cur_h is not None and cur_h.status in PARKED_EXECUTION_STATUSES:
+                # Worker parked cleanly into waiting_human or paused; leave status parked and emit no done event.
+                return
+            if user_cancelled:
                 final_status = "cancelled"
                 err: str | None = "cancelled by user"
+            elif is_shutdown:
+                final_status = "cancelled"
+                err = "server shutting down"
             elif exit_code == 0:
                 final_status = "completed"
                 err = None
             else:
                 final_status = "failed"
                 err = f"worker exited with code {exit_code}"
+            ep_kw: dict[str, Any] = {}
+            if eff_epoch is not None:
+                ep_kw["fencing_epoch"] = eff_epoch
+            elif supports_leases:
+                ep_kw["require_no_lease"] = True
+            if user_cancelled:
+                ep_kw["allow_from_parked"] = True
             with self._terminal_lock:
-                updated, _ = self.execution_store.transition_status(
+                updated, transitioned = self.execution_store.transition_status(
                     execution_id,
                     final_status,
                     finished_at=_utc_now(),
                     exit_code=exit_code,
                     error=err,
                     respect_cancel_requested=True,
+                    **ep_kw,
                 )
-                if updated is not None:
+                if (
+                    updated is not None
+                    and updated.status in TERMINAL_EXECUTION_STATUSES
+                    and (transitioned or _is_current_attempt_epoch(self.execution_store, execution_id, eff_epoch))
+                ):
                     rid = None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
                     _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
         finally:
             with self._lock:
-                self._procs.pop(execution_id, None)
-                self._cancelling.discard(execution_id)
-        self.dispatch()
+                if self._procs.get(execution_id) is proc:
+                    self._procs.pop(execution_id, None)
+                    self._proc_epochs.pop(execution_id, None)
+                    self._cancelling.discard(execution_id)
+                    self._shutting_down.discard(execution_id)
+            self.dispatch()
 
     def _terminate_proc(self, proc: Any) -> None:
         """Terminate a supervised worker handle whether backed by a local Popen pid or custom handle."""
@@ -1414,6 +1574,7 @@ class JobSupervisor:
                     "cancelled",
                     finished_at=_utc_now(),
                     error="cancelled by user",
+                    allow_from_parked=True,
                 )
                 done_handle = updated or cur
                 done_rid = (
@@ -1421,7 +1582,7 @@ class JobSupervisor:
                     if done_handle.kind == "judge_pass"
                     else (done_handle.run_ids[0] if done_handle.run_ids else None)
                 )
-                if done_handle.event_log_path:
+                if done_handle.status in TERMINAL_EXECUTION_STATUSES and done_handle.event_log_path:
                     safe = _safe_execution_log_path(done_handle.event_log_path, self.allowed_log_roots())
                     if safe is not None:
                         _append_done_if_missing(safe, status=done_handle.status, run_id=done_rid)
@@ -1487,7 +1648,11 @@ class JobSupervisor:
             updated = await LocalDockerOrchestrator(self.execution_store).cancel(execution_id)
         else:
             updated = await self.orchestrator.cancel(execution_id)
-        if cur.event_log_path and (cur.metadata or {}).get("source") == "provui":
+        if (
+            updated.status in TERMINAL_EXECUTION_STATUSES
+            and cur.event_log_path
+            and (cur.metadata or {}).get("source") == "provui"
+        ):
             safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
             if safe is not None:
                 done_rid = None if cur.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
@@ -1496,24 +1661,45 @@ class JobSupervisor:
         return updated
 
     def shutdown(self) -> None:
-        """Stop dispatching new executions and terminate active child workers owned by this supervisor."""
+        """Stop dispatching new executions, terminate active workers, and keep parked and stale-epoch rows."""
         with self._lock:
             self._closing = True
-            active = list(self._procs.items())
-            for eid, _ in active:
-                self._cancelling.add(eid)
-        for eid, proc in active:
+            active = [(eid, proc, self._proc_epochs.get(eid)) for eid, proc in self._procs.items()]
+            for eid, _, _ in active:
+                self._shutting_down.add(eid)
+        for eid, proc, proc_epoch in active:
             self._terminate_proc(proc)
+            supports_leases = True
+            if proc_epoch is None:
+                try:
+                    self.execution_store.get_lease(eid)
+                except NotImplementedError:
+                    supports_leases = False
+            if not _is_current_attempt_epoch(self.execution_store, eid, proc_epoch):
+                continue
             self._release_orchestrator_leases(eid)
-            cur = self.execution_store.get(eid)
-            if cur is not None and cur.event_log_path:
-                safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
-                if safe is not None:
-                    done_rid = None if cur.kind == "judge_pass" else (cur.run_ids[0] if cur.run_ids else None)
-                    _append_done_if_missing(safe, status="cancelled", run_id=done_rid)
-            self.execution_store.transition_status(
-                eid,
-                "cancelled",
-                finished_at=_utc_now(),
-                error="server shutting down",
-            )
+            ep_kw: dict[str, Any] = {}
+            if proc_epoch is not None:
+                ep_kw["fencing_epoch"] = proc_epoch
+            elif supports_leases:
+                ep_kw["require_no_lease"] = True
+            with self._terminal_lock:
+                updated, transitioned = self.execution_store.transition_status(
+                    eid,
+                    "cancelled",
+                    finished_at=_utc_now(),
+                    error="server shutting down",
+                    **ep_kw,
+                )
+                if (
+                    updated is not None
+                    and updated.status in TERMINAL_EXECUTION_STATUSES
+                    and updated.event_log_path
+                    and (transitioned or _is_current_attempt_epoch(self.execution_store, eid, proc_epoch))
+                ):
+                    safe = _safe_execution_log_path(updated.event_log_path, self.allowed_log_roots())
+                    if safe is not None:
+                        done_rid = (
+                            None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
+                        )
+                        _append_done_if_missing(safe, status=updated.status, run_id=done_rid)

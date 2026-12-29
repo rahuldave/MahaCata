@@ -2716,6 +2716,7 @@ _NEVER_FORWARD_ENV_KEYS: frozenset[str] = frozenset(
         "PROVRUN_CONTROL_TOKEN",
         "PROVRUN_CONTROL_TOKEN_FILE",
         "PROVRUN_CONTROL_URL",
+        "PROVRUN_FENCING_EPOCH",
         "AZURE_CLIENT_SECRET",
     }
 )
@@ -2762,6 +2763,27 @@ def build_worker_env(
 
 
 _build_worker_env = build_worker_env
+
+
+def _is_current_attempt_epoch(
+    store: ExecutionStore,
+    execution_id: str,
+    attempt_epoch: int | None,
+) -> bool:
+    """Return True when `attempt_epoch` still owns the active non-recovering worker lease.
+
+    Treats `NotImplementedError` from legacy stores without leases as True, and requires
+    no active lease when `attempt_epoch` is None.
+    """
+    try:
+        cur_lease = store.get_lease(execution_id)
+    except NotImplementedError:
+        return True
+    if attempt_epoch is None:
+        return cur_lease is None
+    return cur_lease is None or (
+        cur_lease.fencing_epoch == attempt_epoch and cur_lease.recovered_from_epoch == attempt_epoch
+    )
 
 
 class Orchestrator(ABC):

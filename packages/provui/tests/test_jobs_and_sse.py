@@ -929,7 +929,7 @@ def test_phase3_end_to_end_runs_tours_sse_diff_and_cancel(tmp_path: Path, monkey
                     ).status_code == 200
                     assert (await client.get("/api/v1/executions?status=bad", headers=headers)).status_code == 400
                     assert (await client.get("/api/v1/executions?kind=bad", headers=headers)).status_code == 400
-                    assert (await client.get("/api/v1/executions/bad-id", headers=headers)).status_code == 400
+                    assert (await client.get("/api/v1/executions/bad..id", headers=headers)).status_code == 400
                     assert (await client.get(f"/api/v1/executions/{missing_eid}", headers=headers)).status_code == 404
                     assert (
                         await client.delete(f"/api/v1/executions/{missing_eid}", headers=headers)
