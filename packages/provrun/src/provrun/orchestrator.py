@@ -25,7 +25,7 @@ import sys
 import tempfile
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -53,9 +53,15 @@ from .durability_store import (
     WaitEventRecord,
     WaitRecord,
     WorkerLease,
+    _dumps_finite_json,
+    _require_finite_lease_seconds,
+    _require_non_empty_str,
+    _safe_wait_event_payload,
+    _utc_after,
+    _validate_exec_id,
     flush_journal_outbox,
 )
-from .errors import ProvrunError, RunSettingError
+from .errors import ExecutionFencedError, ProvrunError, RunSettingError
 from .secrets import SecretLease, SecretsManager, default_secrets_manager
 from .spec import RunSettings
 
@@ -112,7 +118,15 @@ def _atomic_write_json(path: Path, doc: Any, *, mode: int = 0o600) -> None:
 
 
 EXECUTION_KINDS: tuple[str, ...] = ("single_run", "dag_sweep", "judge_pass", "mlflow_copy", "tour")
-EXECUTION_STATUSES: tuple[str, ...] = ("queued", "running", "completed", "failed", "cancelled")
+EXECUTION_STATUSES: tuple[str, ...] = (
+    "queued",
+    "running",
+    "waiting_human",
+    "paused",
+    "completed",
+    "failed",
+    "cancelled",
+)
 EXECUTION_TOPOLOGIES: tuple[str, ...] = ("in_process", "subprocess", "single_container", "compose", "remote")
 
 _SAFE_BASE_ENV_KEYS: tuple[str, ...] = (
@@ -192,6 +206,19 @@ _MIN_EXIT_CODE = -(1 << 31)
 _MAX_EXIT_CODE = (1 << 31) - 1
 _QUEUED_RECONCILE_GRACE_SECONDS = 5.0
 _UNSET: Any = object()
+_PROTECTED_EXECUTION_METADATA_KEYS = frozenset(
+    {
+        "active_wait_id",
+        "parked_at",
+        "fencing_epoch",
+        "attempt_id",
+        "attempt_index",
+        "recovered_from_epoch",
+        "cancel_requested",
+        "recoverable",
+        "queued_for_dispatch",
+    }
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS provrun_executions (
@@ -218,9 +245,10 @@ CREATE TABLE IF NOT EXISTS provrun_executions (
 CREATE INDEX IF NOT EXISTS idx_provrun_executions_status ON provrun_executions(status, updated_at DESC);
 CREATE TABLE IF NOT EXISTS provrun_execution_event_seqs (
     execution_id TEXT NOT NULL,
+    fencing_epoch INTEGER NOT NULL DEFAULT 0,
     seq INTEGER NOT NULL,
     created_at TEXT NOT NULL,
-    PRIMARY KEY (execution_id, seq)
+    PRIMARY KEY (execution_id, fencing_epoch, seq)
 );
 """
 
@@ -331,7 +359,7 @@ class ExecutionHandle:
     kind: str  # "single_run" | "dag_sweep" | "judge_pass"
     orchestrator_name: str  # Driver name, e.g. "local_process"
     topology: str  # Execution topology, e.g. "in_process" or "subprocess"
-    status: str = "queued"  # queued | running | completed | failed | cancelled
+    status: str = "queued"  # queued | running | waiting_human | paused | completed | failed | cancelled
     run_ids: tuple[str, ...] = ()  # Associated provevi run IDs (root, coordinator or child runs)
     external_ref: str | None = None  # Local PID ("pid:123"), container ID or remote job UID
     requested_by: str = ""  # Actor who submitted the execution
@@ -419,8 +447,8 @@ class ExecutionStore(ABC):
         self,
         *,
         limit: int = 500,  # Maximum non-terminal rows returned for crash reconciliation
-    ) -> list[ExecutionHandle]:  # Running rows and non-dispatch-queued rows ordered most-recent first
-        """List running rows plus stale queued rows eligible for crash reconciliation."""
+    ) -> list[ExecutionHandle]:  # Running, stale queued, or mid-recovery rows ordered most-recent first
+        """List running rows, stale queued rows, and executions with unfinished prior-epoch recovery."""
 
     @abstractmethod
     def count_running(
@@ -461,7 +489,11 @@ class ExecutionStore(ABC):
         orchestrator_name: str,  # Orchestrator name owning the bounded queue
         max_concurrent: int,  # Maximum concurrent running rows allowed for this orchestrator
     ) -> ExecutionHandle | None:  # Claimed ExecutionHandle transitioned to running, or None
-        """Atomically claim the oldest queued dispatchable execution when running count < max_concurrent."""
+        """Atomically claim the oldest dispatchable queued execution when running count < max_concurrent.
+
+        Excludes rows with `cancel_requested`, unfinished prior-epoch recovery, active waits,
+        `ambiguous` effects, or `started` `unsafe_to_retry` effects.
+        """
 
     @abstractmethod
     def transition_status(
@@ -481,8 +513,16 @@ class ExecutionStore(ABC):
         metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
         expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
         allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+        allow_from_parked: bool = False,  # When False, refuses to leave waiting_human or paused rows
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
+        allow_recovering: bool = False,  # When True, allows transitions while prior-epoch recovery is active
+        require_no_lease: bool = False,  # When True, refuses transition if a worker lease now exists
     ) -> tuple[ExecutionHandle | None, bool]:  # (ExecutionHandle or None, True if row was updated)
-        """Atomically update status and report whether a state transition occurred."""
+        """Atomically update status and report whether a state transition occurred.
+
+        Rejects direct moves into `waiting_human` or `paused`. To leave a parked row,
+        pass `allow_from_parked=True` with target `failed` or `cancelled`.
+        """
 
     def update_status(
         self,
@@ -501,8 +541,21 @@ class ExecutionStore(ABC):
         metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
         expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
         allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+        allow_from_parked: bool = False,  # When False, refuses to leave waiting_human or paused rows
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
+        allow_recovering: bool = False,  # When True, allows transitions while prior-epoch recovery is active
+        require_no_lease: bool = False,  # When True, refuses transition if a worker lease now exists
     ) -> ExecutionHandle | None:  # Updated ExecutionHandle or None when execution_id is unknown
-        """Atomically update status and optional fields via transition_status."""
+        """Atomically update status and optional fields through `transition_status`."""
+        extra_kw: dict[str, Any] = {}
+        if allow_from_parked:
+            extra_kw["allow_from_parked"] = True
+        if fencing_epoch is not None:
+            extra_kw["fencing_epoch"] = fencing_epoch
+        if allow_recovering:
+            extra_kw["allow_recovering"] = True
+        if require_no_lease:
+            extra_kw["require_no_lease"] = True
         updated, _ = self.transition_status(
             execution_id,
             status,
@@ -518,6 +571,7 @@ class ExecutionStore(ABC):
             metadata=metadata,
             expected_status=expected_status,
             allow_from_terminal=allow_from_terminal,
+            **extra_kw,
         )
         return updated
 
@@ -791,6 +845,39 @@ class ExecutionStore(ABC):
         """Mark committed journal outbox rows as exported to the archive `JournalBackend`."""
         raise NotImplementedError(f"{type(self).__name__} does not implement mark_outbox_flushed")
 
+    def prepare_resume(
+        self,
+        execution_id: str,  # Parked or crash-recovered execution ID to resume
+        *,
+        worker_node_id: str = "local",  # Node identifier recording the resumed attempt lease
+        lease_seconds: float = 60.0,  # Lease TTL in seconds
+    ) -> tuple[ExecutionHandle, WorkerLease, str]:  # (queued handle, new lease, fresh raw shim token)
+        """Atomically rotate `shim_token_sha256`, bump epoch and attempt, and requeue for resume.
+
+        Accepts parked rows (`waiting_human` or `paused`) or `failed` rows with `recoverable` set.
+        Rejects `cancel_requested`, active waits, `ambiguous` or `started` `unsafe_to_retry`
+        effects, and unfinished prior-epoch recovery. Starts at epoch and attempt `2` when no
+        lease row exists, clears pause metadata, records `parent_run_id` from `run_ids[-1]`, sets
+        `queued_for_dispatch=1`, and enqueues `execution_resumed` in `provrun_journal_outbox`.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement prepare_resume")
+
+    def park_execution(
+        self,
+        execution_id: str,  # Active execution ID to park
+        *,
+        target_status: str | None = None,  # Optional explicit parked status ("waiting_human" or "paused")
+        reason: str = "",  # Human-readable pause or wait reason
+        metadata: Mapping[str, Any] | None = None,  # Metadata keys merged into handle.metadata
+        active_wait_id: str | None = None,  # Optional explicit active wait_id
+        run_ids: Sequence[str] | None = None,  # Optional child run_ids attached atomically during park
+        exit_code: int | None = None,  # Optional clean pause exit code
+        result: Any = _UNSET,  # Optional structured pause result payload
+        fencing_epoch: int | None = None,  # Optional lease epoch checked atomically
+    ) -> tuple[ExecutionHandle, WorkerLease | None, bool]:  # (handle, active_lease_or_None, transitioned)
+        """Atomically park `execution_id` while verifying waits, effects, and lifecycle state."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement park_execution")
+
 
 class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
     """Store mutable `ExecutionHandle` state and durability tables in a sibling SQLite `executions.db`."""
@@ -822,6 +909,41 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
                     "CREATE INDEX IF NOT EXISTS idx_provrun_executions_shim_token "
                     "ON provrun_executions(shim_token_sha256)"
                 )
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    seq_cols = {
+                        r[1] for r in conn.execute("PRAGMA table_info(provrun_execution_event_seqs)").fetchall()
+                    }
+                    if seq_cols and "fencing_epoch" not in seq_cols:
+                        conn.execute(
+                            """
+                            CREATE TABLE provrun_execution_event_seqs_v2 (
+                                execution_id  TEXT NOT NULL,
+                                fencing_epoch INTEGER NOT NULL DEFAULT 0,
+                                seq           INTEGER NOT NULL,
+                                created_at    TEXT NOT NULL,
+                                PRIMARY KEY (execution_id, fencing_epoch, seq)
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO provrun_execution_event_seqs_v2 (
+                                execution_id, fencing_epoch, seq, created_at
+                            )
+                            SELECT execution_id, 0, seq, created_at FROM provrun_execution_event_seqs
+                            """
+                        )
+                        conn.execute("DROP TABLE provrun_execution_event_seqs")
+                        conn.execute(
+                            "ALTER TABLE provrun_execution_event_seqs_v2 RENAME TO provrun_execution_event_seqs"
+                        )
+                    conn.execute("COMMIT")
+                except BaseException:  # pragma: no cover - schema migration rollback guard
+                    if conn.in_transaction:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                    raise
 
     def storage_dir(self) -> Path | None:  # Parent directory of executions.db
         """Return the local directory containing executions.db."""
@@ -845,6 +967,19 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
+
+    @contextlib.contextmanager
+    def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
+        """Open a SQLite connection in a `BEGIN IMMEDIATE` transaction and roll back on error."""
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                raise
 
     @staticmethod
     def _row_to_handle(row: sqlite3.Row) -> ExecutionHandle:
@@ -997,17 +1132,19 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
         self,
         *,
         limit: int = 500,  # Maximum non-terminal rows returned for crash reconciliation
-    ) -> list[ExecutionHandle]:  # Running rows and non-dispatch-queued rows ordered most-recent first
-        """List running rows plus stale queued rows that are not waiting on bounded queue dispatch."""
+    ) -> list[ExecutionHandle]:  # Running, stale queued, or mid-recovery rows ordered most-recent first
+        """List running rows, stale queued rows, and executions with unfinished prior-epoch recovery."""
         if not self._create and not self.path.is_file():
             return []
         with contextlib.closing(self._connect(readonly=not self._create)) as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM provrun_executions
-                WHERE status = 'running'
-                   OR (status = 'queued' AND COALESCE(json_extract(metadata_json, '$.queued_for_dispatch'), 0) = 0)
-                ORDER BY updated_at DESC LIMIT ?
+                SELECT e.* FROM provrun_executions e
+                LEFT JOIN provrun_worker_leases l ON l.execution_id = e.execution_id
+                WHERE e.status = 'running'
+                   OR (e.status = 'queued' AND COALESCE(json_extract(e.metadata_json, '$.queued_for_dispatch'), 0) = 0)
+                   OR (l.execution_id IS NOT NULL AND l.recovered_from_epoch != l.fencing_epoch)
+                ORDER BY e.updated_at DESC LIMIT ?
                 """,
                 (max(1, int(limit)),),
             ).fetchall()
@@ -1130,7 +1267,11 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
         orchestrator_name: str,  # Orchestrator name owning the bounded queue
         max_concurrent: int,  # Maximum concurrent running rows allowed for this orchestrator
     ) -> ExecutionHandle | None:  # Claimed ExecutionHandle transitioned to running, or None
-        """Atomically claim the oldest queued dispatchable execution when running count < max_concurrent."""
+        """Atomically claim the oldest dispatchable queued execution when running count < max_concurrent.
+
+        Excludes rows with `cancel_requested`, unfinished prior-epoch recovery, active waits,
+        `ambiguous` effects, or `started` `unsafe_to_retry` effects.
+        """
         now = _utc_now()
         with contextlib.closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1144,11 +1285,28 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
                     return None
                 row = conn.execute(
                     """
-                    SELECT * FROM provrun_executions
-                    WHERE status = 'queued'
-                      AND orchestrator_name = ?
-                      AND COALESCE(json_extract(metadata_json, '$.queued_for_dispatch'), 0) = 1
-                    ORDER BY started_at ASC, rowid ASC
+                    SELECT e.* FROM provrun_executions e
+                    WHERE e.status = 'queued'
+                      AND e.orchestrator_name = ?
+                      AND COALESCE(json_extract(e.metadata_json, '$.queued_for_dispatch'), 0) = 1
+                      AND COALESCE(json_extract(e.metadata_json, '$.cancel_requested'), 0) = 0
+                      AND NOT EXISTS (
+                          SELECT 1 FROM provrun_worker_leases l
+                          WHERE l.execution_id = e.execution_id AND l.recovered_from_epoch != l.fencing_epoch
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM provrun_waits w
+                          WHERE w.execution_id = e.execution_id AND w.status = 'active'
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM provrun_effects eff
+                          WHERE eff.execution_id = e.execution_id
+                            AND (
+                                eff.status = 'ambiguous'
+                                OR (eff.semantics = 'unsafe_to_retry' AND eff.status = 'started')
+                            )
+                      )
+                    ORDER BY e.started_at ASC, e.rowid ASC
                     LIMIT 1
                     """,
                     (orchestrator_name,),
@@ -1188,124 +1346,214 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
         metadata: Mapping[str, Any] | None = None,  # Optional metadata keys to merge
         expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
         allow_from_terminal: bool = False,  # When False, refuses to overwrite an already terminal row
+        allow_from_parked: bool = False,  # When False, refuses to leave waiting_human or paused rows
         respect_cancel_requested: bool = False,  # When True, atomically force cancelled if cancel_requested is set
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
+        allow_recovering: bool = False,  # When True, allows transitions while prior-epoch recovery is active
+        require_no_lease: bool = False,  # When True, refuses transition if a worker lease now exists
     ) -> tuple[ExecutionHandle | None, bool]:  # (ExecutionHandle or None, True if row was updated)
-        """Atomically update status inside BEGIN IMMEDIATE and report whether a transition occurred."""
+        """Atomically update status inside `BEGIN IMMEDIATE` and enforce Stage 2 state-machine invariants.
+
+        Rejects passing both `fencing_epoch` and `require_no_lease`, rejects direct transitions into
+        parked states, and leaves parked states only for `failed` or `cancelled` when
+        `allow_from_parked=True`. Blocks `completed` when an active wait, `ambiguous` effect,
+        `started` `unsafe_to_retry` effect, or unfinished recovery exists. Merges and deduplicates
+        `run_ids`, cancels active waits on `failed` or `cancelled`, and enqueues
+        `execution_cancelled` in `provrun_journal_outbox` on `cancelled` when a lease row exists.
+        """
         if status not in EXECUTION_STATUSES:
             raise RunSettingError(f"invalid execution status {status!r}")
+        if fencing_epoch is not None and require_no_lease:
+            raise RunSettingError("cannot pass both fencing_epoch and require_no_lease")
         now = _utc_now()
-        with contextlib.closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
-                    (execution_id,),
-                ).fetchone()
-                if row is None:
-                    conn.execute("ROLLBACK")
-                    return None, False
-                cur = self._row_to_handle(row)
-                if expected_status is not None:
-                    allowed = {expected_status} if isinstance(expected_status, str) else set(expected_status)
-                    if cur.status not in allowed:
-                        conn.execute("COMMIT")
-                        return cur, False
-                if not allow_from_terminal and cur.status in TERMINAL_EXECUTION_STATUSES:
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None, False
+            cur = self._row_to_handle(row)
+            if fencing_epoch is not None:
+                epoch_ok, _ = self._check_lease_epoch(
+                    conn,
+                    execution_id,
+                    fencing_epoch,
+                    allow_recovering=allow_recovering,
+                )
+                if not epoch_ok:
                     conn.execute("COMMIT")
                     return cur, False
-                eff_status = status
-                eff_error = error
-                if (
-                    respect_cancel_requested
-                    and bool((cur.metadata or {}).get("cancel_requested"))
-                    and eff_status != "cancelled"
-                ):
-                    eff_status = "cancelled"
-                    eff_error = "cancelled by user"
-                merged_meta = dict(cur.metadata)
-                if metadata:
-                    merged_meta.update(metadata)
-                new_result = cur.result if result is _UNSET else result
-                updated = ExecutionHandle(
-                    execution_id=cur.execution_id,
-                    kind=cur.kind,
-                    orchestrator_name=cur.orchestrator_name,
-                    topology=cur.topology,
-                    status=eff_status,
-                    run_ids=tuple(run_ids) if run_ids is not None else cur.run_ids,
-                    external_ref=external_ref if external_ref is not None else cur.external_ref,
-                    requested_by=cur.requested_by,
-                    event_log_path=event_log_path if event_log_path is not None else cur.event_log_path,
-                    log_path=log_path if log_path is not None else cur.log_path,
-                    started_at=started_at if started_at is not None else cur.started_at,
-                    finished_at=finished_at if finished_at is not None else cur.finished_at,
-                    heartbeat_at=cur.heartbeat_at,
-                    exit_code=exit_code if exit_code is not None else cur.exit_code,
-                    result=new_result,
-                    error=eff_error if eff_error is not None else cur.error,
-                    metadata=merged_meta,
-                )
-                conn.execute(
-                    """
-                    UPDATE provrun_executions
-                    SET status = ?, run_ids_json = ?, external_ref = ?, event_log_path = ?,
-                        log_path = ?, started_at = ?, finished_at = ?, exit_code = ?,
-                        result_json = ?, error = ?, metadata_json = ?, updated_at = ?
-                    WHERE execution_id = ?
-                    """,
-                    (
-                        updated.status,
-                        json.dumps(list(updated.run_ids)),
-                        updated.external_ref,
-                        updated.event_log_path,
-                        updated.log_path,
-                        updated.started_at,
-                        updated.finished_at,
-                        updated.exit_code,
-                        json.dumps(updated.result) if updated.result is not None else None,
-                        updated.error,
-                        json.dumps(dict(updated.metadata)),
-                        now,
-                        execution_id,
-                    ),
-                )
+            elif require_no_lease:
+                lease_exists = conn.execute(
+                    "SELECT 1 FROM provrun_worker_leases WHERE execution_id = ? LIMIT 1",
+                    (execution_id,),
+                ).fetchone()
+                if lease_exists is not None:
+                    conn.execute("COMMIT")
+                    return cur, False
+            elif not allow_recovering:
+                rec_row = conn.execute(
+                    "SELECT fencing_epoch, recovered_from_epoch FROM provrun_worker_leases WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if rec_row is not None and int(rec_row["recovered_from_epoch"]) != int(rec_row["fencing_epoch"]):
+                    conn.execute("COMMIT")
+                    return cur, False
+            if expected_status is not None:
+                allowed = {expected_status} if isinstance(expected_status, str) else set(expected_status)
+                if cur.status not in allowed:
+                    conn.execute("COMMIT")
+                    return cur, False
+            if status in PARKED_EXECUTION_STATUSES:
                 conn.execute("COMMIT")
-                return updated, True
-            except BaseException:  # pragma: no cover - sqlite rollback guard
-                conn.execute("ROLLBACK")
-                raise
+                return cur, False
+            if not allow_from_terminal and cur.status in TERMINAL_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return cur, False
+            eff_status = status
+            eff_error = error
+            eff_finished = finished_at
+            merged_meta = dict(cur.metadata)
+            if metadata:
+                merged_meta.update(metadata)
+            if (
+                respect_cancel_requested
+                and bool((cur.metadata or {}).get("cancel_requested"))
+                and eff_status != "cancelled"
+            ):
+                eff_status = "cancelled"
+                eff_error = "cancelled by user"
+                eff_finished = eff_finished or now
+                merged_meta["recoverable"] = False
+            if cur.status in PARKED_EXECUTION_STATUSES and (
+                not allow_from_parked or eff_status not in ("failed", "cancelled")
+            ):
+                conn.execute("COMMIT")
+                return cur, False
+            if eff_status == "completed" and self._blocking_completion_reason(conn, execution_id) is not None:
+                conn.execute("COMMIT")
+                return cur, False
+            if eff_status in ("cancelled", "failed"):
+                merged_meta.pop("active_wait_id", None)
+            merged_run_ids = tuple(dict.fromkeys((*cur.run_ids, *run_ids))) if run_ids is not None else cur.run_ids
+            new_result = cur.result if result is _UNSET else result
+            updated = ExecutionHandle(
+                execution_id=cur.execution_id,
+                kind=cur.kind,
+                orchestrator_name=cur.orchestrator_name,
+                topology=cur.topology,
+                status=eff_status,
+                run_ids=merged_run_ids,
+                external_ref=external_ref if external_ref is not None else cur.external_ref,
+                requested_by=cur.requested_by,
+                event_log_path=event_log_path if event_log_path is not None else cur.event_log_path,
+                log_path=log_path if log_path is not None else cur.log_path,
+                started_at=started_at if started_at is not None else cur.started_at,
+                finished_at=eff_finished if eff_finished is not None else cur.finished_at,
+                heartbeat_at=cur.heartbeat_at,
+                exit_code=exit_code if exit_code is not None else cur.exit_code,
+                result=new_result,
+                error=eff_error if eff_error is not None else cur.error,
+                metadata=merged_meta,
+            )
+            conn.execute(
+                """
+                UPDATE provrun_executions
+                SET status = ?, run_ids_json = ?, external_ref = ?, event_log_path = ?,
+                    log_path = ?, started_at = ?, finished_at = ?, exit_code = ?,
+                    result_json = ?, error = ?, metadata_json = ?, updated_at = ?
+                WHERE execution_id = ?
+                """,
+                (
+                    updated.status,
+                    json.dumps(list(updated.run_ids)),
+                    updated.external_ref,
+                    updated.event_log_path,
+                    updated.log_path,
+                    updated.started_at,
+                    updated.finished_at,
+                    updated.exit_code,
+                    json.dumps(updated.result) if updated.result is not None else None,
+                    updated.error,
+                    json.dumps(dict(updated.metadata)),
+                    now,
+                    execution_id,
+                ),
+            )
+            if updated.status in ("cancelled", "failed"):
+                self._cancel_active_waits_in_tx(conn, execution_id, now=now, reason=f"execution_{updated.status}")
+            if updated.status == "cancelled":
+                lease_row = conn.execute(
+                    "SELECT fencing_epoch, attempt_id FROM provrun_worker_leases WHERE execution_id = ?",
+                    (execution_id,),
+                ).fetchone()
+                if lease_row is not None:
+                    self._enqueue_outbox_in_tx(
+                        conn,
+                        execution_id=execution_id,
+                        fencing_epoch=int(lease_row["fencing_epoch"]),
+                        attempt_id=str(lease_row["attempt_id"]),
+                        event_type="execution_cancelled",
+                        payload={"reason": updated.error or "cancelled"},
+                        idempotency_key=f"cancel-{execution_id}-epoch-{int(lease_row['fencing_epoch'])}",
+                        created_at=now,
+                    )
+            conn.execute("COMMIT")
+            return updated, True
 
     def mint_worker_token(
         self,
         execution_id: str,  # Execution ID to bind a freshly minted per-execution shim token to
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
     ) -> str:  # Raw 256-bit URL-safe token; only its SHA-256 digest is persisted in SQLite
-        """Mint and store a SHA-256 hashed per-execution shim token for control-plane reporting."""
+        """Mint and store a SHA-256 hashed shim token.
+
+        Fences minting against terminal, parked, recovering, or stale-epoch rows.
+        """
         token = secrets.token_urlsafe(32)
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
         now = _utc_now()
-        with contextlib.closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT status FROM provrun_executions WHERE execution_id = ?",
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT status FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                raise ProvrunError(f"execution {execution_id!r} not found")
+            if row["status"] in TERMINAL_EXECUTION_STATUSES:
+                conn.execute("ROLLBACK")
+                raise ProvrunError(f"cannot mint worker token for terminal execution {execution_id!r}")
+            if row["status"] in PARKED_EXECUTION_STATUSES:
+                conn.execute("ROLLBACK")
+                raise ExecutionFencedError(f"cannot mint worker token for parked execution {execution_id!r}")
+            if fencing_epoch is not None:
+                epoch_ok, _ = self._check_lease_epoch(conn, execution_id, fencing_epoch)
+                if not epoch_ok:
+                    conn.execute("ROLLBACK")
+                    raise ExecutionFencedError(
+                        f"cannot mint worker token for execution {execution_id!r} "
+                        f"at stale fencing_epoch {fencing_epoch}"
+                    )
+            else:
+                rec_row = conn.execute(
+                    "SELECT fencing_epoch, recovered_from_epoch FROM provrun_worker_leases WHERE execution_id = ?",
                     (execution_id,),
                 ).fetchone()
-                if row is None:
+                if rec_row is not None and int(rec_row["recovered_from_epoch"]) != int(rec_row["fencing_epoch"]):
                     conn.execute("ROLLBACK")
-                    raise ProvrunError(f"execution {execution_id!r} not found")
-                if row["status"] in TERMINAL_EXECUTION_STATUSES:
-                    conn.execute("ROLLBACK")
-                    raise ProvrunError(f"cannot mint worker token for terminal execution {execution_id!r}")
-                conn.execute(
-                    "UPDATE provrun_executions SET shim_token_sha256 = ?, updated_at = ? WHERE execution_id = ?",
-                    (token_hash, now, execution_id),
-                )
-                conn.execute("COMMIT")
-                return token
-            except BaseException:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
-                raise
+                    raise ExecutionFencedError(
+                        f"cannot mint worker token for execution {execution_id!r} while recovery is in progress"
+                    )
+            conn.execute(
+                "UPDATE provrun_executions SET shim_token_sha256 = ?, updated_at = ? WHERE execution_id = ?",
+                (token_hash, now, execution_id),
+            )
+            conn.execute("COMMIT")
+            return token
 
     def authenticate_worker_token(
         self,
@@ -1348,112 +1596,193 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
         """Return True when token is valid for execution_id."""
         return self.authenticate_worker_token(execution_id, token) == "ok"
 
+    @staticmethod
+    def _blocking_completion_reason(conn: sqlite3.Connection, execution_id: str) -> str | None:
+        """Return a rejection reason if an active wait, blocking effect, or unfinished recovery prevents completion."""
+        wait_row = conn.execute(
+            "SELECT 1 FROM provrun_waits WHERE execution_id = ? AND status = 'active' LIMIT 1",
+            (execution_id,),
+        ).fetchone()
+        if wait_row is not None:
+            return "active_wait"
+        eff_row = conn.execute(
+            """
+            SELECT 1 FROM provrun_effects
+            WHERE execution_id = ?
+              AND (status = 'ambiguous' OR (semantics = 'unsafe_to_retry' AND status = 'started'))
+            LIMIT 1
+            """,
+            (execution_id,),
+        ).fetchone()
+        if eff_row is not None:
+            return "blocking_unsafe_effect"
+        rec_row = conn.execute(
+            "SELECT 1 FROM provrun_worker_leases "
+            "WHERE execution_id = ? AND recovered_from_epoch != fencing_epoch LIMIT 1",
+            (execution_id,),
+        ).fetchone()
+        if rec_row is not None:
+            return "recovering"
+        return None
+
+    def _cancel_active_waits_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        execution_id: str,
+        *,
+        now: str,
+        reason: str = "execution_cancelled",
+    ) -> None:
+        """Cancel active `provrun_waits` rows for `execution_id` and emit `wait_resolved` in the open transaction."""
+        active_rows = conn.execute(
+            "SELECT * FROM provrun_waits WHERE execution_id = ? AND status = 'active'",
+            (execution_id,),
+        ).fetchall()
+        for wrow in active_rows:
+            wid = str(wrow["wait_id"])
+            conn.execute(
+                """
+                UPDATE provrun_waits
+                SET status = 'cancelled', decision = ?, response_json = '{}',
+                    resolved_by_principal_id = 'system:orchestrator',
+                    resolved_by_actor = 'orchestrator', resolved_at = ?
+                WHERE wait_id = ? AND status = 'active'
+                """,
+                (reason, now, wid),
+            )
+            updated_w = conn.execute("SELECT * FROM provrun_waits WHERE wait_id = ?", (wid,)).fetchone()
+            if updated_w is not None:
+                summary = _safe_wait_event_payload(self._row_to_wait(updated_w))
+                conn.execute(
+                    """
+                    INSERT INTO provrun_wait_events (wait_id, execution_id, event_type, payload_json, created_at)
+                    VALUES (?, ?, 'wait_resolved', ?, ?)
+                    """,
+                    (wid, execution_id, _dumps_finite_json(summary, name="event_payload"), now),
+                )
+
     def heartbeat(
         self,
         execution_id: str,  # Execution ID whose liveness timestamp should be refreshed
         *,
         external_ref: str | None = None,  # Optional updated remote job reference (host pid: changes require opt-in)
         allow_host_pid_update: bool = False,  # When True (host-trusted callers only), allow updating host pid: refs
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
+        lease_seconds: float = 60.0,  # Lease renewal TTL in seconds (applied when fencing_epoch is provided)
     ) -> tuple[ExecutionHandle | None, bool, str]:  # (handle_or_None, accepted, reason)
-        """Atomically refresh heartbeat_at unless execution is missing, terminal, or cancel_requested."""
+        """Atomically refresh `heartbeat_at` unless execution is missing, terminal, parked, cancelling, or fenced."""
+        if fencing_epoch is not None:
+            _require_finite_lease_seconds(lease_seconds)
         now = _utc_now()
-        with contextlib.closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
-                    (execution_id,),
-                ).fetchone()
-                if row is None:
-                    conn.execute("ROLLBACK")
-                    return None, False, "not_found"
-                cur = self._row_to_handle(row)
-                if cur.status in TERMINAL_EXECUTION_STATUSES:
-                    conn.execute("COMMIT")
-                    return cur, False, "terminal"
-                if bool((cur.metadata or {}).get("cancel_requested")):
-                    conn.execute("COMMIT")
-                    return cur, False, "cancel_requested"
-                cand_ext = (
-                    external_ref.strip() if isinstance(external_ref, str) and external_ref.strip() else cur.external_ref
-                )
-                if (
-                    cand_ext != cur.external_ref
-                    and not allow_host_pid_update
-                    and (cur.external_ref is not None or _pid_from_ref(cand_ext) is not None)
-                ):
-                    new_ext = cur.external_ref
-                else:
-                    new_ext = cand_ext
-                merged_meta = dict(cur.metadata)
-                if new_ext != cur.external_ref:
-                    new_pid = _pid_from_ref(new_ext)
-                    new_ticks = _pid_start_ticks(new_pid) if (new_pid is not None and allow_host_pid_update) else None
-                    if new_ticks is not None:
-                        merged_meta["pid_start_ticks"] = new_ticks
-                    else:
-                        merged_meta.pop("pid_start_ticks", None)
-                conn.execute(
-                    "UPDATE provrun_executions SET heartbeat_at = ?, external_ref = ?, metadata_json = ?, "
-                    "updated_at = ? WHERE execution_id = ?",
-                    (now, new_ext, json.dumps(merged_meta, default=str), now, execution_id),
-                )
-                conn.execute("COMMIT")
-                updated = ExecutionHandle(
-                    **{**cur.__dict__, "heartbeat_at": now, "external_ref": new_ext, "metadata": merged_meta}
-                )
-                return updated, True, "ok"
-            except BaseException:  # pragma: no cover - sqlite rollback guard
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
                 conn.execute("ROLLBACK")
-                raise
+                return None, False, "not_found"
+            cur = self._row_to_handle(row)
+            if cur.status in TERMINAL_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return cur, False, "terminal"
+            if cur.status in PARKED_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return cur, False, "parked"
+            if bool((cur.metadata or {}).get("cancel_requested")):
+                conn.execute("COMMIT")
+                return cur, False, "cancel_requested"
+            epoch_ok, _ = self._check_lease_epoch(conn, execution_id, fencing_epoch)
+            if not epoch_ok:
+                conn.execute("COMMIT")
+                return cur, False, "fenced_epoch_mismatch"
+            cand_ext = (
+                external_ref.strip() if isinstance(external_ref, str) and external_ref.strip() else cur.external_ref
+            )
+            if (
+                cand_ext != cur.external_ref
+                and not allow_host_pid_update
+                and (cur.external_ref is not None or _pid_from_ref(cand_ext) is not None)
+            ):
+                new_ext = cur.external_ref
+            else:
+                new_ext = cand_ext
+            merged_meta = dict(cur.metadata)
+            if new_ext != cur.external_ref:
+                new_pid = _pid_from_ref(new_ext)
+                new_ticks = _pid_start_ticks(new_pid) if (new_pid is not None and allow_host_pid_update) else None
+                if new_ticks is not None:
+                    merged_meta["pid_start_ticks"] = new_ticks
+                else:
+                    merged_meta.pop("pid_start_ticks", None)
+            conn.execute(
+                "UPDATE provrun_executions SET heartbeat_at = ?, external_ref = ?, metadata_json = ?, "
+                "updated_at = ? WHERE execution_id = ?",
+                (now, new_ext, json.dumps(merged_meta, default=str), now, execution_id),
+            )
+            if fencing_epoch is not None:
+                conn.execute(
+                    "UPDATE provrun_worker_leases SET heartbeat_at = ?, lease_expires_at = ? "
+                    "WHERE execution_id = ? AND fencing_epoch = ?",
+                    (now, _utc_after(lease_seconds), execution_id, fencing_epoch),
+                )
+            conn.execute("COMMIT")
+            updated = ExecutionHandle(
+                **{**cur.__dict__, "heartbeat_at": now, "external_ref": new_ext, "metadata": merged_meta}
+            )
+            return updated, True, "ok"
 
     def attach_run_id_checked(
         self,
         execution_id: str,  # Execution ID claiming ownership of run_id
         run_id: str,  # Validated provevi run_id minted by this execution shim
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
     ) -> tuple[ExecutionHandle | None, bool, str]:  # (handle_or_None, attached_or_already_owned, reason)
-        """Validate run_id format, reject terminal rows and cross-execution collisions, and attach atomically."""
+        """Validate `run_id`, reject terminal, parked, or fenced rows and collisions, and attach atomically."""
         if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id):
             raise RunSettingError(f"invalid run_id {run_id!r}")
         now = _utc_now()
-        with contextlib.closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
-                    (execution_id,),
-                ).fetchone()
-                if row is None:
-                    conn.execute("ROLLBACK")
-                    return None, False, "not_found"
-                cur = self._row_to_handle(row)
-                if cur.status in TERMINAL_EXECUTION_STATUSES:
-                    conn.execute("COMMIT")
-                    return cur, False, "terminal"
-                owner = conn.execute(
-                    """
-                    SELECT execution_id FROM provrun_executions
-                    WHERE execution_id != ?
-                      AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
-                    LIMIT 1
-                    """,
-                    (execution_id, run_id),
-                ).fetchone()
-                if owner is not None:
-                    conn.execute("COMMIT")
-                    return cur, False, "run_id_owned_by_other_execution"
-                rids = list(cur.run_ids)
-                if run_id not in rids:
-                    rids.append(run_id)
-                    conn.execute(
-                        "UPDATE provrun_executions SET run_ids_json = ?, updated_at = ? WHERE execution_id = ?",
-                        (json.dumps(rids), now, execution_id),
-                    )
-                conn.execute("COMMIT")
-                return ExecutionHandle(**{**cur.__dict__, "run_ids": tuple(rids)}), True, "ok"
-            except BaseException:  # pragma: no cover - sqlite rollback guard
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
                 conn.execute("ROLLBACK")
-                raise
+                return None, False, "not_found"
+            cur = self._row_to_handle(row)
+            if cur.status in TERMINAL_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return cur, False, "terminal"
+            if cur.status in PARKED_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return cur, False, "parked"
+            epoch_ok, _ = self._check_lease_epoch(conn, execution_id, fencing_epoch)
+            if not epoch_ok:
+                conn.execute("COMMIT")
+                return cur, False, "fenced_epoch_mismatch"
+            owner = conn.execute(
+                """
+                SELECT execution_id FROM provrun_executions
+                WHERE execution_id != ?
+                  AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
+                LIMIT 1
+                """,
+                (execution_id, run_id),
+            ).fetchone()
+            if owner is not None:
+                conn.execute("COMMIT")
+                return cur, False, "run_id_owned_by_other_execution"
+            rids = list(cur.run_ids)
+            if run_id not in rids:
+                rids.append(run_id)
+                conn.execute(
+                    "UPDATE provrun_executions SET run_ids_json = ?, updated_at = ? WHERE execution_id = ?",
+                    (json.dumps(rids), now, execution_id),
+                )
+            conn.execute("COMMIT")
+            return ExecutionHandle(**{**cur.__dict__, "run_ids": tuple(rids)}), True, "ok"
 
     def append_events_batch(
         self,
@@ -1461,65 +1790,252 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
         events: Sequence[Mapping[str, Any]],  # Bounded sequence of event dicts (optional integer seq)
         *,
         event_log_path: str | Path | None = None,  # Optional override path; defaults to handle.event_log_path
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
     ) -> tuple[int, int, str]:  # (accepted_count, deduped_count, reason)
-        """Atomically deduplicate events by (execution_id, seq) and append new lines to stream.jsonl."""
+        """Atomically deduplicate events by `(execution_id, fencing_epoch, seq)` and append lines.
+
+        Uses the active lease's `fencing_epoch`, or `0` when no worker lease row exists.
+        """
         now = _utc_now()
-        with contextlib.closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT status, event_log_path FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return 0, 0, "not_found"
+            if row["status"] in TERMINAL_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return 0, 0, "terminal"
+            if row["status"] in PARKED_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return 0, 0, "parked"
+            epoch_ok, active_epoch = self._check_lease_epoch(conn, execution_id, fencing_epoch)
+            if not epoch_ok:
+                conn.execute("COMMIT")
+                return 0, 0, "fenced_epoch_mismatch"
+            raw_path = event_log_path if event_log_path is not None else row["event_log_path"]
+            target_path = Path(raw_path) if raw_path else None
+            lines_to_write: list[str] = []
+            accepted = 0
+            deduped = 0
+            for item in events:
+                if not isinstance(item, Mapping):
+                    raise RunSettingError("each execution event must be a mapping")
+                stream_seq_val = item.get("stream_seq")
+                dedup_seq = stream_seq_val if stream_seq_val is not None else item.get("seq")
+                if dedup_seq is not None:
+                    if (
+                        isinstance(dedup_seq, bool)
+                        or not isinstance(dedup_seq, int)
+                        or dedup_seq < 0
+                        or dedup_seq > _MAX_SQLITE_INT
+                    ):
+                        raise RunSettingError(
+                            f"event seq must be an integer in [0, {_MAX_SQLITE_INT}], got {dedup_seq!r}"
+                        )
+                    cur_ins = conn.execute(
+                        "INSERT OR IGNORE INTO provrun_execution_event_seqs"
+                        "(execution_id, fencing_epoch, seq, created_at) "
+                        "VALUES (?, ?, ?, ?)",
+                        (execution_id, active_epoch, dedup_seq, now),
+                    )
+                    if cur_ins.rowcount == 0:
+                        deduped += 1
+                        continue
+                record = {"time": now, **dict(item)}
+                try:
+                    serialized = json.dumps(record, sort_keys=True, allow_nan=False)
+                except (TypeError, ValueError) as exc:
+                    raise RunSettingError(f"event payload must be finite JSON: {exc}") from None
+                lines_to_write.append(serialized + "\n")
+                accepted += 1
+            if target_path is not None and lines_to_write:
+                _append_ndjson_nofollow(target_path, lines_to_write)
+            conn.execute("COMMIT")
+            return accepted, deduped, "ok"
+
+    def report_execution_status(
+        self,
+        execution_id: str,  # Execution ID transitioning to a terminal or parked state
+        status: str,  # Terminal or parked status ("completed", "failed", "cancelled", "waiting_human", "paused")
+        *,
+        exit_code: int | None = None,  # Optional process exit code
+        run_ids: Sequence[str] | None = None,  # Optional child run_ids validated for format and ownership
+        result: Any = _UNSET,  # Optional structured summary result payload
+        error: str | None = None,  # Optional error summary string
+        metadata: Mapping[str, Any] | None = None,  # Optional metadata keys merged (protected keys ignored)
+        finished_at: str | None = None,  # Optional terminal UTC timestamp (ignored for parked statuses)
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
+    ) -> tuple[ExecutionHandle | None, bool, str]:  # (handle_or_None, transitioned, reason)
+        """Atomically validate terminal or parked status, `fencing_epoch`, and `run_ids`, then transition.
+
+        Parked updates run through `_park_in_tx()` with strict epoch checking. They reject
+        already-parked rows and do not finalize `cancel_requested` automatically. Terminal
+        updates block `completed` on `cancel_requested`, active waits, `ambiguous` or `started`
+        `unsafe_to_retry` effects, or unfinished recovery. They cancel active waits on `failed`
+        or `cancelled`, and enqueue `execution_cancelled` on `cancelled` when a lease row exists.
+        """
+        allowed = TERMINAL_EXECUTION_STATUSES | PARKED_EXECUTION_STATUSES
+        if status not in allowed:
+            raise RunSettingError(f"reported status must be one of {sorted(allowed)}, got {status!r}")
+        if exit_code is not None and (
+            isinstance(exit_code, bool)
+            or not isinstance(exit_code, int)
+            or exit_code < _MIN_EXIT_CODE
+            or exit_code > _MAX_EXIT_CODE
+        ):
+            raise RunSettingError(f"exit_code must be a 32-bit integer, got {exit_code!r}")
+        validated_rids: list[str] | None = None
+        if run_ids is not None:
+            validated_rids = []
+            for rid in run_ids:
+                if not isinstance(rid, str) or not _RUN_ID_RE.fullmatch(rid):
+                    raise RunSettingError(f"invalid run_id {rid!r}")
+                if rid not in validated_rids:
+                    validated_rids.append(rid)
+        now = _utc_now()
+        if status in PARKED_EXECUTION_STATUSES:
+            with self._immediate_tx() as conn:
+                updated, _lease, ok, reason = self._park_in_tx(
+                    conn,
+                    execution_id,
+                    now=now,
+                    target_status=status,
+                    reason=str((metadata or {}).get("pause_reason") or ""),
+                    metadata=metadata,
+                    active_wait_id=None,
+                    validated_rids=validated_rids,
+                    exit_code=exit_code,
+                    result=result,
+                    error=error,
+                    fencing_epoch=fencing_epoch,
+                    check_fencing_epoch=True,
+                    allow_idempotent_parked=False,
+                    finalize_cancel_on_request=False,
+                )
+                if ok:
+                    conn.execute("COMMIT")
+                else:
+                    conn.execute("ROLLBACK")
+                return updated, ok, reason.split(":", 1)[0]
+        fin = finished_at or now
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                return None, False, "not_found"
+            cur = self._row_to_handle(row)
+            if cur.status in TERMINAL_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return cur, False, "terminal"
+            if cur.status in PARKED_EXECUTION_STATUSES:
+                conn.execute("COMMIT")
+                return cur, False, "parked"
+            epoch_ok, _ = self._check_lease_epoch(conn, execution_id, fencing_epoch)
+            if not epoch_ok:
+                conn.execute("COMMIT")
+                return cur, False, "fenced_epoch_mismatch"
+            if bool((cur.metadata or {}).get("cancel_requested")) and status == "completed":
+                conn.execute("COMMIT")
+                return cur, False, "cancel_requested"
+            if status == "completed":
+                block_reason = self._blocking_completion_reason(conn, execution_id)
+                if block_reason is not None:
+                    conn.execute("COMMIT")
+                    return cur, False, block_reason
+            merged_rids = list(cur.run_ids)
+            if validated_rids is not None:
+                for rid in validated_rids:
+                    owner = conn.execute(
+                        """
+                        SELECT execution_id FROM provrun_executions
+                        WHERE execution_id != ?
+                          AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
+                        LIMIT 1
+                        """,
+                        (execution_id, rid),
+                    ).fetchone()
+                    if owner is not None:
+                        conn.execute("COMMIT")
+                        return cur, False, "run_id_owned_by_other_execution"
+                    if rid not in merged_rids:
+                        merged_rids.append(rid)
+            merged_meta = dict(cur.metadata)
+            if metadata:
+                for mk, mv in metadata.items():
+                    if mk not in _PROTECTED_EXECUTION_METADATA_KEYS:
+                        merged_meta[mk] = mv
+            if status in ("cancelled", "failed"):
+                merged_meta.pop("active_wait_id", None)
+            new_result = cur.result if result is _UNSET else result
+            updated = ExecutionHandle(
+                execution_id=cur.execution_id,
+                kind=cur.kind,
+                orchestrator_name=cur.orchestrator_name,
+                topology=cur.topology,
+                status=status,
+                run_ids=tuple(merged_rids),
+                external_ref=cur.external_ref,
+                requested_by=cur.requested_by,
+                event_log_path=cur.event_log_path,
+                log_path=cur.log_path,
+                started_at=cur.started_at,
+                finished_at=fin,
+                heartbeat_at=cur.heartbeat_at,
+                exit_code=exit_code if exit_code is not None else cur.exit_code,
+                result=new_result,
+                error=error if error is not None else cur.error,
+                metadata=merged_meta,
+            )
             try:
-                row = conn.execute(
-                    "SELECT status, event_log_path FROM provrun_executions WHERE execution_id = ?",
+                encoded_result = json.dumps(updated.result, allow_nan=False) if updated.result is not None else None
+                encoded_meta = json.dumps(dict(updated.metadata), allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                raise RunSettingError(f"status payload must be finite JSON: {exc}") from None
+            conn.execute(
+                """
+                UPDATE provrun_executions
+                SET status = ?, run_ids_json = ?, finished_at = ?, exit_code = ?,
+                    result_json = ?, error = ?, metadata_json = ?, updated_at = ?
+                WHERE execution_id = ?
+                """,
+                (
+                    updated.status,
+                    json.dumps(list(updated.run_ids)),
+                    updated.finished_at,
+                    updated.exit_code,
+                    encoded_result,
+                    updated.error,
+                    encoded_meta,
+                    now,
+                    execution_id,
+                ),
+            )
+            if updated.status in ("cancelled", "failed"):
+                self._cancel_active_waits_in_tx(conn, execution_id, now=now, reason=f"execution_{updated.status}")
+            if updated.status == "cancelled":
+                lease_row = conn.execute(
+                    "SELECT fencing_epoch, attempt_id FROM provrun_worker_leases WHERE execution_id = ?",
                     (execution_id,),
                 ).fetchone()
-                if row is None:
-                    conn.execute("ROLLBACK")
-                    return 0, 0, "not_found"
-                if row["status"] in TERMINAL_EXECUTION_STATUSES:
-                    conn.execute("COMMIT")
-                    return 0, 0, "terminal"
-                raw_path = event_log_path if event_log_path is not None else row["event_log_path"]
-                target_path = Path(raw_path) if raw_path else None
-                lines_to_write: list[str] = []
-                accepted = 0
-                deduped = 0
-                for item in events:
-                    if not isinstance(item, Mapping):
-                        raise RunSettingError("each execution event must be a mapping")
-                    stream_seq_val = item.get("stream_seq")
-                    dedup_seq = stream_seq_val if stream_seq_val is not None else item.get("seq")
-                    if dedup_seq is not None:
-                        if (
-                            isinstance(dedup_seq, bool)
-                            or not isinstance(dedup_seq, int)
-                            or dedup_seq < 0
-                            or dedup_seq > _MAX_SQLITE_INT
-                        ):
-                            raise RunSettingError(
-                                f"event seq must be an integer in [0, {_MAX_SQLITE_INT}], got {dedup_seq!r}"
-                            )
-                        cur_ins = conn.execute(
-                            "INSERT OR IGNORE INTO provrun_execution_event_seqs(execution_id, seq, created_at) "
-                            "VALUES (?, ?, ?)",
-                            (execution_id, dedup_seq, now),
-                        )
-                        if cur_ins.rowcount == 0:
-                            deduped += 1
-                            continue
-                    record = {"time": now, **dict(item)}
-                    try:
-                        serialized = json.dumps(record, sort_keys=True, allow_nan=False)
-                    except (TypeError, ValueError) as exc:
-                        raise RunSettingError(f"event payload must be finite JSON: {exc}") from None
-                    lines_to_write.append(serialized + "\n")
-                    accepted += 1
-                if target_path is not None and lines_to_write:
-                    _append_ndjson_nofollow(target_path, lines_to_write)
-                conn.execute("COMMIT")
-                return accepted, deduped, "ok"
-            except BaseException:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
-                raise
+                if lease_row is not None:
+                    self._enqueue_outbox_in_tx(
+                        conn,
+                        execution_id=execution_id,
+                        fencing_epoch=int(lease_row["fencing_epoch"]),
+                        attempt_id=str(lease_row["attempt_id"]),
+                        event_type="execution_cancelled",
+                        payload={"reason": updated.error or "cancelled"},
+                        idempotency_key=f"cancel-{execution_id}-epoch-{int(lease_row['fencing_epoch'])}",
+                        created_at=now,
+                    )
+            conn.execute("COMMIT")
+            return updated, True, "ok"
 
     def report_terminal_status(
         self,
@@ -1532,11 +2048,406 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
         error: str | None = None,  # Optional error summary string
         metadata: Mapping[str, Any] | None = None,  # Optional metadata keys merged into handle.metadata
         finished_at: str | None = None,  # Optional terminal UTC timestamp (defaults to now)
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch checked atomically
     ) -> tuple[ExecutionHandle | None, bool, str]:  # (handle_or_None, transitioned, reason)
-        """Atomically validate terminal status and run_ids ownership, then transition once."""
+        """Atomically validate terminal status and `run_ids` ownership through `report_execution_status()`."""
         if status not in TERMINAL_EXECUTION_STATUSES:
             raise RunSettingError(
                 f"terminal status must be one of {sorted(TERMINAL_EXECUTION_STATUSES)}, got {status!r}"
+            )
+        return self.report_execution_status(
+            execution_id,
+            status,
+            exit_code=exit_code,
+            run_ids=run_ids,
+            result=result,
+            error=error,
+            metadata=metadata,
+            finished_at=finished_at,
+            fencing_epoch=fencing_epoch,
+        )
+
+    def prepare_resume(
+        self,
+        execution_id: str,  # Parked or crash-recovered execution ID to resume
+        *,
+        worker_node_id: str = "local",  # Node identifier recording the resumed attempt lease
+        lease_seconds: float = 60.0,  # Lease TTL in seconds
+    ) -> tuple[ExecutionHandle, WorkerLease, str]:  # (queued handle, new lease, fresh raw shim token)
+        """Atomically rotate `shim_token_sha256`, bump epoch and attempt, and requeue for resume.
+
+        Accepts parked rows (`waiting_human` or `paused`) or `failed` rows with `recoverable` set.
+        Rejects `cancel_requested`, active waits, `ambiguous` or `started` `unsafe_to_retry`
+        effects, and unfinished prior-epoch recovery. Starts at epoch and attempt `2` when no
+        lease row exists, clears pause metadata, records `parent_run_id` from `run_ids[-1]`, sets
+        `queued_for_dispatch=1`, and enqueues `execution_resumed` in `provrun_journal_outbox`.
+        """
+        _validate_exec_id(execution_id)
+        clean_worker_node = _require_non_empty_str("worker_node_id", worker_node_id)
+        now = _utc_now()
+        exp = _utc_after(lease_seconds)
+        new_token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(new_token.encode("utf-8")).hexdigest()
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if row is None:
+                conn.execute("ROLLBACK")
+                raise ProvrunError(f"execution {execution_id!r} not found")
+            cur = self._row_to_handle(row)
+            if bool((cur.metadata or {}).get("cancel_requested")):
+                conn.execute("ROLLBACK")
+                raise ExecutionFencedError(f"cannot resume execution {execution_id!r}: cancellation was requested")
+            self._check_no_blocking_unsafe_effects(conn, execution_id, action="resume")
+            is_recoverable_failed = cur.status == "failed" and bool((cur.metadata or {}).get("recoverable"))
+            if cur.status not in PARKED_EXECUTION_STATUSES and not is_recoverable_failed:
+                conn.execute("ROLLBACK")
+                raise ExecutionFencedError(f"cannot resume execution {execution_id!r} from status {cur.status!r}")
+            active_wait = conn.execute(
+                "SELECT wait_id FROM provrun_waits WHERE execution_id = ? AND status = 'active' LIMIT 1",
+                (execution_id,),
+            ).fetchone()
+            if active_wait is not None:
+                conn.execute("ROLLBACK")
+                raise ExecutionFencedError(
+                    f"cannot resume execution {execution_id!r} while wait {active_wait['wait_id']!r} is active"
+                )
+            lease_row = conn.execute(
+                "SELECT * FROM provrun_worker_leases WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            if lease_row is not None:
+                cur_lease = self._row_to_lease(lease_row)
+                if cur_lease.recovered_from_epoch != cur_lease.fencing_epoch:
+                    conn.execute("ROLLBACK")
+                    raise ExecutionFencedError(
+                        f"cannot resume execution {execution_id!r}: prior epoch recovery is unfinished"
+                    )
+                new_attempt_index = cur_lease.attempt_index + 1
+                new_epoch = cur_lease.fencing_epoch + 1
+                new_attempt_id = f"att-{new_attempt_index}-{uuid.uuid4().hex[:8]}"
+                lease = WorkerLease(
+                    execution_id=execution_id,
+                    attempt_id=new_attempt_id,
+                    attempt_index=new_attempt_index,
+                    worker_node_id=clean_worker_node,
+                    fencing_epoch=new_epoch,
+                    recovered_from_epoch=new_epoch,
+                    claimed_at=now,
+                    heartbeat_at=now,
+                    lease_expires_at=exp,
+                )
+                conn.execute(
+                    """
+                    UPDATE provrun_worker_leases
+                    SET attempt_id = ?, attempt_index = ?, worker_node_id = ?,
+                        fencing_epoch = ?, recovered_from_epoch = ?,
+                        claimed_at = ?, heartbeat_at = ?, lease_expires_at = ?
+                    WHERE execution_id = ?
+                    """,
+                    (
+                        lease.attempt_id,
+                        lease.attempt_index,
+                        lease.worker_node_id,
+                        lease.fencing_epoch,
+                        lease.recovered_from_epoch,
+                        lease.claimed_at,
+                        lease.heartbeat_at,
+                        lease.lease_expires_at,
+                        execution_id,
+                    ),
+                )
+            else:
+                new_attempt_id = f"att-2-{uuid.uuid4().hex[:8]}"
+                lease = WorkerLease(
+                    execution_id=execution_id,
+                    attempt_id=new_attempt_id,
+                    attempt_index=2,
+                    worker_node_id=clean_worker_node,
+                    fencing_epoch=2,
+                    recovered_from_epoch=2,
+                    claimed_at=now,
+                    heartbeat_at=now,
+                    lease_expires_at=exp,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO provrun_worker_leases (
+                        execution_id, attempt_id, attempt_index, worker_node_id,
+                        fencing_epoch, recovered_from_epoch, claimed_at, heartbeat_at, lease_expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        lease.execution_id,
+                        lease.attempt_id,
+                        lease.attempt_index,
+                        lease.worker_node_id,
+                        lease.fencing_epoch,
+                        lease.recovered_from_epoch,
+                        lease.claimed_at,
+                        lease.heartbeat_at,
+                        lease.lease_expires_at,
+                    ),
+                )
+            merged_meta = dict(cur.metadata)
+            merged_meta["queued_for_dispatch"] = 1
+            merged_meta["attempt_index"] = lease.attempt_index
+            merged_meta["attempt_id"] = lease.attempt_id
+            merged_meta["fencing_epoch"] = lease.fencing_epoch
+            merged_meta["recovered_from_epoch"] = lease.recovered_from_epoch
+            if cur.run_ids:
+                merged_meta["parent_run_id"] = cur.run_ids[-1]
+            merged_meta.pop("pause_reason", None)
+            merged_meta.pop("active_wait_id", None)
+            merged_meta.pop("parked_at", None)
+            merged_meta.pop("recoverable", None)
+            conn.execute(
+                """
+                UPDATE provrun_executions
+                SET status = 'queued', external_ref = NULL, finished_at = NULL,
+                    exit_code = NULL, result_json = NULL,
+                    error = NULL, shim_token_sha256 = ?, metadata_json = ?, updated_at = ?
+                WHERE execution_id = ?
+                """,
+                (token_hash, _dumps_finite_json(merged_meta, name="metadata"), now, execution_id),
+            )
+            self._enqueue_outbox_in_tx(
+                conn,
+                execution_id=execution_id,
+                fencing_epoch=lease.fencing_epoch,
+                attempt_id=lease.attempt_id,
+                event_type="execution_resumed",
+                payload={
+                    "attempt_index": lease.attempt_index,
+                    "fencing_epoch": lease.fencing_epoch,
+                    "parent_run_id": merged_meta.get("parent_run_id"),
+                },
+                idempotency_key=f"resume-{execution_id}-epoch-{lease.fencing_epoch}",
+                created_at=now,
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM provrun_executions WHERE execution_id = ?",
+                (execution_id,),
+            ).fetchone()
+            conn.execute("COMMIT")
+            assert updated_row is not None
+            return self._row_to_handle(updated_row), lease, new_token
+
+    def _park_in_tx(
+        self,
+        conn: sqlite3.Connection,
+        execution_id: str,
+        *,
+        now: str,
+        target_status: str | None,
+        reason: str,
+        metadata: Mapping[str, Any] | None,
+        active_wait_id: str | None,
+        validated_rids: list[str] | None,
+        exit_code: int | None,
+        result: Any,
+        error: str | None,
+        fencing_epoch: int | None,
+        check_fencing_epoch: bool,
+        allow_idempotent_parked: bool,
+        finalize_cancel_on_request: bool,
+    ) -> tuple[ExecutionHandle | None, WorkerLease | None, bool, str]:
+        """Single state-machine gate validating and writing parked transitions within an open transaction."""
+        row = conn.execute(
+            "SELECT * FROM provrun_executions WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        if row is None:
+            return None, None, False, "not_found"
+        cur = self._row_to_handle(row)
+        if cur.status in TERMINAL_EXECUTION_STATUSES:
+            return cur, None, False, "terminal"
+        lease_row = conn.execute(
+            "SELECT * FROM provrun_worker_leases WHERE execution_id = ?",
+            (execution_id,),
+        ).fetchone()
+        lease = self._row_to_lease(lease_row) if lease_row is not None else None
+        if lease is not None and lease.recovered_from_epoch != lease.fencing_epoch:
+            return cur, lease, False, "recovery_in_progress"
+        if check_fencing_epoch or fencing_epoch is not None:
+            epoch_ok, _ = self._check_lease_epoch(conn, execution_id, fencing_epoch)
+            if not epoch_ok:
+                return cur, lease, False, "fenced_epoch_mismatch"
+        if bool((cur.metadata or {}).get("cancel_requested")):
+            if finalize_cancel_on_request:
+                merged_cancel_meta = {**dict(cur.metadata), "recoverable": False}
+                merged_cancel_meta.pop("active_wait_id", None)
+                conn.execute(
+                    "UPDATE provrun_executions SET status = 'cancelled', finished_at = ?, "
+                    "error = 'cancelled by user', metadata_json = ?, updated_at = ? WHERE execution_id = ?",
+                    (now, json.dumps(merged_cancel_meta, default=str), now, execution_id),
+                )
+                self._cancel_active_waits_in_tx(conn, execution_id, now=now, reason="execution_cancelled")
+                if lease is not None:
+                    self._enqueue_outbox_in_tx(
+                        conn,
+                        execution_id=execution_id,
+                        fencing_epoch=lease.fencing_epoch,
+                        attempt_id=lease.attempt_id,
+                        event_type="execution_cancelled",
+                        payload={"reason": "cancelled by user"},
+                        idempotency_key=f"cancel-{execution_id}-epoch-{lease.fencing_epoch}",
+                        created_at=now,
+                    )
+                cancelled = ExecutionHandle(
+                    **{
+                        **cur.__dict__,
+                        "status": "cancelled",
+                        "finished_at": now,
+                        "error": "cancelled by user",
+                        "metadata": merged_cancel_meta,
+                    }
+                )
+                return cancelled, lease, False, "cancel_finalized"
+            return cur, lease, False, "cancel_requested"
+        active_row = conn.execute(
+            "SELECT wait_id FROM provrun_waits WHERE execution_id = ? AND status = 'active' LIMIT 1",
+            (execution_id,),
+        ).fetchone()
+        db_active_wait: str | None = str(active_row["wait_id"]) if active_row is not None else None
+        if cur.status in PARKED_EXECUTION_STATUSES:
+            if not allow_idempotent_parked:
+                return cur, lease, False, "parked"
+            cur_wait = db_active_wait or (cur.metadata or {}).get("active_wait_id")
+            if cur.status == "waiting_human":
+                if target_status == "paused":
+                    return cur, lease, False, "already_waiting_human"
+                if active_wait_id is None or active_wait_id == cur_wait:
+                    return cur, lease, False, "already_parked"
+                return cur, lease, False, f"already_waiting_other:{cur_wait!r}"
+            if active_wait_id is None and db_active_wait is None and target_status in (None, "paused"):
+                return cur, lease, False, "already_parked"
+            return cur, lease, False, "already_paused"
+        if cur.status != "running":
+            return cur, lease, False, f"not_running:{cur.status}"
+        if active_wait_id is not None and db_active_wait != active_wait_id:
+            return cur, lease, False, "wait_not_active"
+        eff_wait = db_active_wait
+        eff_status = "waiting_human" if eff_wait is not None else "paused"
+        if target_status is not None and target_status != eff_status:
+            return cur, lease, False, f"target_mismatch:{eff_wait!r}:{eff_status}"
+        try:
+            self._check_no_blocking_unsafe_effects(conn, execution_id, action="park")
+        except ExecutionFencedError as exc:
+            return cur, lease, False, f"blocking_unsafe_effect:{exc}"
+        merged_rids = list(cur.run_ids)
+        if validated_rids is not None:
+            for rid in validated_rids:
+                owner = conn.execute(
+                    """
+                    SELECT execution_id FROM provrun_executions
+                    WHERE execution_id != ?
+                      AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
+                    LIMIT 1
+                    """,
+                    (execution_id, rid),
+                ).fetchone()
+                if owner is not None:
+                    return cur, lease, False, "run_id_owned_by_other_execution"
+                if rid not in merged_rids:
+                    merged_rids.append(rid)
+        merged_meta = dict(cur.metadata)
+        if metadata:
+            for mk, mv in metadata.items():
+                if mk not in _PROTECTED_EXECUTION_METADATA_KEYS:
+                    merged_meta[mk] = mv
+        if reason:
+            merged_meta["pause_reason"] = reason
+        merged_meta["parked_at"] = now
+        if eff_wait is not None:
+            merged_meta["active_wait_id"] = eff_wait
+        else:
+            merged_meta.pop("active_wait_id", None)
+        new_result = cur.result if result is _UNSET else result
+        updated = ExecutionHandle(
+            execution_id=cur.execution_id,
+            kind=cur.kind,
+            orchestrator_name=cur.orchestrator_name,
+            topology=cur.topology,
+            status=eff_status,
+            run_ids=tuple(merged_rids),
+            external_ref=cur.external_ref,
+            requested_by=cur.requested_by,
+            event_log_path=cur.event_log_path,
+            log_path=cur.log_path,
+            started_at=cur.started_at,
+            finished_at=None,
+            heartbeat_at=cur.heartbeat_at,
+            exit_code=exit_code if exit_code is not None else cur.exit_code,
+            result=new_result,
+            error=error if error is not None else cur.error,
+            metadata=merged_meta,
+        )
+        try:
+            encoded_result = json.dumps(updated.result, allow_nan=False) if updated.result is not None else None
+            encoded_meta = json.dumps(dict(updated.metadata), allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise RunSettingError(f"status payload must be finite JSON: {exc}") from None
+        conn.execute(
+            """
+            UPDATE provrun_executions
+            SET status = ?, run_ids_json = ?, finished_at = NULL, exit_code = ?,
+                result_json = ?, error = ?, metadata_json = ?, updated_at = ?
+            WHERE execution_id = ?
+            """,
+            (
+                updated.status,
+                json.dumps(list(updated.run_ids)),
+                updated.exit_code,
+                encoded_result,
+                updated.error,
+                encoded_meta,
+                now,
+                execution_id,
+            ),
+        )
+        if lease is not None:
+            eff_reason = str(merged_meta.get("pause_reason") or reason)
+            park_idem = f"park-{execution_id}-epoch-{lease.fencing_epoch}-wait-{eff_wait or 'pause'}"
+            self._enqueue_outbox_in_tx(
+                conn,
+                execution_id=execution_id,
+                fencing_epoch=lease.fencing_epoch,
+                attempt_id=lease.attempt_id,
+                event_type="execution_parked" if eff_wait is not None else "execution_paused",
+                payload={"reason": eff_reason, "wait_id": eff_wait, "status": eff_status},
+                idempotency_key=park_idem,
+                created_at=now,
+            )
+        return updated, lease, True, "ok"
+
+    def park_execution(
+        self,
+        execution_id: str,  # Active execution ID to park
+        *,
+        target_status: str | None = None,  # Optional explicit parked status ("waiting_human" or "paused")
+        reason: str = "",  # Human-readable pause or wait reason
+        metadata: Mapping[str, Any] | None = None,  # Metadata keys merged into handle.metadata
+        active_wait_id: str | None = None,  # Optional explicit active wait_id
+        run_ids: Sequence[str] | None = None,  # Optional child run_ids attached atomically during park
+        exit_code: int | None = None,  # Optional clean pause exit code
+        result: Any = _UNSET,  # Optional structured pause result payload
+        fencing_epoch: int | None = None,  # Optional lease epoch checked when provided
+    ) -> tuple[ExecutionHandle, WorkerLease | None, bool]:  # (handle, active_lease_or_None, transitioned)
+        """Atomically park `execution_id` inside `BEGIN IMMEDIATE` while verifying waits, effects, and lifecycle.
+
+        Moves a `running` execution to `waiting_human` when an active wait exists, or to `paused`
+        otherwise, and ignores protected keys in incoming metadata. Repeating an identical park is
+        idempotent (`transitioned=False`). When `cancel_requested` is set, it commits `cancelled`,
+        cancels active waits, enqueues `execution_cancelled`, and raises `ExecutionFencedError`.
+        Fails closed on terminal, non-`running`, mismatched `target_status` or `active_wait_id`,
+        stale `fencing_epoch`, unfinished recovery, blocking effects, or foreign `run_ids`.
+        """
+        if target_status is not None and target_status not in PARKED_EXECUTION_STATUSES:
+            raise RunSettingError(
+                f"target_status must be one of {sorted(PARKED_EXECUTION_STATUSES)}, got {target_status!r}"
             )
         if exit_code is not None and (
             isinstance(exit_code, bool)
@@ -1554,93 +2465,71 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
                 if rid not in validated_rids:
                     validated_rids.append(rid)
         now = _utc_now()
-        fin = finished_at or now
-        with contextlib.closing(self._connect()) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                row = conn.execute(
-                    "SELECT * FROM provrun_executions WHERE execution_id = ?",
-                    (execution_id,),
-                ).fetchone()
-                if row is None:
-                    conn.execute("ROLLBACK")
-                    return None, False, "not_found"
-                cur = self._row_to_handle(row)
-                if cur.status in TERMINAL_EXECUTION_STATUSES:
-                    conn.execute("COMMIT")
-                    return cur, False, "terminal"
-                if bool((cur.metadata or {}).get("cancel_requested")) and status == "completed":
-                    conn.execute("COMMIT")
-                    return cur, False, "cancel_requested"
-                merged_rids = list(cur.run_ids)
-                if validated_rids is not None:
-                    for rid in validated_rids:
-                        owner = conn.execute(
-                            """
-                            SELECT execution_id FROM provrun_executions
-                            WHERE execution_id != ?
-                              AND EXISTS (SELECT 1 FROM json_each(run_ids_json) WHERE value = ?)
-                            LIMIT 1
-                            """,
-                            (execution_id, rid),
-                        ).fetchone()
-                        if owner is not None:
-                            conn.execute("COMMIT")
-                            return cur, False, "run_id_owned_by_other_execution"
-                        if rid not in merged_rids:
-                            merged_rids.append(rid)
-                merged_meta = dict(cur.metadata)
-                if metadata:
-                    merged_meta.update(metadata)
-                new_result = cur.result if result is _UNSET else result
-                updated = ExecutionHandle(
-                    execution_id=cur.execution_id,
-                    kind=cur.kind,
-                    orchestrator_name=cur.orchestrator_name,
-                    topology=cur.topology,
-                    status=status,
-                    run_ids=tuple(merged_rids),
-                    external_ref=cur.external_ref,
-                    requested_by=cur.requested_by,
-                    event_log_path=cur.event_log_path,
-                    log_path=cur.log_path,
-                    started_at=cur.started_at,
-                    finished_at=fin,
-                    heartbeat_at=cur.heartbeat_at,
-                    exit_code=exit_code if exit_code is not None else cur.exit_code,
-                    result=new_result,
-                    error=error if error is not None else cur.error,
-                    metadata=merged_meta,
-                )
-                try:
-                    encoded_result = json.dumps(updated.result, allow_nan=False) if updated.result is not None else None
-                    encoded_meta = json.dumps(dict(updated.metadata), allow_nan=False)
-                except (TypeError, ValueError) as exc:
-                    raise RunSettingError(f"terminal status payload must be finite JSON: {exc}") from None
-                conn.execute(
-                    """
-                    UPDATE provrun_executions
-                    SET status = ?, run_ids_json = ?, finished_at = ?, exit_code = ?,
-                        result_json = ?, error = ?, metadata_json = ?, updated_at = ?
-                    WHERE execution_id = ?
-                    """,
-                    (
-                        updated.status,
-                        json.dumps(list(updated.run_ids)),
-                        updated.finished_at,
-                        updated.exit_code,
-                        encoded_result,
-                        updated.error,
-                        encoded_meta,
-                        now,
-                        execution_id,
-                    ),
-                )
+        with self._immediate_tx() as conn:
+            handle, lease, transitioned, code = self._park_in_tx(
+                conn,
+                execution_id,
+                now=now,
+                target_status=target_status,
+                reason=reason,
+                metadata=metadata,
+                active_wait_id=active_wait_id,
+                validated_rids=validated_rids,
+                exit_code=exit_code,
+                result=result,
+                error=None,
+                fencing_epoch=fencing_epoch,
+                check_fencing_epoch=False,
+                allow_idempotent_parked=True,
+                finalize_cancel_on_request=True,
+            )
+            if code in ("ok", "already_parked"):
                 conn.execute("COMMIT")
-                return updated, True, "ok"
-            except BaseException:  # pragma: no cover - sqlite rollback guard
-                conn.execute("ROLLBACK")
-                raise
+                assert handle is not None
+                return handle, lease, transitioned
+            if code == "cancel_finalized":
+                conn.execute("COMMIT")
+                raise ExecutionFencedError(f"cannot park execution {execution_id!r}: cancellation was requested")
+            conn.execute("ROLLBACK")
+            if code == "not_found":
+                raise ProvrunError(f"execution {execution_id!r} not found")
+            if code == "terminal":
+                assert handle is not None
+                raise ExecutionFencedError(
+                    f"cannot park terminal execution {execution_id!r} (status={handle.status!r})"
+                )
+            if code == "recovery_in_progress":
+                raise ExecutionFencedError(f"cannot park execution {execution_id!r}: crash recovery is in progress")
+            if code == "fenced_epoch_mismatch":
+                raise ExecutionFencedError(f"cannot park execution {execution_id!r}: fenced_epoch_mismatch")
+            if code == "already_waiting_human":
+                raise ExecutionFencedError(f"execution {execution_id!r} is already parked in status 'waiting_human'")
+            if code.startswith("already_waiting_other:"):
+                cur_w = code.split(":", 1)[1]
+                raise ExecutionFencedError(
+                    f"execution {execution_id!r} is already waiting on {cur_w}, not {active_wait_id!r}"
+                )
+            if code == "already_paused":
+                assert handle is not None
+                raise ExecutionFencedError(f"execution {execution_id!r} is already parked in status {handle.status!r}")
+            if code.startswith("not_running:"):
+                st = code.split(":", 1)[1]
+                raise ExecutionFencedError(
+                    f"cannot park execution {execution_id!r} from status {st!r}; expected 'running'"
+                )
+            if code == "wait_not_active":
+                raise ExecutionFencedError(
+                    f"cannot park execution {execution_id!r}: wait {active_wait_id!r} is not active"
+                )
+            if code.startswith("target_mismatch:"):
+                _, eff_w, eff_s = code.split(":", 2)
+                raise ExecutionFencedError(
+                    f"cannot park execution {execution_id!r} as {target_status!r} "
+                    f"(active wait={eff_w} requires {eff_s!r})"
+                )
+            if code.startswith("blocking_unsafe_effect:"):
+                raise ExecutionFencedError(code.split(":", 1)[1])
+            raise ExecutionFencedError(f"cannot park execution {execution_id!r}: {code}")
 
     @staticmethod
     def append_event(
@@ -2523,7 +3412,7 @@ class LocalProcessOrchestrator(Orchestrator):
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
     ) -> ExecutionHandle:  # Updated ExecutionHandle after cancellation
-        """Cancel an active in-process task, managed subprocess or cross-process subprocess PID."""
+        """Cancel an active task, managed subprocess, parked execution, or cross-process subprocess PID."""
         eid = self._id_of(handle_or_id)
         cur = self.store.get(eid)
         if cur is None:
@@ -2551,7 +3440,13 @@ class LocalProcessOrchestrator(Orchestrator):
                         cur_after.event_log_path,
                         {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
                     )
-                self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
+                self.store.update_status(
+                    eid,
+                    "cancelled",
+                    finished_at=_utc_now(),
+                    error="cancelled",
+                    allow_from_parked=cur_after.status in PARKED_EXECUTION_STATUSES,
+                )
             return await self.status(eid)
 
         proc = self._procs.get(eid)
@@ -2585,10 +3480,39 @@ class LocalProcessOrchestrator(Orchestrator):
                         self.store.append_event(
                             cur_after.event_log_path, {"type": "execution_cancelled", "execution_id": eid}
                         )
-                    self.store.update_status(eid, "cancelled", finished_at=_utc_now(), error="cancelled")
+                    self.store.update_status(
+                        eid,
+                        "cancelled",
+                        finished_at=_utc_now(),
+                        error="cancelled",
+                        allow_from_parked=cur_after.status in PARKED_EXECUTION_STATUSES,
+                    )
             finally:
                 self._revoke_leases(eid)
             return await self.status(eid)
+
+        if cur.status in PARKED_EXECUTION_STATUSES:
+            updated, transitioned = self.store.transition_status(
+                eid,
+                "cancelled",
+                expected_status=PARKED_EXECUTION_STATUSES,
+                allow_from_parked=True,
+                finished_at=_utc_now(),
+                error="cancelled",
+            )
+            if transitioned and updated is not None:
+                try:
+                    if updated.event_log_path:
+                        self.store.append_event(
+                            updated.event_log_path,
+                            {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
+                        )
+                finally:
+                    self._revoke_leases(eid)
+                return updated
+            if updated is None or updated.status in TERMINAL_EXECUTION_STATUSES:
+                return updated or cur
+            cur = updated
 
         if cur.topology == "in_process":
             raise ProvrunError(f"cannot cancel in_process execution {eid!r} from another process")
@@ -2649,9 +3573,14 @@ class LocalProcessOrchestrator(Orchestrator):
             return marked
         cur = marked
         pid = await _signal_handle_pid(cur)
+        fin_cancel = _utc_now()
         updated, transitioned = self.store.transition_status(
-            eid, "cancelled", finished_at=_utc_now(), error="cancelled"
+            eid, "cancelled", finished_at=fin_cancel, error="cancelled"
         )
+        if not transitioned and updated is not None and updated.status in PARKED_EXECUTION_STATUSES:
+            updated, transitioned = self.store.transition_status(
+                eid, "cancelled", finished_at=fin_cancel, error="cancelled", allow_from_parked=True
+            )
         if pid is None and updated is not None:
             await _signal_handle_pid(updated)
         try:
@@ -2717,13 +3646,31 @@ class LocalProcessOrchestrator(Orchestrator):
         *,
         predicate: Callable[[ExecutionHandle], bool] | None = None,  # Optional per-handle filter
         skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
-    ) -> list[ExecutionHandle]:  # Orphaned handles transitioned to failed
-        """Mark running or stale queued local_process executions whose PID is no longer alive as failed."""
+    ) -> list[ExecutionHandle]:  # Orphaned handles transitioned to failed or cancelled
+        """Reconcile orphaned `local_process` handles whose PID is no longer alive.
+
+        Skips `queued_for_dispatch` and mid-recovery rows, fences transitions with `fencing_epoch`
+        or `require_no_lease`, and marks handles `cancelled` if `cancel_requested` is set or
+        `failed` otherwise.
+        """
         reconciled: list[ExecutionHandle] = []
         skipped = set(skip_ids)
         active = self.store.list_reconcilable(limit=500)
         for handle in active:
             if handle.orchestrator_name != self.name:
+                continue
+            is_stage1_candidate = handle.status == "running" or (
+                handle.status == "queued" and not bool((handle.metadata or {}).get("queued_for_dispatch"))
+            )
+            if not is_stage1_candidate:
+                continue
+            supports_leases = True
+            try:
+                lease = self.store.get_lease(handle.execution_id)
+            except NotImplementedError:
+                lease = None
+                supports_leases = False
+            if lease is not None and lease.recovered_from_epoch != lease.fencing_epoch:
                 continue
             if handle.execution_id in skipped:
                 continue
@@ -2741,11 +3688,18 @@ class LocalProcessOrchestrator(Orchestrator):
                 target_error = (
                     "cancelled" if cancel_requested else "process exited unexpectedly before sealing execution"
                 )
+                trans_kw: dict[str, Any] = {
+                    "finished_at": _utc_now(),
+                    "error": target_error,
+                }
+                if lease is not None:
+                    trans_kw["fencing_epoch"] = lease.fencing_epoch
+                elif supports_leases:
+                    trans_kw["require_no_lease"] = True
                 updated, transitioned = self.store.transition_status(
                     handle.execution_id,
                     target_status,
-                    finished_at=_utc_now(),
-                    error=target_error,
+                    **trans_kw,
                 )
                 if transitioned and updated is not None:
                     if handle.event_log_path:

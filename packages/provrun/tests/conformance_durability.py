@@ -550,6 +550,152 @@ class ExecutionStoreDurabilityConformance(ABC):
         assert archived[0].event_type == "wait_opened"
         assert archived[0].payload["wait_id"] == "wait-1"
 
+    def test_state_machine_gate_park_resume_and_transition_matrix(self, tmp_path: Path) -> None:
+        """State-machine gate enforces park, resume, transition_status, and claim_next_queued invariants."""
+        store = self.make_store(tmp_path)
+        journal = self.make_journal(tmp_path)
+
+        # 1. Park without active wait -> paused; idempotent repeat returns transitioned=False; strips protected keys.
+        eid_pause = _seed_execution(store, status="running")
+        lease_p = store.acquire_lease(eid_pause, attempt_id="att-1", worker_node_id="n1")
+        parked, p_lease, p_trans = store.park_execution(
+            eid_pause,
+            reason="operator pause",
+            metadata={"custom_note": "keep", "fencing_epoch": 999, "cancel_requested": True, "active_wait_id": "fake"},
+            run_ids=["run-p1"],
+            exit_code=0,
+            result={"step": 2},
+            fencing_epoch=lease_p.fencing_epoch,
+        )
+        assert p_trans is True and p_lease == lease_p
+        assert parked.status == "paused"
+        assert parked.finished_at is None
+        assert parked.run_ids == ("run-p1",)
+        assert parked.exit_code == 0
+        assert parked.result == {"step": 2}
+        assert parked.metadata["custom_note"] == "keep"
+        assert parked.metadata["pause_reason"] == "operator pause"
+        assert "parked_at" in parked.metadata
+        assert parked.metadata["fencing_epoch"] == 1
+        assert "cancel_requested" not in parked.metadata
+        assert "active_wait_id" not in parked.metadata
+
+        # Idempotent repeat park succeeds without transitioning; mismatched target_status/wait fails closed.
+        parked_again, _, p_trans2 = store.park_execution(eid_pause, target_status="paused")
+        assert p_trans2 is False and parked_again.status == "paused"
+        with pytest.raises(ExecutionFencedError, match="already parked"):
+            store.park_execution(eid_pause, target_status="waiting_human")
+
+        # transition_status cannot park directly, cannot leave parked without allow_from_parked, nor complete parked.
+        eid_run = _seed_execution(store, status="running")
+        _, ok_direct_park = store.transition_status(eid_run, "paused")
+        assert ok_direct_park is False
+        _, ok_leave_no_flag = store.transition_status(eid_pause, "failed")
+        assert ok_leave_no_flag is False
+        _, ok_complete_parked = store.transition_status(eid_pause, "completed", allow_from_parked=True)
+        assert ok_complete_parked is False
+
+        # 2. Park with active wait -> waiting_human; resolve wait -> prepare_resume bumps epoch & rotates token.
+        eid_hitl = _seed_execution(store, status="running")
+        store.acquire_lease(eid_hitl, attempt_id="att-1", worker_node_id="n1")
+        mint_fn = getattr(store, "mint_worker_token", None)
+        verify_fn = getattr(store, "verify_worker_token", None)
+        old_hitl_tok = mint_fn(eid_hitl, fencing_epoch=1) if callable(mint_fn) else None
+        w_hitl = WaitRecord(
+            wait_id="w-hitl-1",
+            execution_id=eid_hitl,
+            attempt_id="att-1",
+            fencing_epoch=1,
+            run_id="run-h1",
+            step_seq=1,
+            kind="approval",
+            prompt_text="Approve deploy?",
+            response_schema_json='{"type": "object"}',
+            requested_by_principal_id="u:a",
+            requested_by_actor="alice",
+        )
+        store.open_wait(w_hitl)
+        # Cannot park as paused while a wait is active; cannot complete while wait is active.
+        with pytest.raises(ExecutionFencedError, match="requires 'waiting_human'"):
+            store.park_execution(eid_hitl, target_status="paused")
+        _, ok_comp_wait = store.transition_status(eid_hitl, "completed")
+        assert ok_comp_wait is False
+
+        h_wait, _, t_wait = store.park_execution(eid_hitl, active_wait_id="w-hitl-1", run_ids=["run-h1"])
+        assert t_wait is True and h_wait.status == "waiting_human" and h_wait.metadata["active_wait_id"] == "w-hitl-1"
+        # Idempotent repeat with same wait_id returns transitioned=False; different wait_id or paused fails closed.
+        _, _, t_wait2 = store.park_execution(eid_hitl, active_wait_id="w-hitl-1")
+        assert t_wait2 is False
+        with pytest.raises(ExecutionFencedError, match="already parked in status 'waiting_human'"):
+            store.park_execution(eid_hitl, target_status="paused")
+        with pytest.raises(ExecutionFencedError, match="already waiting on"):
+            store.park_execution(eid_hitl, active_wait_id="w-other")
+
+        # Cannot resume while wait is active.
+        with pytest.raises(ExecutionFencedError, match="while wait 'w-hitl-1' is active"):
+            store.prepare_resume(eid_hitl)
+
+        store.resolve_wait(
+            "w-hitl-1",
+            status="approved",
+            decision="approved",
+            response_json='{"ok": true}',
+            resolved_by_principal_id="u:b",
+            resolved_by_actor="bob",
+        )
+        resumed_h, resumed_lease, fresh_tok = store.prepare_resume(
+            eid_hitl, worker_node_id="node-2", lease_seconds=45.0
+        )
+        assert resumed_h.status == "queued"
+        assert resumed_h.metadata["queued_for_dispatch"] == 1
+        assert resumed_h.metadata["parent_run_id"] == "run-h1"
+        assert "active_wait_id" not in resumed_h.metadata and "parked_at" not in resumed_h.metadata
+        assert (resumed_lease.attempt_index, resumed_lease.fencing_epoch, resumed_lease.recovered_from_epoch) == (
+            2,
+            2,
+            2,
+        )
+        assert isinstance(fresh_tok, str) and len(fresh_tok) >= 32
+        if callable(verify_fn) and old_hitl_tok is not None:
+            assert verify_fn(eid_hitl, old_hitl_tok) is False
+            assert verify_fn(eid_hitl, fresh_tok) is True
+
+        # Resumed execution is claimable by claim_next_queued().
+        claimed = store.claim_next_queued(orchestrator_name="local_process", max_concurrent=10)
+        assert claimed is not None and claimed.execution_id == eid_hitl and claimed.status == "running"
+
+        # 3. Failing or cancelling a waiting_human row with allow_from_parked=True cancels active waits & emits outbox.
+        eid_wh_fail = _seed_execution(store, status="running")
+        store.acquire_lease(eid_wh_fail, attempt_id="att-1", worker_node_id="n1")
+        store.open_wait(
+            WaitRecord(
+                wait_id="w-wh-fail",
+                execution_id=eid_wh_fail,
+                attempt_id="att-1",
+                fencing_epoch=1,
+                run_id="run-wf1",
+                step_seq=1,
+                kind="approval",
+                prompt_text="Wait before fail",
+                response_schema_json='{"type": "object"}',
+                requested_by_principal_id="u:a",
+                requested_by_actor="alice",
+            )
+        )
+        store.park_execution(eid_wh_fail)
+        failed_h, did_fail = store.transition_status(eid_wh_fail, "failed", allow_from_parked=True, error="boom")
+        assert did_fail is True and failed_h is not None and failed_h.status == "failed"
+        assert "active_wait_id" not in failed_h.metadata
+        w_after_fail = store.get_wait("w-wh-fail")
+        assert w_after_fail is not None and w_after_fail.status == "cancelled"
+
+        # 4. Outbox drains execution_paused, execution_parked, and execution_resumed cleanly into JournalBackend.
+        assert flush_journal_outbox(store, journal, execution_id=eid_hitl) >= 3
+        hitl_ep1 = journal.read_since(eid_hitl, fencing_epoch=1)
+        hitl_ep2 = journal.read_since(eid_hitl, fencing_epoch=2)
+        assert [r.event_type for r in hitl_ep1] == ["wait_opened", "execution_parked"]
+        assert [r.event_type for r in hitl_ep2] == ["execution_resumed"]
+
 
 class TestSqliteExecutionStoreDurabilityConformance(ExecutionStoreDurabilityConformance):
     """Run the shared durability conformance suite against `SqliteExecutionStore`."""

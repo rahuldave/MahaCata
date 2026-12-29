@@ -1,11 +1,13 @@
 """Internal control-plane HTTP routes for trusted host and VM execution shims.
 
 Every route sits under ``/api/v1/internal/executions/{execution_id}`` and uses
-``@require_worker_token`` on ``WorkerTokenAPIRoute``. Routes reject browser
-``Origin`` and ``Cookie`` headers, authenticate with a per-execution bearer
-token hashed in ``SqliteExecutionStore``, enforce streaming body byte caps and
-finite JSON, and return ``409 Conflict`` when an execution is cancelled,
-terminal, or hits a foreign ``run_id`` collision.
+``@require_worker_token`` on ``WorkerTokenAPIRoute``. Each route rejects browser
+``Origin`` and ``Cookie`` headers, authenticates with a per-execution bearer
+token hashed in ``SqliteExecutionStore``, and enforces streaming body byte caps
+and finite JSON. Routes return ``409 Conflict`` if an execution is cancelled,
+terminal, parked, or fenced by epoch. They also return ``409 Conflict`` for
+active waits, blocking effects, unfinished recovery, or foreign ``run_id``
+collisions.
 """
 
 from __future__ import annotations
@@ -138,7 +140,7 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
         request: Request,
         execution_id: str = Depends(current_worker_execution_id),
     ) -> dict[str, Any]:
-        """Update shim heartbeat_at and reject with 409 Conflict if cancelled or terminal."""
+        """Update shim heartbeat_at and return 409 Conflict if cancelled, terminal, parked, or fenced."""
         doc = await _read_bounded_json_object(request, max_bytes=_MAX_CONTROL_SMALL_BODY_BYTES, allow_empty=True)
         ext_ref = doc.get("external_ref")
         if ext_ref is not None:
@@ -158,7 +160,10 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
         request: Request,
         execution_id: str = Depends(current_worker_execution_id),
     ) -> dict[str, Any]:
-        """Append one or a bounded batch of NDJSON progress events, deduplicated by (execution_id, seq)."""
+        """Append one or a bounded batch of NDJSON progress events.
+
+        Deduplicates events by (execution_id, fencing_epoch, seq).
+        """
         doc = await _read_bounded_json_object(request, max_bytes=MAX_INTERNAL_EVENTS_BYTES, allow_empty=False)
         if "events" in doc:
             raw_events = doc["events"]
@@ -190,6 +195,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
             raise HTTPException(status_code=404, detail=f"execution {execution_id!r} not found")
         if reason == "terminal":
             raise HTTPException(status_code=409, detail="execution is already terminal")
+        if reason != "ok":
+            raise HTTPException(status_code=409, detail=f"cannot append events: {reason}")
         return {"execution_id": execution_id, "accepted": accepted, "deduped": deduped}
 
     @router.post("/{execution_id}/runs")
@@ -198,7 +205,10 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
         request: Request,
         execution_id: str = Depends(current_worker_execution_id),
     ) -> dict[str, Any]:
-        """Attach a child provevi run_id minted by this trusted shim."""
+        """Attach a child provevi run_id minted by this trusted shim.
+
+        Returns 409 Conflict on terminal, parked, fenced, or foreign rows.
+        """
         doc = await _read_bounded_json_object(request, max_bytes=_MAX_CONTROL_SMALL_BODY_BYTES, allow_empty=False)
         run_id = doc.get("run_id")
         if not isinstance(run_id, str) or not run_id:

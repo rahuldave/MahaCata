@@ -775,10 +775,13 @@ def test_sqlite_durability_fencing_edge_cases_and_outbox_chunking(tmp_path: Path
     assert store.expire_overdue_waits(now_iso="2025-01-01T00:00:03Z") == []
 
     # Terminal execution refuses approve/reject/answer on an active wait, but allows cancelled cleanup.
+    # Use upsert() to simulate an orphaned active wait on a terminal row (transition_status auto-cancels waits).
     eid_term_wait = _seed(store, status="running")
     store.acquire_lease(eid_term_wait, attempt_id="att-1", worker_node_id="n1")
     store.open_wait(_make_wait(eid_term_wait, wait_id="w-term-exec"))
-    store.transition_status(eid_term_wait, "cancelled")
+    term_row = store.get(eid_term_wait)
+    assert term_row is not None
+    store.upsert(ExecutionHandle(**{**term_row.__dict__, "status": "cancelled"}))
     for forbidden_st in ("approved", "rejected", "answered"):
         with pytest.raises(ExecutionFencedError, match="is terminal"):
             store.resolve_wait(
