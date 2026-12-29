@@ -71,7 +71,7 @@ def test_3_a_removed_tail_with_a_forged_manifest_fails(catalog, runs, docs):
     manifest["last"] = evidence.sha256_bytes(kept[-1].encode())
     (ev / "manifest.json").write_text(json.dumps(manifest))
     problems = verify(ev)
-    assert "the last event is not run_completed or run_failed" in problems
+    assert "the last event is not run_completed, run_failed or run_paused" in problems
     assert any("the manifest counts" in p for p in problems)
 
 

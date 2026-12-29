@@ -1,6 +1,6 @@
 # The design of provevi
 
-provevi is the evidence store of MahaCata, beside provcat and provrun. Its command is `prove`. This page says what provevi is, the driver interface it offers, the tables it keeps, and how each agent and library is wired to it. [The plan](provevi-plan.md) says how it is built. Phases 1 to 5 (plus Schema v9, evaluations, projects, apps, profiles and catalog-first bundle reading) are built, and [provevi's page](provevi.md) describes them. Phases 6 (`prove serve` OTLP receiver / Claude Code & Codex importers) and 7 (`postgres`) remain planned.
+provevi is the evidence store of MahaCata, beside provcat and provrun. Its command is `prove`. This page says what provevi is, the driver interface it offers, the tables it keeps, and how each agent and library is wired to it. [The plan](provevi-plan.md) says how it is built. Phases 1 to 5 (plus Schema v10, evaluations, projects, apps, profiles and catalog-first bundle reading) are built, and [provevi's page](provevi.md) describes them. Phases 6 (`prove serve` OTLP receiver / Claude Code & Codex importers) and 7 (`postgres`) remain planned.
 
 The design draws on four research notes, written on 2026-10-31:
 
@@ -181,7 +181,7 @@ MLflow holds traces well, but most of a run is not a trace. MLflow has no natura
 | `provevi_experiment_versions` | Each version of an experiment that a run reported, with its pinned URI, its file's hash and its first run. |
 | `provevi_agents` | One row per agent class, with its organisation, domain, environment and name. |
 | `provevi_agent_versions` | Each version of an agent class, with its spec's hash, its settings and its first run. |
-| `provevi_runs` | provrun's run ID, its agent class and spec hash, `run_kind` and `depends_on_runs`, `project_uri` and `project_sha256`, optional 5-segment `app_uri` and `profile_pin`, its experiment and the experiment's pin, actor, status, start and end, evidence mode, parent run, optional `session_id` and `surface` (Schema v9), the hash of the last event, the manifest hash, sealed at and the pinned bundle URI. |
+| `provevi_runs` | provrun's run ID, its agent class and spec hash, `run_kind` and `depends_on_runs`, `project_uri` and `project_sha256`, optional 5-segment `app_uri` and `profile_pin`, its experiment and the experiment's pin, actor, status, start and end, evidence mode, parent run, optional `session_id`, `surface` and `execution_id` (Schema v10), the hash of the last event, the manifest hash, sealed at and the pinned bundle URI. |
 | `provevi_run_params` | The settings of a run, such as the backend, model, tools and limits. Never secrets. |
 | `provevi_events` | Every evidence event, with its hash-chain fields and its trace and span IDs. |
 | `provevi_event_refs` | One row per URI in an event, so that a search by URI is fast. |

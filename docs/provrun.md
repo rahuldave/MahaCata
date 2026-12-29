@@ -272,7 +272,7 @@ outcome = await live.result()
 
 - `{"n": 1, "type": "event", "run_id": ..., "seq": 0, "time": ..., "event": "run_created", "data": {...}}` for each evidence event, as provevi's `shown_at` cuts it;
 - `{"n": 8, "type": "text", "text": "Revenue "}` at the `bodies` level only, for each piece of a streamed reply, or once for the whole of a reply that does not stream;
-- `{"n": 14, "type": "done", "status": "completed", "run_id": ...}` last. The status is `completed`, `failed` or `cancelled`, as the run's last event says. A run that ended before it opened has no events, so its status is that of its task, and its run ID is `null`.
+- `{"n": 14, "type": "done", "status": "completed", "run_id": ...}` last. The status is `completed`, `paused`, `failed` or `cancelled`, as the run's last event says. A run that ended before it opened has no events, so its status is that of its task, and its run ID is `null`.
 
 The level comes from the run's telemetry policy. It is the level of the policy's destination of kind `live`. A run file's `telemetry` section can lower it, or leave the viewer out. A policy with no live viewer shows nothing but the `done` item. [provevi's page](provevi.md#show-a-run-to-a-live-viewer) says what each level shows:
 
@@ -494,6 +494,8 @@ Then provrun pins the experiment through the run's catalog, so the catalog's che
 | `profile_pin` | Optional pinned `profile://org/domain/env/name?at=commit:...` URI that governed the run. |
 | `surface` | Optional app access surface label (such as `react_app`, `cli` or `api`) validated against the app and profile. |
 | `session_id` | Optional multi-turn interaction session identifier indexed in `provevi` Schema v8+. |
+| `execution_id` | Optional orchestrator execution identifier indexed in `provevi` Schema v10. |
+| `attempt_index` | Optional positive integer attempt number within `execution_id`. It defaults to `1` when `execution_id` is non-empty. |
 | `runtime` | Optional execution runtime (`bwrap`, `sandbox_exec`, `single_container`, `subprocess`, `in_process`, or `none`). |
 | `code_pin` | Optional pinned `code+pkg://` commit URI for a workflow worker run. |
 | `image_uri` | Optional pinned `image://` URI resolved for a `single_container` run. |
@@ -526,11 +528,11 @@ Each step writes an evidence event:
 5. The backend writes `sandbox_started`, `prompt_rendered`, each `model_called`, each `tool_called`, each `code_executed` (in Code Mode) and `sandbox_completed`.
 6. The stager hashes the inputs again, and writes `input_verified`. A changed input fails the run.
 7. The outputter writes `output_artifact_created` for each file in the output folder. It does so for a failed run too, so the bundle holds no file that the evidence does not name.
-8. `RunContext` writes `run_completed` or `run_failed`, closes the evidence and writes the bundle.
+8. `RunContext` writes `run_completed`, `run_failed` or `run_paused`, closes the evidence and writes the bundle. To write `run_paused`, pass `status="paused"` and optional `pause_data` to `RunContext.finish()`.
 
 provrun reads and writes only through the `Catalog` that it is given. So every lookup, pin, fetch, snapshot, write and commit of a run goes through the hooks of that catalog. An orchestrator passes its hooks to that catalog, as "Hooks from a program" in [the reference](reference.md#hooks-from-a-program) shows.
 
-If a step raises an error, provrun writes `step_failed` with the error, and the run fails. The evidence of a failed run is still complete, and it verifies.
+If a step raises an error, provrun writes `step_failed` with the error, and the run fails. The evidence of a failed run is still complete, and it verifies. `EVENT_TYPES` in `provrun.evidence` also lists `attempt_recovered` and `unsafe_effect_ambiguous` for durability events.
 
 In the PydanticAI backend, one PydanticAI capability writes `model_called` and `tool_called`. A capability is PydanticAI's hook on each step of an agent run. It records:
 
@@ -562,7 +564,7 @@ The run folder holds the evidence:
 Each event holds the SHA-256 of the line before it. `provr verify` checks these things, by calling provevi, which also has the command `prove verify`:
 
 - the chain, and the sequence number of each event
-- that the first event is `run_created`, and that the last event is `run_completed` or `run_failed`
+- that the first event is `run_created`, and that the last event is `run_completed`, `run_failed` or `run_paused`
 - that the manifest counts every event and ends at the last one
 - that every event and the manifest belong to the run of the folder
 - the payloads, by their SHA-256, and that the payload folder holds exactly the payloads that the manifest lists
@@ -584,7 +586,7 @@ provrun also opens an OpenTelemetry span for each step, with the names of the Ge
 
 Each run is one trace. `run_agent` opens a root span named `run` before it writes `run_created`, and ends it after the event that ends the run. Its attributes name the run and the agent. Its status is an error when the run fails.
 
-Each top-level step is the root span's child, so its `parent_span_id` is the root span's ID. `run_created`, and `run_completed` or `run_failed`, hold the root span's `trace_id` and `span_id`, so a reader finds the root without a guess. Their times are the run's start and end. The root span starts a new trace even when the program that calls `run_agent` has a span open.
+Each top-level step is the root span's child, so its `parent_span_id` is the root span's ID. `run_created`, and `run_completed`, `run_failed` or `run_paused`, hold the root span's `trace_id` and `span_id`, so a reader finds the root without a guess. Their times are the run's start and end. The root span starts a new trace even when the program that calls `run_agent` has a span open.
 
 A tool that the provider ran gets a span too, as a child of the `model_called` span whose response reported it. provrun did not see the tool run, so the span marks only where the call sits, and the event has no `started_at`. Its event still comes after that `model_called`.
 

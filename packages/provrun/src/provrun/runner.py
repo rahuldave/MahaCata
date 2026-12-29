@@ -255,7 +255,8 @@ async def run_agent(
     code_pin: str | None = None,  # Optional pinned code+pkg:// URI recorded on run_created
     image_digest: str | None = None,  # Optional OCI image digest recorded on run_created
     code_dir: str | Path | None = None,  # Optional dev-only local code directory for code+pkg:// worker runs
-    execution_id: str | None = None,  # Optional orchestration execution ID propagated to container labels
+    execution_id: str | None = None,  # Optional orchestration execution ID propagated to container labels and evidence
+    attempt_index: int | None = None,  # Optional 1-based attempt number within execution_id
     allow_http_loopback: bool = False,  # Operator opt-in allowing http://127.0.0.1 MCP upstreams in BrokerGateway
     prompt_suffix: str | None = None,  # Optional suffix appended after resolving a prompt:// URI on agent.prompt
     resolved_image: Any = None,  # Optional host-verified ResolvedImageContext for single_container runs
@@ -405,6 +406,7 @@ async def run_agent(
                 image_digest=image_digest,
                 code_dir=code_dir,
                 execution_id=execution_id,
+                attempt_index=attempt_index,
                 allow_http_loopback=allow_http_loopback,
                 prompt_suffix=prompt_suffix,
                 resolved_image=resolved_image,
@@ -1587,6 +1589,7 @@ async def _run_agent(
     image_digest: str | None = None,
     code_dir: str | Path | None = None,
     execution_id: str | None = None,
+    attempt_index: int | None = None,
     allow_http_loopback: bool = False,
     prompt_suffix: str | None = None,
     resolved_image: Any = None,
@@ -2533,6 +2536,16 @@ async def _run_agent(
             extra_meta["surface"] = surface
         if session_id is not None:
             extra_meta["session_id"] = session_id
+        if execution_id is not None and execution_id.strip():
+            extra_meta["execution_id"] = execution_id.strip()
+            eff_attempt = attempt_index if attempt_index is not None else 1
+            if isinstance(eff_attempt, bool) or not isinstance(eff_attempt, int) or eff_attempt < 1:
+                raise RunSettingError(f"attempt_index must be a positive integer, got {attempt_index!r}")
+            extra_meta["attempt_index"] = eff_attempt
+        elif attempt_index is not None:
+            if isinstance(attempt_index, bool) or not isinstance(attempt_index, int) or attempt_index < 1:
+                raise RunSettingError(f"attempt_index must be a positive integer, got {attempt_index!r}")
+            extra_meta["attempt_index"] = attempt_index
         if (
             resolved_code_manifest is None
             and norm_runtime is not None

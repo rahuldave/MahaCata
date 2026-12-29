@@ -1076,6 +1076,7 @@ def _build_run_trace(
             "trace_imported",
             "run_completed",
             "run_failed",
+            "run_paused",
         }:
             continue
         span_item: dict[str, Any] = {

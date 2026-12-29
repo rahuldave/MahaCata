@@ -42,6 +42,7 @@ from .images import (
 from .mcp import (
     AGENT_MCP_HOSTING_MODES,
     MCP_API_VERSION,
+    MCP_DELIVERY_SEMANTICS,
     MCP_KINDS,
     MCP_TRANSPORTS,
     AgentMcpBoundContext,
@@ -106,6 +107,7 @@ __all__ = [
     "LOCAL_DAEMON_TRANSPORTS",
     "LocalCache",
     "MCP_API_VERSION",
+    "MCP_DELIVERY_SEMANTICS",
     "MCP_KINDS",
     "MCP_TRANSPORTS",
     "ManifestDiscovery",

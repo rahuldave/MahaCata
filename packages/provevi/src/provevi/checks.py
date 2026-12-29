@@ -39,7 +39,7 @@ if TYPE_CHECKING:
     from .store import EvidenceStore, RunRecord
 
 #: The events that end a run. A run's evidence starts with run_created and ends with one of these.
-ENDINGS = ("run_completed", "run_failed")
+ENDINGS = ("run_completed", "run_failed", "run_paused")
 
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -174,7 +174,7 @@ def verify(
     if not types or types[0] != "run_created":
         problems.append("the first event is not run_created")
     if not types or types[-1] not in ENDINGS:
-        problems.append("the last event is not run_completed or run_failed")
+        problems.append("the last event is not run_completed, run_failed or run_paused")
     if sum(t in ENDINGS for t in types) > 1:
         problems.append("the run ends more than once")
     try:

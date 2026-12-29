@@ -1176,7 +1176,7 @@ def build_span_waterfall(
         parent_id = data.get("parent_span_id") if isinstance(data.get("parent_span_id"), str) else None
         trace_id = data.get("trace_id") if isinstance(data.get("trace_id"), str) else None
 
-        if ev.type in ("run_completed", "run_failed", "run_cancelled") and span_id in by_id:
+        if ev.type in ("run_completed", "run_failed", "run_paused", "run_cancelled") and span_id in by_id:
             end_ms = _wf_parse_iso_ms(ev.time)
             if end_ms is not None:
                 by_id[span_id]["_end_ms"] = end_ms
