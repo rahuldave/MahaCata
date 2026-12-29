@@ -327,6 +327,14 @@ def test_executors_dict_score_acceptable_policy_mapping_and_tools_dir(tmp_path: 
         async def reconcile(self, **_kw: Any) -> list[ExecutionHandle]:  # pragma: no cover
             return []
 
+        async def park(
+            self, handle_or_id: Any, *, reason: str, wait_id: str | None = None
+        ) -> ExecutionHandle:  # pragma: no cover
+            raise NotImplementedError
+
+        async def resume(self, handle_or_id: Any) -> ExecutionHandle:  # pragma: no cover
+            raise NotImplementedError
+
         async def list_executions(self, **_kw: Any) -> list[ExecutionHandle]:  # pragma: no cover
             return []
 
@@ -514,7 +522,13 @@ def test_orchestrator_readonly_uri_rowid_tiebreaker_sweep_ids_and_lease_revocati
         payload={"run_file": {}},
     )
     revoked_imm: list[str] = []
-    orch._revoke_leases = lambda ex_id: revoked_imm.append(ex_id)  # type: ignore[method-assign]
+    orig_release_slot = orch._release_attempt_slot
+
+    def _track_release_slot(slot: Any) -> None:
+        revoked_imm.append(slot.execution_id)
+        orig_release_slot(slot)
+
+    orch._release_attempt_slot = _track_release_slot  # type: ignore[method-assign] - test spy for slot release
 
     class _FakeSlowProc:
         pid = 999999

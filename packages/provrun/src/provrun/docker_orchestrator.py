@@ -35,7 +35,9 @@ from .code_pkg import (
     resolve_container_runtime,
 )
 from .context import evidence_mode
-from .errors import ProvrunError, RunSettingError
+from .durability_store import flush_journal_outbox
+from .errors import ExecutionFencedError, ProvrunError, RunSettingError
+from .journal import JournalBackend, LocalFileJournalBackend
 from .image_resolver import (
     AttestationRequest,
     ImageResolver,
@@ -57,6 +59,7 @@ from .mcp_cli import RELAY_EXEC_BIN_NAME, stage_tools_bin
 from .orchestrator import (
     _NEVER_FORWARD_ENV_KEYS,
     _QUEUED_RECONCILE_GRACE_SECONDS,
+    _UNFENCED_STOP,
     PARKED_EXECUTION_STATUSES,
     TERMINAL_EXECUTION_STATUSES,
     ExecutionHandle,
@@ -65,7 +68,15 @@ from .orchestrator import (
     ExecutionStore,
     Orchestrator,
     SqliteExecutionStore,
+    _append_cancelled_event_idempotent,
+    _epoch_fence_kwargs,
     _extract_run_ids,
+    _handle_runner_parked_outcome,
+    _is_current_attempt_epoch,
+    _parked_epoch_moved,
+    _reconcile_execution_with_lease,
+    _record_park_journal_and_event,
+    _safe_get_lease,
     _utc_now,
     default_executions_db,
 )
@@ -1694,22 +1705,30 @@ class LocalDockerOrchestrator(Orchestrator):
         self,
         store: ExecutionStore | None = None,  # Optional ExecutionStore; None opens default_executions_db()
         *,
-        work_dir: str | Path | None = None,  # Folder storing NDJSON execution event logs
+        work_dir: str | Path | None = None,  # Folder storing NDJSON execution event logs and journal
+        journal: JournalBackend | None = None,  # Optional JournalBackend; None uses LocalFileJournalBackend
         secrets_manager: SecretsManager | None = None,  # Host-side SecretsManager for credential_refs
         docker_bin: str | None = None,  # Optional explicit path to the docker CLI binary
         catalog: Catalog | None = None,  # Optional provcat Catalog for resolving image:// URIs in plans
         environ: Mapping[str, str] | None = None,  # Optional host environment mapping
+        evidence_store: Any = None,  # Optional provevi EvidenceStore for Seal-on-Pause crash sealing
+        runs_root: str | Path | None = None,  # Optional provevi runs_root for Seal-on-Pause crash sealing
+        worker_node_id: str = "local",  # Host or node identifier recorded in provrun_worker_leases
     ) -> None:
         self.store = store if store is not None else SqliteExecutionStore(default_executions_db(environ=environ))
         base_dir = self.store.storage_dir()
         if base_dir is None:
             base_dir = default_executions_db(environ=environ).parent
         self.work_dir = Path(work_dir).expanduser().resolve() if work_dir is not None else base_dir / "executions"
+        self.journal: JournalBackend = journal if journal is not None else LocalFileJournalBackend(self.work_dir)
         self.secrets_manager = (
             secrets_manager if secrets_manager is not None else default_secrets_manager(environ=environ)
         )
         self.catalog = catalog
         self._docker_bin = docker_bin
+        self.evidence_store = evidence_store
+        self.runs_root = Path(runs_root).expanduser().resolve() if runs_root is not None else None
+        self.worker_node_id = worker_node_id
         self._tasks: dict[str, asyncio.Task[ExecutionHandle]] = {}
         self._results: dict[str, Any] = {}
         self._leases: dict[str, list[SecretLease]] = {}
@@ -2010,6 +2029,14 @@ class LocalDockerOrchestrator(Orchestrator):
                 },
             )
             self.store.upsert(handle)
+            attempt_lease, supports_leases = _safe_get_lease(self.store, plan.execution_id)
+            if supports_leases and attempt_lease is None:
+                attempt_lease = self.store.acquire_lease(
+                    plan.execution_id,
+                    attempt_id=f"att-1-{uuid.uuid4().hex[:8]}",
+                    worker_node_id=self.worker_node_id,
+                )
+            attempt_epoch = attempt_lease.fencing_epoch if attempt_lease is not None else None
             self.store.append_event(
                 event_log,
                 {
@@ -2030,8 +2057,15 @@ class LocalDockerOrchestrator(Orchestrator):
                         pass
             raise
 
+        epoch_kw = _epoch_fence_kwargs(
+            self.store,
+            plan.execution_id,
+            attempt_epoch,
+            supports_leases=supports_leases,
+        )
+
         async def _runner() -> ExecutionHandle:
-            """Execute callable_fn, persist terminal status, and release leases."""
+            """Execute `callable_fn`, persist terminal or parked status, and release leases."""
             try:
                 res = await callable_fn()
             except asyncio.CancelledError:
@@ -2041,6 +2075,7 @@ class LocalDockerOrchestrator(Orchestrator):
                     "cancelled",
                     finished_at=fin,
                     error="cancelled",
+                    **epoch_kw,
                 )
                 if transitioned:
                     self.store.append_event(
@@ -2056,6 +2091,7 @@ class LocalDockerOrchestrator(Orchestrator):
                         "cancelled",
                         finished_at=fin,
                         error="cancelled",
+                        **epoch_kw,
                     )
                     if transitioned:
                         self.store.append_event(
@@ -2070,6 +2106,7 @@ class LocalDockerOrchestrator(Orchestrator):
                     "failed",
                     finished_at=fin,
                     error=err_text,
+                    **epoch_kw,
                 )
                 if transitioned:
                     self.store.append_event(
@@ -2079,8 +2116,6 @@ class LocalDockerOrchestrator(Orchestrator):
                 return updated or handle
             else:
                 fin = _utc_now()
-                self._results[plan.execution_id] = res
-                self._evict_finished()
                 run_ids = _extract_run_ids(res)
                 res_json = (
                     res.to_dict() if hasattr(res, "to_dict") else (res if isinstance(res, (dict, list)) else None)
@@ -2093,14 +2128,36 @@ class LocalDockerOrchestrator(Orchestrator):
                         finished_at=fin,
                         error="cancelled",
                         result=res_json,
+                        **epoch_kw,
                     )
                     if transitioned:
+                        self._results[plan.execution_id] = res
+                        self._evict_finished()
                         self.store.append_event(
                             event_log,
                             {"type": "execution_cancelled", "execution_id": plan.execution_id, "ts": fin},
                         )
                     return updated or handle
                 outcome_status = getattr(res, "status", None)
+                if outcome_status in PARKED_EXECUTION_STATUSES:
+                    parked_out = _handle_runner_parked_outcome(
+                        store=self.store,
+                        journal=self.journal,
+                        execution_id=plan.execution_id,
+                        outcome_status=str(outcome_status),
+                        run_ids=run_ids,
+                        result_json=res_json,
+                        event_log=event_log,
+                        fallback_handle=handle,
+                        pause_reason=str(getattr(res, "pause_reason", None) or "paused"),
+                        fencing_epoch=attempt_epoch,
+                    )
+                    if parked_out.status in PARKED_EXECUTION_STATUSES and _is_current_attempt_epoch(
+                        self.store, plan.execution_id, attempt_epoch
+                    ):
+                        self._results[plan.execution_id] = res
+                        self._evict_finished()
+                    return parked_out
                 if outcome_status in ("failed", "cancelled"):
                     err_obj = getattr(res, "error", None)
                     err_text = str(err_obj) if err_obj is not None else f"execution {outcome_status}"
@@ -2113,8 +2170,11 @@ class LocalDockerOrchestrator(Orchestrator):
                         exit_code=1,
                         error=err_text,
                         result=res_json,
+                        **epoch_kw,
                     )
                     if transitioned:
+                        self._results[plan.execution_id] = res
+                        self._evict_finished()
                         self.store.append_event(
                             event_log,
                             {
@@ -2133,8 +2193,11 @@ class LocalDockerOrchestrator(Orchestrator):
                     finished_at=fin,
                     exit_code=0,
                     result=res_json,
+                    **epoch_kw,
                 )
                 if transitioned:
+                    self._results[plan.execution_id] = res
+                    self._evict_finished()
                     self.store.append_event(
                         event_log,
                         {
@@ -2146,8 +2209,18 @@ class LocalDockerOrchestrator(Orchestrator):
                     )
                 return updated or handle
             finally:
-                self._cancelling.discard(plan.execution_id)
-                self.release_leases(plan.execution_id)
+                if _is_current_attempt_epoch(self.store, plan.execution_id, attempt_epoch):
+                    self._cancelling.discard(plan.execution_id)
+                    if not leases or self._leases.get(plan.execution_id) is leases:
+                        self.release_leases(plan.execution_id)
+                else:
+                    if self._leases.get(plan.execution_id) is leases:
+                        self._leases.pop(plan.execution_id, None)
+                    for sec_lease in leases:
+                        try:
+                            self.secrets_manager.revoke(sec_lease)
+                        except Exception:  # pragma: no cover - defensive cleanup guard
+                            pass
 
         self._tasks[plan.execution_id] = asyncio.create_task(_runner())
         return handle
@@ -2176,8 +2249,8 @@ class LocalDockerOrchestrator(Orchestrator):
     async def stream_events(
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
-    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding event dicts until terminal status
-        """Stream NDJSON execution events until the execution reaches a terminal status."""
+    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding event dicts until terminal or parked status
+        """Stream NDJSON execution events until the execution reaches a terminal or parked status."""
         eid = self._id_of(handle_or_id)
         offset = 0
         while True:
@@ -2185,7 +2258,7 @@ class LocalDockerOrchestrator(Orchestrator):
             events, offset = self.store.read_events_with_offset(cur.event_log_path, offset=offset)
             for item in events:
                 yield item
-            if cur.status in TERMINAL_EXECUTION_STATUSES:
+            if cur.status in TERMINAL_EXECUTION_STATUSES or cur.status in PARKED_EXECUTION_STATUSES:
                 break
             await asyncio.sleep(0.05)
 
@@ -2245,20 +2318,19 @@ class LocalDockerOrchestrator(Orchestrator):
                         raise
             cur_after = await self.status(eid)
             if cur_after.status in TERMINAL_EXECUTION_STATUSES:
+                if cur_after.status == "cancelled":
+                    _append_cancelled_event_idempotent(self.store, cur_after.event_log_path, eid, reason="cancelled")
                 return cur_after
             fin = _utc_now()
-            cancel_kw: dict[str, Any] = {"finished_at": fin, "error": "cancelled"}
-            if cur_after.status in PARKED_EXECUTION_STATUSES:
-                cancel_kw["allow_from_parked"] = True
-            updated, transitioned = self.store.transition_status(eid, "cancelled", **cancel_kw)
-            if not transitioned and updated is not None and updated.status in PARKED_EXECUTION_STATUSES:
-                updated, transitioned = self.store.transition_status(
-                    eid, "cancelled", finished_at=fin, error="cancelled", allow_from_parked=True
-                )
-            if transitioned and cur_after.event_log_path:
-                self.store.append_event(
-                    cur_after.event_log_path,
-                    {"type": "execution_cancelled", "execution_id": eid, "ts": fin},
+            updated, transitioned = self.store.transition_status(
+                eid, "cancelled", finished_at=fin, error="cancelled", allow_from_parked=True
+            )
+            if updated is not None and (transitioned or updated.status == "cancelled"):
+                _append_cancelled_event_idempotent(
+                    self.store,
+                    updated.event_log_path or cur_after.event_log_path,
+                    eid,
+                    reason="cancelled",
                 )
             return updated or await self.status(eid)
         finally:
@@ -2268,8 +2340,8 @@ class LocalDockerOrchestrator(Orchestrator):
     async def wait(
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
-    ) -> ExecutionOutcome:  # Terminal ExecutionOutcome with result or error
-        """Wait until the execution finishes and return its ExecutionOutcome."""
+    ) -> ExecutionOutcome:  # Terminal or parked ExecutionOutcome with result or error
+        """Wait until the execution reaches a terminal or parked status and return its outcome."""
         eid = self._id_of(handle_or_id)
         task = self._tasks.get(eid)
         if task is not None and not task.done():
@@ -2281,7 +2353,7 @@ class LocalDockerOrchestrator(Orchestrator):
                     raise
         while True:
             cur = await self.status(eid)
-            if cur.status in TERMINAL_EXECUTION_STATUSES:
+            if cur.status in TERMINAL_EXECUTION_STATUSES or cur.status in PARKED_EXECUTION_STATUSES:
                 return ExecutionOutcome(
                     handle=cur,
                     result=self._results.get(eid, cur.result),
@@ -2290,7 +2362,7 @@ class LocalDockerOrchestrator(Orchestrator):
             if task is None:
                 await self.reconcile(predicate=lambda h: h.execution_id == eid)
                 cur = await self.status(eid)
-                if cur.status in TERMINAL_EXECUTION_STATUSES:
+                if cur.status in TERMINAL_EXECUTION_STATUSES or cur.status in PARKED_EXECUTION_STATUSES:
                     return ExecutionOutcome(
                         handle=cur,
                         result=self._results.get(eid, cur.result),
@@ -2487,48 +2559,124 @@ class LocalDockerOrchestrator(Orchestrator):
             min_orphan_age_seconds=orphan_age,
         )
 
+    async def _stop_parked_runtime(
+        self,
+        eid: str,
+        *,
+        parked_epoch: Any = _UNFENCED_STOP,
+    ) -> None:
+        """Stop labeled Docker containers and networks, cancel any runner task, and revoke leases.
+
+        Skips remaining steps if the fencing epoch has moved past `parked_epoch`.
+        """
+        if _parked_epoch_moved(self.store, eid, parked_epoch):
+            return
+        with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
+            await asyncio.to_thread(self._stop_containers_by_label, eid)
+        if _parked_epoch_moved(self.store, eid, parked_epoch):
+            return
+        with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
+            await asyncio.to_thread(self._remove_networks_by_label, eid)
+        if _parked_epoch_moved(self.store, eid, parked_epoch):
+            return
+        task = self._tasks.get(eid)
+        if task is not None:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            if not _parked_epoch_moved(self.store, eid, parked_epoch) and self._tasks.get(eid) is task:
+                self._tasks.pop(eid, None)
+        if not _parked_epoch_moved(self.store, eid, parked_epoch):
+            self.release_leases(eid)
+
+    async def park(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+        *,
+        reason: str,  # Human-readable pause or wait reason
+        wait_id: str | None = None,  # Optional active wait_id transitioning to waiting_human
+    ) -> ExecutionHandle:  # Updated parked ExecutionHandle (waiting_human or paused)
+        """Commit `park_execution()`, flush the outbox, and emit an idempotent parked event.
+
+        Stops labeled containers and networks, cancels any runner task, and revokes leases if
+        the epoch has not moved. If `cancel_requested` committed `cancelled`, cleanup runs unfenced.
+        """
+        eid = self._id_of(handle_or_id)
+        try:
+            updated, lease, transitioned = self.store.park_execution(
+                eid,
+                reason=reason,
+                active_wait_id=wait_id,
+            )
+        except ExecutionFencedError:
+            cur_after = self.store.get(eid)
+            if cur_after is not None and cur_after.status == "cancelled":
+                with contextlib.suppress(Exception):
+                    flush_journal_outbox(self.store, self.journal, eid)
+                _append_cancelled_event_idempotent(
+                    self.store,
+                    cur_after.event_log_path,
+                    eid,
+                    reason="cancelled by user",
+                )
+                await self._stop_parked_runtime(eid)
+            raise
+        parked_epoch = lease.fencing_epoch if lease is not None else None
+        try:
+            _record_park_journal_and_event(
+                store=self.store,
+                journal=self.journal,
+                updated=updated,
+                lease=lease,
+                transitioned=transitioned,
+                fallback_reason=reason,
+            )
+        finally:
+            await self._stop_parked_runtime(eid, parked_epoch=parked_epoch)
+        return updated
+
+    async def resume(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Re-queued ExecutionHandle with rotated shim token and bumped attempt_index
+        """Rotate `shim_token_sha256`, bump `attempt_index` and `fencing_epoch`, and requeue a parked execution."""
+        eid = self._id_of(handle_or_id)
+        updated, new_lease, _ = self.store.prepare_resume(eid, worker_node_id=self.worker_node_id)
+        self._tasks.pop(eid, None)
+        self._results.pop(eid, None)
+        flush_journal_outbox(self.store, self.journal, eid)
+        if updated.event_log_path:
+            self.store.append_event(
+                updated.event_log_path,
+                {
+                    "type": "execution_resumed",
+                    "execution_id": eid,
+                    "attempt_index": new_lease.attempt_index,
+                    "fencing_epoch": new_lease.fencing_epoch,
+                    "ts": _utc_now(),
+                },
+            )
+        return updated
+
     async def reconcile(
         self,
         *,
         predicate: Callable[[ExecutionHandle], bool] | None = None,  # Optional per-handle filter
         skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
         grace_seconds: float = _QUEUED_RECONCILE_GRACE_SECONDS,  # Startup grace window before marking missing
-    ) -> list[ExecutionHandle]:  # Handles marked failed/cancelled because their container is no longer running
-        """Inspect Docker labels, fence and mark orphaned executions, and clean up sidecars and networks.
-
-        Skips `queued_for_dispatch` and mid-recovery rows, and fences each `transition_status()`
-        call with `fencing_epoch` or `require_no_lease` before stopping containers or removing
-        networks. Marks handles `cancelled` when `cancel_requested` is set, or `failed` otherwise.
-        """
+    ) -> list[ExecutionHandle]:  # Handles recovered as failed or cancelled during reconciliation
+        """Inspect Docker labels, recover orphaned or mid-recovery executions with fenced CAS, and clean up orphans."""
         caller_skip = frozenset(skip_ids)
         skip_set = set(caller_skip) | {eid for eid, t in self._tasks.items() if not t.done()}
-        all_reconcilable: list[ExecutionHandle] = []
-        lease_epochs: dict[str, int] = {}
-        no_lease_eids: set[str] = set()
-        for h in self.store.list_reconcilable():
-            if h.orchestrator_name != self.name:
+        all_reconcilable = [h for h in self.store.list_reconcilable() if h.orchestrator_name == self.name]
+        grace_eids: set[str] = set()
+        for h in all_reconcilable:
+            if not self._is_within_startup_grace(h, grace_seconds=grace_seconds):
                 continue
-            is_stage1_candidate = h.status == "running" or (
-                h.status == "queued" and not bool((h.metadata or {}).get("queued_for_dispatch"))
-            )
-            if not is_stage1_candidate:
-                continue
-            supports_leases = True
-            try:
-                lease = self.store.get_lease(h.execution_id)
-            except NotImplementedError:
-                lease = None
-                supports_leases = False
-            if lease is not None:
-                if lease.recovered_from_epoch != lease.fencing_epoch:
-                    continue
-                lease_epochs[h.execution_id] = lease.fencing_epoch
-            elif supports_leases:
-                no_lease_eids.add(h.execution_id)
-            all_reconcilable.append(h)
-        grace_eids = {
-            h.execution_id for h in all_reconcilable if self._is_within_startup_grace(h, grace_seconds=grace_seconds)
-        }
+            h_lease, _ = _safe_get_lease(self.store, h.execution_id)
+            if h_lease is None or h_lease.recovered_from_epoch == h_lease.fencing_epoch:
+                grace_eids.add(h.execution_id)
         candidates = [
             h
             for h in all_reconcilable
@@ -2547,36 +2695,74 @@ class LocalDockerOrchestrator(Orchestrator):
         transitioned: list[ExecutionHandle] = []
         now = _utc_now()
         for handle in candidates:
-            if handle.execution_id in live_eids:
-                continue
+            eid = handle.execution_id
+            lease, supports_leases = _safe_get_lease(self.store, eid)
+            mid_recovery = lease is not None and lease.recovered_from_epoch != lease.fencing_epoch
+            if not mid_recovery:
+                if handle.status in PARKED_EXECUTION_STATUSES:
+                    continue
+                if handle.status == "queued" and bool((handle.metadata or {}).get("queued_for_dispatch")):
+                    continue
+                if eid in live_eids:
+                    continue
+
+            def _cleanup_docker_for_eid(target_eid: str = eid) -> None:
+                """Stop labeled containers and remove labeled networks once recovery CAS is won."""
+                with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
+                    self._stop_containers_by_label(target_eid)
+                with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
+                    self._remove_networks_by_label(target_eid)
+
             cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
             target_status = "cancelled" if cancel_requested else "failed"
             err_msg = "cancelled" if cancel_requested else "reconciled: container no longer running"
-            trans_kw: dict[str, Any] = {"finished_at": now, "error": err_msg}
-            if handle.execution_id in lease_epochs:
-                trans_kw["fencing_epoch"] = lease_epochs[handle.execution_id]
-            elif handle.execution_id in no_lease_eids:
-                trans_kw["require_no_lease"] = True
-            updated, did_transition = self.store.transition_status(
-                handle.execution_id,
-                target_status,
-                **trans_kw,
-            )
-            if not did_transition:
-                continue
-            with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
-                await asyncio.to_thread(self._stop_containers_by_label, handle.execution_id)
-            with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
-                await asyncio.to_thread(self._remove_networks_by_label, handle.execution_id)
-            if handle.event_log_path:
-                ev_type = "execution_cancelled" if cancel_requested else "execution_failed"
-                ev_doc: dict[str, Any] = {"type": ev_type, "execution_id": handle.execution_id, "ts": now}
-                if not cancel_requested:
-                    ev_doc["error"] = err_msg
-                self.store.append_event(handle.event_log_path, ev_doc)
-            if updated is not None:
-                transitioned.append(updated)
-            self.release_leases(handle.execution_id)
+            if lease is not None:
+                updated = await asyncio.to_thread(
+                    _reconcile_execution_with_lease,
+                    store=self.store,
+                    journal=self.journal,
+                    handle=handle,
+                    lease=lease,
+                    mid_recovery=mid_recovery,
+                    worker_node_id=self.worker_node_id,
+                    target_error=err_msg,
+                    failed_event_error=err_msg,
+                    runs_root=self.runs_root,
+                    evidence_store=self.evidence_store,
+                    now_iso=now,
+                    on_cas_won=_cleanup_docker_for_eid,
+                )
+                if updated is not None:
+                    transitioned.append(updated)
+                    rec_ep = (updated.metadata or {}).get("fencing_epoch")
+                    if _is_current_attempt_epoch(self.store, eid, rec_ep if isinstance(rec_ep, int) else None):
+                        self.release_leases(eid)
+            else:
+                no_lease_kw: dict[str, Any] = {"require_no_lease": True} if supports_leases else {}
+                updated, did_transition = self.store.transition_status(
+                    eid,
+                    target_status,
+                    finished_at=now,
+                    error=err_msg,
+                    expected_status=handle.status,
+                    respect_cancel_requested=True,
+                    **no_lease_kw,
+                )
+                if did_transition:
+                    await asyncio.to_thread(_cleanup_docker_for_eid)
+                    if handle.event_log_path:
+                        ev_type = (
+                            "execution_cancelled"
+                            if updated is not None and updated.status == "cancelled"
+                            else "execution_failed"
+                        )
+                        ev_doc = {"type": ev_type, "execution_id": eid, "ts": now}
+                        if ev_type != "execution_cancelled":
+                            ev_doc["error"] = err_msg
+                        self.store.append_event(handle.event_log_path, ev_doc)
+                    if updated is not None:
+                        transitioned.append(updated)
+                    self.release_leases(eid)
         if predicate is None:
             with contextlib.suppress(ProvrunError, OSError, subprocess.SubprocessError):
                 await asyncio.to_thread(self._sweep_orphan_resources, skip_ids=caller_skip, grace_seconds=grace_seconds)

@@ -341,8 +341,10 @@ def _open_cli_orchestrator(
     runs_root: str | Path | None,
     *,
     create: bool = True,
+    with_evidence: bool = False,
 ) -> Any:
     """Open a LocalProcessOrchestrator backed by the resolved sibling executions.db."""
+    from .context import default_runs_root
     from .orchestrator import LocalProcessOrchestrator, SqliteExecutionStore, default_executions_db
 
     env_explicit = (os.environ.get("PROVEVI_EXECUTIONS_DB") or "").strip()
@@ -356,7 +358,22 @@ def _open_cli_orchestrator(
         db_path = Path(runs_root).expanduser().resolve() / "executions.db"
     else:
         db_path = default_executions_db()
-    return LocalProcessOrchestrator(SqliteExecutionStore(db_path, create=create))
+    ev_store: Any = None
+    resolved_runs = Path(runs_root).expanduser().resolve() if runs_root else None
+    if with_evidence:
+        from provevi import SqliteStore as _ProveviSqliteStore, open_store
+
+        if store_uri:
+            sqlite_missing = store_uri.startswith("sqlite:///") and not Path(store_uri[10:]).expanduser().is_file()
+            if not sqlite_missing:
+                ev_store = open_store(store_uri, resolved_runs, create=False)
+        if resolved_runs is None and not isinstance(ev_store, _ProveviSqliteStore):
+            resolved_runs = default_runs_root()
+    return LocalProcessOrchestrator(
+        SqliteExecutionStore(db_path, create=create),
+        evidence_store=ev_store,
+        runs_root=resolved_runs,
+    )
 
 
 def _run_file_to_payload_dict(rf: Any) -> dict[str, Any]:
@@ -1000,7 +1017,13 @@ def cmd_executions(args) -> int:
 
     store_uri = _resolve_store_uri(args.store, None)
     readonly = args.exec_cmd in {"list", "show"}
-    orch = _open_cli_orchestrator(args.executions_db, store_uri, args.runs, create=not readonly)
+    orch = _open_cli_orchestrator(
+        args.executions_db,
+        store_uri,
+        args.runs,
+        create=not readonly,
+        with_evidence=(args.exec_cmd == "reconcile"),
+    )
 
     if args.exec_cmd == "list":
         handles = asyncio.run(orch.list_executions(status=args.status, kind=args.kind, limit=args.limit))
@@ -1039,7 +1062,11 @@ def cmd_executions(args) -> int:
     from .docker_orchestrator import LocalDockerOrchestrator
 
     reconciled = list(asyncio.run(orch.reconcile()))
-    docker_orch = LocalDockerOrchestrator(orch.store)
+    docker_orch = LocalDockerOrchestrator(
+        orch.store,
+        evidence_store=orch.evidence_store,
+        runs_root=orch.runs_root,
+    )
     reconciled.extend(asyncio.run(docker_orch.reconcile()))
     if args.json:
         print(json.dumps([h.to_dict() for h in reconciled], indent=2))
@@ -2108,14 +2135,16 @@ def main(
     ex_sh.add_argument("--json", action="store_true", help="output JSON")
     ex_sh.set_defaults(fn=cmd_executions)
 
-    ex_ca = ex_sub.add_parser("cancel", help="cancel a running or queued execution")
+    ex_ca = ex_sub.add_parser("cancel", help="cancel a running, queued or parked execution")
     ex_ca.add_argument("execution_id", metavar="EXEC_ID")
     _add_store_runs_overrides(ex_ca)
     ex_ca.add_argument("--executions-db", help="path to executions.db")
     ex_ca.add_argument("--json", action="store_true", help="output JSON")
     ex_ca.set_defaults(fn=cmd_executions)
 
-    ex_rc = ex_sub.add_parser("reconcile", help="mark orphaned running local_process executions as failed")
+    ex_rc = ex_sub.add_parser(
+        "reconcile", help="recover orphaned local and Docker executions and unfinished recoveries"
+    )
     _add_store_runs_overrides(ex_rc)
     ex_rc.add_argument("--executions-db", help="path to executions.db")
     ex_rc.add_argument("--json", action="store_true", help="output JSON")

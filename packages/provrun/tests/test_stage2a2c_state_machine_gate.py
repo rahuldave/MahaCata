@@ -633,10 +633,11 @@ def test_stage1_orchestrators_reconcile_and_cancel_parked_and_fenced(
 
     def _racing_proc_trans(eid: str, status: str, **kw: Any) -> tuple[ExecutionHandle | None, bool]:
         if eid == eid_p_toctou_ep:
+            # Compete against the reconciler's recovery epoch (epoch 2 -> epoch 3) right before transition_status().
             store.claim_recovery_lease(
-                eid_p_toctou_ep, expected_fencing_epoch=1, recovery_attempt_id="r-p", worker_node_id="n9"
+                eid_p_toctou_ep, expected_fencing_epoch=2, recovery_attempt_id="r-p", worker_node_id="n9"
             )
-            store.mark_recovery_complete(eid_p_toctou_ep, fencing_epoch=2)
+            store.mark_recovery_complete(eid_p_toctou_ep, fencing_epoch=3)
         elif eid == eid_p_toctou_nl:
             store.acquire_lease(eid_p_toctou_nl, attempt_id="att-race", worker_node_id="n9")
         return real_trans_proc(eid, status, **kw)
@@ -646,11 +647,12 @@ def test_stage1_orchestrators_reconcile_and_cancel_parked_and_fenced(
     reconciled_p = asyncio.run(proc_orch.reconcile())
     monkeypatch.setattr(store, "transition_status", real_trans_proc)
     rec_p_ids = {h.execution_id: h.status for h in reconciled_p}
-    assert rec_p_ids == {eid_p_fail: "failed", eid_p_canc: "cancelled"}
-    assert store.get(eid_p_mid).status == "running"  # type: ignore[union-attr] - skipped mid-recovery
+    assert rec_p_ids == {eid_p_fail: "failed", eid_p_canc: "cancelled", eid_p_mid: "failed"}
+    mid_lease_p = store.get_lease(eid_p_mid)
+    assert mid_lease_p is not None and mid_lease_p.recovered_from_epoch == mid_lease_p.fencing_epoch
     assert store.get(eid_p_dispatch_q).status == "queued"  # type: ignore[union-attr] - skipped dispatch queue
-    assert store.get(eid_p_toctou_ep).status == "running"  # type: ignore[union-attr] - fenced clean epoch 2
-    assert store.get_lease(eid_p_toctou_ep).fencing_epoch == 2  # type: ignore[union-attr] - lease at epoch 2
+    assert store.get(eid_p_toctou_ep).status == "running"  # type: ignore[union-attr] - fenced clean epoch 3
+    assert store.get_lease(eid_p_toctou_ep).fencing_epoch == 3  # type: ignore[union-attr] - lease at epoch 3
     assert not (tmp_path / "p_toctou_ep.jsonl").exists()
     assert store.get(eid_p_toctou_nl).status == "running"  # type: ignore[union-attr] - fenced require_no_lease
     assert store.get_lease(eid_p_toctou_nl).fencing_epoch == 1  # type: ignore[union-attr] - acquired epoch 1
@@ -736,34 +738,40 @@ def test_stage1_orchestrators_reconcile_and_cancel_parked_and_fenced(
         event_log_path=str(tmp_path / "d_toctou_nl.jsonl"),
     )
 
-    # Simulate TOCTOU: eid_d_toctou advances to CLEAN epoch 2 and eid_d_toctou_nl acquires epoch 1 before transition.
+    # Simulate TOCTOU: eid_d_toctou loses recovery CAS to a competing epoch-2 bump BEFORE container teardown,
+    # and eid_d_toctou_nl acquires epoch 1 right before unleased transition_status(require_no_lease=True).
+    real_claim_d = store.claim_recovery_lease
     real_trans = store.transition_status
 
-    def _racing_trans(eid: str, status: str, **kw: Any) -> tuple[ExecutionHandle | None, bool]:
+    def _racing_claim_d(eid: str, **kw: Any):
         if eid == eid_d_toctou:
-            store.claim_recovery_lease(
-                eid_d_toctou, expected_fencing_epoch=1, recovery_attempt_id="r", worker_node_id="n9"
-            )
+            real_claim_d(eid_d_toctou, expected_fencing_epoch=1, recovery_attempt_id="r", worker_node_id="n9")
             store.mark_recovery_complete(eid_d_toctou, fencing_epoch=2)
-        elif eid == eid_d_toctou_nl:
+        return real_claim_d(eid, **kw)
+
+    def _racing_trans(eid: str, status: str, **kw: Any) -> tuple[ExecutionHandle | None, bool]:
+        if eid == eid_d_toctou_nl:
             store.acquire_lease(eid_d_toctou_nl, attempt_id="att-race", worker_node_id="n9")
         return real_trans(eid, status, **kw)
 
+    monkeypatch.setattr(store, "claim_recovery_lease", _racing_claim_d)
     monkeypatch.setattr(store, "transition_status", _racing_trans)
     reconciled_d = asyncio.run(docker_orch.reconcile(grace_seconds=0.0))
+    monkeypatch.setattr(store, "claim_recovery_lease", real_claim_d)
     monkeypatch.setattr(store, "transition_status", real_trans)
     rec_d_ids = {h.execution_id: h.status for h in reconciled_d}
-    assert rec_d_ids == {eid_d_fail: "failed", eid_d_canc: "cancelled"}
-    assert store.get(eid_d_mid).status == "running"  # type: ignore[union-attr] - skipped mid-recovery
+    assert rec_d_ids == {eid_d_fail: "failed", eid_d_canc: "cancelled", eid_d_mid: "failed"}
+    mid_lease_d = store.get_lease(eid_d_mid)
+    assert mid_lease_d is not None and mid_lease_d.recovered_from_epoch == mid_lease_d.fencing_epoch
     assert store.get(eid_d_toctou).status == "running"  # type: ignore[union-attr] - fenced clean epoch 2
     assert store.get_lease(eid_d_toctou).fencing_epoch == 2  # type: ignore[union-attr] - clean epoch 2
     assert not (tmp_path / "d_toctou.jsonl").exists()
     assert store.get(eid_d_toctou_nl).status == "running"  # type: ignore[union-attr] - fenced require_no_lease
     assert store.get_lease(eid_d_toctou_nl).fencing_epoch == 1  # type: ignore[union-attr] - acquired epoch 1
     assert not (tmp_path / "d_toctou_nl.jsonl").exists()
-    # Container/network teardown ran ONLY for the two transitioned rows, NEVER for either fenced TOCTOU row!
-    assert set(stopped_eids) == {eid_d_fail, eid_d_canc}
-    assert set(removed_net_eids) == {eid_d_fail, eid_d_canc}
+    # Container/network teardown ran ONLY for the reconciled rows, NEVER for either fenced TOCTOU row!
+    assert set(stopped_eids) == {eid_d_fail, eid_d_canc, eid_d_mid}
+    assert set(removed_net_eids) == {eid_d_fail, eid_d_canc, eid_d_mid}
 
     # Docker cancel() cleanly cancels a parked waiting_human execution and its active wait.
     eid_d_park = _seed(
@@ -811,7 +819,7 @@ def test_stage1_orchestrators_reconcile_and_cancel_parked_and_fenced(
     )
     assert rep_rec_ok is False and rep_rec_reason == "recovery_in_progress"
 
-    # Parked row with active recovery lease is returned by list_reconcilable() but skipped by Stage 1 reconcile().
+    # Parked row with active recovery lease is returned by list_reconcilable() and finished by reconcile().
     eid_p_park_rec = _seed(store, status="running", orchestrator_name=proc_orch.name, external_ref="pid:999990")
     store.acquire_lease(eid_p_park_rec, attempt_id="att-1", worker_node_id="n1")
     store.claim_recovery_lease(eid_p_park_rec, expected_fencing_epoch=1, recovery_attempt_id="r", worker_node_id="n2")
@@ -819,7 +827,8 @@ def test_stage1_orchestrators_reconcile_and_cancel_parked_and_fenced(
     assert p_row is not None
     store.upsert(ExecutionHandle(**{**p_row.__dict__, "status": "paused"}))
     assert eid_p_park_rec in [h.execution_id for h in store.list_reconcilable()]
-    assert asyncio.run(proc_orch.reconcile(predicate=lambda h: h.execution_id == eid_p_park_rec)) == []
+    rec_p_park = asyncio.run(proc_orch.reconcile(predicate=lambda h: h.execution_id == eid_p_park_rec))
+    assert [h.execution_id for h in rec_p_park] == [eid_p_park_rec] and rec_p_park[0].status == "failed"
 
     eid_d_park_rec = _seed(store, status="running", orchestrator_name=docker_orch.name, topology="single_container")
     store.acquire_lease(eid_d_park_rec, attempt_id="att-1", worker_node_id="n1")
@@ -827,10 +836,10 @@ def test_stage1_orchestrators_reconcile_and_cancel_parked_and_fenced(
     d_row = store.get(eid_d_park_rec)
     assert d_row is not None
     store.upsert(ExecutionHandle(**{**d_row.__dict__, "status": "paused"}))
-    assert (
-        asyncio.run(docker_orch.reconcile(predicate=lambda h: h.execution_id == eid_d_park_rec, grace_seconds=0.0))
-        == []
+    rec_d_park = asyncio.run(
+        docker_orch.reconcile(predicate=lambda h: h.execution_id == eid_d_park_rec, grace_seconds=0.0)
     )
+    assert [h.execution_id for h in rec_d_park] == [eid_d_park_rec] and rec_d_park[0].status == "failed"
 
     # Legacy ExecutionStore subclass without get_lease() falls back cleanly in both Stage 1 reconcile() methods.
     class _LegacyStoreProxy(SqliteExecutionStore):
