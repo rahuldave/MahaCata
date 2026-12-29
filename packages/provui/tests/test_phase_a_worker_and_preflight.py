@@ -874,6 +874,16 @@ def test_jobs_api_phase_a_app_preflight_surface_and_worker_execution(tmp_path: P
             from provui.worker import _execute_run_job, _execute_sweep_job
 
             sup = app.state.job_supervisor
+            j_deadline = time.monotonic() + 20.0
+            while time.monotonic() < j_deadline:
+                j_cur = SqliteExecutionStore(exec_db).get(j_eid)
+                if (
+                    j_cur is not None
+                    and j_cur.status in {"completed", "failed", "cancelled"}
+                    and j_eid not in sup._procs
+                ):
+                    break
+                time.sleep(0.05)
             inproc_h = sup.enqueue_run(
                 actor="alice@acme.example",
                 run_file_dict={

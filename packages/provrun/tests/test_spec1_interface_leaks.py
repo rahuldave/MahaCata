@@ -189,6 +189,12 @@ class _MinimalOrchestrator(Orchestrator):
     async def reconcile(self, *, predicate=None, skip_ids=()) -> list[ExecutionHandle]:
         return []
 
+    async def park(self, handle_or_id, *, reason: str, wait_id: str | None = None) -> ExecutionHandle:
+        raise NotImplementedError
+
+    async def resume(self, handle_or_id) -> ExecutionHandle:
+        raise NotImplementedError
+
 
 def test_execution_store_abc_and_orchestrator_defaults(tmp_path: Path) -> None:
     """ExecutionStore(ABC) works without SQLite; LocalProcessOrchestrator uses storage_dir/db_path cleanly."""

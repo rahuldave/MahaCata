@@ -62,6 +62,7 @@ from .durability_store import (
     flush_journal_outbox,
 )
 from .errors import ExecutionFencedError, ProvrunError, RunSettingError
+from .journal import JournalBackend, JournalRecord, LocalFileJournalBackend
 from .secrets import SecretLease, SecretsManager, default_secrets_manager
 from .spec import RunSettings
 
@@ -398,9 +399,9 @@ class ExecutionHandle:
 
 @dataclass(frozen=True)
 class ExecutionOutcome:
-    """Final result returned by Orchestrator.wait()."""
+    """Terminal or parked result returned by `Orchestrator.wait()`."""
 
-    handle: ExecutionHandle  # Terminal ExecutionHandle
+    handle: ExecutionHandle  # Terminal or parked ExecutionHandle
     result: Any = None  # Underlying RunOutcome, SweepResult, judge results or subprocess summary dict
     error: str | None = None  # Optional error summary when handle.status != "completed"
 
@@ -2763,6 +2764,35 @@ def build_worker_env(
 
 
 _build_worker_env = build_worker_env
+_AUTO_EPOCH: Any = object()
+_UNFENCED_STOP: Any = object()
+
+
+def _safe_get_lease(
+    store: ExecutionStore,
+    execution_id: str,
+) -> tuple[WorkerLease | None, bool]:
+    """Return `(lease, supports_leases)` without failing on legacy stores lacking lease tables."""
+    try:
+        return store.get_lease(execution_id), True
+    except NotImplementedError:
+        return None, False
+
+
+def _parked_epoch_moved(
+    store: ExecutionStore,
+    execution_id: str,
+    parked_epoch: Any,
+) -> bool:
+    """Return True when the active worker lease has moved past `parked_epoch`."""
+    if parked_epoch is _UNFENCED_STOP:
+        return False
+    cur_lease, supports_leases = _safe_get_lease(store, execution_id)
+    if not supports_leases:
+        return False
+    if parked_epoch is None:
+        return cur_lease is not None
+    return cur_lease is not None and cur_lease.fencing_epoch != parked_epoch
 
 
 def _is_current_attempt_epoch(
@@ -2775,15 +2805,828 @@ def _is_current_attempt_epoch(
     Treats `NotImplementedError` from legacy stores without leases as True, and requires
     no active lease when `attempt_epoch` is None.
     """
-    try:
-        cur_lease = store.get_lease(execution_id)
-    except NotImplementedError:
+    cur_lease, supports_leases = _safe_get_lease(store, execution_id)
+    if not supports_leases:
         return True
     if attempt_epoch is None:
         return cur_lease is None
     return cur_lease is None or (
         cur_lease.fencing_epoch == attempt_epoch and cur_lease.recovered_from_epoch == attempt_epoch
     )
+
+
+def _epoch_fence_kwargs(
+    store: ExecutionStore,
+    execution_id: str,
+    fencing_epoch: int | None,
+    *,
+    supports_leases: bool | None = None,
+) -> dict[str, Any]:
+    """Build `fencing_epoch` or `require_no_lease` kwargs for `ExecutionStore.transition_status()`."""
+    if fencing_epoch is not None:
+        return {"fencing_epoch": fencing_epoch}
+    if supports_leases is None:
+        _, supports_leases = _safe_get_lease(store, execution_id)
+    return {"require_no_lease": True} if supports_leases else {}
+
+
+@dataclass
+class _AttemptSlot:
+    """In-memory runtime handles owned by one attempt epoch of an execution."""
+
+    execution_id: str
+    epoch: int | None
+    leases: list[SecretLease] = field(default_factory=list)
+    token_file: Path | None = None
+    wrote_token_file: bool = False
+    proc: Any = None
+
+
+def _seal_crashed_run_evidence(
+    run_id: str,
+    *,
+    execution_id: str,
+    fencing_epoch: int,
+    recovered_from_epoch: int,
+    attempt_index: int,
+    interrupted_effects: Sequence[EffectRecord],
+    ambiguous_effects: Sequence[EffectRecord],
+    error_message: str,
+    runs_root: Path | None = None,
+    evidence_store: Any = None,
+) -> bool:
+    """Seal an unsealed `provevi` run attempt during crash recovery."""
+    if not isinstance(run_id, str) or not _RUN_ID_RE.fullmatch(run_id) or ".." in run_id:
+        return False
+    from provevi import EvidenceEvent, SqliteStore, sha256_bytes
+    from provevi.events import canonical as _canonical
+    from provevi.events import now as _ev_now
+    from provevi.sqlite import connect as _ev_connect
+
+    def _write_evidence_atomic(target_dir: Path, lines: list[str], manifest_raw: bytes) -> None:
+        """Atomically write and fsync `events.jsonl` and `manifest.json` inside `target_dir`."""
+        ev_file = target_dir / "events.jsonl"
+        mf_file = target_dir / "manifest.json"
+        tmp_events = target_dir / f".events.{uuid.uuid4().hex}.tmp"
+        tmp_manifest = target_dir / f".manifest.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp_events.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with tmp_events.open("rb") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp_events, ev_file)
+            tmp_manifest.write_bytes(manifest_raw)
+            with tmp_manifest.open("rb") as fh:
+                os.fsync(fh.fileno())
+            os.replace(tmp_manifest, mf_file)
+        finally:
+            with contextlib.suppress(OSError):
+                if tmp_events.exists():  # pragma: no cover - mid-write crash cleanup
+                    tmp_events.unlink()
+            with contextlib.suppress(OSError):
+                if tmp_manifest.exists():  # pragma: no cover - mid-write crash cleanup
+                    tmp_manifest.unlink()
+
+    def _build_closing(
+        raw_lines: list[str],
+        payload_names: list[str],
+        *,
+        strict: bool = False,
+    ) -> tuple[list[tuple[EvidenceEvent, str]], list[str], str, str, bytes, str, str] | None:
+        """Build closing recovery events and manifest metadata for an unsealed `provevi` run."""
+        if not raw_lines:
+            return None
+        parsed_events: list[EvidenceEvent] = []
+        expected_prev: str | None = None
+        for idx, ln in enumerate(raw_lines):
+            try:
+                ev = EvidenceEvent.from_line(ln)
+            except (ValueError, TypeError):
+                if strict:
+                    return None
+                break
+            if ev.run_id != run_id or ev.seq != idx or ev.prev != expected_prev or ev.line() != ln:
+                if strict:
+                    return None
+                break
+            expected_prev = sha256_bytes(ln.encode("utf-8"))
+            parsed_events.append(ev)
+        if not parsed_events or parsed_events[0].type != "run_created":
+            return None
+        owner_eid = parsed_events[0].data.get("execution_id")
+        if isinstance(owner_eid, str) and owner_eid and owner_eid != execution_id:
+            return None
+        if any(ev.type in ("run_completed", "run_failed", "run_paused") for ev in parsed_events[:-1]):
+            return None
+
+        valid_lines = raw_lines[: len(parsed_events)]
+        last_ev = parsed_events[-1]
+        last_line = valid_lines[-1]
+        prev_hash = sha256_bytes(last_line.encode("utf-8"))
+
+        # If the worker died after writing its ending event but before sealing the manifest,
+        # seal the already-ended event stream without appending duplicate closing events.
+        if last_ev.type in ("run_completed", "run_failed", "run_paused"):
+            ended_status = (
+                "completed"
+                if last_ev.type == "run_completed"
+                else ("paused" if last_ev.type == "run_paused" else "failed")
+            )
+            conflict_effects = (*interrupted_effects, *ambiguous_effects)
+            if last_ev.type in ("run_completed", "run_paused") and conflict_effects:
+                problems = [
+                    f"{last_ev.type} conflicts with unsealed effect {eff.effect_key} ({eff.status})"
+                    for eff in conflict_effects
+                ]
+                manifest = {
+                    "run_id": run_id,
+                    "events": len(valid_lines),
+                    "last": prev_hash,
+                    "payloads": payload_names,
+                    "complete": False,
+                    "problems": problems,
+                }
+                manifest_text = json.dumps(manifest, sort_keys=True, indent=2) + "\n"
+                return (
+                    [],
+                    valid_lines,
+                    prev_hash,
+                    manifest_text,
+                    manifest_text.encode("utf-8"),
+                    ended_status,
+                    last_ev.time,
+                )
+            manifest = {
+                "run_id": run_id,
+                "events": len(valid_lines),
+                "last": prev_hash,
+                "payloads": payload_names,
+                "complete": True,
+                "problems": [],
+            }
+            manifest_text = json.dumps(manifest, sort_keys=True, indent=2) + "\n"
+            return [], valid_lines, prev_hash, manifest_text, manifest_text.encode("utf-8"), ended_status, last_ev.time
+
+        first = parsed_events[0]
+        run_uri = first.refs[0] if first.refs else f"run://unknown/unknown/unknown/default/default/{run_id}"
+        actor = first.actor
+        trace = {k: first.data[k] for k in ("trace_id", "span_id") if isinstance(first.data.get(k), str)}
+        next_seq = last_ev.seq + 1
+
+        closing_specs: list[tuple[str, str, tuple[str, ...], dict[str, Any]]] = []
+        for eff in (*interrupted_effects, *ambiguous_effects):
+            closing_specs.append(
+                (
+                    "tool_called",
+                    "Orchestrator",
+                    (eff.server_uri,),
+                    {
+                        "tool": eff.tool_name,
+                        "status": "interrupted",
+                        "effect_key": eff.effect_key,
+                        "semantics": eff.semantics,
+                        "fencing_epoch": fencing_epoch,
+                    },
+                )
+            )
+        closing_specs.append(
+            (
+                "attempt_recovered",
+                "Orchestrator",
+                (run_uri,),
+                {
+                    "execution_id": execution_id,
+                    "fencing_epoch": fencing_epoch,
+                    "recovered_from_epoch": recovered_from_epoch,
+                    "attempt_index": attempt_index,
+                },
+            )
+        )
+        if ambiguous_effects:
+            closing_specs.append(
+                (
+                    "unsafe_effect_ambiguous",
+                    "Orchestrator",
+                    (run_uri,),
+                    {
+                        "execution_id": execution_id,
+                        "fencing_epoch": fencing_epoch,
+                        "effect_keys": [e.effect_key for e in ambiguous_effects],
+                    },
+                )
+            )
+        closing_specs.append(
+            (
+                "run_failed",
+                "Orchestrator",
+                (run_uri,),
+                {"error": error_message, **trace},
+            )
+        )
+
+        new_events: list[tuple[EvidenceEvent, str]] = []
+        for ev_type, comp, refs, data in closing_specs:
+            ev = EvidenceEvent(
+                run_id=run_id,
+                seq=next_seq,
+                time=_ev_now(),
+                type=ev_type,
+                component=comp,
+                actor=actor,
+                refs=refs,
+                data=data,
+                payload=None,
+                confidence="observed",
+                prev=prev_hash,
+            )
+            line = ev.line()
+            new_events.append((ev, line))
+            prev_hash = sha256_bytes(line.encode("utf-8"))
+            next_seq += 1
+
+        all_lines = valid_lines + [ln for _, ln in new_events]
+        manifest = {
+            "run_id": run_id,
+            "events": len(all_lines),
+            "last": prev_hash,
+            "payloads": payload_names,
+            "complete": True,
+            "problems": [],
+        }
+        manifest_text = json.dumps(manifest, sort_keys=True, indent=2) + "\n"
+        return (
+            new_events,
+            all_lines,
+            prev_hash,
+            manifest_text,
+            manifest_text.encode("utf-8"),
+            "failed",
+            new_events[-1][0].time,
+        )
+
+    ev_dir: Path | None = None
+    if runs_root is not None:
+        root_real = Path(runs_root).resolve()
+        run_dir = Path(runs_root) / run_id
+        candidate = run_dir / "evidence"
+        if run_dir.is_symlink() or candidate.is_symlink():
+            return False
+        if candidate.is_dir():
+            if not candidate.resolve().is_relative_to(root_real):  # pragma: no cover - symlink already checked above
+                return False
+            ev_dir = candidate
+    elif isinstance(evidence_store, SqliteStore):
+        rf = evidence_store.run_folder(run_id)
+        if rf is not None:
+            if rf.is_symlink():
+                return False
+            candidate = rf / "evidence"
+            if candidate.is_symlink():
+                return False
+            if candidate.is_dir():
+                ev_dir = candidate
+
+    def _seal_with_lock() -> bool:
+        """Seal or heal the run inside SQLite and/or disk while holding `.seal.lock`."""
+        if isinstance(evidence_store, SqliteStore):
+            conn = _ev_connect(evidence_store.path)
+            sync_lines: list[str] | None = None
+            sync_manifest_bytes: bytes | None = None
+            handled_in_sqlite = False
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                existing_row = conn.execute(
+                    "SELECT manifest, manifest_sha256, last_hash FROM provevi_runs WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                if existing_row is not None:
+                    handled_in_sqlite = True
+                    if existing_row[0] is not None:
+                        # DB is already sealed; heal missing disk manifest/events if a prior crash split DB from disk,
+                        # failing closed unless the full SQLite event chain, payloads, and stored manifest verify.
+                        if (
+                            ev_dir is not None
+                            and not (ev_dir / "manifest.json").is_symlink()
+                            and not (ev_dir / "manifest.json").exists()
+                        ):
+                            db_ev_rows = conn.execute(
+                                "SELECT seq, line FROM provevi_events WHERE run_id = ? ORDER BY seq ASC",
+                                (run_id,),
+                            ).fetchall()
+                            db_payloads = [
+                                str(r[0])
+                                for r in conn.execute(
+                                    "SELECT sha256 FROM provevi_payloads WHERE run_id = ? ORDER BY sha256 ASC",
+                                    (run_id,),
+                                ).fetchall()
+                            ]
+                            manifest_raw = str(existing_row[0])
+                            manifest_bytes_raw = manifest_raw.encode("utf-8")
+                            stored_mf_sha = existing_row[1]
+                            stored_last_hash = existing_row[2]
+                            db_lines = [str(r[1]) for r in db_ev_rows]
+                            chain_valid = bool(db_ev_rows)
+                            expected_prev_h: str | None = None
+                            parsed_heal: list[EvidenceEvent] = []
+                            if chain_valid:
+                                for idx_h, (row_seq, raw_ln) in enumerate(db_ev_rows):
+                                    ln_h = str(raw_ln)
+                                    try:
+                                        ev_h = EvidenceEvent.from_line(ln_h)
+                                    except (ValueError, TypeError):
+                                        chain_valid = False
+                                        break
+                                    if (
+                                        type(row_seq) is not int
+                                        or row_seq != idx_h
+                                        or ev_h.run_id != run_id
+                                        or ev_h.seq != idx_h
+                                        or ev_h.prev != expected_prev_h
+                                        or ev_h.line() != ln_h
+                                    ):
+                                        chain_valid = False
+                                        break
+                                    expected_prev_h = sha256_bytes(ln_h.encode("utf-8"))
+                                    parsed_heal.append(ev_h)
+                            if chain_valid:
+                                owner_eid = parsed_heal[0].data.get("execution_id")
+                                if (
+                                    parsed_heal[0].type != "run_created"
+                                    or (isinstance(owner_eid, str) and owner_eid and owner_eid != execution_id)
+                                    or parsed_heal[-1].type not in ("run_completed", "run_failed", "run_paused")
+                                    or any(
+                                        ev_h.type in ("run_completed", "run_failed", "run_paused")
+                                        for ev_h in parsed_heal[:-1]
+                                    )
+                                ):
+                                    chain_valid = False
+                            if chain_valid:
+                                try:
+                                    mf_obj = json.loads(manifest_raw)
+                                except ValueError:  # pragma: no cover - corrupt JSON in provevi_runs.manifest
+                                    mf_obj = None
+                                mf_payloads = mf_obj.get("payloads") if isinstance(mf_obj, dict) else None
+                                if (
+                                    not isinstance(mf_obj, dict)
+                                    or mf_obj.get("run_id") != run_id
+                                    or mf_obj.get("events") != len(db_lines)
+                                    or mf_obj.get("last") != expected_prev_h
+                                    or stored_last_hash != expected_prev_h
+                                    or stored_mf_sha != sha256_bytes(manifest_bytes_raw)
+                                    or not isinstance(mf_payloads, list)
+                                    or not all(isinstance(p, str) for p in mf_payloads)
+                                    or sorted(mf_payloads) != db_payloads
+                                ):
+                                    chain_valid = False
+                            if chain_valid:
+                                sync_lines = db_lines
+                                sync_manifest_bytes = manifest_bytes_raw
+                    elif ev_dir is not None and (
+                        (ev_dir / "manifest.json").is_symlink() or (ev_dir / "manifest.json").exists()
+                    ):
+                        # Disk already holds a sealed manifest (e.g. crash between files.seal() and SQLite COMMIT);
+                        # fail closed so we never erase complete:false or recorded problems.
+                        sync_lines = None
+                    else:
+                        db_ev_rows = conn.execute(
+                            "SELECT seq, line FROM provevi_events WHERE run_id = ? ORDER BY seq ASC",
+                            (run_id,),
+                        ).fetchall()
+                        db_payloads = [
+                            str(r[0])
+                            for r in conn.execute(
+                                "SELECT sha256 FROM provevi_payloads WHERE run_id = ? ORDER BY sha256 ASC",
+                                (run_id,),
+                            ).fetchall()
+                        ]
+                        seq_ok = all(type(r[0]) is int and r[0] == idx for idx, r in enumerate(db_ev_rows))
+                        db_lines = [str(r[1]) for r in db_ev_rows] if seq_ok else []
+                        built = _build_closing(db_lines, db_payloads, strict=True) if seq_ok else None
+                        if built is not None:
+                            new_events, all_lines, last_hash, manifest_text, manifest_bytes, run_status, ended_at = (
+                                built
+                            )
+                            for ev, line in new_events:
+                                conn.execute(
+                                    "INSERT INTO provevi_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                    (
+                                        ev.run_id,
+                                        ev.seq,
+                                        line,
+                                        ev.time,
+                                        ev.type,
+                                        ev.component,
+                                        ev.actor,
+                                        _canonical(ev.data),
+                                        ev.payload,
+                                        ev.confidence,
+                                        ev.prev,
+                                        ev.data.get("trace_id"),
+                                        ev.data.get("span_id"),
+                                    ),
+                                )
+                                for n, uri in enumerate(ev.refs):
+                                    conn.execute(
+                                        "INSERT INTO provevi_event_refs VALUES (?, ?, ?, ?)",
+                                        (ev.run_id, ev.seq, n, uri),
+                                    )
+                            conn.execute(
+                                "UPDATE provevi_runs SET status = ?, ended_at = ?, last_hash = ?, "
+                                "manifest = ?, manifest_sha256 = ?, sealed_at = ? WHERE run_id = ?",
+                                (
+                                    run_status,
+                                    ended_at,
+                                    last_hash,
+                                    manifest_text,
+                                    sha256_bytes(manifest_bytes),
+                                    _ev_now(),
+                                    run_id,
+                                ),
+                            )
+                            sync_lines = all_lines
+                            sync_manifest_bytes = manifest_bytes
+                conn.execute("COMMIT")
+            except BaseException:  # pragma: no cover - transaction rollback guard
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+            if handled_in_sqlite:
+                if sync_lines is None or sync_manifest_bytes is None:
+                    return False
+                if ev_dir is not None:
+                    try:
+                        manifest_obj = json.loads(sync_manifest_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):  # pragma: no cover - already validated before commit
+                        return False
+                    if not isinstance(manifest_obj, dict) or not isinstance(
+                        manifest_obj.get("payloads"), list
+                    ):  # pragma: no cover - already validated before commit
+                        return False
+                    committed_payloads = {str(x) for x in manifest_obj["payloads"]}
+                    # Prune any uncommitted orphan files in evidence/payloads/ not in the committed manifest.
+                    payloads_dir = ev_dir / "payloads"
+                    if not payloads_dir.is_symlink() and payloads_dir.is_dir():
+                        for p in list(payloads_dir.iterdir()):
+                            if (
+                                not p.is_symlink()
+                                and p.is_file()
+                                and not p.name.startswith(".")
+                                and p.name not in committed_payloads
+                            ):
+                                with contextlib.suppress(OSError):
+                                    p.unlink()
+                    _write_evidence_atomic(ev_dir, sync_lines, sync_manifest_bytes)
+                return True
+
+        if ev_dir is None:
+            return False
+        events_file = ev_dir / "events.jsonl"
+        manifest_file = ev_dir / "manifest.json"
+        if events_file.is_symlink() or not events_file.exists() or manifest_file.is_symlink() or manifest_file.exists():
+            return False
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(events_file, open_flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                return False
+        except OSError:  # pragma: no cover - fstat failure on freshly opened fd
+            os.close(fd)
+            return False
+        with os.fdopen(fd, "rb") as fh:
+            raw_bytes = fh.read()
+        raw_lines: list[str] = []
+        for chunk in raw_bytes.splitlines():
+            if not chunk.strip():
+                continue
+            try:
+                raw_lines.append(chunk.decode("utf-8"))
+            except UnicodeDecodeError:
+                break
+        payloads_dir = ev_dir / "payloads"
+        payload_names = (
+            sorted(
+                p.name
+                for p in payloads_dir.iterdir()
+                if not p.is_symlink() and not p.name.startswith(".") and p.is_file()
+            )
+            if (not payloads_dir.is_symlink() and payloads_dir.is_dir())
+            else []
+        )
+        built = _build_closing(raw_lines, payload_names, strict=False)
+        if built is None:
+            return False
+        _, all_lines, _, _, manifest_bytes, _, _ = built
+        _write_evidence_atomic(ev_dir, all_lines, manifest_bytes)
+        return True
+
+    if ev_dir is None:
+        return _seal_with_lock()
+    lock_file = ev_dir / ".seal.lock"
+    if lock_file.is_symlink():
+        return False
+    lock_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_file, lock_flags, 0o600)
+    except OSError:  # pragma: no cover - symlink race or read-only directory
+        return False
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return _seal_with_lock()
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def _reconcile_execution_with_lease(
+    *,
+    store: ExecutionStore,
+    journal: JournalBackend,
+    handle: ExecutionHandle,
+    lease: WorkerLease,
+    mid_recovery: bool,
+    worker_node_id: str,
+    target_error: str,
+    failed_event_error: str,
+    runs_root: Path | None,
+    evidence_store: Any,
+    now_iso: str,
+    on_cas_won: Callable[[], None] | None = None,
+) -> ExecutionHandle | None:
+    """Run fenced-CAS crash recovery for `LocalProcessOrchestrator` and `LocalDockerOrchestrator`."""
+    eid = handle.execution_id
+    rec_attempt_id = f"rec-{lease.fencing_epoch + 1}-{uuid.uuid4().hex[:8]}"
+    new_lease, cas_won = store.claim_recovery_lease(
+        eid,
+        expected_fencing_epoch=lease.fencing_epoch,
+        recovery_attempt_id=rec_attempt_id,
+        worker_node_id=worker_node_id,
+        expected_status=None if mid_recovery else handle.status,
+    )
+    if not cas_won or new_lease is None:
+        return None
+    cur_now = store.get(eid)
+    live_lease, _ = _safe_get_lease(store, eid)
+    if live_lease is None or live_lease.fencing_epoch != new_lease.fencing_epoch:
+        return None
+    if on_cas_won is not None:
+        on_cas_won()
+    if cur_now is None or cur_now.status == "completed":
+        store.mark_recovery_complete(eid, fencing_epoch=new_lease.fencing_epoch)
+        return None
+    already_cancelled = cur_now.status == "cancelled"
+    cancel_requested = already_cancelled or bool((cur_now.metadata or {}).get("cancel_requested"))
+    target_status = "cancelled" if cancel_requested else "failed"
+    eff_error = "cancelled" if cancel_requested else target_error
+    try:
+        _, newly_failed = store.reconcile_started_effects(
+            eid,
+            fencing_epoch=new_lease.fencing_epoch,
+        )
+    except ExecutionFencedError:
+        return None
+    failed_by_key = {e.effect_key: e for e in newly_failed}
+    for prior_failed in store.list_effects(eid, status="failed"):
+        if prior_failed.fencing_epoch > new_lease.recovered_from_epoch:
+            failed_by_key.setdefault(prior_failed.effect_key, prior_failed)
+    failed_effects = list(failed_by_key.values())
+    ambiguous_effects = store.list_effects(eid, status="ambiguous")
+    rec_events = [
+        JournalRecord(
+            execution_id=eid,
+            fencing_epoch=new_lease.fencing_epoch,
+            seq=1,
+            attempt_id=rec_attempt_id,
+            event_type="attempt_recovered",
+            payload={
+                "recovered_from_epoch": new_lease.recovered_from_epoch,
+                "fencing_epoch": new_lease.fencing_epoch,
+                "failed_effects": [e.effect_key for e in failed_effects],
+                "ambiguous_effects": [e.effect_key for e in ambiguous_effects],
+            },
+            created_at=now_iso,
+        )
+    ]
+    if ambiguous_effects:
+        rec_events.append(
+            JournalRecord(
+                execution_id=eid,
+                fencing_epoch=new_lease.fencing_epoch,
+                seq=2,
+                attempt_id=rec_attempt_id,
+                event_type="unsafe_effect_ambiguous",
+                payload={"effect_keys": [e.effect_key for e in ambiguous_effects]},
+                created_at=now_iso,
+            )
+        )
+    try:
+        journal.append_batch(
+            eid,
+            new_lease.fencing_epoch,
+            rec_events,
+            expected_seq=0,
+            idempotency_key=f"recover-{eid}-epoch-{new_lease.fencing_epoch}",
+        )
+    except ExecutionFencedError:
+        return None
+    flush_journal_outbox(store, journal, eid)
+    live_before_seal, _ = _safe_get_lease(store, eid)
+    if live_before_seal is None or live_before_seal.fencing_epoch != new_lease.fencing_epoch:
+        return None
+    seen_rids: set[str] = set()
+    for rid in cur_now.run_ids:
+        if not rid or rid in seen_rids:
+            continue
+        seen_rids.add(rid)
+        _seal_crashed_run_evidence(
+            rid,
+            execution_id=eid,
+            fencing_epoch=new_lease.fencing_epoch,
+            recovered_from_epoch=new_lease.recovered_from_epoch,
+            attempt_index=new_lease.attempt_index,
+            interrupted_effects=failed_effects,
+            ambiguous_effects=ambiguous_effects,
+            error_message=eff_error,
+            runs_root=runs_root,
+            evidence_store=evidence_store,
+        )
+    if already_cancelled:
+        store.mark_recovery_complete(eid, fencing_epoch=new_lease.fencing_epoch)
+        return None
+    rec_meta: dict[str, Any] = {
+        "fencing_epoch": new_lease.fencing_epoch,
+        "recovered_from_epoch": new_lease.fencing_epoch,
+        "recoverable": (not ambiguous_effects and not cancel_requested),
+    }
+    if ambiguous_effects:
+        rec_meta["ambiguous_effect_keys"] = [e.effect_key for e in ambiguous_effects]
+    expected_statuses: str | tuple[str, ...] = (
+        ("queued", "running", "waiting_human", "paused", "failed") if mid_recovery else handle.status
+    )
+    updated, transitioned = store.transition_status(
+        eid,
+        target_status,
+        finished_at=now_iso,
+        error=eff_error,
+        metadata=rec_meta,
+        expected_status=expected_statuses,
+        allow_from_terminal=mid_recovery,
+        allow_from_parked=mid_recovery,
+        respect_cancel_requested=True,
+        fencing_epoch=new_lease.fencing_epoch,
+        allow_recovering=True,
+    )
+    if not transitioned or updated is None:
+        return None
+    store.mark_recovery_complete(eid, fencing_epoch=new_lease.fencing_epoch)
+    if cur_now.event_log_path:
+        is_cancel = updated.status == "cancelled"
+        event_doc: dict[str, Any] = (
+            {
+                "type": "execution_cancelled",
+                "execution_id": eid,
+                "reason": "cancelled",
+                "ts": now_iso,
+            }
+            if is_cancel
+            else {
+                "type": "execution_failed",
+                "execution_id": eid,
+                "error": failed_event_error,
+                "fencing_epoch": new_lease.fencing_epoch,
+                "ambiguous_effect_keys": [e.effect_key for e in ambiguous_effects],
+                "ts": now_iso,
+            }
+        )
+        store.append_event(cur_now.event_log_path, event_doc)
+    return updated
+
+
+def _append_cancelled_event_idempotent(
+    store: ExecutionStore,
+    event_log_path: str | Path | None,
+    execution_id: str,
+    *,
+    reason: str = "cancelled",
+) -> None:
+    """Append one `execution_cancelled` event to `event_log_path` if not already present."""
+    if not event_log_path:
+        return
+    existing = store.read_events(event_log_path)
+    if any(ev.get("type") == "execution_cancelled" for ev in existing):
+        return
+    store.append_event(
+        event_log_path,
+        {"type": "execution_cancelled", "execution_id": execution_id, "reason": reason, "ts": _utc_now()},
+    )
+
+
+def _record_park_journal_and_event(
+    *,
+    store: ExecutionStore,
+    journal: JournalBackend,
+    updated: ExecutionHandle,
+    lease: WorkerLease | None,
+    transitioned: bool,
+    fallback_reason: str,
+) -> None:
+    """Flush committed park outbox rows to `JournalBackend` and emit one idempotent park stream event."""
+    eid = updated.execution_id
+    flush_journal_outbox(store, journal, eid)
+    meta = updated.metadata if isinstance(updated.metadata, Mapping) else {}
+    eff_wait = meta.get("active_wait_id") if updated.status == "waiting_human" else None
+    eff_reason = str(meta.get("pause_reason") or fallback_reason)
+    parked_at = str(meta.get("parked_at") or _utc_now())
+    park_idem = (
+        f"park-{eid}-epoch-{lease.fencing_epoch}-wait-{eff_wait or 'pause'}"
+        if lease is not None
+        else f"park-{eid}-wait-{eff_wait or 'pause'}"
+    )
+    if updated.event_log_path:
+        existing_evs = store.read_events(updated.event_log_path) if not transitioned else []
+        if transitioned or not any(ev.get("park_key") == park_idem for ev in existing_evs):
+            store.append_event(
+                updated.event_log_path,
+                {
+                    "type": updated.status,
+                    "execution_id": eid,
+                    "reason": eff_reason,
+                    "wait_id": eff_wait,
+                    "park_key": park_idem,
+                    "ts": parked_at,
+                },
+            )
+
+
+def _handle_runner_parked_outcome(
+    *,
+    store: ExecutionStore,
+    journal: JournalBackend,
+    execution_id: str,
+    outcome_status: str,
+    run_ids: tuple[str, ...],
+    result_json: Any,
+    event_log: str | Path,
+    fallback_handle: ExecutionHandle,
+    pause_reason: str = "paused",
+    fencing_epoch: int | None = None,
+) -> ExecutionHandle:
+    """Commit a runner's `paused` or `waiting_human` outcome through `park_execution()` and flush the outbox."""
+    explicit_target = "waiting_human" if outcome_status == "waiting_human" else None
+    try:
+        updated, lease, transitioned = store.park_execution(
+            execution_id,
+            target_status=explicit_target,
+            reason=pause_reason,
+            run_ids=run_ids,
+            exit_code=0,
+            result=result_json,
+            fencing_epoch=fencing_epoch,
+        )
+    except ExecutionFencedError as exc:
+        cur = store.get(execution_id)
+        if cur is not None and cur.status == "cancelled":
+            with contextlib.suppress(Exception):
+                flush_journal_outbox(store, journal, execution_id)
+            _append_cancelled_event_idempotent(store, event_log, execution_id, reason="cancelled by user")
+            return cur
+        fin = _utc_now()
+        err_text = f"ExecutionFencedError: {exc}"
+        trans_kw: dict[str, Any] = {
+            "finished_at": fin,
+            "exit_code": 1,
+            "error": err_text,
+            "result": result_json,
+            "respect_cancel_requested": True,
+        }
+        trans_kw.update(_epoch_fence_kwargs(store, execution_id, fencing_epoch))
+        failed, tr_fail = store.transition_status(execution_id, "failed", **trans_kw)
+        if tr_fail and failed is not None:
+            if failed.status == "cancelled":
+                _append_cancelled_event_idempotent(store, event_log, execution_id, reason="cancelled by user")
+            else:
+                store.append_event(
+                    event_log,
+                    {
+                        "type": "execution_failed",
+                        "execution_id": execution_id,
+                        "error": err_text,
+                        "ts": fin,
+                    },
+                )
+        return failed or cur or fallback_handle
+    _record_park_journal_and_event(
+        store=store,
+        journal=journal,
+        updated=updated,
+        lease=lease,
+        transitioned=transitioned,
+        fallback_reason=pause_reason,
+    )
+    return updated
 
 
 class Orchestrator(ABC):
@@ -2821,8 +3664,8 @@ class Orchestrator(ABC):
     def stream_events(
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
-    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding NDJSON event dicts until terminal status
-        """Stream execution lifecycle and progress events until completion."""
+    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding NDJSON event dicts until terminal or parked status
+        """Stream execution lifecycle and progress events until terminal or parked status."""
 
     @abstractmethod
     async def cancel(
@@ -2835,8 +3678,8 @@ class Orchestrator(ABC):
     async def wait(
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
-    ) -> ExecutionOutcome:  # Terminal ExecutionOutcome with result or error
-        """Wait until the execution reaches a terminal status and return its outcome."""
+    ) -> ExecutionOutcome:  # Terminal or parked ExecutionOutcome with result or error
+        """Wait until the execution reaches a terminal or parked status and return its outcome."""
 
     @abstractmethod
     async def reconcile(
@@ -2845,7 +3688,24 @@ class Orchestrator(ABC):
         predicate: Callable[[ExecutionHandle], bool] | None = None,  # Optional per-handle filter
         skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
     ) -> list[ExecutionHandle]:  # Handles transitioned during crash reconciliation
-        """Detect orphaned running executions whose backing worker died and mark them failed."""
+        """Recover orphaned executions and unfinished recoveries from earlier epochs as failed or cancelled."""
+
+    @abstractmethod
+    async def park(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+        *,
+        reason: str,  # Human-readable pause or wait reason
+        wait_id: str | None = None,  # Optional active wait_id transitioning to waiting_human
+    ) -> ExecutionHandle:  # Updated parked ExecutionHandle (waiting_human or paused)
+        """Commit `park_execution()`, flush the outbox, emit a parked event, stop workers, and revoke leases."""
+
+    @abstractmethod
+    async def resume(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Re-queued ExecutionHandle with rotated shim token and bumped attempt_index
+        """Rotate `shim_token_sha256`, bump `attempt_index` and `fencing_epoch`, and requeue a parked execution."""
 
     def release_leases(
         self,
@@ -2882,21 +3742,29 @@ class LocalProcessOrchestrator(Orchestrator):
         self,
         store: ExecutionStore | None = None,  # Optional ExecutionStore; None opens default_executions_db()
         *,
-        work_dir: str | Path | None = None,  # Folder storing NDJSON event logs and subprocess payloads
+        work_dir: str | Path | None = None,  # Folder storing NDJSON event logs, journal, and subprocess payloads
+        journal: JournalBackend | None = None,  # Optional JournalBackend; None uses LocalFileJournalBackend
         secrets_manager: SecretsManager | None = None,  # Host-side SecretsManager for credential_refs
         environ: Mapping[str, str] | None = None,  # Optional host environment mapping
         control_plane_url: str | None = None,  # Optional Control Plane HTTP base URL for trusted host shims
+        evidence_store: Any = None,  # Optional provevi EvidenceStore for Seal-on-Pause crash sealing
+        runs_root: str | Path | None = None,  # Optional provevi runs_root for Seal-on-Pause crash sealing
+        worker_node_id: str = "local",  # Host or node identifier recorded in provrun_worker_leases
     ) -> None:
         self.store = store if store is not None else SqliteExecutionStore(default_executions_db(environ=environ))
         base_dir = self.store.storage_dir()
         if base_dir is None:
             base_dir = default_executions_db(environ=environ).parent
         self.work_dir = Path(work_dir).expanduser().resolve() if work_dir is not None else base_dir / "executions"
+        self.journal: JournalBackend = journal if journal is not None else LocalFileJournalBackend(self.work_dir)
         self.secrets_manager = (
             secrets_manager if secrets_manager is not None else default_secrets_manager(environ=environ)
         )
         self._environ = environ
         self.control_plane_url = control_plane_url.rstrip("/") if control_plane_url else None
+        self.evidence_store = evidence_store
+        self.runs_root = Path(runs_root).expanduser().resolve() if runs_root is not None else None
+        self.worker_node_id = worker_node_id
         self._tasks: dict[str, asyncio.Task[Any]] = {}
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._proc_waiters: dict[str, asyncio.Task[ExecutionHandle]] = {}
@@ -2904,6 +3772,7 @@ class LocalProcessOrchestrator(Orchestrator):
         self._results: dict[str, Any] = {}
         self._leases: dict[str, list[SecretLease]] = {}
         self._control_token_files: dict[str, Path] = {}
+        self._control_token_epochs: dict[str, int | None] = {}
         self._max_cached_entries: int = 256
 
     def _evict_finished(self) -> None:
@@ -2961,7 +3830,10 @@ class LocalProcessOrchestrator(Orchestrator):
             except Exception:
                 pass
         tok_file = self._control_token_files.pop(execution_id, None)
-        if tok_file is not None:
+        tok_epoch = self._control_token_epochs.pop(execution_id, _AUTO_EPOCH)
+        if tok_file is not None and (
+            tok_epoch is _AUTO_EPOCH or _is_current_attempt_epoch(self.store, execution_id, tok_epoch)
+        ):
             with contextlib.suppress(OSError):
                 tok_file.unlink(missing_ok=True)
 
@@ -2970,25 +3842,48 @@ class LocalProcessOrchestrator(Orchestrator):
         execution_id: str,
         *,
         control_plane_url: str | None = None,
+        fencing_epoch: int | None = None,
     ) -> dict[str, str]:
-        """Mint a per-execution shim token, write a host-only 0o600 token file, and return trusted-shim env vars."""
-        if not isinstance(execution_id, str) or not _EXEC_ID_RE.fullmatch(execution_id):
-            raise RunSettingError(f"invalid execution_id {execution_id!r}")
+        """Mint a per-execution shim token, write a host-only `0o600` token file, and return trusted-shim env vars."""
+        _validate_exec_id(execution_id)
         mint_fn = getattr(self.store, "mint_worker_token", None)
         if not callable(mint_fn):
             return {}
-        raw_token = str(mint_fn(execution_id))
+        raw_token = (
+            str(mint_fn(execution_id, fencing_epoch=fencing_epoch))
+            if fencing_epoch is not None
+            else str(mint_fn(execution_id))
+        )
         token_dir = (self.work_dir / ".control_tokens").resolve()
         token_path = (token_dir / f"{execution_id}.control.token").resolve()
         if token_path.parent != token_dir:
             raise RunSettingError(f"control token path escaped .control_tokens for {execution_id!r}")
         _atomic_write_text_secret(token_path, raw_token, mode=0o600)
         self._control_token_files[execution_id] = token_path
+        self._control_token_epochs[execution_id] = fencing_epoch
         ctrl_env: dict[str, str] = {"PROVRUN_CONTROL_TOKEN_FILE": str(token_path)}
         eff_url = (control_plane_url or self.control_plane_url or "").strip().rstrip("/")
         if eff_url:
             ctrl_env["PROVRUN_CONTROL_URL"] = eff_url
+        if fencing_epoch is not None and fencing_epoch > 0:
+            ctrl_env["PROVRUN_FENCING_EPOCH"] = str(fencing_epoch)
         return ctrl_env
+
+    def _try_acquire_lease(self, execution_id: str) -> tuple[WorkerLease | None, bool]:
+        """Acquire or return the current worker lease when the backing `ExecutionStore` supports leases."""
+        existing, supports_leases = _safe_get_lease(self.store, execution_id)
+        if not supports_leases:
+            return None, False
+        if existing is not None:
+            return existing, True
+        return (
+            self.store.acquire_lease(
+                execution_id,
+                attempt_id=f"att-1-{uuid.uuid4().hex[:8]}",
+                worker_node_id=self.worker_node_id,
+            ),
+            True,
+        )
 
     @staticmethod
     def _is_recent_queued(handle: ExecutionHandle) -> bool:
@@ -3079,6 +3974,8 @@ class LocalProcessOrchestrator(Orchestrator):
                 metadata=base_meta,
             )
             self.store.upsert(handle)
+            attempt_lease, supports_leases = self._try_acquire_lease(plan.execution_id)
+            attempt_epoch = attempt_lease.fencing_epoch if attempt_lease is not None else None
             self.store.append_event(
                 event_log,
                 {
@@ -3099,6 +3996,17 @@ class LocalProcessOrchestrator(Orchestrator):
 
         if topology == "in_process":
             assert callable_fn is not None
+            epoch_kw = _epoch_fence_kwargs(
+                self.store,
+                plan.execution_id,
+                attempt_epoch,
+                supports_leases=supports_leases,
+            )
+            inproc_slot = _AttemptSlot(
+                execution_id=plan.execution_id,
+                epoch=attempt_epoch,
+                leases=leases,
+            )
 
             async def _runner() -> Any:
                 """Run the in-process callable and seal handle state in ExecutionStore."""
@@ -3106,53 +4014,82 @@ class LocalProcessOrchestrator(Orchestrator):
                     res = await callable_fn()
                 except (asyncio.CancelledError, KeyboardInterrupt, SystemExit) as exc:
                     reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else exc.__class__.__name__
-                    self.store.append_event(
-                        event_log,
-                        {"type": "execution_cancelled", "execution_id": plan.execution_id, "reason": reason},
-                    )
-                    self.store.update_status(
+                    _, transitioned = self.store.transition_status(
                         plan.execution_id,
                         "cancelled",
                         finished_at=_utc_now(),
                         error=reason,
+                        **epoch_kw,
                     )
+                    if transitioned:
+                        self.store.append_event(
+                            event_log,
+                            {"type": "execution_cancelled", "execution_id": plan.execution_id, "reason": reason},
+                        )
                     raise
                 except Exception as exc:
                     err_text = f"{exc.__class__.__name__}: {exc}"
-                    self.store.append_event(
-                        event_log,
-                        {
-                            "type": "execution_failed",
-                            "execution_id": plan.execution_id,
-                            "error": err_text,
-                        },
-                    )
-                    self.store.update_status(
+                    _, transitioned = self.store.transition_status(
                         plan.execution_id,
                         "failed",
                         finished_at=_utc_now(),
                         error=err_text,
+                        **epoch_kw,
                     )
+                    if transitioned:
+                        self.store.append_event(
+                            event_log,
+                            {
+                                "type": "execution_failed",
+                                "execution_id": plan.execution_id,
+                                "error": err_text,
+                            },
+                        )
                     raise
                 finally:
-                    self._revoke_leases(plan.execution_id)
-                self._results[plan.execution_id] = res
-                self._evict_finished()
+                    self._release_attempt_slot(inproc_slot)
                 run_ids = _extract_run_ids(res)
-                self.store.append_event(
-                    event_log,
-                    {
-                        "type": "execution_completed",
-                        "execution_id": plan.execution_id,
-                        "run_ids": list(run_ids),
-                    },
-                )
-                self.store.update_status(
+                outcome_status = getattr(res, "status", None)
+                if outcome_status in PARKED_EXECUTION_STATUSES:
+                    res_json = (
+                        res.to_dict() if hasattr(res, "to_dict") else (res if isinstance(res, (dict, list)) else None)
+                    )
+                    parked_out = _handle_runner_parked_outcome(
+                        store=self.store,
+                        journal=self.journal,
+                        execution_id=plan.execution_id,
+                        outcome_status=str(outcome_status),
+                        run_ids=run_ids,
+                        result_json=res_json,
+                        event_log=event_log,
+                        fallback_handle=handle,
+                        pause_reason=str(getattr(res, "pause_reason", None) or "paused"),
+                        fencing_epoch=attempt_epoch,
+                    )
+                    if parked_out.status in PARKED_EXECUTION_STATUSES and _is_current_attempt_epoch(
+                        self.store, plan.execution_id, attempt_epoch
+                    ):
+                        self._results[plan.execution_id] = res
+                        self._evict_finished()
+                    return res
+                _, transitioned = self.store.transition_status(
                     plan.execution_id,
                     "completed",
                     run_ids=run_ids,
                     finished_at=_utc_now(),
+                    **epoch_kw,
                 )
+                if transitioned:
+                    self._results[plan.execution_id] = res
+                    self._evict_finished()
+                    self.store.append_event(
+                        event_log,
+                        {
+                            "type": "execution_completed",
+                            "execution_id": plan.execution_id,
+                            "run_ids": list(run_ids),
+                        },
+                    )
                 return res
 
             self._tasks[plan.execution_id] = asyncio.create_task(_runner())
@@ -3161,6 +4098,19 @@ class LocalProcessOrchestrator(Orchestrator):
         # Subprocess topology: serialize plan payload and spawn isolated worker in its own process group.
         payload_path = self.work_dir / f"{plan.execution_id}.payload.json"
         result_path = self.work_dir / f"{plan.execution_id}.result.json"
+        with contextlib.suppress(OSError):
+            result_path.unlink(missing_ok=True)
+        sub_epoch_kw = _epoch_fence_kwargs(
+            self.store,
+            plan.execution_id,
+            attempt_epoch,
+            supports_leases=supports_leases,
+        )
+        sub_slot = _AttemptSlot(
+            execution_id=plan.execution_id,
+            epoch=attempt_epoch,
+            leases=leases,
+        )
         worker_doc = {
             "execution_id": plan.execution_id,
             "kind": plan.kind,
@@ -3173,7 +4123,11 @@ class LocalProcessOrchestrator(Orchestrator):
         try:
             _atomic_write_json(payload_path, worker_doc, mode=0o600)
             worker_env = _build_worker_env(plan.runtime_config, leases, base_environ=self._environ)
-            worker_env.update(self._prepare_control_plane_env(plan.execution_id))
+            ctrl_env = self._prepare_control_plane_env(plan.execution_id, fencing_epoch=attempt_epoch)
+            sub_slot.wrote_token_file = "PROVRUN_CONTROL_TOKEN_FILE" in ctrl_env
+            if sub_slot.wrote_token_file:
+                sub_slot.token_file = self._control_token_files.get(plan.execution_id)
+            worker_env.update(ctrl_env)
             proc = await asyncio.create_subprocess_exec(
                 sys.executable,
                 "-m",
@@ -3186,19 +4140,22 @@ class LocalProcessOrchestrator(Orchestrator):
             )
         except BaseException as exc:
             err_text = f"{exc.__class__.__name__}: {exc}"
-            self.store.append_event(
-                event_log,
-                {"type": "execution_failed", "execution_id": plan.execution_id, "error": err_text},
-            )
-            self.store.update_status(
+            _, tr_err = self.store.transition_status(
                 plan.execution_id,
                 "failed",
                 finished_at=_utc_now(),
                 error=err_text,
+                **sub_epoch_kw,
             )
-            self._revoke_leases(plan.execution_id)
+            if tr_err:
+                self.store.append_event(
+                    event_log,
+                    {"type": "execution_failed", "execution_id": plan.execution_id, "error": err_text},
+                )
+            self._release_attempt_slot(sub_slot)
             raise
 
+        sub_slot.proc = proc
         self._procs[plan.execution_id] = proc
         proc_meta: dict[str, Any] = {}
         proc_ticks = _pid_start_ticks(proc.pid)
@@ -3210,6 +4167,7 @@ class LocalProcessOrchestrator(Orchestrator):
                 "running",
                 external_ref=f"pid:{proc.pid}",
                 metadata=proc_meta or None,
+                **sub_epoch_kw,
             )
         except BaseException:
             try:
@@ -3220,11 +4178,15 @@ class LocalProcessOrchestrator(Orchestrator):
                 await proc.communicate()
             except Exception:  # pragma: no cover - defensive cleanup guard
                 pass
-            self._procs.pop(plan.execution_id, None)
-            self._revoke_leases(plan.execution_id)
+            self._release_attempt_slot(sub_slot)
             raise
-        assert updated is not None
-        if updated.status == "cancelled":
+        did_start = (
+            updated is not None
+            and updated.status == "running"
+            and updated.external_ref == f"pid:{proc.pid}"
+            and _is_current_attempt_epoch(self.store, plan.execution_id, attempt_epoch)
+        )
+        if not did_start:
             try:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -3239,15 +4201,53 @@ class LocalProcessOrchestrator(Orchestrator):
                         pass
                     await proc.communicate()
             finally:
-                self._procs.pop(plan.execution_id, None)
-                self._revoke_leases(plan.execution_id)
+                self._release_attempt_slot(sub_slot)
+            assert updated is not None
             return updated
-        self._proc_waiters[plan.execution_id] = asyncio.create_task(self._watch_subprocess(plan.execution_id, proc))
+        self._proc_waiters[plan.execution_id] = asyncio.create_task(
+            self._watch_subprocess(
+                plan.execution_id,
+                proc,
+                attempt_epoch=attempt_epoch,
+                attempt_leases=leases,
+            )
+        )
         return updated
 
     def storage_roots(self) -> tuple[Path, ...]:  # Tuple containing this orchestrator's work_dir
         """Return this orchestrator's working directory for confined log reads."""
         return (self.work_dir,)
+
+    def _release_attempt_slot(self, slot: _AttemptSlot) -> None:
+        """Revoke only the in-memory handles, leases, and token file owned by `slot` without touching newer epochs."""
+        eid = slot.execution_id
+        if slot.proc is not None and self._procs.get(eid) is slot.proc:
+            self._procs.pop(eid, None)
+        if self._leases.get(eid) is slot.leases:
+            self._leases.pop(eid, None)
+        for sec_lease in slot.leases:
+            try:
+                self.secrets_manager.revoke(sec_lease)
+            except Exception:  # pragma: no cover - defensive cleanup guard
+                pass
+        if slot.wrote_token_file:
+            tok_file = self._control_token_files.get(eid)
+            if tok_file is not None and (slot.token_file is None or tok_file == slot.token_file):
+                if _is_current_attempt_epoch(self.store, eid, slot.epoch):
+                    self._control_token_files.pop(eid, None)
+                    self._control_token_epochs.pop(eid, None)
+                    with contextlib.suppress(OSError):
+                        tok_file.unlink(missing_ok=True)
+                elif self._control_token_epochs.get(eid) == slot.epoch:
+                    self._control_token_files.pop(eid, None)
+                    self._control_token_epochs.pop(eid, None)
+
+    def _clear_prior_epoch_handles(self, execution_id: str) -> None:
+        """Clear all stale in-memory runtime handles for `execution_id` after `prepare_resume()` bumps the epoch."""
+        self._tasks.pop(execution_id, None)
+        self._procs.pop(execution_id, None)
+        self._proc_waiters.pop(execution_id, None)
+        self._results.pop(execution_id, None)
 
     def release_leases(
         self,
@@ -3272,9 +4272,20 @@ class LocalProcessOrchestrator(Orchestrator):
         rc = runtime_config or RuntimeConfig(topology="subprocess")
         leases = self._resolve_ref_list(rc.credential_refs)
         worker_env = build_worker_env(rc, leases, base_environ=self._environ)
+        slot = _AttemptSlot(execution_id=eid, epoch=None, leases=leases)
         log_handle = None
         try:
-            worker_env.update(self._prepare_control_plane_env(eid, control_plane_url=control_plane_url))
+            lease, supports_leases = self._try_acquire_lease(eid)
+            slot.epoch = lease.fencing_epoch if lease is not None else None
+            ctrl_env = self._prepare_control_plane_env(
+                eid,
+                control_plane_url=control_plane_url,
+                fencing_epoch=slot.epoch,
+            )
+            slot.wrote_token_file = "PROVRUN_CONTROL_TOKEN_FILE" in ctrl_env
+            if slot.wrote_token_file:
+                slot.token_file = self._control_token_files.get(eid)
+            worker_env.update(ctrl_env)
             log_handle = log_path.open("ab")
             proc = subprocess.Popen(
                 cmd,
@@ -3287,25 +4298,18 @@ class LocalProcessOrchestrator(Orchestrator):
         except BaseException:
             if log_handle is not None:
                 log_handle.close()
-            for lease in leases:
-                try:
-                    self.secrets_manager.revoke(lease)
-                except Exception:  # pragma: no cover - defensive cleanup guard
-                    pass
-            tok_file = self._control_token_files.pop(eid, None)
-            if tok_file is not None:
-                with contextlib.suppress(OSError):
-                    tok_file.unlink(missing_ok=True)
+            self._release_attempt_slot(slot)
             raise
         log_handle.close()
-        if leases:
-            self._leases[eid] = leases
         proc_meta: dict[str, Any] = dict(extra_metadata or {})
         ticks = _pid_start_ticks(proc.pid)
         if ticks is not None:
             proc_meta["pid_start_ticks"] = ticks
         if leases:
-            proc_meta["leases"] = [lease.redacted_dict() for lease in leases]
+            proc_meta["leases"] = [sec_lease.redacted_dict() for sec_lease in leases]
+        launch_epoch_kw = _epoch_fence_kwargs(self.store, eid, slot.epoch, supports_leases=supports_leases)
+        if lease is not None:
+            proc_meta["fencing_epoch"] = lease.fencing_epoch
         try:
             updated, transitioned = self.store.transition_status(
                 eid,
@@ -3314,6 +4318,7 @@ class LocalProcessOrchestrator(Orchestrator):
                 event_log_path=str(event_log_path),
                 log_path=str(log_path),
                 metadata=proc_meta or None,
+                **launch_epoch_kw,
             )
         except BaseException:
             try:
@@ -3324,29 +4329,60 @@ class LocalProcessOrchestrator(Orchestrator):
                 proc.wait(timeout=2)
             except Exception:  # pragma: no cover - defensive cleanup guard
                 pass
-            self._revoke_leases(eid)
+            self._release_attempt_slot(slot)
             raise
+        if transitioned:
+            self._leases[eid] = leases
+        else:
+            self._release_attempt_slot(slot)
         return proc, updated, transitioned
 
-    async def _watch_subprocess(self, execution_id: str, proc: asyncio.subprocess.Process) -> ExecutionHandle:
+    async def _watch_subprocess(
+        self,
+        execution_id: str,
+        proc: asyncio.subprocess.Process,
+        *,
+        attempt_epoch: Any = _AUTO_EPOCH,
+        attempt_leases: list[SecretLease] | None = None,
+    ) -> ExecutionHandle:
         """Single-flight drain of subprocess pipes and final handle reconciliation."""
+        supports_leases = True
+        if attempt_epoch is _AUTO_EPOCH:
+            cur_l, supports_leases = _safe_get_lease(self.store, execution_id)
+            eff_epoch: int | None = cur_l.fencing_epoch if cur_l is not None else None
+        else:
+            eff_epoch = attempt_epoch
+            if eff_epoch is None:
+                _, supports_leases = _safe_get_lease(self.store, execution_id)
+        owns_epoch = False
         try:
             try:
                 _, stderr_bytes = await proc.communicate()
             finally:
-                self._procs.pop(execution_id, None)
+                if self._procs.get(execution_id) is proc:
+                    self._procs.pop(execution_id, None)
+            owns_epoch = _is_current_attempt_epoch(self.store, execution_id, eff_epoch)
+            cur = self.store.get(execution_id)
+            if not owns_epoch:
+                assert cur is not None
+                return cur
             result_path = self.work_dir / f"{execution_id}.result.json"
+            parsed_result: Any = None
+            has_parsed_result = False
             if result_path.is_file():
                 try:
-                    self._results[execution_id] = json.loads(result_path.read_text(encoding="utf-8"))
-                    self._evict_finished()
+                    parsed_result = json.loads(result_path.read_text(encoding="utf-8"))
+                    has_parsed_result = True
                 except ValueError:  # pragma: no cover - corrupt worker result guard
                     pass
-            cur = self.store.get(execution_id)
-            if execution_id not in self._results and cur is not None and cur.result is not None:
-                self._results[execution_id] = cur.result
-                self._evict_finished()
-            if cur is not None and cur.status not in TERMINAL_EXECUTION_STATUSES:
+            if not has_parsed_result and cur is not None and cur.result is not None:
+                parsed_result = cur.result
+                has_parsed_result = True
+            if (
+                cur is not None
+                and cur.status not in TERMINAL_EXECUTION_STATUSES
+                and cur.status not in PARKED_EXECUTION_STATUSES
+            ):
                 err_text = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
                 cancel_requested = execution_id in self._cancelling or bool(
                     (cur.metadata or {}).get("cancel_requested")
@@ -3360,7 +4396,13 @@ class LocalProcessOrchestrator(Orchestrator):
                 else:
                     final_status = "failed"
                     err_val = err_text or f"worker exited with code {proc.returncode}"
-                run_ids = _extract_run_ids(self._results.get(execution_id))
+                run_ids = _extract_run_ids(parsed_result if has_parsed_result else self._results.get(execution_id))
+                ep_kw = _epoch_fence_kwargs(
+                    self.store,
+                    execution_id,
+                    eff_epoch,
+                    supports_leases=supports_leases,
+                )
                 updated, transitioned = self.store.transition_status(
                     execution_id,
                     final_status,
@@ -3369,22 +4411,35 @@ class LocalProcessOrchestrator(Orchestrator):
                     exit_code=proc.returncode,
                     error=err_val,
                     metadata={"exit_code": proc.returncode},
+                    **ep_kw,
                 )
-                if transitioned and cur.event_log_path:
-                    self.store.append_event(
-                        cur.event_log_path,
-                        {
-                            "type": f"execution_{final_status}",
-                            "execution_id": execution_id,
-                            "exit_code": proc.returncode,
-                        },
-                    )
+                if transitioned:
+                    if has_parsed_result:
+                        self._results[execution_id] = parsed_result
+                        self._evict_finished()
+                    if cur.event_log_path:
+                        self.store.append_event(
+                            cur.event_log_path,
+                            {
+                                "type": f"execution_{final_status}",
+                                "execution_id": execution_id,
+                                "exit_code": proc.returncode,
+                            },
+                        )
                 assert updated is not None
                 return updated
+            if has_parsed_result and _is_current_attempt_epoch(self.store, execution_id, eff_epoch):
+                self._results[execution_id] = parsed_result
+                self._evict_finished()
             assert cur is not None
             return cur
         finally:
-            self._revoke_leases(execution_id)
+            if (
+                owns_epoch
+                and _is_current_attempt_epoch(self.store, execution_id, eff_epoch)
+                and (attempt_leases is None or self._leases.get(execution_id) is attempt_leases)
+            ):
+                self._revoke_leases(execution_id)
 
     async def status(
         self,
@@ -3413,8 +4468,8 @@ class LocalProcessOrchestrator(Orchestrator):
     async def stream_events(
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
-    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding NDJSON event dicts until terminal status
-        """Tail the execution's NDJSON event log until it reaches a terminal status."""
+    ) -> AsyncIterator[dict[str, Any]]:  # Async iterator yielding NDJSON event dicts until terminal or parked status
+        """Tail the execution's NDJSON event log until it reaches a terminal or parked status."""
         eid = self._id_of(handle_or_id)
         offset = 0
         while True:
@@ -3422,8 +4477,8 @@ class LocalProcessOrchestrator(Orchestrator):
             batch, offset = self.store.read_events_with_offset(cur.event_log_path, offset=offset)
             for item in batch:
                 yield item
-            if cur.status in TERMINAL_EXECUTION_STATUSES:
-                # One final drain after observing terminal status so no trailing line is ever dropped.
+            if cur.status in TERMINAL_EXECUTION_STATUSES or cur.status in PARKED_EXECUTION_STATUSES:
+                # One final drain after observing terminal or parked status so no trailing line is ever dropped.
                 tail, offset = self.store.read_events_with_offset(cur.event_log_path, offset=offset)
                 for item in tail:  # pragma: no cover - concurrent tail race guard
                     yield item
@@ -3455,21 +4510,12 @@ class LocalProcessOrchestrator(Orchestrator):
                 pass
             finally:
                 self._revoke_leases(eid)
-            cur_after = self.store.get(eid)
-            if cur_after is not None and cur_after.status not in TERMINAL_EXECUTION_STATUSES:
-                if cur_after.event_log_path:
-                    self.store.append_event(
-                        cur_after.event_log_path,
-                        {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
-                    )
-                self.store.update_status(
-                    eid,
-                    "cancelled",
-                    finished_at=_utc_now(),
-                    error="cancelled",
-                    allow_from_parked=cur_after.status in PARKED_EXECUTION_STATUSES,
-                )
-            return await self.status(eid)
+            updated, transitioned = self.store.transition_status(
+                eid, "cancelled", finished_at=_utc_now(), error="cancelled", allow_from_parked=True
+            )
+            if updated is not None and (transitioned or updated.status == "cancelled"):
+                _append_cancelled_event_idempotent(self.store, updated.event_log_path, eid, reason="cancelled")
+            return updated or await self.status(eid)
 
         proc = self._procs.get(eid)
         if proc is not None and proc.returncode is None:
@@ -3496,22 +4542,14 @@ class LocalProcessOrchestrator(Orchestrator):
                 self._cancelling.discard(eid)
             self._procs.pop(eid, None)
             try:
-                cur_after = self.store.get(eid)
-                if cur_after is not None and cur_after.status not in TERMINAL_EXECUTION_STATUSES:
-                    if cur_after.event_log_path:
-                        self.store.append_event(
-                            cur_after.event_log_path, {"type": "execution_cancelled", "execution_id": eid}
-                        )
-                    self.store.update_status(
-                        eid,
-                        "cancelled",
-                        finished_at=_utc_now(),
-                        error="cancelled",
-                        allow_from_parked=cur_after.status in PARKED_EXECUTION_STATUSES,
-                    )
+                updated, transitioned = self.store.transition_status(
+                    eid, "cancelled", finished_at=_utc_now(), error="cancelled", allow_from_parked=True
+                )
+                if updated is not None and (transitioned or updated.status == "cancelled"):
+                    _append_cancelled_event_idempotent(self.store, updated.event_log_path, eid, reason="cancelled")
             finally:
                 self._revoke_leases(eid)
-            return await self.status(eid)
+            return updated or await self.status(eid)
 
         if cur.status in PARKED_EXECUTION_STATUSES:
             updated, transitioned = self.store.transition_status(
@@ -3595,21 +4633,18 @@ class LocalProcessOrchestrator(Orchestrator):
             return marked
         cur = marked
         pid = await _signal_handle_pid(cur)
-        fin_cancel = _utc_now()
         updated, transitioned = self.store.transition_status(
-            eid, "cancelled", finished_at=fin_cancel, error="cancelled"
+            eid, "cancelled", finished_at=_utc_now(), error="cancelled", allow_from_parked=True
         )
-        if not transitioned and updated is not None and updated.status in PARKED_EXECUTION_STATUSES:
-            updated, transitioned = self.store.transition_status(
-                eid, "cancelled", finished_at=fin_cancel, error="cancelled", allow_from_parked=True
-            )
         if pid is None and updated is not None:
             await _signal_handle_pid(updated)
         try:
-            if transitioned and updated is not None and (updated.event_log_path or cur.event_log_path):
-                self.store.append_event(
-                    updated.event_log_path or cur.event_log_path or "",
-                    {"type": "execution_cancelled", "execution_id": eid, "reason": "cancelled"},
+            if updated is not None and (transitioned or updated.status == "cancelled"):
+                _append_cancelled_event_idempotent(
+                    self.store,
+                    updated.event_log_path or cur.event_log_path,
+                    eid,
+                    reason="cancelled",
                 )
         finally:
             self._revoke_leases(eid)
@@ -3619,8 +4654,8 @@ class LocalProcessOrchestrator(Orchestrator):
     async def wait(
         self,
         handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
-    ) -> ExecutionOutcome:  # Terminal ExecutionOutcome carrying handle and result or error
-        """Await completion of handle_or_id (locally or cross-process) and return its ExecutionOutcome."""
+    ) -> ExecutionOutcome:  # Terminal or parked ExecutionOutcome carrying handle and result or error
+        """Await completion or parking of `handle_or_id` (locally or cross-process) and return its outcome."""
         eid = self._id_of(handle_or_id)
         task = self._tasks.get(eid)
         waiter = self._proc_waiters.get(eid)
@@ -3641,12 +4676,16 @@ class LocalProcessOrchestrator(Orchestrator):
                 if cur_task is not None and cur_task.cancelling() > 0:
                     raise
         else:
-            # Cross-process wait: poll until terminal or the backing process exits.
+            # Cross-process wait: poll until terminal, parked, or the backing process exits.
             while True:
                 cur = await self.status(eid)
-                if cur.status in TERMINAL_EXECUTION_STATUSES:
+                if cur.status in TERMINAL_EXECUTION_STATUSES or cur.status in PARKED_EXECUTION_STATUSES:
                     break
-                if not _is_handle_pid_alive(cur) and not self._is_recent_queued(cur):
+                if (
+                    not _is_handle_pid_alive(cur)
+                    and not self._is_recent_queued(cur)
+                    and not (cur.status == "queued" and bool((cur.metadata or {}).get("queued_for_dispatch")))
+                ):
                     await self.reconcile()
                     break
                 await asyncio.sleep(0.05)
@@ -3663,83 +4702,213 @@ class LocalProcessOrchestrator(Orchestrator):
             result = final.result
         return ExecutionOutcome(handle=final, result=result, error=final.error)
 
+    async def _stop_parked_runtime(
+        self,
+        eid: str,
+        handle: ExecutionHandle,
+        *,
+        parked_epoch: Any = _UNFENCED_STOP,
+    ) -> None:
+        """Stop the in-process task, child process, or cross-process PID and revoke leases.
+
+        Skips remaining steps if the fencing epoch has moved past `parked_epoch`.
+        """
+        if _parked_epoch_moved(self.store, eid, parked_epoch):
+            return
+        task = self._tasks.get(eid)
+        if task is not None:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            if not _parked_epoch_moved(self.store, eid, parked_epoch) and self._tasks.get(eid) is task:
+                self._tasks.pop(eid, None)
+        if _parked_epoch_moved(self.store, eid, parked_epoch):
+            return
+        proc = self._procs.get(eid)
+        waiter = self._proc_waiters.get(eid)
+        if proc is not None and proc.returncode is None:
+            if self._procs.get(eid) is proc:
+                self._procs.pop(eid, None)
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:  # pragma: no cover - unresponsive child escalation
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(Exception):
+                    await proc.wait()
+        else:
+            target_pid = _pid_from_ref(handle.external_ref)
+            if target_pid is not None and target_pid != os.getpid() and _is_handle_pid_alive(handle):
+                try:
+                    os.killpg(target_pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                        os.kill(target_pid, signal.SIGTERM)
+        if waiter is not None and not _parked_epoch_moved(self.store, eid, parked_epoch):
+            if not waiter.done():
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await waiter
+            if not _parked_epoch_moved(self.store, eid, parked_epoch) and self._proc_waiters.get(eid) is waiter:
+                self._proc_waiters.pop(eid, None)
+        if not _parked_epoch_moved(self.store, eid, parked_epoch):
+            self._revoke_leases(eid)
+
+    async def park(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+        *,
+        reason: str,  # Human-readable pause or wait reason
+        wait_id: str | None = None,  # Optional active wait_id transitioning to waiting_human
+    ) -> ExecutionHandle:  # Updated parked ExecutionHandle (waiting_human or paused)
+        """Commit `park_execution()`, flush the outbox, and emit an idempotent parked event.
+
+        Stops local tasks, child processes, or cross-process PIDs and revokes leases if the
+        epoch has not moved. If `cancel_requested` committed `cancelled`, cleanup runs unfenced.
+        """
+        eid = self._id_of(handle_or_id)
+        try:
+            updated, lease, transitioned = self.store.park_execution(
+                eid,
+                reason=reason,
+                active_wait_id=wait_id,
+            )
+        except ExecutionFencedError:
+            cur_after = self.store.get(eid)
+            if cur_after is not None and cur_after.status == "cancelled":
+                with contextlib.suppress(Exception):
+                    flush_journal_outbox(self.store, self.journal, eid)
+                _append_cancelled_event_idempotent(
+                    self.store,
+                    cur_after.event_log_path,
+                    eid,
+                    reason="cancelled by user",
+                )
+                await self._stop_parked_runtime(eid, cur_after)
+            raise
+        parked_epoch = lease.fencing_epoch if lease is not None else None
+        try:
+            _record_park_journal_and_event(
+                store=self.store,
+                journal=self.journal,
+                updated=updated,
+                lease=lease,
+                transitioned=transitioned,
+                fallback_reason=reason,
+            )
+        finally:
+            await self._stop_parked_runtime(eid, updated, parked_epoch=parked_epoch)
+        return updated
+
+    async def resume(
+        self,
+        handle_or_id: ExecutionHandle | str,  # ExecutionHandle or execution_id string
+    ) -> ExecutionHandle:  # Re-queued ExecutionHandle with rotated shim token and bumped attempt_index
+        """Rotate `shim_token_sha256`, bump `attempt_index` and `fencing_epoch`, and requeue a parked execution."""
+        eid = self._id_of(handle_or_id)
+        updated, new_lease, _ = self.store.prepare_resume(eid, worker_node_id=self.worker_node_id)
+        self._clear_prior_epoch_handles(eid)
+        with contextlib.suppress(OSError):
+            (self.work_dir / f"{eid}.result.json").unlink(missing_ok=True)
+        flush_journal_outbox(self.store, self.journal, eid)
+        if updated.event_log_path:
+            self.store.append_event(
+                updated.event_log_path,
+                {
+                    "type": "execution_resumed",
+                    "execution_id": eid,
+                    "attempt_index": new_lease.attempt_index,
+                    "fencing_epoch": new_lease.fencing_epoch,
+                },
+            )
+        return updated
+
     async def reconcile(
         self,
         *,
         predicate: Callable[[ExecutionHandle], bool] | None = None,  # Optional per-handle filter
         skip_ids: Iterable[str] = (),  # Optional execution IDs actively supervised in-memory
-    ) -> list[ExecutionHandle]:  # Orphaned handles transitioned to failed or cancelled
-        """Reconcile orphaned `local_process` handles whose PID is no longer alive.
-
-        Skips `queued_for_dispatch` and mid-recovery rows, fences transitions with `fencing_epoch`
-        or `require_no_lease`, and marks handles `cancelled` if `cancel_requested` is set or
-        `failed` otherwise.
-        """
+    ) -> list[ExecutionHandle]:  # Orphaned or crash-recovered handles transitioned during reconciliation
+        """Reconcile dead workers and unfinished crash recoveries using fenced CAS leases."""
         reconciled: list[ExecutionHandle] = []
         skipped = set(skip_ids)
         active = self.store.list_reconcilable(limit=500)
         for handle in active:
             if handle.orchestrator_name != self.name:
                 continue
-            is_stage1_candidate = handle.status == "running" or (
-                handle.status == "queued" and not bool((handle.metadata or {}).get("queued_for_dispatch"))
-            )
-            if not is_stage1_candidate:
-                continue
-            supports_leases = True
-            try:
-                lease = self.store.get_lease(handle.execution_id)
-            except NotImplementedError:
-                lease = None
-                supports_leases = False
-            if lease is not None and lease.recovered_from_epoch != lease.fencing_epoch:
-                continue
-            if handle.execution_id in skipped:
+            eid = handle.execution_id
+            if eid in skipped:
                 continue
             if predicate is not None and not predicate(handle):
                 continue
-            if handle.execution_id in self._tasks and not self._tasks[handle.execution_id].done():
+            if eid in self._tasks and not self._tasks[eid].done():
                 continue
-            if handle.execution_id in self._procs:
+            if eid in self._procs:
                 continue
-            if self._is_recent_queued(handle):
-                continue
-            if not _is_handle_pid_alive(handle):
-                cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
-                target_status = "cancelled" if cancel_requested else "failed"
-                target_error = (
-                    "cancelled" if cancel_requested else "process exited unexpectedly before sealing execution"
+            lease, supports_leases = _safe_get_lease(self.store, eid)
+            mid_recovery = lease is not None and lease.recovered_from_epoch != lease.fencing_epoch
+            if not mid_recovery:
+                if handle.status in PARKED_EXECUTION_STATUSES:
+                    continue
+                if handle.status == "queued" and bool((handle.metadata or {}).get("queued_for_dispatch")):
+                    continue
+                if self._is_recent_queued(handle):
+                    continue
+                if _is_handle_pid_alive(handle):
+                    continue
+            cancel_requested = bool((handle.metadata or {}).get("cancel_requested"))
+            target_status = "cancelled" if cancel_requested else "failed"
+            target_error = "cancelled" if cancel_requested else "process exited unexpectedly before sealing execution"
+            if lease is not None:
+                updated = await asyncio.to_thread(
+                    _reconcile_execution_with_lease,
+                    store=self.store,
+                    journal=self.journal,
+                    handle=handle,
+                    lease=lease,
+                    mid_recovery=mid_recovery,
+                    worker_node_id=self.worker_node_id,
+                    target_error=target_error,
+                    failed_event_error="reconciled orphaned process",
+                    runs_root=self.runs_root,
+                    evidence_store=self.evidence_store,
+                    now_iso=_utc_now(),
                 )
-                trans_kw: dict[str, Any] = {
-                    "finished_at": _utc_now(),
-                    "error": target_error,
-                }
-                if lease is not None:
-                    trans_kw["fencing_epoch"] = lease.fencing_epoch
-                elif supports_leases:
-                    trans_kw["require_no_lease"] = True
+                if updated is not None:
+                    rec_ep = (updated.metadata or {}).get("fencing_epoch")
+                    if _is_current_attempt_epoch(self.store, eid, rec_ep if isinstance(rec_ep, int) else None):
+                        self._revoke_leases(eid)
+                    reconciled.append(updated)
+            else:
+                no_lease_kw: dict[str, Any] = {"require_no_lease": True} if supports_leases else {}
                 updated, transitioned = self.store.transition_status(
-                    handle.execution_id,
+                    eid,
                     target_status,
-                    **trans_kw,
+                    finished_at=_utc_now(),
+                    error=target_error,
+                    expected_status=handle.status,
+                    respect_cancel_requested=True,
+                    **no_lease_kw,
                 )
                 if transitioned and updated is not None:
                     if handle.event_log_path:
                         event_doc = (
                             {
                                 "type": "execution_cancelled",
-                                "execution_id": handle.execution_id,
+                                "execution_id": eid,
                                 "reason": "cancelled",
                             }
-                            if cancel_requested
+                            if updated.status == "cancelled"
                             else {
                                 "type": "execution_failed",
-                                "execution_id": handle.execution_id,
+                                "execution_id": eid,
                                 "error": "reconciled orphaned process",
                             }
                         )
                         self.store.append_event(handle.event_log_path, event_doc)
-                    self._revoke_leases(handle.execution_id)
+                    self._revoke_leases(eid)
                     reconciled.append(updated)
         self._sweep_orphan_control_tokens(skip_ids=skipped)
         return reconciled
@@ -3762,7 +4931,7 @@ class LocalProcessOrchestrator(Orchestrator):
             if not name.endswith(suffix):
                 continue
             eid = name[: -len(suffix)]
-            if not _EXEC_ID_RE.fullmatch(eid):
+            if not _EXEC_ID_RE.fullmatch(eid) or ".." in eid:
                 continue
             if eid in skip_ids or eid in self._procs or (eid in self._tasks and not self._tasks[eid].done()):
                 continue

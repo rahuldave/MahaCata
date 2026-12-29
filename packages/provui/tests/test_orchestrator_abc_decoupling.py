@@ -60,6 +60,18 @@ class _CustomOrchestrator(Orchestrator):
         self.reconcile_calls.append((predicate, tuple(skip_ids)))
         return []
 
+    async def park(
+        self,
+        handle_or_id: ExecutionHandle | str,
+        *,
+        reason: str,
+        wait_id: str | None = None,
+    ) -> ExecutionHandle:
+        raise NotImplementedError
+
+    async def resume(self, handle_or_id: ExecutionHandle | str) -> ExecutionHandle:
+        raise NotImplementedError
+
     def release_leases(self, execution_id: str) -> None:
         self.released.append(execution_id)
 
