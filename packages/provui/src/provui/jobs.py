@@ -268,7 +268,10 @@ def _append_done_if_missing(
     artifacts: Iterable[str] | None = None,
 ) -> None:
     """Ensure a stream JSONL file terminates with a numbered done event without racing concurrent writers."""
-    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stream_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
     if stream_path.is_symlink():
         return
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
@@ -327,7 +330,10 @@ def _append_parked_event_if_missing(
     park_key: str,
 ) -> None:
     """Append one numbered parked frame safely (`O_NOFOLLOW`, `S_ISREG`, `flock`) if `park_key` is absent."""
-    stream_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        stream_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
     if stream_path.is_symlink():
         return
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
@@ -1398,7 +1404,8 @@ class JobSupervisor:
         if not transitioned or updated is None or cancel_requested:
             # Launch lost transition or was cancelled externally between claim and spawn: stop the worker immediately.
             self._terminate_proc(proc)
-            self._release_orchestrator_leases(eid)
+            if transitioned:
+                self._release_orchestrator_leases(eid)
             if updated is not None and (cancel_requested or updated.status in TERMINAL_EXECUTION_STATUSES):
                 final_handle = updated
                 if updated.status not in TERMINAL_EXECUTION_STATUSES:

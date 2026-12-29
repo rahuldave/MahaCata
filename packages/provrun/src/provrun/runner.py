@@ -1616,6 +1616,9 @@ async def _run_agent(
 
     eff_mode = evidence_mode(env, mode)
     norm_runtime = _normalize_runtime_name(runtime)
+    if execution_id is not None and not isinstance(execution_id, str):
+        raise RunSettingError(f"execution_id must be a string, got {type(execution_id).__name__}")
+    clean_exec_id = execution_id.strip() if isinstance(execution_id, str) else ""
     run_id = run_id if run_id is not None else new_run_id()
     scope = RunScope(run_id, org, domain, env, actor)
 
@@ -2536,8 +2539,8 @@ async def _run_agent(
             extra_meta["surface"] = surface
         if session_id is not None:
             extra_meta["session_id"] = session_id
-        if execution_id is not None and execution_id.strip():
-            extra_meta["execution_id"] = execution_id.strip()
+        if clean_exec_id:
+            extra_meta["execution_id"] = clean_exec_id
             eff_attempt = attempt_index if attempt_index is not None else 1
             if isinstance(eff_attempt, bool) or not isinstance(eff_attempt, int) or eff_attempt < 1:
                 raise RunSettingError(f"attempt_index must be a positive integer, got {attempt_index!r}")

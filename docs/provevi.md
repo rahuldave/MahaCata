@@ -144,7 +144,7 @@ The store answers questions across runs:
 | `runs_of_app(uri)` | The runs that named a 5-segment user-facing app URI (`provevi_runs.app_uri`). |
 | `runs_of_session(session_id)` | The runs linked to one multi-turn `session_id`, ordered chronologically. |
 | `runs_of_surface(surface)` | The runs recorded on one access `surface` (such as `react_app`, `cli` or `api`), ordered chronologically. |
-| `runs_of_execution(execution_id)` | The runs linked to one orchestrator `execution_id`, ordered by `started_at` and then `run_id`. |
+| `runs_of_execution(execution_id)` | The runs linked to one orchestrator `execution_id`, ordered by `started_at` and then `run_id`. `QueryableEvidenceStore` has a default fallback that returns `[]` for blank or non-string input, and `SqliteStore` runs an indexed query. |
 | `runs_of_profile(profile_uri)` | The runs governed by a `profile://` URI (matching either the logical URI or a specific pin). |
 | `runs_of_model(model_uri, ...)` | The runs that resolved a `model://` URI or matching pinned model ID, returned as `{"exact_uri": [...], "pinned_model_id": [...]}`. |
 | `runs_of_agent_uri(agent_uri)` | The runs that resolved a cataloged `agent://` manifest URI. |

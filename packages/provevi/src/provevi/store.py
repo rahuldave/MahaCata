@@ -461,6 +461,29 @@ class QueryableEvidenceStore(EvidenceStore):
         matched.sort()
         return [rid for _, rid in matched]
 
+    def runs_of_execution(
+        self,
+        execution_id: str,  # Orchestrator execution ID linking multi-attempt runs
+    ) -> list[str]:  # Matching run IDs ordered chronologically (oldest first)
+        """List run IDs belonging to ``execution_id`` ordered by ``started_at``, then ``run_id``.
+
+        The base implementation scans ``list_runs()`` and ``run()``, skips missing rows, and
+        returns ``[]`` for blank or non-string input. Indexed stores such as ``SqliteStore``
+        override it with a direct query.
+        """
+        clean = execution_id.strip() if isinstance(execution_id, str) else ""
+        if not clean:
+            return []
+        matched: list[tuple[str, str]] = []
+        for rid in self.list_runs():
+            row = self.run(rid)
+            if row is not None:
+                raw_eid = row.get("execution_id")
+                if isinstance(raw_eid, str) and raw_eid.strip() == clean:
+                    matched.append((str(row.get("started_at") or ""), rid))
+        matched.sort()
+        return [rid for _, rid in matched]
+
     @abstractmethod
     def runs_of_profile(
         self,

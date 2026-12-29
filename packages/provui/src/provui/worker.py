@@ -1120,6 +1120,7 @@ def _execute_tour_job_body(
             "PROVRUN_CONTROL_URL",
             "PROVRUN_CONTROL_TOKEN_FILE",
             "PROVRUN_CONTROL_TOKEN",
+            "PROVRUN_FENCING_EPOCH",
         }
     )
     child_env = {

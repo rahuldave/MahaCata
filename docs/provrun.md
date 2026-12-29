@@ -233,7 +233,8 @@ A run checks its settings before it makes the run folder. Each of these raises `
 - an unknown backend;
 - an experiment that the broker cannot decide, that cannot be pinned, as in a store with no commits, or that the catalog refuses;
 - an input whose mode is `pinned_read`;
-- a `parent_run` that is not a run ID, or that names no run in the run's evidence store.
+- a `parent_run` that is not a run ID, or that names no run in the run's evidence store;
+- an `execution_id` that is not a string.
 
 An error after that fails the run. The outcome holds the error, and the evidence records it. An experiment that the broker refuses fails the run in this way too. Three errors are raised instead, as the run ends:
 
@@ -542,7 +543,7 @@ Each step writes an evidence event:
 5. The backend writes `sandbox_started`, `prompt_rendered`, each `model_called`, each `tool_called`, each `code_executed` (in Code Mode) and `sandbox_completed`.
 6. The stager hashes the inputs again, and writes `input_verified`. A changed input fails the run.
 7. The outputter writes `output_artifact_created` for each file in the output folder. It does so for a failed run too, so the bundle holds no file that the evidence does not name.
-8. `RunContext` writes `run_completed`, `run_failed` or `run_paused`, closes the evidence and writes the bundle. To write `run_paused`, pass `status="paused"` and optional `pause_data` to `RunContext.finish()`.
+8. `RunContext` writes `run_completed`, `run_failed` or `run_paused`, closes the evidence and writes the bundle. To write `run_paused`, pass `status="paused"` and optional `pause_data` (a mapping) to `RunContext.finish()`. Passing `pause_data` with another status or as a non-mapping raises `RunSettingError` and leaves the run open.
 
 provrun reads and writes only through the `Catalog` that it is given. So every lookup, pin, fetch, snapshot, write and commit of a run goes through the hooks of that catalog. An orchestrator passes its hooks to that catalog, as "Hooks from a program" in [the reference](reference.md#hooks-from-a-program) shows.
 

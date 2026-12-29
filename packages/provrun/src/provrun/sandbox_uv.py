@@ -177,7 +177,13 @@ _UV_SAFE_ENV_KEYS = frozenset(
 
 def _is_blocked_extra_env(key: str) -> bool:
     """Return True if key is a forbidden loader, shell-startup, Python-hook, broker, or control-plane env variable."""
-    return key in _BLOCKED_EXTRA_ENV or key.startswith(("DYLD_", "LD_")) or key.upper().startswith("PROVRUN_CONTROL")
+    upper = key.upper()
+    return (
+        key in _BLOCKED_EXTRA_ENV
+        or key.startswith(("DYLD_", "LD_"))
+        or upper.startswith("PROVRUN_CONTROL")
+        or upper == "PROVRUN_FENCING_EPOCH"
+    )
 
 
 def _sanitized_uv_env(staging_dir: Path) -> dict[str, str]:

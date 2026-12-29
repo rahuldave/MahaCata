@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import math
 import os
 import re
@@ -103,6 +104,8 @@ if TYPE_CHECKING:
 
     from .context import RunContext
     from .spec import RunSpec
+
+_logger = logging.getLogger(__name__)
 
 __all__ = [
     "DOCKER_LABEL_EXECUTION_ID",
@@ -2211,7 +2214,7 @@ class LocalDockerOrchestrator(Orchestrator):
             finally:
                 if _is_current_attempt_epoch(self.store, plan.execution_id, attempt_epoch):
                     self._cancelling.discard(plan.execution_id)
-                    if not leases or self._leases.get(plan.execution_id) is leases:
+                    if self._leases.get(plan.execution_id) is leases:
                         self.release_leases(plan.execution_id)
                 else:
                     if self._leases.get(plan.execution_id) is leases:
@@ -2612,8 +2615,10 @@ class LocalDockerOrchestrator(Orchestrator):
         except ExecutionFencedError:
             cur_after = self.store.get(eid)
             if cur_after is not None and cur_after.status == "cancelled":
-                with contextlib.suppress(Exception):
+                try:
                     flush_journal_outbox(self.store, self.journal, eid)
+                except Exception as flush_exc:
+                    _logger.debug("outbox flush failed after cancel on %s: %s", eid, flush_exc)
                 _append_cancelled_event_idempotent(
                     self.store,
                     cur_after.event_log_path,
@@ -2735,7 +2740,8 @@ class LocalDockerOrchestrator(Orchestrator):
                 if updated is not None:
                     transitioned.append(updated)
                     rec_ep = (updated.metadata or {}).get("fencing_epoch")
-                    if _is_current_attempt_epoch(self.store, eid, rec_ep if isinstance(rec_ep, int) else None):
+                    clean_ep = rec_ep if isinstance(rec_ep, int) and not isinstance(rec_ep, bool) else None
+                    if _is_current_attempt_epoch(self.store, eid, clean_ep):
                         self.release_leases(eid)
             else:
                 no_lease_kw: dict[str, Any] = {"require_no_lease": True} if supports_leases else {}

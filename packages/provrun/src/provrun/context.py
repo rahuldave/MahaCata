@@ -305,10 +305,13 @@ class RunContext:
     ) -> Bundle:  # Where the bundle went
         """Write run_completed, run_failed, or run_paused, close the evidence, and write the bundle.
 
-        A run can finish once. A second finish raises RuntimeError.
-        An EvidenceError from writing or closing the evidence is raised once
-        the bundle is written; in strict mode, a bundle that cannot be written
-        raises EvidenceError too."""
+        A run can finish once, and a second finish raises RuntimeError. ``finish()``
+        raises ``RunSettingError`` and leaves ``self.status`` as ``'open'`` if ``status``
+        is invalid or if ``error`` is set with a status other than ``'failed'``. It raises
+        the same error for ``pause_data`` when the target status is not ``'paused'`` or
+        when ``pause_data`` is not a mapping. An EvidenceError from writing or closing
+        the evidence is raised once the bundle is written; in strict mode, a bundle that
+        cannot be written raises EvidenceError too."""
         if self.status != "open":
             raise RuntimeError(f"{self.run_id} has already finished")
         if status is not None:
@@ -319,13 +322,21 @@ class RunContext:
             target_status = status
         else:
             target_status = "failed" if error else "completed"
+        if pause_data is not None:
+            if target_status != "paused":
+                raise RunSettingError("pause_data is only allowed when finish status is 'paused'")
+            if not isinstance(pause_data, Mapping):
+                raise RunSettingError("pause_data must be a mapping")
+            pause_payload = dict(pause_data)
+        else:
+            pause_payload = {}
         self.status = target_status
         lost = None
         try:
             if target_status == "completed":
                 self.recorder.emit("run_completed", "RunContext", refs=[self.run_uri], data=dict(self.trace))
             elif target_status == "paused":
-                data = {**(dict(pause_data) if pause_data else {}), **self.trace}
+                data = {**pause_payload, **self.trace}
                 self.recorder.emit("run_paused", "RunContext", refs=[self.run_uri], data=data)
             else:
                 err_msg = f"{error.__class__.__name__}: {error}" if error is not None else "run failed"
