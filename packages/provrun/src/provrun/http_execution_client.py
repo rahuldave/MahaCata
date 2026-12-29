@@ -1,12 +1,14 @@
 """Narrow execution reporting client for trusted host and remote shims.
 
 Trusted execution shims report heartbeats, progress events, attached run IDs,
-and terminal status through ``ExecutionReporter`` without opening the control
-plane's SQLite database directly. ``HttpExecutionClient`` calls the guarded
-``/api/v1/internal/executions/*`` HTTP routes with a per-execution bearer token.
-``SqliteExecutionReporter`` wraps ``SqliteExecutionStore`` when the control
-plane runs without a listening TCP port, such as standalone CLI or in-process
-tests.
+and terminal or parked status through ``ExecutionReporter`` without opening the
+control plane's SQLite database directly. Both reporters accept optional
+``PROVRUN_FENCING_EPOCH`` defaults and per-call ``fencing_epoch`` overrides.
+``HttpExecutionClient`` calls the guarded ``/api/v1/internal/executions/*``
+HTTP routes with a per-execution bearer token and adds ``record_checkpoint()``,
+``upsert_effect()``, and ``open_wait()`` helpers. ``SqliteExecutionReporter``
+wraps ``SqliteExecutionStore`` when the control plane runs without a listening
+TCP port, such as standalone CLI or in-process tests.
 """
 
 from __future__ import annotations
@@ -38,6 +40,7 @@ __all__ = [
     "CONTROL_URL_ENV",
     "ExecutionReporter",
     "ExecutionStatusSnapshot",
+    "FENCING_EPOCH_ENV",
     "HttpExecutionClient",
     "SqliteExecutionReporter",
     "bound_result_payload",
@@ -47,6 +50,7 @@ __all__ = [
 
 CONTROL_URL_ENV = "PROVRUN_CONTROL_URL"
 CONTROL_TOKEN_FILE_ENV = "PROVRUN_CONTROL_TOKEN_FILE"
+FENCING_EPOCH_ENV = "PROVRUN_FENCING_EPOCH"
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
 _MAX_TOKEN_FILE_BYTES = 4096
@@ -114,13 +118,16 @@ class ExecutionStatusSnapshot:
     fencing_epoch: int = 0  # Lease fencing epoch (0 when no worker lease exists)
     run_ids: tuple[str, ...] = ()  # Attached provevi run IDs owned by this execution
     heartbeat_at: str | None = None  # ISO-8601 UTC timestamp of latest heartbeat
+    active_wait_id: str | None = None  # Authoritative active wait_id from provrun_waits, if any
 
     @classmethod
     def from_handle(
         cls,
         handle: ExecutionHandle,  # ExecutionHandle read from ExecutionStore
+        *,
+        active_wait_id: str | None = None,  # Optional authoritative active wait_id from provrun_waits
     ) -> ExecutionStatusSnapshot:  # Snapshot projecting only the shim-visible fields
-        """Build a snapshot from an ExecutionHandle."""
+        """Build a snapshot from an ExecutionHandle metadata projection (callers may overlay lease epoch)."""
         meta = handle.metadata if isinstance(handle.metadata, Mapping) else {}
         raw_epoch = meta.get("fencing_epoch", 0)
         epoch = raw_epoch if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else 0
@@ -131,6 +138,7 @@ class ExecutionStatusSnapshot:
             fencing_epoch=epoch,
             run_ids=tuple(handle.run_ids),
             heartbeat_at=handle.heartbeat_at,
+            active_wait_id=active_wait_id,
         )
 
     @classmethod
@@ -144,6 +152,7 @@ class ExecutionStatusSnapshot:
         raw_epoch = data.get("fencing_epoch", 0)
         epoch = int(raw_epoch) if isinstance(raw_epoch, int) and not isinstance(raw_epoch, bool) else 0
         hb = data.get("heartbeat_at")
+        raw_wait = data.get("active_wait_id")
         return cls(
             execution_id=str(data.get("execution_id") or ""),
             status=str(data.get("status") or ""),
@@ -151,6 +160,7 @@ class ExecutionStatusSnapshot:
             fencing_epoch=epoch,
             run_ids=rids,
             heartbeat_at=str(hb) if isinstance(hb, str) and hb else None,
+            active_wait_id=str(raw_wait) if isinstance(raw_wait, str) and raw_wait else None,
         )
 
 
@@ -162,7 +172,7 @@ class ExecutionReporter(ABC):
         self,
         execution_id: str,  # Execution ID to inspect
     ) -> ExecutionStatusSnapshot | None:  # Current status snapshot or None if missing
-        """Return the current execution status, cancel_requested flag, and fencing epoch."""
+        """Return the current execution status, cancel_requested flag, fencing epoch, and active_wait_id."""
 
     @abstractmethod
     def heartbeat(
@@ -170,6 +180,7 @@ class ExecutionReporter(ABC):
         execution_id: str,  # Execution ID to refresh
         *,
         external_ref: str | None = None,  # Optional PID or remote job reference
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> ExecutionStatusSnapshot:  # Updated snapshot; raises ExecutionFencedError if rejected
         """Refresh shim liveness and raise ExecutionFencedError if cancelled, terminal, parked, or fenced."""
 
@@ -178,6 +189,8 @@ class ExecutionReporter(ABC):
         self,
         execution_id: str,  # Execution ID owning the event stream
         events: Sequence[Mapping[str, Any]],  # Bounded sequence of progress event dicts
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> int:  # Number of newly accepted events (excluding deduplicated retries)
         """Append one or more progress events with idempotent sequence deduplication."""
 
@@ -186,14 +199,16 @@ class ExecutionReporter(ABC):
         self,
         execution_id: str,  # Execution ID claiming the child run_id
         run_id: str,  # Validated provevi run_id minted by this shim
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> ExecutionStatusSnapshot:  # Updated snapshot including run_id
         """Attach a minted provevi run_id to this execution."""
 
     @abstractmethod
     def transition_status(
         self,
-        execution_id: str,  # Execution ID transitioning to a terminal state
-        status: str,  # Terminal status ("completed", "failed", or "cancelled")
+        execution_id: str,  # Execution ID transitioning to a terminal or parked state
+        status: str,  # Terminal or parked status ("completed", "failed", "cancelled", "waiting_human", "paused")
         *,
         exit_code: int | None = None,  # Optional worker process exit code
         run_ids: Sequence[str] | None = None,  # Optional child run IDs to record atomically
@@ -201,8 +216,9 @@ class ExecutionReporter(ABC):
         error_summary: str | None = None,  # Optional failure or cancellation summary
         metadata: Mapping[str, Any] | None = None,  # Optional non-secret metadata to merge
         artifacts: Sequence[str] | None = None,  # Optional relative output artifact paths for done frame
-    ) -> ExecutionStatusSnapshot:  # Final terminal snapshot
-        """Report terminal execution status after host output checks and evidence sealing finish."""
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
+    ) -> ExecutionStatusSnapshot:  # Updated snapshot
+        """Report terminal or parked execution status after host output checks and evidence sealing finish."""
 
 
 def read_control_token_file(
@@ -279,6 +295,29 @@ def _validate_control_base_url(base_url: str, *, allow_insecure_http: bool = Fal
 _MAX_STREAM_SEQ = (1 << 63) - 1
 
 
+def _validate_optional_fencing_epoch(fencing_epoch: int | None) -> int | None:
+    """Validate an optional positive integer `fencing_epoch` and raise `RunSettingError` if invalid."""
+    if fencing_epoch is None:
+        return None
+    if isinstance(fencing_epoch, bool) or not isinstance(fencing_epoch, int) or fencing_epoch < 1:
+        raise RunSettingError(f"fencing_epoch must be a positive integer, got {fencing_epoch!r}")
+    return fencing_epoch
+
+
+def _parse_fencing_epoch_env(env: Mapping[str, str]) -> int | None:
+    """Parse optional positive integer `PROVRUN_FENCING_EPOCH` from `env` and raise `RunSettingError` if invalid."""
+    raw_epoch = (env.get(FENCING_EPOCH_ENV) or "").strip()
+    if not raw_epoch:
+        return None
+    try:
+        epoch = int(raw_epoch)
+    except ValueError:
+        raise RunSettingError(f"{FENCING_EPOCH_ENV} must be a positive integer, got {raw_epoch!r}") from None
+    if epoch < 1:
+        raise RunSettingError(f"{FENCING_EPOCH_ENV} must be a positive integer, got {raw_epoch!r}")
+    return epoch
+
+
 class SqliteExecutionReporter(ExecutionReporter):
     """Local ExecutionReporter wrapping SqliteExecutionStore when no HTTP server is listening."""
 
@@ -287,28 +326,57 @@ class SqliteExecutionReporter(ExecutionReporter):
         store: SqliteExecutionStore,  # Local SqliteExecutionStore backing executions.db
         *,
         event_log_path: str | Path | None = None,  # Optional fallback NDJSON path override
+        fencing_epoch: int | None = None,  # Optional default fencing epoch sent on mutating calls
     ) -> None:
         self.store = store
         self.event_log_path = Path(event_log_path) if event_log_path is not None else None
+        self.fencing_epoch = _validate_optional_fencing_epoch(fencing_epoch)
         self._seq_lock = threading.Lock()
         self._next_seq = 1
+
+    def _eff_epoch(self, fencing_epoch: int | None) -> int | None:
+        """Resolve per-call `fencing_epoch` override or instance default."""
+        return _validate_optional_fencing_epoch(fencing_epoch) if fencing_epoch is not None else self.fencing_epoch
 
     def get(
         self,
         execution_id: str,  # Execution ID to inspect
     ) -> ExecutionStatusSnapshot | None:  # Snapshot or None when absent
-        """Return the latest persisted status snapshot from SQLite."""
+        """Return the latest snapshot from SQLite, overlaying lease epoch and active_wait_id when supported."""
         handle = self.store.get(execution_id)
-        return ExecutionStatusSnapshot.from_handle(handle) if handle is not None else None
+        if handle is None:
+            return None
+        active_wait = None
+        try:
+            active_wait = self.store.get_active_wait(execution_id)
+        except NotImplementedError:
+            active_wait = None
+        snap = ExecutionStatusSnapshot.from_handle(
+            handle,
+            active_wait_id=active_wait.wait_id if active_wait is not None else None,
+        )
+        lease = None
+        try:
+            lease = self.store.get_lease(execution_id)
+        except NotImplementedError:
+            lease = None
+        if lease is not None and snap.fencing_epoch != lease.fencing_epoch:
+            return ExecutionStatusSnapshot(**{**snap.__dict__, "fencing_epoch": lease.fencing_epoch})
+        return snap
 
     def heartbeat(
         self,
         execution_id: str,  # Execution ID to refresh
         *,
         external_ref: str | None = None,  # Optional PID or remote job reference
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> ExecutionStatusSnapshot:  # Updated snapshot
         """Refresh heartbeat_at in SQLite and raise ExecutionFencedError if cancelled, terminal, parked, or fenced."""
-        handle, ok, reason = self.store.heartbeat(execution_id, external_ref=external_ref)
+        handle, ok, reason = self.store.heartbeat(
+            execution_id,
+            external_ref=external_ref,
+            fencing_epoch=self._eff_epoch(fencing_epoch),
+        )
         if handle is None:
             raise ProvrunError(f"execution {execution_id!r} not found")
         if not ok:
@@ -319,6 +387,8 @@ class SqliteExecutionReporter(ExecutionReporter):
         self,
         execution_id: str,  # Execution ID owning the event stream
         events: Sequence[Mapping[str, Any]],  # Progress event dictionaries to append
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> int:  # Count of accepted non-duplicate events
         """Deduplicate by (execution_id, fencing_epoch, seq) and append progress events to stream.jsonl."""
         if not events:
@@ -353,6 +423,7 @@ class SqliteExecutionReporter(ExecutionReporter):
             execution_id,
             normalized,
             event_log_path=self.event_log_path,
+            fencing_epoch=self._eff_epoch(fencing_epoch),
         )
         if reason == "not_found":
             raise ProvrunError(f"execution {execution_id!r} not found")
@@ -366,9 +437,15 @@ class SqliteExecutionReporter(ExecutionReporter):
         self,
         execution_id: str,  # Execution ID claiming run_id
         run_id: str,  # Validated provevi run_id minted by this shim
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> ExecutionStatusSnapshot:  # Updated snapshot including run_id
         """Attach run_id atomically and raise ExecutionFencedError if terminal, parked, fenced, or owned elsewhere."""
-        handle, ok, reason = self.store.attach_run_id_checked(execution_id, run_id)
+        handle, ok, reason = self.store.attach_run_id_checked(
+            execution_id,
+            run_id,
+            fencing_epoch=self._eff_epoch(fencing_epoch),
+        )
         if handle is None:
             raise ProvrunError(f"execution {execution_id!r} not found")
         if not ok:
@@ -377,8 +454,8 @@ class SqliteExecutionReporter(ExecutionReporter):
 
     def transition_status(
         self,
-        execution_id: str,  # Execution ID transitioning to a terminal state
-        status: str,  # Terminal status ("completed", "failed", or "cancelled")
+        execution_id: str,  # Execution ID transitioning to a terminal or parked state
+        status: str,  # Terminal or parked status ("completed", "failed", "cancelled", "waiting_human", "paused")
         *,
         exit_code: int | None = None,  # Optional worker process exit code
         run_ids: Sequence[str] | None = None,  # Optional child run IDs validated for ownership
@@ -386,10 +463,11 @@ class SqliteExecutionReporter(ExecutionReporter):
         error_summary: str | None = None,  # Optional failure or cancellation summary
         metadata: Mapping[str, Any] | None = None,  # Optional non-secret metadata to merge
         artifacts: Sequence[str] | None = None,  # Optional relative output artifact paths for done frame
-    ) -> ExecutionStatusSnapshot:  # Final terminal snapshot
-        """Atomically report terminal execution status into SQLite."""
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
+    ) -> ExecutionStatusSnapshot:  # Updated snapshot
+        """Atomically report terminal or parked execution status into SQLite."""
         del artifacts
-        handle, ok, reason = self.store.report_terminal_status(
+        handle, ok, reason = self.store.report_execution_status(
             execution_id,
             status,
             exit_code=exit_code,
@@ -397,6 +475,7 @@ class SqliteExecutionReporter(ExecutionReporter):
             result=result,
             error=error_summary,
             metadata=metadata,
+            fencing_epoch=self._eff_epoch(fencing_epoch),
         )
         if handle is None:
             raise ProvrunError(f"execution {execution_id!r} not found")
@@ -422,6 +501,7 @@ class HttpExecutionClient(ExecutionReporter):
         backoff_max_seconds: float = 3.0,  # Cap on backoff delay in seconds
         allow_insecure_http: bool = False,  # Allow non-loopback http:// only when explicitly requested
         transport: httpx.BaseTransport | None = None,  # Optional custom httpx transport for testing
+        fencing_epoch: int | None = None,  # Optional default fencing epoch sent on mutating HTTP calls
     ) -> None:
         if not isinstance(token, str) or not token.strip() or any(ord(ch) <= 32 or ord(ch) == 127 for ch in token):
             raise RunSettingError("control_plane token must be a non-empty printable string")
@@ -433,6 +513,7 @@ class HttpExecutionClient(ExecutionReporter):
         self.max_retries = int(max_retries)
         self.backoff_base_seconds = float(backoff_base_seconds)
         self.backoff_max_seconds = float(backoff_max_seconds)
+        self.fencing_epoch = _validate_optional_fencing_epoch(fencing_epoch)
         self._client = httpx.Client(
             base_url=self.base_url,
             timeout=self.timeout,
@@ -456,7 +537,7 @@ class HttpExecutionClient(ExecutionReporter):
         max_retries: int = 3,  # Maximum retries on transient 502/503/504 errors
         transport: httpx.BaseTransport | None = None,  # Optional custom httpx transport
     ) -> HttpExecutionClient:  # Configured HttpExecutionClient reading PROVRUN_CONTROL_* env vars
-        """Build an HttpExecutionClient from PROVRUN_CONTROL_URL and PROVRUN_CONTROL_TOKEN_FILE."""
+        """Build an HttpExecutionClient from control-plane URL, token file, and optional PROVRUN_FENCING_EPOCH."""
         env = os.environ if environ is None else environ
         url = (env.get(CONTROL_URL_ENV) or "").strip()
         tok_file = (env.get(CONTROL_TOKEN_FILE_ENV) or "").strip()
@@ -465,7 +546,8 @@ class HttpExecutionClient(ExecutionReporter):
         if not tok_file:
             raise RunSettingError(f"{CONTROL_TOKEN_FILE_ENV} is not set")
         token = read_control_token_file(tok_file)
-        return cls(url, token, timeout=timeout, max_retries=max_retries, transport=transport)
+        epoch = _parse_fencing_epoch_env(env)
+        return cls(url, token, timeout=timeout, max_retries=max_retries, transport=transport, fencing_epoch=epoch)
 
     def close(self) -> None:
         """Close the underlying httpx Client connection pool."""
@@ -558,20 +640,28 @@ class HttpExecutionClient(ExecutionReporter):
         self,
         execution_id: str,  # Execution ID to inspect
     ) -> ExecutionStatusSnapshot | None:  # Current snapshot or None on HTTP 404
-        """Fetch execution status, cancel_requested flag, and fencing epoch."""
+        """Fetch execution status, cancel_requested flag, fencing epoch, and active_wait_id."""
         doc = self._request_json("GET", self._exec_path(execution_id), allow_404=True)
         return ExecutionStatusSnapshot.from_dict(doc) if doc is not None else None
+
+    def _eff_epoch(self, fencing_epoch: int | None) -> int | None:
+        """Resolve per-call `fencing_epoch` override or instance default."""
+        return _validate_optional_fencing_epoch(fencing_epoch) if fencing_epoch is not None else self.fencing_epoch
 
     def heartbeat(
         self,
         execution_id: str,  # Execution ID to refresh
         *,
         external_ref: str | None = None,  # Optional PID or remote job reference
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> ExecutionStatusSnapshot:  # Updated snapshot
         """Send a liveness heartbeat; raises ExecutionFencedError on HTTP 409."""
         payload: dict[str, Any] = {}
         if external_ref is not None:
             payload["external_ref"] = external_ref
+        eff_epoch = self._eff_epoch(fencing_epoch)
+        if eff_epoch is not None:
+            payload["fencing_epoch"] = eff_epoch
         doc = self._request_json("POST", self._exec_path(execution_id, "/heartbeat"), json_body=payload)
         assert doc is not None
         return ExecutionStatusSnapshot.from_dict(doc)
@@ -580,6 +670,8 @@ class HttpExecutionClient(ExecutionReporter):
         self,
         execution_id: str,  # Execution ID owning the event stream
         events: Sequence[Mapping[str, Any]],  # Progress events to append idempotently
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> int:  # Count of accepted events reported by the control plane
         """Send one or more progress events with monotonic sequence numbers for retry deduplication."""
         if not events:
@@ -610,7 +702,11 @@ class HttpExecutionClient(ExecutionReporter):
                     next_seq += 1
                 batch.append(item)
             self._next_seq = next_seq
-        doc = self._request_json("POST", self._exec_path(execution_id, "/events"), json_body={"events": batch})
+        body: dict[str, Any] = {"events": batch}
+        eff_epoch = self._eff_epoch(fencing_epoch)
+        if eff_epoch is not None:
+            body["fencing_epoch"] = eff_epoch
+        doc = self._request_json("POST", self._exec_path(execution_id, "/events"), json_body=body)
         assert doc is not None
         return int(doc.get("accepted", 0))
 
@@ -618,16 +714,22 @@ class HttpExecutionClient(ExecutionReporter):
         self,
         execution_id: str,  # Execution ID claiming run_id
         run_id: str,  # Validated provevi run_id minted by this shim
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
     ) -> ExecutionStatusSnapshot:  # Updated snapshot including run_id
         """Register a child provevi run_id on this execution."""
-        doc = self._request_json("POST", self._exec_path(execution_id, "/runs"), json_body={"run_id": run_id})
+        body: dict[str, Any] = {"run_id": run_id}
+        eff_epoch = self._eff_epoch(fencing_epoch)
+        if eff_epoch is not None:
+            body["fencing_epoch"] = eff_epoch
+        doc = self._request_json("POST", self._exec_path(execution_id, "/runs"), json_body=body)
         assert doc is not None
         return ExecutionStatusSnapshot.from_dict(doc)
 
     def transition_status(
         self,
-        execution_id: str,  # Execution ID transitioning to a terminal state
-        status: str,  # Terminal status ("completed", "failed", or "cancelled")
+        execution_id: str,  # Execution ID transitioning to a terminal or parked state
+        status: str,  # Terminal or parked status ("completed", "failed", "cancelled", "waiting_human", "paused")
         *,
         exit_code: int | None = None,  # Optional worker process exit code
         run_ids: Sequence[str] | None = None,  # Optional child run IDs to record atomically
@@ -635,9 +737,13 @@ class HttpExecutionClient(ExecutionReporter):
         error_summary: str | None = None,  # Optional error summary string
         metadata: Mapping[str, Any] | None = None,  # Optional non-secret metadata to merge
         artifacts: Sequence[str] | None = None,  # Optional relative output artifact paths for done frame
-    ) -> ExecutionStatusSnapshot:  # Final terminal snapshot
-        """Report terminal execution status after host output checks and evidence sealing finish."""
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch
+    ) -> ExecutionStatusSnapshot:  # Updated snapshot
+        """Report terminal or parked execution status after host output checks and evidence sealing finish."""
         payload: dict[str, Any] = {"status": status}
+        eff_epoch = self._eff_epoch(fencing_epoch)
+        if eff_epoch is not None:
+            payload["fencing_epoch"] = eff_epoch
         if exit_code is not None:
             payload["exit_code"] = exit_code
         if run_ids is not None:
@@ -657,9 +763,11 @@ class HttpExecutionClient(ExecutionReporter):
                 cur = self._request_json("GET", self._exec_path(execution_id), allow_404=True)
             except Exception:
                 return None
-            if cur is not None and cur.get("status") == status:
-                return cur
-            return None
+            if cur is None or cur.get("status") != status:
+                return None
+            if eff_epoch is not None and cur.get("fencing_epoch") != eff_epoch:
+                return None
+            return cur
 
         doc = self._request_json(
             "POST",
@@ -670,6 +778,55 @@ class HttpExecutionClient(ExecutionReporter):
         assert doc is not None
         return ExecutionStatusSnapshot.from_dict(doc)
 
+    def _apply_fencing_epoch(self, body: dict[str, Any], fencing_epoch: int | None) -> None:
+        """Apply explicit `fencing_epoch` override or fill missing/`None` body epoch from client default."""
+        if fencing_epoch is not None:
+            body["fencing_epoch"] = _validate_optional_fencing_epoch(fencing_epoch)
+        elif body.get("fencing_epoch") is None and self.fencing_epoch is not None:
+            body["fencing_epoch"] = self.fencing_epoch
+
+    def record_checkpoint(
+        self,
+        execution_id: str,  # Execution ID owning the checkpoint
+        checkpoint: Mapping[str, Any],  # Checkpoint fields (attempt_id, step_seq, run_id, backend_kind, etc.)
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch override
+    ) -> dict[str, Any]:  # Persisted checkpoint mapping returned by the control plane
+        """Commit an epoch-fenced thin checkpoint pointer through `POST /checkpoints`."""
+        body = dict(checkpoint)
+        self._apply_fencing_epoch(body, fencing_epoch)
+        doc = self._request_json("POST", self._exec_path(execution_id, "/checkpoints"), json_body=body)
+        assert doc is not None
+        return doc
+
+    def upsert_effect(
+        self,
+        execution_id: str,  # Execution ID owning the effect barrier
+        effect: Mapping[str, Any],  # Effect fields (effect_key, attempt_id, server_uri, tool_name, semantics, etc.)
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch override
+    ) -> dict[str, Any]:  # Persisted effect mapping returned by the control plane
+        """Commit an epoch-fenced effect barrier through `POST /effects`."""
+        body = dict(effect)
+        self._apply_fencing_epoch(body, fencing_epoch)
+        doc = self._request_json("POST", self._exec_path(execution_id, "/effects"), json_body=body)
+        assert doc is not None
+        return doc
+
+    def open_wait(
+        self,
+        execution_id: str,  # Execution ID opening a wait
+        wait: Mapping[str, Any],  # Wait fields (wait_id, attempt_id, run_id, step_seq, kind, prompt_text, etc.)
+        *,
+        fencing_epoch: int | None = None,  # Optional worker lease fencing epoch override
+    ) -> dict[str, Any]:  # Persisted wait mapping and event_seq returned by the control plane
+        """Open an epoch-fenced wait through `POST /waits`."""
+        body = dict(wait)
+        self._apply_fencing_epoch(body, fencing_epoch)
+        doc = self._request_json("POST", self._exec_path(execution_id, "/waits"), json_body=body)
+        assert doc is not None
+        return doc
+
 
 def build_execution_reporter(
     *,
@@ -678,15 +835,20 @@ def build_execution_reporter(
     environ: Mapping[str, str] | None = None,  # Optional environment mapping override
     transport: httpx.BaseTransport | None = None,  # Optional custom httpx transport for tests
 ) -> ExecutionReporter:  # HttpExecutionClient when PROVRUN_CONTROL_* is set, else SqliteExecutionReporter
-    """Select HttpExecutionClient when control-plane env vars are set, else SqliteExecutionReporter."""
+    """Select HttpExecutionClient when control-plane env vars are set, else SqliteExecutionReporter.
+
+    Forwards optional PROVRUN_FENCING_EPOCH to either reporter.
+    """
     env = os.environ if environ is None else environ
     url = (env.get(CONTROL_URL_ENV) or "").strip()
     tok_file = (env.get(CONTROL_TOKEN_FILE_ENV) or "").strip()
     if url and tok_file:
         return HttpExecutionClient.from_env(environ=env, transport=transport)
     if executions_db is not None:
+        epoch = _parse_fencing_epoch_env(env)
         return SqliteExecutionReporter(
             SqliteExecutionStore(Path(executions_db)),
             event_log_path=event_log_path,
+            fencing_epoch=epoch,
         )
     raise RunSettingError(f"either ({CONTROL_URL_ENV} and {CONTROL_TOKEN_FILE_ENV}) or executions_db is required")
