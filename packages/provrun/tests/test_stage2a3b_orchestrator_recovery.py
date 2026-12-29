@@ -246,6 +246,9 @@ def _open_unsealed_run(
             }
         )
     writer.close()
+    conn = getattr(writer, "_conn", None)
+    if conn is not None:
+        conn.close()
     return ev_dir
 
 
@@ -652,8 +655,6 @@ def test_local_process_orchestrator_park_resume_fencing_and_teardown(
         await orch.resume(eid_res_proc)
         assert eid_res_proc not in orch._procs
         store.transition_status(eid_res_proc, "running", external_ref="pid:999992", fencing_epoch=2)
-        orig_alive = orch.store
-        _ = orig_alive
         rec_res_proc = await orch.reconcile(predicate=lambda h: h.execution_id == eid_res_proc)
         assert [h.execution_id for h in rec_res_proc] == [eid_res_proc] and rec_res_proc[0].status == "failed"
 
@@ -1012,7 +1013,7 @@ def test_local_process_orchestrator_park_resume_fencing_and_teardown(
         orch._leases.pop(eid_sub_lost, None)
         orch._control_token_files.pop(eid_sub_lost, None)
 
-        # (a2) Subprocess submit where execution was cancelled before update_status -> revokes leases via _revoke_leases
+        # (a2) Subprocess submit where execution was cancelled before update_status -> releases slot cleanly
         eid_sub_canc_lost = _eid("exec-sub-clost")
 
         def _cancel_before_start(target_eid: str, target_st: str, **kw: Any):
@@ -1808,7 +1809,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         disk_evs = [
             EvidenceEvent.from_line(ln) for ln in (c_dir / "events.jsonl").read_text("utf-8").splitlines() if ln
         ]
-        with _ev_connect(ev_store.path) as conn:
+        with contextlib.closing(_ev_connect(ev_store.path)) as conn:
             db_evs = [
                 EvidenceEvent.from_line(row[0])
                 for row in conn.execute("SELECT line FROM provevi_events WHERE run_id = ? ORDER BY seq", (rid_c,))
@@ -1848,7 +1849,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
 
     # SQLite provevi_runs shows r_sealed still completed, both crashed runs sealed as failed.
     def _db_run_status(rid: str) -> str | None:
-        with _ev_connect(ev_store.path) as conn:
+        with contextlib.closing(_ev_connect(ev_store.path)) as conn:
             row = conn.execute("SELECT status FROM provevi_runs WHERE run_id = ?", (rid,)).fetchone()
             return str(row[0]) if row is not None and row[0] is not None else None
 
@@ -1924,7 +1925,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     # 4. MONOLITH FIX #3: Fail CLOSED when SQLite provevi_events contains a corrupt/unparseable row!
     r_corrupt_db = "run-20261229T000007Z-7777aaaa"
     ev_dir_cdb = _open_unsealed_run(runs_root, ev_store, r_corrupt_db, execution_id="exec-cdb")
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute(
             "INSERT INTO provevi_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -1960,7 +1961,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         is False
     )
     assert not (ev_dir_cdb / "manifest.json").exists()
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         assert conn.execute("SELECT manifest FROM provevi_runs WHERE run_id = ?", (r_corrupt_db,)).fetchone()[0] is None
 
     # Valid-JSON SQLite provevi_events row with broken seq / prev chain also fails closed (never seals complete=True)!
@@ -1979,7 +1980,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         confidence="observed",
         prev="0" * 64,  # broken chain!
     )
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute(
             "INSERT INTO provevi_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -2046,7 +2047,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     r_bad_mf = "run-20261229T000008Z-8888bbbb"
     ev_dir_bmf = _open_unsealed_run(runs_root, ev_store, r_bad_mf, execution_id="exec-bmf", seal_status="completed")
     (ev_dir_bmf / "manifest.json").unlink()
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute("UPDATE provevi_runs SET manifest = 'not-json' WHERE run_id = ?", (r_bad_mf,))
         conn.commit()
     assert (
@@ -2064,7 +2065,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         )
         is False
     )
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute('UPDATE provevi_runs SET manifest = \'{"payloads": "bad"}\' WHERE run_id = ?', (r_bad_mf,))
         conn.commit()
     assert (
@@ -2273,7 +2274,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         )
         assert not (ev_dir_de / "manifest.json").exists()
         if de_store is not None:
-            with _ev_connect(de_store.path) as conn:
+            with contextlib.closing(_ev_connect(de_store.path)) as conn:
                 assert conn.execute("SELECT manifest FROM provevi_runs WHERE run_id = ?", (r_de,)).fetchone()[0] is None
 
     # (e) Execution ownership guard: _seal_crashed_run_evidence() MUST refuse to seal (or heal) a run whose
@@ -2298,7 +2299,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         )
         assert not (ev_dir_fw / "manifest.json").exists()
         if own_store is not None:
-            with _ev_connect(own_store.path) as conn:
+            with contextlib.closing(_ev_connect(own_store.path)) as conn:
                 assert (
                     conn.execute("SELECT manifest FROM provevi_runs WHERE run_id = ?", (r_foreign,)).fetchone()[0]
                     is None
@@ -2335,7 +2336,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     hbad_pl = ev_dir_hbad / "payloads" / ("e" * 64)
     hbad_pl.parent.mkdir(parents=True, exist_ok=True)
     hbad_pl.write_bytes(b"keep-disk-data")
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute("UPDATE provevi_events SET line = ? WHERE run_id = ? AND seq = 0", ("{corrupt", r_heal_bad))
         conn.commit()
     assert (
@@ -2368,7 +2369,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     hbad1_pl = ev_dir_hbad1 / "payloads" / ("f" * 64)
     hbad1_pl.parent.mkdir(parents=True, exist_ok=True)
     hbad1_pl.write_bytes(b"intact-payload")
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute("UPDATE provevi_events SET line = ? WHERE run_id = ? AND seq = 1", ("{corrupt-row-1", r_heal_bad1))
         conn.commit()
     assert (
@@ -2405,7 +2406,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         data={},
         prev="0" * 64,
     )
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute(
             "UPDATE provevi_events SET line = ? WHERE run_id = ? AND seq = 1", (bad_ch_ev.line(), r_heal_chain)
         )
@@ -2428,7 +2429,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     r_heal_mf = "run-20261229T000010Z-10hbad04"
     ev_dir_hmf = _open_unsealed_run(runs_root, ev_store, r_heal_mf, execution_id="exec-hmf", seal_status="completed")
     (ev_dir_hmf / "manifest.json").unlink()
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute(
             "UPDATE provevi_runs SET manifest = ? WHERE run_id = ?",
             (json.dumps({"run_id": r_heal_mf, "events": 2, "last": "0" * 64, "payloads": []}), r_heal_mf),
@@ -2493,7 +2494,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         runs_root, ev_store, r_heal_pl, execution_id="exec-hpl", seal_status="completed", payloads=[pl_raw]
     )
     (ev_dir_hpl / "manifest.json").unlink()
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         orig_mf = json.loads(
             conn.execute("SELECT manifest FROM provevi_runs WHERE run_id = ?", (r_heal_pl,)).fetchone()[0]
         )
@@ -2520,7 +2521,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     r_heal_seq = "run-20261229T000010Z-10hseq01"
     ev_dir_hseq = _open_unsealed_run(runs_root, ev_store, r_heal_seq, execution_id="exec-hseq", seal_status="completed")
     (ev_dir_hseq / "manifest.json").unlink()
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute("UPDATE provevi_events SET seq = 99 WHERE run_id = ? AND seq = 1", (r_heal_seq,))
         conn.commit()
     assert (
@@ -2581,7 +2582,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     ev_dir_sd = _open_unsealed_run(
         runs_root, ev_store, r_seqdrop, execution_id="exec-sd", extra_events=[("tool_called", {"tool": "t1"})]
     )
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute("UPDATE provevi_events SET seq = 2 WHERE run_id = ? AND seq = 1", (r_seqdrop,))
         conn.commit()
     assert (
@@ -2617,7 +2618,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
         data={"tool": "t1"},
         prev="0" * 64,
     )
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute("UPDATE provevi_events SET line = ? WHERE run_id = ? AND seq = 1", (bp_ev.line(), r_bad_prev))
         conn.commit()
     assert (
@@ -2641,7 +2642,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     r_fseq = "run-20261229T000010Z-10fltseq"
     ev_dir_fseq = _open_unsealed_run(runs_root, ev_store, r_fseq, execution_id="exec-fseq", seal_status="completed")
     (ev_dir_fseq / "manifest.json").unlink()
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         conn.execute("UPDATE provevi_events SET seq = 1.5 WHERE run_id = ? AND seq = 1", (r_fseq,))
         conn.commit()
     assert (
@@ -3041,7 +3042,7 @@ def test_crash_recovery_multi_run_and_fail_closed_evidence_sealing(
     monkeypatch.setattr(store, "get_lease", real_get_lease)
     assert not (ev_dir_r2 / "manifest.json").exists()
     assert store.get(eid_race2).status == "running"  # type: ignore[union-attr] - stayed running
-    with _ev_connect(ev_store.path) as conn:
+    with contextlib.closing(_ev_connect(ev_store.path)) as conn:
         assert conn.execute("SELECT manifest FROM provevi_runs WHERE run_id = ?", (r_race2,)).fetchone()[0] is None
 
     # 6b. Competing reconciler bumping epoch right before reconcile_started_effects() yields cleanly and does NOT abort

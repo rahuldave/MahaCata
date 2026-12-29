@@ -11,10 +11,18 @@ The eight routes cover status lookup, heartbeats, events, run attachment, and
 terminal or parked status reports. They also cover epoch-fenced
 ``/checkpoints``, ``/effects``, and ``/waits`` writes. Checkpoints and waits
 support exact-replay retry recovery while the lease is active and not
-mid-recovery. Routes return ``409 Conflict`` if an execution is cancelled,
-terminal, parked, or fenced by epoch. They also return ``409 Conflict`` for
-active waits, blocking effects, unfinished recovery, or foreign ``run_id``
-collisions.
+mid-recovery. When ``job_supervisor`` is attached, ``POST /status`` confines
+both terminal ``done`` frames and parked event frames inside
+``job_supervisor.allowed_log_roots()``.
+
+When provided, ``fencing_epoch`` must be in ``1`` to ``2**63 - 1``, and
+``step_seq`` and ``journal_seq`` must be in ``0`` to ``2**63 - 1``, or routes
+return ``400 Bad Request``. Routes return ``409 Conflict`` if an execution is
+cancelled, terminal, parked, or fenced by epoch. They also return
+``409 Conflict`` for active waits, blocking effects, unfinished recovery, or
+foreign ``run_id`` collisions. When the store raises ``NotImplementedError`` on
+``/checkpoints``, ``/effects``, or ``/waits``, those routes return
+``501 Not Implemented``.
 """
 
 from __future__ import annotations
@@ -64,20 +72,21 @@ _TERMINAL_EVENT_TYPES: frozenset[str] = frozenset(
 _MAX_ARTIFACTS_LIST = 256
 _MAX_STATUS_RUN_IDS = 1024
 _MAX_ERROR_SUMMARY_CHARS = 16_384
+_MAX_SQLITE_INT = (1 << 63) - 1
 ALLOWED_SHIM_METADATA_KEYS: frozenset[str] = frozenset(
     {"exit_code", "error_type", "result_truncated", "shim_version", "pause_reason"}
 )
 
 
 def _parse_optional_fencing_epoch(doc: Mapping[str, Any], *, required: bool = False) -> int | None:
-    """Validate optional or required positive integer `fencing_epoch` from an internal shim JSON body."""
+    """Validate optional or required positive 64-bit signed integer `fencing_epoch` (`1` to `2**63 - 1`)."""
     if "fencing_epoch" not in doc or doc["fencing_epoch"] is None:
         if required:
             raise HTTPException(status_code=400, detail="fencing_epoch is required")
         return None
     raw = doc["fencing_epoch"]
-    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
-        raise HTTPException(status_code=400, detail="fencing_epoch must be a positive integer")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1 or raw > _MAX_SQLITE_INT:
+        raise HTTPException(status_code=400, detail="fencing_epoch must be a positive 64-bit integer")
     return raw
 
 
@@ -278,7 +287,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
     ) -> dict[str, Any]:
         """Update heartbeat_at and optionally renew the lease TTL when `fencing_epoch` is provided.
 
-        Returns HTTP 400 on invalid `fencing_epoch`, and HTTP 409 if cancelled, terminal, parked, or fenced.
+        Returns HTTP 400 on invalid `external_ref` or out-of-range 64-bit signed `fencing_epoch`
+        (`1` to `2**63 - 1`), and HTTP 409 if cancelled, terminal, parked, or fenced.
         """
         doc = await _read_bounded_json_object(request, max_bytes=_MAX_CONTROL_SMALL_BODY_BYTES, allow_empty=True)
         ext_ref = doc.get("external_ref")
@@ -305,7 +315,9 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
     ) -> dict[str, Any]:
         """Append one or a bounded batch of NDJSON progress events, checking optional `fencing_epoch`.
 
-        Deduplicates events by (execution_id, fencing_epoch, seq).
+        Deduplicates events by (execution_id, fencing_epoch, seq). Returns HTTP 400 on invalid
+        fields or out-of-range 64-bit signed `fencing_epoch` (`1` to `2**63 - 1`), and HTTP 409
+        if terminal, parked, or fenced.
         """
         doc = await _read_bounded_json_object(request, max_bytes=MAX_INTERNAL_EVENTS_BYTES, allow_empty=False)
         fencing_epoch = _parse_optional_fencing_epoch(doc)
@@ -359,7 +371,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
     ) -> dict[str, Any]:
         """Attach a child provevi run_id minted by this trusted shim, checking optional `fencing_epoch`.
 
-        Returns 409 Conflict on terminal, parked, fenced, or foreign rows.
+        Returns HTTP 400 on invalid `run_id` or out-of-range 64-bit signed `fencing_epoch`
+        (`1` to `2**63 - 1`), and HTTP 409 Conflict on terminal, parked, fenced, or foreign rows.
         """
         doc = await _read_bounded_json_object(request, max_bytes=_MAX_CONTROL_SMALL_BODY_BYTES, allow_empty=False)
         run_id = doc.get("run_id")
@@ -393,8 +406,9 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
     ) -> dict[str, Any]:
         """Report terminal or parked status after host output checks and evidence sealing finish.
 
-        Accepts optional `fencing_epoch`, allows `pause_reason` in metadata, and confines
-        parked event frames inside `job_supervisor.allowed_log_roots()` when a supervisor is attached.
+        Accepts optional positive 64-bit signed `fencing_epoch` (`1` to `2**63 - 1`), allows
+        `pause_reason` in metadata, and confines both terminal `done` frames and parked event
+        frames inside `job_supervisor.allowed_log_roots()` when a supervisor is attached.
         """
         doc = await _read_bounded_json_object(request, max_bytes=_MAX_STATUS_BODY_BYTES, allow_empty=False)
         status = doc.get("status")
@@ -483,16 +497,23 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
         if not ok:
             raise HTTPException(status_code=409, detail=f"cannot transition status: {reason}")
         if handle.event_log_path:
+            sup = getattr(request.app.state, "job_supervisor", None)
             if handle.status in TERMINAL_EXECUTION_STATUSES:
                 done_rid = None if handle.kind == "judge_pass" else (handle.run_ids[0] if handle.run_ids else None)
-                await asyncio.to_thread(
-                    _append_done_if_missing,
-                    Path(handle.event_log_path),
-                    status=handle.status,
-                    run_id=done_rid,
-                    exit_code=handle.exit_code,
-                    artifacts=clean_artifacts,
+                done_target: Path | None = (
+                    _safe_execution_log_path(handle.event_log_path, sup.allowed_log_roots(), allow_missing=True)
+                    if sup is not None
+                    else Path(handle.event_log_path)
                 )
+                if done_target is not None:
+                    await asyncio.to_thread(
+                        _append_done_if_missing,
+                        done_target,
+                        status=handle.status,
+                        run_id=done_rid,
+                        exit_code=handle.exit_code,
+                        artifacts=clean_artifacts,
+                    )
             else:
                 meta_h = handle.metadata if isinstance(handle.metadata, Mapping) else {}
                 park_wait = meta_h.get("active_wait_id") if handle.status == "waiting_human" else None
@@ -507,7 +528,6 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
                     if park_epoch is not None
                     else f"park-{execution_id}-wait-{park_wait or 'pause'}"
                 )
-                sup = getattr(request.app.state, "job_supervisor", None)
                 park_target: Path | None = (
                     _safe_execution_log_path(handle.event_log_path, sup.allowed_log_roots(), allow_missing=True)
                     if sup is not None
@@ -532,9 +552,10 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
     ) -> dict[str, Any]:
         """Commit a thin checkpoint pointer with a required `fencing_epoch` into `provrun_checkpoints`.
 
-        Returns HTTP 400 on invalid fields, returns the existing row on exact replay
-        while the lease is active and not mid-recovery, and returns HTTP 409 on
-        conflict or fencing.
+        Requires `fencing_epoch` in `1` to `2**63 - 1`, and `step_seq` and `journal_seq` in `0`
+        to `2**63 - 1`. Returns HTTP 400 on invalid or out-of-range fields, HTTP 501 when the
+        store raises `NotImplementedError`, and HTTP 409 on conflict or fencing. On exact replay
+        while the lease is active and not mid-recovery, returns the existing row.
         """
         doc = await _read_bounded_json_object(request, max_bytes=_MAX_CONTROL_SMALL_BODY_BYTES, allow_empty=False)
         fencing_epoch = _parse_optional_fencing_epoch(doc, required=True)
@@ -550,10 +571,15 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
             raise HTTPException(status_code=400, detail="run_id must be a non-empty string")
         if not isinstance(backend_kind, str) or not backend_kind.strip():
             raise HTTPException(status_code=400, detail="backend_kind must be a non-empty string")
-        if isinstance(step_seq, bool) or not isinstance(step_seq, int) or step_seq < 0:
-            raise HTTPException(status_code=400, detail="step_seq must be a non-negative integer")
-        if isinstance(journal_seq, bool) or not isinstance(journal_seq, int) or journal_seq < 0:
-            raise HTTPException(status_code=400, detail="journal_seq must be a non-negative integer")
+        if isinstance(step_seq, bool) or not isinstance(step_seq, int) or step_seq < 0 or step_seq > _MAX_SQLITE_INT:
+            raise HTTPException(status_code=400, detail="step_seq must be a non-negative 64-bit integer")
+        if (
+            isinstance(journal_seq, bool)
+            or not isinstance(journal_seq, int)
+            or journal_seq < 0
+            or journal_seq > _MAX_SQLITE_INT
+        ):
+            raise HTTPException(status_code=400, detail="journal_seq must be a non-negative 64-bit integer")
         store = _require_execution_store(request)
         try:
             cp = CheckpointRecord(
@@ -572,6 +598,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
                 journal_seq=journal_seq,
             )
             saved = await asyncio.to_thread(store.record_checkpoint, cp)
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc) or "checkpoints not supported by store") from None
         except RunSettingError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except ProvrunError as exc:
@@ -589,7 +617,9 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
     ) -> dict[str, Any]:
         """Insert or update an effect barrier with a required `fencing_epoch` in `provrun_effects`.
 
-        Returns HTTP 400 on invalid fields and HTTP 409 on conflict or fencing.
+        Requires `fencing_epoch` in `1` to `2**63 - 1`. Returns HTTP 400 on invalid or
+        out-of-range fields, HTTP 501 when the store raises `NotImplementedError`, and
+        HTTP 409 on conflict or fencing.
         """
         doc = await _read_bounded_json_object(request, max_bytes=_MAX_CONTROL_SMALL_BODY_BYTES, allow_empty=False)
         fencing_epoch = _parse_optional_fencing_epoch(doc, required=True)
@@ -619,6 +649,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
                 grant_consumed=raw_grant_consumed,
             )
             saved = await asyncio.to_thread(store.upsert_effect, eff)
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc) or "effects not supported by store") from None
         except RunSettingError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except ProvrunError as exc:
@@ -633,9 +665,10 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
     ) -> dict[str, Any]:
         """Open a durable wait with a required `fencing_epoch` in `provrun_waits` and append `wait_opened`.
 
-        Returns HTTP 400 on invalid fields, returns the existing wait and `event_seq`
-        on exact replay while the lease is active and not mid-recovery, and returns
-        HTTP 409 on conflict or fencing.
+        Requires `fencing_epoch` in `1` to `2**63 - 1` and `step_seq` in `0` to `2**63 - 1`.
+        Returns HTTP 400 on invalid or out-of-range fields, HTTP 501 when the store raises
+        `NotImplementedError`, and HTTP 409 on conflict or fencing. On exact replay while the
+        lease is active and not mid-recovery, returns the existing wait and `event_seq`.
         """
         doc = await _read_bounded_json_object(request, max_bytes=MAX_INTERNAL_METADATA_BYTES, allow_empty=False)
         fencing_epoch = _parse_optional_fencing_epoch(doc, required=True)
@@ -653,8 +686,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
             if not isinstance(val, str) or not val.strip():
                 raise HTTPException(status_code=400, detail=f"{req_key} must be a non-empty string")
         step_seq = doc.get("step_seq", 0)
-        if isinstance(step_seq, bool) or not isinstance(step_seq, int) or step_seq < 0:
-            raise HTTPException(status_code=400, detail="step_seq must be a non-negative integer")
+        if isinstance(step_seq, bool) or not isinstance(step_seq, int) or step_seq < 0 or step_seq > _MAX_SQLITE_INT:
+            raise HTTPException(status_code=400, detail="step_seq must be a non-negative 64-bit integer")
         raw_forbid_self = doc.get("forbid_self_approval", False)
         if not isinstance(raw_forbid_self, bool):
             raise HTTPException(status_code=400, detail="forbid_self_approval must be a boolean")
@@ -698,6 +731,8 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
                 deadline_at=_parse_optional_str(doc, "deadline_at"),
             )
             saved, seq = await asyncio.to_thread(store.open_wait, wait)
+        except NotImplementedError as exc:
+            raise HTTPException(status_code=501, detail=str(exc) or "waits not supported by store") from None
         except RunSettingError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except ProvrunError as exc:

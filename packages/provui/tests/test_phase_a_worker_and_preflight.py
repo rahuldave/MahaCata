@@ -875,6 +875,7 @@ def test_jobs_api_phase_a_app_preflight_surface_and_worker_execution(tmp_path: P
 
             sup = app.state.job_supervisor
             j_deadline = time.monotonic() + 20.0
+            j_settled = False
             while time.monotonic() < j_deadline:
                 j_cur = SqliteExecutionStore(exec_db).get(j_eid)
                 if (
@@ -882,8 +883,10 @@ def test_jobs_api_phase_a_app_preflight_surface_and_worker_execution(tmp_path: P
                     and j_cur.status in {"completed", "failed", "cancelled"}
                     and j_eid not in sup._procs
                 ):
+                    j_settled = True
                     break
                 time.sleep(0.05)
+            assert j_settled, f"background judge {j_eid} did not settle before in-process worker test"
             inproc_h = sup.enqueue_run(
                 actor="alice@acme.example",
                 run_file_dict={

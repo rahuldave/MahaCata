@@ -14,6 +14,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -2764,6 +2765,7 @@ def build_worker_env(
 
 
 _build_worker_env = build_worker_env
+_logger = logging.getLogger(__name__)
 _AUTO_EPOCH: Any = object()
 _UNFENCED_STOP: Any = object()
 
@@ -3077,7 +3079,7 @@ def _seal_crashed_run_evidence(
     elif isinstance(evidence_store, SqliteStore):
         rf = evidence_store.run_folder(run_id)
         if rf is not None:
-            if rf.is_symlink():
+            if rf.is_symlink() or rf.name != run_id:
                 return False
             candidate = rf / "evidence"
             if candidate.is_symlink():
@@ -3245,6 +3247,10 @@ def _seal_crashed_run_evidence(
                             sync_lines = all_lines
                             sync_manifest_bytes = manifest_bytes
                 conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                return False
             except BaseException:  # pragma: no cover - transaction rollback guard
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
@@ -3287,7 +3293,10 @@ def _seal_crashed_run_evidence(
         if events_file.is_symlink() or not events_file.exists() or manifest_file.is_symlink() or manifest_file.exists():
             return False
         open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(events_file, open_flags)
+        try:
+            fd = os.open(events_file, open_flags)
+        except OSError:
+            return False
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 os.close(fd)
@@ -3589,8 +3598,10 @@ def _handle_runner_parked_outcome(
     except ExecutionFencedError as exc:
         cur = store.get(execution_id)
         if cur is not None and cur.status == "cancelled":
-            with contextlib.suppress(Exception):
+            try:
                 flush_journal_outbox(store, journal, execution_id)
+            except Exception as flush_exc:
+                _logger.debug("outbox flush failed after cancel on %s: %s", execution_id, flush_exc)
             _append_cancelled_event_idempotent(store, event_log, execution_id, reason="cancelled by user")
             return cur
         fin = _utc_now()
@@ -4778,8 +4789,10 @@ class LocalProcessOrchestrator(Orchestrator):
         except ExecutionFencedError:
             cur_after = self.store.get(eid)
             if cur_after is not None and cur_after.status == "cancelled":
-                with contextlib.suppress(Exception):
+                try:
                     flush_journal_outbox(self.store, self.journal, eid)
+                except Exception as flush_exc:
+                    _logger.debug("outbox flush failed after cancel on %s: %s", eid, flush_exc)
                 _append_cancelled_event_idempotent(
                     self.store,
                     cur_after.event_log_path,
@@ -4821,6 +4834,7 @@ class LocalProcessOrchestrator(Orchestrator):
                     "execution_id": eid,
                     "attempt_index": new_lease.attempt_index,
                     "fencing_epoch": new_lease.fencing_epoch,
+                    "ts": _utc_now(),
                 },
             )
         return updated
@@ -4878,7 +4892,8 @@ class LocalProcessOrchestrator(Orchestrator):
                 )
                 if updated is not None:
                     rec_ep = (updated.metadata or {}).get("fencing_epoch")
-                    if _is_current_attempt_epoch(self.store, eid, rec_ep if isinstance(rec_ep, int) else None):
+                    clean_ep = rec_ep if isinstance(rec_ep, int) and not isinstance(rec_ep, bool) else None
+                    if _is_current_attempt_epoch(self.store, eid, clean_ep):
                         self._revoke_leases(eid)
                     reconciled.append(updated)
             else:
@@ -4946,3 +4961,4 @@ class LocalProcessOrchestrator(Orchestrator):
             except OSError:
                 pass
             self._control_token_files.pop(eid, None)
+            self._control_token_epochs.pop(eid, None)

@@ -361,9 +361,10 @@ def _open_cli_orchestrator(
     ev_store: Any = None
     resolved_runs = Path(runs_root).expanduser().resolve() if runs_root else None
     if with_evidence:
-        from provevi import SqliteStore as _ProveviSqliteStore, open_store
+        from provevi import SqliteStore as _ProveviSqliteStore, check_store_uri, open_store
 
         if store_uri:
+            check_store_uri(store_uri)
             sqlite_missing = store_uri.startswith("sqlite:///") and not Path(store_uri[10:]).expanduser().is_file()
             if not sqlite_missing:
                 ev_store = open_store(store_uri, resolved_runs, create=False)
