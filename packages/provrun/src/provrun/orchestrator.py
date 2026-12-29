@@ -34,26 +34,63 @@ from typing import Any
 from provevi import ProfilePolicy, ProveviError
 
 from .context import default_runs_root
+from .durability_store import (
+    CHECKPOINT_BACKEND_KINDS,
+    DURABILITY_SCHEMA_SQL,
+    EFFECT_SEMANTICS,
+    EFFECT_STATUSES,
+    PARKED_EXECUTION_STATUSES,
+    TERMINAL_EXECUTION_STATUSES,
+    WAIT_EVENT_TYPES,
+    WAIT_KINDS,
+    WAIT_STATUSES,
+    CheckpointRecord,
+    EffectRecord,
+    JournalOutboxEntry,
+    SessionRecord,
+    SqliteDurabilityMixin,
+    SteerMessage,
+    WaitEventRecord,
+    WaitRecord,
+    WorkerLease,
+    flush_journal_outbox,
+)
 from .errors import ProvrunError, RunSettingError
 from .secrets import SecretLease, SecretsManager, default_secrets_manager
 from .spec import RunSettings
 
 __all__ = [
+    "CHECKPOINT_BACKEND_KINDS",
+    "CheckpointRecord",
     "DagNodePlan",
+    "EFFECT_SEMANTICS",
+    "EFFECT_STATUSES",
     "EXECUTION_KINDS",
     "EXECUTION_STATUSES",
     "EXECUTION_TOPOLOGIES",
+    "EffectRecord",
     "ExecutionHandle",
     "ExecutionOutcome",
     "ExecutionPlan",
     "ExecutionStore",
+    "JournalOutboxEntry",
     "LocalProcessOrchestrator",
     "Orchestrator",
+    "PARKED_EXECUTION_STATUSES",
     "RuntimeConfig",
+    "SessionRecord",
     "SqliteExecutionStore",
+    "SteerMessage",
     "TERMINAL_EXECUTION_STATUSES",
+    "WAIT_EVENT_TYPES",
+    "WAIT_KINDS",
+    "WAIT_STATUSES",
+    "WaitEventRecord",
+    "WaitRecord",
+    "WorkerLease",
     "build_worker_env",
     "default_executions_db",
+    "flush_journal_outbox",
     "new_execution_id",
 ]
 
@@ -76,7 +113,6 @@ def _atomic_write_json(path: Path, doc: Any, *, mode: int = 0o600) -> None:
 
 EXECUTION_KINDS: tuple[str, ...] = ("single_run", "dag_sweep", "judge_pass", "mlflow_copy", "tour")
 EXECUTION_STATUSES: tuple[str, ...] = ("queued", "running", "completed", "failed", "cancelled")
-TERMINAL_EXECUTION_STATUSES: frozenset[str] = frozenset({"completed", "failed", "cancelled"})
 EXECUTION_TOPOLOGIES: tuple[str, ...] = ("in_process", "subprocess", "single_container", "compose", "remote")
 
 _SAFE_BASE_ENV_KEYS: tuple[str, ...] = (
@@ -512,9 +548,252 @@ class ExecutionStore(ABC):
         events = self.read_events(event_log_path, offset=offset)
         return events, offset + len(events)
 
+    def acquire_lease(
+        self,
+        execution_id: str,  # Execution ID acquiring a fenced worker lease
+        *,
+        attempt_id: str,  # Unique attempt identifier
+        worker_node_id: str,  # Worker host or node identifier
+        lease_seconds: float = 60.0,  # Lease TTL in seconds
+    ) -> WorkerLease:  # Persisted WorkerLease
+        """Acquire an initial lease, or bump attempt and epoch to reclaim a clean queued execution."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement acquire_lease")
 
-class SqliteExecutionStore(ExecutionStore):
-    """SQLite registry persisting mutable ExecutionHandle state in sibling `executions.db`."""
+    def get_lease(
+        self,
+        execution_id: str,  # Execution ID to look up
+    ) -> WorkerLease | None:  # Stored WorkerLease or None
+        """Fetch the current `WorkerLease` row for `execution_id`, or `None`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement get_lease")
+
+    def renew_lease(
+        self,
+        execution_id: str,  # Execution ID whose lease is renewed
+        *,
+        fencing_epoch: int,  # Expected fencing epoch held by the caller
+        lease_seconds: float = 60.0,  # New lease TTL in seconds
+    ) -> WorkerLease:  # Renewed WorkerLease
+        """Renew an active worker lease fenced by `fencing_epoch`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement renew_lease")
+
+    def claim_recovery_lease(
+        self,
+        execution_id: str,  # Execution ID undergoing crash recovery
+        *,
+        expected_fencing_epoch: int,  # Current fencing_epoch precondition for atomic CAS
+        recovery_attempt_id: str,  # Attempt identifier performing recovery
+        worker_node_id: str,  # Reconciler host or node identifier
+        lease_seconds: float = 60.0,  # Recovery lease TTL in seconds
+        expected_status: str | Iterable[str] | None = None,  # Optional current status precondition
+    ) -> tuple[WorkerLease | None, bool]:  # (latest_lease_or_None, cas_won)
+        """Atomically CAS-bump `fencing_epoch` for crash recovery."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement claim_recovery_lease")
+
+    def mark_recovery_complete(
+        self,
+        execution_id: str,  # Execution ID whose prior-epoch recovery finished
+        *,
+        fencing_epoch: int,  # Recovery epoch that completed sealing
+    ) -> bool:  # True when recovered_from_epoch was atomically set to fencing_epoch
+        """Atomically record that crash recovery for `fencing_epoch` finished."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement mark_recovery_complete")
+
+    def record_checkpoint(
+        self,
+        checkpoint: CheckpointRecord,  # Epoch-fenced checkpoint pointer to commit
+    ) -> CheckpointRecord:  # Persisted CheckpointRecord
+        """Commit a thin checkpoint pointer fenced by `fencing_epoch`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement record_checkpoint")
+
+    def get_latest_checkpoint(
+        self,
+        execution_id: str,  # Execution ID to query
+    ) -> CheckpointRecord | None:  # Most recent CheckpointRecord or None
+        """Return the latest committed `CheckpointRecord` for `execution_id`, or `None`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement get_latest_checkpoint")
+
+    def list_checkpoints(
+        self,
+        execution_id: str,  # Execution ID to query
+    ) -> list[CheckpointRecord]:  # Checkpoints ordered by (fencing_epoch, step_seq, rowid) ascending
+        """List committed `CheckpointRecord` rows for `execution_id`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement list_checkpoints")
+
+    def upsert_effect(
+        self,
+        effect: EffectRecord,  # Epoch-fenced effect record to insert or update
+    ) -> EffectRecord:  # Persisted EffectRecord
+        """Insert or update an effect barrier fenced by `fencing_epoch`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement upsert_effect")
+
+    def get_effect(
+        self,
+        effect_key: str,  # Effect barrier primary key
+    ) -> EffectRecord | None:  # Stored EffectRecord or None
+        """Fetch one `EffectRecord` by `effect_key`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement get_effect")
+
+    def list_effects(
+        self,
+        execution_id: str,  # Owning execution ID
+        *,
+        status: str | None = None,  # Optional status filter
+    ) -> list[EffectRecord]:  # Matching EffectRecord rows
+        """List `EffectRecord` rows for `execution_id`, optionally filtered by `status`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement list_effects")
+
+    def reconcile_started_effects(
+        self,
+        execution_id: str,  # Execution ID undergoing crash recovery
+        *,
+        fencing_epoch: int,  # Active recovery fencing epoch
+    ) -> tuple[list[EffectRecord], list[EffectRecord]]:  # (ambiguous_effects, failed_effects)
+        """Transition in-flight started effects on crash recovery under `fencing_epoch`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement reconcile_started_effects")
+
+    def open_wait(
+        self,
+        wait: WaitRecord,  # Typed wait record fenced by fencing_epoch
+        *,
+        event_payload: Mapping[str, Any] | None = None,  # Optional non-body metadata (reason/source/surface)
+    ) -> tuple[WaitRecord, int]:  # (persisted WaitRecord, wait_event_seq)
+        """Open a durable wait and emit a `wait_opened` event."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement open_wait")
+
+    def get_wait(
+        self,
+        wait_id: str,  # Wait identifier
+    ) -> WaitRecord | None:  # Stored WaitRecord or None
+        """Fetch one `WaitRecord` by `wait_id`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement get_wait")
+
+    def get_active_wait(
+        self,
+        execution_id: str,  # Owning execution ID
+    ) -> WaitRecord | None:  # Active WaitRecord or None
+        """Fetch the active `WaitRecord` for `execution_id`, if any."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement get_active_wait")
+
+    def get_wait_by_key(
+        self,
+        execution_id: str,  # Owning execution ID
+        wait_key: str,  # Host-prefixed wait_key
+    ) -> WaitRecord | None:  # Matching WaitRecord or None
+        """Fetch a `WaitRecord` by `(execution_id, wait_key)`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement get_wait_by_key")
+
+    def list_waits(
+        self,
+        *,
+        status: str | None = None,  # Optional status filter
+        execution_id: str | None = None,  # Optional execution_id filter
+        kind: str | None = None,  # Optional wait kind filter
+        limit: int = 100,  # Maximum waits returned
+    ) -> list[WaitRecord]:  # Matching waits ordered newest first
+        """List `WaitRecord` rows with optional `status`, `execution_id`, and `kind` filters."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement list_waits")
+
+    def resolve_wait(
+        self,
+        wait_id: str,  # Active wait identifier to resolve
+        *,
+        status: str,  # Resolved status ("approved", "rejected", "answered", or "cancelled")
+        decision: str,  # Decision label recorded on the wait
+        response_json: str,  # Validated JSON response string
+        resolved_by_principal_id: str,  # Resolving principal ID
+        resolved_by_actor: str,  # Resolving actor label
+        grant_id: str | None = None,  # Optional grant ID minted on approval
+        now_iso: str | None = None,  # Optional UTC ISO comparison timestamp
+    ) -> tuple[WaitRecord | None, bool, int | None]:  # (wait_or_None, resolved, event_seq_or_None)
+        """Atomically resolve an active wait before `deadline_at` and emit `wait_resolved` once.
+
+        Refuses non-cancelled resolution when the owning execution is already terminal.
+        """
+        raise NotImplementedError(f"{type(self).__name__} does not implement resolve_wait")
+
+    def expire_overdue_waits(
+        self,
+        *,
+        now_iso: str | None = None,  # Optional UTC ISO comparison timestamp
+        execution_id: str | None = None,  # Optional execution_id filter
+    ) -> list[tuple[WaitRecord, int]]:  # List of (expired_wait, wait_event_seq)
+        """Atomically transition overdue active waits to `timed_out` and emit `wait_expired`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement expire_overdue_waits")
+
+    def list_wait_events(
+        self,
+        *,
+        after_seq: int = 0,  # Return wait events strictly after after_seq
+        limit: int = 200,  # Maximum events returned
+    ) -> list[WaitEventRecord]:  # WaitEventRecord rows ordered by seq ascending
+        """List numbered wait events after `after_seq` for restart-safe SSE replay."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement list_wait_events")
+
+    def enqueue_steer(
+        self,
+        execution_id: str,  # Execution ID receiving the steering message
+        *,
+        steer_id: str,  # Unique steering message ID
+        author_principal_id: str,  # Author principal ID
+        author_actor: str,  # Author actor label
+        body_text: str,  # Steering message body
+    ) -> SteerMessage:  # Persisted SteerMessage with assigned seq
+        """Enqueue a crash-safe steering message with a monotonic sequence number."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement enqueue_steer")
+
+    def drain_steer_inbox(
+        self,
+        execution_id: str,  # Execution ID draining unconsumed messages
+        *,
+        attempt_id: str,  # Attempt consuming the messages
+        fencing_epoch: int,  # Active fencing epoch of the worker
+    ) -> list[SteerMessage]:  # Newly consumed SteerMessage rows in seq order
+        """Atomically mark and return unconsumed steering messages fenced by `fencing_epoch`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement drain_steer_inbox")
+
+    def upsert_session(
+        self,
+        session: SessionRecord,  # Session head pointer to insert or update
+    ) -> SessionRecord:  # Persisted SessionRecord
+        """Insert or update a multi-run session head pointer in `provrun_sessions`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement upsert_session")
+
+    def get_session(
+        self,
+        session_id: str,  # Session identifier
+    ) -> SessionRecord | None:  # Stored SessionRecord or None
+        """Fetch one `SessionRecord` by `session_id`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement get_session")
+
+    def list_sessions(
+        self,
+        *,
+        scope_id: str | None = None,  # Optional scope_id filter
+        app_uri: str | None = None,  # Optional app_uri filter
+        limit: int = 100,  # Maximum sessions returned
+    ) -> list[SessionRecord]:  # Matching SessionRecord rows ordered newest first
+        """List `SessionRecord` rows filtered by optional `scope_id` and `app_uri`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement list_sessions")
+
+    def list_pending_outbox(
+        self,
+        execution_id: str | None = None,  # Optional execution_id filter
+        *,
+        limit: int = 500,  # Maximum pending outbox entries returned (capped at 5000)
+    ) -> list[JournalOutboxEntry]:  # Unflushed JournalOutboxEntry rows ordered by outbox_id ascending
+        """Return unflushed journal outbox entries committed atomically with execution state."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement list_pending_outbox")
+
+    def mark_outbox_flushed(
+        self,
+        outbox_ids: Sequence[int],  # Outbox row identifiers already exported to JournalBackend
+    ) -> int:  # Number of outbox rows marked flushed
+        """Mark committed journal outbox rows as exported to the archive `JournalBackend`."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement mark_outbox_flushed")
+
+
+class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
+    """Store mutable `ExecutionHandle` state and durability tables in a sibling SQLite `executions.db`."""
 
     def __init__(
         self,
@@ -528,6 +807,7 @@ class SqliteExecutionStore(ExecutionStore):
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with contextlib.closing(self._connect()) as conn:
                 conn.executescript(_SCHEMA_SQL)
+                conn.executescript(DURABILITY_SCHEMA_SQL)
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(provrun_executions)").fetchall()}
                 for col, ddl in (
                     ("log_path", "TEXT"),
@@ -552,16 +832,18 @@ class SqliteExecutionStore(ExecutionStore):
         return self.path
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
-        """Open a SQLite connection with row factory enabled (WAL for writers, read-only URI when requested)."""
+        """Open a SQLite connection with row factory and foreign keys (WAL for writers, read-only URI otherwise)."""
         if readonly:
             conn = sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=5.0)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA foreign_keys=ON")
             return conn
         conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA foreign_keys=ON")
         return conn
 
     @staticmethod
