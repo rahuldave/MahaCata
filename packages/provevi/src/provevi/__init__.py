@@ -33,8 +33,12 @@ from .apps import (
 )
 from .profiles import (
     AUTHORITY_LEVELS,
+    DEFAULT_HITL_DEADLINE_SECONDS,
+    HITL_QUORUM_POLICIES,
     NETWORK_MODES,
     OVERRIDE_POLICIES,
+    ApprovalRule,
+    HumanInLoopPolicy,
     ProfileChainNode,
     ProfileChainResult,
     ProfilePolicy,
@@ -189,6 +193,10 @@ __all__ = [
     "APP_STATUSES",
     "ASSESSMENT_SOURCES",
     "AUTHORITY_LEVELS",
+    "ApprovalRule",
+    "DEFAULT_HITL_DEADLINE_SECONDS",
+    "HITL_QUORUM_POLICIES",
+    "HumanInLoopPolicy",
     "AppManifest",
     "AppNotFound",
     "AppRecord",

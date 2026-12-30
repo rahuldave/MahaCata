@@ -39,6 +39,14 @@ _OPERATION = {
     "tool_called": "execute_tool",
     "code_executed": "execute_code",
     "sandbox_started": "invoke_agent",
+    "human_approval_requested": "human_approval",
+    "human_approval_granted": "human_approval",
+    "human_approval_denied": "human_approval",
+    "human_wait_opened": "human_wait",
+    "human_wait_resolved": "human_wait",
+    "human_steered": "human_steer",
+    "attempt_recovered": "attempt_recovery",
+    "unsafe_effect_ambiguous": "effect_ambiguity",
 }
 # Step data copied onto the span, with the attribute name of the conventions.
 _ATTRIBUTES = {
@@ -47,6 +55,12 @@ _ATTRIBUTES = {
     "input_tokens": "gen_ai.usage.input_tokens",
     "output_tokens": "gen_ai.usage.output_tokens",
     "agent": "gen_ai.agent.name",
+    "wait_id": "provrun.wait_id",
+    "policy_rule": "provrun.policy_rule",
+    "grant_id": "provrun.grant_id",
+    "decision": "provrun.decision",
+    "attempt_index": "provrun.attempt_index",
+    "fencing_epoch": "provrun.fencing_epoch",
 }
 
 

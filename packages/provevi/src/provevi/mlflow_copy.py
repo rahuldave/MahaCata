@@ -96,6 +96,14 @@ _OPERATION = {
     "tool_called": "execute_tool",
     "code_executed": "execute_code",
     "sandbox_started": "invoke_agent",
+    "human_approval_requested": "human_approval",
+    "human_approval_granted": "human_approval",
+    "human_approval_denied": "human_approval",
+    "human_wait_opened": "human_wait",
+    "human_wait_resolved": "human_wait",
+    "human_steered": "human_steer",
+    "attempt_recovered": "attempt_recovery",
+    "unsafe_effect_ambiguous": "effect_ambiguity",
 }
 # Step data that becomes a span attribute, with the attribute's name.
 _ATTRIBUTES = {
@@ -108,6 +116,12 @@ _ATTRIBUTES = {
     "reasoning_tokens": "gen_ai.usage.reasoning_tokens",
     "cost_usd": "mlflow.llm.cost",
     "saved_cache_cost_usd": "gen_ai.usage.saved_cache_cost_usd",
+    "wait_id": "provrun.wait_id",
+    "policy_rule": "provrun.policy_rule",
+    "grant_id": "provrun.grant_id",
+    "decision": "provrun.decision",
+    "attempt_index": "provrun.attempt_index",
+    "fencing_epoch": "provrun.fencing_epoch",
 }
 # The IDs and times that provrun stamps on an event's data.
 _STAMPED = {"trace_id", "span_id", "parent_span_id", "started_at"}

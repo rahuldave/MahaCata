@@ -29,9 +29,13 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AUTHORITY_LEVELS",
+    "DEFAULT_HITL_DEADLINE_SECONDS",
+    "HITL_QUORUM_POLICIES",
     "NETWORK_MODES",
     "OVERRIDE_POLICIES",
     "POLICY_FIELDS",
+    "ApprovalRule",
+    "HumanInLoopPolicy",
     "PolicyField",
     "ProfileChainNode",
     "ProfileChainResult",
@@ -60,6 +64,20 @@ NETWORK_MODES: tuple[str, ...] = ("none", "internal", "host")
 
 #: Supported inheritance override modes on a base or child profile.
 OVERRIDE_POLICIES: tuple[str, ...] = ("strict", "additive", "replace_allowed")
+
+#: Supported approval quorum policies in ``human_in_loop.approval_rules``.
+HITL_QUORUM_POLICIES: tuple[str, ...] = ("first",)
+
+#: Default wait deadline in seconds when ``human_in_loop.default_deadline_seconds`` is omitted.
+DEFAULT_HITL_DEADLINE_SECONDS: int = 86400
+
+#: Maximum wait deadline in seconds accepted in ``human_in_loop`` policy fields (10 years).
+MAX_HITL_DEADLINE_SECONDS: int = 315_360_000
+
+_HITL_SECTION_KEYS = frozenset({"enabled", "default_deadline_seconds", "forbid_self_approval", "approval_rules"})
+_HITL_RULE_KEYS = frozenset(
+    {"id", "mcp_server", "tools", "required_roles", "forbid_self_approval", "quorum_policy", "deadline_seconds"}
+)
 
 _UNSET = object()
 
@@ -93,7 +111,10 @@ POLICY_FIELDS: tuple[PolicyField, ...] = (
     PolicyField(("execution", "require_cataloged_images"), "bool", looser_bool=False),
     PolicyField(("execution", "llm_proxy_enabled"), "bool", looser_bool=True),
     PolicyField(("delegation", "enabled"), "bool", looser_bool=True),
+    PolicyField(("human_in_loop", "enabled"), "bool", looser_bool=False),
+    PolicyField(("human_in_loop", "forbid_self_approval"), "bool", looser_bool=False),
     PolicyField(("data", "db", "max_rows"), "cap"),
+    PolicyField(("human_in_loop", "default_deadline_seconds"), "cap", strict_default=DEFAULT_HITL_DEADLINE_SECONDS),
     PolicyField(("execution", "max_timeout"), "cap"),
     PolicyField(("execution", "max_request_limit"), "cap"),
     PolicyField(("execution", "rlm_max_calls"), "cap", strict_default=64),
@@ -150,9 +171,12 @@ def _check_strict_omitted_field(path: tuple[str, ...], val: Any) -> None:
         if val is None:
             raise ProveviError(f"strict parent profile forbids clearing {dotted} default {pf.strict_default!r}")
         if isinstance(val, (int, float)) and not isinstance(val, bool):
-            if not math.isfinite(float(val)) or val > pf.strict_default:
+            if (isinstance(val, float) and not math.isfinite(val)) or val > pf.strict_default:
+                val_desc = (
+                    f"<int:{val.bit_length()}-bit>" if isinstance(val, int) and val.bit_length() > 1024 else repr(val)
+                )
                 raise ProveviError(
-                    f"strict parent profile forbids raising {dotted} above default {pf.strict_default!r} to {val!r}"
+                    f"strict parent profile forbids raising {dotted} above default {pf.strict_default!r} to {val_desc}"
                 )
 
 
@@ -249,6 +273,9 @@ def _validate_profile_doc(doc: Any, where: str) -> dict[str, Any]:
         lvl = auth["default_level"]
         if lvl not in AUTHORITY_LEVELS:
             raise ProveviError(f"{where}: authority.default_level must be one of {', '.join(AUTHORITY_LEVELS)}")
+    hil = doc.get("human_in_loop")
+    if isinstance(hil, Mapping):
+        _parse_human_in_loop_policy(hil, where=f"{where}: human_in_loop")
     return copy.deepcopy(dict(doc))
 
 
@@ -410,6 +437,11 @@ def _check_control_loosening(
                 if removed:
                     warnings.append(f"{dotted} denylist dropped {removed!r}")
 
+    p_hil = parent.get("human_in_loop")
+    r_hil = resolved.get("human_in_loop")
+    if isinstance(p_hil, Mapping) and isinstance(r_hil, Mapping):
+        warnings.extend(_check_human_in_loop_rule_loosening(p_hil.get("approval_rules"), r_hil.get("approval_rules")))
+
     return warnings
 
 
@@ -502,7 +534,10 @@ def _deep_merge_section(
             continue
         if policy == "strict" and k not in p_val:
             _check_strict_added_subtree(sub_path, v)
-        if policy == "strict" and k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
+        if policy == "strict" and sec == "human_in_loop":
+            if k in p_val and v != p_val[k]:
+                _check_strict_human_in_loop_override(k, p_val[k], v)
+        elif policy == "strict" and k in p_val and sec not in ("metadata", "inheritance") and v != p_val[k]:
             raise ProveviError(f"strict parent profile forbids overriding {dotted}")
         status = "overridden" if k in p_val else "added"
         if isinstance(p_val.get(k), dict) and not isinstance(v, Mapping):
@@ -848,6 +883,312 @@ def _check_model_uri_preread(policy: ProfilePolicy, model_uri: str) -> None:
             raise ProveviError(f"profile policy forbids model {model_uri!r}; allowed: {list(policy.allowed_models)}")
 
 
+def _normalize_mcp_ref(raw: str) -> str:
+    """Normalize an MCP name or ``mcp://`` URI (strip fragments/queries, unquote, drop ``/mcp.yaml``)."""
+    base = raw.strip().split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    if not base:
+        return ""
+    if "://" in base:
+        scheme, rest = base.split("://", 1)
+        decoded_rest = unquote(rest)
+        segs = [seg for seg in decoded_rest.split("/") if seg]
+        if segs and segs[-1].lower() == "mcp.yaml":
+            segs = segs[:-1]
+        return f"{scheme.lower()}://{'/'.join(s.lower() for s in segs)}"
+    return unquote(base).rstrip("/").lower()
+
+
+@dataclass(frozen=True)
+class ApprovalRule:
+    """One compiled ``human_in_loop.approval_rules`` entry gating matching MCP tool calls."""
+
+    id: str  # Unique non-empty rule identifier recorded on waits and evidence events
+    mcp_server: str  # MCP server name or ``mcp://`` URI glob pattern (such as ``mcp://acme/*/dev/sql-write``)
+    tools: tuple[str, ...]  # Non-empty tuple of tool-name glob patterns (such as ``("export_*", "delete_*")``)
+    required_roles: tuple[str, ...] = ()  # Optional allowlist of principal roles allowed to resolve the wait
+    forbid_self_approval: bool | None = None  # Optional rule-level self-approval override (True narrows policy)
+    quorum_policy: str = "first"  # Approval quorum mode (currently ``"first"``)
+    deadline_seconds: int | None = None  # Optional per-rule deadline ceiling in seconds
+
+    def matches(
+        self,
+        mcp_server: str,  # Candidate MCP server name or ``mcp://`` URI
+        tool_name: str,  # Candidate MCP tool name
+        *,
+        mcp_uri: str | None = None,  # Optional canonical ``mcp://org/domain/env/name`` URI for the server
+    ) -> bool:  # True when both server and tool match this rule
+        """Return True when ``(mcp_server, tool_name)`` matches this approval rule."""
+        clean_tool = tool_name.strip() if isinstance(tool_name, str) else ""
+        if not clean_tool or not any(fnmatch.fnmatchcase(clean_tool, pat) for pat in self.tools):
+            return False
+        pat_srv = _normalize_mcp_ref(self.mcp_server)
+        cand_uri = _normalize_mcp_ref(mcp_uri) if isinstance(mcp_uri, str) and mcp_uri.strip() else None
+        cand_srv = _normalize_mcp_ref(mcp_server) if isinstance(mcp_server, str) else ""
+        if pat_srv.startswith("mcp://"):
+            uri_candidates = [c for c in (cand_uri, cand_srv) if c and c.startswith("mcp://")]
+            pat_rest = pat_srv[len("mcp://") :]
+            return any(_segment_glob_matches(u[len("mcp://") :], pat_rest) for u in uri_candidates)
+        candidates: list[str] = []
+        if cand_srv:
+            candidates.append(cand_srv)
+            if cand_srv.startswith("mcp://"):
+                tail = cand_srv[len("mcp://") :].rsplit("/", 1)[-1]
+                if tail:
+                    candidates.append(tail)
+        if cand_uri and cand_uri.startswith("mcp://"):
+            tail = cand_uri[len("mcp://") :].rsplit("/", 1)[-1]
+            if tail:
+                candidates.append(tail)
+        return any(fnmatch.fnmatchcase(c, pat_srv) for c in candidates)
+
+    def as_dict(self) -> dict[str, Any]:  # JSON-serializable rule dictionary
+        """Return a JSON-serializable dictionary representing this approval rule."""
+        out: dict[str, Any] = {
+            "id": self.id,
+            "mcp_server": self.mcp_server,
+            "tools": list(self.tools),
+            "required_roles": list(self.required_roles),
+            "forbid_self_approval": self.forbid_self_approval,
+            "quorum_policy": self.quorum_policy,
+        }
+        if self.deadline_seconds is not None:
+            out["deadline_seconds"] = self.deadline_seconds
+        return out
+
+
+@dataclass(frozen=True)
+class HumanInLoopPolicy:
+    """Compiled ``human_in_loop`` governance section on ``ProfilePolicy``."""
+
+    enabled: bool = False  # True when profile-driven HITL approval gates are active
+    default_deadline_seconds: int = DEFAULT_HITL_DEADLINE_SECONDS  # Default wait expiration ceiling in seconds
+    forbid_self_approval: bool = False  # True to forbid the requesting principal from approving their own wait
+    approval_rules: tuple[ApprovalRule, ...] = ()  # Ordered compiled MCP tool approval rules
+
+    def matching_rules(
+        self,
+        mcp_server: str,  # Candidate MCP server name or ``mcp://`` URI
+        tool_name: str,  # Candidate MCP tool name
+        *,
+        mcp_uri: str | None = None,  # Optional canonical ``mcp://org/domain/env/name`` URI
+    ) -> tuple[ApprovalRule, ...]:  # All matching rules when ``enabled`` is True, else ``()``
+        """Return all matching ``ApprovalRule`` entries when ``human_in_loop.enabled`` is True."""
+        if not self.enabled:
+            return ()
+        return tuple(r for r in self.approval_rules if r.matches(mcp_server, tool_name, mcp_uri=mcp_uri))
+
+    def effective_forbid_self_approval(
+        self,
+        rule: ApprovalRule | None = None,  # Optional matched rule to combine monotonically
+    ) -> bool:  # True if either policy or rule forbids self-approval
+        """Return whether self-approval is forbidden under this policy and optional matched ``rule``."""
+        return self.forbid_self_approval or (rule is not None and rule.forbid_self_approval is True)
+
+    def effective_deadline_seconds(
+        self,
+        rule: ApprovalRule | None = None,  # Optional matched rule with a tighter deadline
+    ) -> int:  # Minimum deadline in seconds across policy default and matched rule
+        """Return the effective deadline ceiling in seconds for this policy and optional ``rule``."""
+        if rule is not None and rule.deadline_seconds is not None:
+            return min(self.default_deadline_seconds, rule.deadline_seconds)
+        return self.default_deadline_seconds
+
+    def as_dict(self) -> dict[str, Any]:  # JSON-serializable summary of HITL policy
+        """Return a JSON-serializable dictionary representing this ``HumanInLoopPolicy``."""
+        return {
+            "enabled": self.enabled,
+            "default_deadline_seconds": self.default_deadline_seconds,
+            "forbid_self_approval": self.forbid_self_approval,
+            "approval_rules": [r.as_dict() for r in self.approval_rules],
+        }
+
+
+def _parse_approval_rule(raw: Any, *, where: str) -> ApprovalRule:
+    """Validate and compile one entry of ``human_in_loop.approval_rules``."""
+    if not isinstance(raw, Mapping):
+        raise ProveviError(f"{where}: each approval rule must be a mapping")
+    unknown = sorted(set(raw) - _HITL_RULE_KEYS, key=str)
+    if unknown:
+        raise ProveviError(f"{where}: unknown approval rule keys: {', '.join(map(str, unknown))}")
+    rule_id = raw.get("id")
+    if not isinstance(rule_id, str) or not rule_id.strip():
+        raise ProveviError(f"{where}: approval rule id must be a non-empty string")
+    mcp_server = raw.get("mcp_server")
+    if not isinstance(mcp_server, str) or not mcp_server.strip():
+        raise ProveviError(f"{where} ({rule_id!r}): mcp_server must be a non-empty string")
+    raw_tools = raw.get("tools")
+    if not isinstance(raw_tools, list) or not raw_tools or not all(isinstance(t, str) and t.strip() for t in raw_tools):
+        raise ProveviError(f"{where} ({rule_id!r}): tools must be a non-empty list of non-empty strings")
+    raw_roles = raw.get("required_roles")
+    if raw_roles is None:
+        roles: tuple[str, ...] = ()
+    elif isinstance(raw_roles, list) and all(isinstance(r, str) and r.strip() for r in raw_roles):
+        roles = tuple(dict.fromkeys(r.strip() for r in raw_roles))
+    else:
+        raise ProveviError(f"{where} ({rule_id!r}): required_roles must be a list of non-empty strings")
+    raw_fsa = raw.get("forbid_self_approval")
+    if raw_fsa is not None and not isinstance(raw_fsa, bool):
+        raise ProveviError(f"{where} ({rule_id!r}): forbid_self_approval must be true, false, or null")
+    raw_quorum = raw.get("quorum_policy", "first")
+    if not isinstance(raw_quorum, str) or raw_quorum not in HITL_QUORUM_POLICIES:
+        raise ProveviError(
+            f"{where} ({rule_id!r}): quorum_policy must be one of {HITL_QUORUM_POLICIES}, not {raw_quorum!r}"
+        )
+    raw_dl = raw.get("deadline_seconds")
+    if raw_dl is not None:
+        if isinstance(raw_dl, bool) or not isinstance(raw_dl, int) or raw_dl < 1 or raw_dl > MAX_HITL_DEADLINE_SECONDS:
+            dl_desc = (
+                f"<int:{raw_dl.bit_length()}-bit>"
+                if isinstance(raw_dl, int) and not isinstance(raw_dl, bool) and raw_dl.bit_length() > 1024
+                else repr(raw_dl)
+            )
+            raise ProveviError(
+                f"{where} ({rule_id!r}): deadline_seconds must be a positive integer <= {MAX_HITL_DEADLINE_SECONDS}, "
+                f"not {dl_desc}"
+            )
+    return ApprovalRule(
+        id=rule_id.strip(),
+        mcp_server=mcp_server.strip(),
+        tools=tuple(dict.fromkeys(t.strip() for t in raw_tools)),
+        required_roles=roles,
+        forbid_self_approval=raw_fsa,
+        quorum_policy=raw_quorum,
+        deadline_seconds=raw_dl,
+    )
+
+
+def _parse_human_in_loop_policy(raw: Mapping[str, Any] | None, *, where: str) -> HumanInLoopPolicy:
+    """Validate and compile the ``human_in_loop`` mapping section of a profile."""
+    if raw is None:
+        return HumanInLoopPolicy()
+    unknown = sorted(set(raw) - _HITL_SECTION_KEYS, key=str)
+    if unknown:
+        raise ProveviError(f"{where}: unknown human_in_loop keys: {', '.join(map(str, unknown))}")
+    enabled = raw.get("enabled", False)
+    if enabled is None:
+        enabled = False
+    if not isinstance(enabled, bool):
+        raise ProveviError(f"{where}.enabled must be true or false, not {enabled!r}")
+    fsa = raw.get("forbid_self_approval", False)
+    if fsa is None:
+        fsa = False
+    if not isinstance(fsa, bool):
+        raise ProveviError(f"{where}.forbid_self_approval must be true or false, not {fsa!r}")
+    if "default_deadline_seconds" in raw:
+        raw_dl = raw["default_deadline_seconds"]
+        if (
+            raw_dl is None
+            or isinstance(raw_dl, bool)
+            or not isinstance(raw_dl, int)
+            or raw_dl < 1
+            or raw_dl > MAX_HITL_DEADLINE_SECONDS
+        ):
+            dl_desc = (
+                f"<int:{raw_dl.bit_length()}-bit>"
+                if isinstance(raw_dl, int) and not isinstance(raw_dl, bool) and raw_dl.bit_length() > 1024
+                else repr(raw_dl)
+            )
+            raise ProveviError(
+                f"{where}.default_deadline_seconds must be a positive integer <= {MAX_HITL_DEADLINE_SECONDS}, "
+                f"not {dl_desc}"
+            )
+        default_dl = raw_dl
+    else:
+        default_dl = DEFAULT_HITL_DEADLINE_SECONDS
+    raw_rules = raw.get("approval_rules")
+    rules: list[ApprovalRule] = []
+    if raw_rules is not None:
+        if not isinstance(raw_rules, list):
+            raise ProveviError(f"{where}.approval_rules must be a list of approval rules")
+        seen_ids: set[str] = set()
+        for idx, item in enumerate(raw_rules):
+            rule = _parse_approval_rule(item, where=f"{where}.approval_rules[{idx}]")
+            if rule.id in seen_ids:
+                raise ProveviError(f"{where}.approval_rules contains duplicate rule id {rule.id!r}")
+            seen_ids.add(rule.id)
+            rules.append(rule)
+    return HumanInLoopPolicy(
+        enabled=enabled,
+        default_deadline_seconds=default_dl,
+        forbid_self_approval=fsa,
+        approval_rules=tuple(rules),
+    )
+
+
+def _check_human_in_loop_rule_loosening(parent_rules_raw: Any, child_rules_raw: Any) -> list[str]:
+    """Return loosening warnings when child ``approval_rules`` drops or weakens any parent rule."""
+    if not isinstance(parent_rules_raw, list) or not parent_rules_raw:
+        return []
+    parent_rules = [_parse_approval_rule(r, where="parent human_in_loop.approval_rules") for r in parent_rules_raw]
+    if not isinstance(child_rules_raw, list):
+        return [f"human_in_loop.approval_rules cleared from {[r.id for r in parent_rules]!r}"]
+    child_rules = [_parse_approval_rule(r, where="child human_in_loop.approval_rules") for r in child_rules_raw]
+    child_by_id = {r.id: r for r in child_rules}
+    warnings: list[str] = []
+    for p_rule in parent_rules:
+        c_rule = child_by_id.get(p_rule.id)
+        if c_rule is None:
+            warnings.append(f"human_in_loop.approval_rules dropped parent rule {p_rule.id!r}")
+            continue
+        if c_rule.mcp_server.rstrip("/").lower() != p_rule.mcp_server.rstrip("/").lower():
+            warnings.append(
+                f"human_in_loop.approval_rules[{p_rule.id!r}].mcp_server changed from "
+                f"{p_rule.mcp_server!r} to {c_rule.mcp_server!r}"
+            )
+        dropped_tools = [t for t in p_rule.tools if t not in c_rule.tools]
+        if dropped_tools:
+            warnings.append(f"human_in_loop.approval_rules[{p_rule.id!r}].tools dropped {dropped_tools!r}")
+        if p_rule.required_roles:
+            if not c_rule.required_roles:
+                warnings.append(
+                    f"human_in_loop.approval_rules[{p_rule.id!r}].required_roles cleared from "
+                    f"{list(p_rule.required_roles)!r}"
+                )
+            else:
+                widened_roles = [r for r in c_rule.required_roles if r not in p_rule.required_roles]
+                if widened_roles:
+                    warnings.append(
+                        f"human_in_loop.approval_rules[{p_rule.id!r}].required_roles widened with {widened_roles!r}"
+                    )
+        if p_rule.forbid_self_approval is True and c_rule.forbid_self_approval is not True:
+            warnings.append(
+                f"human_in_loop.approval_rules[{p_rule.id!r}].forbid_self_approval loosened from True to "
+                f"{c_rule.forbid_self_approval!r}"
+            )
+        if p_rule.deadline_seconds is not None:
+            if c_rule.deadline_seconds is None or c_rule.deadline_seconds > p_rule.deadline_seconds:
+                warnings.append(
+                    f"human_in_loop.approval_rules[{p_rule.id!r}].deadline_seconds raised or cleared from "
+                    f"{p_rule.deadline_seconds!r} to {c_rule.deadline_seconds!r}"
+                )
+    return warnings
+
+
+def _check_strict_human_in_loop_override(key: str, parent_val: Any, child_val: Any) -> None:
+    """Permit monotonic narrowing on ``human_in_loop`` in strict mode and fail closed on any loosening."""
+    if key in ("enabled", "forbid_self_approval"):
+        if parent_val is True and child_val is not True:
+            raise ProveviError(
+                f"strict parent profile forbids loosening human_in_loop.{key} from True to {child_val!r}"
+            )
+        return
+    if key == "default_deadline_seconds":
+        eff_parent = (
+            parent_val
+            if isinstance(parent_val, int) and not isinstance(parent_val, bool)
+            else DEFAULT_HITL_DEADLINE_SECONDS
+        )
+        if child_val > eff_parent:
+            raise ProveviError(
+                f"strict parent profile forbids raising human_in_loop.default_deadline_seconds "
+                f"from {eff_parent} to {child_val}"
+            )
+        return
+    issues = _check_human_in_loop_rule_loosening(parent_val, child_val)
+    if issues:
+        raise ProveviError(f"strict parent profile forbids loosening {issues[0]}")
+
+
 @dataclass(frozen=True)
 class ProfilePolicy:
     """Compiled runtime and governance policy enforced by Orchestrator, ResourceBroker and run_agent."""
@@ -896,6 +1237,7 @@ class ProfilePolicy:
     external_facing_allowed: bool = True  # Allow external-facing web or API surfaces
     max_timeout: float | None = None  # Maximum allowed agent timeout in seconds
     max_request_limit: int | None = None  # Maximum allowed agent request_limit
+    human_in_loop: HumanInLoopPolicy = HumanInLoopPolicy()  # Compiled HITL approval rules and deadlines
     profile_pin: str | None = None  # Pinned profile:// URI this policy came from
     profile_sha256: str | None = None  # Canonical SHA-256 of the resolved profile
     warnings: tuple[str, ...] = ()  # Accumulated inheritance control-loosening warnings
@@ -1285,6 +1627,16 @@ class ProfilePolicy:
                 return True
         return False
 
+    def matching_approval_rules(
+        self,
+        mcp_server: str,  # Candidate MCP server name or ``mcp://`` URI
+        tool_name: str,  # Candidate MCP tool name
+        *,
+        mcp_uri: str | None = None,  # Optional canonical ``mcp://org/domain/env/name`` URI
+    ) -> tuple[ApprovalRule, ...]:  # Matching approval rules when HITL is enabled, else ``()``
+        """Return all compiled ``human_in_loop.approval_rules`` matching ``(mcp_server, tool_name)``."""
+        return self.human_in_loop.matching_rules(mcp_server, tool_name, mcp_uri=mcp_uri)
+
     def as_dict(self) -> dict[str, Any]:  # JSON-serializable summary of compiled policy controls
         """Return a JSON-serializable dictionary representing this compiled ProfilePolicy."""
         return {
@@ -1334,6 +1686,7 @@ class ProfilePolicy:
             "external_facing_allowed": self.external_facing_allowed,
             "max_timeout": self.max_timeout,
             "max_request_limit": self.max_request_limit,
+            "human_in_loop": self.human_in_loop.as_dict(),
             "profile_pin": self.profile_pin,
             "profile_sha256": self.profile_sha256,
             "warnings": list(self.warnings),
@@ -1400,6 +1753,9 @@ def compile_profile_policy(
     if present_acm and raw_acm is None:
         raise ProveviError("profile execution.allow_code_mode must be true or false, not None")
 
+    raw_hil = doc.get("human_in_loop")
+    compiled_hil = _parse_human_in_loop_policy(raw_hil, where="profile human_in_loop")
+
     return ProfilePolicy(
         network_mode=net_mode,
         read_only_rootfs=_as_bool_opt(doc, ("sandbox", "read_only_rootfs"), False),
@@ -1451,6 +1807,7 @@ def compile_profile_policy(
         external_facing_allowed=_as_bool_opt(doc, ("surfaces", "external_facing_allowed"), True),
         max_timeout=_as_pos_float_opt(doc, ("execution", "max_timeout")),
         max_request_limit=_as_pos_int_opt(doc, ("execution", "max_request_limit")),
+        human_in_loop=compiled_hil,
         profile_pin=eff_pin,
         profile_sha256=sha,
         warnings=warnings,
