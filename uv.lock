@@ -3455,10 +3455,12 @@ name = "provrun"
 version = "0.1.0"
 source = { editable = "packages/provrun" }
 dependencies = [
+    { name = "jsonschema" },
     { name = "opentelemetry-api" },
     { name = "opentelemetry-sdk" },
     { name = "provcat" },
     { name = "provevi" },
+    { name = "pydantic" },
     { name = "pyyaml" },
 ]
 
@@ -3480,6 +3482,7 @@ pydantic-ai = [
 
 [package.metadata]
 requires-dist = [
+    { name = "jsonschema", specifier = ">=4.20.0" },
     { name = "litellm", marker = "extra == 'litellm'", specifier = "==1.83.0" },
     { name = "opentelemetry-api", specifier = ">=1.30.0" },
     { name = "opentelemetry-exporter-otlp-proto-common", marker = "extra == 'otlp'", specifier = ">=1.30.0" },
@@ -3487,6 +3490,7 @@ requires-dist = [
     { name = "opentelemetry-sdk", specifier = ">=1.30.0" },
     { name = "provcat", editable = "packages/provcat" },
     { name = "provevi", editable = "packages/provevi" },
+    { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pydantic-ai-filesystem-sandbox", marker = "extra == 'pydantic-ai'", specifier = ">=0.9.0" },
     { name = "pydantic-ai-slim", marker = "extra == 'pydantic-ai'", specifier = ">=2.64.0" },
     { name = "pyyaml", specifier = ">=6.0.3" },

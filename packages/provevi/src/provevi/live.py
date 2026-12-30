@@ -23,7 +23,8 @@ Below ``bodies``, an event shows its type, its time, and only the data under
 keys that hold names or counts, such as ``model``, ``status`` and
 ``input_tokens``. Any other key, such as a note's text, a purpose or a file's
 name, stays out. At ``names``, a value shows if it is a plain name, as
-``plain_attribute`` says. ``usage`` adds the counts and timings. ``bodies``
+``plain_attribute`` says. ``usage`` adds the counts, timings, and valid SHA-256
+digests such as ``response_schema_sha256`` and ``response_sha256``. ``bodies``
 adds everything: all the data, the refs and the payload.
 """
 
@@ -80,6 +81,8 @@ _NAME_KEYS = frozenset(
         "unchanged",
         "library",
         "grant_id",
+        "wait_id",
+        "policy_rule",
         "policy",
         "trace_id",
         "span_id",
@@ -144,6 +147,7 @@ def _plain_value(key: str, value: Any) -> bool:
 
 _CODE_EXECUTED_INT_NAME_KEYS = frozenset({"turn_index", "exit_code"})
 _DURABILITY_INT_NAME_KEYS = frozenset({"attempt_index", "fencing_epoch"})
+_HITL_USAGE_SHA_KEYS = frozenset({"response_schema_sha256", "response_sha256"})
 _CODE_EXECUTED_STR_NAME_KEYS = frozenset({"code_turn_id", "lang"})
 _CODE_EXECUTED_BOOL_NAME_KEYS = frozenset({"timed_out"})
 _CODE_EXECUTED_USAGE_NUM_KEYS = frozenset({"duration_ms", "stdout_bytes", "stderr_bytes"})
@@ -190,6 +194,9 @@ def _shown_data(event: EvidenceEvent, level: str) -> dict:
                     data[k] = v
         elif k in _DURABILITY_INT_NAME_KEYS:
             if isinstance(v, int) and not isinstance(v, bool):
+                data[k] = v
+        elif k in _HITL_USAGE_SHA_KEYS:
+            if level == "usage" and isinstance(v, str) and _SHA256.fullmatch(v):
                 data[k] = v
         elif k in _USAGE_KEYS:
             if level == "usage" and _number(v):

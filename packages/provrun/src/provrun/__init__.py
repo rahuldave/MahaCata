@@ -14,6 +14,9 @@ A program that shows a run as it goes, such as a web server, starts it with
 Every error that provrun raises on purpose is a ``ProvrunError``.
 """
 
+import importlib
+from typing import Any
+
 from .access import (
     GRANTED_BY_RESOURCE_BROKER,
     RESOURCE_SCHEMES,
@@ -616,5 +619,86 @@ __all__ = [
     "write_code_pkg",
     "write_model",
     "write_worker_request",
+    "ALLOWED_UI_DOC_TAGS",
+    "BUILTIN_HITL_MODELS",
+    "CALLOUT_KINDS",
+    "CHOICE_MODES",
+    "FORBIDDEN_PATH_KEYS",
+    "MAX_PATTERN_LENGTH",
+    "MAX_PATTERN_REPEAT",
+    "MAX_RESPONSE_BYTES",
+    "MAX_RESPONSE_DEPTH",
+    "MAX_SCHEMA_BYTES",
+    "MAX_SCHEMA_DEPTH",
+    "MAX_SCHEMA_NODES",
+    "MAX_TABLE_CELL_CHARS",
+    "MAX_TABLE_COLUMNS",
+    "MAX_TABLE_ROWS",
+    "MAX_UI_DOC_BYTES",
+    "MAX_UI_DOC_NODES",
+    "UI_DOC_AST_VERSION",
+    "ApprovalResponse",
+    "ChoiceResponse",
+    "QuestionResponse",
+    "compile_ui_doc",
+    "parse_ui_doc",
+    "resolve_local_ref",
+    "resolve_output_artifact_path",
+    "resolve_table_rows",
+    "schema_from_model_or_dict",
+    "serialize_ui_doc_ast",
+    "validate_safe_regex",
+    "validate_ui_doc_artifact_ref",
+    "validate_wait_response",
+    "validate_wait_schema",
     "worker_secrets_manager",
 ]
+
+# Lazy exports for modules that depend on pydantic (which registers third-party
+# telemetry plugins such as logfire on import) so ``import provrun`` never
+# imports pydantic or telemetry libraries before ``provrun.telemetry`` enforces policy.
+_LAZY_EXPORTS: dict[str, str] = {
+    "BUILTIN_HITL_MODELS": ".hitl",
+    "MAX_PATTERN_LENGTH": ".hitl",
+    "MAX_PATTERN_REPEAT": ".hitl",
+    "MAX_RESPONSE_BYTES": ".hitl",
+    "MAX_RESPONSE_DEPTH": ".hitl",
+    "MAX_SCHEMA_BYTES": ".hitl",
+    "MAX_SCHEMA_DEPTH": ".hitl",
+    "MAX_SCHEMA_NODES": ".hitl",
+    "ApprovalResponse": ".hitl",
+    "ChoiceResponse": ".hitl",
+    "QuestionResponse": ".hitl",
+    "resolve_local_ref": ".hitl",
+    "schema_from_model_or_dict": ".hitl",
+    "validate_safe_regex": ".hitl",
+    "validate_wait_response": ".hitl",
+    "validate_wait_schema": ".hitl",
+    "ALLOWED_UI_DOC_TAGS": ".ui_doc",
+    "CALLOUT_KINDS": ".ui_doc",
+    "CHOICE_MODES": ".ui_doc",
+    "FORBIDDEN_PATH_KEYS": ".ui_doc",
+    "MAX_TABLE_CELL_CHARS": ".ui_doc",
+    "MAX_TABLE_COLUMNS": ".ui_doc",
+    "MAX_TABLE_ROWS": ".ui_doc",
+    "MAX_UI_DOC_BYTES": ".ui_doc",
+    "MAX_UI_DOC_NODES": ".ui_doc",
+    "UI_DOC_AST_VERSION": ".ui_doc",
+    "compile_ui_doc": ".ui_doc",
+    "parse_ui_doc": ".ui_doc",
+    "resolve_output_artifact_path": ".ui_doc",
+    "resolve_table_rows": ".ui_doc",
+    "serialize_ui_doc_ast": ".ui_doc",
+    "validate_ui_doc_artifact_ref": ".ui_doc",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve lazy HITL and ``ui_doc`` package exports without importing ``pydantic`` at package load."""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is not None:
+        mod = importlib.import_module(mod_name, __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

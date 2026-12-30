@@ -7,8 +7,10 @@ requires-python = ">=3.13"
 dependencies = [
     "provcat",
     "provevi",
+    "jsonschema>=4.20.0",
     "opentelemetry-api>=1.30.0",
     "opentelemetry-sdk>=1.30.0",
+    "pydantic>=2.0.0",
     "pyyaml>=6.0.3",
 ]
 
