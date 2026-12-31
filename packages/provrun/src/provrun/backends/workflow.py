@@ -495,12 +495,38 @@ class WorkflowBackend(InProcessBackend):
         run: RunSpec,  # Staged inputs and local output/scratch folders
     ) -> RunResult:  # RunResult with response text and optional usage counters
         """Execute a ``code+pkg://`` worker over ``provrun-worker-v1`` or an allowlisted in-process workflow."""
+        eff_interp = current_effect_interpreter() or self._effect_interpreter
+        broker_sess = getattr(run, "broker_session", None)
+        run_exec_id = (
+            broker_sess.effective_store_execution_id()
+            if broker_sess is not None and hasattr(broker_sess, "effective_store_execution_id")
+            else getattr(run, "execution_id", None)
+        )
+        if run_exec_id is not None and eff_interp is not None and eff_interp.execution_id != run_exec_id:
+            raise RunSettingError(
+                f"EffectInterpreter execution_id {eff_interp.execution_id!r} does not match "
+                f"run execution_id {run_exec_id!r}"
+            )
         if run.code_manifest is not None:
             from ..code_pkg import resolve_local_sandbox
             from ..docker_orchestrator import run_container_worker
             from ..runner import _normalize_runtime_name
             from ..sandbox_uv import run_sandboxed_worker
             from ..worker_protocol import WorkerRequest
+
+            worker_store = eff_interp.store if eff_interp is not None else getattr(broker_sess, "execution_store", None)
+            worker_attempt = (
+                eff_interp.attempt_id
+                if eff_interp is not None
+                else (
+                    broker_sess.effective_attempt_id()
+                    if broker_sess is not None and hasattr(broker_sess, "effective_attempt_id")
+                    else None
+                )
+            )
+            worker_epoch = (
+                eff_interp.fencing_epoch if eff_interp is not None else getattr(broker_sess, "fencing_epoch", None)
+            )
 
             manifest = run.code_manifest
             norm_rt = _normalize_runtime_name(run.runtime)
@@ -575,6 +601,9 @@ class WorkflowBackend(InProcessBackend):
                     resolved_image=run.resolved_image,
                     catalog=ctx.catalog,
                     env_name=ctx.env,
+                    execution_store=worker_store,
+                    attempt_id=worker_attempt,
+                    fencing_epoch=worker_epoch,
                 )
                 return RunResult(w_res.text, 0.0, usage=dict(w_res.usage))
 
@@ -611,19 +640,15 @@ class WorkflowBackend(InProcessBackend):
                 expected_lockfile_sha256=manifest.source.lockfile_sha256,
                 timeout=timeout,
                 extra_env=None,
+                execution_store=worker_store,
+                attempt_id=worker_attempt,
+                fencing_epoch=worker_epoch,
             )
             return RunResult(w_res.text, 0.0, usage=dict(w_res.usage))
 
         wf_name = resolve_workflow_name(agent)
         wf_fn = load_workflow(wf_name, registry=self._workflows)
 
-        eff_interp = current_effect_interpreter() or self._effect_interpreter
-        run_exec_id = getattr(run, "execution_id", None)
-        if run_exec_id is not None and eff_interp is not None and eff_interp.execution_id != run_exec_id:
-            raise RunSettingError(
-                f"EffectInterpreter execution_id {eff_interp.execution_id!r} does not match "
-                f"run execution_id {run_exec_id!r}"
-            )
         wf_ctx = WorkflowContext(ctx, agent, run, effect_interpreter=eff_interp)
         ctx.recorder.emit(
             "prompt_rendered",

@@ -17,6 +17,7 @@ import http.client
 import http.server
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -31,10 +32,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -42,10 +45,22 @@ from typing import TYPE_CHECKING, Any
 from provcat import FORBIDDEN_AUTH_HEADERS as _FORBIDDEN_AUTH_HEADERS
 from provcat.mcp import McpManifest
 from provevi import ProveviError
+from provevi.events import canonical as _canonical_json, sha256_bytes as _sha256_bytes
 from provevi.telemetry import LEVELS as _TELEMETRY_LEVELS, attributes_for as _telemetry_attributes_for
 
 from .cost import estimate_call_cost, lookup_model_prices
-from .errors import ProvrunError
+from .durability_store import EffectRecord, WaitRecord, flush_journal_outbox
+from .effects import (
+    MAX_WAIT_CONTEXT_BYTES,
+    MAX_WAIT_PROMPT_BYTES,
+    _DEFAULT_DEADLINE_SECONDS,
+    _MAX_DEADLINE_SECONDS,
+    _WAIT_KEY_RE,
+    _encode_canonical_utf8,
+    _loads_strict_json as _loads_strict_hitl_json,
+    _validate_strict_json as _validate_strict_hitl_json,
+)
+from .errors import ExecutionFencedError, ProvrunError, RunSettingError
 from .llm_dialects import (
     BUILTIN_LLM_ROUTE_SLUGS,
     VALID_AUTH_SCHEMES,
@@ -61,9 +76,11 @@ from .llm_dialects import (
 from .models import ModelManifest
 from .secrets import SecretError, SecretsManager
 
-if TYPE_CHECKING:
+if TYPE_CHECKING:  # pragma: no cover - static typing only
     from .access import Broker
     from .context import RunContext
+    from .journal import JournalBackend
+    from .orchestrator import ExecutionStore
 
 __all__ = [
     "BUILTIN_LLM_ROUTE_SLUGS",
@@ -91,6 +108,7 @@ __all__ = [
     "BrokerGatewaySession",
     "BuiltinMcpHandler",
     "GeminiDialect",
+    "HumanWaitPending",
     "LlmProviderDialect",
     "LlmUsage",
     "McpGatewayError",
@@ -308,6 +326,19 @@ _SIGNED_PROVENANCE_FIELDS: tuple[str, ...] = (
 )
 
 
+_LOG = logging.getLogger(__name__)
+_WORKER_WAIT_KINDS: tuple[str, ...] = ("clarification", "artifact_review", "form")
+_MAX_REQUIRED_ROLES: int = 64
+
+
+def _utc_after_seconds(seconds: int) -> str:
+    """Return a fixed-width UTC ISO-8601 timestamp ``seconds`` from now."""
+    dt = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    return (
+        f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}.{dt.microsecond:06d}Z"
+    )
+
+
 class McpGatewayError(ProvrunError):
     """Raised when a Broker Gateway request is unauthorized, rate-limited, or fails upstream."""
 
@@ -321,6 +352,41 @@ class McpGatewayError(ProvrunError):
         super().__init__(message)
         self.status_code = status_code
         self.rpc_code = rpc_code
+
+
+class HumanWaitPending(McpGatewayError):
+    """Raised when ``BrokerGateway`` intercepts a tool call into a durable ``provrun_waits`` row (HTTP 202)."""
+
+    def __init__(
+        self,
+        message: str = "tool call paused awaiting human approval",  # Human-readable pause message
+        *,
+        wait_id: str,  # Active wait identifier in provrun_waits
+        wait_key: str,  # Deterministic host-prefixed wait_key
+        effect_key: str | None = None,  # Planned effect_key in provrun_effects when applicable
+        kind: str = "approval",  # Wait kind ("approval", "clarification", "artifact_review", or "form")
+        policy_rule: str | None = None,  # Matched ProfilePolicy approval rule ID(s)
+    ) -> None:
+        super().__init__(message, status_code=202, rpc_code=-32005)
+        self.wait_id = wait_id
+        self.wait_key = wait_key
+        self.effect_key = effect_key
+        self.kind = kind
+        self.policy_rule = policy_rule
+
+    def to_response_dict(self) -> dict[str, Any]:  # JSON payload returned on HTTP 202 Accepted
+        """Return the ``HTTP 202 Accepted`` JSON body describing this pending human wait."""
+        out: dict[str, Any] = {
+            "status": "waiting_human",
+            "wait_id": self.wait_id,
+            "wait_key": self.wait_key,
+            "kind": self.kind,
+        }
+        if self.effect_key is not None:
+            out["effect_key"] = self.effect_key
+        if self.policy_rule is not None:
+            out["policy_rule"] = self.policy_rule
+        return out
 
 
 @dataclass(frozen=True)
@@ -890,10 +956,20 @@ class BrokerGatewaySession:
     otlp_rate_limit_rpm: int = DEFAULT_OTLP_RATE_LIMIT_RPM  # Rolling 60s OTLP batch ingest limit per session
     rlm_default_model: str | None = None  # Optional default model:// URI or pinned model ID for /llm/complete
     enforce_rlm_caps_on_passthrough: bool = False  # Enforce RLM call/concurrency/token/cost caps on raw /llm/* routes
+    execution_store: ExecutionStore | None = None  # Optional ExecutionStore backing durable waits and effects
+    store_execution_id: str | None = None  # Full execution ID for store writes
+    attempt_id: str | None = None  # Active attempt identifier stored on durable waits and effects
+    fencing_epoch: int = 1  # Active worker lease fencing epoch for durable mutations
+    journal: JournalBackend | None = None  # Optional JournalBackend for flushing wait outbox rows
+    requested_by_principal_id: str | None = None  # Submitting principal ID for self-approval checks
+    requested_by_actor: str | None = None  # Submitting actor label for self-approval checks
     _closed: bool = field(default=False, init=False, repr=False)
     _emit_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _rate_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _budget_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _wait_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _wait_seq: int = field(default=0, init=False, repr=False)
+    _step_seq: int = field(default=0, init=False, repr=False)
     _call_times: dict[str, deque[float]] = field(default_factory=dict, init=False, repr=False)
     _active_code_turn_id: str | None = field(default=None, init=False, repr=False)
     _rlm_max_calls: int = field(default=64, init=False, repr=False)
@@ -941,6 +1017,44 @@ class BrokerGatewaySession:
         """Return the active host-authoritative ``code_turn_id`` under the session lock."""
         with self._budget_lock:
             return self._active_code_turn_id
+
+    def next_wait_seq(self) -> int:  # Monotonic 1-based wait counter for auto-keyed worker waits
+        """Increment and return the per-session auto wait sequence number."""
+        with self._wait_lock:
+            self._wait_seq += 1
+            return self._wait_seq
+
+    def next_step_seq(self) -> int:  # Monotonic 1-based step counter recorded on opened WaitRecord rows
+        """Increment and return the per-session wait step sequence number."""
+        with self._wait_lock:
+            self._step_seq += 1
+            return self._step_seq
+
+    def effective_store_execution_id(self) -> str:  # Full execution ID for durable store writes
+        """Return ``store_execution_id`` when set, else the session's ``execution_id``."""
+        if isinstance(self.store_execution_id, str) and self.store_execution_id.strip():
+            return self.store_execution_id.strip()
+        return self.execution_id
+
+    def effective_attempt_id(self) -> str:  # Non-empty attempt_id for durable wait/effect writes
+        """Return the configured ``attempt_id`` or fall back to ``ctx.run_id``."""
+        if isinstance(self.attempt_id, str) and self.attempt_id.strip():
+            return self.attempt_id.strip()
+        return self.ctx.run_id
+
+    def effective_requester(self) -> tuple[str, str]:  # (requested_by_principal_id, requested_by_actor)
+        """Return the requesting principal ID and actor label for opened waits."""
+        actor = (
+            self.requested_by_actor.strip()
+            if isinstance(self.requested_by_actor, str) and self.requested_by_actor.strip()
+            else (str(getattr(self.ctx, "actor", "") or "").strip() or "agent")
+        )
+        principal = (
+            self.requested_by_principal_id.strip()
+            if isinstance(self.requested_by_principal_id, str) and self.requested_by_principal_id.strip()
+            else f"actor:{actor}"
+        )
+        return principal, actor
 
     def __repr__(self) -> str:
         """Return a safe representation that never exposes bearer_token or provenance_secret."""
@@ -1171,6 +1285,13 @@ class BrokerGateway:
         otlp_rate_limit_rpm: int = DEFAULT_OTLP_RATE_LIMIT_RPM,  # Per-session OTLP ingest RPM limit
         rlm_default_model: str | None = None,  # Optional default model:// URI or pinned ID for /llm/complete
         enforce_rlm_caps_on_passthrough: bool = False,  # Enforce RLM caps on raw /llm/<provider>/* routes too
+        execution_store: ExecutionStore | None = None,  # Optional ExecutionStore for durable HITL waits and effects
+        store_execution_id: str | None = None,  # Full execution ID for store writes
+        attempt_id: str | None = None,  # Optional active attempt ID recorded on durable waits and effects
+        fencing_epoch: int = 1,  # Active worker lease fencing epoch for durable mutations
+        journal: JournalBackend | None = None,  # Optional JournalBackend for flushing wait outbox rows
+        requested_by_principal_id: str | None = None,  # Optional submitting principal ID for self-approval checks
+        requested_by_actor: str | None = None,  # Optional submitting actor label for self-approval checks
     ) -> BrokerGatewaySession:  # Registered session containing only policy-permitted servers and LLM manifests
         """Register a run session whose namespace exposes only authorized MCP servers."""
         eff_prov = provenance or ProvenanceContext(parent_run=ctx.run_id)
@@ -1270,6 +1391,13 @@ class BrokerGateway:
             otlp_rate_limit_rpm=otlp_rate_limit_rpm,
             rlm_default_model=rlm_default_model,
             enforce_rlm_caps_on_passthrough=enforce_rlm_caps_on_passthrough,
+            execution_store=execution_store,
+            store_execution_id=store_execution_id,
+            attempt_id=attempt_id,
+            fencing_epoch=fencing_epoch,
+            journal=journal,
+            requested_by_principal_id=requested_by_principal_id,
+            requested_by_actor=requested_by_actor,
         )
         with self._lock:
             self._sessions[execution_id] = session
@@ -1992,6 +2120,17 @@ class BrokerGateway:
             )
 
         profiles = session.broker.effective_profiles()
+        hitl_effect = self._enforce_tool_hitl_gate(
+            session,
+            manifest=manifest,
+            server_uri=server_uri,
+            tool_name=clean_tool,
+            args_dict=args_dict,
+            args_sha=args_sha,
+            profiles=profiles,
+            refs=refs,
+        )
+
         row_caps = [x for x in (manifest.policy.max_rows, *(p.max_rows for p in profiles)) if x is not None]
         eff_max_rows = min(row_caps) if row_caps else None
 
@@ -2042,6 +2181,8 @@ class BrokerGateway:
                     rpc_code=-32002,
                 )
         except McpGatewayError as exc:
+            if hitl_effect is not None:
+                self._finish_hitl_effect_failure(session, hitl_effect, refs=refs)
             latency_ms = round((time.monotonic() - started) * 1000.0, 2)
             err_data: dict[str, Any] = {
                 "server_uri": server_uri,
@@ -2065,6 +2206,34 @@ class BrokerGateway:
                     payload={"arguments": args_dict, "error": str(exc)},
                 )
             raise
+        except Exception:
+            if hitl_effect is not None:
+                self._finish_hitl_effect_failure(session, hitl_effect, refs=refs)
+            raise
+
+        resp_sha = hashlib.sha256(encoded).hexdigest()
+        if hitl_effect is not None and session.execution_store is not None:
+            try:
+                session.execution_store.upsert_effect(
+                    EffectRecord(
+                        effect_key=hitl_effect.effect_key,
+                        execution_id=hitl_effect.execution_id,
+                        attempt_id=hitl_effect.attempt_id,
+                        fencing_epoch=hitl_effect.fencing_epoch,
+                        server_uri=hitl_effect.server_uri,
+                        tool_name=hitl_effect.tool_name,
+                        semantics=hitl_effect.semantics,
+                        status="completed",
+                        request_sha256=hitl_effect.request_sha256,
+                        response_sha256=resp_sha,
+                        grant_id=hitl_effect.grant_id,
+                        grant_consumed=True,
+                    )
+                )
+            except ExecutionFencedError as exc:
+                raise McpGatewayError(
+                    f"approval effect completion fenced: {exc}", status_code=409, rpc_code=-32001
+                ) from None
 
         latency_ms = round((time.monotonic() - started) * 1000.0, 2)
         ok_data: dict[str, Any] = {
@@ -2073,7 +2242,7 @@ class BrokerGateway:
             "tool": clean_tool,
             "grant_id": grant.id,
             "args_sha256": args_sha,
-            "response_sha256": hashlib.sha256(encoded).hexdigest(),
+            "response_sha256": resp_sha,
             "response_bytes": len(encoded),
             "latency_ms": latency_ms,
             "ok": True,
@@ -2089,6 +2258,691 @@ class BrokerGateway:
             payload={"arguments": args_dict, "result": capped},
         )
         return capped
+
+    def _finish_hitl_effect_failure(
+        self,
+        session: BrokerGatewaySession,
+        effect: EffectRecord,
+        *,
+        refs: list[str],
+    ) -> None:
+        """Transition a failed grant-consumed tool effect to ``ambiguous`` or ``failed``."""
+        if session.execution_store is None:
+            return
+        new_status = "ambiguous" if effect.semantics == "unsafe_to_retry" else "failed"
+        try:
+            session.execution_store.upsert_effect(
+                EffectRecord(
+                    effect_key=effect.effect_key,
+                    execution_id=effect.execution_id,
+                    attempt_id=effect.attempt_id,
+                    fencing_epoch=effect.fencing_epoch,
+                    server_uri=effect.server_uri,
+                    tool_name=effect.tool_name,
+                    semantics=effect.semantics,
+                    status=new_status,
+                    request_sha256=effect.request_sha256,
+                    grant_id=effect.grant_id,
+                    grant_consumed=True,
+                )
+            )
+        except ExecutionFencedError:
+            pass
+        if new_status == "ambiguous":
+            with contextlib.suppress(McpGatewayError):
+                self._emit_observed(
+                    session,
+                    "unsafe_effect_ambiguous",
+                    "BrokerGateway",
+                    refs=refs,
+                    data={
+                        "effect_key": effect.effect_key,
+                        "tool": effect.tool_name,
+                        "semantics": effect.semantics,
+                        "status": new_status,
+                        "fencing_epoch": effect.fencing_epoch,
+                    },
+                )
+
+    def _enforce_tool_hitl_gate(
+        self,
+        session: BrokerGatewaySession,
+        *,
+        manifest: McpManifest,
+        server_uri: str,
+        tool_name: str,
+        args_dict: dict[str, Any],
+        args_sha: str,
+        profiles: Sequence[Any],
+        refs: list[str],
+    ) -> EffectRecord | None:
+        """Intercept MCP tool calls matching ``human_in_loop`` rules or ``L4_APPROVED_HIGH_IMPACT_ACTION``."""
+        matched: list[tuple[Any, Any]] = []
+        for prof in profiles:
+            hil = getattr(prof, "human_in_loop", None)
+            if hil is not None:
+                for rule in hil.matching_rules(manifest.name, tool_name, mcp_uri=server_uri):
+                    matched.append((prof, rule))
+        l4_required = (not manifest.policy.read_only) and any(
+            getattr(p, "authority_default_level", None) == "L4_APPROVED_HIGH_IMPACT_ACTION" for p in profiles
+        )
+        if not matched and not l4_required:
+            return None
+
+        store = session.execution_store
+        if store is None:
+            raise McpGatewayError(
+                f"tool {manifest.name}/{tool_name} requires human approval, but no ExecutionStore is attached",
+                status_code=403,
+                rpc_code=-32001,
+            )
+
+        from .hitl import ApprovalResponse, validate_wait_response, validate_wait_schema
+
+        hil_list = [
+            getattr(p, "human_in_loop", None) for p in profiles if getattr(p, "human_in_loop", None) is not None
+        ]
+        forbid_self = any(h.effective_forbid_self_approval() for h in hil_list) or any(
+            p.human_in_loop.effective_forbid_self_approval(r) for p, r in matched
+        )
+        dl_candidates = [h.effective_deadline_seconds() for h in hil_list] + [
+            p.human_in_loop.effective_deadline_seconds(r) for p, r in matched
+        ]
+        eff_deadline = min(dl_candidates) if dl_candidates else _DEFAULT_DEADLINE_SECONDS
+
+        # Monotonically intersect non-empty required_roles across matched rules.
+        role_sets = [list(r.required_roles) for _, r in matched if r.required_roles]
+        required_roles: list[str] = []
+        if role_sets:
+            common = set(role_sets[0])
+            for rs in role_sets[1:]:
+                common &= set(rs)
+            if not common:
+                raise McpGatewayError(
+                    f"conflicting human_in_loop approval rules for {manifest.name}/{tool_name} "
+                    "have disjoint required_roles",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            required_roles = [r for r in role_sets[0] if r in common]
+
+        rule_ids = list(
+            dict.fromkeys([r.id for _, r in matched] + (["L4_APPROVED_HIGH_IMPACT_ACTION"] if l4_required else []))
+        )
+        policy_rule = ",".join(rule_ids)
+        store_exec_id = session.effective_store_execution_id()
+        effect_key = hashlib.sha256(
+            f"{store_exec_id}:policy:{server_uri}:{tool_name}:{args_sha}".encode("utf-8")
+        ).hexdigest()
+        wait_key = f"policy:{effect_key}"
+        semantics = manifest.policy.effective_delivery_semantics
+        eff_attempt = session.effective_attempt_id()
+        req_principal, req_actor = session.effective_requester()
+        schema_dict, schema_sha256 = validate_wait_schema(ApprovalResponse)
+        schema_json = _canonical_json(schema_dict)
+
+        existing_wait = store.get_wait_by_key(store_exec_id, wait_key)
+        if existing_wait is not None:
+            if existing_wait.execution_id != store_exec_id or existing_wait.kind != "approval":
+                raise McpGatewayError(
+                    f"stored approval wait for {wait_key!r} failed ownership or kind verification",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            if existing_wait.status == "active":
+                if forbid_self and not existing_wait.forbid_self_approval:
+                    raise McpGatewayError(
+                        f"active approval wait {existing_wait.wait_id!r} allows self-approval, violating policy",
+                        status_code=403,
+                        rpc_code=-32001,
+                    )
+                raise HumanWaitPending(
+                    f"tool {manifest.name}/{tool_name} paused awaiting human approval on wait {existing_wait.wait_id}",
+                    wait_id=existing_wait.wait_id,
+                    wait_key=wait_key,
+                    effect_key=effect_key,
+                    kind="approval",
+                    policy_rule=policy_rule,
+                )
+            if existing_wait.status in ("rejected", "timed_out", "cancelled"):
+                if existing_wait.status == "rejected":
+                    deny_data: dict[str, Any] = {
+                        "wait_id": existing_wait.wait_id,
+                        "kind": "approval",
+                        "policy_rule": policy_rule,
+                        "decision": existing_wait.decision or "rejected",
+                        "response_schema_sha256": schema_sha256,
+                        "fencing_epoch": session.fencing_epoch,
+                    }
+                    self._emit_observed(session, "human_approval_denied", "BrokerGateway", refs=refs, data=deny_data)
+                raise McpGatewayError(
+                    f"human approval wait {existing_wait.wait_id!r} for {manifest.name}/{tool_name} "
+                    f"ended with status {existing_wait.status!r}",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            if existing_wait.status != "approved" or not existing_wait.grant_id or not existing_wait.response_json:
+                raise McpGatewayError(
+                    f"approval wait {existing_wait.wait_id!r} is missing an approved grant or response payload",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            try:
+                parsed_resp = _loads_strict_hitl_json(existing_wait.response_json, label="approval response_json")
+                validated_resp, resp_sha256 = validate_wait_response(ApprovalResponse, parsed_resp)
+            except RunSettingError as exc:
+                raise McpGatewayError(
+                    f"invalid approval wait response: {exc}", status_code=403, rpc_code=-32001
+                ) from None
+            if not isinstance(validated_resp, Mapping) or validated_resp.get("approved") is not True:
+                raise McpGatewayError(
+                    f"approval wait {existing_wait.wait_id!r} response did not approve execution",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            if (forbid_self or existing_wait.forbid_self_approval) and (
+                existing_wait.resolved_by_principal_id in (existing_wait.requested_by_principal_id, req_principal)
+                or (
+                    existing_wait.resolved_by_actor is not None
+                    and existing_wait.resolved_by_actor in (existing_wait.requested_by_actor, req_actor)
+                )
+            ):
+                raise McpGatewayError(
+                    f"approval wait {existing_wait.wait_id!r} was self-approved and violates forbid_self_approval",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            existing_eff = store.get_effect(effect_key)
+            if (
+                existing_eff is None
+                or existing_eff.execution_id != store_exec_id
+                or existing_eff.server_uri != server_uri
+                or existing_eff.tool_name != tool_name
+                or existing_eff.request_sha256 != args_sha
+            ):
+                raise McpGatewayError(
+                    f"planned effect record {effect_key!r} does not match approved tool call",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            if existing_eff.grant_consumed:
+                raise McpGatewayError(
+                    f"approval grant {existing_wait.grant_id!r} for {manifest.name}/{tool_name} was already consumed",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            claim_rec = EffectRecord(
+                effect_key=effect_key,
+                execution_id=store_exec_id,
+                attempt_id=eff_attempt,
+                fencing_epoch=session.fencing_epoch,
+                server_uri=server_uri,
+                tool_name=tool_name,
+                semantics=semantics,
+                status="started",
+                request_sha256=args_sha,
+                grant_id=existing_wait.grant_id,
+                grant_consumed=True,
+            )
+            try:
+                claimed_eff, claimed = store.claim_effect_start(claim_rec)
+            except ExecutionFencedError as exc:
+                raise McpGatewayError(f"approval grant claim fenced: {exc}", status_code=409, rpc_code=-32001) from None
+            if not claimed:
+                raise McpGatewayError(
+                    f"approval grant {existing_wait.grant_id!r} for {manifest.name}/{tool_name} "
+                    f"cannot be consumed (status={claimed_eff.status!r}, grant_consumed={claimed_eff.grant_consumed})",
+                    status_code=403,
+                    rpc_code=-32001,
+                )
+            res_data: dict[str, Any] = {
+                "wait_id": existing_wait.wait_id,
+                "kind": "approval",
+                "policy_rule": policy_rule,
+                "decision": existing_wait.decision or "approved",
+                "grant_id": existing_wait.grant_id,
+                "response_schema_sha256": schema_sha256,
+                "response_sha256": resp_sha256,
+                "fencing_epoch": session.fencing_epoch,
+            }
+            try:
+                self._emit_observed(
+                    session,
+                    "human_wait_resolved",
+                    "BrokerGateway",
+                    refs=refs,
+                    data=res_data,
+                    payload={"response_json": validated_resp},
+                )
+                self._emit_observed(session, "human_approval_granted", "BrokerGateway", refs=refs, data=res_data)
+            except Exception:
+                self._finish_hitl_effect_failure(session, claimed_eff, refs=refs)
+                raise
+            return claimed_eff
+
+        # No wait exists yet: validate context first, then record planned effect and open durable approval wait.
+        prompt_text = f"Approve MCP tool call {manifest.name}/{tool_name}?"
+        compact_ctx = {
+            "server_name": manifest.name,
+            "server_uri": server_uri,
+            "tool": tool_name,
+            "args_sha256": args_sha,
+            "policy_rule": policy_rule,
+        }
+        ctx_obj = {**compact_ctx, "arguments": args_dict}
+        try:
+            ctx_bytes = _encode_canonical_utf8(
+                _validate_strict_hitl_json(ctx_obj, max_depth=16, label="approval wait context"),
+                label="approval wait context",
+            )
+        except RunSettingError:
+            ctx_bytes = _encode_canonical_utf8(compact_ctx, label="approval wait context")
+        if len(ctx_bytes) > MAX_WAIT_CONTEXT_BYTES:
+            ctx_bytes = _encode_canonical_utf8(compact_ctx, label="approval wait context")
+        context_json = ctx_bytes.decode("utf-8")
+
+        planned_eff = EffectRecord(
+            effect_key=effect_key,
+            execution_id=store_exec_id,
+            attempt_id=eff_attempt,
+            fencing_epoch=session.fencing_epoch,
+            server_uri=server_uri,
+            tool_name=tool_name,
+            semantics=semantics,
+            status="planned",
+            request_sha256=args_sha,
+        )
+        try:
+            store.upsert_effect(planned_eff)
+        except ExecutionFencedError as exc:
+            raise McpGatewayError(f"planned effect write fenced: {exc}", status_code=409, rpc_code=-32001) from None
+
+        wait_id = f"wait-{uuid.uuid4().hex[:16]}"
+        wait_rec = WaitRecord(
+            wait_id=wait_id,
+            execution_id=store_exec_id,
+            attempt_id=eff_attempt,
+            fencing_epoch=session.fencing_epoch,
+            run_id=session.ctx.run_id,
+            step_seq=session.next_step_seq(),
+            wait_key=wait_key,
+            kind="approval",
+            prompt_text=prompt_text,
+            context_json=context_json,
+            response_schema_json=schema_json,
+            policy_rule=policy_rule,
+            required_roles_json=json.dumps(required_roles, separators=(",", ":")),
+            quorum_policy="first",
+            forbid_self_approval=forbid_self,
+            requested_by_principal_id=req_principal,
+            requested_by_actor=req_actor,
+            status="active",
+            deadline_at=_utc_after_seconds(eff_deadline),
+        )
+        try:
+            persisted, _seq = store.open_wait(
+                wait_rec, event_payload={"source": "broker_gateway", "policy_rule": policy_rule}
+            )
+        except ExecutionFencedError as exc:
+            raise McpGatewayError(f"cannot open approval wait: {exc}", status_code=409, rpc_code=-32001) from None
+        if session.journal is not None:
+            try:
+                flush_journal_outbox(store, session.journal, store_exec_id)
+            except Exception as exc:  # noqa: BLE001 - outbox row is durably committed; log and retry later
+                _LOG.warning("post-commit journal outbox flush failed for %s: %s", store_exec_id, exc)
+
+        open_data: dict[str, Any] = {
+            "wait_id": persisted.wait_id,
+            "kind": "approval",
+            "policy_rule": policy_rule,
+            "response_schema_sha256": schema_sha256,
+            "fencing_epoch": session.fencing_epoch,
+        }
+        open_payload: dict[str, Any] = {
+            "wait_key": wait_key,
+            "effect_key": effect_key,
+            "prompt_text": prompt_text,
+            "context_json": context_json,
+        }
+        self._emit_observed(
+            session, "human_wait_opened", "BrokerGateway", refs=refs, data=open_data, payload=open_payload
+        )
+        self._emit_observed(
+            session, "human_approval_requested", "BrokerGateway", refs=refs, data=open_data, payload=open_payload
+        )
+        raise HumanWaitPending(
+            f"tool {manifest.name}/{tool_name} paused awaiting human approval on wait {persisted.wait_id}",
+            wait_id=persisted.wait_id,
+            wait_key=wait_key,
+            effect_key=effect_key,
+            kind="approval",
+            policy_rule=policy_rule,
+        )
+
+    def handle_human_ask(
+        self,
+        session: BrokerGatewaySession,  # Authenticated run session
+        body: Mapping[str, Any],  # Parsed JSON request body from POST /api/v1/broker/{exec_id}/human/ask
+    ) -> tuple[int, dict[str, Any]]:  # (HTTP status 200 on replay or 202 on pause, JSON response dict)
+        """Handle one sandbox ``POST /api/v1/broker/{execution_id}/human/ask`` request."""
+        if session.closed:
+            raise McpGatewayError("broker session is closed", status_code=401, rpc_code=-32001)
+        if not isinstance(body, Mapping):
+            raise McpGatewayError("human/ask body must be a JSON object", status_code=400)
+        store = session.execution_store
+        if store is None:
+            raise McpGatewayError(
+                "human/ask requires an attached ExecutionStore on BrokerGatewaySession", status_code=501
+            )
+
+        from .hitl import QuestionResponse, validate_wait_response, validate_wait_schema
+        from .ui_doc import compile_ui_doc, serialize_ui_doc_ast
+
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise McpGatewayError("human/ask requires a non-empty string 'prompt'", status_code=400)
+        if "\x00" in prompt:
+            raise McpGatewayError("human/ask prompt must not contain NUL bytes", status_code=400)
+        try:
+            prompt_bytes = prompt.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise McpGatewayError(f"human/ask prompt must be valid UTF-8: {exc}", status_code=400) from None
+        if len(prompt_bytes) > MAX_WAIT_PROMPT_BYTES:
+            raise McpGatewayError(
+                f"human/ask prompt size {len(prompt_bytes)} bytes exceeds limit {MAX_WAIT_PROMPT_BYTES}",
+                status_code=400,
+            )
+
+        kind = body.get("kind", "form")
+        if kind == "approval":
+            raise McpGatewayError(
+                "untrusted sandbox workers cannot request kind='approval'; approvals are policy-driven",
+                status_code=403,
+            )
+        if kind not in _WORKER_WAIT_KINDS:
+            raise McpGatewayError(f"human/ask kind must be one of {_WORKER_WAIT_KINDS}, got {kind!r}", status_code=400)
+
+        raw_schema = body.get("schema")
+        if raw_schema is None:
+            if kind == "clarification":
+                eff_schema: Any = QuestionResponse
+            else:
+                raise McpGatewayError(f"human/ask(kind={kind!r}) requires an explicit 'schema'", status_code=400)
+        else:
+            if not isinstance(raw_schema, Mapping):
+                raise McpGatewayError("human/ask 'schema' must be a JSON Schema object", status_code=400)
+            eff_schema = raw_schema
+        try:
+            schema_dict, schema_sha256 = validate_wait_schema(eff_schema)
+        except RunSettingError as exc:
+            raise McpGatewayError(str(exc), status_code=400) from None
+        schema_json = _canonical_json(schema_dict)
+
+        raw_ui_doc = body.get("ui_doc")
+        if raw_ui_doc is not None and not isinstance(raw_ui_doc, str):
+            raise McpGatewayError("human/ask 'ui_doc' must be a string or null", status_code=400)
+        try:
+            ui_doc_ast = compile_ui_doc(raw_ui_doc, schema=schema_dict)
+            ui_doc_ast_json = serialize_ui_doc_ast(ui_doc_ast)
+        except RunSettingError as exc:
+            raise McpGatewayError(str(exc), status_code=400) from None
+
+        raw_ctx = body.get("context")
+        if raw_ctx is None:
+            context_json = "{}"
+        else:
+            if not isinstance(raw_ctx, Mapping):
+                raise McpGatewayError("human/ask 'context' must be a JSON object or null", status_code=400)
+            try:
+                clean_ctx = _validate_strict_hitl_json(raw_ctx, max_depth=16, label="human/ask context")
+                ctx_bytes = _encode_canonical_utf8(clean_ctx, label="human/ask context")
+            except RunSettingError as exc:
+                raise McpGatewayError(str(exc), status_code=400) from None
+            if len(ctx_bytes) > MAX_WAIT_CONTEXT_BYTES:
+                raise McpGatewayError(
+                    f"human/ask context size {len(ctx_bytes)} bytes exceeds limit {MAX_WAIT_CONTEXT_BYTES}",
+                    status_code=400,
+                )
+            context_json = ctx_bytes.decode("utf-8")
+
+        raw_wk = body.get("wait_key")
+        if raw_wk is not None:
+            if not isinstance(raw_wk, str) or not _WAIT_KEY_RE.fullmatch(raw_wk.strip()):
+                raise McpGatewayError(
+                    f"invalid wait_key {raw_wk!r}; expected [A-Za-z0-9][A-Za-z0-9._-]{{0,127}}", status_code=400
+                )
+
+        profiles = session.broker.effective_profiles()
+        hil_list = [
+            getattr(p, "human_in_loop", None) for p in profiles if getattr(p, "human_in_loop", None) is not None
+        ]
+        policy_dl = min((h.effective_deadline_seconds() for h in hil_list), default=None)
+        policy_fsa = any(h.effective_forbid_self_approval() for h in hil_list)
+
+        raw_dl = body.get("deadline_seconds")
+        if raw_dl is not None:
+            if isinstance(raw_dl, bool) or not isinstance(raw_dl, int) or raw_dl < 1 or raw_dl > _MAX_DEADLINE_SECONDS:
+                raise McpGatewayError(
+                    f"human/ask deadline_seconds must be a positive integer <= {_MAX_DEADLINE_SECONDS}", status_code=400
+                )
+            if policy_dl is not None and raw_dl > policy_dl:
+                raise McpGatewayError(
+                    f"human/ask deadline_seconds ({raw_dl}) exceeds profile human_in_loop ceiling ({policy_dl})",
+                    status_code=403,
+                )
+            eff_deadline = raw_dl
+        elif policy_dl is not None:
+            eff_deadline = policy_dl
+        else:
+            eff_deadline = _DEFAULT_DEADLINE_SECONDS
+
+        raw_fsa = body.get("forbid_self_approval")
+        if raw_fsa is not None and not isinstance(raw_fsa, bool):
+            raise McpGatewayError("human/ask forbid_self_approval must be a boolean or null", status_code=400)
+        if policy_fsa and raw_fsa is False:
+            raise McpGatewayError(
+                "human/ask cannot weaken profile human_in_loop.forbid_self_approval=True", status_code=403
+            )
+        eff_fsa = policy_fsa if raw_fsa is None else raw_fsa
+
+        clean_roles: list[str] = []
+        raw_roles = body.get("required_roles")
+        if raw_roles is not None:
+            if isinstance(raw_roles, (str, bytes)) or not isinstance(raw_roles, Sequence):
+                raise McpGatewayError("human/ask required_roles must be a list of non-empty strings", status_code=400)
+            if len(raw_roles) > _MAX_REQUIRED_ROLES:
+                raise McpGatewayError(
+                    f"human/ask required_roles count exceeds limit {_MAX_REQUIRED_ROLES}", status_code=400
+                )
+            for role in raw_roles:
+                if not isinstance(role, str) or not role.strip() or len(role.strip()) > 128:
+                    raise McpGatewayError("human/ask required_roles entries must be non-empty strings", status_code=400)
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in role):
+                    raise McpGatewayError(
+                        "human/ask required_roles must not contain control characters", status_code=400
+                    )
+                try:
+                    role.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise McpGatewayError(
+                        f"human/ask required_roles must be valid UTF-8: {exc}", status_code=400
+                    ) from None
+                r_clean = role.strip()
+                if r_clean not in clean_roles:
+                    clean_roles.append(r_clean)
+
+        if raw_wk is None:
+            full_wait_key = f"worker:auto:{session.next_wait_seq()}"
+        else:
+            full_wait_key = f"worker:{raw_wk.strip()}"
+
+        store_exec_id = session.effective_store_execution_id()
+        req_principal, req_actor = session.effective_requester()
+        existing = store.get_wait_by_key(store_exec_id, full_wait_key)
+        if existing is not None:
+            if existing.execution_id != store_exec_id:
+                raise McpGatewayError("wait ownership mismatch", status_code=403)
+            if existing.kind != kind:
+                raise McpGatewayError(
+                    f"wait_key {full_wait_key!r} was previously opened with kind {existing.kind!r}, not {kind!r}",
+                    status_code=409,
+                )
+            try:
+                ex_schema_sha = _sha256_bytes(
+                    _encode_canonical_utf8(
+                        _loads_strict_hitl_json(
+                            existing.response_schema_json, label="stored wait response_schema_json"
+                        ),
+                        label="stored wait response_schema_json",
+                    )
+                )
+            except RunSettingError as exc:
+                raise McpGatewayError(str(exc), status_code=409) from None
+            if ex_schema_sha != schema_sha256:
+                raise McpGatewayError(
+                    f"wait_key {full_wait_key!r} was previously opened with a different response schema",
+                    status_code=409,
+                )
+            if existing.prompt_text != prompt.strip():
+                raise McpGatewayError(
+                    f"wait_key {full_wait_key!r} was previously opened with a different prompt", status_code=409
+                )
+            try:
+                ex_roles = _loads_strict_hitl_json(
+                    existing.required_roles_json, label="stored wait required_roles_json"
+                )
+            except RunSettingError as exc:
+                raise McpGatewayError(str(exc), status_code=409) from None
+            if not isinstance(ex_roles, list) or set(ex_roles) != set(clean_roles):
+                raise McpGatewayError(
+                    f"wait_key {full_wait_key!r} was previously opened with different required_roles", status_code=409
+                )
+            if existing.forbid_self_approval and raw_fsa is False:
+                raise McpGatewayError(
+                    f"human/ask cannot weaken forbid_self_approval=True on existing wait {existing.wait_id!r}",
+                    status_code=403,
+                )
+            if existing.status == "active":
+                if eff_fsa and not existing.forbid_self_approval:
+                    raise McpGatewayError(
+                        f"active wait {existing.wait_id!r} allows self-approval, violating policy", status_code=403
+                    )
+                return 202, {
+                    "status": "waiting_human",
+                    "wait_id": existing.wait_id,
+                    "wait_key": full_wait_key,
+                    "kind": existing.kind,
+                }
+            if existing.status in ("timed_out", "cancelled", "rejected"):
+                raise McpGatewayError(
+                    f"wait {existing.wait_id!r} ended with status {existing.status!r}", status_code=409
+                )
+            if (eff_fsa or existing.forbid_self_approval) and (
+                existing.resolved_by_principal_id in (existing.requested_by_principal_id, req_principal)
+                or (
+                    existing.resolved_by_actor is not None
+                    and existing.resolved_by_actor in (existing.requested_by_actor, req_actor)
+                )
+            ):
+                raise McpGatewayError(
+                    f"wait {existing.wait_id!r} was self-approved and cannot replay under forbid_self_approval=True",
+                    status_code=403,
+                )
+            if not existing.response_json:
+                raise McpGatewayError(
+                    f"wait {existing.wait_id!r} ended with status {existing.status!r} and no response payload",
+                    status_code=409,
+                )
+            try:
+                parsed_resp = _loads_strict_hitl_json(existing.response_json, label="wait response_json")
+                validated_resp, resp_sha256 = validate_wait_response(eff_schema, parsed_resp)
+            except RunSettingError as exc:
+                raise McpGatewayError(f"stored wait response failed validation: {exc}", status_code=409) from None
+            ev_data: dict[str, Any] = {
+                "wait_id": existing.wait_id,
+                "kind": existing.kind,
+                "decision": existing.decision or existing.status,
+                "response_schema_sha256": schema_sha256,
+                "response_sha256": resp_sha256,
+                "fencing_epoch": session.fencing_epoch,
+            }
+            if existing.grant_id:
+                ev_data["grant_id"] = existing.grant_id
+            self._emit_observed(
+                session,
+                "human_wait_resolved",
+                "BrokerGateway",
+                refs=[session.ctx.run_uri],
+                data=ev_data,
+                payload={"response_json": validated_resp},
+            )
+            return 200, {
+                "status": "resolved",
+                "wait_id": existing.wait_id,
+                "wait_key": full_wait_key,
+                "kind": existing.kind,
+                "response": validated_resp,
+            }
+
+        wait_id = f"wait-{uuid.uuid4().hex[:16]}"
+        wait_rec = WaitRecord(
+            wait_id=wait_id,
+            execution_id=store_exec_id,
+            attempt_id=session.effective_attempt_id(),
+            fencing_epoch=session.fencing_epoch,
+            run_id=session.ctx.run_id,
+            step_seq=session.next_step_seq(),
+            wait_key=full_wait_key,
+            kind=kind,
+            prompt_text=prompt.strip(),
+            context_json=context_json,
+            response_schema_json=schema_json,
+            ui_doc_text=raw_ui_doc,
+            ui_doc_ast_json=ui_doc_ast_json,
+            required_roles_json=json.dumps(clean_roles, separators=(",", ":")),
+            quorum_policy="first",
+            forbid_self_approval=eff_fsa,
+            requested_by_principal_id=req_principal,
+            requested_by_actor=req_actor,
+            status="active",
+            deadline_at=_utc_after_seconds(eff_deadline),
+        )
+        try:
+            persisted, _seq = store.open_wait(wait_rec, event_payload={"source": "worker_human_ask"})
+        except ExecutionFencedError as exc:
+            raise McpGatewayError(f"cannot open human wait: {exc}", status_code=409) from None
+        if session.journal is not None:
+            try:
+                flush_journal_outbox(store, session.journal, store_exec_id)
+            except Exception as exc:  # noqa: BLE001 - outbox row is durably committed; log and retry later
+                _LOG.warning("post-commit journal outbox flush failed for %s: %s", store_exec_id, exc)
+
+        open_data: dict[str, Any] = {
+            "wait_id": persisted.wait_id,
+            "kind": persisted.kind,
+            "response_schema_sha256": schema_sha256,
+            "fencing_epoch": session.fencing_epoch,
+        }
+        open_payload: dict[str, Any] = {
+            "wait_key": full_wait_key,
+            "prompt_text": prompt,
+            "ui_doc": raw_ui_doc,
+            "context_json": context_json,
+        }
+        self._emit_observed(
+            session,
+            "human_wait_opened",
+            "BrokerGateway",
+            refs=[session.ctx.run_uri],
+            data=open_data,
+            payload=open_payload,
+        )
+        return 202, {
+            "status": "waiting_human",
+            "wait_id": persisted.wait_id,
+            "wait_key": full_wait_key,
+            "kind": persisted.kind,
+        }
 
     def handle_jsonrpc(
         self,
@@ -2136,6 +2990,8 @@ class BrokerGateway:
                 )
                 return 200, {"jsonrpc": "2.0", "id": req_id, "result": result}
             raise McpGatewayError(f"unsupported MCP method {method!r}", status_code=400, rpc_code=-32601)
+        except HumanWaitPending as pending:
+            return 202, pending.to_response_dict()
         except McpGatewayError as exc:
             return exc.status_code, {
                 "jsonrpc": "2.0",
@@ -3380,6 +4236,24 @@ def _make_gateway_handler(
                 if len(tail_raw) != 1:
                     return None
                 return endpoint, exec_id, "", qs
+            if endpoint == "human":
+                for seg in tail_raw:
+                    low_seg = seg.lower()
+                    if "%2f" in low_seg or "%5c" in low_seg or "\\" in seg:
+                        return "forbidden", exec_id, "encoded path separators are forbidden", qs
+                    dec = urllib.parse.unquote(seg)
+                    if (
+                        dec in (".", "..")
+                        or "/" in dec
+                        or "\\" in dec
+                        or any(ord(ch) < 32 or ord(ch) == 127 for ch in dec)
+                    ):
+                        return "forbidden", exec_id, "path traversal segment is forbidden", qs
+                if parsed.query or "?" in self.path:
+                    return "forbidden", exec_id, "query parameters are forbidden on /human/ask", qs
+                if len(tail_raw) != 2 or tail_raw[1] != "ask":
+                    return "forbidden", exec_id, "only /human/ask is allowed under /human", qs
+                return "human_ask", exec_id, "", qs
             if endpoint in ("llm", "otel"):
                 for seg in tail_raw:
                     low_seg = seg.lower()
@@ -3491,6 +4365,45 @@ def _make_gateway_handler(
                     self._send_json(500, {"error": "internal gateway error"})
                     return
                 self._send_json(status, response)
+                return
+
+            if kind == "human_ask":
+                try:
+                    session = gateway.authenticate_headers(exec_id, self.headers, allow_api_key=False)
+                except McpGatewayError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc)})
+                    return
+                if self.headers.get("Transfer-Encoding") is not None:
+                    self._send_json(501, {"error": "Transfer-Encoding is not supported"})
+                    return
+                try:
+                    raw = _read_http_body(
+                        self.headers, self.rfile, max_bytes=MAX_GATEWAY_REQUEST_BYTES, timeout=request_timeout
+                    )
+                except McpGatewayError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc)})
+                    return
+                except (TimeoutError, OSError):  # pragma: no cover - client disconnect mid-read
+                    self.close_connection = True
+                    return
+                if not raw:
+                    raw = b"{}"
+                try:
+                    body = json.loads(
+                        raw.decode("utf-8"), parse_constant=_reject_json_constant, parse_float=_parse_finite_float
+                    )
+                except (UnicodeDecodeError, ValueError, RecursionError):
+                    self._send_json(400, {"error": "request body must be valid JSON"})
+                    return
+                try:
+                    r_status, r_obj = gateway.handle_human_ask(session, body)
+                except McpGatewayError as exc:
+                    self._send_json(exc.status_code, {"error": str(exc)})
+                    return
+                except Exception:  # pragma: no cover - defensive server catch-all
+                    self._send_json(500, {"error": "internal gateway error"})
+                    return
+                self._send_json(r_status, r_obj)
                 return
 
             if kind == "llm_complete":

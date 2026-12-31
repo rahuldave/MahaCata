@@ -19,22 +19,29 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .backends.workflow import _loads_strict_json, _normalize_workflow_output, _safe_rel_path
-from .errors import ProvrunError
+from .errors import EXIT_CODE_PAUSED, ProvrunError, RunSettingError
 
-if TYPE_CHECKING:
+if TYPE_CHECKING:  # pragma: no cover - static typing only
     from .context import RunContext
+    from .durability_store import WaitRecord
+    from .orchestrator import ExecutionStore
 
 __all__ = [
+    "EXIT_CODE_PAUSED",
     "MAX_WORKER_EVENTS",
     "MAX_WORKER_LINE_BYTES",
     "TraceImporter",
+    "WORKER_PAUSE_EVENT_KINDS",
     "WORKER_PROTOCOL",
     "WorkerRequest",
     "collect_worker_output",
+    "verify_host_pause_exit",
     "write_worker_request",
+    "write_worker_resume_files",
 ]
 
 WORKER_PROTOCOL = "provrun-worker-v1"
+WORKER_PAUSE_EVENT_KINDS: tuple[str, ...] = ("checkpoint", "paused")
 MAX_WORKER_LINE_BYTES = 2 * 1024 * 1024
 MAX_WORKER_EVENTS = 10_000
 
@@ -96,6 +103,100 @@ def write_worker_request(
     return req_path
 
 
+def _write_readonly_input_json(input_dir: Path, filename: str, data: Mapping[str, Any]) -> Path:
+    """Write a read-only ``0o444`` strict-JSON file inside ``input_dir`` without following symlinks."""
+    if not isinstance(data, Mapping):
+        raise RunSettingError(f"/input/{filename} payload must be a JSON object")
+    try:
+        raw_bytes = (
+            json.dumps(dict(data), indent=2, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+        ).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError) as exc:
+        raise RunSettingError(f"/input/{filename} must contain finite UTF-8 JSON: {exc}") from exc
+    if input_dir.is_symlink():
+        raise ProvrunError(f"/input directory must not be a symlink: {input_dir}")
+    input_dir.mkdir(parents=True, exist_ok=True)
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    target = input_dir / filename
+    dir_fd = os.open(str(input_dir), dir_flags)
+    orig_mode: int | None = None
+    made_writable = False
+    try:
+        orig_mode = stat.S_IMODE(os.fstat(dir_fd).st_mode)
+        if not (orig_mode & 0o200):
+            os.fchmod(dir_fd, orig_mode | 0o200)
+            made_writable = True
+        try:
+            st = os.lstat(filename, dir_fd=dir_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ProvrunError(f"/input/{filename} must be a regular file, not a symlink or special file")
+            if st.st_nlink > 1:
+                raise ProvrunError(f"/input/{filename} must not be a hardlink")
+            os.unlink(filename, dir_fd=dir_fd)
+        file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(filename, file_flags, 0o444, dir_fd=dir_fd)
+        try:
+            view = memoryview(raw_bytes)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                written += n
+            os.fsync(fd)
+            if os.name == "posix":
+                os.fchmod(fd, 0o444)
+        finally:
+            os.close(fd)
+    finally:
+        try:
+            if made_writable and orig_mode is not None:
+                os.fchmod(dir_fd, orig_mode)
+        finally:
+            os.close(dir_fd)
+    return target
+
+
+def write_worker_resume_files(
+    input_dir: Path,  # Staged read-only /input directory on the host
+    *,
+    checkpoint: Mapping[str, Any] | None = None,  # Optional object for /input/_checkpoint.json
+    wait_response: Mapping[str, Any] | None = None,  # Optional object for /input/_wait_response.json
+) -> dict[str, Path]:  # Mapping of written file names ("_checkpoint.json", "_wait_response.json") to paths
+    """Stage read-only ``/input/_checkpoint.json`` and ``/input/_wait_response.json`` for resumed workers."""
+    written: dict[str, Path] = {}
+    if checkpoint is not None:
+        written["_checkpoint.json"] = _write_readonly_input_json(input_dir, "_checkpoint.json", checkpoint)
+    if wait_response is not None:
+        written["_wait_response.json"] = _write_readonly_input_json(input_dir, "_wait_response.json", wait_response)
+    return written
+
+
+def verify_host_pause_exit(
+    execution_store: ExecutionStore | None,  # Host ExecutionStore queried for an authoritative active wait
+    *,
+    execution_id: str | None,  # Owning execution ID for the worker or Code Mode session
+    attempt_id: str | None = None,  # Optional active attempt ID that must match the active wait row
+    fencing_epoch: int | None = None,  # Optional active fencing epoch that must match the active wait row
+) -> WaitRecord | None:  # Verified active WaitRecord, or None when exit 75 is unverified
+    """Confirm that an active host ``provrun_waits`` row authorizes a worker's exit-75 pause."""
+    if execution_store is None or not isinstance(execution_id, str) or not execution_id.strip():
+        return None
+    active_waits = execution_store.list_waits(execution_id=execution_id.strip(), status="active")
+    for wait in active_waits:
+        if wait.execution_id != execution_id.strip():
+            continue
+        if wait.status != "active":
+            continue
+        if attempt_id is not None and wait.attempt_id != attempt_id:
+            continue
+        if fencing_epoch is not None and wait.fencing_epoch != fencing_epoch:
+            continue
+        return wait
+    return None
+
+
 class TraceImporter:
     """Incrementally imports ``provrun-worker-v1`` NDJSON outbox events into ``EvidenceRecorder``."""
 
@@ -113,6 +214,8 @@ class TraceImporter:
         self._last_seq: int = 0
         self.imported_count: int = 0
         self.usage: dict[str, int] = {}
+        self.last_checkpoint: dict[str, Any] | None = None
+        self.last_pause: dict[str, Any] | None = None
 
     def _authorize_tool(self, tool_name: str) -> None:
         """Authorize a worker-reported tool name against the run's broker and ProfilePolicy."""
@@ -170,6 +273,24 @@ class TraceImporter:
                 "TraceImporter",
                 data=data,
                 payload=payload,
+                confidence="parsed",
+            )
+        elif clean_kind in WORKER_PAUSE_EVENT_KINDS:
+            raw_data = item.get("data")
+            if raw_data is not None and not isinstance(raw_data, Mapping):
+                raise ProvrunError(f"worker event {clean_kind!r} field 'data' must be a JSON object")
+            meta_cp: dict[str, Any] = {"worker_kind": clean_kind, "worker_seq": seq}
+            if isinstance(ts, str) and ts:
+                meta_cp["worker_ts"] = ts
+            if clean_kind == "checkpoint":
+                self.last_checkpoint = dict(item)
+            else:
+                self.last_pause = dict(item)
+            self.ctx.recorder.emit(
+                "trace_imported",
+                "TraceImporter",
+                data=meta_cp,
+                payload=item,
                 confidence="parsed",
             )
         else:

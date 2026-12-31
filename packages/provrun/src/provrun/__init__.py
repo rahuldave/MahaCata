@@ -99,6 +99,7 @@ from .effects import (
     use_effect_interpreter,
 )
 from .errors import (
+    EXIT_CODE_PAUSED,
     ExecutionFencedError,
     ProvrunError,
     RunFileError,
@@ -211,6 +212,7 @@ from .mcp_gateway import (
     BrokerGatewayServer,
     BrokerGatewaySession,
     BuiltinMcpHandler,
+    HumanWaitPending,
     McpGatewayError,
     ProvenanceContext,
     TcpToUdsRelay,
@@ -342,11 +344,14 @@ from .sweep import (
 from .worker_protocol import (
     MAX_WORKER_EVENTS,
     MAX_WORKER_LINE_BYTES,
+    WORKER_PAUSE_EVENT_KINDS,
     WORKER_PROTOCOL,
     TraceImporter,
     WorkerRequest,
     collect_worker_output,
+    verify_host_pause_exit,
     write_worker_request,
+    write_worker_resume_files,
 )
 
 __all__ = [
@@ -405,6 +410,7 @@ __all__ = [
     "EXECUTION_KINDS",
     "EXECUTION_STATUSES",
     "EXECUTION_TOPOLOGIES",
+    "EXIT_CODE_PAUSED",
     "EffectRecord",
     "EloJudge",
     "EvidenceError",
@@ -420,6 +426,7 @@ __all__ = [
     "GeminiDialect",
     "Grant",
     "HttpExecutionClient",
+    "HumanWaitPending",
     "ImageResolver",
     "InputCheckError",
     "InputSpec",
@@ -525,6 +532,7 @@ __all__ = [
     "WAIT_KINDS",
     "WAIT_STATUSES",
     "WIRE_PROTOCOLS",
+    "WORKER_PAUSE_EVENT_KINDS",
     "WORKER_PROTOCOL",
     "WaitEventRecord",
     "WaitRecord",
@@ -635,6 +643,7 @@ __all__ = [
     "start_run",
     "topological_questions",
     "verify_container_attestation",
+    "verify_host_pause_exit",
     "verify_provenance_headers",
     "wavefront_questions",
     "write_agent",
@@ -690,6 +699,7 @@ __all__ = [
     "use_effect_interpreter",
     "validate_wait_schema",
     "worker_secrets_manager",
+    "write_worker_resume_files",
 ]
 
 # Lazy exports for modules that depend on pydantic (which registers third-party

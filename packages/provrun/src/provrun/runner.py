@@ -3600,6 +3600,21 @@ async def _steps(
                 project_uri=project_uri,
                 profile_pin=profile_pin_str,
             )
+            from .effects import current_effect_interpreter
+
+            active_interp = current_effect_interpreter()
+            real_exec_id = execution_id or gw_exec_id
+            gw_durability_kw: dict[str, Any] = {}
+            if active_interp is not None and active_interp.execution_id == real_exec_id:
+                gw_durability_kw = {
+                    "execution_store": active_interp.store,
+                    "store_execution_id": active_interp.execution_id,
+                    "attempt_id": active_interp.attempt_id,
+                    "fencing_epoch": active_interp.fencing_epoch,
+                    "journal": active_interp.journal,
+                    "requested_by_principal_id": active_interp.requested_by_principal_id,
+                    "requested_by_actor": active_interp.requested_by_actor,
+                }
             session = await _off_loop(
                 functools.partial(
                     gw.register_session,
@@ -3612,6 +3627,7 @@ async def _steps(
                     allowed_model_manifests=llm_model_manifests,
                     rlm_default_model=rlm_default_model,
                     enforce_rlm_caps_on_passthrough=is_code_mode,
+                    **gw_durability_kw,
                 )
             )
             if len(session.servers) < len(servers_map):

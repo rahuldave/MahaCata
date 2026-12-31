@@ -44,20 +44,23 @@ from provcat.cache import default_root as default_provcat_cache
 from provevi import ProveviError
 
 from .backends.workflow import _safe_rel_path
-from .errors import ProvrunError, RunSettingError
+from .errors import EXIT_CODE_PAUSED, ProvrunError, RunPausedSignal, RunSettingError
 from .mcp_cli import RELAY_EXEC_BIN_NAME, stage_tools_bin
 from .mcp_gateway import TcpToUdsRelay
 from .worker_protocol import (
     TraceImporter,
     WorkerRequest,
     collect_worker_output,
+    verify_host_pause_exit,
     write_worker_request,
+    write_worker_resume_files,
 )
 
-if TYPE_CHECKING:
+if TYPE_CHECKING:  # pragma: no cover - static typing only
     from provevi import ProfilePolicy
 
     from .context import RunContext
+    from .orchestrator import ExecutionStore
     from .spec import RunSpec
 
 __all__ = [
@@ -1574,6 +1577,11 @@ async def run_sandboxed_worker(
     extra_env: Mapping[str, str] | None = None,  # Optional allowlisted or leased env vars
     enable_loopback_relay: bool = True,  # Automatically start TcpToUdsRelay when broker_socket_path is set
     relay_idle_timeout: float = _DEFAULT_RELAY_IDLE_TIMEOUT,  # Idle timeout (s) for automatic sandbox relays
+    execution_store: ExecutionStore | None = None,  # Optional ExecutionStore verifying exit-75 pauses
+    attempt_id: str | None = None,  # Optional active attempt ID verified on exit-75 pauses
+    fencing_epoch: int | None = None,  # Optional active fencing epoch verified on exit-75 pauses
+    checkpoint: Mapping[str, Any] | None = None,  # Optional checkpoint object staged to /input/_checkpoint.json
+    wait_response: Mapping[str, Any] | None = None,  # Optional resolved wait staged to /input/_wait_response.json
 ) -> WorkerRunResult:  # Validated output summary, parsed JSON, usage, and event count
     """Run one ``provrun-worker-v1`` process inside ``bwrap``, ``sandbox-exec``, or dev subprocess."""
     driver = get_sandbox_driver(sandbox)
@@ -1612,6 +1620,13 @@ async def run_sandboxed_worker(
     _touch_events_nofollow(events_path)
 
     await asyncio.to_thread(write_worker_request, run.input_dir, request)
+    if checkpoint is not None or wait_response is not None:
+        await asyncio.to_thread(
+            write_worker_resume_files,
+            run.input_dir,
+            checkpoint=checkpoint,
+            wait_response=wait_response,
+        )
 
     token_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
     tools_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -1680,6 +1695,37 @@ async def run_sandboxed_worker(
                 except TimeoutError:
                     pass
             _, stderr_bytes = await comm_task
+            if proc.returncode == EXIT_CODE_PAUSED:
+                importer.poll(final=True)
+                broker_sess = getattr(run, "broker_session", None)
+                eff_pause_exec = (
+                    broker_sess.effective_store_execution_id()
+                    if broker_sess is not None and hasattr(broker_sess, "effective_store_execution_id")
+                    else (request.execution_id or run.execution_id)
+                )
+                verified_wait = verify_host_pause_exit(
+                    execution_store,
+                    execution_id=eff_pause_exec,
+                    attempt_id=attempt_id,
+                    fencing_epoch=fencing_epoch,
+                )
+                if verified_wait is not None:
+                    raise RunPausedSignal(
+                        f"sandboxed worker paused on host-verified wait {verified_wait.wait_id}",
+                        wait_id=verified_wait.wait_id,
+                        reason="waiting_human",
+                        pause_data={
+                            "wait_id": verified_wait.wait_id,
+                            "wait_key": verified_wait.wait_key,
+                            "kind": verified_wait.kind,
+                            "reason": "waiting_human",
+                        },
+                    )
+                err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+                raise ProvrunError(
+                    f"sandboxed worker exited with code {EXIT_CODE_PAUSED} without a host-verified active wait: "
+                    f"{err_msg or 'no stderr'}"
+                )
             if proc.returncode != 0:
                 importer.poll(final=False)
                 err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
