@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, cancelExecution, streamSse } from "../api";
 import type { LiveFeedItem } from "../types";
-import { runPath } from "../urlState";
+import { runPath, waitPath } from "../urlState";
 
 interface LiveFeedPanelProps {
   title: string;
@@ -24,6 +24,7 @@ export function LiveFeedPanel({
 }: LiveFeedPanelProps) {
   const [items, setItems] = useState<LiveFeedItem[]>([]);
   const [doneItem, setDoneItem] = useState<LiveFeedItem | null>(null);
+  const [parkedItem, setParkedItem] = useState<LiveFeedItem | null>(null);
   const [detectedRunId, setDetectedRunId] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(true);
   const [cancelling, setCancelling] = useState(false);
@@ -38,6 +39,7 @@ export function LiveFeedPanel({
     const controller = new AbortController();
     setItems([]);
     setDoneItem(null);
+    setParkedItem(null);
     setDetectedRunId(null);
     setStreaming(true);
     setError(null);
@@ -54,6 +56,10 @@ export function LiveFeedPanel({
           if (item.type === "done") {
             lastDone = item;
             setDoneItem(item);
+            setStreaming(false);
+          } else if (item.type === "waiting_human" || item.type === "paused") {
+            lastDone = item;
+            setParkedItem(item);
             setStreaming(false);
           }
         },
@@ -99,7 +105,15 @@ export function LiveFeedPanel({
     .map((it) => it.text ?? "")
     .join("");
   const eventItems = items.filter((it) => it.type === "event");
-  const progressItems = items.filter((it) => it.type !== "event" && it.type !== "text" && it.type !== "log" && it.type !== "done");
+  const progressItems = items.filter(
+    (it) =>
+      it.type !== "event" &&
+      it.type !== "text" &&
+      it.type !== "log" &&
+      it.type !== "done" &&
+      it.type !== "waiting_human" &&
+      it.type !== "paused",
+  );
 
   return (
     <section className="space-y-3 rounded-xl border border-indigo-800/70 bg-slate-900 p-5 text-xs">
@@ -115,13 +129,27 @@ export function LiveFeedPanel({
             }`}
           />
           <h3 className="text-sm font-semibold text-white">{title}</h3>
-          {doneItem?.status && (
+          {(doneItem?.status || parkedItem?.status) && (
             <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-200">
-              {doneItem.status}
+              {doneItem?.status ?? parkedItem?.status ?? parkedItem?.type}
             </span>
           )}
         </div>
         <div className="flex items-center gap-2">
+          {parkedItem?.wait_id && onNavigate && (
+            <a
+              href={waitPath(parkedItem.wait_id)}
+              onClick={(e) => {
+                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                  e.preventDefault();
+                  onNavigate(waitPath(parkedItem.wait_id!));
+                }
+              }}
+              className="rounded-lg bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-500"
+            >
+              Review Wait {parkedItem.wait_id}
+            </a>
+          )}
           {detectedRunId && onNavigate && (
             <button
               type="button"

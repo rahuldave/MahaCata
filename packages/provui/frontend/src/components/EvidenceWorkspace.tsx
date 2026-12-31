@@ -7,7 +7,12 @@ import {
   fetchEvidencePayload,
   fetchEvidenceReplay,
   fetchEvidenceWorkspace,
+  fetchExecutionSteer,
   fetchRerunSpec,
+  fetchWaitDetail,
+  fetchWaits,
+  postExecutionSteer,
+  resolveWait,
   verifyRunEvidence,
 } from "../api";
 import type {
@@ -17,11 +22,17 @@ import type {
   EvidenceReplayResponse,
   EvidenceVerifyResponse,
   EvidenceWorkspaceResponse,
+  SteerRecord,
+  WaitConflictDetail,
+  WaitDetailResponse,
 } from "../types";
-import { appUriToPath, dataUriToPath, expUriToPath, normalizeRunTab, runPath, userAppUriToPath } from "../urlState";
+import { mergeResolvedWait, parseConflictReceipt, receiptFromWait, waitStatusBadgeClass } from "../uiDocModel";
+import { appUriToPath, dataUriToPath, expUriToPath, normalizeRunTab, runPath, userAppUriToPath, waitPath } from "../urlState";
+import { waitEventsBus } from "../waitEventsBus";
 import { HelpTip } from "./HelpTip";
 import { LiveFeedPanel } from "./LiveFeedPanel";
 import { RunLauncher, type RunLauncherInitial } from "./RunLauncher";
+import { UiDocRenderer } from "./UiDocRenderer";
 
 type EvidenceTab = "overview" | "events" | "spans" | "access" | "io" | "telemetry" | "replay";
 type VisibilityLevel = "names" | "usage" | "bodies";
@@ -81,6 +92,18 @@ export function EvidenceWorkspace({
   const [showLauncher, setShowLauncher] = useState(false);
   const [launcherInitial, setLauncherInitial] = useState<RunLauncherInitial | null>(null);
   const [launcherKey, setLauncherKey] = useState(0);
+
+  // Inline HITL wait card + steering for parked/active execution linked to this run
+  const [inlineWait, setInlineWait] = useState<WaitDetailResponse | null>(null);
+  const [inlineReceipt, setInlineReceipt] = useState<WaitConflictDetail | null>(null);
+  const [inlineSubmittingWaitId, setInlineSubmittingWaitId] = useState<string | null>(null);
+  const [inlineNotice, setInlineNotice] = useState<string | null>(null);
+  const [inlineSteers, setInlineSteers] = useState<SteerRecord[]>([]);
+  const [inlineSteerDraft, setInlineSteerDraft] = useState("");
+  const [inlineSteeringExecId, setInlineSteeringExecId] = useState<string | null>(null);
+
+  const inlineSubmitting = Boolean(inlineWait && inlineSubmittingWaitId === inlineWait.wait.wait_id);
+  const inlineSteering = Boolean(inlineWait && inlineSteeringExecId === inlineWait.wait.execution_id);
 
   // Tab 1: verification + external bundle + runtime inventory
   const [bundleUri, setBundleUri] = useState("");
@@ -158,6 +181,12 @@ export function EvidenceWorkspace({
     setShowRunStream(false);
     setShowLauncher(false);
     setLauncherInitial(null);
+    setInlineWait(null);
+    setInlineReceipt(null);
+    setInlineNotice(null);
+    setInlineSteers([]);
+    setInlineSteerDraft("");
+    inlineRunGenRef.current += 1;
 
     fetchEvidenceWorkspace(runId)
       .then((res) => {
@@ -175,6 +204,242 @@ export function EvidenceWorkspace({
       cancelled = true;
     };
   }, [runId, handleApiError]);
+
+  const linkedExecutionId = data?.run.execution_id ?? null;
+  const inlineWaitRef = useRef<WaitDetailResponse | null>(null);
+  inlineWaitRef.current = inlineWait;
+  const inlineWaitReqSeqRef = useRef<number>(0);
+  const inlineRunGenRef = useRef<number>(0);
+
+  // Load any active HITL wait linked to this run / execution and subscribe via AppShell's single wait SSE bus.
+  useEffect(() => {
+    if (!data?.run) return;
+    let alive = true;
+    let refreshTimer: number | null = null;
+
+    const loadInlineWait = async () => {
+      const reqSeq = ++inlineWaitReqSeqRef.current;
+      try {
+        const list = await fetchWaits({
+          status: "active",
+          execution_id: linkedExecutionId || undefined,
+          limit: 50,
+        });
+        if (!alive || inlineWaitReqSeqRef.current !== reqSeq) return;
+        const match = list.waits.find(
+          (w) => (linkedExecutionId && w.execution_id === linkedExecutionId) || w.run_id === runId,
+        );
+        if (!match) {
+          setInlineWait((prev) => (prev && prev.wait.status !== "active" ? prev : null));
+          return;
+        }
+        const det = await fetchWaitDetail(match.wait_id);
+        if (!alive || inlineWaitReqSeqRef.current !== reqSeq) return;
+        setInlineWait(det);
+        setInlineReceipt(receiptFromWait(det.wait));
+        fetchExecutionSteer(det.wait.execution_id)
+          .then((st) => {
+            if (alive && inlineWaitReqSeqRef.current === reqSeq) setInlineSteers(st.messages);
+          })
+          .catch(() => {
+            // optional steer inbox
+          });
+      } catch {
+        // Executions/waits may be unconfigured for evidence-only deployments.
+      }
+    };
+
+    const scheduleInlineRefresh = () => {
+      if (!alive) return;
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        if (alive) void loadInlineWait();
+      }, 150);
+    };
+
+    void loadInlineWait();
+
+    const unsub = waitEventsBus.subscribe((ev) => {
+      if (!alive) return;
+      if (linkedExecutionId && ev.execution_id && ev.execution_id !== linkedExecutionId) {
+        return;
+      }
+      if (ev.event_type === "wait_opened" || ev.event_type === "resync") {
+        scheduleInlineRefresh();
+        return;
+      }
+      if (ev.event_type === "wait_resolved" || ev.event_type === "wait_expired") {
+        const cur = inlineWaitRef.current;
+        if (!cur || cur.wait.wait_id !== ev.wait_id) return;
+        inlineWaitReqSeqRef.current += 1;
+        const nextStatus =
+          typeof ev.payload.status === "string"
+            ? ev.payload.status
+            : ev.event_type === "wait_expired"
+              ? "timed_out"
+              : "settled";
+        const nextDec = typeof ev.payload.decision === "string" ? ev.payload.decision : null;
+        setInlineReceipt({
+          wait_id: cur.wait.wait_id,
+          status: nextStatus,
+          decision: nextDec,
+          resolved_at: typeof ev.payload.resolved_at === "string" ? ev.payload.resolved_at : ev.created_at ?? null,
+          message: `Updated live: wait ${cur.wait.wait_id} is now ${nextStatus}${nextDec ? ` (${nextDec})` : ""}.`,
+        });
+        setInlineWait((prev) =>
+          prev && prev.wait.wait_id === ev.wait_id
+            ? { ...prev, wait: { ...prev.wait, status: nextStatus, decision: nextDec } }
+            : prev,
+        );
+      }
+    });
+
+    return () => {
+      alive = false;
+      unsub();
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+    };
+  }, [data?.run, linkedExecutionId, runId]);
+
+  async function handleInlineResolve(
+    payload: Record<string, unknown>,
+    decision?: "approved" | "rejected" | "answered",
+  ) {
+    if (!inlineWait) return;
+    const reqRunId = runId;
+    const runGen = inlineRunGenRef.current;
+    const wid = inlineWait.wait.wait_id;
+    setInlineSubmittingWaitId(wid);
+    setError(null);
+    setInlineNotice(null);
+    try {
+      const res = await resolveWait(wid, { decision, response: payload, resume: true });
+      if (
+        activeRunIdRef.current !== reqRunId ||
+        inlineRunGenRef.current !== runGen ||
+        inlineWaitRef.current?.wait.wait_id !== wid
+      ) {
+        return;
+      }
+      inlineWaitReqSeqRef.current += 1;
+      setInlineWait((prev) =>
+        prev && prev.wait.wait_id === wid
+          ? { ...prev, wait: mergeResolvedWait(prev.wait, res.wait), execution: res.execution ?? prev.execution }
+          : prev,
+      );
+      setInlineReceipt(receiptFromWait(res.wait));
+      setInlineNotice(
+        `Resolved ${res.wait.wait_id} (${res.wait.status})${res.resumed ? " — execution queued to resume." : "."}`,
+      );
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      if (
+        activeRunIdRef.current !== reqRunId ||
+        inlineRunGenRef.current !== runGen ||
+        inlineWaitRef.current?.wait.wait_id !== wid
+      ) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        inlineWaitReqSeqRef.current += 1;
+        setInlineReceipt(parseConflictReceipt(err.detail, err.message));
+        return;
+      }
+      setError(err instanceof Error ? err.message : "Failed to resolve wait.");
+    } finally {
+      setInlineSubmittingWaitId((cur) => (cur === wid ? null : cur));
+    }
+  }
+
+  async function handleInlineCancelWait() {
+    if (!inlineWait) return;
+    const reqRunId = runId;
+    const runGen = inlineRunGenRef.current;
+    const wid = inlineWait.wait.wait_id;
+    setInlineSubmittingWaitId(wid);
+    setError(null);
+    try {
+      const res = await resolveWait(wid, { decision: "cancelled", resume: false });
+      if (
+        activeRunIdRef.current !== reqRunId ||
+        inlineRunGenRef.current !== runGen ||
+        inlineWaitRef.current?.wait.wait_id !== wid
+      ) {
+        return;
+      }
+      inlineWaitReqSeqRef.current += 1;
+      setInlineWait((prev) =>
+        prev && prev.wait.wait_id === wid
+          ? { ...prev, wait: mergeResolvedWait(prev.wait, res.wait), execution: res.execution ?? prev.execution }
+          : prev,
+      );
+      setInlineReceipt(receiptFromWait(res.wait));
+      setInlineNotice(`Cancelled wait ${res.wait.wait_id}.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      if (
+        activeRunIdRef.current !== reqRunId ||
+        inlineRunGenRef.current !== runGen ||
+        inlineWaitRef.current?.wait.wait_id !== wid
+      ) {
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        inlineWaitReqSeqRef.current += 1;
+        setInlineReceipt(parseConflictReceipt(err.detail, err.message));
+        return;
+      }
+      handleApiError(err);
+    } finally {
+      setInlineSubmittingWaitId((cur) => (cur === wid ? null : cur));
+    }
+  }
+
+  async function handleInlineSteer() {
+    if (!inlineWait || !inlineSteerDraft.trim()) return;
+    const reqRunId = runId;
+    const runGen = inlineRunGenRef.current;
+    const eid = inlineWait.wait.execution_id;
+    const text = inlineSteerDraft.trim();
+    setInlineSteeringExecId(eid);
+    setError(null);
+    try {
+      const res = await postExecutionSteer(eid, text);
+      if (
+        activeRunIdRef.current !== reqRunId ||
+        inlineRunGenRef.current !== runGen ||
+        inlineWaitRef.current?.wait.execution_id !== eid
+      ) {
+        return;
+      }
+      inlineWaitReqSeqRef.current += 1;
+      setInlineSteerDraft("");
+      setInlineSteers((prev) => [...prev, res.steer]);
+      setInlineNotice(`Queued steering message #${res.steer.seq}.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      if (
+        activeRunIdRef.current !== reqRunId ||
+        inlineRunGenRef.current !== runGen ||
+        inlineWaitRef.current?.wait.execution_id !== eid
+      ) {
+        return;
+      }
+      handleApiError(err);
+    } finally {
+      setInlineSteeringExecId((cur) => (cur === eid ? null : cur));
+    }
+  }
 
   async function handlePrepareRerun() {
     const reqRunId = runId;
@@ -361,7 +626,9 @@ export function EvidenceWorkspace({
                   className={`rounded px-2 py-0.5 font-medium ${
                     run.status === "completed"
                       ? "bg-emerald-950/80 text-emerald-300"
-                      : "bg-rose-950/80 text-rose-300"
+                      : run.status === "paused" || run.status === "waiting_human"
+                        ? "bg-amber-950/80 text-amber-300"
+                        : "bg-rose-950/80 text-rose-300"
                   }`}
                 >
                   {run.status}
@@ -460,6 +727,76 @@ export function EvidenceWorkspace({
               </button>
             </div>
           </div>
+
+          {inlineWait && (
+            <section className="space-y-3 rounded-xl border border-amber-700/70 bg-slate-900 p-5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-amber-300">Action Required</span>
+                  <span className="font-mono text-white">{inlineWait.wait.wait_id}</span>
+                  <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                    {inlineWait.wait.kind}
+                  </span>
+                  <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${waitStatusBadgeClass(inlineWait.wait.status)}`}>
+                    {inlineWait.wait.status}
+                  </span>
+                </div>
+                <a
+                  href={waitPath(inlineWait.wait.wait_id)}
+                  onClick={(e) => {
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                      e.preventDefault();
+                      onNavigate(waitPath(inlineWait.wait.wait_id));
+                    }
+                  }}
+                  className="text-indigo-300 hover:underline"
+                >
+                  Open in Approvals &amp; Forms &rarr;
+                </a>
+              </div>
+              {inlineNotice && (
+                <div className="rounded-lg border border-emerald-800 bg-emerald-950/60 px-3 py-2 text-emerald-200">
+                  {inlineNotice}
+                </div>
+              )}
+              <UiDocRenderer
+                draftKey={inlineWait.wait.wait_id}
+                surface="inline"
+                ast={inlineWait.wait.ui_doc_ast}
+                uiDocText={inlineWait.wait.ui_doc}
+                schema={inlineWait.wait.response_schema}
+                context={inlineWait.wait.context}
+                runId={inlineWait.wait.run_id ?? run.run_id}
+                promptText={inlineWait.wait.prompt_text}
+                waitKind={inlineWait.wait.kind}
+                bodiesRedacted={inlineWait.wait.bodies_redacted}
+                submitting={inlineSubmitting}
+                settledReceipt={inlineReceipt}
+                onSubmit={handleInlineResolve}
+                onCancelWait={inlineWait.wait.status === "active" ? handleInlineCancelWait : undefined}
+                onAuthExpired={onAuthExpired}
+              />
+              {inlineWait.execution && !["completed", "failed", "cancelled"].includes(inlineWait.execution.status) && (
+                <div className="flex flex-wrap items-center gap-2 border-t border-slate-800 pt-3">
+                  <input
+                    type="text"
+                    value={inlineSteerDraft}
+                    onChange={(e) => setInlineSteerDraft(e.target.value)}
+                    placeholder={`Queue steering note (${inlineSteers.length} pending)...`}
+                    className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={inlineSteering || !inlineSteerDraft.trim()}
+                    onClick={() => void handleInlineSteer()}
+                    className="rounded-lg border border-indigo-600 px-3 py-1.5 text-xs text-indigo-200 hover:bg-indigo-950 disabled:opacity-50"
+                  >
+                    {inlineSteering ? "Sending..." : "Steer"}
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
 
           {showRunStream && (
             <LiveFeedPanel

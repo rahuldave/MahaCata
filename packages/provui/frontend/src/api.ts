@@ -40,6 +40,7 @@ import type {
   ExperimentsListResponse,
   ExecutionDetailResponse,
   ExecutionRecord,
+  ExecutionResumeResponse,
   ExecutionsListResponse,
   ImageDetailResponse,
   ImagesListResponse,
@@ -71,38 +72,87 @@ import type {
   ScopedAssetReadResponse,
   ScopedAssetSaveResponse,
   SessionResponse,
+  SteerListResponse,
+  SteerPostResponse,
   SystemHealth,
+  WaitDetailResponse,
+  WaitResolveResponse,
+  WaitSseEvent,
+  WaitsListResponse,
 } from "./types";
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly detail?: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, detail?: unknown) {
     super(message);
     this.status = status;
+    this.detail = detail;
   }
+}
+
+export function formatErrorDetail(rawDetail: unknown, fallback: string): string {
+  if (typeof rawDetail === "string" && rawDetail.trim()) {
+    return rawDetail;
+  }
+  if (Array.isArray(rawDetail) && rawDetail.length > 0) {
+    const msgs = rawDetail
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          const loc = Array.isArray(rec.loc) ? rec.loc.join(".") : "";
+          const msg = typeof rec.msg === "string" ? rec.msg : typeof rec.message === "string" ? rec.message : "";
+          if (loc && msg) return `${loc}: ${msg}`;
+          if (msg) return msg;
+        }
+        try {
+          return JSON.stringify(item);
+        } catch {
+          return "";
+        }
+      })
+      .filter(Boolean);
+    if (msgs.length > 0) return msgs.join("; ");
+  }
+  if (rawDetail && typeof rawDetail === "object" && !Array.isArray(rawDetail)) {
+    const rec = rawDetail as Record<string, unknown>;
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      return rec.message;
+    }
+    try {
+      return JSON.stringify(rawDetail);
+    } catch {
+      return fallback;
+    }
+  }
+  return fallback;
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     credentials: "include",
+    ...init,
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
     },
-    ...init,
   });
   if (!res.ok) {
-    let detail = res.statusText || `HTTP ${res.status}`;
+    const fallback = res.statusText || `HTTP ${res.status}`;
+    let message = fallback;
+    let rawDetail: unknown;
     try {
-      const body = (await res.json()) as { detail?: string };
-      if (body.detail) {
-        detail = body.detail;
+      const body = (await res.json()) as { detail?: unknown };
+      if (body && "detail" in body && body.detail !== undefined) {
+        rawDetail = body.detail;
+        message = formatErrorDetail(body.detail, fallback);
       }
     } catch {
       // Keep HTTP status detail when response body is not JSON.
     }
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, message, rawDetail);
   }
   return (await res.json()) as T;
 }
@@ -836,6 +886,8 @@ export function upsertProjectApp(payload: {
   surfaces?: string[];
   entrypoints?: string[];
   status?: string;
+  input_schema?: Record<string, unknown> | null;
+  ui_doc?: string | null;
 }): Promise<{ app: ProjectAppRecord; grant_id: string }> {
   return requestJson<{ app: ProjectAppRecord; grant_id: string }>("/api/v1/projects/apps", {
     method: "POST",
@@ -920,6 +972,210 @@ export function fetchJudgeProgression(experiment?: string): Promise<JudgeProgres
   return requestJson<JudgeProgressionResponse>(`/api/v1/evals/judges/progression${qs}`);
 }
 
+export function fetchWaits(params?: {
+  status?: string;
+  execution_id?: string;
+  session_id?: string;
+  kind?: string;
+  required_role?: string;
+  limit?: number;
+}): Promise<WaitsListResponse> {
+  const qs = new URLSearchParams();
+  if (params?.status) qs.set("status", params.status);
+  if (params?.execution_id) qs.set("execution_id", params.execution_id);
+  if (params?.session_id) qs.set("session_id", params.session_id);
+  if (params?.kind) qs.set("kind", params.kind);
+  if (params?.required_role) qs.set("required_role", params.required_role);
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<WaitsListResponse>(`/api/v1/waits${suffix}`);
+}
+
+export function fetchWaitDetail(waitId: string): Promise<WaitDetailResponse> {
+  return requestJson<WaitDetailResponse>(`/api/v1/waits/${encodeURIComponent(waitId)}`);
+}
+
+export function resolveWait(
+  waitId: string,
+  payload: {
+    decision?: "approved" | "rejected" | "answered" | "cancelled";
+    response?: unknown;
+    resume?: boolean;
+  },
+): Promise<WaitResolveResponse> {
+  return requestJson<WaitResolveResponse>(`/api/v1/waits/${encodeURIComponent(waitId)}/resolve`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchExecutionSteer(executionId: string): Promise<SteerListResponse> {
+  return requestJson<SteerListResponse>(`/api/v1/executions/${encodeURIComponent(executionId)}/steer`);
+}
+
+export function postExecutionSteer(
+  executionId: string,
+  bodyText: string,
+  opts?: { idempotencyKey?: string; clientSteerId?: string },
+): Promise<SteerPostResponse> {
+  const headers: Record<string, string> = {};
+  if (opts?.idempotencyKey) {
+    headers["Idempotency-Key"] = opts.idempotencyKey;
+  }
+  const body: Record<string, unknown> = { body_text: bodyText };
+  if (opts?.clientSteerId) {
+    body.client_steer_id = opts.clientSteerId;
+  }
+  return requestJson<SteerPostResponse>(`/api/v1/executions/${encodeURIComponent(executionId)}/steer`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+}
+
+export function resumeExecution(executionId: string): Promise<ExecutionResumeResponse> {
+  return requestJson<ExecutionResumeResponse>(`/api/v1/executions/${encodeURIComponent(executionId)}/resume`, {
+    method: "POST",
+  });
+}
+
+export async function streamWaitEvents(
+  callbacks: {
+    onEvent: (event: WaitSseEvent) => void;
+    onDone?: () => void;
+    onError?: (err: Error) => void;
+  },
+  options?: {
+    after?: number;
+    lastEventId?: number;
+    executionId?: string;
+    once?: boolean;
+    signal?: AbortSignal;
+  },
+): Promise<void> {
+  const qs = new URLSearchParams();
+  if (options?.after !== undefined && options.after > 0) {
+    qs.set("after", String(options.after));
+  }
+  if (options?.executionId) {
+    qs.set("execution_id", options.executionId);
+  }
+  if (options?.once) {
+    qs.set("once", "true");
+  }
+  const url = qs.toString() ? `/api/v1/waits/events?${qs.toString()}` : "/api/v1/waits/events";
+  const headers: Record<string, string> = { Accept: "text/event-stream" };
+  if (options?.lastEventId !== undefined && options.lastEventId > 0) {
+    headers["Last-Event-ID"] = String(options.lastEventId);
+  }
+  try {
+    const response = await fetch(url, {
+      credentials: "include",
+      headers,
+      signal: options?.signal,
+    });
+    if (!response.ok) {
+      const fallback = response.statusText || "Wait event stream failed";
+      let message = fallback;
+      let rawDetail: unknown;
+      try {
+        const body = (await response.json()) as { detail?: unknown };
+        if (body && "detail" in body && body.detail !== undefined) {
+          rawDetail = body.detail;
+          message = formatErrorDetail(body.detail, fallback);
+        }
+      } catch {
+        // non-JSON error
+      }
+      throw new ApiError(response.status, message, rawDetail);
+    }
+    if (!response.body) {
+      callbacks.onDone?.();
+      return;
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    const emitBlock = (block: string) => {
+      let eventId: number | null = null;
+      let eventName: string | null = null;
+      const dataLines: string[] = [];
+      for (const rawLine of block.split("\n")) {
+        if (!rawLine || rawLine.startsWith(":")) continue;
+        if (rawLine.startsWith("id:")) {
+          const rawId = rawLine.slice(3).trim();
+          if (/^\d+$/.test(rawId)) {
+            const parsedId = Number(rawId);
+            if (Number.isSafeInteger(parsedId)) {
+              eventId = parsedId;
+            }
+          }
+        } else if (rawLine.startsWith("event:")) {
+          eventName = rawLine.slice(6).trim() || null;
+        } else if (rawLine.startsWith("data:")) {
+          dataLines.push(rawLine.startsWith("data: ") ? rawLine.slice(6) : rawLine.slice(5));
+        }
+      }
+      if (dataLines.length === 0) return;
+      try {
+        const raw = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+        const payload =
+          raw.payload && typeof raw.payload === "object" && !Array.isArray(raw.payload)
+            ? (raw.payload as Record<string, unknown>)
+            : {};
+        const evType =
+          eventName ||
+          (typeof raw.event_type === "string" && raw.event_type) ||
+          (typeof raw.type === "string" && raw.type) ||
+          "event";
+        const seqVal =
+          typeof raw.seq === "number" && Number.isSafeInteger(raw.seq) && raw.seq >= 0 ? raw.seq : eventId;
+        callbacks.onEvent({
+          seq: seqVal,
+          event_type: evType,
+          wait_id: typeof raw.wait_id === "string" ? raw.wait_id : undefined,
+          execution_id: typeof raw.execution_id === "string" ? raw.execution_id : undefined,
+          created_at: typeof raw.created_at === "string" ? raw.created_at : undefined,
+          payload,
+          raw,
+        });
+      } catch {
+        // ignore malformed frame
+      }
+    };
+
+    const drainFrames = (flushTrailing: boolean) => {
+      let sepIdx = buffer.indexOf("\n\n");
+      while (sepIdx >= 0) {
+        const block = buffer.slice(0, sepIdx);
+        buffer = buffer.slice(sepIdx + 2);
+        emitBlock(block);
+        sepIdx = buffer.indexOf("\n\n");
+      }
+      if (flushTrailing && buffer.trim()) {
+        emitBlock(buffer);
+        buffer = "";
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        drainFrames(true);
+        break;
+      }
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+      drainFrames(false);
+    }
+    callbacks.onDone?.();
+  } catch (err) {
+    if (options?.signal?.aborted) return;
+    callbacks.onError?.(err instanceof Error ? err : new Error("Wait SSE stream error"));
+  }
+}
+
 export async function streamSse(
   url: string,
   callbacks: {
@@ -989,11 +1245,11 @@ export async function streamSse(
     while (true) {
       const { value, done } = await reader.read();
       if (done) {
-        buffer += decoder.decode().replace(/\r\n/g, "\n");
+        buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
         drainFrames(true);
         break;
       }
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
       drainFrames(false);
     }
     callbacks.onDone?.();

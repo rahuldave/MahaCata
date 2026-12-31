@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ApiError,
+  createRun,
   deleteProjectApp,
   fetchProjectApps,
   fetchProjects,
@@ -10,6 +11,8 @@ import {
 import type { ProjectAppRecord, ProjectAppShowResponse, ProjectRecord } from "../types";
 import { appUriToPath, expUriToPath, profileUriToPath, runPath, userAppUriToPath } from "../urlState";
 import { HelpTip } from "./HelpTip";
+import { LiveFeedPanel } from "./LiveFeedPanel";
+import { UiDocRenderer } from "./UiDocRenderer";
 
 interface AppsViewProps {
   appUri: string | null;
@@ -18,6 +21,7 @@ interface AppsViewProps {
   initialStatus: string;
   initialSurface: string;
   defaultOrg: string;
+  defaultActor?: string;
   searchQuery: string;
   onNavigate: (path: string, opts?: { replace?: boolean }) => void;
   onAuthExpired: () => void;
@@ -54,6 +58,7 @@ export function AppsView({
   initialStatus,
   initialSurface,
   defaultOrg,
+  defaultActor = "",
   searchQuery,
   onNavigate,
   onAuthExpired,
@@ -86,7 +91,17 @@ export function AppsView({
   const [formSurfaces, setFormSurfaces] = useState("react_app, api");
   const [formEntrypoints, setFormEntrypoints] = useState("POST /api/v1/runs");
   const [formStatus, setFormStatus] = useState("draft");
+  const [formInputSchema, setFormInputSchema] = useState("");
+  const [formUiDoc, setFormUiDoc] = useState("");
   const [saving, setSaving] = useState(false);
+
+  // App start-form launch state
+  const [launchModel, setLaunchModel] = useState("gpt-4o-mini");
+  const [launchBackend, setLaunchBackend] = useState("litellm");
+  const [launchMockResponse, setLaunchMockResponse] = useState("");
+  const [launching, setLaunching] = useState(false);
+  const [launchedExecId, setLaunchedExecId] = useState<string | null>(null);
+  const [showLaunchOpts, setShowLaunchOpts] = useState(false);
   const listSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
 
@@ -157,6 +172,10 @@ export function AppsView({
       setFormSurfaces(res.app.surfaces.join(", "));
       setFormEntrypoints(res.app.entrypoints.join("\n"));
       setFormStatus(res.app.status);
+      setFormInputSchema(res.app.input_schema ? JSON.stringify(res.app.input_schema, null, 2) : "");
+      setFormUiDoc(res.app.ui_doc ?? "");
+      setLaunchedExecId(null);
+      setLaunching(false);
     } catch (err) {
       if (detailSeqRef.current !== seq) return;
       setDetail(null);
@@ -182,6 +201,8 @@ export function AppsView({
     setFormSurfaces("react_app, api");
     setFormEntrypoints("POST /api/v1/runs");
     setFormStatus("draft");
+    setFormInputSchema("");
+    setFormUiDoc("");
   }, [defaultOrg]);
 
   useEffect(() => {
@@ -206,6 +227,14 @@ export function AppsView({
     try {
       const targetAppUri = isCreate ? formAppUri.trim() : (appUri ?? formAppUri.trim());
       const derivedProj = deriveProjectFromAppUri(targetAppUri);
+      let parsedInputSchema: Record<string, unknown> | null = null;
+      if (formInputSchema.trim()) {
+        const parsed = JSON.parse(formInputSchema) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new Error("Input schema must be a JSON object.");
+        }
+        parsedInputSchema = parsed as Record<string, unknown>;
+      }
       const res = await upsertProjectApp({
         app_uri: targetAppUri,
         project_uri: derivedProj ?? formProjectUri.trim(),
@@ -232,6 +261,8 @@ export function AppsView({
           .map((s) => s.trim())
           .filter(Boolean),
         status: formStatus,
+        input_schema: parsedInputSchema,
+        ui_doc: formUiDoc.trim() ? formUiDoc : null,
       });
       setNotice(`Saved app ${res.app.app_uri}`);
       setShowForm(false);
@@ -266,6 +297,8 @@ export function AppsView({
         surfaces: detail.app.surfaces,
         entrypoints: detail.app.entrypoints,
         status: detail.app.status,
+        input_schema: detail.app.input_schema ?? null,
+        ui_doc: detail.app.ui_doc ?? null,
       });
       setNotice(`Updated profile pin to ${latestPin}`);
       await loadDetail();
@@ -273,6 +306,61 @@ export function AppsView({
       handleApiError(err);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleLaunchFromForm = async (formValues: Record<string, unknown>) => {
+    if (!detail) return;
+    const app = detail.app;
+    const reqSeq = detailSeqRef.current;
+    setLaunching(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const cleanUri = app.app_uri.split("?", 1)[0].replace(/^app:\/\//, "");
+      const [uriOrg, uriDomain, uriEnv] = cleanUri.split("/");
+      const resolvedSurface =
+        Array.isArray(app.surfaces) && app.surfaces.length > 0
+          ? app.surfaces.includes("web")
+            ? "web"
+            : app.surfaces[0]
+          : "web";
+      const res = await createRun({
+        run: {
+          org: uriOrg || defaultOrg,
+          domain: uriDomain || "default",
+          env: uriEnv || "dev",
+          actor: defaultActor || app.owner || "user",
+        },
+        agent: {
+          name: app.name,
+          backend: launchBackend.trim() || "litellm",
+          model: launchModel.trim() || "gpt-4o-mini",
+          prompt: JSON.stringify(formValues),
+          stream: true,
+        },
+        project: app.project_uri,
+        app: app.app_uri,
+        experiment: app.default_experiment ?? null,
+        profile_pin: app.profile_pin ?? null,
+        surface: resolvedSurface,
+        mock_response: launchMockResponse.trim() || null,
+        live_level: "usage",
+      });
+      if (detailSeqRef.current !== reqSeq) return;
+      if (res.execution_id) {
+        setLaunchedExecId(res.execution_id);
+        setNotice(`Started run execution ${res.execution_id} from ${app.name} start form.`);
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      if (detailSeqRef.current !== reqSeq) return;
+      handleApiError(err);
+    } finally {
+      if (detailSeqRef.current === reqSeq) setLaunching(false);
     }
   };
 
@@ -425,6 +513,26 @@ export function AppsView({
             className="w-full rounded border border-slate-700 bg-slate-950 p-2 font-mono text-white"
           />
         </label>
+        <label className="space-y-1 sm:col-span-2">
+          <span className="text-slate-400">Start Form Input Schema (optional JSON Schema object)</span>
+          <textarea
+            rows={4}
+            value={formInputSchema}
+            onChange={(e) => setFormInputSchema(e.target.value)}
+            placeholder='{"type":"object","properties":{"question":{"type":"string","title":"Question"}},"required":["question"]}'
+            className="w-full rounded border border-slate-700 bg-slate-950 p-2 font-mono text-white placeholder-slate-600"
+          />
+        </label>
+        <label className="space-y-1 sm:col-span-2">
+          <span className="text-slate-400">Start Form UI Document (optional declarative ui_doc Markdown)</span>
+          <textarea
+            rows={4}
+            value={formUiDoc}
+            onChange={(e) => setFormUiDoc(e.target.value)}
+            placeholder={'## Ask the assistant\n\n<Field name="question" multiline />'}
+            className="w-full rounded border border-slate-700 bg-slate-950 p-2 font-mono text-white placeholder-slate-600"
+          />
+        </label>
       </div>
       <div className="flex justify-end gap-2">
         <button
@@ -543,7 +651,84 @@ export function AppsView({
         {loading && !detail && <p className="text-sm text-slate-400">Loading app details...</p>}
 
         {detail && app && activeTab === "overview" && (
-          <div className="grid gap-4 md:grid-cols-2 text-xs">
+          <div className="space-y-4">
+            {(app.input_schema || app.ui_doc || app.ui_doc_ast) && (
+              <section className="space-y-3 rounded-xl border border-indigo-800/70 bg-slate-900 p-5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-white">App Start Form</h2>
+                    <p className="text-[11px] text-slate-400">
+                      Schema-driven launch form declared on <span className="font-mono">{app.app_uri}</span>.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowLaunchOpts((v) => !v)}
+                    className="rounded border border-slate-700 px-2.5 py-1 text-[11px] text-slate-300 hover:border-slate-500"
+                  >
+                    {showLaunchOpts ? "Hide Runtime Options" : "Runtime Options"}
+                  </button>
+                </div>
+
+                {showLaunchOpts && (
+                  <div className="grid gap-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3 sm:grid-cols-3">
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-slate-400">Backend</span>
+                      <input
+                        type="text"
+                        value={launchBackend}
+                        onChange={(e) => setLaunchBackend(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-slate-400">Model</span>
+                      <input
+                        type="text"
+                        value={launchModel}
+                        onChange={(e) => setLaunchModel(e.target.value)}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-white"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="text-[11px] text-slate-400">Optional Mock Response</span>
+                      <input
+                        type="text"
+                        value={launchMockResponse}
+                        onChange={(e) => setLaunchMockResponse(e.target.value)}
+                        placeholder="Offline test reply..."
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-white"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                <UiDocRenderer
+                  draftKey={`app-start:${app.app_uri}`}
+                  surface="app_start"
+                  ast={app.ui_doc_ast}
+                  uiDocText={app.ui_doc}
+                  schema={app.input_schema}
+                  submitting={launching}
+                  submitLabel="Launch App Run"
+                  onSubmit={handleLaunchFromForm}
+                  onAuthExpired={onAuthExpired}
+                />
+
+                {launchedExecId && (
+                  <LiveFeedPanel
+                    title={`Execution ${launchedExecId}`}
+                    streamUrl={`/api/v1/executions/${encodeURIComponent(launchedExecId)}/events?level=usage`}
+                    jobId={launchedExecId}
+                    onNavigate={onNavigate}
+                    onAuthExpired={onAuthExpired}
+                    onClose={() => setLaunchedExecId(null)}
+                  />
+                )}
+              </section>
+            )}
+
+            <div className="grid gap-4 md:grid-cols-2 text-xs">
             <section className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-2">
               <h2 className="text-sm font-semibold text-white">
                 App Metadata
@@ -641,6 +826,7 @@ export function AppsView({
                 )}
               </div>
             </section>
+            </div>
           </div>
         )}
 

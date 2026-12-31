@@ -93,6 +93,7 @@ def _sanitize_run_row(row: dict[str, Any]) -> dict[str, Any]:
         "parent_run": row.get("parent_run"),
         "session_id": row.get("session_id"),
         "surface": row.get("surface"),
+        "execution_id": row.get("execution_id"),
         "started_at": row.get("started_at"),
         "ended_at": row.get("ended_at"),
         "pinned_bundle": row.get("pinned_bundle"),

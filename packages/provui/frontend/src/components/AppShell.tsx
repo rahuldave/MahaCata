@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   fetchDashboard,
@@ -7,6 +7,8 @@ import {
   fetchProjects,
   fetchRuns,
   fetchSystemHealth,
+  fetchWaits,
+  streamWaitEvents,
 } from "../api";
 import {
   PLATFORM_SECTIONS,
@@ -23,6 +25,7 @@ import {
   type SystemHealth,
 } from "../types";
 import { buildBreadcrumbs, type RouteState } from "../urlState";
+import { waitEventsBus } from "../waitEventsBus";
 import { AgentsView } from "./AgentsView";
 import { AppsView } from "./AppsView";
 import { Breadcrumbs } from "./Breadcrumbs";
@@ -36,6 +39,7 @@ import { ProfilesView } from "./ProfilesView";
 import { ProjectsView } from "./ProjectsView";
 import { RunsView } from "./RunsView";
 import { SystemsView } from "./SystemsView";
+import { WaitsView } from "./WaitsView";
 
 interface AppShellProps {
   session: SessionResponse;
@@ -62,7 +66,93 @@ export function AppShell({
   const [appsSummary, setAppsSummary] = useState<ProjectAppsListResponse | null>(null);
   const [expsSummary, setExpsSummary] = useState<ExperimentsListResponse | null>(null);
   const [runsSummary, setRunsSummary] = useState<RunsListResponse | null>(null);
+  const [activeWaitsCount, setActiveWaitsCount] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
+  const waitBadgeSeqRef = useRef<number>(0);
+  const countReqSeqRef = useRef<number>(0);
+
+  const refreshActiveWaitsCount = useCallback(() => {
+    const reqSeq = ++countReqSeqRef.current;
+    fetchWaits({ status: "active", limit: 100 })
+      .then((res) => {
+        if (countReqSeqRef.current === reqSeq) setActiveWaitsCount(res.waits.length);
+      })
+      .catch(() => {
+        // Executions/waits store may be unconfigured or restricted.
+      });
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let retryTimer: number | null = null;
+    let countDebounceTimer: number | null = null;
+    let controller = new AbortController();
+    refreshActiveWaitsCount();
+
+    const scheduleCountRefresh = () => {
+      if (!active) return;
+      if (countDebounceTimer !== null) window.clearTimeout(countDebounceTimer);
+      countDebounceTimer = window.setTimeout(() => {
+        countDebounceTimer = null;
+        if (active) refreshActiveWaitsCount();
+      }, 150);
+    };
+
+    const connect = () => {
+      if (!active) return;
+      controller = new AbortController();
+      waitEventsBus.setConnected(true);
+      void streamWaitEvents(
+        {
+          onEvent: (ev) => {
+            if (!active) return;
+            if (typeof ev.seq === "number" && ev.seq > waitBadgeSeqRef.current) {
+              waitBadgeSeqRef.current = ev.seq;
+            }
+            waitEventsBus.publish(ev);
+            if (
+              ev.event_type === "wait_opened" ||
+              ev.event_type === "wait_resolved" ||
+              ev.event_type === "wait_expired" ||
+              ev.event_type === "resync"
+            ) {
+              scheduleCountRefresh();
+            }
+          },
+          onDone: () => {
+            if (!active) return;
+            waitEventsBus.setConnected(false);
+            retryTimer = window.setTimeout(connect, 3000);
+          },
+          onError: (err) => {
+            if (!active) return;
+            waitEventsBus.setConnected(false);
+            if (err instanceof ApiError && err.status === 401) {
+              onAuthExpired();
+              return;
+            }
+            if (err instanceof ApiError && (err.status === 403 || err.status === 404 || err.status === 503)) {
+              return;
+            }
+            retryTimer = window.setTimeout(connect, 5000);
+          },
+        },
+        {
+          lastEventId: waitBadgeSeqRef.current > 0 ? waitBadgeSeqRef.current : undefined,
+          signal: controller.signal,
+        },
+      );
+    };
+
+    connect();
+    return () => {
+      active = false;
+      waitEventsBus.setConnected(false);
+      controller.abort();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (countDebounceTimer !== null) window.clearTimeout(countDebounceTimer);
+    };
+  }, [refreshActiveWaitsCount, onAuthExpired]);
 
   useEffect(() => {
     let active = true;
@@ -174,6 +264,14 @@ export function AppShell({
                     }`}
                   >
                     <span>{item.label}</span>
+                    {item.id === "waits" && activeWaitsCount > 0 && (
+                      <span
+                        aria-label={`${activeWaitsCount} active waits`}
+                        className="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300 ring-1 ring-amber-500/40"
+                      >
+                        {activeWaitsCount}
+                      </span>
+                    )}
                   </button>
                 </li>
               );
@@ -199,6 +297,14 @@ export function AppShell({
                       }`}
                     >
                       <span>{item.label}</span>
+                    {item.id === "waits" && activeWaitsCount > 0 && (
+                      <span
+                        aria-label={`${activeWaitsCount} active waits`}
+                        className="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300 ring-1 ring-amber-500/40"
+                      >
+                        {activeWaitsCount}
+                      </span>
+                    )}
                     </button>
                   </li>
                 );
@@ -223,6 +329,14 @@ export function AppShell({
                       }`}
                     >
                       <span>{item.label}</span>
+                    {item.id === "waits" && activeWaitsCount > 0 && (
+                      <span
+                        aria-label={`${activeWaitsCount} active waits`}
+                        className="rounded-full bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-amber-300 ring-1 ring-amber-500/40"
+                      >
+                        {activeWaitsCount}
+                      </span>
+                    )}
                     </button>
                   </li>
                 );
@@ -277,6 +391,25 @@ export function AppShell({
               </div>
 
               <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onNavigate("/waits")}
+                  onKeyDown={(e) => e.key === "Enter" && onNavigate("/waits")}
+                  className="cursor-pointer rounded-xl border border-slate-800 bg-slate-900 p-5 text-left transition hover:border-amber-500/70"
+                >
+                  <p className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Approvals &amp; Forms
+                    <HelpTip
+                      title="HITL Approvals & Forms"
+                      body="Pending human-in-the-loop approvals, clarifications, and structured forms paused across agent and workflow executions."
+                      docPath="provui.html"
+                    />
+                  </p>
+                  <p className="mt-2 text-2xl font-semibold text-amber-300">{activeWaitsCount}</p>
+                  <p className="mt-1 text-xs text-amber-400">Review active waits &amp; forms &rarr;</p>
+                </div>
+
                 <div
                   role="button"
                   tabIndex={0}
@@ -449,6 +582,20 @@ export function AppShell({
             </section>
           )}
 
+          {route.section === "waits" && (
+            <WaitsView
+              waitId={route.waitId}
+              initialStatus={route.waitStatus}
+              initialKind={route.waitKind}
+              initialRole={route.waitRole}
+              initialExecutionId={route.waitExecutionId}
+              searchQuery={route.q}
+              onNavigate={onNavigate}
+              onAuthExpired={onAuthExpired}
+              onActiveCountChange={setActiveWaitsCount}
+            />
+          )}
+
           {route.section === "projects" && (
             <ProjectsView
               appUri={route.appUri}
@@ -471,6 +618,7 @@ export function AppShell({
               initialStatus={route.userAppStatus}
               initialSurface={route.userAppSurface}
               defaultOrg={session.principal.org}
+              defaultActor={session.principal.actor}
               searchQuery={route.q}
               onNavigate={onNavigate}
               onAuthExpired={onAuthExpired}
