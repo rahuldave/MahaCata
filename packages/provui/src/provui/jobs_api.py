@@ -630,6 +630,7 @@ async def _tail_execution_sse(
     *,
     after: int,
     level: str | None = None,
+    once: bool = False,
 ) -> AsyncIterator[str]:
     """Stream NDJSON execution events as SSE frames, emitting a waiting_human or paused frame before closing."""
     last_n = after
@@ -725,6 +726,8 @@ async def _tail_execution_sse(
                     if arts:
                         synth["artifacts"] = arts
             yield _sse_frame(synth)
+            return
+        if once:
             return
         now = time.monotonic()
         if now - last_emit >= keepalive_interval:
@@ -974,6 +977,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
         request: Request,
         after: int = Query(default=0, ge=0),
         level: str = Query(default="usage"),
+        once: bool = Query(default=False),
         last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
         principal: Principal = Depends(current_principal),
     ) -> StreamingResponse:
@@ -1002,7 +1006,7 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                 raise AccessForbiddenError(b_denied)
         start_after = _parse_last_event_id(last_event_id, after)
         return StreamingResponse(
-            _tail_execution_sse(request, sup, safe_id, after=start_after, level=level),
+            _tail_execution_sse(request, sup, safe_id, after=start_after, level=level, once=once),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

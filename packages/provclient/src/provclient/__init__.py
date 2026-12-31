@@ -7,13 +7,24 @@ HTTP and Server-Sent Events.
 """
 
 from .client import AsyncPlatformClient, PlatformClient
-from .errors import AuthError, ExecutionError, NotFoundError, PolicyDeniedError, ProvclientError
-from .types import AppSummary, ExecutionSubmission, RunCompletion, StreamEvent, VerificationResult
+from .errors import AuthError, ConflictError, ExecutionError, NotFoundError, PolicyDeniedError, ProvclientError
+from .types import (
+    AppSummary,
+    ExecutionSubmission,
+    RunCompletion,
+    SteerRecord,
+    StreamEvent,
+    VerificationResult,
+    WaitDetail,
+    WaitResolution,
+    WaitSummary,
+)
 
 __all__ = [
     "AppSummary",
     "AsyncPlatformClient",
     "AuthError",
+    "ConflictError",
     "ExecutionError",
     "ExecutionSubmission",
     "NotFoundError",
@@ -21,6 +32,10 @@ __all__ = [
     "PolicyDeniedError",
     "ProvclientError",
     "RunCompletion",
+    "SteerRecord",
     "StreamEvent",
     "VerificationResult",
+    "WaitDetail",
+    "WaitResolution",
+    "WaitSummary",
 ]

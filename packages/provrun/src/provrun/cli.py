@@ -5,6 +5,9 @@
 - `provr lint SWEEPFILE` validates a sweep file's YAML, DAG and optional catalog references.
 - `provr dag SWEEPFILE` renders a sweep's question dependency graph as Mermaid, text or JSON.
 - `provr rerun-spec RUN` reconstructs a runnable `run.yaml` from a recorded run.
+- `provr waits list|show|answer` inspects and resolves HITL waits locally or against a `provui` server.
+- `provr steer EXEC_ID [MESSAGE]` lists or enqueues durable steering messages for an execution.
+- `provr attach EXEC_ID` tails semantic execution events and live wait notices.
 - `provr model list|show|write` inspects and publishes cataloged `model://` manifests.
 - `provr agent list|show|write` inspects and publishes cataloged `agent://` manifests.
 - `provr images list|show|register|import|refresh|uri` manages cataloged `image://` container manifests.
@@ -1929,6 +1932,20 @@ def cmd_verify(args) -> int:
     return verify_command(args, "provr")
 
 
+class _ExplicitRunsAction(argparse.Action):
+    """Store a Path for --runs and mark that --runs was explicitly supplied on the CLI."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, Path(values))
+        setattr(namespace, "_explicit_runs", True)
+
+
 def _add_store_runs_overrides(parser: argparse.ArgumentParser) -> None:
     """Allow --store and --runs after a subcommand without overwriting top-level values."""
     parser.add_argument("--runs", type=Path, default=argparse.SUPPRESS, help="the runs root")
@@ -1942,7 +1959,7 @@ def main(
 
     Bad arguments raise SystemExit(2), from argparse."""
     ap = argparse.ArgumentParser(prog="provr", description=__doc__.splitlines()[0])
-    ap.add_argument("--runs", type=Path, default=default_runs_root(), help="the runs root")
+    ap.add_argument("--runs", action=_ExplicitRunsAction, default=default_runs_root(), help="the runs root")
     ap.add_argument(
         "--store",
         help="the evidence store: file or sqlite:///path. For run, it takes the place of "
@@ -2150,6 +2167,102 @@ def main(
     ex_rc.add_argument("--executions-db", help="path to executions.db")
     ex_rc.add_argument("--json", action="store_true", help="output JSON")
     ex_rc.set_defaults(fn=cmd_executions)
+
+    # waits list|show|answer (import lazily so `provr run` applies telemetry policy before loading orchestrator/logfire)
+    def _dispatch_waits(a: argparse.Namespace) -> int:
+        """Lazily import and dispatch `provr waits`."""
+        from ._hitl_cli import cmd_waits
+
+        return cmd_waits(a, open_orchestrator=_open_cli_orchestrator, resolve_store_uri=_resolve_store_uri)
+
+    def _dispatch_steer(a: argparse.Namespace) -> int:
+        """Lazily import and dispatch `provr steer`."""
+        from ._hitl_cli import cmd_steer
+
+        return cmd_steer(a, open_orchestrator=_open_cli_orchestrator, resolve_store_uri=_resolve_store_uri)
+
+    def _dispatch_attach(a: argparse.Namespace) -> int:
+        """Lazily import and dispatch `provr attach`."""
+        from ._hitl_cli import cmd_attach
+
+        return cmd_attach(a, open_orchestrator=_open_cli_orchestrator, resolve_store_uri=_resolve_store_uri)
+
+    def _add_hitl_target_args(parser: argparse.ArgumentParser) -> None:
+        """Register shared local executions.db and remote provui target flags on a HITL subparser."""
+        parser.add_argument("--executions-db", help="path to executions.db for local mode")
+        parser.add_argument(
+            "--store", default=argparse.SUPPRESS, help="evidence store URI used to resolve default executions.db"
+        )
+        parser.add_argument(
+            "--runs",
+            action=_ExplicitRunsAction,
+            default=argparse.SUPPRESS,
+            help="runs root folder used to resolve default executions.db",
+        )
+        parser.add_argument("--server", help="remote provui base URL (default PROVUI_URL)")
+        parser.add_argument("--token", help="bearer token for remote provui server (default PROVUI_TOKEN)")
+        parser.add_argument("--json", action="store_true", help="output JSON")
+
+    wt = sub.add_parser("waits", help="list, inspect or answer HITL waits")
+    wt_sub = wt.add_subparsers(dest="waits_cmd", required=True)
+    wt_ls = wt_sub.add_parser("list", help="list HITL waits")
+    wt_ls.add_argument(
+        "--status", help="filter by wait status (active, approved, rejected, answered, timed_out, cancelled)"
+    )
+    wt_ls.add_argument("--execution-id", help="filter by execution ID")
+    wt_ls.add_argument("--session-id", help="filter by session ID")
+    wt_ls.add_argument(
+        "--kind", help="filter by wait kind (approval, clarification, artifact_review, form, timer, external_event)"
+    )
+    wt_ls.add_argument("--required-role", help="filter by required role")
+    wt_ls.add_argument("--limit", type=int, default=100, help="maximum waits to return (default 100)")
+    _add_hitl_target_args(wt_ls)
+    wt_ls.set_defaults(fn=_dispatch_waits)
+
+    wt_sh = wt_sub.add_parser("show", help="show one HITL wait and its sanitized ui_doc")
+    wt_sh.add_argument("wait_id", help="wait ID")
+    _add_hitl_target_args(wt_sh)
+    wt_sh.set_defaults(fn=_dispatch_waits)
+
+    wt_an = wt_sub.add_parser("answer", help="resolve an active HITL wait interactively or with JSON")
+    wt_an.add_argument("wait_id", help="wait ID")
+    wt_an.add_argument(
+        "--decision", choices=["approved", "rejected", "answered", "cancelled"], help="explicit decision"
+    )
+    wt_an.add_argument("--approve", action="store_true", help="approve an approval wait")
+    wt_an.add_argument("--reject", action="store_true", help="reject an approval wait")
+    wt_an.add_argument("--cancel", action="store_true", help="cancel the active wait")
+    wt_an.add_argument("--comment", help="optional comment paired with --approve or --reject")
+    wt_an.add_argument("--response-json", help="structured JSON response string matching the wait schema")
+    wt_an.add_argument("--response-file", help="path to a JSON file containing the structured wait response")
+    wt_an.add_argument("--no-resume", action="store_true", help="resolve without automatically resuming the execution")
+    wt_an.add_argument("--actor", help="resolver actor recorded in local executions.db mode")
+    wt_an.add_argument("--principal-id", help="resolver principal ID recorded in local executions.db mode")
+    wt_an.add_argument("--role", action="append", help="resolver role(s) checked against required_roles in local mode")
+    _add_hitl_target_args(wt_an)
+    wt_an.set_defaults(fn=_dispatch_waits)
+
+    # steer
+    st = sub.add_parser("steer", help="list or enqueue durable steering messages for an execution")
+    st.add_argument("execution_id", help="target execution ID (exec-...)")
+    st.add_argument("message", nargs="?", help="steering instruction text (omit when using --list)")
+    st.add_argument("--list", action="store_true", help="list unconsumed queued steering messages")
+    st.add_argument("--idempotency-key", help="optional client idempotency key for safe retries")
+    st.add_argument("--actor", help="author actor recorded in local executions.db mode")
+    st.add_argument("--principal-id", help="author principal ID recorded in local executions.db mode")
+    _add_hitl_target_args(st)
+    st.set_defaults(fn=_dispatch_steer)
+
+    # attach
+    at = sub.add_parser("attach", help="tail semantic execution events and live wait notices")
+    at.add_argument("execution_id", help="target execution ID (exec-...)")
+    at.add_argument("--after", type=int, default=0, help="skip execution events up to this 0-based offset or seq")
+    at.add_argument("--level", choices=["names", "usage", "bodies"], default="bodies", help="SSE visibility level")
+    at.add_argument("--once", action="store_true", help="print currently available events and wait notices then exit")
+    at.add_argument("--poll-interval", type=float, default=0.2, help="local poll interval in seconds (default 0.2)")
+    at.add_argument("--timeout", type=float, default=None, help="optional wall-clock timeout in seconds")
+    _add_hitl_target_args(at)
+    at.set_defaults(fn=_dispatch_attach)
 
     # lint
     lt = sub.add_parser("lint", help="validate a sweep file's syntax, DAG and optional catalog references")
