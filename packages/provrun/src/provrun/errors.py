@@ -11,6 +11,7 @@ from typing import Any
 import provevi
 
 __all__ = [
+    "EXIT_CODE_PAUSED",
     "ExecutionFencedError",
     "ProvrunError",
     "RunFileError",
@@ -19,6 +20,8 @@ __all__ = [
     "RunSettingError",
     "UnsafeEffectAmbiguousError",
 ]
+
+EXIT_CODE_PAUSED: int = 75  # Exit status used by sandboxed workers and Code Mode turns after opening a durable wait
 
 
 class ProvrunError(Exception):

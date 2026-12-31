@@ -686,6 +686,8 @@ class _McpClient:
             body=rpc,
             server_header=server,
         )
+        if status == 202 and payload.get("status") == "waiting_human":
+            raise HumanWaitPaused(payload)
         if status != 200 or "error" in payload:
             err = payload.get("error")
             msg = err.get("message") if isinstance(err, dict) else (err or f"HTTP {status}")
@@ -776,11 +778,68 @@ class _LlmClient:
             return list(pool.map(_one, items))
 
 
+EXIT_CODE_PAUSED = 75
+
+
+class HumanWaitPaused(SystemExit):
+    """Raised when ``human.ask()`` or an approval-gated ``mcp.call()`` pauses for human input (exit 75)."""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__(EXIT_CODE_PAUSED)
+        self.payload = dict(payload)
+        self.wait_id = payload.get("wait_id")
+        self.wait_key = payload.get("wait_key")
+        self.effect_key = payload.get("effect_key")
+        self.kind = payload.get("kind")
+
+
 class _HumanNamespace:
-    def ask(self, *args: Any, **kwargs: Any) -> Any:
-        """Reserved for Stage 2 human-in-the-loop (HITL) waits."""
-        del args, kwargs
-        raise NotImplementedError("human.ask() is reserved for Stage 2 HITL workflows")
+    def ask(
+        self,
+        prompt: str,
+        *,
+        schema: Any = None,
+        ui_doc: str | None = None,
+        kind: str = "form",
+        wait_key: str | None = None,
+        context: dict[str, Any] | None = None,
+        deadline_seconds: int | None = None,
+        required_roles: list[str] | tuple[str, ...] | None = None,
+        forbid_self_approval: bool | None = None,
+    ) -> Any:
+        """Open a durable human wait or replay its resolved response through host ``BrokerGateway``."""
+        exec_id = os.environ.get("PROVRUN_EXECUTION_ID", "").strip()
+        if not exec_id:
+            raise RuntimeError("PROVRUN_EXECUTION_ID is required")
+        body: dict[str, Any] = {"prompt": prompt, "kind": kind}
+        if schema is not None:
+            if hasattr(schema, "model_json_schema") and callable(schema.model_json_schema):
+                body["schema"] = schema.model_json_schema()
+            else:
+                body["schema"] = schema
+        if ui_doc is not None:
+            body["ui_doc"] = ui_doc
+        if wait_key is not None:
+            body["wait_key"] = wait_key
+        if context is not None:
+            body["context"] = context
+        if deadline_seconds is not None:
+            body["deadline_seconds"] = deadline_seconds
+        if required_roles is not None:
+            body["required_roles"] = list(required_roles)
+        if forbid_self_approval is not None:
+            body["forbid_self_approval"] = forbid_self_approval
+        quoted_exec = urllib.parse.quote(exec_id, safe="")
+        status, payload = _broker_request(
+            "POST",
+            f"/api/v1/broker/{quoted_exec}/human/ask",
+            body=body,
+        )
+        if status == 202 and payload.get("status") == "waiting_human":
+            raise HumanWaitPaused(payload)
+        if status != 200:
+            raise RuntimeError(str(payload.get("error") or f"HTTP {status}"))
+        return payload.get("response")
 
 
 class _AgentsNamespace:

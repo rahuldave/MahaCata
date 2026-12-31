@@ -255,8 +255,8 @@ def test_tools_cli_wrappers_sdk_and_turn_scripts_e2e(tmp_path: Path, monkeypatch
         assert Path(h_out.path) == (output / "saved.json").resolve()
         with pytest.raises(ValueError):
             sdk.mcp.call("demo", "query", {}, save_to="/etc/passwd")
-        with pytest.raises(NotImplementedError, match="Stage 2"):
-            sdk.human.ask("approve?")
+        with pytest.raises(RuntimeError, match="ExecutionStore"):
+            sdk.human.ask("clarify?", kind="clarification")
         with pytest.raises(NotImplementedError, match="Stage 3"):
             sdk.agents.spawn("child")
 

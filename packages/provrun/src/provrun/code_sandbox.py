@@ -44,8 +44,9 @@ from .docker_orchestrator import (
     build_docker_sidecar_command,
     probe_docker,
 )
-from .errors import ProvrunError, RunSettingError
+from .errors import EXIT_CODE_PAUSED, ProvrunError, RunSettingError
 from .mcp_cli import PID1_WAIT_BIN_NAME, TURN_EXEC_BIN_NAME, stage_tools_root
+from .worker_protocol import verify_host_pause_exit
 from .sandbox_uv import (
     TcpToUdsRelay,
     build_bwrap_command,
@@ -110,6 +111,10 @@ class CodeTurnResult:
     inline_output: str  # Bounded output summary returned directly to the LLM
     container_recycled: bool = False  # True when Docker recycled the container after this turn
     warnings: tuple[str, ...] = ()  # Non-fatal host tamper or cleanup warnings
+    paused: bool = False  # True when exit code 75 was verified against an active host provrun_waits row
+    wait_id: str | None = None  # Active wait_id when paused is True
+    wait_key: str | None = None  # Active wait_key when paused is True
+    wait_kind: str | None = None  # Active wait kind when paused is True
 
 
 @runtime_checkable
@@ -492,6 +497,9 @@ class CodeSandboxSession:
         pids_limit: int = 128,  # Docker container --pids-limit cap
         sidecar_image: str | None = None,  # Optional explicit image for the Docker proxy sidecar
         pull_policy: str | None = None,  # Optional Docker --pull policy ("never", "missing", "always")
+        execution_store: Any = None,  # Optional ExecutionStore verifying exit-75 pauses
+        attempt_id: str | None = None,  # Optional active attempt ID verified on exit-75 pauses
+        fencing_epoch: int | None = None,  # Optional active fencing epoch verified on exit-75 pauses
     ) -> None:
         clean_rt = runtime_kind.strip().lower()
         if clean_rt not in ("docker", "bwrap", "sandbox_exec"):
@@ -517,6 +525,9 @@ class CodeSandboxSession:
         self._pids_limit = pids_limit
         self._sidecar_image = sidecar_image
         self._pull_policy = pull_policy
+        self._execution_store = execution_store
+        self._attempt_id = attempt_id
+        self._fencing_epoch = fencing_epoch
 
         self.max_turns: int = policy.code_mode_max_turns if policy is not None else DEFAULT_CODE_MODE_MAX_TURNS
         self.default_timeout_s: float = (
@@ -1211,6 +1222,38 @@ class CodeSandboxSession:
                 truncated_output=truncated_output,
             )
 
+            paused_flag = False
+            paused_wait_id: str | None = None
+            paused_wait_key: str | None = None
+            paused_wait_kind: str | None = None
+            if exit_code == EXIT_CODE_PAUSED and not timed_out:
+                eff_store = self._execution_store or getattr(self._broker_session, "execution_store", None)
+                if self._broker_session is not None and hasattr(self._broker_session, "effective_store_execution_id"):
+                    eff_exec = self._broker_session.effective_store_execution_id()
+                else:
+                    eff_exec = getattr(self._broker_session, "execution_id", None) or self.run.execution_id
+                eff_att = self._attempt_id
+                if (
+                    eff_att is None
+                    and self._broker_session is not None
+                    and hasattr(self._broker_session, "effective_attempt_id")
+                ):
+                    eff_att = self._broker_session.effective_attempt_id()
+                eff_ep = self._fencing_epoch
+                if eff_ep is None and self._broker_session is not None:
+                    eff_ep = getattr(self._broker_session, "fencing_epoch", None)
+                verified_wait = verify_host_pause_exit(
+                    eff_store,
+                    execution_id=eff_exec,
+                    attempt_id=eff_att,
+                    fencing_epoch=eff_ep,
+                )
+                if verified_wait is not None:
+                    paused_flag = True
+                    paused_wait_id = verified_wait.wait_id
+                    paused_wait_key = verified_wait.wait_key
+                    paused_wait_kind = verified_wait.kind
+
             return CodeTurnResult(
                 turn_id=clean_turn_id,
                 turn_index=turn_index,
@@ -1234,6 +1277,10 @@ class CodeSandboxSession:
                 inline_output=inline_output,
                 container_recycled=recycled,
                 warnings=tuple(warnings_list),
+                paused=paused_flag,
+                wait_id=paused_wait_id,
+                wait_key=paused_wait_key,
+                wait_kind=paused_wait_kind,
             )
 
     async def close(self) -> None:

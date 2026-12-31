@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from ._tools_scripts import _LLM_QUERY_SCRIPT, _PID1_WAIT_SCRIPT, _PROVRUN_TOOLS_PY, _TURN_EXEC_SCRIPT
-from .errors import ProvrunError
+from .errors import EXIT_CODE_PAUSED, ProvrunError
 
 __all__ = [
     "DEFAULT_BROKER_MAX_RESPONSE_BYTES",
@@ -390,7 +390,13 @@ def mcp_call_main(
 
     args = list(argv)
     if not args or args[0] in ("-h", "--help"):
-        out.write("usage: mcp-call list [--server NAME] | mcp-call <server> <tool> [--arg k=v ...] [--json '{...}']\n")
+        out.write(
+            "usage: mcp-call list [--server NAME] | "
+            "mcp-call human ask --prompt TEXT [--kind KIND] [--schema JSON] [--ui-doc TEXT] "
+            "[--wait-key KEY] [--context JSON] [--deadline-seconds N] [--required-role ROLE] "
+            "[--forbid-self-approval] | "
+            "mcp-call <server> <tool> [--arg k=v ...] [--json '{...}'] [--save PATH]\n"
+        )
         return 0
 
     try:
@@ -409,6 +415,101 @@ def mcp_call_main(
             if status != 200:
                 raise ProvrunError(str(payload.get("error") or f"HTTP {status}"))
             out.write(json.dumps(payload, indent=2) + "\n")
+            return 0
+
+        if args[0] == "human":
+            if len(args) < 2 or args[1] != "ask":
+                raise ProvrunError("expected: mcp-call human ask --prompt TEXT [--kind KIND] [--schema JSON] ...")
+            h_prompt: str | None = None
+            h_kind = "form"
+            h_schema: dict[str, Any] | None = None
+            h_ui_doc: str | None = None
+            h_wait_key: str | None = None
+            h_context: dict[str, Any] | None = None
+            h_deadline: int | None = None
+            h_roles: list[str] = []
+            h_fsa: bool | None = None
+            idx = 2
+            while idx < len(args):
+                tok = args[idx]
+                if tok == "--prompt" and idx + 1 < len(args):
+                    h_prompt = args[idx + 1]
+                    idx += 2
+                elif tok == "--kind" and idx + 1 < len(args):
+                    h_kind = args[idx + 1]
+                    idx += 2
+                elif tok == "--schema" and idx + 1 < len(args):
+                    try:
+                        loaded = json.loads(
+                            args[idx + 1], parse_constant=_reject_json_constant, parse_float=_parse_finite_float
+                        )
+                    except ValueError as exc:
+                        raise ProvrunError(f"--schema must be valid JSON: {exc}") from None
+                    if not isinstance(loaded, dict):
+                        raise ProvrunError("--schema must decode to a JSON object")
+                    h_schema = loaded
+                    idx += 2
+                elif tok == "--ui-doc" and idx + 1 < len(args):
+                    h_ui_doc = args[idx + 1]
+                    idx += 2
+                elif tok == "--wait-key" and idx + 1 < len(args):
+                    h_wait_key = args[idx + 1]
+                    idx += 2
+                elif tok == "--context" and idx + 1 < len(args):
+                    try:
+                        loaded_ctx = json.loads(
+                            args[idx + 1], parse_constant=_reject_json_constant, parse_float=_parse_finite_float
+                        )
+                    except ValueError as exc:
+                        raise ProvrunError(f"--context must be valid JSON: {exc}") from None
+                    if not isinstance(loaded_ctx, dict):
+                        raise ProvrunError("--context must decode to a JSON object")
+                    h_context = loaded_ctx
+                    idx += 2
+                elif tok == "--deadline-seconds" and idx + 1 < len(args):
+                    try:
+                        h_deadline = int(args[idx + 1])
+                    except ValueError:
+                        raise ProvrunError(f"--deadline-seconds must be an integer, got {args[idx + 1]!r}") from None
+                    idx += 2
+                elif tok == "--required-role" and idx + 1 < len(args):
+                    h_roles.append(args[idx + 1])
+                    idx += 2
+                elif tok == "--forbid-self-approval":
+                    h_fsa = True
+                    idx += 1
+                else:
+                    raise ProvrunError(f"unexpected argument for human ask: {tok!r}")
+            if not h_prompt or not h_prompt.strip():
+                raise ProvrunError("human ask requires --prompt TEXT")
+            req_body: dict[str, Any] = {"prompt": h_prompt, "kind": h_kind}
+            if h_schema is not None:
+                req_body["schema"] = h_schema
+            if h_ui_doc is not None:
+                req_body["ui_doc"] = h_ui_doc
+            if h_wait_key is not None:
+                req_body["wait_key"] = h_wait_key
+            if h_context is not None:
+                req_body["context"] = h_context
+            if h_deadline is not None:
+                req_body["deadline_seconds"] = h_deadline
+            if h_roles:
+                req_body["required_roles"] = h_roles
+            if h_fsa is not None:
+                req_body["forbid_self_approval"] = h_fsa
+            quoted_exec = urllib.parse.quote(exec_id, safe="")
+            status, payload = _broker_request(
+                "POST",
+                f"/api/v1/broker/{quoted_exec}/human/ask",
+                env=eff_env,
+                body=req_body,
+            )
+            if status == 202 and payload.get("status") == "waiting_human":
+                out.write(json.dumps(payload, indent=2) + "\n")
+                return EXIT_CODE_PAUSED
+            if status != 200:
+                raise ProvrunError(str(payload.get("error") or f"HTTP {status}"))
+            out.write(json.dumps(payload.get("response"), indent=2) + "\n")
             return 0
 
         if len(args) < 2:
@@ -446,6 +547,9 @@ def mcp_call_main(
             body=rpc_req,
             server_header=server_name,
         )
+        if status == 202 and payload.get("status") == "waiting_human":
+            out.write(json.dumps(payload, indent=2) + "\n")
+            return EXIT_CODE_PAUSED
         if status != 200 or "error" in payload:
             rpc_err = payload.get("error")
             msg = rpc_err.get("message") if isinstance(rpc_err, dict) else str(rpc_err or f"HTTP {status}")
@@ -796,6 +900,9 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         sys.stdout.write(
             "usage: mcp-call list [--server NAME] | "
+            "mcp-call human ask --prompt TEXT [--kind KIND] [--schema JSON] [--ui-doc TEXT] "
+            "[--wait-key KEY] [--context JSON] [--deadline-seconds N] [--required-role ROLE] "
+            "[--forbid-self-approval] | "
             "mcp-call <server> <tool> [--arg k=v ...] [--json \\"{...}\\"] [--save PATH]\\n"
         )
         return 0
@@ -815,6 +922,81 @@ def main(argv):
             if st != 200:
                 raise RuntimeError(data.get("error") or f"HTTP {st}")
             sys.stdout.write(json.dumps(data, indent=2) + "\\n")
+            return 0
+        if argv[0] == "human":
+            if len(argv) < 2 or argv[1] != "ask":
+                raise RuntimeError("expected: mcp-call human ask --prompt TEXT [--kind KIND] [--schema JSON] ...")
+            h_prompt = None
+            h_kind = "form"
+            h_schema = None
+            h_ui_doc = None
+            h_wait_key = None
+            h_context = None
+            h_deadline = None
+            h_roles = []
+            h_fsa = None
+            i = 2
+            while i < len(argv):
+                tok = argv[i]
+                if tok == "--prompt" and i + 1 < len(argv):
+                    h_prompt = argv[i + 1]
+                    i += 2
+                elif tok == "--kind" and i + 1 < len(argv):
+                    h_kind = argv[i + 1]
+                    i += 2
+                elif tok == "--schema" and i + 1 < len(argv):
+                    loaded = json.loads(argv[i + 1], parse_constant=_no_const, parse_float=_finite_float)
+                    if not isinstance(loaded, dict):
+                        raise RuntimeError("--schema must decode to a JSON object")
+                    h_schema = loaded
+                    i += 2
+                elif tok == "--ui-doc" and i + 1 < len(argv):
+                    h_ui_doc = argv[i + 1]
+                    i += 2
+                elif tok == "--wait-key" and i + 1 < len(argv):
+                    h_wait_key = argv[i + 1]
+                    i += 2
+                elif tok == "--context" and i + 1 < len(argv):
+                    loaded_ctx = json.loads(argv[i + 1], parse_constant=_no_const, parse_float=_finite_float)
+                    if not isinstance(loaded_ctx, dict):
+                        raise RuntimeError("--context must decode to a JSON object")
+                    h_context = loaded_ctx
+                    i += 2
+                elif tok == "--deadline-seconds" and i + 1 < len(argv):
+                    h_deadline = int(argv[i + 1])
+                    i += 2
+                elif tok == "--required-role" and i + 1 < len(argv):
+                    h_roles.append(argv[i + 1])
+                    i += 2
+                elif tok == "--forbid-self-approval":
+                    h_fsa = True
+                    i += 1
+                else:
+                    raise RuntimeError(f"unexpected argument for human ask: {tok!r}")
+            if not h_prompt or not h_prompt.strip():
+                raise RuntimeError("human ask requires --prompt TEXT")
+            req_body = {"prompt": h_prompt, "kind": h_kind}
+            if h_schema is not None:
+                req_body["schema"] = h_schema
+            if h_ui_doc is not None:
+                req_body["ui_doc"] = h_ui_doc
+            if h_wait_key is not None:
+                req_body["wait_key"] = h_wait_key
+            if h_context is not None:
+                req_body["context"] = h_context
+            if h_deadline is not None:
+                req_body["deadline_seconds"] = h_deadline
+            if h_roles:
+                req_body["required_roles"] = h_roles
+            if h_fsa is not None:
+                req_body["forbid_self_approval"] = h_fsa
+            st, data = _req("POST", f"/api/v1/broker/{quoted_exec}/human/ask", body=req_body)
+            if st == 202 and data.get("status") == "waiting_human":
+                sys.stdout.write(json.dumps(data, indent=2) + "\\n")
+                return 75
+            if st != 200:
+                raise RuntimeError(data.get("error") or f"HTTP {st}")
+            sys.stdout.write(json.dumps(data.get("response"), indent=2) + "\\n")
             return 0
         if len(argv) < 2:
             raise RuntimeError("expected: mcp-call <server> <tool> [--arg k=v ...] [--json \\"{...}\\"] [--save PATH]")
@@ -843,6 +1025,9 @@ def main(argv):
             "params": {"name": tool, "arguments": args, "_meta": {"server": srv}},
         }
         st, data = _req("POST", f"/api/v1/broker/{quoted_exec}/mcp", body=rpc, server=srv)
+        if st == 202 and data.get("status") == "waiting_human":
+            sys.stdout.write(json.dumps(data, indent=2) + "\\n")
+            return 75
         if st != 200 or "error" in data:
             err = data.get("error")
             raise RuntimeError(err.get("message") if isinstance(err, dict) else (err or f"HTTP {st}"))

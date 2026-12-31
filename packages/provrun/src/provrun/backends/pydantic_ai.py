@@ -515,6 +515,22 @@ def broker_gateway_toolset(
             except ProvrunError as exc:
                 raise McpGatewayError(f"BrokerGateway call transport error: {exc}", status_code=502) from exc
 
+            if status == 202 and payload.get("status") == "waiting_human":
+                from ..errors import RunPausedSignal
+
+                pause_meta = {
+                    k: payload[k]
+                    for k in ("wait_id", "wait_key", "effect_key", "kind", "policy_rule")
+                    if payload.get(k) is not None
+                }
+                pause_meta["reason"] = "waiting_human"
+                wait_id_val = str(payload["wait_id"]) if payload.get("wait_id") else None
+                raise RunPausedSignal(
+                    f"MCP tool {server_name}/{orig_name} paused awaiting human approval",
+                    wait_id=wait_id_val,
+                    reason="waiting_human",
+                    pause_data=pause_meta,
+                )
             if status in _RETRYABLE_GATEWAY_STATUSES:
                 msg = _extract_gateway_error(payload, status)
                 raise ModelRetry(f"MCP tool {server_name}/{orig_name} failed (HTTP {status}): {msg}")
@@ -750,6 +766,24 @@ def code_mode_toolset(
                     data=ev_data,
                     payload={"script": code, "stdout": res.stdout, "stderr": res.stderr},
                 )
+                if getattr(res, "paused", False) and getattr(res, "wait_id", None):
+                    from ..errors import RunPausedSignal
+
+                    pause_meta: dict[str, Any] = {
+                        "wait_id": str(res.wait_id),
+                        "code_turn_id": res.turn_id,
+                        "reason": "waiting_human",
+                    }
+                    if getattr(res, "wait_key", None):
+                        pause_meta["wait_key"] = str(res.wait_key)
+                    if getattr(res, "wait_kind", None):
+                        pause_meta["kind"] = str(res.wait_kind)
+                    raise RunPausedSignal(
+                        f"Code Mode turn {res.turn_id} paused awaiting human input on wait {res.wait_id}",
+                        wait_id=str(res.wait_id),
+                        reason="waiting_human",
+                        pause_data=pause_meta,
+                    )
                 return res.inline_output
 
             raise ModelRetry(f"Unknown Code Mode tool {name!r}")
@@ -904,6 +938,8 @@ def _direct_host_mcp_toolset(
             except (ValueError, TypeError) as exc:
                 raise ModelRetry(f"Arguments for {name!r} must be valid finite JSON: {exc}") from None
             try:
+                from ..mcp_gateway import HumanWaitPending
+
                 result = await asyncio.to_thread(
                     gateway.call_tool,
                     session,
@@ -912,6 +948,15 @@ def _direct_host_mcp_toolset(
                     arguments=args_dict,
                     stamp_code_turn=False,
                 )
+            except HumanWaitPending as pending:
+                from ..errors import RunPausedSignal
+
+                raise RunPausedSignal(
+                    str(pending),
+                    wait_id=pending.wait_id,
+                    reason="waiting_human",
+                    pause_data={**pending.to_response_dict(), "reason": "waiting_human"},
+                ) from None
             except McpGatewayError as exc:
                 if exc.status_code in _RETRYABLE_GATEWAY_STATUSES:
                     raise ModelRetry(

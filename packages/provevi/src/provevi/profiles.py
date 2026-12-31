@@ -1237,6 +1237,7 @@ class ProfilePolicy:
     external_facing_allowed: bool = True  # Allow external-facing web or API surfaces
     max_timeout: float | None = None  # Maximum allowed agent timeout in seconds
     max_request_limit: int | None = None  # Maximum allowed agent request_limit
+    authority_default_level: str | None = None  # Compiled authority.default_level tier
     human_in_loop: HumanInLoopPolicy = HumanInLoopPolicy()  # Compiled HITL approval rules and deadlines
     profile_pin: str | None = None  # Pinned profile:// URI this policy came from
     profile_sha256: str | None = None  # Canonical SHA-256 of the resolved profile
@@ -1807,6 +1808,12 @@ def compile_profile_policy(
         external_facing_allowed=_as_bool_opt(doc, ("surfaces", "external_facing_allowed"), True),
         max_timeout=_as_pos_float_opt(doc, ("execution", "max_timeout")),
         max_request_limit=_as_pos_int_opt(doc, ("execution", "max_request_limit")),
+        authority_default_level=(
+            doc.get("authority", {}).get("default_level")
+            if isinstance(doc.get("authority"), Mapping)
+            and isinstance(doc.get("authority", {}).get("default_level"), str)
+            else None
+        ),
         human_in_loop=compiled_hil,
         profile_pin=eff_pin,
         profile_sha256=sha,

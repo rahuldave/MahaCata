@@ -37,7 +37,7 @@ from .code_pkg import (
 )
 from .context import evidence_mode
 from .durability_store import flush_journal_outbox
-from .errors import ExecutionFencedError, ProvrunError, RunSettingError
+from .errors import EXIT_CODE_PAUSED, ExecutionFencedError, ProvrunError, RunPausedSignal, RunSettingError
 from .journal import JournalBackend, LocalFileJournalBackend
 from .image_resolver import (
     AttestationRequest,
@@ -96,7 +96,9 @@ from .worker_protocol import (
     TraceImporter,
     WorkerRequest,
     collect_worker_output,
+    verify_host_pause_exit,
     write_worker_request,
+    write_worker_resume_files,
 )
 
 if TYPE_CHECKING:
@@ -968,6 +970,11 @@ async def run_container_worker(
     env_name: str | None = None,  # Optional lifecycle environment override (defaults to ctx.env, else "dev")
     sidecar_image: str | None = None,  # Optional OCI image for the broker proxy sidecar (defaults to worker image)
     relay_idle_timeout: float = _DEFAULT_RELAY_IDLE_TIMEOUT,  # Idle timeout (s) for the broker proxy sidecar
+    execution_store: ExecutionStore | None = None,  # Optional ExecutionStore verifying exit-75 pauses
+    attempt_id: str | None = None,  # Optional active attempt ID verified on exit-75 pauses
+    fencing_epoch: int | None = None,  # Optional active fencing epoch verified on exit-75 pauses
+    checkpoint: Mapping[str, Any] | None = None,  # Optional checkpoint object staged to /input/_checkpoint.json
+    wait_response: Mapping[str, Any] | None = None,  # Optional resolved wait staged to /input/_wait_response.json
 ) -> WorkerRunResult:  # Validated output summary, parsed JSON, usage, and imported event count
     """Run one ``provrun-worker-v1`` process inside a hardened single OCI container."""
     if manifest.container is None:
@@ -1372,6 +1379,13 @@ async def run_container_worker(
     run.scratch_dir.mkdir(parents=True, exist_ok=True)
 
     req_path = await asyncio.to_thread(write_worker_request, run.input_dir, request)
+    if checkpoint is not None or wait_response is not None:
+        await asyncio.to_thread(
+            write_worker_resume_files,
+            run.input_dir,
+            checkpoint=checkpoint,
+            wait_response=wait_response,
+        )
 
     # Keep input_dir frozen read-only (0o555/0o444) and isolate host worker_events at 0o700.
     # When container UID differs from host UID (for example 1000:1000 on a UID-1001 CI runner),
@@ -1624,6 +1638,37 @@ async def run_container_worker(
                 except TimeoutError:
                     pass
             _, stderr_bytes = await comm_task
+            if proc.returncode == EXIT_CODE_PAUSED:
+                importer.poll(final=True)
+                broker_sess = getattr(run, "broker_session", None)
+                eff_pause_exec = (
+                    broker_sess.effective_store_execution_id()
+                    if broker_sess is not None and hasattr(broker_sess, "effective_store_execution_id")
+                    else eff_exec_id
+                )
+                verified_wait = verify_host_pause_exit(
+                    execution_store,
+                    execution_id=eff_pause_exec,
+                    attempt_id=attempt_id,
+                    fencing_epoch=fencing_epoch,
+                )
+                if verified_wait is not None:
+                    raise RunPausedSignal(
+                        f"container worker paused on host-verified wait {verified_wait.wait_id}",
+                        wait_id=verified_wait.wait_id,
+                        reason="waiting_human",
+                        pause_data={
+                            "wait_id": verified_wait.wait_id,
+                            "wait_key": verified_wait.wait_key,
+                            "kind": verified_wait.kind,
+                            "reason": "waiting_human",
+                        },
+                    )
+                err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+                raise ProvrunError(
+                    f"container worker exited with code {EXIT_CODE_PAUSED} without a host-verified active wait: "
+                    f"{err_msg or 'no stderr'}"
+                )
             if proc.returncode != 0:
                 importer.poll(final=False)
                 err_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
