@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any
 
+from ..errors import RunPausedSignal
+
 if TYPE_CHECKING:
     from ..context import RunContext
     from ..spec import AgentSpec, RunSpec
@@ -237,6 +239,19 @@ class InProcessBackend(Backend):
                 timeout = t_val + 2.0 if (run.code_manifest is not None or agent.tool_mode != "direct") else t_val
             try:
                 result = await asyncio.wait_for(self.execute(ctx, agent, run), timeout)
+            except RunPausedSignal as paused:
+                ctx.recorder.emit(
+                    "sandbox_completed",
+                    name,
+                    refs=[ctx.run_uri],
+                    data={
+                        "status": "paused",
+                        "wait_id": paused.wait_id,
+                        "reason": paused.reason,
+                        "duration": time.monotonic() - start,
+                    },
+                )
+                raise
             except BaseException as e:
                 ctx.recorder.emit(
                     "sandbox_completed",

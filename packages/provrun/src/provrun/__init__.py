@@ -83,7 +83,30 @@ from .docker_orchestrator import (
     run_container_worker,
     verify_container_attestation,
 )
-from .errors import ExecutionFencedError, ProvrunError, RunFileError, RunNotFound, RunSettingError
+from .effects import (
+    EFFECT_MODES,
+    MAX_EFFECT_DEPTH,
+    MAX_EFFECT_KEY_LEN,
+    MAX_EFFECT_RESULT_BYTES,
+    MAX_WAIT_CONTEXT_BYTES,
+    MAX_WAIT_PROMPT_BYTES,
+    WORKFLOW_WAIT_KINDS,
+    EffectInterpreter,
+    EffectRequest,
+    compute_effect_key,
+    compute_request_sha256,
+    current_effect_interpreter,
+    use_effect_interpreter,
+)
+from .errors import (
+    ExecutionFencedError,
+    ProvrunError,
+    RunFileError,
+    RunNotFound,
+    RunPausedSignal,
+    RunSettingError,
+    UnsafeEffectAmbiguousError,
+)
 from .evidence import EvidenceError, read_events
 from .executors import (
     AgenticJudge,
@@ -650,6 +673,21 @@ __all__ = [
     "validate_safe_regex",
     "validate_ui_doc_artifact_ref",
     "validate_wait_response",
+    "EFFECT_MODES",
+    "MAX_EFFECT_DEPTH",
+    "MAX_EFFECT_KEY_LEN",
+    "MAX_EFFECT_RESULT_BYTES",
+    "MAX_WAIT_CONTEXT_BYTES",
+    "MAX_WAIT_PROMPT_BYTES",
+    "WORKFLOW_WAIT_KINDS",
+    "EffectInterpreter",
+    "EffectRequest",
+    "RunPausedSignal",
+    "UnsafeEffectAmbiguousError",
+    "compute_effect_key",
+    "compute_request_sha256",
+    "current_effect_interpreter",
+    "use_effect_interpreter",
     "validate_wait_schema",
     "worker_secrets_manager",
 ]

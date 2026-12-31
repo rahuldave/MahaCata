@@ -6,10 +6,11 @@ the ``provrun.workflows`` entry-point group (or an explicit registry passed to
 are never imported.
 
 Each workflow receives a ``WorkflowContext`` with path-confined helpers over
-staged read-only ``/input`` and writable ``/output`` folders plus ``step()`` /
-``async_step()`` for recording hash-chained ``tool_called`` evidence events.
-Structured return values are written to ``/output/response.json`` alongside
-``/output/response.txt``.
+staged read-only ``/input`` and writable ``/output`` folders. It also includes
+``step()`` and ``async_step()`` for hash-chained ``tool_called`` events (with optional
+``key`` and ``semantics`` routed through ``EffectInterpreter``), plus ``human_ask()``
+for durable human-in-the-loop waits. Structured return values are written to
+``/output/response.json`` alongside ``/output/response.txt``.
 """
 
 from __future__ import annotations
@@ -21,13 +22,21 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib.metadata import entry_points
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from ..effects import (
+    MAX_EFFECT_DEPTH,
+    EffectInterpreter,
+    _validate_strict_json,
+    compute_effect_key,
+    current_effect_interpreter,
+    use_effect_interpreter,
+)
 from ..errors import RunSettingError
 from . import InProcessBackend, RunResult
 
@@ -132,8 +141,9 @@ class WorkflowResult:
 class WorkflowContext:
     """Execution context passed to deterministic ``WorkflowBackend`` callables.
 
-    Provides path-confined read/write helpers over ``/input`` and ``/output`` and
-    hash-chained ``step()`` / ``async_step()`` evidence recording.
+    Gives path-confined read/write helpers over ``/input`` and ``/output``,
+    ``step()`` / ``async_step()`` with optional keyed replay through
+    ``EffectInterpreter``, and ``human_ask()`` for durable human waits.
     """
 
     def __init__(
@@ -141,10 +151,13 @@ class WorkflowContext:
         ctx: RunContext,  # Active provrun RunContext owning the evidence recorder and broker
         agent: AgentSpec,  # AgentSpec configuring the workflow name, prompt and settings
         run: RunSpec,  # Staged inputs and confined local run folders
+        *,
+        effect_interpreter: EffectInterpreter | None = None,  # Optional explicit EffectInterpreter for durable steps
     ) -> None:
         self._ctx = ctx
         self._agent = agent
         self._run = run
+        self._effect_interpreter = effect_interpreter
         self.run_id: str = run.run_id  # Unique provrun run identifier
         self.agent_name: str = agent.name  # Agent name from AgentSpec
         self.prompt: str = agent.prompt  # User prompt or JSON-serialized request payload
@@ -273,19 +286,49 @@ class WorkflowContext:
         grant = self._ctx.broker.authorize_tool(self._ctx, clean)
         self._ctx.broker.record(self._ctx, grant, purpose="workflow_step")
 
+    def _active_interpreter(self) -> EffectInterpreter | None:
+        """Return the active ContextVar ``EffectInterpreter`` or the per-context fallback."""
+        return current_effect_interpreter() or self._effect_interpreter
+
     def step(
         self,
         name: str,  # Step or logical tool name recorded on tool_called
         args: Mapping[str, Any],  # JSON-serializable step input summary recorded in evidence
         fn: Callable[[], Any],  # Synchronous zero-arg callable computing the step output
-    ) -> Any:  # Return value produced by fn()
-        """Run one synchronous workflow step and record a hash-chained ``tool_called`` evidence event."""
+        *,
+        key: str | None = None,  # Optional deterministic durability key routed through EffectInterpreter
+        semantics: str = "idempotent_with_key",  # Effect delivery semantics when key is set
+    ) -> Any:  # Return value produced by fn() or replayed from the cached provrun_effects blob
+        """Run or replay one synchronous workflow step and record a hash-chained ``tool_called`` event."""
         self._authorize_step(name)
         clean_name = name.strip()
-        clean_args = dict(args)
-        with self._ctx.recorder.step("tool_called", "WorkflowBackend", data={"tool": clean_name}) as ev_step:
-            result = fn()
-            ev_step.payload = json.dumps({"args": clean_args, "result": result}, default=str, ensure_ascii=False)
+        interp = self._active_interpreter()
+        if key is None:
+            if interp is not None and interp.mode == "historical_replay":
+                raise RunSettingError(f"historical_replay requires an explicit key for workflow step {clean_name!r}")
+            clean_args = dict(args)
+            with self._ctx.recorder.step("tool_called", "WorkflowBackend", data={"tool": clean_name}) as ev_step:
+                result = fn()
+                ev_step.payload = json.dumps({"args": clean_args, "result": result}, default=str, ensure_ascii=False)
+            return result
+        if interp is None:
+            raise RunSettingError(f"keyed workflow step {clean_name!r} requires an active EffectInterpreter")
+        if not isinstance(args, Mapping):
+            raise RunSettingError(f"effect args must be a mapping, got {type(args).__name__}")
+        clean_args = _validate_strict_json(args, max_depth=MAX_EFFECT_DEPTH, label="effect args")
+        effect_key = compute_effect_key(interp.execution_id, key)
+        with self._ctx.recorder.step(
+            "tool_called",
+            "WorkflowBackend",
+            data={"tool": clean_name, "effect_key": effect_key, "semantics": semantics},
+        ) as ev_step:
+            result, replayed = interp.run_step(clean_name, clean_args, fn, key=key, semantics=semantics, ctx=self._ctx)
+            ev_step.data["replayed"] = replayed
+            ev_step.payload = json.dumps(
+                {"args": clean_args, "result": result, "replayed": replayed},
+                allow_nan=False,
+                ensure_ascii=False,
+            )
         return result
 
     async def async_step(
@@ -293,15 +336,74 @@ class WorkflowContext:
         name: str,  # Step or logical tool name recorded on tool_called
         args: Mapping[str, Any],  # JSON-serializable step input summary recorded in evidence
         coro_fn: Callable[[], Awaitable[Any]],  # Async zero-arg callable computing the step output
-    ) -> Any:  # Return value produced by awaiting coro_fn()
-        """Run one async workflow step and record a hash-chained ``tool_called`` evidence event."""
+        *,
+        key: str | None = None,  # Optional deterministic durability key routed through EffectInterpreter
+        semantics: str = "idempotent_with_key",  # Effect delivery semantics when key is set
+    ) -> Any:  # Return value produced by awaiting coro_fn() or replayed from the cached provrun_effects blob
+        """Run or replay one async workflow step and record a hash-chained ``tool_called`` event."""
         self._authorize_step(name)
         clean_name = name.strip()
-        clean_args = dict(args)
-        with self._ctx.recorder.step("tool_called", "WorkflowBackend", data={"tool": clean_name}) as ev_step:
-            result = await coro_fn()
-            ev_step.payload = json.dumps({"args": clean_args, "result": result}, default=str, ensure_ascii=False)
+        interp = self._active_interpreter()
+        if key is None:
+            if interp is not None and interp.mode == "historical_replay":
+                raise RunSettingError(f"historical_replay requires an explicit key for workflow step {clean_name!r}")
+            clean_args = dict(args)
+            with self._ctx.recorder.step("tool_called", "WorkflowBackend", data={"tool": clean_name}) as ev_step:
+                result = await coro_fn()
+                ev_step.payload = json.dumps({"args": clean_args, "result": result}, default=str, ensure_ascii=False)
+            return result
+        if interp is None:
+            raise RunSettingError(f"keyed workflow step {clean_name!r} requires an active EffectInterpreter")
+        if not isinstance(args, Mapping):
+            raise RunSettingError(f"effect args must be a mapping, got {type(args).__name__}")
+        clean_args = _validate_strict_json(args, max_depth=MAX_EFFECT_DEPTH, label="effect args")
+        effect_key = compute_effect_key(interp.execution_id, key)
+        with self._ctx.recorder.step(
+            "tool_called",
+            "WorkflowBackend",
+            data={"tool": clean_name, "effect_key": effect_key, "semantics": semantics},
+        ) as ev_step:
+            result, replayed = await interp.run_async_step(
+                clean_name, clean_args, coro_fn, key=key, semantics=semantics, ctx=self._ctx
+            )
+            ev_step.data["replayed"] = replayed
+            ev_step.payload = json.dumps(
+                {"args": clean_args, "result": result, "replayed": replayed},
+                allow_nan=False,
+                ensure_ascii=False,
+            )
         return result
+
+    def human_ask(
+        self,
+        prompt: str,  # Prompt shown to the human reviewer
+        *,
+        schema: Any = None,  # Pydantic BaseModel subclass or Draft 2020-12 JSON Schema mapping
+        ui_doc: str | None = None,  # Optional constrained Markdown ui_doc layout
+        kind: str = "form",  # Wait kind: "approval", "clarification", "artifact_review", or "form"
+        wait_key: str | None = None,  # Optional deterministic key (stored host-prefixed as "workflow:<key>")
+        context: Mapping[str, Any] | None = None,  # Optional structured JSON context for <Table> rendering
+        deadline_seconds: int | None = None,  # Optional positive wait deadline in seconds
+        required_roles: Sequence[str] | None = None,  # Optional reviewer roles authorized to resolve this wait
+        forbid_self_approval: bool | None = None,  # Optional override (cannot weaken profile policy floor)
+    ) -> Any:  # Validated JSON human response value on replay; raises RunPausedSignal when newly opened
+        """Ask a human reviewer for typed input, pausing the run on first call and replaying on resume."""
+        interp = self._active_interpreter()
+        if interp is None:
+            raise RunSettingError("WorkflowContext.human_ask() requires an active EffectInterpreter")
+        return interp.human_ask(
+            prompt,
+            schema=schema,
+            ui_doc=ui_doc,
+            kind=kind,
+            wait_key=wait_key,
+            context=context,
+            deadline_seconds=deadline_seconds,
+            required_roles=required_roles,
+            forbid_self_approval=forbid_self_approval,
+            ctx=self._ctx,
+            profile_policy=self._run.profile,
+        )
 
 
 def list_workflows() -> dict[str, str]:  # Mapping of registered workflow name -> entry-point value
@@ -379,10 +481,12 @@ class WorkflowBackend(InProcessBackend):
         workflows: Mapping[str, _WORKFLOW_FN] | None = None,  # Optional explicit in-memory workflow registry
         docker_bin: str | None = None,  # Optional explicit docker CLI path for single_container runs
         attestation_verifier: Callable[[Any], bool] | None = None,  # Optional custom cosign/slsa verifier hook
+        effect_interpreter: EffectInterpreter | None = None,  # Optional EffectInterpreter bound during execute()
     ) -> None:
         self._workflows = dict(workflows) if workflows is not None else None
         self._docker_bin = docker_bin
         self._attestation_verifier = attestation_verifier
+        self._effect_interpreter = effect_interpreter
 
     async def execute(
         self,
@@ -513,7 +617,14 @@ class WorkflowBackend(InProcessBackend):
         wf_name = resolve_workflow_name(agent)
         wf_fn = load_workflow(wf_name, registry=self._workflows)
 
-        wf_ctx = WorkflowContext(ctx, agent, run)
+        eff_interp = current_effect_interpreter() or self._effect_interpreter
+        run_exec_id = getattr(run, "execution_id", None)
+        if run_exec_id is not None and eff_interp is not None and eff_interp.execution_id != run_exec_id:
+            raise RunSettingError(
+                f"EffectInterpreter execution_id {eff_interp.execution_id!r} does not match "
+                f"run execution_id {run_exec_id!r}"
+            )
+        wf_ctx = WorkflowContext(ctx, agent, run, effect_interpreter=eff_interp)
         ctx.recorder.emit(
             "prompt_rendered",
             self.__class__.__name__,
@@ -522,10 +633,11 @@ class WorkflowBackend(InProcessBackend):
             data={"workflow": wf_name, "inputs": len(run.inputs)},
         )
 
-        if inspect.iscoroutinefunction(wf_fn) or inspect.iscoroutinefunction(getattr(wf_fn, "__call__", None)):
-            raw_out = await wf_fn(wf_ctx)
-        else:
-            raw_out = await asyncio.to_thread(wf_fn, wf_ctx)
+        with use_effect_interpreter(eff_interp):
+            if inspect.iscoroutinefunction(wf_fn) or inspect.iscoroutinefunction(getattr(wf_fn, "__call__", None)):
+                raw_out = await wf_fn(wf_ctx)
+            else:
+                raw_out = await asyncio.to_thread(wf_fn, wf_ctx)
 
         result = _normalize_workflow_output(raw_out)
         has_json_output = result.data is not None

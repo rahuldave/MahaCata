@@ -1546,6 +1546,107 @@ class SqliteDurabilityMixin:
                         conn.execute("ROLLBACK")
                 raise
 
+    def claim_effect_start(
+        self,
+        effect: EffectRecord,  # Epoch-fenced EffectRecord with status='started' to claim atomically
+    ) -> tuple[EffectRecord, bool]:  # (persisted_or_existing_record, claimed)
+        """Atomically claim ``status='started'`` under ``BEGIN IMMEDIATE``, never allowing ``started -> started``."""
+        if not isinstance(effect, EffectRecord):
+            raise RunSettingError(f"effect must be an EffectRecord, got {type(effect).__name__}")
+        if effect.status != "started":
+            raise RunSettingError(f"claim_effect_start requires status='started', got {effect.status!r}")
+        now = effect.updated_at or _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                ok, cur_epoch = self._check_lease_epoch(
+                    conn, effect.execution_id, effect.fencing_epoch, require_lease=True
+                )
+                if not ok:
+                    conn.execute("ROLLBACK")
+                    raise ExecutionFencedError(
+                        f"effect claim fenced for {effect.execution_id!r}: "
+                        f"got epoch {effect.fencing_epoch}, active epoch {cur_epoch}"
+                    )
+                self._check_active_execution_status(conn, effect.execution_id)
+                existing = conn.execute(
+                    "SELECT * FROM provrun_effects WHERE effect_key = ?",
+                    (effect.effect_key,),
+                ).fetchone()
+                if existing is not None:
+                    existing_rec = self._row_to_effect(existing)
+                    if existing_rec.status == "started":
+                        conn.execute("ROLLBACK")
+                        return existing_rec, False
+                    try:
+                        _validate_effect_transition(existing_rec, effect)
+                    except ExecutionFencedError:
+                        conn.execute("ROLLBACK")
+                        return existing_rec, False
+                    conn.execute(
+                        """
+                        UPDATE provrun_effects
+                        SET attempt_id = ?, fencing_epoch = ?, status = 'started',
+                            grant_id = ?, grant_consumed = ?, updated_at = ?
+                        WHERE effect_key = ? AND execution_id = ?
+                        """,
+                        (
+                            effect.attempt_id,
+                            effect.fencing_epoch,
+                            effect.grant_id,
+                            1 if effect.grant_consumed else 0,
+                            now,
+                            effect.effect_key,
+                            effect.execution_id,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                    return (
+                        EffectRecord(
+                            **{
+                                **existing_rec.__dict__,
+                                "attempt_id": effect.attempt_id,
+                                "fencing_epoch": effect.fencing_epoch,
+                                "status": "started",
+                                "grant_id": effect.grant_id,
+                                "grant_consumed": effect.grant_consumed,
+                                "updated_at": now,
+                            }
+                        ),
+                        True,
+                    )
+                conn.execute(
+                    """
+                    INSERT INTO provrun_effects (
+                        effect_key, execution_id, attempt_id, fencing_epoch, server_uri, tool_name,
+                        semantics, status, request_sha256, response_sha256, response_uri,
+                        grant_id, grant_consumed, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        effect.effect_key,
+                        effect.execution_id,
+                        effect.attempt_id,
+                        effect.fencing_epoch,
+                        effect.server_uri,
+                        effect.tool_name,
+                        effect.semantics,
+                        effect.request_sha256,
+                        effect.response_sha256,
+                        effect.response_uri,
+                        effect.grant_id,
+                        1 if effect.grant_consumed else 0,
+                        now,
+                    ),
+                )
+                conn.execute("COMMIT")
+                return EffectRecord(**{**effect.__dict__, "updated_at": now}), True
+            except BaseException:
+                if conn.in_transaction:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                raise
+
     def get_effect(
         self,
         effect_key: str,  # Effect barrier primary key

@@ -553,6 +553,17 @@ Built-in HITL response models (`ApprovalResponse`, `QuestionResponse`, and `Choi
 
 The module `provrun.ui_doc` compiles pure-data constrained Markdown and seven tags (`<Callout>`, `<Table>`, `<Artifact>`, `<Diff>`, `<Field>`, `<Choice>`, and `<Confirm>`) into a typed JSON AST. It rejects raw HTML, `on*` event attributes, template expressions outside code spans, image embeds, fenced code blocks, link reference definitions, and unsafe artifact paths. For omitted required schema fields, `compile_ui_doc` appends generated fallback controls. When `text` is `None`, it generates controls for required fields first and then optional fields. Document and table limits are `MAX_UI_DOC_BYTES` (65,536), `MAX_UI_DOC_NODES` (512), `MAX_TABLE_ROWS` (200), `MAX_TABLE_COLUMNS` (32), and `MAX_TABLE_CELL_CHARS` (1,024).
 
+`WorkflowContext.step()` and `async_step()` accept optional `key` and `semantics` parameters routed through a `ContextVar`-scoped `EffectInterpreter` (`provrun.effects`) in `live`, `recovery`, or `historical_replay` mode. Keyed steps hash `(execution_id, key)` and canonical arguments, then save each result as a content-addressed `effect://<effect_key>.<response_sha256>.json` blob (`0o600`) inside a host-only `0o700` folder. Before replay, the interpreter opens the blob with `O_NOFOLLOW`, rejects non-regular files and hardlinks, and checks `response_sha256`. A digest mismatch raises `ProvrunError`. On replay or conflict, the interpreter raises these errors:
+
+- `RunSettingError` for mismatched `tool_name`, `server_uri`, `semantics`, or argument digests, plus unkeyed steps or unrecorded effects in `historical_replay`.
+- `UnsafeEffectAmbiguousError` for `ambiguous` effects and interrupted (`started`) or `failed` `unsafe_to_retry` effects.
+- `ExecutionFencedError` for foreign executions or retryable effects still in flight.
+
+`WorkflowContext.human_ask()` validates the response schema and `ui_doc`, opens a `provrun_waits` row, and raises `RunPausedSignal` so the runner seals the attempt with `run_paused`. In `historical_replay`, it raises `RunSettingError` for new or active waits. It enforces `human_in_loop` policy floors monotonically (`default_deadline_seconds` and `forbid_self_approval=True`), even when `human_in_loop.enabled` is `false`. On resume, `human_ask()` checks the stored wait against `kind`, the response schema digest, `prompt_text`, `required_roles`, and `forbid_self_approval`. It then returns the validated JSON response value without opening a second wait. These errors stop replay:
+
+- `RunSettingError` for mismatched wait fields or an active wait that weakens `forbid_self_approval`.
+- `ExecutionFencedError` for self-approved waits (under `forbid_self_approval=True`), cancelled or timed-out waits, missing payloads, or approval status mismatches.
+
 In the PydanticAI backend, one PydanticAI capability writes `model_called` and `tool_called`. A capability is PydanticAI's hook on each step of an agent run. It records:
 
 - each model request, streamed or not, as `model_called`, with `streamed` and `answered_by` in its data. In a run with `stream: true`, a request that returned text also has `first_token_ms`. Behind a fallback model, `answered_by` names the model that answered;
