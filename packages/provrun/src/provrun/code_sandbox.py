@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -576,10 +577,27 @@ class CodeSandboxSession:
         """Return the number of turns executed in this session."""
         return self._turn_counter
 
+    def reserve_turn_ids(
+        self,
+        turn_ids: Iterable[str],  # Restored turn identifiers (for example "turn_1") already present in /scratch/turns/
+    ) -> None:
+        """Reserve restored turn identifiers so resumed turns do not collide with prior ``O_EXCL`` turn logs.
+
+        Identifiers matching the turn-ID pattern are added; other entries are ignored.
+        """
+        for raw_tid in turn_ids:
+            if isinstance(raw_tid, str) and _TURN_ID_RE.fullmatch(raw_tid):
+                self._used_turn_ids.add(raw_tid)
+
     @property
     def container_name(self) -> str | None:  # Active Docker container name, or None outside Docker mode
         """Return the active Docker container name when running in Docker mode."""
         return self._container_name
+
+    @property
+    def uid_differs(self) -> bool:  # True when the Docker container UID or GID differs from the host process
+        """Return whether the active Docker sandbox runs under a different UID or GID than the host."""
+        return self._uid_differs
 
     def _prepare_host_dirs_and_token(self) -> None:
         """Create host temp directories for turn scripts, broker token file, and /scratch/turns/."""

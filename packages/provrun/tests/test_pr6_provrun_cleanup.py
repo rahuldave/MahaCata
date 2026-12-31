@@ -1887,11 +1887,13 @@ def test_pr6_r1_must_fix_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyP
             seen_limits: list[Any] = []
             from pydantic_ai import Agent as _PAAgent
 
-            orig_run = _PAAgent.run
+            orig_iter = _PAAgent.iter
 
-            async def _spy_run(self: Any, *a: Any, **kw: Any) -> Any:
+            @contextlib.asynccontextmanager
+            async def _spy_iter(self: Any, *a: Any, **kw: Any) -> Any:
                 seen_limits.append(kw.get("usage_limits"))
-                return await orig_run(self, *a, **kw)
+                async with orig_iter(self, *a, **kw) as agent_run:
+                    yield agent_run
 
             ag_none = AgentSpec(
                 name="pai-none",
@@ -1901,7 +1903,7 @@ def test_pr6_r1_must_fix_regressions(tmp_path: Path, monkeypatch: pytest.MonkeyP
                 limits={"request_limit": None},
             )
             backend = PydanticAIBackend(model=TestModel(call_tools=[]))
-            with patch.object(_PAAgent, "run", _spy_run):
+            with patch.object(_PAAgent, "iter", _spy_iter):
                 await backend.execute(ctx, ag_none, rs)
             assert seen_limits and seen_limits[0].request_limit == 5
 
