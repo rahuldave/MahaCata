@@ -4,6 +4,7 @@ from __future__ import annotations
 
 __all__ = [
     "AuthError",
+    "ConflictError",
     "ExecutionError",
     "NotFoundError",
     "PolicyDeniedError",
@@ -38,18 +39,24 @@ class NotFoundError(ProvclientError):
     """Raised when the requested app, execution, run, session or output returns HTTP 404."""
 
 
+class ConflictError(ProvclientError):
+    """Raised when a mutating request loses a compare-and-swap race or hits an HTTP 409 state conflict."""
+
+
 class ExecutionError(ProvclientError):
-    """Raised when a submitted execution finishes in a non-completed terminal state."""
+    """Raised when a submitted execution finishes in a non-completed terminal or disallowed parked state."""
 
     def __init__(
         self,
-        message: str,  # Summary describing the failed or cancelled execution
+        message: str,  # Summary describing the failed, cancelled or parked execution
         *,
-        execution_id: str | None = None,  # Execution identifier that failed or was cancelled
-        run_id: str | None = None,  # Run identifier if one was created before termination
-        status: str | None = None,  # Terminal status such as "failed" or "cancelled"
+        execution_id: str | None = None,  # Execution identifier that failed, cancelled or parked
+        run_id: str | None = None,  # Run identifier if one was created before termination or pause
+        status: str | None = None,  # Terminal or parked status such as "failed", "cancelled" or "waiting_human"
+        wait_id: str | None = None,  # Active wait identifier when raised on a parked waiting_human execution
     ) -> None:
         super().__init__(message)
-        self.execution_id: str | None = execution_id  # Failed or cancelled execution identifier
+        self.execution_id: str | None = execution_id  # Failed, cancelled or parked execution identifier
         self.run_id: str | None = run_id  # Associated run identifier when available
-        self.status: str | None = status  # Terminal status reported by the server
+        self.status: str | None = status  # Status reported by the server
+        self.wait_id: str | None = wait_id  # Active wait identifier when execution parked on HITL
