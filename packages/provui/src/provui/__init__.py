@@ -61,6 +61,7 @@ from .jobs import (
 )
 from .jobs_api import jobs_api_router
 from .tours import TOURS, TourEntry, get_tour, list_tours
+from .waits_api import waits_api_router
 
 __all__ = [
     "CATALOG_ACTIONS",
@@ -125,4 +126,5 @@ __all__ = [
     "verify_password",
     "verify_route_guards",
     "verify_token",
+    "waits_api_router",
 ]

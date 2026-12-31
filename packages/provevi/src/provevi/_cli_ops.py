@@ -352,6 +352,43 @@ def cmd_app_write(args: Any) -> int:
             raise ProveviError("--update-pin requires --profile or an existing profile_uri on the app")
         profile_pin = _resolve_latest_profile_pin(cat, profile_uri)
 
+    raw_input_schema_path = getattr(args, "input_schema", None)
+    clear_input_schema = bool(getattr(args, "clear_input_schema", False))
+    if raw_input_schema_path and clear_input_schema:
+        raise ProveviError("cannot combine --input-schema and --clear-input-schema")
+    if clear_input_schema:
+        input_schema: dict[str, Any] | None = None
+    elif raw_input_schema_path is not None:
+        schema_path = Path(raw_input_schema_path)
+        if not schema_path.is_file():
+            raise ProveviError(f"input schema file not found: {raw_input_schema_path!r}")
+        try:
+            loaded_schema = yaml.safe_load(schema_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            raise ProveviError(f"cannot read input schema {raw_input_schema_path!r}: {exc}") from None
+        if not isinstance(loaded_schema, dict):
+            raise ProveviError(f"input schema {raw_input_schema_path!r} must be a JSON/YAML object")
+        input_schema = loaded_schema
+    else:
+        input_schema = existing_app.input_schema if existing_app else None
+
+    raw_ui_doc_path = getattr(args, "ui_doc", None)
+    clear_ui_doc = bool(getattr(args, "clear_ui_doc", False))
+    if raw_ui_doc_path and clear_ui_doc:
+        raise ProveviError("cannot combine --ui-doc and --clear-ui-doc")
+    if clear_ui_doc:
+        ui_doc: str | None = None
+    elif raw_ui_doc_path is not None:
+        doc_path = Path(raw_ui_doc_path)
+        if not doc_path.is_file():
+            raise ProveviError(f"ui_doc file not found: {raw_ui_doc_path!r}")
+        try:
+            ui_doc = doc_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ProveviError(f"cannot read ui_doc {raw_ui_doc_path!r}: {exc}") from None
+    else:
+        ui_doc = existing_app.ui_doc if existing_app else None
+
     manifest = AppManifest(
         name=name,
         description=description,
@@ -364,6 +401,8 @@ def cmd_app_write(args: Any) -> int:
         experiments=experiments,
         profile_uri=profile_uri,
         profile_pin=profile_pin,
+        input_schema=input_schema,
+        ui_doc=ui_doc,
     )
     rec = write_app(cat, args.uri, manifest, tenant=args.tenant)
     if args.json:

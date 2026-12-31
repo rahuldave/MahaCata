@@ -204,12 +204,23 @@ def _refuse_remote_retrieve(uri: str) -> Any:
 _NO_REMOTE_REGISTRY: referencing.Registry[Any] = referencing.Registry(retrieve=_refuse_remote_retrieve)
 
 
+def _check_valid_utf8_str(value: str, *, label: str) -> str:
+    """Reject lone UTF-16 surrogate code points so strings serialize cleanly as UTF-8."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RunSettingError(f"{label} contains invalid Unicode surrogate characters") from exc
+    return value
+
+
 def _validate_and_clone_json(value: Any, *, max_depth: int, label: str, depth: int = 0) -> Any:
     """Validate finite JSON types within ``max_depth`` and return an isolated copy without ``copy.deepcopy``."""
     if depth > max_depth:
         raise RunSettingError(f"{label} exceeds maximum nesting depth {max_depth}")
-    if value is None or isinstance(value, (bool, str)):
+    if value is None or isinstance(value, bool):
         return value
+    if isinstance(value, str):
+        return _check_valid_utf8_str(value, label=label)
     if isinstance(value, int):
         if value.bit_length() > MAX_INT_BITS:
             raise RunSettingError(f"{label} integer exceeds maximum magnitude ({MAX_INT_BITS} bits)")
@@ -225,7 +236,8 @@ def _validate_and_clone_json(value: Any, *, max_depth: int, label: str, depth: i
         for k, v in value.items():
             if not isinstance(k, str):
                 raise RunSettingError(f"{label} mapping keys must be strings, got {type(k).__name__}")
-            out[k] = _validate_and_clone_json(v, max_depth=max_depth, label=label, depth=depth + 1)
+            clean_k = _check_valid_utf8_str(k, label=label)
+            out[clean_k] = _validate_and_clone_json(v, max_depth=max_depth, label=label, depth=depth + 1)
         return out
     raise RunSettingError(f"{label} contains non-JSON value of type {type(value).__name__}")
 

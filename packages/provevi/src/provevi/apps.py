@@ -10,6 +10,7 @@ configuration (YAML or etcd) under the ``apps`` section (shared, per-tenant or
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -69,7 +70,67 @@ _KEYS = (
     "experiments",
     "profile_uri",
     "profile_pin",
+    "input_schema",
+    "ui_doc",
 )
+
+_MAX_START_FORM_BYTES = 64 * 1024
+
+
+def _validate_start_form(
+    input_schema: Any,
+    ui_doc: Any,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate optional ``AppManifest`` start-form ``input_schema`` and ``ui_doc``."""
+    clean_schema: dict[str, Any] | None = None
+    if input_schema is not None:
+        if not isinstance(input_schema, Mapping):
+            raise ProveviError("an app's input_schema must be a JSON Schema mapping")
+        try:
+            raw_json = json.dumps(dict(input_schema), allow_nan=False, sort_keys=True)
+        except (TypeError, ValueError) as exc:
+            raise ProveviError(f"an app's input_schema must be finite JSON: {exc}") from None
+        if len(raw_json.encode("utf-8")) > _MAX_START_FORM_BYTES:
+            raise ProveviError(f"an app's input_schema exceeds {_MAX_START_FORM_BYTES} bytes")
+        clean_schema = json.loads(raw_json)
+        try:
+            from provrun.errors import RunSettingError
+            from provrun.hitl import validate_wait_schema
+        except ImportError:  # pragma: no cover - provevi installed standalone without provrun
+            pass
+        else:
+            try:
+                clean_schema, _ = validate_wait_schema(clean_schema)
+            except RunSettingError as exc:
+                raise ProveviError(f"invalid app input_schema: {exc}") from None
+
+    clean_ui_doc: str | None = None
+    if ui_doc is not None:
+        if not isinstance(ui_doc, str):
+            raise ProveviError("an app's ui_doc must be text")
+        if "\x00" in ui_doc:
+            raise ProveviError("an app's ui_doc must not contain NUL bytes")
+        if not ui_doc.strip():
+            raise ProveviError("an app's ui_doc must not be empty")
+        try:
+            ui_doc_bytes = ui_doc.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ProveviError("an app's ui_doc must be valid UTF-8 without lone surrogates") from None
+        if len(ui_doc_bytes) > _MAX_START_FORM_BYTES:
+            raise ProveviError(f"an app's ui_doc exceeds {_MAX_START_FORM_BYTES} bytes")
+        clean_ui_doc = ui_doc
+        try:
+            from provrun.errors import RunSettingError
+            from provrun.ui_doc import compile_ui_doc
+        except ImportError:  # pragma: no cover - provevi installed standalone without provrun
+            pass
+        else:
+            try:
+                compile_ui_doc(clean_ui_doc, schema=clean_schema)
+            except RunSettingError as exc:
+                raise ProveviError(f"invalid app ui_doc: {exc}") from None
+
+    return clean_schema, clean_ui_doc
 
 
 def _canonical_app_uri(uri: str) -> str:
@@ -141,6 +202,8 @@ class AppManifest:
     experiments: tuple[str, ...] = field(default=())  # Optional additional experiment:// URIs
     profile_uri: str | None = None  # Optional governance profile:// URI
     profile_pin: str | None = None  # Optional pinned governance profile://...?at=commit:... URI
+    input_schema: dict[str, Any] | None = None  # Optional Draft 2020-12 JSON Schema for the app start form
+    ui_doc: str | None = None  # Optional validated ui_doc Markdown for the app start form
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -173,6 +236,7 @@ class AppManifest:
             pin_base = prof_pin.split("?", 1)[0].rstrip("/")
             if pin_base != prof_uri:
                 raise ProveviError(f"profile_pin {prof_pin!r} does not match profile_uri {prof_uri!r}")
+        clean_schema, clean_ui_doc = _validate_start_form(self.input_schema, self.ui_doc)
         object.__setattr__(self, "name", self.name.strip())
         object.__setattr__(self, "surfaces", surfaces)
         object.__setattr__(self, "entrypoints", entrypoints)
@@ -181,10 +245,12 @@ class AppManifest:
         object.__setattr__(self, "experiments", exps)
         object.__setattr__(self, "profile_uri", prof_uri)
         object.__setattr__(self, "profile_pin", prof_pin)
+        object.__setattr__(self, "input_schema", clean_schema)
+        object.__setattr__(self, "ui_doc", clean_ui_doc)
 
     def to_dict(self) -> dict[str, Any]:  # Plain mapping stored under apps.<uri> in catalog config
         """Return the app manifest as a plain dictionary."""
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "description": self.description,
             "owner": self.owner,
@@ -197,6 +263,11 @@ class AppManifest:
             "profile_uri": self.profile_uri,
             "profile_pin": self.profile_pin,
         }
+        if self.input_schema is not None:
+            out["input_schema"] = copy.deepcopy(self.input_schema)
+        if self.ui_doc is not None:
+            out["ui_doc"] = self.ui_doc
+        return out
 
     def to_bytes(self) -> bytes:  # UTF-8 YAML bytes
         """Serialize this manifest as YAML with keys in a fixed order."""
@@ -237,6 +308,8 @@ class AppManifest:
                 experiments=tuple(data.get("experiments") or ()),
                 profile_uri=data.get("profile_uri"),
                 profile_pin=data.get("profile_pin"),
+                input_schema=data.get("input_schema"),
+                ui_doc=data.get("ui_doc"),
             )
         except ProveviError as exc:
             raise ProveviError(f"{where}: {exc}") from None
@@ -262,6 +335,8 @@ class AppRecord:
             "sha256": self.sha256,
             "tenant": self.tenant,
             "app": d,
+            "input_schema": copy.deepcopy(self.app.input_schema),
+            "ui_doc": self.app.ui_doc,
             **d,
         }
 

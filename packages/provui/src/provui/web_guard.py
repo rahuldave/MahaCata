@@ -54,6 +54,7 @@ DECLARED_SPA_PREFIXES: tuple[str, ...] = (
     "answers",
     "data",
     "runs",
+    "waits",
     "audit",
     "systems",
 )
@@ -580,6 +581,11 @@ def resolve_web_route_requirements(
                 return [("catalog.read", f"{prefix}{_encode_path(segs[2:])}")]
             return [("catalog.read", prefix)]
         return [("catalog.read", "*")]
+
+    if head == "waits":
+        if len(segs) >= 2:
+            return [("run.read", _encode_seg(segs[1]))]
+        return [("run.read", "*")]
 
     if head == "audit":
         return [("evidence.read", "*")]

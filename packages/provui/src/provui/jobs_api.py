@@ -31,7 +31,7 @@ from provevi import (
 )
 from provevi.projects import _canonical_project_uri
 from provevi.telemetry import TelemetryPolicy
-from provrun import ExecutionHandle, ProvrunError, RunFile, RunFileError
+from provrun import PARKED_EXECUTION_STATUSES, ExecutionHandle, ProvrunError, RunFile, RunFileError
 from provrun.access import Grant
 from provrun.spec import load_yaml
 
@@ -273,7 +273,7 @@ def _execution_resources_and_scope(
     project_uri: str | None = None,
     parent_run: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
-    """Collect canonical broker resources and org/domain/env scope for one job or execution."""
+    """Collect canonical broker resources and org/domain/env/app/surface scope for one job or execution."""
     resources: list[str] = []
     scope: dict[str, str] = {}
 
@@ -290,9 +290,15 @@ def _execution_resources_and_scope(
             val = src.get(key)
             if key not in scope and isinstance(val, str) and val.strip():
                 scope[key] = val.strip()
+        raw_surf = src.get("surface")
+        if "surface" not in scope and isinstance(raw_surf, str) and raw_surf.strip():
+            scope["surface"] = raw_surf.strip()
 
     for uri in (app_uri, meta.get("app_uri")):
-        _add(_normalize_resource_uri(uri if isinstance(uri, str) else None))
+        norm_app = _normalize_resource_uri(uri if isinstance(uri, str) else None)
+        _add(norm_app)
+        if norm_app and "app" not in scope:
+            scope["app"] = norm_app
     for uri in (experiment_uri, meta.get("experiment_uri")):
         _add(_normalize_resource_uri(uri if isinstance(uri, str) else None, default_scheme="experiment"))
     for uri in (project_uri, meta.get("project_uri")):
@@ -336,7 +342,13 @@ def _execution_resources_and_scope(
             for key in ("project_uri", "app_uri"):
                 val = row.get(key)
                 if isinstance(val, str) and val.strip():
-                    _add(_normalize_resource_uri(val))
+                    norm_u = _normalize_resource_uri(val)
+                    _add(norm_u)
+                    if key == "app_uri" and norm_u and "app" not in scope:
+                        scope["app"] = norm_u
+            row_surf = row.get("surface")
+            if "surface" not in scope and isinstance(row_surf, str) and row_surf.strip():
+                scope["surface"] = row_surf.strip()
     return resources, scope
 
 
@@ -619,7 +631,7 @@ async def _tail_execution_sse(
     after: int,
     level: str | None = None,
 ) -> AsyncIterator[str]:
-    """Stream NDJSON execution events from ExecutionStore handle.event_log_path as SSE frames."""
+    """Stream NDJSON execution events as SSE frames, emitting a waiting_human or paused frame before closing."""
     last_n = after
     seq_n = 0
     log_roots = supervisor.allowed_log_roots()
@@ -682,6 +694,27 @@ async def _tail_execution_sse(
         if more_data:
             await asyncio.sleep(0)
             continue
+        if handle.status in PARKED_EXECUTION_STATUSES:
+            parked_frame: dict[str, Any] = {
+                "n": last_n + 1,
+                "type": handle.status,
+                "status": handle.status,
+                "execution_id": handle.execution_id,
+            }
+            if handle.run_ids and handle.kind != "judge_pass":
+                parked_frame["run_id"] = handle.run_ids[-1]
+            meta = handle.metadata if isinstance(handle.metadata, Mapping) else {}
+            active_wait_id = meta.get("active_wait_id") if isinstance(meta.get("active_wait_id"), str) else None
+            get_active_wait = getattr(supervisor.execution_store, "get_active_wait", None)
+            active_wait = get_active_wait(handle.execution_id) if callable(get_active_wait) else None
+            if active_wait is not None:
+                parked_frame["wait_id"] = active_wait.wait_id
+                parked_frame["wait_key"] = active_wait.wait_key
+                parked_frame["kind"] = active_wait.kind
+            elif active_wait_id:
+                parked_frame["wait_id"] = active_wait_id
+            yield _sse_frame(parked_frame)
+            return
         if handle.status in TERMINAL_EXECUTION_STATUSES:
             synth: dict[str, Any] = {"n": last_n + 1, "type": "done", "status": handle.status}
             if handle.run_ids and handle.kind != "judge_pass":
@@ -1522,11 +1555,13 @@ def jobs_api_router() -> APIRouter:  # Guarded /api/v1 router for Phase 3 endpoi
                     b_denied = _check_handle_access(broker, principal, ev_store, active_exec, action="evidence.bodies")
                     if b_denied is not None:
                         raise AccessForbiddenError(b_denied)
-                return StreamingResponse(
-                    _tail_execution_sse(request, sup, active_exec.execution_id, after=start_after, level=level),
-                    media_type="text/event-stream",
-                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-                )
+                has_ev_row = ev_store is not None and ev_store.run(safe_id) is not None
+                if not (active_exec.status in PARKED_EXECUTION_STATUSES and has_ev_row):
+                    return StreamingResponse(
+                        _tail_execution_sse(request, sup, active_exec.execution_id, after=start_after, level=level),
+                        media_type="text/event-stream",
+                        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+                    )
 
         store: QueryableEvidenceStore | None = request.app.state.evidence_store
         if store is None:

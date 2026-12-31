@@ -236,7 +236,7 @@ def test_orchestrator_and_docker_hardening_2a4(tmp_path: Path, monkeypatch: pyte
             __import__("provrun.durability_store", fromlist=["flush_journal_outbox"]).flush_journal_outbox,
         )
         eid_rts = _eid("exec-rts")
-        ev_rts = tmp_path / "rts.ndjson"
+        ev_rts = orch.work_dir / "rts.ndjson"
         store.upsert(
             ExecutionHandle(
                 execution_id=eid_rts,
