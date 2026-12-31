@@ -44,19 +44,41 @@ import hashlib
 import inspect
 import itertools
 import json
+import logging
 import math
 import os
 import re
 import stat
 import threading
 import urllib.parse
-from collections.abc import Mapping
+import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from provevi.events import canonical as _canonical
+from provevi.events import sha256_bytes
+
 from .. import otel, telemetry
+from ..checkpoints import (
+    read_checkpoint_blob,
+    restore_scratch_turns,
+    restore_workspace_delta,
+    snapshot_scratch_turns,
+    snapshot_workspace_delta,
+    write_checkpoint_blob,
+)
 from ..cost import estimate_call_cost, extract_usage_details
-from ..errors import ProvrunError, RunSettingError
+from ..durability_store import CheckpointRecord, WaitRecord, flush_journal_outbox
+from ..effects import (
+    MAX_WAIT_CONTEXT_BYTES,
+    _DEFAULT_DEADLINE_SECONDS,
+    _loads_strict_json,
+    _utc_after_seconds,
+    _validate_strict_json,
+    current_effect_interpreter,
+)
+from ..errors import ExecutionFencedError, ProvrunError, RunPausedSignal, RunSettingError
 from ..mcp_cli import broker_http_request
 from ..mcp_gateway import McpGatewayError
 from ..outputs import write_regular_file_nofollow
@@ -67,8 +89,12 @@ if TYPE_CHECKING:
     from pydantic_ai.toolsets import AbstractToolset
 
     from ..context import RunContext
+    from ..effects import EffectInterpreter
     from ..spec import AgentSpec, RunSpec
     from ..tools import ToolRegistry
+
+_LOG = logging.getLogger(__name__)
+_RESTORED_TURN_LOG_RE = re.compile(r"^(turn_[A-Za-z0-9._-]+)_(?:stdout|stderr)\.txt\Z")
 
 __all__ = ["PydanticAIBackend", "broker_gateway_toolset", "code_mode_toolset", "evidence_capability"]
 
@@ -345,6 +371,8 @@ def broker_gateway_toolset(
     Each exposed tool is namespaced as ``mcp__<server>__<tool>`` and routed back to the
     exact ``server_uri`` via ``POST /api/v1/broker/{execution_id}/mcp`` so all broker policy,
     credential leasing, rate limits, response caps, and ``observed`` evidence apply.
+    An HTTP 202 ``waiting_human`` reply raises ``RunPausedSignal`` (or ``McpGatewayError``
+    with status 502 when ``wait_id`` is missing).
     """
     _needs()
     clean_exec = execution_id.strip() if isinstance(execution_id, str) else ""
@@ -518,13 +546,21 @@ def broker_gateway_toolset(
             if status == 202 and payload.get("status") == "waiting_human":
                 from ..errors import RunPausedSignal
 
+                raw_wid = payload.get("wait_id")
+                wait_id_val = raw_wid.strip() if isinstance(raw_wid, str) and raw_wid.strip() else None
+                if wait_id_val is None:
+                    raise McpGatewayError(
+                        f"BrokerGateway HTTP 202 waiting_human response for {server_name}/{orig_name} "
+                        "missing non-empty 'wait_id'",
+                        status_code=502,
+                    )
                 pause_meta = {
                     k: payload[k]
                     for k in ("wait_id", "wait_key", "effect_key", "kind", "policy_rule")
                     if payload.get(k) is not None
                 }
+                pause_meta["wait_id"] = wait_id_val
                 pause_meta["reason"] = "waiting_human"
-                wait_id_val = str(payload["wait_id"]) if payload.get("wait_id") else None
                 raise RunPausedSignal(
                     f"MCP tool {server_name}/{orig_name} paused awaiting human approval",
                     wait_id=wait_id_val,
@@ -1144,11 +1180,990 @@ def _infer_model_with_env(infer_model_fn: Any, model_name: str, env: dict[str, s
     return _call_with_env_overlay(infer_model_fn, model_name, env=env)
 
 
+def _resolve_durability_context(
+    run: RunSpec,
+    explicit_interp: EffectInterpreter | None,
+) -> tuple[EffectInterpreter | None, bool, list[Any]]:
+    """Resolve active ``EffectInterpreter``, deferred-tool enablement, and compiled ``human_in_loop`` policies."""
+    eff_interp = current_effect_interpreter() or explicit_interp
+    broker_sess = getattr(run, "broker_session", None)
+    run_exec_id = (
+        broker_sess.effective_store_execution_id()
+        if broker_sess is not None and hasattr(broker_sess, "effective_store_execution_id")
+        else getattr(run, "execution_id", None)
+    )
+    if run_exec_id is not None and eff_interp is not None and eff_interp.execution_id != run_exec_id:
+        raise RunSettingError(
+            f"EffectInterpreter execution_id {eff_interp.execution_id!r} does not match "
+            f"run execution_id {run_exec_id!r}"
+        )
+    hil_policies = [
+        pol.human_in_loop
+        for pol in (getattr(run, "profile", None), getattr(eff_interp, "profile_policy", None))
+        if pol is not None and getattr(pol, "human_in_loop", None) is not None
+    ]
+    hil_enabled = any(bool(getattr(h, "enabled", False)) for h in hil_policies)
+    enable_deferred = eff_interp is not None or hil_enabled
+    return eff_interp, enable_deferred, hil_policies
+
+
+def _parse_tool_call_args(part: Any) -> Any:
+    """Return parsed JSON arguments for a PydanticAI ``ToolCallPart``."""
+    args_as_dict = getattr(part, "args_as_dict", None)
+    if callable(args_as_dict):
+        try:
+            return args_as_dict()
+        except Exception:  # noqa: BLE001 - fall back to raw args when not a JSON object
+            pass
+    return getattr(part, "args", None)
+
+
+def _compute_deferred_wait_key(turn_index: int, requests: Any) -> str:
+    """Compute the deterministic ``deferred:<turn>:<hash>`` wait key for one ``DeferredToolRequests`` batch."""
+    items: list[dict[str, Any]] = []
+    for part in sorted(requests.approvals, key=lambda p: str(p.tool_call_id)):
+        items.append(
+            {
+                "kind": "approval",
+                "tool_call_id": str(part.tool_call_id),
+                "tool_name": str(part.tool_name),
+                "args": _parse_tool_call_args(part),
+            }
+        )
+    for part in sorted(requests.calls, key=lambda p: str(p.tool_call_id)):
+        items.append(
+            {
+                "kind": "call",
+                "tool_call_id": str(part.tool_call_id),
+                "tool_name": str(part.tool_name),
+                "args": _parse_tool_call_args(part),
+            }
+        )
+    raw = json.dumps(items, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+    digest = sha256_bytes(raw)[:16]
+    return f"deferred:{turn_index}:{digest}"
+
+
+def _build_deferred_wait_spec(
+    requests: Any,
+    *,
+    turn_index: int,
+) -> tuple[str, str, dict[str, Any], str, str | None]:
+    """Build ``(kind, prompt_text, schema_dict, context_json, ui_doc_text)`` for ``DeferredToolRequests``."""
+    from ..hitl import ApprovalResponse, schema_from_model_or_dict
+
+    approvals = list(getattr(requests, "approvals", ()) or ())
+    calls = list(getattr(requests, "calls", ()) or ())
+    metadata_map = getattr(requests, "metadata", None) or {}
+    if not approvals and not calls:
+        raise RunSettingError("DeferredToolRequests contains neither approvals nor calls")
+
+    seen_ids: set[str] = set()
+    approval_entries: list[dict[str, Any]] = []
+    call_entries: list[dict[str, Any]] = []
+    for bucket_name, src_list, dst_list in (
+        ("approvals", approvals, approval_entries),
+        ("calls", calls, call_entries),
+    ):
+        for part in src_list:
+            tc_id = str(getattr(part, "tool_call_id", "") or "").strip()
+            if not tc_id:
+                raise RunSettingError(f"DeferredToolRequests {bucket_name} entry has an empty tool_call_id")
+            if tc_id in seen_ids:
+                raise RunSettingError(f"DeferredToolRequests contains duplicate tool_call_id {tc_id!r}")
+            seen_ids.add(tc_id)
+            entry: dict[str, Any] = {
+                "tool_call_id": tc_id,
+                "tool_name": str(getattr(part, "tool_name", "") or "tool"),
+                "args": _parse_tool_call_args(part),
+            }
+            if isinstance(metadata_map, Mapping) and tc_id in metadata_map:
+                entry["metadata"] = metadata_map[tc_id]
+            dst_list.append(entry)
+
+    def _encode_context(app_rows: list[dict[str, Any]], call_rows: list[dict[str, Any]]) -> str:
+        """Serialize full deferred request context or a compact fallback when it exceeds size or depth limits."""
+        full_ctx = {"turn_index": turn_index, "approvals": app_rows, "calls": call_rows}
+        try:
+            clean = _validate_strict_json(full_ctx, max_depth=16, label="deferred wait context")
+            raw_bytes = _canonical(clean).encode("utf-8")
+            if len(raw_bytes) <= MAX_WAIT_CONTEXT_BYTES:
+                return raw_bytes.decode("utf-8")
+        except RunSettingError:
+            pass
+        compact_ctx = {
+            "turn_index": turn_index,
+            "approvals": [{"tool_call_id": e["tool_call_id"], "tool_name": e["tool_name"]} for e in app_rows],
+            "calls": [{"tool_call_id": e["tool_call_id"], "tool_name": e["tool_name"]} for e in call_rows],
+            "context_truncated": True,
+        }
+        return _canonical(compact_ctx)
+
+    context_json = _encode_context(approval_entries, call_entries)
+
+    if len(approval_entries) == 1 and not call_entries:
+        entry = approval_entries[0]
+        kind = "approval"
+        prompt_text = f"Approve tool call {entry['tool_name']} ({entry['tool_call_id']})"
+        schema_dict = schema_from_model_or_dict(ApprovalResponse)
+        ui_doc_text: str | None = (
+            "## Tool Approval Required\n\n"
+            '<Callout kind="warning">The agent requested approval before running a tool call.</Callout>\n\n'
+            '<Confirm name="approved" approve-label="Approve" reject-label="Reject" />\n'
+            '<Field name="comment" label="Comment" help="Optional note for the agent" />\n'
+        )
+        return kind, prompt_text, schema_dict, context_json, ui_doc_text
+
+    approval_props = {
+        e["tool_call_id"]: {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["approved"],
+            "properties": {
+                "approved": {"type": "boolean"},
+                "comment": {"type": "string", "default": ""},
+                "override_args": {"type": "object"},
+            },
+        }
+        for e in approval_entries
+    }
+    if not call_entries:
+        names = ", ".join(e["tool_name"] for e in approval_entries)
+        kind = "approval"
+        prompt_text = f"Approve {len(approval_entries)} deferred tool calls: {names}"
+        schema_dict = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["approved", "approvals"],
+            "properties": {
+                "approved": {"type": "boolean"},
+                "comment": {"type": "string", "default": ""},
+                "approvals": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [e["tool_call_id"] for e in approval_entries],
+                    "properties": approval_props,
+                },
+            },
+        }
+        return kind, prompt_text, schema_dict, context_json, None
+
+    call_props = {
+        e["tool_call_id"]: {
+            "description": f"Result for deferred tool {e['tool_name']} ({e['tool_call_id']})",
+        }
+        for e in call_entries
+    }
+    properties: dict[str, Any] = {
+        "calls": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [e["tool_call_id"] for e in call_entries],
+            "properties": call_props,
+        }
+    }
+    required_keys = ["calls"]
+    if approval_entries:
+        properties["approvals"] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [e["tool_call_id"] for e in approval_entries],
+            "properties": approval_props,
+        }
+        required_keys.append("approvals")
+    names = ", ".join(e["tool_name"] for e in [*approval_entries, *call_entries])
+    kind = "form"
+    prompt_text = f"Provide results for {len(approval_entries) + len(call_entries)} deferred tool calls: {names}"
+    schema_dict = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": required_keys,
+        "properties": properties,
+    }
+    return kind, prompt_text, schema_dict, context_json, None
+
+
+def _extract_unpaired_tool_calls(messages: Sequence[Any]) -> list[Any]:
+    """Return any unpaired ``ToolCallPart``s at the tail of ``messages``."""
+    from pydantic_ai.messages import ModelRequest, ModelResponse, RetryPromptPart, ToolCallPart, ToolReturnPart
+
+    if not messages:
+        return []
+    last = messages[-1]
+    if isinstance(last, ModelResponse):
+        return [p for p in last.parts if isinstance(p, ToolCallPart)]
+    idx = len(messages) - 1
+    trailing_reqs: list[Any] = []
+    while idx >= 0 and isinstance(messages[idx], ModelRequest):
+        trailing_reqs.append(messages[idx])
+        idx -= 1
+    if trailing_reqs and idx >= 0 and isinstance(messages[idx], ModelResponse):
+        prev_calls = [p for p in messages[idx].parts if isinstance(p, ToolCallPart)]
+        if not prev_calls:
+            return []
+        answered_ids = {
+            p.tool_call_id
+            for req in trailing_reqs
+            for p in req.parts
+            if isinstance(p, (ToolReturnPart, RetryPromptPart)) and getattr(p, "tool_call_id", None) is not None
+        }
+        return [p for p in prev_calls if p.tool_call_id not in answered_ids]
+    return []
+
+
+def _find_matching_deferred_wait(
+    store: Any,
+    execution_id: str,
+    *,
+    turn_index: int,
+    unpaired_ids: set[str],
+) -> WaitRecord | None:
+    """Find the ``deferred:<turn>:...`` wait whose declared tool_call_ids match ``unpaired_ids``."""
+    prefix = f"deferred:{turn_index}:"
+    if hasattr(store, "list_waits_by_key_prefix"):
+        candidates = store.list_waits_by_key_prefix(execution_id, prefix)
+    else:
+        candidates = [
+            w
+            for w in store.list_waits(execution_id=execution_id, limit=100_000)
+            if w.wait_key and w.wait_key.startswith(prefix)
+        ]
+    for wait in candidates:
+        if not wait.wait_key or not wait.wait_key.startswith(prefix):
+            continue
+        try:
+            ctx_obj = _loads_strict_json(wait.context_json, label="deferred wait context_json")
+        except RunSettingError:
+            continue
+        if not isinstance(ctx_obj, Mapping):
+            continue
+        app_ids = {
+            str(item.get("tool_call_id"))
+            for item in (ctx_obj.get("approvals") or [])
+            if isinstance(item, Mapping) and item.get("tool_call_id")
+        }
+        call_ids = {
+            str(item.get("tool_call_id"))
+            for item in (ctx_obj.get("calls") or [])
+            if isinstance(item, Mapping) and item.get("tool_call_id")
+        }
+        if (app_ids | call_ids) == unpaired_ids:
+            return wait
+    return None
+
+
+def _build_deferred_tool_results_from_wait(
+    wait: WaitRecord,
+    *,
+    eff_interp: EffectInterpreter,
+    ctx: RunContext,
+    hil_policies: Sequence[Any],
+) -> Any:
+    """Validate a resolved ``deferred:`` wait and construct ``DeferredToolResults``."""
+    from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
+
+    from ..hitl import validate_wait_response, validate_wait_schema
+
+    policy_fsa = any(h.effective_forbid_self_approval() for h in hil_policies)
+    eff_fsa = bool(wait.forbid_self_approval or policy_fsa)
+    if wait.status == "active":
+        if eff_fsa and not wait.forbid_self_approval:
+            raise RunSettingError(
+                f"deferred wait {wait.wait_id!r} is active with forbid_self_approval=False, "
+                "violating forbid_self_approval=True"
+            )
+        if eff_interp.mode == "historical_replay":
+            raise RunSettingError(f"historical_replay cannot resume unresolved active wait {wait.wait_id!r}")
+        raise RunPausedSignal(
+            f"execution paused on active wait {wait.wait_id}",
+            wait_id=wait.wait_id,
+            reason="waiting_human",
+            pause_data={
+                "wait_id": wait.wait_id,
+                "wait_key": wait.wait_key,
+                "kind": wait.kind,
+                "reason": "waiting_human",
+            },
+        )
+    if wait.status in ("timed_out", "cancelled"):
+        raise ExecutionFencedError(f"deferred wait {wait.wait_id!r} ended with status {wait.status!r}")
+    if eff_fsa and (
+        wait.resolved_by_principal_id in (wait.requested_by_principal_id, eff_interp.requested_by_principal_id)
+        or (
+            wait.resolved_by_actor is not None
+            and wait.resolved_by_actor in (wait.requested_by_actor, eff_interp.requested_by_actor)
+        )
+    ):
+        raise ExecutionFencedError(
+            f"deferred wait {wait.wait_id!r} was self-approved and cannot replay under forbid_self_approval=True"
+        )
+    if not wait.response_json:
+        raise ExecutionFencedError(
+            f"deferred wait {wait.wait_id!r} ended with status {wait.status!r} and no response payload"
+        )
+
+    schema_obj = _loads_strict_json(wait.response_schema_json, label="deferred wait response_schema_json")
+    _, schema_sha256 = validate_wait_schema(schema_obj)
+    parsed_resp = _loads_strict_json(wait.response_json, label="deferred wait response_json")
+    validated_resp, resp_sha256 = validate_wait_response(schema_obj, parsed_resp)
+    if not isinstance(validated_resp, Mapping):
+        raise ExecutionFencedError(f"deferred wait {wait.wait_id!r} response must be a JSON object")
+
+    ctx_obj = _loads_strict_json(wait.context_json, label="deferred wait context_json")
+    if not isinstance(ctx_obj, Mapping):
+        raise ExecutionFencedError(f"deferred wait {wait.wait_id!r} context_json must be a JSON object")
+    approval_ids = [
+        str(item["tool_call_id"])
+        for item in (ctx_obj.get("approvals") or [])
+        if isinstance(item, Mapping) and item.get("tool_call_id")
+    ]
+    call_ids = [
+        str(item["tool_call_id"])
+        for item in (ctx_obj.get("calls") or [])
+        if isinstance(item, Mapping) and item.get("tool_call_id")
+    ]
+
+    if wait.kind == "approval":
+        if wait.status not in ("approved", "rejected"):
+            raise ExecutionFencedError(
+                f"approval wait {wait.wait_id!r} ended with invalid status {wait.status!r}; "
+                "expected 'approved' or 'rejected'"
+            )
+        top_approved = validated_resp.get("approved")
+        if isinstance(top_approved, bool) and top_approved is not (wait.status == "approved"):
+            raise ExecutionFencedError(
+                f"approval wait {wait.wait_id!r} status {wait.status!r} contradicts response approved={top_approved!r}"
+            )
+
+    approvals_out: dict[str, Any] = {}
+    calls_out: dict[str, Any] = {}
+
+    if len(approval_ids) == 1 and not call_ids:
+        tc_id = approval_ids[0]
+        if validated_resp.get("approved") is True:
+            approvals_out[tc_id] = ToolApproved()
+        else:
+            comment = str(validated_resp.get("comment") or "").strip()
+            approvals_out[tc_id] = ToolDenied(message=comment or "Tool call was denied by human reviewer.")
+    else:
+        raw_approvals = validated_resp.get("approvals") if approval_ids else {}
+        if approval_ids and not isinstance(raw_approvals, Mapping):
+            raise ExecutionFencedError(f"deferred wait {wait.wait_id!r} response missing 'approvals' mapping")
+        for tc_id in approval_ids:
+            item = raw_approvals[tc_id] if isinstance(raw_approvals, Mapping) and tc_id in raw_approvals else None
+            if not isinstance(item, Mapping) or not isinstance(item.get("approved"), bool):
+                raise ExecutionFencedError(f"deferred wait {wait.wait_id!r} missing approval decision for {tc_id!r}")
+            if wait.kind == "approval" and wait.status == "rejected" and item["approved"]:
+                raise ExecutionFencedError(
+                    f"rejected approval wait {wait.wait_id!r} cannot approve tool_call_id {tc_id!r}"
+                )
+            if item["approved"]:
+                raw_override = item.get("override_args")
+                override_args = dict(raw_override) if isinstance(raw_override, Mapping) else None
+                approvals_out[tc_id] = ToolApproved(override_args=override_args)
+            else:
+                comment = str(item.get("comment") or "").strip()
+                approvals_out[tc_id] = ToolDenied(message=comment or "Tool call was denied by human reviewer.")
+        raw_calls = validated_resp.get("calls") if call_ids else {}
+        if call_ids and not isinstance(raw_calls, Mapping):
+            raise ExecutionFencedError(f"deferred wait {wait.wait_id!r} response missing 'calls' mapping")
+        for tc_id in call_ids:
+            if not isinstance(raw_calls, Mapping) or tc_id not in raw_calls:
+                raise ExecutionFencedError(f"deferred wait {wait.wait_id!r} missing call result for {tc_id!r}")
+            calls_out[tc_id] = raw_calls[tc_id]
+
+    ev_data: dict[str, Any] = {
+        "wait_id": wait.wait_id,
+        "kind": wait.kind,
+        "decision": wait.decision or wait.status,
+        "response_schema_sha256": schema_sha256,
+        "response_sha256": resp_sha256,
+        "fencing_epoch": eff_interp.fencing_epoch,
+    }
+    if wait.grant_id:
+        ev_data["grant_id"] = wait.grant_id
+    ctx.recorder.emit(
+        "human_wait_resolved",
+        "PydanticAIBackend",
+        data=ev_data,
+        payload={"response_json": validated_resp},
+    )
+    if wait.kind == "approval":
+        appr_ev = "human_approval_granted" if wait.status == "approved" else "human_approval_denied"
+        ctx.recorder.emit(appr_ev, "PydanticAIBackend", data=ev_data)
+
+    return DeferredToolResults(approvals=approvals_out, calls=calls_out)
+
+
+def _commit_pydantic_checkpoint(
+    eff_interp: EffectInterpreter,
+    ctx: RunContext,
+    run: RunSpec,
+    messages: Sequence[Any],
+    *,
+    step_seq: int,
+) -> CheckpointRecord:
+    """Persist serialized messages plus optional scratch/workspace snapshots and commit a fenced checkpoint row."""
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+    msg_bytes = ModelMessagesTypeAdapter.dump_json(list(messages))
+    messages_uri, messages_sha256 = write_checkpoint_blob(
+        eff_interp.blob_root,
+        kind="messages",
+        data=msg_bytes,
+    )
+    scratch_uri = snapshot_scratch_turns(run.scratch_dir, eff_interp.blob_root)
+    workspace_uri: str | None = None
+    if run.workspace_dir is not None and run.workspace_dir.is_dir():
+        workspace_uri = snapshot_workspace_delta(
+            run.workspace_dir,
+            eff_interp.blob_root,
+            baseline_dir=run.workspace_source_dir,
+        )
+    journal_seq = 0
+    if eff_interp.journal is not None:
+        try:
+            recs = eff_interp.journal.read_since(eff_interp.execution_id, fencing_epoch=eff_interp.fencing_epoch)
+            journal_seq = recs[-1].seq if recs else 0
+        except Exception as exc:  # noqa: BLE001 - best-effort journal_seq watermark
+            _LOG.warning("cannot read journal watermark for %s: %s", eff_interp.execution_id, exc)
+    rec = CheckpointRecord(
+        execution_id=eff_interp.execution_id,
+        attempt_id=eff_interp.attempt_id,
+        step_seq=step_seq,
+        fencing_epoch=eff_interp.fencing_epoch,
+        run_id=ctx.run_id,
+        backend_kind="pydantic_ai",
+        messages_sha256=messages_sha256,
+        messages_uri=messages_uri,
+        scratch_snapshot_uri=scratch_uri,
+        workspace_snapshot_uri=workspace_uri,
+        journal_seq=journal_seq,
+    )
+    return eff_interp.store.record_checkpoint(rec)
+
+
+def _check_wait_forbid_self_approval(
+    wait: WaitRecord,
+    *,
+    eff_interp: EffectInterpreter,
+    hil_policies: Sequence[Any],
+) -> None:
+    """Enforce monotonic ``forbid_self_approval`` on active or resolved waits."""
+    policy_fsa = any(h.effective_forbid_self_approval() for h in hil_policies)
+    eff_fsa = bool(wait.forbid_self_approval or policy_fsa)
+    if not eff_fsa:
+        return
+    if wait.status == "active":
+        if not wait.forbid_self_approval:
+            raise RunSettingError(
+                f"wait {wait.wait_id!r} is active with forbid_self_approval=False, violating forbid_self_approval=True"
+            )
+        return
+    if wait.resolved_by_principal_id in (wait.requested_by_principal_id, eff_interp.requested_by_principal_id) or (
+        wait.resolved_by_actor is not None
+        and wait.resolved_by_actor in (wait.requested_by_actor, eff_interp.requested_by_actor)
+    ):
+        raise ExecutionFencedError(
+            f"wait {wait.wait_id!r} was self-approved and cannot replay under forbid_self_approval=True"
+        )
+
+
+def _emit_human_steered(
+    ctx: RunContext,
+    consumed: Sequence[Any],
+    *,
+    fencing_epoch: int,
+) -> None:
+    """Emit ``observed`` ``human_steered`` events keeping body and author fields inside ``payload``."""
+    for msg in consumed:
+        ctx.recorder.emit(
+            "human_steered",
+            "PydanticAIBackend",
+            data={
+                "steer_id": msg.steer_id,
+                "seq": msg.seq,
+                "fencing_epoch": fencing_epoch,
+            },
+            payload={
+                "steer_id": msg.steer_id,
+                "seq": msg.seq,
+                "author_principal_id": msg.author_principal_id,
+                "author_actor": msg.author_actor,
+                "body_text": msg.body_text,
+                "created_at": msg.created_at,
+            },
+        )
+
+
+def _build_pause_resume_results(
+    unpaired_calls: Sequence[Any],
+    pause_meta: Mapping[str, Any] | None,
+    *,
+    eff_interp: EffectInterpreter,
+    hil_policies: Sequence[Any],
+) -> Any:
+    """Build ``DeferredToolResults`` for ``RunPausedSignal`` calls and fail closed on untracked calls."""
+    from pydantic_ai import DeferredToolResults, ToolApproved, ToolDenied
+
+    from ..hitl import validate_wait_response
+
+    active_wait = eff_interp.store.get_active_wait(eff_interp.execution_id)
+    if active_wait is not None:
+        _check_wait_forbid_self_approval(active_wait, eff_interp=eff_interp, hil_policies=hil_policies)
+        if eff_interp.mode == "historical_replay":
+            raise RunSettingError(f"historical_replay cannot resume unresolved active wait {active_wait.wait_id!r}")
+        raise RunPausedSignal(
+            f"execution paused on active wait {active_wait.wait_id}",
+            wait_id=active_wait.wait_id,
+            reason="waiting_human",
+            pause_data={
+                "wait_id": active_wait.wait_id,
+                "wait_key": active_wait.wait_key,
+                "kind": active_wait.kind,
+                "reason": "waiting_human",
+            },
+        )
+    if eff_interp.mode == "historical_replay":
+        raise RunSettingError("historical_replay cannot re-execute interrupted external tool calls")
+
+    raw_paused_calls = pause_meta.get("paused_calls") if isinstance(pause_meta, Mapping) else None
+    if not isinstance(raw_paused_calls, Mapping) or not raw_paused_calls:
+        raise ExecutionFencedError("unpaired tool calls have no matching deferred wait or pause record")
+
+    unpaired_ids = [str(p.tool_call_id) for p in unpaired_calls]
+    if not any(tc_id in raw_paused_calls for tc_id in unpaired_ids):
+        raise ExecutionFencedError("unpaired tool calls do not match recorded paused tool call IDs")
+
+    approvals_out: dict[str, Any] = {}
+    for tc_id in unpaired_ids:
+        if tc_id not in raw_paused_calls:
+            # Never auto-approve an untracked sibling (such as a parallel ApprovalRequired/CallDeferred tool).
+            approvals_out[tc_id] = ToolDenied(
+                message="Tool call was interrupted by a sibling pause; call it again if still needed."
+            )
+            continue
+        raw_wait_id = raw_paused_calls[tc_id]
+        if not isinstance(raw_wait_id, str) or not raw_wait_id.strip():
+            raise ExecutionFencedError(f"invalid paused wait_id {raw_wait_id!r} for tool_call_id {tc_id!r}")
+        wait = eff_interp.store.get_wait(raw_wait_id.strip())
+        if wait is None or wait.execution_id != eff_interp.execution_id:
+            raise ExecutionFencedError(
+                f"paused wait {raw_wait_id!r} for tool_call_id {tc_id!r} was not found for this execution"
+            )
+        _check_wait_forbid_self_approval(wait, eff_interp=eff_interp, hil_policies=hil_policies)
+        if wait.status == "active":
+            raise RunPausedSignal(
+                f"execution paused on active wait {wait.wait_id}",
+                wait_id=wait.wait_id,
+                reason="waiting_human",
+                pause_data={
+                    "wait_id": wait.wait_id,
+                    "wait_key": wait.wait_key,
+                    "kind": wait.kind,
+                    "reason": "waiting_human",
+                },
+            )
+        if wait.status in ("timed_out", "cancelled"):
+            raise ExecutionFencedError(f"paused wait {wait.wait_id!r} ended with status {wait.status!r}")
+        if wait.kind == "approval":
+            if wait.status not in ("approved", "rejected"):
+                raise ExecutionFencedError(
+                    f"approval wait {wait.wait_id!r} ended with invalid status {wait.status!r}; "
+                    "expected 'approved' or 'rejected'"
+                )
+            if not wait.response_json:
+                raise ExecutionFencedError(f"approval wait {wait.wait_id!r} has no response payload")
+            schema_obj = _loads_strict_json(wait.response_schema_json, label="paused wait response_schema_json")
+            parsed_resp = _loads_strict_json(wait.response_json, label="paused wait response_json")
+            validated_resp, _ = validate_wait_response(schema_obj, parsed_resp)
+            if not isinstance(validated_resp, Mapping) or not isinstance(validated_resp.get("approved"), bool):
+                raise ExecutionFencedError(f"approval wait {wait.wait_id!r} response must include boolean 'approved'")
+            if validated_resp["approved"] is not (wait.status == "approved"):
+                raise ExecutionFencedError(
+                    f"approval wait {wait.wait_id!r} status {wait.status!r} contradicts "
+                    f"response approved={validated_resp['approved']!r}"
+                )
+        if wait.status == "rejected":
+            approvals_out[tc_id] = ToolDenied(message=f"Human wait {wait.wait_id} was rejected.")
+        else:
+            approvals_out[tc_id] = ToolApproved()
+    return DeferredToolResults(approvals=approvals_out)
+
+
+def _restore_pydantic_checkpoint(
+    eff_interp: EffectInterpreter,
+    ctx: RunContext,
+    run: RunSpec,
+    *,
+    hil_policies: Sequence[Any],
+) -> tuple[list[Any] | None, Any, int]:
+    """Validate wait/mode invariants, restore latest ``pydantic_ai`` checkpoint blobs, and build resume results."""
+    from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse
+
+    latest_cp = eff_interp.store.get_latest_checkpoint(eff_interp.execution_id)
+    if latest_cp is None:
+        return None, None, 1
+    if latest_cp.backend_kind != "pydantic_ai":
+        raise RunSettingError(
+            f"cannot resume PydanticAIBackend from checkpoint with backend_kind={latest_cp.backend_kind!r}"
+        )
+    if not latest_cp.messages_uri or not latest_cp.messages_sha256:
+        raise RunSettingError(
+            f"checkpoint ({latest_cp.execution_id}, {latest_cp.attempt_id}, {latest_cp.step_seq}) "
+            "is missing messages_uri or messages_sha256"
+        )
+    raw_msgs = read_checkpoint_blob(
+        eff_interp.blob_root,
+        uri=latest_cp.messages_uri,
+        expected_sha256=latest_cp.messages_sha256,
+        expected_kind="messages",
+    )
+    try:
+        restored_messages = list(ModelMessagesTypeAdapter.validate_json(raw_msgs))
+    except Exception as exc:  # noqa: BLE001 - wrap pydantic validation failure as RunSettingError
+        raise RunSettingError(f"cannot decode checkpoint messages {latest_cp.messages_uri!r}: {exc}") from exc
+    if not restored_messages:
+        raise RunSettingError(f"checkpoint messages {latest_cp.messages_uri!r} must not be empty")
+
+    # Reconcile steer IDs already saved in the checkpoint if a crash occurred before mark_steer_consumed.
+    if eff_interp.mode != "historical_replay" and hasattr(eff_interp.store, "mark_steer_consumed"):
+        persisted_steer_ids: list[str] = []
+        for idx, msg in enumerate(restored_messages):
+            if (
+                isinstance(msg, ModelRequest)
+                and isinstance(msg.metadata, Mapping)
+                and "provrun_steer_ids" in msg.metadata
+            ):
+                ids = msg.metadata.get("provrun_steer_ids")
+                if isinstance(ids, list):
+                    persisted_steer_ids.extend(str(sid) for sid in ids if isinstance(sid, str) and sid.strip())
+                cleaned_s_meta = {k: v for k, v in msg.metadata.items() if k != "provrun_steer_ids"}
+                restored_messages[idx] = dataclasses.replace(msg, metadata=cleaned_s_meta or None)
+        if persisted_steer_ids:
+            reconciled_steer = eff_interp.store.mark_steer_consumed(
+                eff_interp.execution_id,
+                persisted_steer_ids,
+                attempt_id=eff_interp.attempt_id,
+                fencing_epoch=eff_interp.fencing_epoch,
+            )
+            _emit_human_steered(ctx, reconciled_steer, fencing_epoch=eff_interp.fencing_epoch)
+
+    # Extract and strip internal pause metadata before validation and model execution.
+    pause_meta: Mapping[str, Any] | None = None
+    last_msg = restored_messages[-1]
+    if isinstance(last_msg, ModelRequest) and isinstance(last_msg.metadata, Mapping):
+        raw_pm = last_msg.metadata.get("provrun_pause")
+        if isinstance(raw_pm, Mapping):
+            pause_meta = dict(raw_pm)
+            cleaned_meta = {k: v for k, v in last_msg.metadata.items() if k != "provrun_pause"}
+            if not last_msg.parts and not cleaned_meta:
+                restored_messages.pop()
+            else:
+                restored_messages[-1] = dataclasses.replace(last_msg, metadata=cleaned_meta or None)
+
+    next_step_seq = (latest_cp.step_seq + 1) if latest_cp.attempt_id == eff_interp.attempt_id else 1
+    unpaired_calls = _extract_unpaired_tool_calls(restored_messages)
+    if pause_meta is not None and not unpaired_calls:
+        raise ExecutionFencedError("checkpoint pause metadata has no matching unpaired tool calls")
+    dtr: Any = None
+    if unpaired_calls:
+        if eff_interp.mode == "historical_replay":
+            active_wait = eff_interp.store.get_active_wait(eff_interp.execution_id)
+            if active_wait is not None:
+                raise RunSettingError(f"historical_replay cannot resume unresolved active wait {active_wait.wait_id!r}")
+            if pause_meta is None:
+                turn_index = sum(1 for m in restored_messages if isinstance(m, ModelResponse))
+                unpaired_ids = {str(p.tool_call_id) for p in unpaired_calls}
+                if (
+                    _find_matching_deferred_wait(
+                        eff_interp.store,
+                        eff_interp.execution_id,
+                        turn_index=turn_index,
+                        unpaired_ids=unpaired_ids,
+                    )
+                    is not None
+                ):
+                    raise RunSettingError("historical_replay forbids live model calls")
+            raise RunSettingError("historical_replay cannot re-execute interrupted external tool calls")
+        if pause_meta is not None:
+            # Explicit RunPausedSignal metadata takes precedence over any earlier deferred wait on the same turn.
+            dtr = _build_pause_resume_results(
+                unpaired_calls,
+                pause_meta,
+                eff_interp=eff_interp,
+                hil_policies=hil_policies,
+            )
+        else:
+            turn_index = sum(1 for m in restored_messages if isinstance(m, ModelResponse))
+            unpaired_ids = {str(p.tool_call_id) for p in unpaired_calls}
+            matched_wait = _find_matching_deferred_wait(
+                eff_interp.store,
+                eff_interp.execution_id,
+                turn_index=turn_index,
+                unpaired_ids=unpaired_ids,
+            )
+            if matched_wait is not None:
+                dtr = _build_deferred_tool_results_from_wait(
+                    matched_wait,
+                    eff_interp=eff_interp,
+                    ctx=ctx,
+                    hil_policies=hil_policies,
+                )
+            else:
+                dtr = _build_pause_resume_results(
+                    unpaired_calls,
+                    None,
+                    eff_interp=eff_interp,
+                    hil_policies=hil_policies,
+                )
+
+    # Only mutate local scratch/workspace directories AFTER all mode, wait, and policy checks succeed,
+    # and never touch disk during read-only historical_replay.
+    if eff_interp.mode != "historical_replay":
+        if latest_cp.workspace_snapshot_uri and (run.workspace_dir is None or not run.workspace_dir.is_dir()):
+            raise RunSettingError("checkpoint has workspace_snapshot_uri but run has no writable workspace_dir")
+        code_sess = getattr(run, "code_sandbox_session", None)
+        uid_differs = bool(getattr(code_sess, "uid_differs", False))
+        if latest_cp.scratch_snapshot_uri:
+            restored_paths = restore_scratch_turns(
+                run.scratch_dir,
+                eff_interp.blob_root,
+                snapshot_uri=latest_cp.scratch_snapshot_uri,
+                uid_differs=uid_differs,
+            )
+            if code_sess is not None and hasattr(code_sess, "reserve_turn_ids"):
+                turn_ids = sorted(
+                    {m.group(1) for rel in restored_paths if (m := _RESTORED_TURN_LOG_RE.fullmatch(rel)) is not None}
+                )
+                if turn_ids:
+                    code_sess.reserve_turn_ids(turn_ids)
+        if latest_cp.workspace_snapshot_uri:
+            assert run.workspace_dir is not None
+            restore_workspace_delta(
+                run.workspace_dir,
+                eff_interp.blob_root,
+                snapshot_uri=latest_cp.workspace_snapshot_uri,
+                uid_differs=uid_differs,
+            )
+
+    return restored_messages, dtr, next_step_seq
+
+
+def _peek_pending_steer(eff_interp: EffectInterpreter) -> list[Any]:
+    """Read unconsumed steering rows without marking them consumed so checkpoint failures never lose messages."""
+    if eff_interp.mode == "historical_replay":
+        return []
+    if hasattr(eff_interp.store, "list_unconsumed_steer"):
+        return list(eff_interp.store.list_unconsumed_steer(eff_interp.execution_id))
+    return []
+
+
+def _finalize_steer_consumption(
+    eff_interp: EffectInterpreter,
+    ctx: RunContext,
+    pending: Sequence[Any],
+) -> None:
+    """Mark checkpointed steering rows consumed under fencing_epoch and emit observed ``human_steered`` events."""
+    if not pending:
+        return
+    if hasattr(eff_interp.store, "mark_steer_consumed"):
+        consumed = eff_interp.store.mark_steer_consumed(
+            eff_interp.execution_id,
+            [m.steer_id for m in pending],
+            attempt_id=eff_interp.attempt_id,
+            fencing_epoch=eff_interp.fencing_epoch,
+        )
+    else:
+        consumed = eff_interp.store.drain_steer_inbox(
+            eff_interp.execution_id,
+            attempt_id=eff_interp.attempt_id,
+            fencing_epoch=eff_interp.fencing_epoch,
+        )
+    _emit_human_steered(ctx, consumed, fencing_epoch=eff_interp.fencing_epoch)
+
+
+def _attach_pause_metadata(
+    messages: Sequence[Any],
+    *,
+    paused_calls: Mapping[str, str | None],
+    wait_id: str | None,
+) -> list[Any]:
+    """Collapse consecutive trailing ``ModelRequest``s and attach ``provrun_pause`` metadata for safe resume."""
+    from pydantic_ai.messages import ModelRequest
+
+    out = list(messages)
+    pause_info = {"paused_calls": dict(paused_calls), "wait_id": wait_id}
+    split_idx = len(out)
+    while split_idx > 0 and isinstance(out[split_idx - 1], ModelRequest):
+        split_idx -= 1
+    if split_idx < len(out):
+        trailing = out[split_idx:]
+        merged_parts: list[Any] = []
+        merged_meta: dict[str, Any] = {}
+        merged_steer_ids: list[str] = []
+        for req in trailing:
+            merged_parts.extend(req.parts)
+            if isinstance(req.metadata, Mapping):
+                for key, val in req.metadata.items():
+                    if key == "provrun_steer_ids" and isinstance(val, list):
+                        for sid in val:
+                            if isinstance(sid, str) and sid not in merged_steer_ids:
+                                merged_steer_ids.append(sid)
+                    elif key != "provrun_pause":
+                        merged_meta[key] = val
+        if merged_steer_ids:
+            merged_meta["provrun_steer_ids"] = merged_steer_ids
+        merged_meta["provrun_pause"] = pause_info
+        out = [*out[:split_idx], ModelRequest(parts=merged_parts, metadata=merged_meta)]
+    else:
+        out.append(ModelRequest(parts=[], metadata={"provrun_pause": pause_info}))
+    return out
+
+
+def _extract_completed_replay_output(messages: Sequence[Any]) -> str | None:
+    """Return final text output when ``messages`` ends in a completed ``ModelResponse`` with no unpaired tool calls."""
+    from pydantic_ai.messages import ModelResponse, TextPart
+
+    if not messages or not isinstance(messages[-1], ModelResponse):
+        return None
+    if _extract_unpaired_tool_calls(messages):
+        return None
+    text_parts = [p.content for p in messages[-1].parts if isinstance(p, TextPart)]
+    if not text_parts:
+        return None
+    return "".join(text_parts)
+
+
+def _open_deferred_wait_and_pause(
+    requests: Any,
+    *,
+    eff_interp: EffectInterpreter | None,
+    ctx: RunContext,
+    run: RunSpec,
+    messages: Sequence[Any],
+    step_seq: int,
+    hil_policies: Sequence[Any],
+) -> None:
+    """Checkpoint state, open one batched ``deferred:`` ``provrun_waits`` row, and raise ``RunPausedSignal``."""
+    from pydantic_ai.messages import ModelResponse
+
+    from ..hitl import validate_wait_schema
+    from ..ui_doc import compile_ui_doc, serialize_ui_doc_ast
+
+    if eff_interp is None:
+        raise RunSettingError(
+            "DeferredToolRequests requires an active EffectInterpreter and ExecutionStore to open a durable wait"
+        )
+    if eff_interp.mode == "historical_replay":
+        raise RunSettingError("historical_replay forbids opening a new deferred tool wait")
+
+    turn_index = sum(1 for m in messages if isinstance(m, ModelResponse))
+    wait_key = _compute_deferred_wait_key(turn_index, requests)
+    kind, prompt_text, schema_dict, context_json, ui_doc_text = _build_deferred_wait_spec(
+        requests, turn_index=turn_index
+    )
+    clean_schema, schema_sha256 = validate_wait_schema(schema_dict)
+    schema_json = _canonical(clean_schema)
+    ui_doc_ast_json = serialize_ui_doc_ast(compile_ui_doc(ui_doc_text, schema=clean_schema))
+
+    eff_fsa = any(h.effective_forbid_self_approval() for h in hil_policies)
+    eff_deadline = (
+        min(h.effective_deadline_seconds() for h in hil_policies) if hil_policies else _DEFAULT_DEADLINE_SECONDS
+    )
+
+    # Commit the checkpoint first so no active wait exists without resumable state.
+    _commit_pydantic_checkpoint(eff_interp, ctx, run, messages, step_seq=step_seq)
+
+    existing = eff_interp.store.get_wait_by_key(eff_interp.execution_id, wait_key)
+    if existing is not None:
+        if existing.status == "active":
+            if eff_fsa and not existing.forbid_self_approval:
+                raise RunSettingError(
+                    f"deferred wait {existing.wait_id!r} is active with forbid_self_approval=False, "
+                    "violating forbid_self_approval=True"
+                )
+            raise RunPausedSignal(
+                f"execution paused awaiting human response on wait {existing.wait_id}",
+                wait_id=existing.wait_id,
+                reason="waiting_human",
+                pause_data={
+                    "wait_id": existing.wait_id,
+                    "wait_key": wait_key,
+                    "kind": existing.kind,
+                    "reason": "waiting_human",
+                },
+            )
+        raise ExecutionFencedError(f"deferred wait {existing.wait_id!r} already ended with status {existing.status!r}")
+
+    wait_id = f"wait-{uuid.uuid4().hex[:16]}"
+    wait_rec = WaitRecord(
+        wait_id=wait_id,
+        execution_id=eff_interp.execution_id,
+        attempt_id=eff_interp.attempt_id,
+        fencing_epoch=eff_interp.fencing_epoch,
+        run_id=ctx.run_id,
+        step_seq=step_seq,
+        wait_key=wait_key,
+        kind=kind,
+        prompt_text=prompt_text,
+        context_json=context_json,
+        response_schema_json=schema_json,
+        ui_doc_text=ui_doc_text,
+        ui_doc_ast_json=ui_doc_ast_json,
+        required_roles_json="[]",
+        quorum_policy="first",
+        forbid_self_approval=eff_fsa,
+        requested_by_principal_id=eff_interp.requested_by_principal_id,
+        requested_by_actor=eff_interp.requested_by_actor,
+        status="active",
+        deadline_at=_utc_after_seconds(eff_deadline),
+    )
+    persisted, _seq = eff_interp.store.open_wait(wait_rec, event_payload={"source": "pydantic_ai"})
+    if eff_interp.journal is not None:
+        try:
+            flush_journal_outbox(eff_interp.store, eff_interp.journal, eff_interp.execution_id)
+        except Exception as exc:  # noqa: BLE001 - outbox row is durably committed; retry later
+            _LOG.warning("post-commit journal outbox flush failed for %s: %s", eff_interp.execution_id, exc)
+
+    open_data: dict[str, Any] = {
+        "wait_id": persisted.wait_id,
+        "kind": persisted.kind,
+        "response_schema_sha256": schema_sha256,
+        "fencing_epoch": eff_interp.fencing_epoch,
+    }
+    open_payload: dict[str, Any] = {
+        "wait_key": wait_key,
+        "prompt_text": prompt_text,
+        "ui_doc": ui_doc_text,
+        "context_json": context_json,
+    }
+    ctx.recorder.emit("human_wait_opened", "PydanticAIBackend", data=open_data, payload=open_payload)
+    if persisted.kind == "approval":
+        ctx.recorder.emit("human_approval_requested", "PydanticAIBackend", data=open_data, payload=open_payload)
+
+    raise RunPausedSignal(
+        f"execution paused awaiting human response on wait {persisted.wait_id}",
+        wait_id=persisted.wait_id,
+        reason="waiting_human",
+        pause_data={
+            "wait_id": persisted.wait_id,
+            "wait_key": wait_key,
+            "kind": persisted.kind,
+            "reason": "waiting_human",
+        },
+    )
+
+
 class PydanticAIBackend(InProcessBackend):
     """A PydanticAI agent with a filesystem sandbox over the run's folders.
 
-    The sandbox mounts the input, output and scratch folders. It needs
-    provrun[pydantic-ai]."""
+    The sandbox mounts the input, output and scratch folders. With an active
+    ``EffectInterpreter`` (from ``use_effect_interpreter()`` or
+    ``effect_interpreter``), it restores and commits fenced checkpoints,
+    injects steering messages, and pauses on ``DeferredToolRequests`` or
+    ``RunPausedSignal``. Enabling ``ProfilePolicy.human_in_loop`` also exposes
+    ``DeferredToolRequests`` as an output type. It needs provrun[pydantic-ai]."""
 
     name = "pydantic-ai"
     supports_tools = True
@@ -1172,9 +2187,12 @@ class PydanticAIBackend(InProcessBackend):
         self,
         model: Any = None,  # A PydanticAI Model instead of agent.model for tests; None infers from agent.model
         registry: ToolRegistry | None = None,  # Tool registry by name; None loads entry points
+        *,
+        effect_interpreter: EffectInterpreter | None = None,  # Checkpoints/waits (use_effect_interpreter wins)
     ):
         self._model = model  # for tests: a PydanticAI Model to use instead of agent.model
         self._registry = registry
+        self._effect_interpreter = effect_interpreter
 
     async def execute(
         self,
@@ -1184,17 +2202,36 @@ class PydanticAIBackend(InProcessBackend):
     ) -> RunResult:  # The agent's output as text, and its token and request counts
         """Run the agent in the sandbox, and import its message history as trace_imported.
 
-        It writes the output to response.txt in the output folder unless the
-        agent wrote that file. Raises ValueError for a tool that the registry
-        lacks or that is not in_process."""
+        With an active ``EffectInterpreter``, execution resumes from the latest
+        ``pydantic_ai`` checkpoint, commits fenced checkpoints between turns and
+        on pause, injects ``provrun_steer_inbox`` messages, and enforces
+        read-only ``historical_replay``. It writes the output to response.txt in
+        the output folder unless the agent wrote that file. Raises ValueError
+        for a tool that the registry lacks or that is not in_process."""
         _needs()
-        from pydantic_ai import Agent, UsageLimits
-        from pydantic_ai.messages import ModelMessagesTypeAdapter
+        from pydantic_ai import Agent, DeferredToolRequests, UsageLimits
+        from pydantic_ai._agent_graph import ModelRequestNode
+        from pydantic_ai.capabilities import AbstractCapability
+        from pydantic_ai.messages import ModelMessagesTypeAdapter, UserPromptPart
         from pydantic_ai.models import infer_model
         from pydantic_ai.toolsets import FunctionToolset
         from pydantic_ai_filesystem_sandbox import FileSystemToolset, Mount, Sandbox, SandboxConfig
 
         from ..tools import RunDeps, ToolRegistry
+
+        eff_interp, enable_deferred, hil_policies = _resolve_durability_context(run, self._effect_interpreter)
+        paused_tool_calls: dict[str, str | None] = {}
+
+        class _PauseTrackerCapability(AbstractCapability):
+            """Record the exact ``tool_call_id`` values that raised ``RunPausedSignal``."""
+
+            async def wrap_tool_execute(self, run_ctx, *, call, tool_def, args, handler):
+                """Record any pausing tool call's ``wait_id`` before re-raising ``RunPausedSignal``."""
+                try:
+                    return await handler(args)
+                except RunPausedSignal as ps:
+                    paused_tool_calls[str(call.tool_call_id)] = ps.wait_id
+                    raise
 
         mounts = [
             Mount(host_path=run.input_dir, mount_point=run.agent_input, mode="ro"),
@@ -1317,10 +2354,11 @@ class PydanticAIBackend(InProcessBackend):
         model = telemetry.pydantic_ai_model(raw_model, getattr(ctx, "telemetry", None))
         pa = Agent(
             model,
+            output_type=[str, DeferredToolRequests] if enable_deferred else str,
             instructions=eff_instructions or None,
             deps_type=RunDeps,
             toolsets=toolsets,
-            capabilities=[evidence_capability(ctx)],
+            capabilities=[evidence_capability(ctx), _PauseTrackerCapability()],
             retries=agent.limits.get("retries", 2),
         )
         # Set after the agent is made: MLflow's autolog patches Agent.__init__ to
@@ -1364,15 +2402,136 @@ class PydanticAIBackend(InProcessBackend):
         eff_req_limit = default_req_limit if raw_req_limit is None else raw_req_limit
         if run.profile is not None:
             run.profile.check_limits({"request_limit": eff_req_limit})
-        result = await pa.run(
-            prompt,
+        restored_messages: list[Any] | None = None
+        resume_deferred_results: Any = None
+        next_step_seq = 1
+        if eff_interp is not None:
+            restored_messages, resume_deferred_results, next_step_seq = _restore_pydantic_checkpoint(
+                eff_interp,
+                ctx,
+                run,
+                hil_policies=hil_policies,
+            )
+            if eff_interp.mode == "historical_replay":
+                replayed_output = (
+                    _extract_completed_replay_output(restored_messages)
+                    if restored_messages is not None and resume_deferred_results is None
+                    else None
+                )
+                if replayed_output is None:
+                    raise RunSettingError("historical_replay forbids live model calls")
+                assert restored_messages is not None
+                ctx.recorder.emit(
+                    "trace_imported",
+                    "PydanticAIImporter",
+                    confidence="parsed",
+                    payload=ModelMessagesTypeAdapter.dump_json(restored_messages).decode(),
+                    data={"messages": len(restored_messages), "source": "pydantic_ai.all_messages"},
+                )
+                _write_response_txt_safe(run.output_dir, replayed_output)
+                return RunResult(
+                    replayed_output,
+                    0.0,
+                    usage={"input_tokens": 0, "output_tokens": 0, "requests": 0},
+                )
+
+        iter_prompt: str | None = None if restored_messages is not None else prompt
+        stream_handler = _stream_handler(ctx) if agent.stream else None
+        last_checkpoint_msg_count = (
+            0
+            if resume_deferred_results is not None
+            else (len(restored_messages) if restored_messages is not None else 0)
+        )
+        had_model_turn = resume_deferred_results is not None
+
+        async with pa.iter(
+            iter_prompt,
+            message_history=restored_messages,
+            deferred_tool_results=resume_deferred_results,
             deps=RunDeps(sandbox, ctx),
-            event_stream_handler=_stream_handler(ctx) if agent.stream else None,
             model_settings=agent.settings or None,
             usage_limits=UsageLimits(request_limit=eff_req_limit),
-        )
-        output = result.output if isinstance(result.output, str) else json.dumps(result.output, default=str)
+        ) as agent_run:
+            try:
+                async for node in agent_run:
+                    if isinstance(node, ModelRequestNode):
+                        if eff_interp is not None:
+                            pending_steer = _peek_pending_steer(eff_interp)
+                            steer_parts = [
+                                UserPromptPart(content=f"[Human steering #{m.seq}]: {m.body_text}")
+                                for m in pending_steer
+                            ]
+                            cur_hist = list(agent_run.ctx.state.message_history)
+                            if pending_steer:
+                                existing_meta = (
+                                    dict(node.request.metadata) if isinstance(node.request.metadata, Mapping) else {}
+                                )
+                                prev_ids = list(existing_meta.get("provrun_steer_ids") or [])
+                                existing_meta["provrun_steer_ids"] = prev_ids + [m.steer_id for m in pending_steer]
+                                req_with_steer = dataclasses.replace(
+                                    node.request,
+                                    parts=[*node.request.parts, *steer_parts],
+                                    metadata=existing_meta,
+                                )
+                                cp_hist = (
+                                    [*cur_hist[:-1], req_with_steer]
+                                    if (cur_hist and cur_hist[-1] is node.request)
+                                    else [*cur_hist, req_with_steer]
+                                )
+                                # Commit checkpoint before marking steer consumed so errors never lose messages.
+                                _commit_pydantic_checkpoint(eff_interp, ctx, run, cp_hist, step_seq=next_step_seq)
+                                next_step_seq += 1
+                                last_checkpoint_msg_count = len(cp_hist)
+                                _finalize_steer_consumption(eff_interp, ctx, pending_steer)
+                                node.request.parts = [*node.request.parts, *steer_parts]
+                            elif had_model_turn:
+                                if not cur_hist or cur_hist[-1] is not node.request:
+                                    cur_hist.append(node.request)
+                                if len(cur_hist) > last_checkpoint_msg_count:
+                                    _commit_pydantic_checkpoint(eff_interp, ctx, run, cur_hist, step_seq=next_step_seq)
+                                    next_step_seq += 1
+                                    last_checkpoint_msg_count = len(cur_hist)
+                        had_model_turn = True
+                        if stream_handler is not None:
+                            async with node.stream(agent_run.ctx) as request_stream:
+                                await stream_handler(agent_run.ctx, request_stream)
+            except RunPausedSignal as ps:
+                if eff_interp is not None and eff_interp.mode != "historical_replay":
+                    paused_hist = list(agent_run.ctx.state.message_history)
+                    if paused_hist:
+                        paused_hist = _attach_pause_metadata(
+                            paused_hist,
+                            paused_calls=paused_tool_calls,
+                            wait_id=ps.wait_id,
+                        )
+                        _commit_pydantic_checkpoint(eff_interp, ctx, run, paused_hist, step_seq=next_step_seq)
+                        next_step_seq += 1
+                raise
+            result = agent_run.result
+
+        if result is None:  # pragma: no cover - pydantic_ai always populates result after End
+            raise ProvrunError("PydanticAI agent iteration ended without a result")
+
         messages = result.all_messages()
+        if isinstance(result.output, DeferredToolRequests):
+            _open_deferred_wait_and_pause(
+                result.output,
+                eff_interp=eff_interp,
+                ctx=ctx,
+                run=run,
+                messages=messages,
+                step_seq=next_step_seq,
+                hil_policies=hil_policies,
+            )
+
+        if (
+            eff_interp is not None
+            and eff_interp.mode != "historical_replay"
+            and len(messages) > last_checkpoint_msg_count
+        ):
+            _commit_pydantic_checkpoint(eff_interp, ctx, run, messages, step_seq=next_step_seq)
+
+        output = result.output if isinstance(result.output, str) else json.dumps(result.output, default=str)
         ctx.recorder.emit(
             "trace_imported",
             "PydanticAIImporter",

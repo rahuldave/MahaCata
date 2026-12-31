@@ -1886,6 +1886,28 @@ class SqliteDurabilityMixin:
             ).fetchone()
         return self._row_to_wait(row) if row is not None else None
 
+    def list_waits_by_key_prefix(
+        self,
+        execution_id: str,  # Owning execution ID
+        wait_key_prefix: str,  # Host-prefixed wait_key prefix (for example "deferred:1:")
+    ) -> list[WaitRecord]:  # Matching WaitRecord rows ordered newest first without truncation
+        """Return every `WaitRecord` for `execution_id` whose `wait_key` starts with `wait_key_prefix`."""
+        _validate_exec_id(execution_id)
+        prefix = _require_non_empty_str("wait_key_prefix", wait_key_prefix)
+        if not self._create and not self.path.is_file():
+            return []
+        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        with contextlib.closing(self._connect(readonly=not self._create)) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM provrun_waits
+                WHERE execution_id = ? AND wait_key >= ? AND wait_key < ?
+                ORDER BY created_at DESC, rowid DESC
+                """,
+                (execution_id, prefix, upper),
+            ).fetchall()
+        return [self._row_to_wait(r) for r in rows]
+
     def list_waits(
         self,
         *,
@@ -2160,6 +2182,95 @@ class SqliteDurabilityMixin:
                 raise ExecutionFencedError(f"cannot enqueue steer {clean_steer_id!r}: {exc}") from None
             except BaseException:
                 if conn.in_transaction:  # pragma: no cover - error rollback guard
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                raise
+
+    def list_unconsumed_steer(
+        self,
+        execution_id: str,  # Execution ID whose pending steering inbox is read
+    ) -> list[SteerMessage]:  # Unconsumed SteerMessage rows in seq order without mutating consumed_at
+        """Return pending unconsumed steering messages for `execution_id` without marking them consumed."""
+        _validate_exec_id(execution_id)
+        if not self._create and not self.path.is_file():
+            return []
+        with contextlib.closing(self._connect(readonly=not self._create)) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM provrun_steer_inbox
+                WHERE execution_id = ? AND consumed_at IS NULL
+                ORDER BY seq ASC
+                """,
+                (execution_id,),
+            ).fetchall()
+        return [self._row_to_steer(r) for r in rows]
+
+    def mark_steer_consumed(
+        self,
+        execution_id: str,  # Execution ID whose steering messages are marked consumed
+        steer_ids: Sequence[str],  # Specific steer_id values already persisted in a checkpoint
+        *,
+        attempt_id: str,  # Attempt consuming the messages
+        fencing_epoch: int,  # Active fencing epoch of the worker
+    ) -> list[SteerMessage]:  # Newly consumed SteerMessage rows in seq order
+        """Atomically mark specific unconsumed steering rows consumed under `fencing_epoch`."""
+        _validate_exec_id(execution_id)
+        clean_attempt_id = _require_non_empty_str("attempt_id", attempt_id)
+        _require_positive_int("fencing_epoch", fencing_epoch)
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in steer_ids:
+            cid = _require_non_empty_str("steer_id", raw_id)
+            if cid not in seen:
+                seen.add(cid)
+                clean_ids.append(cid)
+        if not clean_ids:
+            return []
+        now = _utc_now()
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                ok, cur_epoch = self._check_lease_epoch(conn, execution_id, fencing_epoch, require_lease=True)
+                if not ok:
+                    conn.execute("ROLLBACK")
+                    raise ExecutionFencedError(
+                        f"mark_steer_consumed fenced for {execution_id!r}: "
+                        f"got epoch {fencing_epoch}, active epoch {cur_epoch}"
+                    )
+                self._check_active_execution_status(conn, execution_id)
+                placeholders = ",".join("?" for _ in clean_ids)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM provrun_steer_inbox
+                    WHERE execution_id = ? AND consumed_at IS NULL AND steer_id IN ({placeholders})
+                    ORDER BY seq ASC
+                    """,
+                    (execution_id, *clean_ids),
+                ).fetchall()
+                if rows:
+                    row_ids = [str(r["steer_id"]) for r in rows]
+                    upd_placeholders = ",".join("?" for _ in row_ids)
+                    conn.execute(
+                        f"""
+                        UPDATE provrun_steer_inbox
+                        SET consumed_attempt_id = ?, consumed_at = ?
+                        WHERE execution_id = ? AND consumed_at IS NULL AND steer_id IN ({upd_placeholders})
+                        """,
+                        (clean_attempt_id, now, execution_id, *row_ids),
+                    )
+                conn.execute("COMMIT")
+                return [
+                    SteerMessage(
+                        **{
+                            **self._row_to_steer(r).__dict__,
+                            "consumed_attempt_id": clean_attempt_id,
+                            "consumed_at": now,
+                        }
+                    )
+                    for r in rows
+                ]
+            except BaseException:
+                if conn.in_transaction:
                     with contextlib.suppress(sqlite3.Error):
                         conn.execute("ROLLBACK")
                 raise
