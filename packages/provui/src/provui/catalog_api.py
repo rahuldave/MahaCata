@@ -648,6 +648,8 @@ class ProjectAppWritePayload(BaseModel):
     surfaces: list[str] = Field(default_factory=list)
     entrypoints: list[str] = Field(default_factory=list)
     status: str = "draft"
+    input_schema: dict[str, Any] | None = None
+    ui_doc: str | None = None
     tenant: str | None = None
 
 
@@ -2510,6 +2512,16 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             except ProveviError as exc:
                 raise HTTPException(status_code=404, detail=str(exc)) from None
         row = app_rec.as_dict()
+        if app_rec.app.ui_doc is not None or app_rec.app.input_schema is not None:
+            from provrun.errors import RunSettingError
+            from provrun.ui_doc import compile_ui_doc
+
+            try:
+                row["ui_doc_ast"] = compile_ui_doc(app_rec.app.ui_doc, schema=app_rec.app.input_schema)
+            except RunSettingError:  # pragma: no cover - AppManifest validates ui_doc on load
+                row["ui_doc_ast"] = None
+        else:
+            row["ui_doc_ast"] = None
         store: QueryableEvidenceStore | None = request.app.state.evidence_store
         actual_proj = derived_proj
 
@@ -2700,6 +2712,24 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
             )
             if not exp_grant.granted:
                 raise AccessForbiddenError(exp_grant)
+        clean_input_schema: dict[str, Any] | None = None
+        if payload.input_schema is not None:
+            from provrun.errors import RunSettingError
+            from provrun.hitl import validate_wait_schema
+
+            try:
+                clean_input_schema, _ = validate_wait_schema(payload.input_schema)
+            except RunSettingError as exc:
+                raise HTTPException(status_code=400, detail=f"invalid input_schema: {exc}") from None
+        clean_ui_doc_ast: dict[str, Any] | None = None
+        if payload.ui_doc is not None or clean_input_schema is not None:
+            from provrun.errors import RunSettingError
+            from provrun.ui_doc import compile_ui_doc
+
+            try:
+                clean_ui_doc_ast = compile_ui_doc(payload.ui_doc, schema=clean_input_schema)
+            except RunSettingError as exc:
+                raise HTTPException(status_code=400, detail=f"invalid ui_doc: {exc}") from None
         with request.app.state.config_lock, _domain_errors(source=source), source.locked():
             manifest = AppManifest(
                 name=payload.name,
@@ -2713,10 +2743,14 @@ def catalog_api_router() -> APIRouter:  # Guarded APIRouter for Phase 2 catalog,
                 experiments=tuple(payload.experiments),
                 profile_uri=prof_base,
                 profile_pin=clean_profile_pin,
+                input_schema=clean_input_schema,
+                ui_doc=payload.ui_doc,
             )
             _reject_interpolations(manifest.to_dict(), "app")
             rec = write_app(source, canon_app, manifest, tenant=payload.tenant)
-        return {"app": rec.as_dict(), "grant_id": grant.id}
+        app_out = rec.as_dict()
+        app_out["ui_doc_ast"] = clean_ui_doc_ast
+        return {"app": app_out, "grant_id": grant.id}
 
     @router.delete("/projects/apps")
     @require("catalog.delete", resource=_query_uri_resource)

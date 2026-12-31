@@ -18,7 +18,7 @@ from collections.abc import Callable, Coroutine, Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar
 
-from provrun.errors import ExecutionFencedError
+from provrun.errors import ExecutionFencedError, ProvrunError
 from provrun.orchestrator import (
     EXECUTION_KINDS,
     EXECUTION_STATUSES,
@@ -707,12 +707,25 @@ class JobSupervisor:
         folder.mkdir(parents=True, exist_ok=True)
         return folder
 
+    def expire_overdue_waits(
+        self,
+        *,
+        execution_id: str | None = None,  # Optional execution_id filter
+        now_iso: str | None = None,  # Optional UTC ISO comparison timestamp
+    ) -> list[tuple[Any, int]]:  # List of (expired WaitRecord, wait_event_seq) pairs
+        """Atomically expire overdue active waits via the shared ExecutionStore."""
+        expire_fn = getattr(self.execution_store, "expire_overdue_waits", None)
+        if not callable(expire_fn):  # pragma: no cover - custom ExecutionStore without waits support
+            return []
+        return list(expire_fn(now_iso=now_iso, execution_id=execution_id))
+
     def reconcile(
         self,
         *,
         allow_execution: Callable[[ExecutionHandle], bool] | None = None,  # Optional per-handle RBAC predicate
     ) -> list[ExecutionHandle]:  # Reconciled orphaned ExecutionHandles
-        """Reconcile orphaned web and CLI executions through Orchestrator, then dispatch queued work."""
+        """Expire overdue waits, reconcile orphaned executions through Orchestrator, then dispatch queued work."""
+        self.expire_overdue_waits()
         with self._lock:
             active_ids = tuple(set(self._procs.keys()) | self._spawning)
         reconciled = _run_coro_sync(self.orchestrator.reconcile(predicate=allow_execution, skip_ids=active_ids))
@@ -1666,6 +1679,52 @@ class JobSupervisor:
                 _append_done_if_missing(safe, status=updated.status, run_id=done_rid)
         self.dispatch()
         return updated
+
+    async def resume_execution(
+        self,
+        execution_id: str,  # Execution ID (exec-*) to resume from parked or crash-recovered state
+    ) -> ExecutionHandle:  # Re-queued or freshly dispatched ExecutionHandle
+        """Rotate shim token, bump attempt/epoch via Orchestrator.resume(), and dispatch queued work."""
+        cur = self.execution_store.get(execution_id)
+        if cur is None:
+            raise ProvrunError(f"execution {execution_id!r} not found")
+        from provrun.docker_orchestrator import LocalDockerOrchestrator
+        from provrun.orchestrator import _safe_event_log_path, _utc_now
+
+        if (
+            cur.orchestrator_name == LocalDockerOrchestrator.name
+            and self.orchestrator.name != LocalDockerOrchestrator.name
+        ):
+            target_orch: Orchestrator = LocalDockerOrchestrator(
+                self.execution_store,
+                work_dir=getattr(self.orchestrator, "work_dir", None),
+                journal=getattr(self.orchestrator, "journal", None),
+                worker_node_id=getattr(self.orchestrator, "worker_node_id", "local"),
+            )
+        else:
+            target_orch = self.orchestrator
+        updated = await target_orch.resume(execution_id)
+        if updated.event_log_path:
+            orch_roots_fn = getattr(target_orch, "storage_roots", None)
+            orch_roots = tuple(orch_roots_fn()) if callable(orch_roots_fn) else ()
+            if _safe_event_log_path(updated.event_log_path, allowed_roots=orch_roots) is None:
+                sup_safe = _safe_execution_log_path(
+                    updated.event_log_path, self.allowed_log_roots(), allow_missing=True
+                )
+                if sup_safe is not None:
+                    lease = self.execution_store.get_lease(execution_id)
+                    self.execution_store.append_event(
+                        sup_safe,
+                        {
+                            "type": "execution_resumed",
+                            "execution_id": execution_id,
+                            "attempt_index": lease.attempt_index if lease is not None else 1,
+                            "fencing_epoch": lease.fencing_epoch if lease is not None else 1,
+                            "ts": _utc_now(),
+                        },
+                    )
+        self.dispatch()
+        return self.execution_store.get(execution_id) or updated
 
     def shutdown(self) -> None:
         """Stop dispatching new executions, terminate active workers, and keep parked and stale-epoch rows."""

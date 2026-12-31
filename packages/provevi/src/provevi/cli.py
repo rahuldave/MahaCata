@@ -986,6 +986,26 @@ def main(
         action="store_true",
         help="resolve the latest profile:// pin from --config and update profile_pin",
     )
+    app_write.add_argument(
+        "--input-schema",
+        metavar="PATH",
+        help="path to a JSON or YAML Draft 2020-12 JSON Schema file for the app start form",
+    )
+    app_write.add_argument(
+        "--clear-input-schema",
+        action="store_true",
+        help="remove any stored start-form input_schema from the app manifest",
+    )
+    app_write.add_argument(
+        "--ui-doc",
+        metavar="PATH",
+        help="path to a constrained Markdown ui_doc file for the app start form",
+    )
+    app_write.add_argument(
+        "--clear-ui-doc",
+        action="store_true",
+        help="remove any stored start-form ui_doc from the app manifest",
+    )
     app_write.add_argument("--json", action="store_true", help="print JSON output")
     app_write.set_defaults(fn=cmd_app_write)
 

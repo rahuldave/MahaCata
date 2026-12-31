@@ -77,6 +77,7 @@ from .orchestrator import (
     _parked_epoch_moved,
     _reconcile_execution_with_lease,
     _record_park_journal_and_event,
+    _safe_event_log_path,
     _safe_get_lease,
     _utc_now,
     default_executions_db,
@@ -2697,16 +2698,18 @@ class LocalDockerOrchestrator(Orchestrator):
         self._results.pop(eid, None)
         flush_journal_outbox(self.store, self.journal, eid)
         if updated.event_log_path:
-            self.store.append_event(
-                updated.event_log_path,
-                {
-                    "type": "execution_resumed",
-                    "execution_id": eid,
-                    "attempt_index": new_lease.attempt_index,
-                    "fencing_epoch": new_lease.fencing_epoch,
-                    "ts": _utc_now(),
-                },
-            )
+            safe_log = _safe_event_log_path(updated.event_log_path, allowed_roots=self.storage_roots())
+            if safe_log is not None:
+                self.store.append_event(
+                    safe_log,
+                    {
+                        "type": "execution_resumed",
+                        "execution_id": eid,
+                        "attempt_index": new_lease.attempt_index,
+                        "fencing_epoch": new_lease.fencing_epoch,
+                        "ts": _utc_now(),
+                    },
+                )
         return updated
 
     async def reconcile(

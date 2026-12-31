@@ -47,6 +47,7 @@ NOT_ON_THE_REFERENCE = {
     "connect",
     "ids",
     "span",
+    "context",
     "LocalStore",
     "GithubStore",
     "HfStore",

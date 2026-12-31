@@ -888,6 +888,50 @@ class ExecutionStore(ABC):
         raise NotImplementedError(f"{type(self).__name__} does not implement park_execution")
 
 
+def _has_symlink_under(path: Path, anchor: Path) -> bool:
+    """Return True if path or any ancestor between path and anchor is a symbolic link."""
+    cur = path
+    while True:
+        if cur.is_symlink():
+            return True
+        if cur == anchor:
+            return False
+        parent = cur.parent
+        if parent == cur:  # pragma: no cover - caller verifies path.is_relative_to(anchor)
+            return True
+        cur = parent
+
+
+def _safe_event_log_path(
+    event_log_path: str | Path,
+    *,
+    allowed_roots: Iterable[Path] | None = None,
+) -> Path | None:
+    """Return a confined regular event log path rejecting symlinks, symlink ancestors, and root escapes."""
+    raw = str(event_log_path)
+    if not raw or "\x00" in raw:
+        return None
+    p = Path(raw)
+    if ".." in p.parts or p.is_symlink():
+        return None
+    resolved = p.resolve(strict=False)
+    if resolved.exists() and not resolved.is_file():
+        return None
+    if allowed_roots is None:
+        if any(anc.is_symlink() for anc in (p, *p.parents)):
+            return None
+        return resolved
+    for root in allowed_roots:
+        r_res = Path(root).resolve()
+        if not resolved.is_relative_to(r_res):
+            continue
+        if p.is_relative_to(r_res) and not _has_symlink_under(p, r_res):
+            return resolved
+        if p.is_relative_to(root) and not _has_symlink_under(p, Path(root)):  # pragma: no cover - alias root fallback
+            return resolved
+    return None
+
+
 class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
     """Store mutable `ExecutionHandle` state and durability tables in a sibling SQLite `executions.db`."""
 
@@ -2545,12 +2589,34 @@ class SqliteExecutionStore(SqliteDurabilityMixin, ExecutionStore):
         event_log_path: str | Path,  # NDJSON log file path
         event: Mapping[str, Any],  # Event dictionary to serialize as one JSON line
     ) -> None:  # Nothing
-        """Append one NDJSON event line to event_log_path."""
-        p = Path(event_log_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
+        """Append one NDJSON event line to event_log_path without following target or ancestor symlinks."""
+        safe_path = _safe_event_log_path(event_log_path)
+        if safe_path is None:
+            return
+        safe_path.parent.mkdir(parents=True, exist_ok=True)
+        if any(anc.is_symlink() for anc in (safe_path, *safe_path.parents)):  # pragma: no cover - post-mkdir race
+            return
         record = {"time": _utc_now(), **dict(event)}
-        with p.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(str(safe_path), flags, 0o600)
+        except OSError:  # pragma: no cover - symlink or OS open refusal
+            return
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:  # pragma: no cover - non-regular/hardlink guard
+                os.close(fd)
+                return
+        except OSError:  # pragma: no cover - defensive fstat cleanup
+            os.close(fd)
+            return
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+                fh.flush()
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     @staticmethod
     def _read_events_raw(
@@ -4834,16 +4900,18 @@ class LocalProcessOrchestrator(Orchestrator):
             (self.work_dir / f"{eid}.result.json").unlink(missing_ok=True)
         flush_journal_outbox(self.store, self.journal, eid)
         if updated.event_log_path:
-            self.store.append_event(
-                updated.event_log_path,
-                {
-                    "type": "execution_resumed",
-                    "execution_id": eid,
-                    "attempt_index": new_lease.attempt_index,
-                    "fencing_epoch": new_lease.fencing_epoch,
-                    "ts": _utc_now(),
-                },
-            )
+            safe_log = _safe_event_log_path(updated.event_log_path, allowed_roots=self.storage_roots())
+            if safe_log is not None:
+                self.store.append_event(
+                    safe_log,
+                    {
+                        "type": "execution_resumed",
+                        "execution_id": eid,
+                        "attempt_index": new_lease.attempt_index,
+                        "fencing_epoch": new_lease.fencing_epoch,
+                        "ts": _utc_now(),
+                    },
+                )
         return updated
 
     async def reconcile(

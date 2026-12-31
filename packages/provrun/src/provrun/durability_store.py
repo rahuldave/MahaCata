@@ -2186,6 +2186,21 @@ class SqliteDurabilityMixin:
                         conn.execute("ROLLBACK")
                 raise
 
+    def get_steer_message(
+        self,
+        steer_id: str,  # Steering message identifier to look up
+    ) -> SteerMessage | None:  # Persisted SteerMessage, or None when absent
+        """Return one persisted steering message by `steer_id`, or `None` when absent."""
+        clean_steer_id = _require_non_empty_str("steer_id", steer_id)
+        if not self._create and not self.path.is_file():
+            return None
+        with contextlib.closing(self._connect(readonly=not self._create)) as conn:
+            row = conn.execute(
+                "SELECT * FROM provrun_steer_inbox WHERE steer_id = ?",
+                (clean_steer_id,),
+            ).fetchone()
+        return self._row_to_steer(row) if row is not None else None
+
     def list_unconsumed_steer(
         self,
         execution_id: str,  # Execution ID whose pending steering inbox is read

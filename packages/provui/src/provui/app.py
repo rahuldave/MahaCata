@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import threading
 from collections.abc import Iterable, Mapping
@@ -13,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from provcat import ConfigError as ProvcatConfigError
@@ -43,6 +46,7 @@ from .jobs import JobSupervisor
 from .jobs_api import jobs_api_router
 from .noun_api import noun_api_router
 from .tours import get_tour, list_tours
+from .waits_api import waits_api_router
 from .web_guard import PUBLIC_WEB_PATHS, guard_web_request, request_canonical_segments, verify_web_route_coverage
 
 __all__ = ["AppConfig", "create_app", "create_app_from_env"]
@@ -441,6 +445,19 @@ def _build_job_supervisor(
     )
 
 
+def _sanitize_utf8_value(value: Any) -> Any:
+    """Sanitize lone UTF-16 surrogates and non-finite floats so error responses encode cleanly as JSON."""
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, list):
+        return [_sanitize_utf8_value(item) for item in value]
+    if isinstance(value, dict):
+        return {_sanitize_utf8_value(k): _sanitize_utf8_value(v) for k, v in value.items()}
+    return value
+
+
 def create_app(
     *,
     auth_provider: AuthProvider,  # AuthProvider authenticating requests and login routes
@@ -467,14 +484,34 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(application: FastAPI):
-        """Verify route guards and reconcile jobs on startup, shutting down workers on exit."""
+        """Verify route guards, reconcile jobs, and run periodic overdue-wait expiry sweeps."""
         verify_route_guards(application)
         sup: JobSupervisor | None = application.state.job_supervisor
+        expiry_task: asyncio.Task[None] | None = None
         if sup is not None:
             await asyncio.to_thread(sup.reconcile)
+            sweep_interval = float(getattr(application.state, "wait_expiry_sweep_interval_s", 5.0))
+            if sweep_interval > 0:
+
+                async def _expiry_loop() -> None:
+                    """Periodically transition overdue active waits to timed_out."""
+                    while True:
+                        await asyncio.sleep(sweep_interval)
+                        try:
+                            await asyncio.to_thread(sup.expire_overdue_waits)
+                        except Exception:  # pragma: no cover - defensive background sweep guard
+                            pass
+
+                expiry_task = asyncio.create_task(_expiry_loop())
         try:
             yield
         finally:
+            if expiry_task is not None:
+                expiry_task.cancel()
+                try:
+                    await expiry_task
+                except asyncio.CancelledError:
+                    pass
             if sup is not None:
                 sup.shutdown()
 
@@ -505,6 +542,14 @@ def create_app(
             content={"detail": exc.grant.reason, "grant_id": exc.grant.id, "policy": exc.grant.policy},
         )
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        """Return 422 validation errors safely even when raw input contains lone UTF-16 surrogates."""
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _sanitize_utf8_value(jsonable_encoder(exc.errors()))},
+        )
+
     @app.get("/healthz", tags=["health"])
     async def healthz() -> dict[str, str]:
         """Return an unauthenticated liveness check outside /api/v1."""
@@ -516,6 +561,7 @@ def create_app(
     app.include_router(images_api_router())
     app.include_router(noun_api_router())
     app.include_router(jobs_api_router())
+    app.include_router(waits_api_router())
     app.include_router(evidence_api_router())
     app.include_router(eval_api_router())
     app.include_router(internal_executions_api_router())
