@@ -682,6 +682,13 @@ class ExecutionStore(ABC):
         """Insert or update an effect barrier fenced by `fencing_epoch`."""
         raise NotImplementedError(f"{type(self).__name__} does not implement upsert_effect")
 
+    def claim_effect_start(
+        self,
+        effect: EffectRecord,  # Epoch-fenced effect record with status='started'
+    ) -> tuple[EffectRecord, bool]:  # (persisted_or_existing_record, claimed)
+        """Atomically claim `status='started'` for a new or retryable effect barrier."""
+        raise NotImplementedError(f"{type(self).__name__} does not implement claim_effect_start")
+
     def get_effect(
         self,
         effect_key: str,  # Effect barrier primary key

@@ -64,7 +64,7 @@ from .access import (
 from .backends import Backend, RunResult, load_backend
 from . import otel
 from .context import Bundle, RunContext, bundle_scope_for, check_segment, evidence_mode, new_run_id
-from .errors import RunSettingError
+from .errors import RunPausedSignal, RunSettingError
 from .models import ModelResolver
 from .outputs import Artifact, Outputter, generate_workspace_patch
 from .resolve import ProvcatResolver, Resolver
@@ -106,12 +106,12 @@ class RunOutcome:
     run_agent raises, and gives no outcome, for the errors its docstring lists."""
 
     run_id: str  # The run's ID
-    status: str  # "completed" or "failed"
+    status: str  # "completed", "paused", or "failed"
     folder: Path  # The run folder
     bundle: Bundle  # Where the bundle went
     result: RunResult | None = None  # What the backend returned; None if the run failed before or in the backend
     artifacts: list[Artifact] | None = None  # Files in the output folder, even on failure; None if not collected
-    error: BaseException | None = None  # The Exception that failed the run; None for a run that completed
+    error: BaseException | None = None  # The Exception that failed the run; None when completed or paused
     mlflow: dict | None = None  # Where the sealed run was copied in MLflow, when the policy approves a place
 
     def to_dict(
@@ -261,7 +261,7 @@ async def run_agent(
     prompt_suffix: str | None = None,  # Optional suffix appended after resolving a prompt:// URI on agent.prompt
     resolved_image: Any = None,  # Optional host-verified ResolvedImageContext for single_container runs
     container_image: str | None = None,  # Optional container OCI ref or image:// URI overriding code.yaml
-) -> RunOutcome:  # The outcome, completed or failed; a failed run's outcome holds its error, but for the errors raised
+) -> RunOutcome:  # Run outcome (completed, paused, or failed; failed outcomes hold their error)
     """Run one agent spec once, and seal its evidence and bundle.
 
     provrun.telemetry says what a run does with the policy.
@@ -3041,6 +3041,7 @@ async def _steps(
     stager = stager or LocalBindStager()
     outcome = RunOutcome(ctx.run_id, "failed", ctx.folder, Bundle(ctx.folder))
     error = None
+    paused_signal: RunPausedSignal | None = None
     run = None
     cancelled = False
     gw: Any = None
@@ -3685,7 +3686,10 @@ async def _steps(
                     )
                     await code_session.start()
                     run.code_sandbox_session = code_session
-                outcome.result = await backend.run(ctx, agent, run)
+                try:
+                    outcome.result = await backend.run(ctx, agent, run)
+                except RunPausedSignal as ps:
+                    paused_signal = ps
             finally:
                 if code_session is not None:
                     with contextlib.suppress(Exception):
@@ -3694,7 +3698,10 @@ async def _steps(
                 await _in_thread(gw_server.close)
         else:
             await _attach_runtime_inventory(None)
-            outcome.result = await backend.run(ctx, agent, run)
+            try:
+                outcome.result = await backend.run(ctx, agent, run)
+            except RunPausedSignal as ps:
+                paused_signal = ps
         if ctx.telemetry is not None:
             await _off_loop(ctx.telemetry.end)  # the full scan; a strict run with a problem fails here
         await _off_loop(stager.verify_inputs, ctx, run)
@@ -3709,6 +3716,7 @@ async def _steps(
             )
         outcome.artifacts = await _off_loop(Outputter().collect, ctx, run)
     except BaseException as e:  # the run failed; its evidence says why
+        paused_signal = None
         error = e
         if ctx.telemetry is not None and isinstance(e, Exception):
             # The end scan still runs, but the run keeps its own error. A cancel waits for it.
@@ -3738,7 +3746,12 @@ async def _steps(
                 pass
         if short_sock_dir is not None:
             shutil.rmtree(short_sock_dir, ignore_errors=True)
-    sealed, cancelled_sealing = await _in_thread(ctx.finish, error)
+    if paused_signal is not None:
+        sealed, cancelled_sealing = await _in_thread(
+            functools.partial(ctx.finish, None, status="paused", pause_data=paused_signal.pause_data)
+        )
+    else:
+        sealed, cancelled_sealing = await _in_thread(ctx.finish, error)
     outcome.bundle = sealed.result()
     outcome.status = ctx.status
     outcome.error = error
