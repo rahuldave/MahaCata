@@ -4,6 +4,7 @@ export type SectionId =
   | "dashboard"
   | "projects"
   | "apps"
+  | "waits"
   | "experiments"
   | "evaluations"
   | "data"
@@ -18,6 +19,7 @@ export const ROLES: readonly Role[] = ["researcher", "user", "systems", "complia
 
 export const SECTIONS: readonly { id: SectionId; label: string; path: string }[] = [
   { id: "dashboard", label: "Dashboard", path: "/" },
+  { id: "waits", label: "Approvals & Forms", path: "/waits" },
   { id: "projects", label: "Projects", path: "/projects" },
   { id: "apps", label: "Apps", path: "/apps" },
   { id: "experiments", label: "Experiments", path: "/experiments" },
@@ -327,6 +329,9 @@ export interface ProjectAppRecord {
   surfaces: string[];
   entrypoints: string[];
   status: string;
+  input_schema?: Record<string, unknown> | null;
+  ui_doc?: string | null;
+  ui_doc_ast?: UiDocAst | null;
   sha256?: string;
   tenant?: string | null;
   created_at?: string;
@@ -350,6 +355,7 @@ export interface RegisterTourProjectsResponse {
 
 export interface RunSummary {
   run_id: string;
+  execution_id?: string | null;
   run_kind?: string;
   status: string;
   actor: string | null;
@@ -713,6 +719,10 @@ export interface LiveFeedItem {
   seq?: number;
   time?: string;
   run_id?: string;
+  execution_id?: string;
+  wait_id?: string;
+  wait_key?: string;
+  kind?: string;
   status?: string;
   text?: string;
   component?: string;
@@ -1729,5 +1739,169 @@ export interface ImageDetailResponse {
     exact_uri: RegistryRunRow[];
     image_digest: RegistryRunRow[];
   };
+  grant_id: string;
+}
+
+// Stage 2C: ui_doc AST, HITL waits, steering, and resume contracts
+
+export type UiDocInlineToken =
+  | { type: "text"; text: string }
+  | { type: "code"; code: string }
+  | { type: "link"; text: string; href: string }
+  | { type: "strong"; children: UiDocInlineToken[] }
+  | { type: "em"; children: UiDocInlineToken[] };
+
+export type UiDocAstNode =
+  | { type: "heading"; level: number; children: UiDocInlineToken[] }
+  | { type: "paragraph"; children: UiDocInlineToken[] }
+  | { type: "list"; ordered: boolean; items: UiDocInlineToken[][] }
+  | { type: "markdown_table"; headers: UiDocInlineToken[][]; rows: UiDocInlineToken[][][] }
+  | { type: "callout"; kind: "info" | "warning" | "danger" | string; title?: string; children: UiDocAstNode[] }
+  | { type: "table"; from: string; from_path?: string[]; columns?: string[]; max_rows?: number; caption?: string }
+  | { type: "artifact" | "diff"; ref: string; scheme?: string; label?: string }
+  | {
+      type: "field";
+      name: string;
+      label?: string;
+      help?: string;
+      placeholder?: string;
+      multiline?: boolean;
+      readonly?: boolean;
+      generated?: boolean;
+    }
+  | {
+      type: "choice";
+      name: string;
+      mode: "single" | "multi";
+      label?: string;
+      help?: string;
+      options?: unknown[];
+      generated?: boolean;
+    }
+  | {
+      type: "confirm";
+      name: string;
+      label?: string;
+      help?: string;
+      approve_label?: string;
+      reject_label?: string;
+      generated?: boolean;
+    };
+
+export interface UiDocAst {
+  version: number;
+  nodes: UiDocAstNode[];
+  bound_fields?: string[];
+  fallback_fields?: string[];
+  artifact_refs?: string[];
+}
+
+export interface WaitRecord {
+  wait_id: string;
+  execution_id: string;
+  attempt_id?: string | null;
+  fencing_epoch?: number | null;
+  run_id?: string | null;
+  step_seq?: number | null;
+  wait_key?: string | null;
+  kind: string;
+  status: string;
+  decision?: string | null;
+  grant_id?: string | null;
+  required_roles: string[];
+  quorum_policy?: string | null;
+  forbid_self_approval: boolean;
+  deadline_at?: string | null;
+  created_at?: string | null;
+  resolved_at?: string | null;
+  session_id?: string | null;
+  app_uri?: string | null;
+  project_uri?: string | null;
+  surface?: string | null;
+  response_schema_sha256?: string | null;
+  response_sha256?: string | null;
+  bodies_redacted: boolean;
+  prompt_text?: string | null;
+  response_schema?: Record<string, unknown> | null;
+  context?: Record<string, unknown> | null;
+  ui_doc?: string | null;
+  ui_doc_ast?: UiDocAst | null;
+  response?: unknown;
+  requested_by_principal_id?: string | null;
+  requested_by_actor?: string | null;
+  resolved_by_principal_id?: string | null;
+  resolved_by_actor?: string | null;
+}
+
+export interface WaitsListResponse {
+  waits: WaitRecord[];
+  grant_id: string;
+}
+
+export interface WaitDetailResponse {
+  wait: WaitRecord;
+  execution: ExecutionRecord | null;
+  grant_id: string;
+}
+
+export interface WaitResolveResponse {
+  resolved: boolean;
+  wait: WaitRecord;
+  event_seq?: number | null;
+  resumed: boolean;
+  resume_error?: string | null;
+  execution?: ExecutionRecord | null;
+  grant_id?: string;
+}
+
+export interface WaitConflictDetail {
+  wait_id?: string;
+  status: string;
+  decision?: string | null;
+  resolved_at?: string | null;
+  resolved_by_actor?: string | null;
+  message: string;
+}
+
+export interface WaitSseEvent {
+  seq: number | null;
+  event_type: string;
+  wait_id?: string;
+  execution_id?: string;
+  created_at?: string;
+  payload: Record<string, unknown>;
+  raw: Record<string, unknown>;
+}
+
+export interface SteerRecord {
+  steer_id: string;
+  execution_id: string;
+  seq: number;
+  created_at?: string | null;
+  consumed_at?: string | null;
+  consumed_attempt_id?: string | null;
+  bodies_redacted: boolean;
+  body_text?: string | null;
+  author_principal_id?: string | null;
+  author_actor?: string | null;
+}
+
+export interface SteerListResponse {
+  execution_id: string;
+  messages: SteerRecord[];
+  count?: number;
+  grant_id: string;
+}
+
+export interface SteerPostResponse {
+  steer: SteerRecord;
+  idempotent_replay: boolean;
+  grant_id: string;
+}
+
+export interface ExecutionResumeResponse {
+  execution_id?: string;
+  status?: string;
+  execution?: ExecutionRecord;
   grant_id: string;
 }

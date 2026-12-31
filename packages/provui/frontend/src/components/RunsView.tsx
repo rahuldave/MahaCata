@@ -6,10 +6,11 @@ import {
   fetchExecutions,
   fetchRuns,
   reconcileExecutions,
+  resumeExecution,
   showAgent,
 } from "../api";
 import type { AgentDetailResponse, AgentsListResponse, ExecutionsListResponse, RunsListResponse } from "../types";
-import { appUriToPath, auditPath, expUriToPath, runPath, userAppUriToPath } from "../urlState";
+import { appUriToPath, auditPath, expUriToPath, runPath, userAppUriToPath, waitPath } from "../urlState";
 import { EvidenceWorkspace } from "./EvidenceWorkspace";
 import { HelpTip } from "./HelpTip";
 import { LiveFeedPanel } from "./LiveFeedPanel";
@@ -208,6 +209,16 @@ export function RunsView({
 
   // AUDIT & RUNS LEDGER (/audit)
   const q = searchQuery.trim().toLowerCase();
+  async function handleResumeJob(jobId: string) {
+    setError(null);
+    try {
+      await resumeExecution(jobId);
+      loadJobs();
+    } catch (err) {
+      handleApiError(err);
+    }
+  }
+
   const visibleRuns = (listData?.runs ?? []).filter((r) => {
     if (!q) return true;
     return (
@@ -407,9 +418,11 @@ export function RunsView({
                         className={`rounded px-1.5 py-0.5 text-[11px] ${
                           j.status === "completed"
                             ? "bg-emerald-950/80 text-emerald-300"
-                            : j.status === "running" || j.status === "queued"
-                              ? "bg-indigo-950/80 text-indigo-300"
-                              : "bg-rose-950/80 text-rose-300"
+                            : j.status === "waiting_human" || j.status === "paused"
+                              ? "bg-amber-950/80 text-amber-300"
+                              : j.status === "running" || j.status === "queued"
+                                ? "bg-indigo-950/80 text-indigo-300"
+                                : "bg-rose-950/80 text-rose-300"
                         }`}
                       >
                         {j.status}
@@ -439,6 +452,29 @@ export function RunsView({
                         >
                           Stream
                         </button>
+                        {typeof j.metadata?.active_wait_id === "string" && j.metadata.active_wait_id && (
+                          <a
+                            href={waitPath(j.metadata.active_wait_id)}
+                            onClick={(e) => {
+                              if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
+                                e.preventDefault();
+                                onNavigate(waitPath(j.metadata.active_wait_id as string));
+                              }
+                            }}
+                            className="rounded border border-amber-700 px-2 py-0.5 text-[11px] text-amber-300 hover:bg-amber-950"
+                          >
+                            Review Wait
+                          </a>
+                        )}
+                        {(j.status === "paused" || j.status === "waiting_human") && (
+                          <button
+                            type="button"
+                            onClick={() => void handleResumeJob(j.execution_id)}
+                            className="rounded border border-emerald-700 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-950"
+                          >
+                            Resume
+                          </button>
+                        )}
                         {(j.status === "queued" || j.status === "running") && (
                           <button
                             type="button"

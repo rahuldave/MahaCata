@@ -1,4 +1,4 @@
-import { ROLES, type EvalFilters, type Role, type SectionId } from "./types";
+import { ROLES, type EvalFilters, type Role, type SectionId } from "./types.ts";
 
 export interface RouteState {
   pathname: string;
@@ -57,6 +57,11 @@ export interface RouteState {
   userAppProject: string;
   userAppStatus: string;
   userAppSurface: string;
+  waitId: string | null;
+  waitStatus: string;
+  waitKind: string;
+  waitRole: string;
+  waitExecutionId: string;
 }
 
 export interface BreadcrumbItem {
@@ -305,6 +310,26 @@ export function auditPath(tab?: string, opts?: { status?: string; agent?: string
   return qs ? `${base}?${qs}` : base;
 }
 
+export function waitPath(waitId: string): string {
+  const clean = waitId.trim();
+  return clean ? `/waits/${encodeURIComponent(clean)}` : "/waits";
+}
+
+export function waitsListPath(opts?: {
+  status?: string;
+  kind?: string;
+  requiredRole?: string;
+  executionId?: string;
+}): string {
+  const params = new URLSearchParams();
+  if (opts?.status) params.set("status", opts.status);
+  if (opts?.kind) params.set("kind", opts.kind);
+  if (opts?.requiredRole) params.set("required_role", opts.requiredRole);
+  if (opts?.executionId) params.set("execution_id", opts.executionId);
+  const qs = params.toString();
+  return qs ? `/waits?${qs}` : "/waits";
+}
+
 export function systemsPath(tab?: string): string {
   const norm = (tab ?? "all").trim().toLowerCase();
   if (!norm || norm === "all" || !VALID_SYSTEMS_TABS.has(norm)) {
@@ -429,6 +454,12 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
   const userAppProject = params.get("project") ?? "";
   const userAppStatus = params.get("status") ?? "";
   const userAppSurface = params.get("surface") ?? "";
+
+  let waitId: string | null = null;
+  const waitStatus = params.get("status") ?? "";
+  const waitKind = params.get("kind") ?? "";
+  const waitRole = params.get("required_role") ?? "";
+  const waitExecutionId = params.get("execution_id") ?? "";
 
   if (head === "projects") {
     section = "projects";
@@ -568,6 +599,11 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     auditTab = VALID_AUDIT_TABS.has(rawAuditTab) ? rawAuditTab : "runs";
     auditStatus = params.get("status") ?? "";
     auditAgent = params.get("agent") ?? "";
+  } else if (head === "waits") {
+    section = "waits";
+    if (parts.length > 1) {
+      waitId = parts[1];
+    }
   } else if (head === "systems") {
     section = "systems";
     const rawSysTab = (parts[1] ?? params.get("tab") ?? "all").toLowerCase();
@@ -633,6 +669,11 @@ export function parseRoute(pathname: string, search: string, defaultRole: Role):
     userAppProject,
     userAppStatus,
     userAppSurface,
+    waitId,
+    waitStatus,
+    waitKind,
+    waitRole,
+    waitExecutionId,
   };
 }
 
@@ -885,6 +926,16 @@ export function buildBreadcrumbs(route: RouteState): BreadcrumbItem[] {
       return crumbs;
     }
     crumbs.push({ label: "Audit & Runs" });
+    return crumbs;
+  }
+
+  if (route.section === "waits") {
+    if (route.waitId) {
+      crumbs.push({ label: "Approvals & Forms", path: "/waits" });
+      crumbs.push({ label: route.waitId });
+      return crumbs;
+    }
+    crumbs.push({ label: "Approvals & Forms" });
     return crumbs;
   }
 
