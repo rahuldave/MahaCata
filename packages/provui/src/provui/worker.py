@@ -815,11 +815,18 @@ def _finish_execution(
     except ExecutionFencedError:
         return False
     if not isinstance(exec_store, HttpExecutionClient) and stream_path is not None:
-        first_rid = None if suppress_done_run_id else (committed.run_ids[0] if committed.run_ids else None)
+        raw_store = getattr(exec_store, "store", None)
+        full_handle = raw_store.get(execution_id) if raw_store is not None else None
+        is_single_run = (full_handle.kind == "single_run") if full_handle is not None else False
+        done_rid = (
+            None
+            if suppress_done_run_id or not committed.run_ids
+            else (committed.run_ids[-1] if is_single_run else committed.run_ids[0])
+        )
         _append_done_if_missing(
             stream_path,
             status=committed.status,
-            run_id=first_rid,
+            run_id=done_rid,
             exit_code=exit_code,
             artifacts=art_list,
         )

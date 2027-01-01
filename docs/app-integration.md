@@ -68,8 +68,22 @@ Every submission runs in `staging` (`strict` evidence mode), requires a committe
 - **Silver HMO out-of-network (`M002`, `P002`)** returns `coverage: "not_covered"` because routine out-of-network physical therapy is excluded.
 - **Bronze HDHP copay conflict (`M003`, `P001`)** detects that the structured table lists `$45` while the plan document states `$60`, flags `conflicting_structured_and_document_data` and recommends escalation.
 - **Platinum EPO prior authorization (`M004`, `P001`)** returns `coverage: "conditional"` with `prior_authorization_not_verified` escalation.
+- **High-value copay override (`M003`, `P001`, `override_threshold_usd: 30`)** runs under v2 (`worker_v2.py`), parks through `provrun_tools.human.ask()` with `OverrideReviewForm` and `OVERRIDE_REVIEW_UI_DOC`, and resumes once a reviewer resolves the wait.
 
 Follow-up queries in the same browser session automatically reuse `session_id` and chain `parent_run` to the previous turn. The browser calls the adapter's `/api/sessions/{session_id}/runs` route, which proxies `GET /api/v1/sessions/{session_id}/runs` through `provclient`, and links every turn straight to `/runs/{run_id}` in `provui`.
+
+### Cross-surface HITL overrides and zero-React forms
+
+External adapters do not need custom wait databases or React form builders to support human-in-the-loop workflows:
+
+- **Stateless HITL proxy routes in `benefits_navigator.web` (`:8010`).** When a run parks in `waiting_human`, `POST /api/check` calls `client.submit_and_wait(..., on_wait="return")` and returns HTTP `202` with wait details and the verified Attempt 1 bundle. The adapter also exposes four wait routes:
+  - `GET /api/waits/events` proxies `client.stream_waits()` with `Last-Event-ID`.
+  - `GET /api/waits/{wait_id}` fetches one wait detail through `client.get_wait()`.
+  - `POST /api/waits/{wait_id}/resolve` resolves an active wait through `client.resolve_wait()` and maps `provclient.ConflictError` to HTTP `409`.
+  - `GET /api/executions/{execution_id}/result` streams completion, reads `/output/response.json`, and verifies the resumed bundle.
+
+  Open both `http://127.0.0.1:8010` and `http://127.0.0.1:8765/waits`. When you resolve the wait on either surface, the other surface dismisses the open card live.
+- **Zero-React start and review forms (`examples/hitl_form_app/`).** When a team does not want to maintain a separate web adapter, `vendor_review.py` registers `app://acme/ops/dev/vendor-review/web` with `input_schema` and `ui_doc` on `AppManifest`. `provui` renders both the App **Overview** start form and the parked `VendorDecisionForm` wait through `UiDocRenderer`. `crash_and_resume_demo.py` shows `SIGKILL` recovery and step memoization across attempts.
 
 ### v2 architecture and port-free CLI
 

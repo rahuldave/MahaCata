@@ -36,6 +36,76 @@ _PLAN_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.txt\Z")
 _PAGED_AGENT_PATH_RE = re.compile(r"^/paged/([A-Za-z0-9][A-Za-z0-9._-]{0,127})\Z")
 _REGION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 
+_OVERRIDE_REVIEW_SCHEMA: dict[str, Any] = {
+    "title": "OverrideReviewForm",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["decision"],
+    "properties": {
+        "decision": {
+            "title": "Decision",
+            "type": "string",
+            "enum": ["approve_override", "deny_override", "request_docs"],
+        },
+        "approved_copay_usd": {
+            "title": "Approved Copay Usd",
+            "anyOf": [
+                {"type": "number", "minimum": 0.0, "maximum": 10000.0},
+                {"type": "null"},
+            ],
+            "default": None,
+        },
+        "reviewer_notes": {
+            "title": "Reviewer Notes",
+            "type": "string",
+            "maxLength": 1000,
+            "default": "",
+        },
+    },
+}
+
+_OVERRIDE_REVIEW_UI_DOC = (
+    "## High-Value Benefits Override Review\n\n"
+    '<Callout kind="warning" title="Manual override required">\n'
+    "Estimated out-of-pocket copay exceeds the automated threshold. "
+    "Review the member summary below before resuming.\n"
+    "</Callout>\n\n"
+    '<Table from="context.cost_breakdown" '
+    'columns="member_id,plan_id,estimated_copay_usd,threshold_usd,escalation" '
+    'caption="Cost breakdown" />\n\n'
+    '<Choice name="decision" mode="single" label="Reviewer decision" />\n'
+    '<Field name="approved_copay_usd" label="Approved copay override (USD, optional)" />\n'
+    '<Field name="reviewer_notes" label="Reviewer notes" multiline="true" />\n'
+)
+
+
+def _load_provrun_tools() -> Any:
+    """Import the sandbox-projected pure-stdlib ``provrun_tools`` helper from ``PROVRUN_TOOLS_DIR/py``."""
+    tools_py = Path(os.environ.get("PROVRUN_TOOLS_DIR", "/tools")) / "py"
+    tools_py_str = str(tools_py)
+    if tools_py.is_dir() and tools_py_str not in sys.path:
+        sys.path.insert(0, tools_py_str)
+    import importlib
+
+    return importlib.import_module("provrun_tools")
+
+
+def _extract_override_threshold(prompt_text: str) -> float | None:
+    """Parse optional ``inputs.override_threshold_usd`` from the JSON request prompt."""
+    try:
+        parsed = json.loads(prompt_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    inputs = parsed.get("inputs")
+    if not isinstance(inputs, dict):
+        return None
+    raw = inputs.get("override_threshold_usd")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+        return float(raw)
+    return None
+
 
 class _McpCallError(RuntimeError):
     """Non-zero exit from ``/tools/bin/mcp-call``."""
@@ -198,6 +268,66 @@ def run_worker_v2(
     output_doc["nearby_clinics"] = nearby_clinics
     output_doc["clinics_truncated"] = clinics_truncated
     output_doc["clinic_mcp_server"] = "provider-lookup"
+
+    # Optional Stage 2 HITL reviewer override when estimated out-of-pocket cost exceeds threshold.
+    threshold_usd = _extract_override_threshold(prompt_text)
+    estimate_obj = output_doc.get("estimate")
+    est_amount: float | None = None
+    if isinstance(estimate_obj, dict) and estimate_obj.get("amount") is not None:
+        try:
+            est_amount = float(estimate_obj["amount"])
+        except (TypeError, ValueError):
+            est_amount = None
+    if threshold_usd is not None and (
+        (est_amount is not None and est_amount > threshold_usd) or bool(output_doc.get("escalation_recommended"))
+    ):
+        member_id = str(member_rows[0].get("member_id") or "") if member_rows else ""
+        plan_id = str(member_rows[0].get("plan_id") or "") if member_rows else ""
+        tools_mod = _load_provrun_tools()
+        override_prompt = (
+            f"Estimated copay for member {member_id or 'unknown'} exceeds "
+            f"${threshold_usd:.2f}; reviewer override required."
+        )
+        override_resp = tools_mod.human.ask(
+            override_prompt,
+            schema=_OVERRIDE_REVIEW_SCHEMA,
+            ui_doc=_OVERRIDE_REVIEW_UI_DOC,
+            kind="form",
+            wait_key="benefits-high-value-override",
+            context={
+                "cost_breakdown": [
+                    {
+                        "member_id": member_id,
+                        "plan_id": plan_id,
+                        "estimated_copay_usd": est_amount if est_amount is not None else "n/a",
+                        "threshold_usd": threshold_usd,
+                        "escalation": bool(output_doc.get("escalation_recommended")),
+                    }
+                ]
+            },
+        )
+        if isinstance(override_resp, dict):
+            output_doc["override_review"] = dict(override_resp)
+            dec = str(override_resp.get("decision") or "")
+            approved_amt = override_resp.get("approved_copay_usd")
+            notes = str(override_resp.get("reviewer_notes") or "").strip()
+            if (
+                dec == "approve_override"
+                and isinstance(approved_amt, (int, float))
+                and not isinstance(approved_amt, bool)
+            ):
+                output_doc["estimate"] = {
+                    "amount": f"{float(approved_amt):.2f}",
+                    "currency": "USD",
+                    "basis": "reviewer_override",
+                }
+                output_doc["coverage"] = "conditional"
+                output_doc["escalation_recommended"] = False
+            suffix = f" Reviewer override decision: {dec}."
+            if notes:
+                suffix += f" Notes: {notes}"
+            answer_text = f"{answer_text}{suffix}"
+            output_doc["answer"] = answer_text
 
     if ev_file is not None:
         seq += 1

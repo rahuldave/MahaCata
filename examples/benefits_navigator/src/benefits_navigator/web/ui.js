@@ -13,6 +13,8 @@ let uiCfg = {
   code_pkg_v2: 'code+pkg://acme/benefits/staging/benefits-v2',
 };
 let busy = false;
+let activeWait = null;
+let waitStreamAbort = null;
 
 function setArchMode(nextMode) {
   archMode = nextMode === 'v2' ? 'v2' : 'v1';
@@ -53,6 +55,8 @@ async function loadConfig() {
         el('provider').value = sc.provider_id;
         el('as-of').value = sc.as_of_date;
         el('question').value = sc.question;
+        el('override-threshold').value = sc.override_threshold_usd != null ? String(sc.override_threshold_usd) : '';
+        if (sc.arch_mode) setArchMode(sc.arch_mode);
       });
       holder.append(btn);
     }
@@ -232,6 +236,241 @@ function renderResult(res) {
   el('raw').textContent = JSON.stringify(res, null, 2);
 }
 
+let pollingExecutionId = null;
+let waitGen = 0;
+
+function safeHttpUrl(raw, fallback) {
+  if (typeof raw === 'string' && /^https?:\/\//i.test(raw.trim())) {
+    return raw.trim();
+  }
+  return fallback;
+}
+
+function stopWaitStream() {
+  if (waitStreamAbort) {
+    waitStreamAbort.abort();
+    waitStreamAbort = null;
+  }
+}
+
+function clearWaitState() {
+  waitGen += 1;
+  stopWaitStream();
+  activeWait = null;
+  pollingExecutionId = null;
+  el('wait-card').hidden = true;
+}
+
+async function pollResumedResult(executionId, gen = waitGen) {
+  if (gen !== waitGen) return;
+  if (pollingExecutionId === executionId) return;
+  pollingExecutionId = executionId;
+  try {
+    setStatus('Wait resolved; waiting for resumed execution ' + executionId + ' to complete and verify...');
+    const resp = await fetch('/api/executions/' + encodeURIComponent(executionId) + '/result', {
+      headers: { Authorization: 'Bearer ' + bearerToken },
+    });
+    if (gen !== waitGen) return;
+    const data = await readResponseJson(resp);
+    if (gen !== waitGen) return;
+    if (!resp.ok) {
+      throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail));
+    }
+    if (data.status === 'waiting_human' || data.status === 'paused') {
+      if (data.wait_id) {
+        renderWaitCard(data);
+        setStatus('Execution parked again on wait ' + data.wait_id + '. Approve here or in provui /waits.');
+      } else {
+        clearWaitState();
+        setStatus('Execution parked again (' + data.status + ').');
+      }
+      return;
+    }
+    activeWait = null;
+    el('wait-card').hidden = true;
+    lastRunId = data.run_id;
+    renderResult(data);
+    setStatus(
+      data.verified
+        ? 'Resumed, completed, and verified run ' + data.run_id
+        : 'Resumed run ' + data.run_id + ' (bundle verification failed)',
+      !data.verified
+    );
+    await refreshSessionHistory();
+  } finally {
+    if (pollingExecutionId === executionId) {
+      pollingExecutionId = null;
+    }
+  }
+}
+
+function startWaitEventStream(executionId, waitId, gen) {
+  stopWaitStream();
+  const ctrl = new AbortController();
+  waitStreamAbort = ctrl;
+  (async () => {
+    try {
+      const resp = await fetch('/api/waits/events?execution_id=' + encodeURIComponent(executionId), {
+        headers: { Accept: 'text/event-stream', Authorization: 'Bearer ' + bearerToken },
+        signal: ctrl.signal,
+      });
+      if (!resp.ok || !resp.body || ctrl.signal.aborted || gen !== waitGen) return;
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done || ctrl.signal.aborted || gen !== waitGen) break;
+        buf = (buf + dec.decode(value, { stream: true })).replace(/\r\n/g, '\n');
+        let idx = buf.indexOf('\n\n');
+        while (idx >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let evName = '';
+          const dataLines = [];
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event:')) evName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+          }
+          if (dataLines.length && (evName === 'wait_resolved' || evName === 'wait_expired')) {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(dataLines.join('\n'));
+            } catch {
+              parsed = null;
+            }
+            if (
+              parsed &&
+              parsed.wait_id === waitId &&
+              !ctrl.signal.aborted &&
+              gen === waitGen &&
+              activeWait &&
+              activeWait.wait_id === waitId
+            ) {
+              el('wait-submit').disabled = true;
+              stopWaitStream();
+              if (evName === 'wait_expired') {
+                el('wait-status').textContent = 'Wait ' + waitId + ' expired before a decision was recorded.';
+                setStatus('Wait ' + waitId + ' expired.', true);
+                return;
+              }
+              el('wait-status').textContent = 'Wait ' + waitId + ' settled live (' + evName + '). Fetching resumed run...';
+              try {
+                await pollResumedResult(executionId, gen);
+              } catch (pollErr) {
+                if (gen === waitGen) {
+                  el('wait-status').textContent = 'Error loading resumed run: ' + pollErr.message;
+                  setStatus('Error loading resumed run: ' + pollErr.message, true);
+                }
+              }
+              return;
+            }
+          }
+          idx = buf.indexOf('\n\n');
+        }
+      }
+    } catch {
+      // ignore abort or transient SSE close
+    }
+  })();
+}
+
+function renderWaitCard(data) {
+  waitGen += 1;
+  const gen = waitGen;
+  activeWait = { wait_id: data.wait_id, execution_id: data.execution_id };
+  pollingExecutionId = null;
+  el('empty').hidden = true;
+  el('result').hidden = true;
+  el('wait-card').hidden = false;
+  el('wait-submit').disabled = false;
+  el('wait-status').textContent = '';
+  const w = data.wait || {};
+  el('wait-title').textContent = 'Reviewer Override Required (' + (data.wait_id || '') + ')';
+  el('wait-provui-link').href = safeHttpUrl(data.provui_wait_url, safeHttpUrl(provuiBase + '/waits', '#'));
+  el('wait-prompt').textContent = w.prompt_text || 'A human reviewer decision is required to resume this run.';
+  const wrap = el('wait-table-wrap');
+  wrap.replaceChildren();
+  const rows = (w.context && Array.isArray(w.context.cost_breakdown)) ? w.context.cost_breakdown : [];
+  if (rows.length > 0) {
+    const tbl = document.createElement('table');
+    tbl.className = 'wait-table';
+    const cols = ['member_id', 'plan_id', 'estimated_copay_usd', 'threshold_usd', 'escalation'];
+    const thead = document.createElement('thead');
+    const hr = document.createElement('tr');
+    for (const c of cols) {
+      const th = document.createElement('th');
+      th.textContent = c;
+      hr.append(th);
+    }
+    thead.append(hr);
+    const tbody = document.createElement('tbody');
+    for (const r of rows) {
+      const tr = document.createElement('tr');
+      for (const c of cols) {
+        const td = document.createElement('td');
+        td.textContent = r[c] == null ? '' : String(r[c]);
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    tbl.append(thead, tbody);
+    wrap.append(tbl);
+  }
+  startWaitEventStream(data.execution_id, data.wait_id, gen);
+}
+
+async function handleWaitResolve(event) {
+  event.preventDefault();
+  const gen = waitGen;
+  const currentWait = activeWait;
+  if (!currentWait || !bearerToken) return;
+  el('wait-submit').disabled = true;
+  el('wait-status').textContent = 'Submitting reviewer decision...';
+  try {
+    const rawCopay = el('wait-copay').value.trim();
+    const responsePayload = {
+      decision: el('wait-decision').value,
+      approved_copay_usd: rawCopay === '' ? null : Number(rawCopay),
+      reviewer_notes: el('wait-notes').value.trim(),
+    };
+    const resp = await fetch('/api/waits/' + encodeURIComponent(currentWait.wait_id) + '/resolve', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + bearerToken,
+      },
+      body: JSON.stringify({ decision: 'answered', response: responsePayload, resume: true }),
+    });
+    if (gen !== waitGen) return;
+    const data = await readResponseJson(resp);
+    if (gen !== waitGen) return;
+    if (resp.status === 409) {
+      el('wait-status').textContent = 'Wait already resolved elsewhere. Loading resumed result...';
+      stopWaitStream();
+      await pollResumedResult(currentWait.execution_id, gen);
+      return;
+    }
+    if (!resp.ok) {
+      throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail));
+    }
+    stopWaitStream();
+    if (data.resumed === false) {
+      const msg = data.resume_error
+        ? 'Wait resolved, but automatic resume failed: ' + data.resume_error
+        : 'Wait resolved; resume did not start automatically.';
+      el('wait-status').textContent = msg;
+      setStatus(msg, true);
+      return;
+    }
+    await pollResumedResult(currentWait.execution_id, gen);
+  } catch (err) {
+    if (gen !== waitGen) return;
+    el('wait-status').textContent = 'Error: ' + err.message;
+    el('wait-submit').disabled = false;
+  }
+}
+
 async function handleSubmit(event) {
   event.preventDefault();
   if (busy) return;
@@ -240,6 +479,7 @@ async function handleSubmit(event) {
     return;
   }
   busy = true;
+  clearWaitState();
   el('submit').disabled = true;
   el('new-session').disabled = true;
   setStatus(
@@ -248,14 +488,19 @@ async function handleSubmit(event) {
       : 'Running benefits-v1 (upfront 9-file /input/) in strict staging mode and verifying bundle...'
   );
   try {
+    const rawThreshold = el('override-threshold').value.trim();
+    const inputsPayload = {
+      member_id: el('member').value,
+      provider_id: el('provider').value,
+      as_of_date: el('as-of').value,
+      service_category: 'Physical Therapy',
+    };
+    if (rawThreshold !== '') {
+      inputsPayload.override_threshold_usd = Number(rawThreshold);
+    }
     const body = {
       question: el('question').value,
-      inputs: {
-        member_id: el('member').value,
-        provider_id: el('provider').value,
-        as_of_date: el('as-of').value,
-        service_category: 'Physical Therapy',
-      },
+      inputs: inputsPayload,
       session_id: sessionId,
       parent_run: lastRunId,
       arch_mode: archMode,
@@ -273,8 +518,21 @@ async function handleSubmit(event) {
       throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail));
     }
     sessionId = data.session_id;
-    lastRunId = data.run_id;
     el('session-label').textContent = sessionId;
+    if (resp.status === 202 || data.status === 'waiting_human' || data.status === 'paused') {
+      lastRunId = data.run_id || lastRunId;
+      renderWaitCard(data);
+      setStatus(
+        'Run parked on HITL wait ' +
+          (data.wait_id || '') +
+          ' (attempt 1 sealed' +
+          (data.verified ? ' & verified' : '') +
+          '). Approve here or in provui /waits.'
+      );
+      await refreshSessionHistory();
+      return;
+    }
+    lastRunId = data.run_id;
     renderResult(data);
     setStatus(
       data.verified
@@ -296,8 +554,10 @@ el('mode-v1').addEventListener('click', () => setArchMode('v1'));
 el('mode-v2').addEventListener('click', () => setArchMode('v2'));
 el('login-form').addEventListener('submit', handleLogin);
 el('benefit-form').addEventListener('submit', handleSubmit);
+el('wait-form').addEventListener('submit', handleWaitResolve);
 el('new-session').addEventListener('click', () => {
   if (busy) return;
+  clearWaitState();
   sessionId = null;
   lastRunId = null;
   el('session-label').textContent = 'new';
