@@ -202,9 +202,14 @@ def _parse_request_payload(prompt_text: str) -> tuple[str, str, date, str]:
         allowed_top = {"question", "inputs"}
         if set(raw) - allowed_top:
             raise ValueError("unexpected top-level keys")
-        allowed_inp = {"member_id", "provider_id", "as_of_date", "service_category"}
+        allowed_inp = {"member_id", "provider_id", "as_of_date", "service_category", "override_threshold_usd"}
         if set(inputs) - allowed_inp:
             raise ValueError("unexpected input keys")
+        threshold = inputs.get("override_threshold_usd")
+        if threshold is not None and (
+            isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or float(threshold) < 0
+        ):
+            raise ValueError("invalid override_threshold_usd")
         member_id = str(inputs.get("member_id", "")).strip()
         provider_id = str(inputs.get("provider_id", "")).strip()
         if not (1 <= len(member_id) <= 40) or not (1 <= len(provider_id) <= 40):

@@ -210,6 +210,19 @@ def _safe_execution_log_path(
     return None
 
 
+def _primary_done_run_id(
+    handle: ExecutionHandle,
+) -> str | None:
+    """Return the canonical run_id for a terminal done frame.
+
+    ``judge_pass`` omits a single ``run_id``; multi-attempt ``single_run`` uses
+    the latest attempt (``run_ids[-1]``); sweeps and other kinds keep ``run_ids[0]``.
+    """
+    if handle.kind == "judge_pass" or not handle.run_ids:
+        return None
+    return handle.run_ids[-1] if handle.kind == "single_run" else handle.run_ids[0]
+
+
 def execution_to_public_dict(
     handle: ExecutionHandle,  # Persistent ExecutionHandle from provrun ExecutionStore
     *,
@@ -226,7 +239,9 @@ def execution_to_public_dict(
         "orchestrator_name": handle.orchestrator_name,
         "topology": handle.topology,
         "status": handle.status,
-        "run_id": handle.run_ids[0] if handle.run_ids else None,
+        "run_id": (handle.run_ids[-1] if handle.kind == "single_run" else handle.run_ids[0])
+        if handle.run_ids
+        else None,
         "run_ids": list(handle.run_ids),
         "requested_by": handle.requested_by,
         "project_uri": _sanitize_optional_str(raw_meta.get("project_uri"), redact_roots=redact_roots),
@@ -743,7 +758,7 @@ class JobSupervisor:
             if handle.event_log_path and (handle.metadata or {}).get("source") == "provui":
                 safe = _safe_execution_log_path(handle.event_log_path, self.allowed_log_roots())
                 if safe is not None:
-                    done_rid = None if handle.kind == "judge_pass" else (handle.run_ids[0] if handle.run_ids else None)
+                    done_rid = _primary_done_run_id(handle)
                     rec_arts: list[str] | None = None
                     if done_rid and handle.status == "completed" and self.evidence_db is not None:
                         try:
@@ -1534,7 +1549,7 @@ class JobSupervisor:
                     and updated.status in TERMINAL_EXECUTION_STATUSES
                     and (transitioned or _is_current_attempt_epoch(self.execution_store, execution_id, eff_epoch))
                 ):
-                    rid = None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
+                    rid = _primary_done_run_id(updated)
                     _append_done_if_missing(stream_path, status=updated.status, run_id=rid, exit_code=updated.exit_code)
         finally:
             with self._lock:
@@ -1597,11 +1612,7 @@ class JobSupervisor:
                     allow_from_parked=True,
                 )
                 done_handle = updated or cur
-                done_rid = (
-                    None
-                    if done_handle.kind == "judge_pass"
-                    else (done_handle.run_ids[0] if done_handle.run_ids else None)
-                )
+                done_rid = _primary_done_run_id(done_handle)
                 if done_handle.status in TERMINAL_EXECUTION_STATUSES and done_handle.event_log_path:
                     safe = _safe_execution_log_path(done_handle.event_log_path, self.allowed_log_roots())
                     if safe is not None:
@@ -1630,7 +1641,7 @@ class JobSupervisor:
         if cur.status in TERMINAL_EXECUTION_STATUSES:
             return cur
         if cur.status == "queued":
-            done_rid = None if cur.kind == "judge_pass" else (cur.run_ids[0] if cur.run_ids else None)
+            done_rid = _primary_done_run_id(cur)
             updated, transitioned = self.execution_store.transition_status(
                 execution_id,
                 "cancelled",
@@ -1675,7 +1686,7 @@ class JobSupervisor:
         ):
             safe = _safe_execution_log_path(cur.event_log_path, self.allowed_log_roots())
             if safe is not None:
-                done_rid = None if cur.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
+                done_rid = _primary_done_run_id(updated)
                 _append_done_if_missing(safe, status=updated.status, run_id=done_rid)
         self.dispatch()
         return updated
@@ -1765,7 +1776,5 @@ class JobSupervisor:
                 ):
                     safe = _safe_execution_log_path(updated.event_log_path, self.allowed_log_roots())
                     if safe is not None:
-                        done_rid = (
-                            None if updated.kind == "judge_pass" else (updated.run_ids[0] if updated.run_ids else None)
-                        )
+                        done_rid = _primary_done_run_id(updated)
                         _append_done_if_missing(safe, status=updated.status, run_id=done_rid)

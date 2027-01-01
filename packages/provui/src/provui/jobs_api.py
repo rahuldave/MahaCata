@@ -53,6 +53,7 @@ from .jobs import (
     TERMINAL_EXECUTION_STATUSES,
     JobSupervisor,
     _EXEC_ID_RE,
+    _primary_done_run_id,
     _redact_value,
     _safe_execution_log_path,
     execution_to_public_dict,
@@ -718,11 +719,12 @@ async def _tail_execution_sse(
             return
         if handle.status in TERMINAL_EXECUTION_STATUSES:
             synth: dict[str, Any] = {"n": last_n + 1, "type": "done", "status": handle.status}
-            if handle.run_ids and handle.kind != "judge_pass":
-                synth["run_id"] = handle.run_ids[0]
+            done_rid = _primary_done_run_id(handle)
+            if done_rid is not None:
+                synth["run_id"] = done_rid
                 if level == "bodies":
                     ev_store: QueryableEvidenceStore | None = getattr(request.app.state, "evidence_store", None)
-                    arts = _run_output_artifacts(ev_store, handle.run_ids[0])
+                    arts = _run_output_artifacts(ev_store, done_rid)
                     if arts:
                         synth["artifacts"] = arts
             yield _sse_frame(synth)

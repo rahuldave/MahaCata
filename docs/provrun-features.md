@@ -482,7 +482,7 @@ Walk through live runnable examples and real JSON output in [the sandbox and MCP
 
 When an agent uses `tool_mode="code"` (or `"hybrid"`) under a profile with `execution.allow_code_mode: true`, the model writes short Python or Bash scripts that execute inside a persistent zero-credential sandbox (`bwrap`, `sandbox-exec`, or Docker). Scripts call authorized MCP servers and recursive `/llm/complete` sub-calls through `provrun_tools`, keeping large intermediate rows out of model context while the host attributes every brokered call to its `code_turn_id`.
 
-Two runnable examples under `examples/code_mode/` show both patterns offline:
+Three runnable examples under `examples/code_mode/` show Code Mode, RLM sub-calls, and human-in-the-loop (HITL) approval offline:
 
 1. **Multi-query SQL composition (`examples/code_mode/sql_composition.py`)** runs two SQL MCP queries inside one sandboxed Python turn, filters 600 rows to the top 5 `us-east` customers in Python, and returns only a 6-line summary:
 
@@ -524,12 +524,78 @@ $ uv run python examples/code_mode/rlm_map_reduce.py
 }
 ```
 
+3. **HITL clarification and policy approval (`examples/code_mode/sql_hitl_approval.py`)** runs under `examples/code_mode/profile_hitl.yaml` against a local SQLite MCP server for payouts. The server exposes `query_flagged` to read flagged rows and `export_payouts` to write ledger updates, with server policy `read_only: false` and `delivery_semantics: unsafe_to_retry`. Attempt 1 parks on a mid-script `provrun_tools.human.ask()` clarification form that has a `ui_doc` table of flagged payouts. Attempt 2 parks on the `approve-payout-export` policy gate in host `BrokerGateway`. Attempt 3 runs `export_payouts` once after a compliance reviewer grants approval. Each attempt seals and verifies its own committed `run://` bundle:
+
+```text
+$ uv run python examples/code_mode/sql_hitl_approval.py
+{
+  "execution_id": "exec-cm-hitl-3f2ca534",
+  "final_status": "completed",
+  "attempts": [
+    {"attempt_index": 1, "run_id": "run-20261231T212751Z-b601996d", "status": "paused", "verified": true},
+    {"attempt_index": 2, "run_id": "run-20261231T212753Z-aa4e2d6d", "status": "paused", "verified": true},
+    {"attempt_index": 3, "run_id": "run-20261231T212754Z-f72f47b5", "status": "completed", "verified": true}
+  ],
+  "resolved_waits": [
+    {"wait_key": "worker:flagged-payout-clarification", "kind": "clarification", "status": "answered"},
+    {"wait_key": "policy:8ca6acc33446602726af416c614fe0eecb161b3cafc5a0f49ceb580dcdf8a395", "kind": "approval", "status": "approved"}
+  ],
+  "checkpoints_count": 4,
+  "export_calls_count": 1,
+  "response": "Completed HITL payout workflow:\nexit_code=0\n--- stdout ---\nExported 3 payouts in batch-2026-q4 (comment: Approved worker:flagged-payout-clarification in demo)"
+}
+```
+
+Pass `--workspace DIR --pause-only` to park at Attempt 1 and resolve the wait in `provui /waits` or `provr waits answer`.
+
+## Pause for human review and recover after crashes
+
+Two offline examples under `examples/hitl_form_app/` show durable workflow steps, zero-React forms (`AppManifest` `input_schema` and `ui_doc`), and `SIGKILL` crash recovery:
+
+1. **Zero-React vendor review (`examples/hitl_form_app/vendor_review.py`)** registers `app://acme/ops/dev/vendor-review/web` with a start form (`VendorIntakeRequest` and `ui_doc`). It runs keyed `WorkflowContext.step()` calls alongside an offline `pydantic_ai.Agent` (`FunctionModel`) step that drafts a risk memo, then pauses on a `human_ask()` wait that uses the custom `VendorDecisionForm`. On resume, completed steps replay from `provrun_effects` instead of running again:
+
+```text
+$ uv run python examples/hitl_form_app/vendor_review.py
+{
+  "app_uri": "app://acme/ops/dev/vendor-review/web",
+  "has_start_form": true,
+  "execution_id": "exec-vendor-a90b7cfc",
+  "final_status": "completed",
+  "attempts": [
+    {"attempt_index": 1, "run_id": "run-20261231T212743Z-69e5af5b", "status": "paused", "verified": true},
+    {"attempt_index": 2, "run_id": "run-20261231T212744Z-5e26de66", "status": "completed", "verified": true}
+  ],
+  "step_counts": {"screen_vendor": 1, "draft_risk_memo": 1, "finalize_onboarding": 1},
+  "resolved_wait": {"wait_key": "workflow:vendor-decision", "status": "answered"}
+}
+```
+
+2. **`SIGKILL` crash and resume (`examples/hitl_form_app/crash_and_resume_demo.py`)** kills the worker process mid-run with `SIGKILL` after `screen_vendor` commits. It then runs `LocalProcessOrchestrator.reconcile()` to fence the dead epoch (`1` to `2`) and seals Attempt 1 with `attempt_recovered` and `run_failed`. Attempt 2 resumes without running `screen_vendor` again:
+
+```text
+$ uv run python examples/hitl_form_app/crash_and_resume_demo.py
+{
+  "execution_id": "exec-sigkill-4e7763bc",
+  "final_status": "completed",
+  "reconciled_count": 1,
+  "attempt1_epoch": 1,
+  "reconciled_epoch": 2,
+  "recovered_from_epoch": 2,
+  "attempt1_verified": true,
+  "attempt2_screen_replayed": true,
+  "attempt2_verified": true,
+  "attempt3_verified": true,
+  "disk_step_counts": {"draft_risk_memo": 1, "finalize_onboarding": 1, "screen_vendor": 1}
+}
+```
+
 ## Where the examples come from
 
 | Examples | Where they ran |
 |---|---|
-| Every example on this page except "Run a real model" and "Code Mode" | The tour's script, `bash tours/provrun/run.sh`, with moto and a small collector. |
-| "Code Mode" | `uv run python examples/code_mode/sql_composition.py` and `uv run python examples/code_mode/rlm_map_reduce.py` inside a local `bwrap` sandbox with local mock MCP and LLM servers. |
+| Every example on this page except "Run a real model", "Code Mode", and "Pause for human review and recover after crashes" | The tour's script, `bash tours/provrun/run.sh`, with moto and a small collector. |
+| "Code Mode" | `uv run python examples/code_mode/sql_composition.py`, `rlm_map_reduce.py`, and `sql_hitl_approval.py` inside a local `bwrap` sandbox with local mock MCP and LLM servers. |
+| "Pause for human review and recover after crashes" | `uv run python examples/hitl_form_app/vendor_review.py` and `crash_and_resume_demo.py` locally with SQLite `executions.db`, `evidence.db`, and an offline `pydantic_ai.Agent` (`FunctionModel`). |
 | "Run a real model" | Step 16 of the tour's script, `bash tours/provrun/run.sh --online`, with Claude Haiku. It needs `ANTHROPIC_API_KEY`, and the tests do not run it. `packages/provrun/examples/claude-run.yaml` and `claude-agent.yaml` run the same on a local file. |
 
 The run IDs, times, version IDs and hashes differ on each run.

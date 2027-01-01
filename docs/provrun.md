@@ -396,6 +396,8 @@ For leased dead workers or unfinished recoveries, `reconcile()` claims a fenced 
 
 Evidence crash-sealing fails closed (writes no closing events or manifest) if SQLite `provevi_events` contains a corrupt row. For disk-only `events.jsonl`, it decodes raw bytes line by line to recover intact prefixes after torn UTF-8 writes.
 
+Three offline examples run durable execution and HITL waits end to end. `examples/code_mode/sql_hitl_approval.py` uses `profile_hitl.yaml` with a mid-script `provrun_tools.human.ask()` form and a policy approval gate for `export_payouts` in host `BrokerGateway`. `examples/benefits_navigator/` includes a high-value copay override in `worker_v2.py` that resolves across `:8010` and `provui /waits`. `examples/hitl_form_app/` includes `vendor_review.py` (a zero-React start form and keyed `WorkflowContext.step()` memoization) and `crash_and_resume_demo.py` (`SIGKILL` recovery). See [What provrun does](provrun-features.md#pause-for-human-review-and-recover-after-crashes) for real outputs.
+
 `SecretsManager` in `provrun.secrets` resolves credential references strictly on the host into time-bounded `SecretLease` handles whose `repr()` and `redacted_dict()` never expose secret values. Built-in managers implement `env:`, `local-vault:`, `azure-kv:` and `auth-file:`; the schemes `vault:` and `role:` are reserved in `VALID_CREDENTIAL_SCHEMES` for future backends and have no built-in manager yet:
 
 - `LocalEnvSecretsManager` resolves `env:<VAR>` from the host environment and validates `auth-file:<HOST_PATH>[->/container/path]` read-only mounts under explicit `allowed_auth_roots`. `LocalProcessOrchestrator` refuses `auth-file:` mount leases because only container orchestrators bind-mount paths.

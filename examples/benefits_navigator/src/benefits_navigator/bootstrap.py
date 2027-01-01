@@ -639,6 +639,10 @@ def bootstrap_workspace(
                 "allowed_surface_types": ["react_app", "api", "cli"],
                 "external_facing_allowed": True,
             },
+            "human_in_loop": {
+                "enabled": True,
+                "default_deadline_seconds": 3600,
+            },
         },
         message="commit benefits navigator v2 staging profile",
     )

@@ -49,7 +49,12 @@ from provrun.orchestrator import (
 )
 
 from .guard import current_worker_execution_id, internal_worker_router, require_worker_token
-from .jobs import _append_done_if_missing, _append_parked_event_if_missing, _safe_execution_log_path
+from .jobs import (
+    _append_done_if_missing,
+    _append_parked_event_if_missing,
+    _primary_done_run_id,
+    _safe_execution_log_path,
+)
 
 __all__ = [
     "ALLOWED_SHIM_METADATA_KEYS",
@@ -499,7 +504,7 @@ def internal_executions_api_router() -> APIRouter:  # Configured internal worker
         if handle.event_log_path:
             sup = getattr(request.app.state, "job_supervisor", None)
             if handle.status in TERMINAL_EXECUTION_STATUSES:
-                done_rid = None if handle.kind == "judge_pass" else (handle.run_ids[0] if handle.run_ids else None)
+                done_rid = _primary_done_run_id(handle)
                 done_target: Path | None = (
                     _safe_execution_log_path(handle.event_log_path, sup.allowed_log_roots(), allow_missing=True)
                     if sup is not None

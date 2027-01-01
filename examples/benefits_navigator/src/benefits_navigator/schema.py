@@ -24,6 +24,8 @@ __all__ = [
     "DEFAULT_CLINIC_MCP_URL",
     "EXPERIMENT_URI",
     "IMAGE_URI",
+    "OVERRIDE_REVIEW_UI_DOC",
+    "OverrideReviewForm",
     "PLANS_PREFIX_URI",
     "PROFILE_URI",
     "PROFILE_V2_URI",
@@ -145,7 +147,41 @@ SAMPLE_SCENARIOS: tuple[dict[str, Any], ...] = (
         "as_of_date": "2026-11-04",
         "question": "Does physical therapy require prior authorization for M004?",
     },
+    {
+        "id": "high_value_override",
+        "label": "High-value copay override (HITL v2)",
+        "member_id": "M003",
+        "provider_id": "P001",
+        "as_of_date": "2026-11-04",
+        "override_threshold_usd": 30.0,
+        "arch_mode": "v2",
+        "question": "Review high out-of-pocket physical therapy copay and approve reviewer override if eligible.",
+    },
 )
+
+OVERRIDE_REVIEW_UI_DOC = (
+    "## High-Value Benefits Override Review\n\n"
+    '<Callout kind="warning" title="Manual override required">\n'
+    "Estimated out-of-pocket copay exceeds the automated threshold. "
+    "Review the member summary below before resuming.\n"
+    "</Callout>\n\n"
+    '<Table from="context.cost_breakdown" '
+    'columns="member_id,plan_id,estimated_copay_usd,threshold_usd,escalation" '
+    'caption="Cost breakdown" />\n\n'
+    '<Choice name="decision" mode="single" label="Reviewer decision" />\n'
+    '<Field name="approved_copay_usd" label="Approved copay override (USD, optional)" />\n'
+    '<Field name="reviewer_notes" label="Reviewer notes" multiline="true" />\n'
+)
+
+
+class OverrideReviewForm(BaseModel):
+    """Structured human reviewer override decision for high-value benefits estimates."""
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    decision: Literal["approve_override", "deny_override", "request_docs"]
+    approved_copay_usd: float | None = Field(default=None, ge=0.0, le=10000.0)
+    reviewer_notes: str = Field(default="", max_length=1000)
 
 
 class BenefitInputs(BaseModel):
@@ -157,6 +193,7 @@ class BenefitInputs(BaseModel):
     provider_id: str = Field(min_length=1, max_length=40)
     as_of_date: date
     service_category: Literal["Physical Therapy"] = "Physical Therapy"
+    override_threshold_usd: float | None = Field(default=None, ge=0.0, le=10000.0)
 
 
 class BenefitRequest(BaseModel):

@@ -1,0 +1,31 @@
+api_version: provevi.profile/v1
+kind: Profile
+metadata:
+  name: code-mode-hitl-demo
+  description: Opt-in governance profile for Code Mode with human-in-the-loop payout export approvals.
+execution:
+  allow_code_mode: true
+  code_mode_max_turns: 8
+  code_mode_turn_timeout_s: 30.0
+  code_mode_inline_stdout_bytes: 4096
+  code_mode_max_turn_output_bytes: 16777216
+  llm_proxy_enabled: true
+  rlm_max_calls: 16
+  rlm_max_concurrency: 4
+  rlm_max_total_tokens: 100000
+  rlm_max_cost_usd: 1.0
+  allowed_runtimes: [bwrap, sandbox_exec, docker]
+human_in_loop:
+  enabled: true
+  default_deadline_seconds: 3600
+  forbid_self_approval: true
+  approval_rules:
+    - id: approve-payout-export
+      mcp_server: payouts
+      tools:
+        - export_payouts
+      required_roles:
+        - compliance
+      forbid_self_approval: true
+      quorum_policy: first
+      deadline_seconds: 3600
